@@ -112,6 +112,7 @@ async fn run_with_access(
             catalog,
             graph_index: Arc::new(GraphIndexHandle::none()),
             load: None,
+            planned: Default::default(),
         };
         // The edited access is a cost choice acceptance admits: the plan
         // reaches execution through the replay door, like any saved plan.
@@ -154,7 +155,9 @@ async fn pin(root: &str, snapshot: &mut Snapshot, batch: RecordBatch) {
     entry.published_dataset_version = dataset.version().version;
     entry.native_dataset_branch = None;
     entry.entity_count = dataset.count_rows(None).await.unwrap() as u64;
-    entry.version_metadata = TableVersionMetadata::from_dataset(root, path, &dataset).unwrap();
+    entry.version_metadata = TableVersionMetadata::from_dataset(root, path, &dataset)
+        .unwrap()
+        .with_last_linear_version(Some(entry.published_dataset_version));
 }
 fn batch(catalog: &Catalog, mut columns: HashMap<&str, ArrayRef>) -> RecordBatch {
     let schema = catalog.node_types["Person"].arrow_schema.clone();

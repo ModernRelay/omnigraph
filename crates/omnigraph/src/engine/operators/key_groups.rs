@@ -113,7 +113,6 @@ impl KeyGroups {
         groups
     }
 
-    /// The group of `key`, hashed as `hash` by [`Self::hash`].
     pub(in crate::engine) fn group_of(&self, hash: u64, key: &str) -> Option<u32> {
         self.table
             .find(hash, |&(entry_hash, group)| {
@@ -132,7 +131,6 @@ impl KeyGroups {
         self.firsts[group as usize]
     }
 
-    /// The key of `group`.
     pub(in crate::engine) fn key(&self, group: u32) -> &str {
         self.keys.value(self.first_row(group) as usize)
     }

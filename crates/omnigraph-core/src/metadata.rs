@@ -8,16 +8,16 @@ use lance_namespace::models::TableVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
+use crate::staging::{StagedTransactionIdentity, is_detached_version};
 use crate::storage::{StorageKind, join_uri, storage_kind_for_uri};
 
 pub const OMNIGRAPH_ROW_COUNT_KEY: &str = "omnigraph.row_count";
 const OMNIGRAPH_TABLE_BRANCH_KEY: &str = "omnigraph.table_branch";
 const OMNIGRAPH_TABLE_FORK_OWNER_KEY: &str = "omnigraph.table_fork_owner";
-/// RFC 0067 prototype pin fields, carried like the fork owner.
+/// A detached pin records both the physical version and its transaction.
 const OMNIGRAPH_STAGED_VERSION_KEY: &str = "omnigraph.staged_version";
 const OMNIGRAPH_TRANSACTION_UUID_KEY: &str = "omnigraph.transaction_uuid";
-/// RFC "Detached-only tables": the table's last linear version, carried
-/// forward by every writer once the v11 upgrade records it.
+/// Writers carry forward the last linear version of the table.
 const OMNIGRAPH_LAST_LINEAR_VERSION_KEY: &str = "omnigraph.last_linear_version";
 
 /// Microseconds since the UNIX epoch — the `created_at` stamp threaded through
@@ -78,19 +78,25 @@ pub fn parse_namespace_version_request(
             LanceNamespaceError::invalid_input(format!("invalid omnigraph.row_count value: {}", e))
         })?;
     let table_branch = metadata.get(OMNIGRAPH_TABLE_BRANCH_KEY).cloned();
+    let optional_version = |key: &str| {
+        metadata
+            .get(key)
+            .map(|value| {
+                value.parse::<u64>().map_err(|error| {
+                    LanceNamespaceError::invalid_input(format!("invalid {key} value: {error}"))
+                })
+            })
+            .transpose()
+    };
     let version_metadata = TableVersionMetadata {
         manifest_path: request.manifest_path.clone(),
         manifest_size: request.manifest_size.map(|size| size as u64),
         e_tag: request.e_tag.clone(),
         naming_scheme: request.naming_scheme.clone(),
         table_fork_owner: metadata.get(OMNIGRAPH_TABLE_FORK_OWNER_KEY).cloned(),
-        staged_version: metadata
-            .get(OMNIGRAPH_STAGED_VERSION_KEY)
-            .and_then(|value| value.parse::<u64>().ok()),
+        staged_version: optional_version(OMNIGRAPH_STAGED_VERSION_KEY)?,
         transaction_uuid: metadata.get(OMNIGRAPH_TRANSACTION_UUID_KEY).cloned(),
-        last_linear_version: metadata
-            .get(OMNIGRAPH_LAST_LINEAR_VERSION_KEY)
-            .and_then(|value| value.parse::<u64>().ok()),
+        last_linear_version: optional_version(OMNIGRAPH_LAST_LINEAR_VERSION_KEY)?,
     };
 
     Ok((
@@ -110,17 +116,15 @@ pub struct TableVersionMetadata {
     naming_scheme: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     table_fork_owner: Option<String>,
-    /// RFC 0067: the detached Lance version this pin was staged
+    /// ADR 0067: the detached Lance version this pin was staged
     /// as before publication. `None` on a linear pin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged_version: Option<u64>,
-    /// RFC 0067: the uuid of the staged transaction, which readers check
-    /// at a v10 pin's linear twin.
+    /// UUID of the transaction that staged the detached version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transaction_uuid: Option<String>,
-    /// RFC "Detached-only tables": the table's last linear version, recorded
-    /// by the v11 upgrade or `1` at creation and copied forward by every
-    /// writer; `None` only on a row older than the upgrade.
+    /// The table's last linear version. Graph creation records version 1
+    /// and subsequent detached publications carry the same witness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_linear_version: Option<u64>,
 }
@@ -177,7 +181,7 @@ impl TableVersionMetadata {
         self.transaction_uuid.as_deref()
     }
 
-    /// RFC 0067: mark this pin as staged at a detached version committed
+    /// ADR 0067: mark this pin as staged at a detached version committed
     /// under `uuid`.
     pub fn with_staged(mut self, staged_version: u64, transaction_uuid: String) -> Self {
         self.staged_version = Some(staged_version);
@@ -185,45 +189,65 @@ impl TableVersionMetadata {
         self
     }
 
-    /// RFC 0067: whether `dataset` is the manifest this pin
-    /// witnesses. The e_tag identifies the exact manifest object; a pin that
-    /// carries a transaction uuid also accepts a v10 pin's linear twin, whose
-    /// manifest differs but whose transaction is the same.
-    pub fn witnesses(&self, dataset: &Dataset) -> bool {
-        match self.e_tag.as_deref() {
-            None => return true,
-            Some(expected) if dataset.manifest_location().e_tag.as_deref() == Some(expected) => {
-                return true;
+    /// Resolve a graph registration to its only physical Lance version.
+    /// The logical counter of a staged pin never addresses linear history.
+    pub fn pinned_version(&self, published: u64) -> Result<u64> {
+        match (
+            self.last_linear_version,
+            self.staged_version,
+            self.transaction_uuid(),
+        ) {
+            (Some(last), None, None)
+                if last == published && last > 0 && !is_detached_version(last) =>
+            {
+                Ok(last)
             }
-            Some(_) => {}
-        }
-        match self.transaction_uuid.as_deref() {
-            Some(uuid) => crate::staging::StagedTransactionIdentity::recorded_by(dataset)
-                .is_some_and(|identity| identity.uuid == uuid),
-            None => false,
+            (Some(last), Some(staged), Some(uuid))
+                if last > 0
+                    && last < published
+                    && !is_detached_version(published)
+                    && is_detached_version(staged)
+                    && !uuid.is_empty() =>
+            {
+                Ok(staged)
+            }
+            _ => Err(OmniError::manifest_internal(format!(
+                "invalid table pin at version {published}: last linear {:?}, staged {:?}, transaction {:?}",
+                self.last_linear_version, self.staged_version, self.transaction_uuid
+            ))),
         }
     }
 
-    /// Compare read evidence; the linear boundary affects only staged pins.
-    pub fn same_read_witness(&self, other: &Self) -> bool {
-        let Self {
-            manifest_path,
-            manifest_size,
-            e_tag,
-            naming_scheme,
-            table_fork_owner,
-            staged_version,
-            transaction_uuid,
-            last_linear_version,
-        } = self;
-        manifest_path == &other.manifest_path
-            && manifest_size == &other.manifest_size
-            && e_tag == &other.e_tag
-            && naming_scheme == &other.naming_scheme
-            && table_fork_owner == &other.table_fork_owner
-            && staged_version == &other.staged_version
-            && transaction_uuid == &other.transaction_uuid
-            && (staged_version.is_none() || last_linear_version == &other.last_linear_version)
+    /// A staged manifest must identify the transaction in the registration,
+    /// including on a cache hit. Lance records it in the transaction file name.
+    pub(crate) fn check_pin(&self, expected: u64, dataset: &Dataset) -> Result<()> {
+        if dataset.version_id() != expected || !self.matches_transaction(dataset) {
+            return Err(OmniError::manifest_internal(format!(
+                "table manifest does not match the pinned version {expected} and transaction"
+            )));
+        }
+        Ok(())
+    }
+
+    fn matches_transaction(&self, dataset: &Dataset) -> bool {
+        self.transaction_uuid().is_none_or(|uuid| {
+            StagedTransactionIdentity::recorded_by(dataset)
+                .is_some_and(|identity| identity.uuid == uuid)
+        })
+    }
+
+    /// A staged transaction identifies its exact detached manifest even if
+    /// copying the dataset changed the object store's ETag.
+    pub fn witnesses(&self, dataset: &Dataset) -> bool {
+        match (self.staged_version, self.transaction_uuid()) {
+            (Some(staged), Some(_)) => {
+                dataset.version_id() == staged && self.matches_transaction(dataset)
+            }
+            (None, None) => self.e_tag.as_deref().is_none_or(|expected| {
+                dataset.manifest_location().e_tag.as_deref() == Some(expected)
+            }),
+            _ => false,
+        }
     }
 
     pub fn table_fork_owner(&self) -> Option<&str> {
@@ -340,30 +364,16 @@ impl TableVersionMetadata {
 pub fn object_store_path_from_uri(uri: &str) -> Result<String> {
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            if uri.strip_prefix("file://").is_some() {
-                let path = url::Url::parse(uri)
-                    .map_err(|e| {
-                        OmniError::manifest_internal(format!("invalid file uri '{}': {}", uri, e))
-                    })?
-                    .to_file_path()
-                    .map_err(|_| {
-                        OmniError::manifest_internal(format!("invalid file uri '{}'", uri))
-                    })?;
-                Ok(path.to_string_lossy().to_string())
+            if omnigraph_storage::names_local_path(uri) && uri.starts_with("file://") {
+                Ok(omnigraph_storage::LocalRoot::parse_as_written(uri)?
+                    .as_storage_str()
+                    .to_owned())
             } else {
                 Ok(uri.to_string())
             }
         }
-        StorageKind::S3 => {
-            let url = url::Url::parse(uri).map_err(|e| {
-                OmniError::manifest_internal(format!(
-                    "invalid remote object-store uri '{}': {}",
-                    uri, e
-                ))
-            })?;
-            Ok(url.path().trim_start_matches('/').to_string())
-        }
-        StorageKind::Azure => {
+        StorageKind::S3 => Ok(omnigraph_storage::s3_object_key(uri)?),
+        StorageKind::Azure | StorageKind::Gcs => {
             let url = url::Url::parse(uri).map_err(|e| {
                 OmniError::manifest_internal(format!(
                     "invalid remote object-store uri '{}': {}",
@@ -448,7 +458,10 @@ pub async fn table_version_metadata_for_state(
         .checkout_version(version)
         .await
         .map_err(OmniError::storage)?;
-    TableVersionMetadata::from_dataset(root_uri, table_path, &ds)
+    Ok(
+        TableVersionMetadata::from_dataset(root_uri, table_path, &ds)?
+            .with_last_linear_version(Some(version)),
+    )
 }
 
 #[cfg(test)]
@@ -465,56 +478,36 @@ mod tests {
     const TARGET: &str = "target.01ARZ3NDEKTSV4RRFFQ69G5FAW";
     const FORK: &str = "fork.01ARZ3NDEKTSV4RRFFQ69G5FAV.m42.01ARZ3NDEKTSV4RRFFQ69G5FAX";
 
-    /// GQT cannot vary persisted registration metadata independently of table bytes.
     #[test]
-    fn unstaged_blob_read_witness_ignores_only_linear_boundary() {
-        let legacy = TableVersionMetadata::from_json_str(LEGACY_JSON).unwrap();
-        let upgraded = legacy.clone().with_last_linear_version(Some(7));
-        assert_ne!(legacy, upgraded);
-        assert!(legacy.same_read_witness(&upgraded));
-        assert!(upgraded.same_read_witness(&legacy));
-        for changed in [
+    fn pin_resolution_rejects_incomplete_or_contradictory_metadata() {
+        let linear = TableVersionMetadata::from_json_str(LEGACY_JSON)
+            .unwrap()
+            .with_last_linear_version(Some(1));
+        let version = lance_table::format::DETACHED_VERSION_MASK | 7;
+        let staged = linear
+            .clone()
+            .with_staged(version, "transaction".to_owned());
+        assert_eq!(linear.pinned_version(1).unwrap(), 1);
+        assert_eq!(staged.pinned_version(2).unwrap(), version);
+        assert!(staged.pinned_version(1).is_err());
+        for invalid in [
+            linear,
+            staged.clone().with_last_linear_version(None),
+            staged.clone().with_last_linear_version(Some(0)),
+            staged.clone().with_last_linear_version(Some(2)),
+            staged.clone().with_staged(2, "transaction".to_owned()),
+            staged.clone().with_staged(version, String::new()),
             TableVersionMetadata {
-                manifest_path: "other/7.manifest".to_string(),
-                ..upgraded.clone()
+                transaction_uuid: None,
+                ..staged.clone()
             },
             TableVersionMetadata {
-                manifest_size: None,
-                ..upgraded.clone()
-            },
-            TableVersionMetadata {
-                e_tag: None,
-                ..upgraded.clone()
-            },
-            TableVersionMetadata {
-                naming_scheme: None,
-                ..upgraded.clone()
-            },
-            upgraded.clone().with_table_fork_owner(Some(OWNER)),
-            TableVersionMetadata {
-                staged_version: Some(9_223_372_036_854_775_815),
-                ..upgraded.clone()
-            },
-            TableVersionMetadata {
-                transaction_uuid: Some("different-transaction".to_string()),
-                ..upgraded.clone()
+                staged_version: None,
+                ..staged
             },
         ] {
-            assert!(!legacy.same_read_witness(&changed), "{changed:?}");
-            assert!(!changed.same_read_witness(&legacy), "{changed:?}");
+            assert!(invalid.pinned_version(2).is_err(), "{invalid:?}");
         }
-    }
-
-    /// Staged resolution can choose a detached pin or its linear twin.
-    #[test]
-    fn staged_blob_read_witness_keeps_linear_boundary() {
-        let staged = TableVersionMetadata::from_json_str(LEGACY_JSON)
-            .unwrap()
-            .with_staged(9_223_372_036_854_775_815, "staged-transaction".to_string());
-        assert!(staged.same_read_witness(&staged));
-        let changed = staged.clone().with_last_linear_version(Some(7));
-        assert!(!staged.same_read_witness(&changed));
-        assert!(!changed.same_read_witness(&staged));
     }
 
     /// GQT cannot inject absent owner metadata or inspect its serialized omission.
@@ -580,6 +573,18 @@ mod tests {
                 .with_table_fork_owner(Some(OWNER))
         };
         let request = source.to_create_table_version_request("node:Person", 7, 3, Some(FORK));
+        for key in [
+            OMNIGRAPH_STAGED_VERSION_KEY,
+            OMNIGRAPH_LAST_LINEAR_VERSION_KEY,
+        ] {
+            let mut corrupt = request.clone();
+            corrupt
+                .metadata
+                .as_mut()
+                .unwrap()
+                .insert(key.into(), "invalid".into());
+            assert!(parse_namespace_version_request(&corrupt).is_err());
+        }
         let request_metadata = request.metadata.as_ref().unwrap();
         assert_eq!(
             request_metadata
@@ -650,5 +655,14 @@ mod tests {
             value["table_fork_owner"] = owner;
             assert!(TableVersionMetadata::from_json_str(&value.to_string()).is_err());
         }
+    }
+
+    /// GQT cannot name its store's root, and only an `s3://` path has this key.
+    #[test]
+    fn s3_object_store_path_keeps_a_caret_as_written() {
+        assert_eq!(
+            object_store_path_from_uri("s3://bucket/a^b/nodes/t/_versions/1.manifest").unwrap(),
+            "a^b/nodes/t/_versions/1.manifest"
+        );
     }
 }

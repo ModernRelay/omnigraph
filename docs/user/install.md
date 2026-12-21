@@ -104,35 +104,47 @@ is the public pull channel. See [container verification](#verify).
 
 Read the build's release description before pointing it at a graph that a
 stable release must still read. It lists the storage format the build writes
-and the HTTP contract it speaks next to the latest stable release's. A branch
-the build writes to is left at the build's storage format, and a stable binary
-refuses a format newer than its own, so test on a copy of the graph or back it
-up first ([upgrades](operations/upgrade.md)). A client and a server must speak
+and the HTTP contract it speaks next to the latest stable release's. Test on a
+copy and keep a verified backup. If the storage formats differ, follow the
+[rebuild procedure](operations/upgrade.md). A client and a server must speak
 the same HTTP contract.
 
-Install a specific stable tag with `VERSION=v0.14.0` on macOS/Linux or
-`-Version v0.14.0` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
-different destination.
+Install a specific stable tag with `VERSION=v0.18.1` on macOS/Linux or
+`-Version v0.18.1` on Windows. Set `INSTALL_DIR` or `-InstallDir` to choose a
+different destination. On macOS/Linux, `ARCHIVE_SHA256=<digest>` also
+requires the downloaded archive to have that SHA256, in addition to the
+`.sha256` published beside it, so a pinned install refuses an asset replaced
+under its tag.
 
 Documentation on `main` may describe behavior newer than the latest stable
 binary. Check `omnigraph version` and the [release notes](../releases/).
 
 ## Client compatibility
 
-Upgrade the CLI, server, and HTTP integrations together. OmniGraph 0.14 requires
-HTTP contract `0.14`; the npm `0.13.0` clients are not compatible with it.
-Both `@modernrelay/omnigraph@0.14.0` and
-`@modernrelay/omnigraph-mcp@0.14.0` are published on npm. Install the 0.14.0
-clients alongside the 0.14 server; see the
-[SDK release](https://github.com/ModernRelay/omnigraph-ts/releases/tag/v0.14.0).
-For an existing deployment, follow the
-[0.13 → 0.14 checklist](operations/upgrade-0.14.md), including configuration
-and command replacements.
+Upgrade the CLI, server and HTTP integrations together. Compare
+`omnigraph version` with the server's `GET /healthz` response. The
+[HTTP contract](operations/server.md#http-contract) must match exactly.
+This source tree uses contract `0.15`. Omnigraph 0.18.1 speaks contract `0.14`. Neither the header nor a
+health check guarantees that the backend handling the next request supports
+every option. The 0.18.0 and 0.18.1 CLIs can **write data** during a remote
+`load --check` against a pre-0.18 server. Upgrade both ends to use the
+[validation-only routes](mutations/load-check-and-report.md#check-a-load-without-writing).
 
-You can use the released CLI, the [HTTP API](operations/server.md), or the
-server's built-in [MCP endpoint and CLI stdio bridge](operations/mcp.md)
-without either npm package. The MCP protocol has its own negotiation; refresh
-cached tool schemas when upgrading a client.
+Choose an SDK by the server release it targets. Check the published package
+before installing, since SDK releases can follow the server release.
+
+| Client | Package | Where to check the target |
+|---|---|---|
+| TypeScript | [`@modernrelay/omnigraph` on npm](https://www.npmjs.com/package/@modernrelay/omnigraph) | [SDK server pin](https://github.com/ModernRelay/omnigraph-ts#server-version-pin) |
+| Python | [`omnigraph` on PyPI](https://pypi.org/project/omnigraph/) | [SDK README](https://github.com/ModernRelay/omnigraph-python#readme). Its major and minor follow the server release. The SDK has its own patch number. |
+
+For MCP, use the server's [`/mcp` endpoint or the CLI stdio bridge](operations/mcp.md).
+The npm wrapper `@modernrelay/omnigraph-mcp` ended at 0.17.1. See the
+[migration guide](https://github.com/ModernRelay/omnigraph-ts/blob/main/docs/migrating-from-omnigraph-mcp.md)
+and refresh cached tool schemas after upgrading.
+
+For existing deployments, check [storage requirements](operations/upgrade.md)
+and [operator configuration](cli/targets.md#upgrade-from-the-old-format) first.
 
 ## Build from source
 
@@ -172,49 +184,59 @@ deployment images used for the Azure reference topology.
 
 ```bash
 omnigraph version
+omnigraph-server --version
 omnigraph-server --help
 omnigraph-azure-admission --help
 ```
 
 `omnigraph version` reports what the binary itself speaks, without opening a
-graph or contacting a server. For example, building the `v0.14.0` source tag
-without release metadata prints:
+graph or contacting a server. A plain source build reports
 
 ```text
-omnigraph 0.14.0
-internal-schema 16 (serves v14 to v16)
-http-contract 0.14
+omnigraph 0.18.2
+internal-schema 20 (serves v20 to v20)
+http-contract 0.15
 ```
+
+`omnigraph-server --version` prints the same report under its own name, so a
+CLI and a server can be compared before either connects to the other.
 
 `omnigraph version --json` also reports the machine-readable CLI protocols:
 
 ```json
 {
-  "version": "0.14.0",
+  "version": "0.18.2",
   "channel": null,
   "commit": null,
-  "http_contract": "0.14",
-  "protocols": { "studio": 1, "target": 2, "credential": 2, "access": 2 },
+  "http_contract": "0.15",
+  "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
-    "writes": 16,
-    "serves": [14, 16]
+    "writes": 20,
+    "serves": [20, 20]
   }
 }
 ```
 
 An edge build reports a SemVer pre-release of the package version, such as
-`0.15.0-edge+9c2b367`. Edge builds are published only while the package version
+`0.18.2-edge+a544031`. Edge builds are published only while the package version
 is above the latest stable release, so an edge version sorts after every
 published stable release and before the release it precedes. `channel` is `stable`
 or `edge` for a GitHub release archive and null for any other build. `commit`
 is the commit a packaged build was compiled from; a plain source build reports
-it as null and prints no `commit` line. The server reports the same commit as
-`source_version` on `GET /healthz`.
+it as null and prints no `commit` line. `omnigraph --version` (`-v`) prints
+only the first line.
 
-`internal_schema.writes` is the storage format of a graph this binary
-creates, and the one `omnigraph upgrade` converts a graph to; `serves` is the
-range of formats it opens. A graph it opens keeps its own format, apart from
-the v14 and v15 stamps described in [upgrading](operations/upgrade.md).
+A server older than 0.17.0 has no `--version` flag. A running server of any
+release reports its package version as `version`, its commit as
+`source_version` and the storage format it writes as `internal_schema_version`
+on `GET /healthz`.
+
+`internal_schema.writes` is the graph storage stamp this binary creates.
+`serves` gives the inclusive range it can open. This build requires v20
+and schema IR v5. A cluster also requires ledger v5. `snapshot --json`
+reports a graph's own stamp as `internal_schema_version`. Run
+[`omnigraph formats`](cli/reference.md#internal-formats) for the versions
+each operation can read and write.
 
 `http_contract` is the `Omnigraph-Http-Api` value the CLI sends. A server
 accepts only an exact match and returns its own value on every response,
@@ -231,13 +253,7 @@ select one of them. Use protocol 2 for the [current format](cli/targets.md).
 An incompatible change to either contract requires its discovery number to change.
 `protocols.access` identifies the `omnigraph access --json` shape: protocol 2
 uses `actor_id` in place of protocol 1's `actor`. `protocols.studio` identifies
-the [Studio link](cli/studio.md#the-link), `studio --json`, and the `home` and
-`binding` digests `target inspect --json` reports for checking a link.
-`internal_schema.writes` is the storage-format stamp of a graph this binary
-creates, the highest it writes, and `internal_schema.serves` is the inclusive range, lowest first, that
-normal open accepts; `snapshot --json` reports a graph's own stamp as
-`internal_schema_version`. `omnigraph --version` (`-v`) prints only the first
-line.
+the [Studio link](cli/studio.md#the-link) and `studio --json`.
 
 Release archives from v0.14.0 on, and every `edge-<date>-<commit>` build, carry
 a build provenance attestation. When the GitHub CLI (2.49 or later) is installed

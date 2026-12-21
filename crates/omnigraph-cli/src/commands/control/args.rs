@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use clap::Subcommand;
 use omnigraph_server::PolicyAction;
 
-/// Operations on the graph registry of a multi-graph server (MR-668).
+/// Operations on the graph registry of a multi-graph server.
 ///
 /// Registry scope (RFC-011): these address the server itself, not a graph
 /// within it — a server or managed-cluster `--target` applies, while
@@ -29,7 +29,9 @@ pub(crate) enum PolicyCommand {
     ///
     /// Sources the bundle(s) from the cluster's applied policies
     /// (`--target <root>`); pass the global `--graph <id>` to pick one
-    /// graph's bundle when several apply.
+    /// graph's bundle when several apply. Warns on stderr about a possible
+    /// indirect read through branch creation or merge. The warning does
+    /// not affect validation success.
     Validate {},
     /// Run declarative policy tests against a cluster's applied bundle.
     ///
@@ -70,8 +72,11 @@ pub(crate) enum QueriesCommand {
     /// List stored queries (name, params): a cluster root's registry, or one
     /// served graph's catalog.
     ///
-    /// A direct root reads its applied state; `--graph` narrows it to one
-    /// graph. A server target reads `GET /graphs/{id}/queries` for the graph
+    /// A direct root lists each query with its graph ID (`graph_id` in JSON).
+    /// Query names can repeat across graphs. Use `--graph` to select one
+    /// applied graph. An unknown graph is an error.
+    ///
+    /// A server target reads `GET /graphs/{id}/queries` for the graph
     /// `--graph` or the target's `default_graph` selects, and `--json` prints
     /// that response body.
     List {

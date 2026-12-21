@@ -18,8 +18,14 @@ use url::Url;
 
 use thiserror::Error;
 
+mod local_root;
+pub use local_root::LocalRoot;
+
 mod binding;
 pub use binding::{CapturedStorageBinding, StorageDestination, storage_handle_for_binding};
+
+mod gcs;
+pub use gcs::gcs_lance_storage_options;
 
 mod scoped;
 pub use scoped::{OWNED_STORE_NAME, StorageIoScope};
@@ -33,37 +39,34 @@ mod read_through;
 pub mod read_through_contract;
 pub use read_through::{FrozenDirectory, ReadThroughMount, ReadThroughStore};
 
+#[cfg(any(test, feature = "dst"))]
+pub mod simulated_bucket;
+
 pub type Result<T> = std::result::Result<T, StorageError>;
 
-/// The typed condition established at a storage-substrate boundary.
-///
-/// This classifies the evidence carried by the failure. It does not say
-/// whether an operation is safe to replay; that decision remains local to the
-/// operation that can prove its effect boundary.
+/// What the typed evidence in a storage failure proves. It does not say whether the
+/// operation is safe to replay: only the operation that can prove its effect boundary
+/// decides that.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StorageFailureKind {
-    /// Positive evidence of timeout, throttling, cancellation, or transport
-    /// interruption.
+    /// Evidence of a timeout, throttling, cancellation or transport interruption.
     Transient,
-    /// Authentication, permission, unsupported operation, malformed
-    /// input/location, or an operator-actionable capacity constraint.
+    /// Authentication, permission, an unsupported operation, malformed input or
+    /// location, or a capacity limit that an operator can raise.
     Configuration,
-    /// The requested object, dataset, ref, version, index, or namespace entity
-    /// is absent.
     NotFound,
-    /// An already-exists, not-modified, CAS/concurrency, stale-authority, or
-    /// fenced-authority condition requires state to be re-evaluated.
+    /// The object already exists or moved, a concurrent writer won, or the authority is
+    /// stale or fenced. The caller must evaluate the state again.
     Precondition,
-    /// Positive evidence of corruption, an invariant failure, panic, or a
-    /// substrate-internal failure.
+    /// Evidence of corruption, an invariant failure, a panic or a failure inside the
+    /// substrate.
     Permanent,
-    /// Typed evidence is insufficient. Neither retry nor permanent escalation
-    /// is implied.
+    /// The typed evidence is insufficient. It implies neither a retry nor a permanent
+    /// failure.
     Unknown,
 }
 
-/// A classified storage failure whose message is already the complete
-/// operator-facing diagnostic.
+/// `message` is the complete operator-facing diagnostic.
 #[derive(Debug, Clone, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct StorageFailure {
@@ -79,19 +82,18 @@ impl StorageFailure {
         }
     }
 
-    /// True only for positive transient evidence. This is not a replay
-    /// decision.
     pub fn is_transient(&self) -> bool {
         self.kind == StorageFailureKind::Transient
     }
 }
 
-/// Inspect at most eight source links. A typed cause beyond this bound, a
-/// cyclic chain, or a source-free opaque wrapper remains `Unknown`.
+/// A typed cause deeper than this in the source chain, or a cyclic chain, stays
+/// `Unknown`.
 const MAX_STORAGE_SOURCE_DEPTH: usize = 8;
 
-/// Callback used by an owning crate to add typed storage wrappers without
-/// duplicating the bounded source-chain traversal.
+/// A crate's own typed error wrappers, for [`find_storage_source_kind_with`].
+/// `Break(kind)` is the crate's own evidence, `Continue(Some(source))` the typed source
+/// of a wrapper it recognizes, and `Continue(None)` a node it does not own.
 #[doc(hidden)]
 pub type StorageSourceClassifier = for<'a> fn(
     &'a (dyn std::error::Error + 'static),
@@ -100,26 +102,19 @@ pub type StorageSourceClassifier = for<'a> fn(
     Option<&'a (dyn std::error::Error + 'static)>,
 >;
 
-/// Classify a storage-owned I/O error, recursively consulting a typed inner
-/// source only when the outer `ErrorKind` carries no decision.
 fn classify_io_error(error: &std::io::Error) -> StorageFailureKind {
     find_storage_source_kind_with(error, no_additional_storage_source)
         .unwrap_or(StorageFailureKind::Unknown)
 }
 
-/// Classify an `object_store` 0.13 failure by its typed variant. Opaque
-/// `Generic` values are not assumed transient merely because the provider has
-/// already exhausted its own retries.
+/// An opaque `Generic` failure is not assumed transient merely because the provider
+/// exhausted its own retries.
 fn classify_object_store_error(error: &object_store::Error) -> StorageFailureKind {
     find_storage_source_kind_with(error, no_additional_storage_source)
         .unwrap_or(StorageFailureKind::Unknown)
 }
 
-/// The single bounded typed-source traversal shared by the storage adapter
-/// and engine-specific storage wrappers.
-/// `Break(kind)` supplies typed engine-owned evidence,
-/// `Continue(Some(source))` supplies a recognized wrapper's typed source, and
-/// `Continue(None)` means the node is not owned by the extension.
+/// The one bounded walk over typed error sources, shared with the engine's wrappers.
 #[doc(hidden)]
 pub fn find_storage_source_kind_with(
     source: &(dyn std::error::Error + 'static),
@@ -171,9 +166,9 @@ fn classify_builtin_storage_source<'a>(
             object_store::client::HttpErrorKind::Connect
             | object_store::client::HttpErrorKind::Timeout
             | object_store::client::HttpErrorKind::Interrupted => StorageFailureKind::Transient,
-            // `Request` also wraps request-construction/serialization failures,
-            // and `Decode` does not prove whether the bad response is stable.
-            // Neither public kind is positive retry or permanence evidence.
+            // `Request` also wraps failures to build or serialize the request, and
+            // `Decode` does not prove whether the bad response is stable, so neither is
+            // evidence.
             object_store::client::HttpErrorKind::Request
             | object_store::client::HttpErrorKind::Decode
             | object_store::client::HttpErrorKind::Unknown => StorageFailureKind::Unknown,
@@ -238,49 +233,42 @@ fn classify_builtin_storage_source<'a>(
     Continue(None)
 }
 
-/// Resource envelope for one suffix-filtered directory listing.
-///
-/// The bounds apply while the backend listing stream is consumed, before the
-/// adapter can accumulate an unbounded `Vec`. `max_irrelevant_entries` counts
-/// both direct children that do not match the requested suffix and recursive
-/// descendants, which keeps unrelated prefix residue from turning a small
-/// filtered inventory into an unbounded scan. `max_uri_bytes` counts the
-/// input-anchored URI bytes for every encountered object, matching or not.
+/// Limits on one suffix-filtered directory listing, enforced while the listing streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListDirBounds {
-    /// Maximum direct children that may match the requested suffix.
+    /// Direct children that match the suffix.
     pub max_matching_entries: usize,
-    /// Maximum other objects encountered beneath the directory prefix.
+    /// Every other object under the prefix, nested ones included. Without this limit,
+    /// unrelated residue turns a small listing into an unbounded scan.
     pub max_irrelevant_entries: usize,
-    /// Maximum cumulative input-anchored URI bytes across all encountered objects.
+    /// Total URI bytes of every object met, matching or not, each counted in the form a
+    /// match is returned in.
     pub max_uri_bytes: u64,
 }
 
-/// Backend-neutral failure from the shared control-object storage boundary.
-///
-/// `Internal` preserves the engine's historical manifest-internal message
-/// verbatim when converted by the compatibility facade. `Backend` carries the
-/// complete historical diagnostic plus typed substrate evidence; `Io` also
-/// retains the original structured filesystem source for embedded callers.
+/// A failure of the control-object storage. `Internal` becomes the engine's
+/// manifest-internal error with its message unchanged.
 #[derive(Debug, Error)]
 pub enum StorageError {
     #[error("{0}")]
     Internal(String),
     #[error("{0}")]
     Backend(StorageFailure),
-    /// A storage-owned filesystem failure. The classified failure drives
-    /// engine/HTTP semantics while the original I/O value remains available
-    /// to embedded callers through the source chain.
+    /// The classified failure drives engine and HTTP behavior. The original I/O error
+    /// stays in the source chain for embedded callers.
     #[error("{failure}")]
     Io {
         failure: StorageFailure,
         #[source]
         source: std::io::Error,
     },
-    /// A conditional write whose outcome no answer settled: a copy may still
-    /// land, or a failed write's read-back could not say whether it applied.
-    /// Every other error of a conditional write is a refusal that applied
-    /// nothing.
+    /// A conditional write whose outcome no answer settled: a copy may still land, or
+    /// the read-back that was to settle a failed write failed itself.
+    ///
+    /// Any other error of a conditional write is a refusal that applied nothing, the
+    /// owning scope's refusal of an unsettled key included. One exception: an if-match
+    /// write that applied, but whose answer carries no version token, fails as
+    /// `Backend`.
     #[error("{0}")]
     Unresolved(StorageFailure),
     #[error("storage resource '{resource}' for '{uri}' exceeds limit {limit} (actual {actual})")]
@@ -297,19 +285,13 @@ impl StorageError {
         Self::Internal(message.into())
     }
 
-    /// Whether a conditional write ended with no answer that settled it
-    /// ([`Self::Unresolved`]). Every other error of a conditional write is a
-    /// refusal that applied nothing, the owning scope's refusal of a key with
-    /// an unsettled request included.
     pub fn is_unresolved_conditional(&self) -> bool {
         matches!(self, Self::Unresolved(_))
     }
 
-    /// The class of evidence this error carries, for a caller that must
-    /// answer its own client by it. A resource limit is an operator-actionable
-    /// capacity constraint (`Configuration`), and an internal error a broken
-    /// contract of the backend or this adapter (`Permanent`). Like the kind
-    /// itself, this is not a replay decision.
+    /// A resource limit is a capacity constraint an operator can raise
+    /// (`Configuration`). An internal error is a broken contract of the backend or this
+    /// adapter (`Permanent`).
     pub fn failure_kind(&self) -> StorageFailureKind {
         match self {
             Self::Backend(failure) | Self::Unresolved(failure) | Self::Io { failure, .. } => {
@@ -320,7 +302,6 @@ impl StorageError {
         }
     }
 
-    /// The failure this error carries, when it carries one.
     fn failure(&self) -> Option<&StorageFailure> {
         match self {
             Self::Backend(failure) | Self::Unresolved(failure) | Self::Io { failure, .. } => {
@@ -330,8 +311,7 @@ impl StorageError {
         }
     }
 
-    /// A read-back that was to settle a write's outcome failed, so that
-    /// outcome stays unknown.
+    /// `self` is the error of a read-back that was to settle a write.
     fn unread_outcome(self, action: &str, uri: &str) -> Self {
         let kind = self
             .failure()
@@ -367,8 +347,6 @@ impl StorageError {
     }
 }
 
-/// Preserve the pre-v0.10 `?` conversion while enriching the resulting I/O
-/// variant with typed storage evidence.
 impl From<std::io::Error> for StorageError {
     fn from(error: std::io::Error) -> Self {
         Self::io(error)
@@ -378,28 +356,23 @@ impl From<std::io::Error> for StorageError {
 const FILE_SCHEME_PREFIX: &str = "file://";
 const S3_SCHEME_PREFIX: &str = "s3://";
 const AZURE_SCHEME_PREFIX: &str = "az://";
-/// The DST harness's opaque in-memory scheme (Lance's shared-memory
-/// provider). Named beside its siblings; every user (the classification
-/// arm, the URI normalizer, the Memory-codec strip) is `dst`-gated, so
-/// the const is too.
+const GCS_SCHEME_PREFIX: &str = "gs://";
+/// The DST harness's in-memory scheme (Lance's shared-memory provider). Every use is
+/// gated on `dst`, so a production build refuses it like any unknown scheme.
 #[cfg(feature = "dst")]
 const SHARED_MEMORY_SCHEME_PREFIX: &str = "shared-memory://";
 const DEFAULT_AZURITE_BLOB_STORAGE_URL: &str = "http://127.0.0.1:10000";
-// Keep the Azure GET -> multipart PUT rename envelope bounded. Five MiB is
-// accepted as a non-final multipart part by every object_store backend and
-// leaves schema promotion with a small, fixed peak copy buffer.
+// The peak copy buffer of an Azure rename. Every object_store backend accepts 5 MiB as
+// a non-final multipart part.
 const AZURE_RENAME_PART_BYTES: u64 = 5 * 1024 * 1024;
-// Public, well-known Azurite development key. Never use this for Azure.
+// The public, well-known Azurite development key. Never use it for Azure.
 const DEFAULT_AZURITE_ACCOUNT_KEY: &str =
     "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==";
 const AZURE_ADMISSION_PREFIX: &str = "__omnigraph_azure_admission/v1";
 
-/// Render a storage location for diagnostics without exposing URI credentials.
-///
-/// This is deliberately not a canonicalization API: callers must use the
-/// original URI for I/O. The returned label removes userinfo, query strings,
-/// and fragments, and falls back to a scheme-only label when a malformed URI
-/// cannot be safely decomposed.
+/// A storage location for diagnostics, without userinfo, query or fragment, and only
+/// its scheme when a malformed URI cannot be taken apart safely. Use the original URI
+/// for I/O.
 pub fn redacted_storage_uri(uri: &str) -> String {
     if !has_uri_scheme(uri) || is_windows_drive_path(uri) {
         return uri.to_string();
@@ -446,13 +419,11 @@ pub fn redacted_storage_uri(uri: &str) -> String {
     }
 }
 
-/// Process-wide Azure location and identity selection captured before the
-/// first Azure client is built.
+/// The Azure location and identity selection, captured once for the process.
 ///
-/// The complete object-store configuration is captured so control-object and
-/// Lance clients cannot silently select different accounts, endpoints, or
-/// static credentials after the process has started. Upstream managed-identity
-/// providers may still refresh short-lived credentials after construction.
+/// Control-object and Lance clients are both built from it, so they cannot select
+/// different accounts, endpoints or static credentials after the process has started.
+/// Managed-identity providers may still refresh short-lived credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AzureStorageConfig {
     account_name: String,
@@ -518,11 +489,7 @@ impl fmt::Debug for RedactedAzureOptions<'_> {
     }
 }
 
-/// Captured secret material consumed only by the narrow Azure lease wrapper.
-///
-/// This is deliberately hidden from generated documentation. Its `Debug`
-/// implementation never prints credential values, and no general raw-secret
-/// getter is exposed by [`CanonicalAzureRoot`].
+/// Captured secrets, for the Azure lease wrapper only. `Debug` never prints them.
 #[doc(hidden)]
 #[derive(Clone, PartialEq, Eq)]
 pub enum AzureAdmissionCredential {
@@ -562,12 +529,8 @@ impl fmt::Debug for AzureAdmissionCredential {
 }
 
 impl AzureStorageConfig {
-    /// Construct an explicit production configuration.
-    ///
-    /// Account and endpoint selection come from this value. Supported Azure
-    /// credential and HTTP-client environment variables are still captured
-    /// once when the root is constructed, so explicit selection does not
-    /// weaken the upstream authentication chain.
+    /// An explicit account instead of the environment's. Credentials and HTTP-client
+    /// settings still come from the environment, captured once when the root is built.
     pub fn new(account_name: impl Into<String>) -> Self {
         Self {
             account_name: account_name.into(),
@@ -609,16 +572,15 @@ impl AzureStorageConfig {
         self
     }
 
-    /// Test/deployment seam for the App Service managed-identity secret
-    /// header. The value remains redacted from `Debug` and errors.
+    /// Test/deployment seam for the App Service managed-identity secret header.
     #[doc(hidden)]
     pub fn with_identity_header(mut self, identity_header: impl Into<String>) -> Self {
         self.identity_header = Some(identity_header.into());
         self
     }
 
-    /// Test/deployment seam for static Shared Key authentication. Production
-    /// should prefer managed identity.
+    /// Test/deployment seam for static Shared Key authentication. Production should
+    /// prefer managed identity.
     #[doc(hidden)]
     pub fn with_account_key(mut self, encoded_key: impl Into<String>) -> Self {
         self.azure_options.insert(
@@ -705,12 +667,9 @@ impl AzureEnvironmentSnapshot {
     }
 }
 
-/// Strict, canonical Azure root plus one process-captured backend selection.
-///
-/// The public URI deliberately contains only container and object prefix. The
-/// account and service endpoint are snapshotted separately from environment so
-/// the same URI cannot drift between control-object and Lance clients while a
-/// process is alive.
+/// A canonical Azure root and the captured selection it uses. The URI holds only the
+/// container and the object prefix; the account and the endpoint come from the
+/// [`AzureStorageConfig`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct CanonicalAzureRoot {
     canonical_uri: String,
@@ -759,13 +718,11 @@ impl fmt::Debug for CanonicalAzureRoot {
 }
 
 impl CanonicalAzureRoot {
-    /// Parse an Azure root using the process-wide Azure selection snapshot.
-    ///
-    /// The first call, including a failed call, fixes the selection for the
-    /// process. Operators must restart after changing Azure location variables.
+    /// Uses the process-wide selection, which the first call fixes even if it fails. So
+    /// operators must restart the process after they change an Azure location variable.
     pub fn from_env(root_uri: &str) -> Result<Self> {
-        // URI validity is independent of environment and is checked before a
-        // missing account can obscure a malformed or unsafe root.
+        // Checked first, so a missing account cannot obscure a malformed or unsafe
+        // root.
         let canonical_uri = parse_azure_uri(root_uri)?.canonical_uri;
         static AZURE_CONFIG: OnceLock<std::result::Result<AzureStorageConfig, StorageFailure>> =
             OnceLock::new();
@@ -783,7 +740,6 @@ impl CanonicalAzureRoot {
         }
     }
 
-    /// Parse an Azure root against an explicit, immutable selection.
     pub fn from_config(root_uri: &str, config: AzureStorageConfig) -> Result<Self> {
         let (current_environment, ambient_options) = capture_azure_environment()?;
         if let Some(expected) = &config.environment_snapshot {
@@ -818,11 +774,10 @@ impl CanonicalAzureRoot {
             parse_azure_service_url(&value, "Azure Blob service endpoint")?
         };
 
-        // object_store 0.13.2's emulator branch has no endpoint option: it
-        // rereads AZURITE_BLOB_STORAGE_URL at build time. Model Azurite as an
-        // ordinary explicit HTTP endpoint instead, including the account path
-        // that the emulator branch would otherwise append. This gives control
-        // objects and Lance the exact same immutable endpoint.
+        // object_store 0.13.2's emulator branch has no endpoint option: it rereads
+        // AZURITE_BLOB_STORAGE_URL at build time. So Azurite is an ordinary explicit
+        // HTTP endpoint here, with the account path that branch would append, and
+        // control objects and Lance get the same one.
         let storage_endpoint = if config.use_emulator {
             azure_service_url_with_segment(&service_url, &account_name)?.to_string()
         } else {
@@ -947,8 +902,7 @@ impl CanonicalAzureRoot {
         &self.prefix
     }
 
-    /// Canonical Blob service base URL. In emulator mode this is the Azurite
-    /// base before the required `/account/container` path components.
+    /// The Blob service base URL. For Azurite, the base before `/account/container`.
     pub fn endpoint(&self) -> &Url {
         &self.service_url
     }
@@ -965,8 +919,8 @@ impl CanonicalAzureRoot {
         self.identity_endpoint.as_deref()
     }
 
-    /// Refuse to construct another Azure client if any upstream-recognized
-    /// Azure setting changed since the process snapshot was captured.
+    /// Refuse to build another Azure client if a setting that object_store or Lance
+    /// reads changed since the capture.
     pub fn verify_environment_unchanged(&self) -> Result<()> {
         if let Some(expected) = &self.environment_snapshot {
             expected.verify_unchanged()?;
@@ -986,13 +940,11 @@ impl CanonicalAzureRoot {
         &self.admission_blob_uri
     }
 
-    /// Exact REST URL for the reserved admission Blob, including Azurite's
-    /// account path component when emulator mode is selected.
     pub fn admission_blob_url(&self) -> Result<Url> {
         self.object_url(self.admission_blob_path())
     }
 
-    /// Exact REST URL for one container-relative object key.
+    /// The REST URL of one container-relative object key.
     pub fn object_url(&self, object_path: &str) -> Result<Url> {
         let object_path = validate_relative_object_path(object_path)?;
         let mut url = self.service_url.clone();
@@ -1017,15 +969,13 @@ impl CanonicalAzureRoot {
         Ok(url)
     }
 
-    /// Complete captured options for constructing Lance's redacted
-    /// [`StorageOptionsAccessor`](https://docs.rs/lance-io/latest/lance_io/object_store/struct.StorageOptionsAccessor.html).
+    /// The captured options for Lance's
+    /// [`StorageOptionsAccessor`](https://docs.rs/lance-io/latest/lance_io/object_store/struct.StorageOptionsAccessor.html),
+    /// credentials included. Lance would otherwise fill them from its own environment
+    /// cache and could authenticate differently from the control-object client.
     ///
-    /// This narrow cross-crate seam intentionally includes credentials: if
-    /// Lance filled them from its independent environment cache, its data
-    /// client could authenticate differently from the control-object client.
-    /// Callers must pass the map directly into the accessor and must never log
-    /// or otherwise expose it. `StorageOptionsAccessor`'s own `Debug`
-    /// implementation does not render option values.
+    /// Pass the map directly into the accessor, whose `Debug` does not render option
+    /// values. Never log or otherwise expose it.
     #[doc(hidden)]
     pub fn lance_storage_options(&self) -> Result<HashMap<String, String>> {
         self.verify_environment_unchanged()?;
@@ -1036,8 +986,6 @@ impl CanonicalAzureRoot {
             .collect())
     }
 
-    /// Return the captured authentication shape for the dedicated Blob lease
-    /// wrapper without exposing general credential getters.
     #[doc(hidden)]
     pub fn admission_credential(&self) -> Result<AzureAdmissionCredential> {
         self.verify_environment_unchanged()?;
@@ -1088,153 +1036,122 @@ impl CanonicalAzureRoot {
 
 #[async_trait]
 pub trait StorageAdapter: Debug + Send + Sync {
-    /// Explicit mutation owner, when this adapter participates in settlement.
+    /// The provider selection captured for this adapter. A wrapper must
+    /// forward it so a Lance session uses the same destination and credentials.
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        None
+    }
+
+    /// The scope that accounts for this adapter's mutations, if it has one.
     fn io_scope(&self) -> Option<StorageIoScope> {
         None
     }
 
-    /// The mount this adapter reads through, which every other store of the
-    /// same root must read through as well.
+    /// The mount this adapter reads through, which every other store of the same root
+    /// must read through as well.
     fn read_through_mount(&self) -> Option<ReadThroughMount> {
         None
     }
 
     async fn read_text(&self, uri: &str) -> Result<String>;
-    /// Read a text object if it exists using one backend GET.
-    ///
-    /// Returns `Ok(None)` only when the object store reports `NotFound`.
-    /// Every other transport, permission, body-read, or UTF-8 failure remains
-    /// a loud error. Callers must use this instead of `exists()` followed by
-    /// `read_text()` when disappearance between the probe and read is a valid
-    /// concurrent outcome.
+    /// Read a text object in one GET. `None` only when the store answers `NotFound`;
+    /// every other failure is an error. Use this, not `exists` and then `read_text`,
+    /// when the object can disappear in between.
     async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>>;
-    /// Read at most `max_bytes + 1` bytes and refuse an oversized object
-    /// before materializing its full body. `None` is reserved for NotFound.
+    /// As [`Self::read_text_if_exists`], but refuses an object over `max_bytes` with
+    /// [`StorageError::ResourceLimit`] before it reads the full body.
     async fn read_text_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
     ) -> Result<Option<String>>;
-    /// Byte sibling of [`Self::read_text_if_exists_bounded`]: read a binary
-    /// object of at most `max_bytes` in one backend GET; `None` is reserved
-    /// for NotFound, and an oversized object is refused before its full body
-    /// materializes. For binary artifacts (the graph-index adjacency) where
-    /// UTF-8 decoding would be wrong, not just wasteful.
+    /// As [`Self::read_text_if_exists_bounded`], for a binary object.
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
     ) -> Result<Option<Vec<u8>>>;
+    /// Replaces atomically: a reader sees the old object or the new one, never a
+    /// partial write. A local put stages a temp file and renames it.
     async fn write_text(&self, uri: &str, contents: &str) -> Result<()>;
-    /// Byte sibling of [`Self::write_text`]: one PUT of a binary body under
-    /// the same atomic-visibility backend contract (a reader sees the old
-    /// object or the new one, never a truncated in-progress write).
+    /// As [`Self::write_text`], for a binary body.
     async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()>;
-    /// Write a text object only if no object exists at `uri`.
+    /// Create a text object only if none exists at `uri`. `false` means that another
+    /// object already existed.
     ///
-    /// Returns `Ok(true)` when this call created the object, `Ok(false)`
-    /// when another object already existed, and propagates every other
-    /// storage error. Callers use this to establish ownership before running
-    /// best-effort cleanup on partial failure.
+    /// A lost answer is re-issued unchanged, a bounded number of times, and a refusal
+    /// returns at once (see [`conditional`]). When an earlier copy of this request may
+    /// be what the key holds (after a re-issue, or on a client that retries
+    /// internally), the key is read back, and equal bytes mean this call created it. So
+    /// `contents` must identify its writer: two callers that write the same bytes can
+    /// both read `true`.
     ///
-    /// A lost answer is re-issued unchanged, a bounded number of times, and
-    /// a refusal returns at once (see [`conditional`]). When an earlier copy
-    /// of this request may be what the key holds (after a re-issue, or on a
-    /// client that retries internally), the key is read back and equal bytes
-    /// mean this call created it. `contents` must therefore identify its
-    /// writer: two callers that write the same bytes cannot tell their
-    /// creates apart, and both can read `Ok(true)`. An error after a lost
-    /// answer means the object was still absent and a copy may land.
+    /// [`StorageError::Unresolved`] means that a copy may still land.
     async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool>;
-    /// Return whether an exact object or any object recursively below this
-    /// URI exists. The prefix probe stops after its first result and
-    /// propagates every listing failure; only a successful empty listing is
-    /// absence. This also supports directory-shaped dataset roots without
-    /// relying on synthetic directory objects.
+    /// Whether an object exists at `uri` or anywhere below it, as below the root of a
+    /// Lance dataset. The listing stops at its first result. Only a successful empty
+    /// listing means absence. An empty local directory does not exist.
     async fn exists(&self, uri: &str) -> Result<bool>;
-    /// Move a file from `from_uri` to `to_uri`, replacing any existing file at
-    /// `to_uri`. Atomic on local POSIX; on S3 implemented as copy + delete
-    /// (NOT atomic — callers that depend on atomicity for crash recovery must
-    /// tolerate "both source and destination exist after a crash").
+    /// Move a file, replacing any object at `to_uri`. Atomic on a plain local
+    /// filesystem. Object stores and read-through mounts copy then delete, so a crash
+    /// can leave both objects. Read-through mounts refuse to rename base files.
     async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()>;
-    /// Remove a file. Returns Ok(()) if the file does not exist.
+    /// Idempotent: a missing file is success.
     async fn delete(&self, uri: &str) -> Result<()>;
-    /// List all files (non-recursively, files only) directly under `dir_uri`.
-    /// Returns full URIs (same scheme as `dir_uri`). The result is unordered.
-    /// Returns Ok(empty) if the directory does not exist or is empty.
-    /// Consumers must tolerate non-payload residue appearing in storage
-    /// (backend staging files are filtered by the backend, but crash residue
-    /// of any future producer may not be) — filter by suffix, never assume
-    /// every entry is yours.
+    /// The files directly under `dir_uri`, unordered, as full URIs that start with
+    /// `dir_uri` as given. A missing directory is empty. Filter by suffix: the
+    /// directory can hold files the caller did not write, such as crash residue.
     async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>>;
-    /// Stream a non-recursive directory inventory and retain only direct files
-    /// whose names end with `matching_suffix`.
-    ///
-    /// The first entry beyond any [`ListDirBounds`] member fails with typed
-    /// [`StorageError::ResourceLimit`]; the method never returns a truncated
-    /// success. Backends may retain one implementation-defined listing page,
-    /// but this adapter does not collect the complete prefix before enforcing
-    /// the bounds. Results use the same input-anchored URI shape and unordered
-    /// contract as [`StorageAdapter::list_dir`]. A missing directory is empty.
+    /// As [`Self::list_dir`], but only files whose names end with `matching_suffix`.
+    /// The first entry beyond any [`ListDirBounds`] limit fails with
+    /// [`StorageError::ResourceLimit`], never a truncated success. The backend may
+    /// still hold one listing page of its own.
     async fn list_dir_bounded(
         &self,
         dir_uri: &str,
         matching_suffix: &str,
         bounds: ListDirBounds,
     ) -> Result<Vec<String>>;
-    /// Read a text object together with its backend version token (stores
-    /// with conditional-update support: the object's ETag; local: sha256 of
-    /// the content). The token is opaque — valid only for
-    /// `write_text_if_match` against the same adapter.
+    /// Read a text object with its version token. The token is opaque, and valid only
+    /// for [`Self::write_text_if_match`] on the same adapter.
     async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)>;
-    /// Bounded existence-tolerant versioned read. The text and CAS token come
-    /// from the same GET (remote ETag, or local content hash), never a separate
-    /// HEAD/read pair. Metadata and streaming collection enforce the byte cap;
-    /// an existing empty object returns its empty text and valid token.
+    /// As [`Self::read_text_versioned`], within `max_bytes`, and `None` when no object
+    /// exists. The text and the token come from one GET, never from a HEAD and a read.
+    /// An empty object returns its empty text and a valid token.
     async fn read_text_versioned_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
     ) -> Result<Option<(String, String)>>;
-    /// Replace the object at `uri` only if its current version still matches
-    /// `expected_version` (obtained from a prior versioned read/write on this
-    /// adapter). Returns `Ok(Some(new_version))` on success and `Ok(None)`
-    /// when the precondition failed (a concurrent writer won — the CAS-lost
-    /// case callers must surface, never swallow). Stores with conditional
-    /// updates (S3, in-memory) use a true conditional put (If-Match); the
-    /// local filesystem has no such primitive (`PutMode::Update` is
-    /// unimplemented upstream), so local compares content then replaces via
-    /// an atomic staged write — the same single-machine semantics the
-    /// callers had before this trait, safe under the callers' own lock
-    /// protocol but not a cross-process barrier by itself (see the Known
-    /// Gaps entry in docs/dev/invariants.md).
+    /// Replace the object only if its version still matches `expected_version`, which
+    /// came from an earlier versioned read or write on this adapter. Returns the new
+    /// version. `None` means the precondition failed because another writer won, which
+    /// the caller must surface.
     ///
-    /// Answers are resolved as [`Self::write_text_if_absent`] resolves them:
-    /// a lost answer is re-issued unchanged, and a read-back holding
-    /// `contents` returns its version as this call's. An error after a lost
-    /// answer means the object still held `expected_version`, so a copy may
-    /// still land.
+    /// A store with conditional updates does this with an if-match. The local
+    /// filesystem has none (upstream does not implement `PutMode::Update` there), so
+    /// the adapter compares the content and then replaces the file. That is safe under
+    /// the caller's own lock and is no barrier between processes.
+    ///
+    /// The answers to an if-match are resolved as in [`Self::write_text_if_absent`]: a
+    /// lost one is re-issued unchanged, and a read-back that finds `contents` returns
+    /// its version as this call's. If the read-back still finds `expected_version`, a
+    /// copy may land later, and the write is [`StorageError::Unresolved`].
     async fn write_text_if_match(
         &self,
         uri: &str,
         contents: &str,
         expected_version: &str,
     ) -> Result<Option<String>>;
-    /// Recursively delete every object under `prefix_uri`. Returns Ok(())
-    /// when nothing exists there (idempotent). Local: `remove_dir_all`
-    /// (directories are a local-FS concept; list+delete would leave empty
-    /// directory skeletons that local existence probes report as present);
-    /// object stores: stream descendants + delete the exact root marker
-    /// (NOT atomic — callers must tolerate
-    /// partial prefixes on crash, which the cluster delete protocol does by
-    /// retry).
+    /// Delete every object under `prefix_uri` and the one at it. Idempotent. Not
+    /// atomic: a crash can leave part of the prefix, so the caller must be able to run
+    /// it again.
     async fn delete_prefix(&self, prefix_uri: &str) -> Result<()>;
 }
 
-/// Version token for local files: content identity. The local filesystem
-/// backend reports mtime-derived ETags too coarse for CAS (sub-granularity
-/// rewrites collide); sha256 is stable, cheap at these object sizes, and
-/// already the cluster ledger's CAS vocabulary.
+/// A local file's version token is the hash of its content. The backend's own ETag uses
+/// the modification time, which is too coarse for a CAS: two quick rewrites can share
+/// one.
 fn local_version_token(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(bytes);
@@ -1246,14 +1163,23 @@ pub enum StorageKind {
     Local,
     S3,
     Azure,
+    Gcs,
 }
 
-/// Concrete storage selection for control-plane authority checks.
-///
-/// Unlike [`StorageAdapter`], this handle cannot be implemented by a caller:
-/// it is minted only after this crate selects and initializes a real local,
-/// S3, or Azure backend. Authority factories accept this concrete handle so an
-/// in-memory/custom adapter cannot manufacture persisted cluster evidence.
+impl StorageKind {
+    /// The one exhaustive answer, so a new kind decides it here and every
+    /// local-versus-remote branch follows.
+    pub fn is_object_store(self) -> bool {
+        match self {
+            Self::Local => false,
+            Self::S3 | Self::Azure | Self::Gcs => true,
+        }
+    }
+}
+
+/// A real backend that this crate selected and initialized. A caller cannot implement
+/// one, unlike a [`StorageAdapter`]. The factories of control-plane authority take it,
+/// so an in-memory or custom adapter cannot manufacture persisted cluster evidence.
 #[derive(Debug, Clone)]
 pub struct StorageHandle {
     adapter: Arc<ObjectStorageAdapter>,
@@ -1271,44 +1197,49 @@ impl StorageHandle {
     }
 }
 
-/// The one storage implementation: every backend is an
-/// [`object_store::ObjectStore`], so the semantics (atomic-visibility puts,
-/// conditional creates, path-delimited listing) are upstream-maintained and
-/// identical across backends by construction. The per-backend residue is
-/// confined to [`UriCodec`] (URI ↔ object path mapping) and the
-/// `supports_conditional_update` capability flag (false only for the local
-/// filesystem, where upstream `PutMode::Update` is unimplemented).
-#[derive(Debug)]
+/// The one storage implementation, over [`object_store::ObjectStore`]. What differs
+/// between backends is confined to [`UriCodec`] and `supports_conditional_update`.
 pub struct ObjectStorageAdapter {
     store: Arc<DynObjectStore>,
+    binding: Option<Box<CapturedStorageBinding>>,
     scope: Option<StorageIoScope>,
     codec: UriCodec,
-    /// Whether the backend implements `PutMode::Update` (ETag-conditioned
-    /// put). Gates BOTH the version-token source in `read_text_versioned`
-    /// and the `write_text_if_match` strategy — the two must agree or every
-    /// CAS loses.
+    /// Whether the backend implements `PutMode::Update`. Only the local filesystem does
+    /// not. This selects both the token that `read_text_versioned` returns and how
+    /// `write_text_if_match` compares: the two must agree, or every CAS loses.
     supports_conditional_update: bool,
     #[cfg(test)]
     omit_read_etag: bool,
     #[cfg(test)]
     omit_write_etag: bool,
-    /// Set when `store` reads through a frozen directory; `codec` is then
-    /// [`UriCodec::Local`] and nothing may reach the directory tree except
-    /// through `store`.
+    /// Set when `store` reads through a frozen directory. Nothing may then reach the
+    /// directory tree except through `store`.
     read_through: Option<ReadThroughMount>,
+}
+
+impl Debug for ObjectStorageAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Provider clients can include credential details in Debug output.
+        f.debug_struct("ObjectStorageAdapter")
+            .field("codec", &self.codec)
+            .field("binding", &self.binding)
+            .field("scoped", &self.scope.is_some())
+            .field("read_through", &self.read_through.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum UriCodec {
-    /// Plain absolute/relative paths or `file://` URIs, mapped onto a
-    /// root-anchored [`LocalFileSystem`].
+    /// Plain paths or `file://` URIs, on a [`LocalFileSystem`] rooted at `/`.
     Local,
-    /// `s3://{bucket}/{key}` URIs, mapped onto a bucket-scoped store.
+    /// `s3://{bucket}/{key}`, on a store scoped to the bucket.
     S3 { bucket: String },
-    /// `az://{container}/{key}` URIs, mapped onto a container-scoped store.
+    /// `az://{container}/{key}`, on a store scoped to the container.
     Azure { container: String },
-    /// Opaque keys for the in-memory test/embedded backend; leading
-    /// slashes are stripped.
+    /// `gs://{bucket}/{key}`, on a store scoped to the bucket.
+    Gcs { bucket: String },
+    /// Opaque keys.
     Memory,
 }
 
@@ -1319,6 +1250,13 @@ struct S3Location {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct GcsLocation {
+    bucket: String,
+    key: String,
+    canonical_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct AzureLocation {
     container: String,
     key: String,
@@ -1326,9 +1264,8 @@ struct AzureLocation {
 }
 
 impl ObjectStorageAdapter {
-    /// Local-filesystem backend rooted at `/`. URIs are plain paths or
-    /// `file://` URIs; relative paths are lexically absolutized against the
-    /// current working directory.
+    /// Takes plain paths and `file://` URIs. A relative path is resolved against the
+    /// working directory.
     pub fn local() -> Self {
         Self {
             store: Arc::new(LocalFileSystem::new()),
@@ -1339,11 +1276,11 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
 
-    /// Local storage whose mutations belong to the supplied owner.
     pub fn local_scoped(scope: StorageIoScope) -> Self {
         Self::local().with_scope(scope)
     }
@@ -1354,9 +1291,8 @@ impl ObjectStorageAdapter {
         self
     }
 
-    /// Scope a remote adapter over two clients of one store: `retrying`
-    /// serves reads with bounded retries, and the single-attempt client this
-    /// adapter was built with serves its conditional and mutable writes.
+    /// The store this adapter was built with becomes the scope's single-attempt client,
+    /// so it must have been built as one ([`StorageIoScope::wrap_object_stores`]).
     fn with_scope_and_retrying(
         mut self,
         scope: StorageIoScope,
@@ -1367,61 +1303,81 @@ impl ObjectStorageAdapter {
         self
     }
 
-    /// S3 backend scoped to the bucket named in `root_uri`. Credentials and
-    /// endpoint come from the standard `AWS_*` environment variables (the
-    /// same ones Lance reads for its dataset stores).
+    /// `retrying` is present exactly when `scope` is.
+    fn remote(
+        store: Arc<DynObjectStore>,
+        retrying: Option<Arc<DynObjectStore>>,
+        codec: UriCodec,
+        scope: Option<StorageIoScope>,
+    ) -> Self {
+        let adapter = Self {
+            store,
+            scope: None,
+            codec,
+            supports_conditional_update: true,
+            #[cfg(test)]
+            omit_read_etag: false,
+            #[cfg(test)]
+            omit_write_etag: false,
+            binding: None,
+            read_through: None,
+        };
+        match (scope, retrying) {
+            (Some(scope), Some(retrying)) => adapter.with_scope_and_retrying(scope, retrying),
+            _ => adapter,
+        }
+    }
+
+    /// Credentials and the endpoint come from the standard `AWS_*` environment
+    /// variables, the same ones Lance reads for its datasets.
     pub fn s3_from_root_uri(root_uri: &str) -> Result<Self> {
         Self::s3_from_root_uri_with_scope(root_uri, None)
     }
 
-    /// Single-attempt S3 mutations accounted to the supplied owner.
     pub fn s3_from_root_uri_scoped(root_uri: &str, scope: StorageIoScope) -> Result<Self> {
         Self::s3_from_root_uri_with_scope(root_uri, Some(scope))
     }
 
     fn s3_from_root_uri_with_scope(root_uri: &str, scope: Option<StorageIoScope>) -> Result<Self> {
         let location = parse_s3_uri(root_uri)?;
-        let (store, retrying) = s3_clients(&location.bucket, root_uri, scope.is_some())?;
-
-        let adapter = Self {
-            store: Arc::new(store),
-            scope: None,
-            codec: UriCodec::S3 {
-                bucket: location.bucket,
-            },
-            supports_conditional_update: true,
-            #[cfg(test)]
-            omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
-            read_through: None,
-        };
-        Ok(match (scope, retrying) {
-            (Some(scope), Some(retrying)) => {
-                adapter.with_scope_and_retrying(scope, Arc::new(retrying))
-            }
-            _ => adapter,
-        })
+        Self::s3_from_builder(
+            s3_bucket_builder(&location.bucket),
+            location.bucket,
+            root_uri,
+            scope,
+        )
     }
 
-    /// Azure backend selected from the process-wide canonical root snapshot.
+    fn s3_from_builder(
+        builder: AmazonS3Builder,
+        bucket: String,
+        root_uri: &str,
+        scope: Option<StorageIoScope>,
+    ) -> Result<Self> {
+        let (store, retrying) = s3_clients_from(builder, root_uri, scope.is_some())?;
+        Ok(Self::remote(
+            store,
+            retrying,
+            UriCodec::S3 { bucket },
+            scope,
+        ))
+    }
+
     pub fn azure_from_root_uri(root_uri: &str) -> Result<Self> {
         let root = CanonicalAzureRoot::from_env(root_uri)?;
         Self::azure_from_root(&root)
     }
 
-    /// Azure URI convenience constructor with explicit mutation accounting.
     pub fn azure_from_root_uri_scoped(root_uri: &str, scope: StorageIoScope) -> Result<Self> {
         Self::azure_from_root_scoped(&CanonicalAzureRoot::from_env(root_uri)?, scope)
     }
 
-    /// Azure backend scoped to the canonical root's container.
     pub fn azure_from_root(root: &CanonicalAzureRoot) -> Result<Self> {
         Self::azure_from_root_with_scope(root, None)
     }
 
-    /// Account Azure mutations without changing its independent admission
-    /// boundary. Transport retries are disabled for this client.
+    /// The scope accounts for mutations. It does not replace Azure's separate admission
+    /// guard.
     pub fn azure_from_root_scoped(
         root: &CanonicalAzureRoot,
         scope: StorageIoScope,
@@ -1434,9 +1390,8 @@ impl ObjectStorageAdapter {
         scope: Option<StorageIoScope>,
     ) -> Result<Self> {
         root.verify_environment_unchanged()?;
-        // Starting from `new` is load-bearing: `from_env` would refresh live
-        // process state and could move control objects away from Lance after
-        // CanonicalAzureRoot captured the backend selection.
+        // Not `from_env`: that would read the live environment again and could move
+        // control objects away from Lance.
         let mut builder = MicrosoftAzureBuilder::new();
         for (key, value) in &root.azure_options {
             if matches!(key.as_str(), "client_max_retries" | "client_retry_timeout") {
@@ -1494,31 +1449,47 @@ impl ObjectStorageAdapter {
                 ),
             )
         })?;
-        let adapter = Self {
-            store: Arc::new(store),
-            scope: None,
-            codec: UriCodec::Azure {
+        Ok(Self::remote(
+            Arc::new(store),
+            retrying.map(|retrying| Arc::new(retrying) as Arc<DynObjectStore>),
+            UriCodec::Azure {
                 container: root.container().to_string(),
             },
-            supports_conditional_update: true,
-            #[cfg(test)]
-            omit_read_etag: false,
-            #[cfg(test)]
-            omit_write_etag: false,
-            read_through: None,
-        };
-        Ok(match (scope, retrying) {
-            (Some(scope), Some(retrying)) => {
-                adapter.with_scope_and_retrying(scope, Arc::new(retrying))
-            }
-            _ => adapter,
-        })
+            scope,
+        ))
     }
 
-    /// In-memory backend for tests and embedded experiments. Implements the
-    /// FULL contract including true conditional updates (unlike the local
-    /// filesystem), so contract tests exercise the strong-CAS path without a
-    /// bucket. State lives only as long as the adapter.
+    /// Built from the process's captured `GOOGLE_*` configuration, the same options
+    /// Lance's `gs://` datasets receive (`gcs_lance_storage_options`). Without explicit
+    /// credentials, Google's application-default chain applies: a credentials file,
+    /// then the instance metadata server.
+    pub fn gcs_from_root_uri(root_uri: &str) -> Result<Self> {
+        Self::gcs_from_root_uri_with_scope(root_uri, None)
+    }
+
+    pub fn gcs_from_root_uri_scoped(root_uri: &str, scope: StorageIoScope) -> Result<Self> {
+        Self::gcs_from_root_uri_with_scope(root_uri, Some(scope))
+    }
+
+    fn gcs_from_root_uri_with_scope(root_uri: &str, scope: Option<StorageIoScope>) -> Result<Self> {
+        let location = parse_gcs_uri(root_uri)?;
+        let environment = gcs::gcs_environment()?;
+        let (store, retrying) = remote_clients(scope.is_some(), |retry| {
+            gcs_store(&location.bucket, &environment, root_uri, retry)
+        })?;
+        Ok(Self::remote(
+            store,
+            retrying,
+            UriCodec::Gcs {
+                bucket: location.bucket,
+            },
+            scope,
+        ))
+    }
+
+    /// For tests and embedded experiments. Unlike the local filesystem it has true
+    /// conditional updates, so contract tests exercise the real CAS path without a
+    /// bucket.
     pub fn in_memory() -> Self {
         Self {
             store: Arc::new(InMemory::new()),
@@ -1529,14 +1500,13 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
 
-    /// A prepared store under DST: the in-memory backend over a frozen
-    /// directory mounted at `prefix` ([`ReadThroughStore`]), so reads of the
-    /// directory's objects fall through to it, every write stays in memory,
-    /// and conditional updates keep the memory backend's full contract.
+    /// A prepared store under DST: reads fall through to the frozen directory mounted
+    /// at `prefix`, and every write stays in memory ([`ReadThroughStore`]).
     pub fn read_through(frozen: Arc<FrozenDirectory>, prefix: ObjectPath) -> Self {
         Self {
             store: Arc::new(ReadThroughStore::new(
@@ -1551,25 +1521,22 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
 
-    /// Storage for the graph root `root_uri` read through the base `base_uri`:
-    /// an object the root does not hold is read from the base, every write
-    /// and every delete marker lands under the root, and the base is never
-    /// written. Both are root URIs of one backend: two local directories, or
-    /// two `s3://` prefixes of one endpoint (the base may be another bucket).
-    /// The root is the layer of a [`ReadThroughMount`], so a later adapter
-    /// over the same root finds the same graph, and
-    /// [`StorageAdapter::read_through_mount`] hands the mount to the other
-    /// stores of the root.
+    /// Storage for the graph root `root_uri` read through the base `base_uri`. An
+    /// object the root does not hold is read from the base. Every write and every
+    /// delete marker lands under the root, and the base is never written. A later
+    /// adapter over the same root finds the same graph.
     ///
     /// # Errors
-    /// When the two roots are not of one kind, when that kind is neither
-    /// local nor S3, when the root and the base are one directory or prefix
-    /// or one lies inside the other, when the base cannot be listed or holds
-    /// a symlink, or when the root's delete markers cannot be listed.
+    /// When the two roots are not both local directories or both `s3://` prefixes (of
+    /// one endpoint, in one bucket or two), when one is the other or lies inside it,
+    /// under one bucket name or two, when an `s3://` root or base does not name one key
+    /// (a percent escape, a query, an empty path segment), when the base cannot be
+    /// listed or holds a symlink, or when the root's delete markers cannot be listed.
     pub async fn durable_read_through(base_uri: &str, root_uri: &str) -> Result<Self> {
         Self::durable_read_through_with_scope(base_uri, root_uri, None).await
     }
@@ -1596,26 +1563,29 @@ impl ObjectStorageAdapter {
                     None => adapter,
                 })
             }
-            StorageKind::S3 => Self::s3_read_through(base_uri, root_uri, scope).await,
-            StorageKind::Azure => Err(StorageError::backend(
+            StorageKind::S3 => {
+                Self::s3_read_through(base_uri, root_uri, scope, s3_bucket_builder).await
+            }
+            StorageKind::Azure | StorageKind::Gcs => Err(StorageError::backend(
                 StorageFailureKind::Configuration,
                 format!("read-through storage needs a local or s3 clone root, got '{root_uri}'"),
             )),
         }
     }
 
-    /// The S3 instance of [`Self::durable_read_through`]: both clients from the
-    /// standard `AWS_*` environment (one endpoint by construction), the base's
-    /// index from one listing, the mount named by the clone root's bucket and prefix.
+    /// Both clients come from `bucket_builder`, so the base and the root share one
+    /// endpoint. Under a scope the open itself goes through the scope: its reads retry,
+    /// and its marker write is a single-attempt mutation.
     async fn s3_read_through(
         base_uri: &str,
         root_uri: &str,
         scope: Option<StorageIoScope>,
+        bucket_builder: impl Fn(&str) -> AmazonS3Builder,
     ) -> Result<Self> {
         let root = parse_s3_uri(root_uri)?;
         let base = parse_s3_uri(base_uri)?;
-        let root_key = ObjectPath::from(root.key.as_str());
-        let base_key = ObjectPath::from(base.key.as_str());
+        let root_key = s3_root_key(root_uri)?;
+        let base_key = s3_root_key(base_uri)?;
         if root.bucket == base.bucket && s3_prefixes_overlap(root_key.as_ref(), base_key.as_ref()) {
             return Err(StorageError::backend(
                 StorageFailureKind::Configuration,
@@ -1624,16 +1594,25 @@ impl ObjectStorageAdapter {
                 ),
             ));
         }
-        let base_store = build_s3_store(s3_bucket_builder(&base.bucket), base_uri)?;
-        let frozen = FrozenDirectory::over(Arc::new(PrefixStore::new(base_store, base_key)))
-            .await
-            .map_err(|err| storage_backend_error("read_through_open", base_uri, err))?;
-        let (layer, retrying) = s3_clients(&root.bucket, root_uri, scope.is_some())?;
-        let layer: Arc<DynObjectStore> = Arc::new(layer);
-        let mount = ReadThroughMount::open(layer.as_ref(), frozen, root_key)
-            .await
-            .map_err(|err| storage_backend_error("read_through_open", root_uri, err))?
-            .in_bucket(root.bucket.as_str());
+        let base_store = build_s3_store(bucket_builder(&base.bucket), base_uri)?;
+        let (layer, retrying) =
+            s3_clients_from(bucket_builder(&root.bucket), root_uri, scope.is_some())?;
+        let opener = match (&scope, &retrying) {
+            (Some(scope), Some(retrying)) => {
+                scope.wrap_object_stores(Arc::clone(retrying), Arc::clone(&layer))
+            }
+            _ => Arc::clone(&layer),
+        };
+        let mount = s3_clone_mount(
+            base_store,
+            base_uri,
+            base_key,
+            opener.as_ref(),
+            root_uri,
+            root_key,
+        )
+        .await?
+        .in_bucket(root.bucket.as_str());
         let adapter = Self {
             store: Arc::new(mount.store(layer)),
             scope: None,
@@ -1645,18 +1624,18 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: Some(mount.clone()),
         };
         Ok(match (scope, retrying) {
             (Some(scope), Some(retrying)) => {
-                let retrying: Arc<dyn ObjectStore> = Arc::new(mount.store(Arc::new(retrying)));
+                let retrying: Arc<dyn ObjectStore> = Arc::new(mount.store(retrying));
                 adapter.with_scope_and_retrying(scope, retrying)
             }
             _ => adapter,
         })
     }
 
-    /// The local instance of [`Self::durable_read_through`].
     async fn local_read_through(base_uri: &str, root_uri: &str) -> Result<Self> {
         let root = absolutize_lexically(local_path_from_uri(root_uri)?)?;
         let base = absolutize_lexically(local_path_from_uri(base_uri)?)?;
@@ -1692,13 +1671,13 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: Some(mount),
         })
     }
 
-    /// [`Self::durable_read_through`] whose mutations belong to the supplied
-    /// owner, the scope sitting above the mount as it sits above a plain
-    /// store of the same backend.
+    /// [`Self::durable_read_through`] under a scope, which sits above the mount as it
+    /// sits above a plain store.
     pub async fn durable_read_through_scoped(
         base_uri: &str,
         root_uri: &str,
@@ -1707,11 +1686,9 @@ impl ObjectStorageAdapter {
         Self::durable_read_through_with_scope(base_uri, root_uri, Some(scope)).await
     }
 
-    /// Shared body of the bounded existence-tolerant reads: one ranged GET of
-    /// at most `max_bytes + 1` bytes, `NotFound` mapped to `Ok(None)`, and a
-    /// `ResourceLimit` (tagged `resource`) when the object exceeds the bound.
-    /// `decode` turns the in-bounds body into the caller's value; it borrows
-    /// the fetched buffer, so neither caller copies twice.
+    /// Asks for one byte more than `max_bytes`, which shows that the object is too
+    /// large. `resource` names the limit in the error. `decode` borrows the fetched
+    /// buffer, so no caller copies it twice.
     async fn bounded_get<T>(
         &self,
         uri: &str,
@@ -1744,6 +1721,30 @@ impl ObjectStorageAdapter {
             });
         }
         decode(bytes.as_ref()).map(Some)
+    }
+
+    /// Whether a failed `head` of `uri` means that no object lives there. A directory
+    /// is never an object, but the local store answers one differently by platform:
+    /// Unix reports `NotFound`, while Windows cannot open a directory as a file and
+    /// answers "access denied" (`UnableToOpenFile`, under `Generic`).
+    fn head_found_no_object(&self, uri: &str, err: &object_store::Error) -> bool {
+        match err {
+            object_store::Error::NotFound { .. } => true,
+            object_store::Error::Generic { store, source }
+                if *store == "LocalFileSystem" && matches!(self.codec, UriCodec::Local) =>
+            {
+                let mut denied = false;
+                let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&**source);
+                while let Some(error) = cause {
+                    denied |= error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied);
+                    cause = error.source();
+                }
+                denied && LocalRoot::parse_as_written(uri).is_ok_and(|root| root.as_path().is_dir())
+            }
+            _ => false,
+        }
     }
 
     fn object_path(&self, uri: &str) -> Result<ObjectPath> {
@@ -1805,13 +1806,33 @@ impl ObjectStorageAdapter {
                     )
                 })
             }
+            UriCodec::Gcs { bucket } => {
+                let location = parse_gcs_uri(uri)?;
+                if &location.bucket != bucket {
+                    return Err(StorageError::backend(
+                        StorageFailureKind::Configuration,
+                        format!(
+                            "gcs storage bucket mismatch for '{}': expected '{}', found '{}'",
+                            uri, bucket, location.bucket
+                        ),
+                    ));
+                }
+                if location.key.is_empty() {
+                    return Err(StorageError::backend(
+                        StorageFailureKind::Configuration,
+                        format!("gcs storage path is empty for '{}'", uri),
+                    ));
+                }
+                ObjectPath::parse(&location.key).map_err(|err| {
+                    StorageError::backend(
+                        StorageFailureKind::Configuration,
+                        format!("invalid gcs object path for '{}': {}", uri, err),
+                    )
+                })
+            }
             UriCodec::Memory => {
-                // DST: accept the harness's scheme-carrying roots
-                // (shared-memory://name/key) — that scheme is namespacing
-                // only; the authority+path becomes the opaque key. Only
-                // this one scheme, and only under `dst`: default builds
-                // keep the base behavior (scheme-carrying keys error in
-                // ObjectPath::parse).
+                // The scheme is only a namespace: its authority and path become the
+                // opaque key.
                 #[cfg(feature = "dst")]
                 let key = uri.strip_prefix(SHARED_MEMORY_SCHEME_PREFIX).unwrap_or(uri);
                 #[cfg(not(feature = "dst"))]
@@ -1896,13 +1917,12 @@ impl ObjectStorageAdapter {
         }
     }
 
-    /// Map a non-already-exists `PutMode::Create` failure. The local backend
-    /// publishes create-if-absent via `std::fs::hard_link` (omnigraph#453),
-    /// so probing the destination directory distinguishes "this filesystem
-    /// cannot do create-if-absent" from a generic backend failure.
+    /// The local backend publishes a create with `std::fs::hard_link` (omnigraph#453),
+    /// so a probe of the directory tells a filesystem without hard links from any other
+    /// failure.
     fn create_if_absent_error(&self, uri: &str, err: object_store::Error) -> StorageError {
-        // A scoped refusal must not start unaccounted diagnostic writes after
-        // mutation admission has closed or become uncertain.
+        // A scoped refusal must not start diagnostic writes that the scope does not
+        // account for.
         if self.scope.is_none()
             && matches!(self.codec, UriCodec::Local)
             && let Ok(path) = local_path_from_uri(uri)
@@ -1920,12 +1940,14 @@ impl ObjectStorageAdapter {
         storage_backend_error("write_if_absent", uri, err)
     }
 
-    /// The client that carries this adapter's conditional requests. An
-    /// unscoped remote client retries internally, so its answer can follow
-    /// an earlier copy of the same request; a scope's client sends once.
+    /// An unscoped remote client retries internally, so its answer can follow an
+    /// earlier copy of the same request. A scope's client sends once.
     fn request_client(&self) -> RequestClient {
         if self.scope.is_none()
-            && matches!(self.codec, UriCodec::S3 { .. } | UriCodec::Azure { .. })
+            && matches!(
+                self.codec,
+                UriCodec::S3 { .. } | UriCodec::Azure { .. } | UriCodec::Gcs { .. }
+            )
         {
             RequestClient::Repeating
         } else {
@@ -1933,11 +1955,7 @@ impl ObjectStorageAdapter {
         }
     }
 
-    /// What one failed copy of a conditional put says; `update` is an
-    /// if-match. The local filesystem finishes a put before it answers and
-    /// publishes it last, by a link or a rename with no fsync after it
-    /// (`LocalFileSystem::new()` leaves fsync off), so its error means the
-    /// put did not apply.
+    /// What one failed copy of a conditional put says. `update` marks an if-match.
     fn conditional_answer<T>(
         &self,
         error: object_store::Error,
@@ -1945,10 +1963,9 @@ impl ObjectStorageAdapter {
     ) -> Answer<T, object_store::Error> {
         match &error {
             object_store::Error::Precondition { .. } => return Answer::Conflict(error),
-            // A create met an object. An if-match's "already exists" is S3's
-            // 409 for another conditional write to the key in flight: this
-            // copy did not apply and the version may still hold, so it is
-            // classified below and re-issued.
+            // A create met an object. For an if-match, "already exists" is S3's 409 for
+            // another conditional write to the key in flight: this copy did not apply
+            // and the version may still hold, so it is classified below and re-issued.
             object_store::Error::AlreadyExists { .. } if !update => {
                 return Answer::Conflict(error);
             }
@@ -1956,6 +1973,9 @@ impl ObjectStorageAdapter {
             object_store::Error::NotFound { .. } if update => return Answer::Conflict(error),
             _ => {}
         }
+        // The local filesystem publishes a put last, by a link or a rename, with no
+        // fsync after it (`LocalFileSystem::new()` leaves fsync off), so its error
+        // means the put did not apply.
         if self.codec == UriCodec::Local {
             return Answer::Refused(error);
         }
@@ -1965,10 +1985,9 @@ impl ObjectStorageAdapter {
         }
     }
 
-    /// Send one conditional put until an answer ends it (see
-    /// [`ConditionalRequest`]). A first conflict ends it only on a
-    /// single-attempt client; on a repeating one it may answer this call's
-    /// own earlier copy.
+    /// Send one conditional put until an answer ends it (see [`ConditionalRequest`]).
+    /// On a repeating client, a first conflict may answer this call's own earlier copy,
+    /// so it does not end the request as a conflict.
     async fn send_conditional_put(
         &self,
         op: &'static str,
@@ -2002,12 +2021,41 @@ impl ObjectStorageAdapter {
         }
     }
 
-    /// The one GET every versioned read and read-back takes: the object and
-    /// its ETag, or the store's error (`NotFound` when no object exists).
-    /// What it observes settles an earlier conditional request to the key
-    /// whose precondition no longer holds (scoped.rs), so every owner read
-    /// settles alike. An answer without an ETag shows nothing about the
-    /// version and settles nothing.
+    /// The token a conditional-update backend compares: the object generation on Google
+    /// Cloud Storage, whose `object_store` client sends `x-goog-if-generation-match`
+    /// from `UpdateVersion::version` and never from the ETag, and the ETag everywhere
+    /// else.
+    fn remote_token(&self, e_tag: Option<String>, version: Option<String>) -> Option<String> {
+        match self.codec {
+            UriCodec::Gcs { .. } => version,
+            _ => e_tag,
+        }
+    }
+
+    fn update_version(&self, token: &str) -> object_store::UpdateVersion {
+        match self.codec {
+            UriCodec::Gcs { .. } => object_store::UpdateVersion {
+                e_tag: None,
+                version: Some(token.to_string()),
+            },
+            _ => object_store::UpdateVersion {
+                e_tag: Some(token.to_string()),
+                version: None,
+            },
+        }
+    }
+
+    fn required_token(&self, action: &str, uri: &str, token: Option<String>) -> Result<String> {
+        let name = match self.codec {
+            UriCodec::Gcs { .. } => "object generation",
+            _ => "ETag",
+        };
+        required_remote_token(action, uri, token, name)
+    }
+
+    /// The one GET of every versioned read and read-back, so every owner read settles
+    /// the key alike ([`StorageIoScope::settle_superseded`]). An answer without a token
+    /// shows nothing about the version and settles nothing.
     async fn get_observed(
         &self,
         location: &ObjectPath,
@@ -2025,7 +2073,7 @@ impl ObjectStorageAdapter {
                 return Err(err);
             }
         };
-        let etag = result.meta.e_tag.clone();
+        let etag = self.remote_token(result.meta.e_tag.clone(), result.meta.version.clone());
         #[cfg(test)]
         let etag = if self.omit_read_etag { None } else { etag };
         if let Some(token) = &etag {
@@ -2034,8 +2082,7 @@ impl ObjectStorageAdapter {
         Ok((result, etag))
     }
 
-    /// Read a key back after a conditional write: its bytes and its ETag,
-    /// or `None` when no object exists.
+    /// The key's bytes and CAS token, or `None` when no object exists.
     async fn read_back(
         &self,
         uri: &str,
@@ -2053,34 +2100,24 @@ impl ObjectStorageAdapter {
         Ok(Some((bytes, etag)))
     }
 
-    /// A read observed `location` at `observed` (absent when `None`).
     fn settle_superseded(&self, location: &ObjectPath, observed: Option<&str>) {
         if let Some(scope) = &self.scope {
             scope.settle_superseded(location, observed);
         }
     }
 
-    /// A local replacement of `location` returned an error and so finished.
     fn settle_returned_local_write(&self, location: &ObjectPath) {
         if let Some(scope) = &self.scope {
             scope.settle_returned_local_write(location);
         }
     }
 
-    /// DST-only bottom-count listing: every key currently held by the
-    /// backing store, flat, no prefix filter. This reads BELOW every
-    /// harness wrapper (the store itself is the one surface a bypass
-    /// writer cannot avoid), so the DST write census can reconcile
-    /// wrapper-recorded writes against ground truth. Hidden like the
-    /// engine's dst seams; not part of the storage contract.
+    /// Every key the backing store holds, for the DST write census. It reads below
+    /// every harness wrapper, where a write that bypassed them still shows.
     ///
-    /// UNBOUNDED and unscoped by design (census roots are universe-sized;
-    /// a partial listing would hide exactly the bypass writes it exists
-    /// to find) — census use on universe-scoped roots only; on a
-    /// local-filesystem adapter it walks the store's whole root.
-    ///
-    /// # Errors
-    /// When the backing store's listing fails.
+    /// It has no bound and no prefix, because a partial listing would hide those
+    /// writes. Use it only on a root that holds one universe: on a local adapter it
+    /// walks the whole filesystem root.
     #[doc(hidden)]
     #[cfg(feature = "dst")]
     pub async fn dst_list_all_keys(&self) -> Result<Vec<String>> {
@@ -2097,11 +2134,9 @@ impl ObjectStorageAdapter {
     }
 }
 
-/// Probe whether `dir` accepts new files but refuses `hard_link(2)` — the
-/// signature of a filesystem without hard-link support. Returns the link
-/// error only in that case; setup failures and "name taken" outcomes are
-/// `None`, and callers keep their original error. Cleanup is best-effort;
-/// leftover probe files fall under `list_dir`'s foreign-residue tolerance.
+/// Probe whether `dir` takes new files but refuses `hard_link(2)`, and return the link
+/// error only then. On `None`, callers keep their original error. Cleanup is best
+/// effort: callers of `list_dir` tolerate files they did not write.
 fn hard_link_refusal_in(dir: &Path) -> Option<std::io::Error> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2109,8 +2144,8 @@ fn hard_link_refusal_in(dir: &Path) -> Option<std::io::Error> {
     let pid = std::process::id();
     let src = dir.join(format!("__hardlink_probe_{pid}_{seq}_src"));
     let dst = dir.join(format!("__hardlink_probe_{pid}_{seq}_dst"));
-    // O_EXCL creation: never follows a pre-placed entry at the predictable
-    // path (symlink attack), which instead lands in the inconclusive arm.
+    // `create_new` never follows an entry placed beforehand at this predictable path,
+    // such as a symlink.
     if std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -2120,8 +2155,8 @@ fn hard_link_refusal_in(dir: &Path) -> Option<std::io::Error> {
         return None;
     }
     let outcome = std::fs::hard_link(&src, &dst);
-    // Remove only entries this probe created: on a failed link, `dst` is
-    // either absent or a foreign pre-placed entry that must survive.
+    // Remove only what this probe created: after a failed link, `dst` is absent or
+    // someone else's.
     if outcome.is_ok() {
         let _ = std::fs::remove_file(&dst);
     }
@@ -2133,10 +2168,7 @@ fn hard_link_refusal_in(dir: &Path) -> Option<std::io::Error> {
     }
 }
 
-/// Errors that prove the destination directory cannot provide the hard-link
-/// primitive used by the local backend's atomic create-if-absent path.
-/// Everything else is inconclusive and must preserve the original backend
-/// failure rather than replacing it with a filesystem-capability diagnosis.
+/// Every other error is inconclusive and must not replace the original failure.
 fn is_hard_link_capability_refusal(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -2146,6 +2178,10 @@ fn is_hard_link_capability_refusal(error: &std::io::Error) -> bool {
 
 #[async_trait]
 impl StorageAdapter for ObjectStorageAdapter {
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        self.binding.as_deref().cloned()
+    }
+
     fn io_scope(&self) -> Option<StorageIoScope> {
         self.scope.clone()
     }
@@ -2205,11 +2241,6 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 
     async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
-        // Atomic visibility is the backend's contract: object stores via
-        // PutObject; LocalFileSystem via an internal staged-temp + rename
-        // (a reader sees the old object or the new one, never a truncated
-        // in-progress write). Callers (sidecar protocol, cluster state)
-        // assume it.
         let location = self.object_path(uri)?;
         self.store
             .put(&location, PutPayload::from(contents.as_bytes().to_vec()))
@@ -2219,7 +2250,6 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 
     async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
-        // Same atomic-visibility contract as `write_text`, binary body.
         let location = self.object_path(uri)?;
         self.store
             .put(&location, PutPayload::from(contents.to_vec()))
@@ -2229,17 +2259,8 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 
     async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
-        // PutMode::Create: atomic no-replace publish on every backend —
-        // exactly one of N concurrent claimants wins, and the winner's
-        // object is fully readable at the instant it becomes visible
-        // (LocalFileSystem stages the temp file completely, then
-        // hard_links it; pinned by
-        // `local_write_text_if_absent_is_read_visible_on_return`).
-        //
-        // Create applies at most once, so a lost answer is re-issued
-        // unchanged. A conflict after an earlier copy of this request may
-        // have been sent is read back: that copy may be what exists, or, on
-        // S3, a write still in flight that the store answered 409 over.
+        // The local store stages the whole file and then hard-links it, so the winner's
+        // object is complete when it becomes visible.
         let location = self.object_path(uri)?;
         let payload = PutPayload::from(contents.as_bytes().to_vec());
         let lost = match self
@@ -2251,26 +2272,21 @@ impl StorageAdapter for ObjectStorageAdapter {
             Resolution::Refused(error) => return Err(self.create_if_absent_error(uri, error)),
             Resolution::Unsettled { error, .. } => error,
         };
-        // Equal bytes are this call's: `contents` identifies its writer.
+        // Equal bytes are this call's: `contents` identifies its writer. No object
+        // means a copy may still land, also after a conflict: S3 answers 409 over a
+        // write still in flight.
         let read = self.read_back(uri, &location).await;
         match read.map_err(|error| error.unread_outcome("write_if_absent", uri))? {
-            // The read-back's observation settled the key (`get_observed`).
             Some((bytes, _)) => Ok(bytes == contents.as_bytes()),
             None => Err(unresolved_conditional_error("write_if_absent", uri, lost)),
         }
     }
 
     async fn exists(&self, uri: &str) -> Result<bool> {
-        // head() answers for objects; the list fallback answers for
-        // "directory-shaped" URIs (e.g. a Lance dataset root, whose
-        // `_versions/*.manifest` makes any committed dataset non-empty).
-        // Object-store semantics throughout: only objects exist —
-        // an EMPTY local directory does not (callers that probe local
-        // directories use std::fs directly).
         let location = self.object_path(uri)?;
         match self.store.head(&location).await {
             Ok(_) => Ok(true),
-            Err(object_store::Error::NotFound { .. }) => {
+            Err(err) if self.head_found_no_object(uri, &err) => {
                 let mut entries = self.store.list(Some(&location));
                 let has_prefix_entries = entries
                     .try_next()
@@ -2287,12 +2303,10 @@ impl StorageAdapter for ObjectStorageAdapter {
         let from = self.object_path(from_uri)?;
         let to = self.object_path(to_uri)?;
         if matches!(self.codec, UriCodec::Azure { .. }) {
-            // Azure Copy Blob may complete asynchronously. Control-object
-            // rename instead performs ETag-pinned bounded range GETs, a
-            // visibility-complete PUT, and then DELETE. It is still
-            // intentionally non-atomic: a crash after PUT can leave both
-            // objects, which recovery owns. Multipart blocks are provider-
-            // invisible until complete; every earlier failure aborts them.
+            // Azure Copy Blob can complete asynchronously. So read ranges pinned to one
+            // ETag, write with one PUT or a multipart upload, which is invisible until
+            // it completes, and only then delete the source. A crash after the write
+            // can leave both objects.
             let source = self
                 .store
                 .head(&from)
@@ -2381,8 +2395,6 @@ impl StorageAdapter for ObjectStorageAdapter {
                 .map_err(|err| storage_backend_error("rename_delete", from_uri, err))?;
             return Ok(());
         }
-        // LocalFileSystem overrides rename with atomic fs::rename. S3 uses
-        // copy + delete and may leave both names after a crash.
         self.store
             .rename(&from, &to)
             .await
@@ -2400,13 +2412,9 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 
     async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
-        // list_with_delimiter is non-recursive and path-delimited on every
-        // backend (no sibling-prefix bleed: listing `__recovery` cannot
-        // match `__recovery_log/...`), and returns Ok(empty) for a missing
-        // directory. Output URIs are anchored on the INPUT `dir_uri` plus
-        // the entry filename, so the strings round-trip byte-identically
-        // into read_text/delete regardless of scheme (plain path, file://,
-        // s3://).
+        // `list_with_delimiter` compares whole path segments, so listing `a` cannot
+        // match `a_log/x`. Each URI starts with the input as given, so `read_text` and
+        // `delete` accept it whatever its scheme.
         let anchor = dir_uri.trim_end_matches('/');
         let prefix = self.object_path(anchor)?;
         let listing = self
@@ -2429,11 +2437,8 @@ impl StorageAdapter for ObjectStorageAdapter {
         matching_suffix: &str,
         bounds: ListDirBounds,
     ) -> Result<Vec<String>> {
-        // `list_with_delimiter` collects every result page before returning.
-        // The recursive `list` stream lets us stop at the first over-limit
-        // entry instead. Descendants are classified as irrelevant so nested
-        // residue cannot evade the scan bounds; only direct suffix matches
-        // reach the returned inventory.
+        // `list_with_delimiter` collects every page before it returns. The recursive
+        // `list` stream can stop at the first entry over a limit.
         let anchor = dir_uri.trim_end_matches('/');
         let prefix = self.object_path(anchor)?;
         let mut listing = self.store.list(Some(&prefix));
@@ -2467,9 +2472,8 @@ impl StorageAdapter for ObjectStorageAdapter {
                 ))
             })?;
             let Some(first_part) = parts.next() else {
-                // ObjectStore::list excludes the exact prefix itself. Stay
-                // defensive if a custom backend violates that contract
-                // without charging or returning a phantom child.
+                // `ObjectStore::list` excludes the prefix itself. Skip it in case a
+                // custom backend does not.
                 continue;
             };
             let is_direct_child = parts.next().is_none();
@@ -2558,12 +2562,8 @@ impl StorageAdapter for ObjectStorageAdapter {
             .bytes()
             .await
             .map_err(|err| storage_backend_error("read", uri, err))?;
-        // The token SOURCE must agree with the write_text_if_match strategy
-        // below: conditional-update backends compare ETags server-side, so
-        // the token is the ETag; the local emulation compares content, so
-        // the token is the content hash. Mixing them makes every CAS lose.
         let version = if self.supports_conditional_update {
-            required_remote_etag("read", uri, etag)?
+            self.required_token("read", uri, etag)?
         } else {
             local_version_token(&bytes)
         };
@@ -2577,8 +2577,8 @@ impl StorageAdapter for ObjectStorageAdapter {
         max_bytes: u64,
     ) -> Result<Option<(String, String)>> {
         let location = self.object_path(uri)?;
-        // A normal GET handles empty objects (an HTTP byte range cannot), and
-        // exposes the exact generation's size/token before body collection.
+        // A plain GET, because an HTTP byte range cannot read an empty object. It also
+        // gives the size and the token of this exact version before the body is read.
         let (result, etag) = match self.get_observed(&location).await {
             Ok(observed) => observed,
             Err(object_store::Error::NotFound { .. }) => return Ok(None),
@@ -2595,7 +2595,7 @@ impl StorageAdapter for ObjectStorageAdapter {
             return Err(limit_error(expected_bytes));
         }
         let remote_token = if self.supports_conditional_update {
-            Some(required_remote_etag("bounded_read", uri, etag)?)
+            Some(self.required_token("bounded_read", uri, etag)?)
         } else {
             None
         };
@@ -2635,10 +2635,7 @@ impl StorageAdapter for ObjectStorageAdapter {
         let location = self.object_path(uri)?;
         let payload = PutPayload::from(contents.as_bytes().to_vec());
         if self.supports_conditional_update {
-            let version = object_store::UpdateVersion {
-                e_tag: Some(expected_version.to_string()),
-                version: None,
-            };
+            let version = self.update_version(expected_version);
             let lost = match self
                 .send_conditional_put(
                     "write_if_match",
@@ -2649,10 +2646,10 @@ impl StorageAdapter for ObjectStorageAdapter {
                 .await
             {
                 Resolution::Applied { value: result, .. } => {
-                    let etag = result.e_tag;
+                    let etag = self.remote_token(result.e_tag, result.version);
                     #[cfg(test)]
                     let etag = if self.omit_write_etag { None } else { etag };
-                    return Ok(Some(required_remote_etag("write_if_match", uri, etag)?));
+                    return Ok(Some(self.required_token("write_if_match", uri, etag)?));
                 }
                 Resolution::Conflict(_) => return Ok(None),
                 Resolution::Refused(error) => {
@@ -2662,21 +2659,18 @@ impl StorageAdapter for ObjectStorageAdapter {
             };
             let read = self.read_back(uri, &location).await;
             let read = read.map_err(|error| error.unread_outcome("write_if_match", uri))?;
-            // What the read-back observed settled the key unless it still
-            // shows the expected version (`get_observed`).
             let Some((bytes, etag)) = read else {
                 return Ok(None);
             };
-            let current = required_remote_etag("read back", uri, etag)
+            let current = self
+                .required_token("read back", uri, etag)
                 .map_err(|error| error.unread_outcome("write_if_match", uri))?;
             if current == expected_version {
                 return Err(unresolved_conditional_error("write_if_match", uri, lost));
             }
             return Ok((bytes == contents.as_bytes()).then_some(current));
         }
-        // Local emulation: content-compare then atomic replace. NOT a
-        // cross-process CAS (check-then-act gap) — safe under the callers'
-        // lock protocol only; tracked in docs/dev/invariants.md Known Gaps.
+        // The local emulation, safe only under the caller's lock.
         let current = match self.store.get(&location).await {
             Ok(result) => result
                 .bytes()
@@ -2694,10 +2688,9 @@ impl StorageAdapter for ObjectStorageAdapter {
         if self.codec != UriCodec::Local {
             return Err(storage_backend_error("write_if_match", uri, err));
         }
-        // A local write has finished when it returns, so the file holds its
-        // outcome and nothing of it can land later: settle the key, then read
-        // which outcome it was. Left unsettled, the key would refuse every
-        // later write for the life of the process.
+        // A local write has finished when it returns, so settle the key, then read
+        // which outcome it was. Left unsettled, the key would refuse every later write
+        // for the life of the process.
         self.settle_returned_local_write(&location);
         let read = self.read_back(uri, &location).await;
         match read.map_err(|error| error.unread_outcome("write_if_match", uri))? {
@@ -2712,10 +2705,8 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 
     async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
-        // Directories are a local-FS concept: a list+delete loop would
-        // leave empty directory skeletons that local existence probes
-        // (cluster graph_root_exists uses std Path::exists) report as
-        // still-present. remove_dir_all reclaims them in one call.
+        // A list and delete would leave empty directories, which `Path::exists` probes
+        // report as still present.
         if self.codec == UriCodec::Local && self.read_through.is_none() {
             let path = absolutize_lexically(local_path_from_uri(prefix_uri)?)?;
             let request = scoped::Request::new(
@@ -2748,8 +2739,8 @@ impl StorageAdapter for ObjectStorageAdapter {
                 .map_err(|err| storage_backend_error("delete_prefix", prefix_uri, err))?;
         }
         let mut entries = self.store.list(Some(&prefix));
-        // Consume the backend's paginated stream without retaining the full
-        // graph inventory. The caller keeps writers excluded throughout purge.
+        // Delete while the listing streams, without holding the whole inventory. The
+        // caller keeps writers excluded throughout.
         while let Some(meta) = entries
             .try_next()
             .await
@@ -2764,8 +2755,8 @@ impl StorageAdapter for ObjectStorageAdapter {
         if self.codec == UriCodec::Local && self.read_through.is_some() {
             return Ok(());
         }
-        // ObjectStore::list is segment-scoped and excludes an exact prefix
-        // object on some backends. Such a marker belongs to this root too.
+        // `ObjectStore::list` excludes an object at the exact prefix on some backends.
+        // Such a marker belongs to this root too.
         match self.store.delete(&prefix).await {
             Ok(()) | Err(object_store::Error::NotFound { .. }) => Ok(()),
             Err(err) => Err(storage_backend_error("delete_prefix", prefix_uri, err)),
@@ -2773,12 +2764,19 @@ impl StorageAdapter for ObjectStorageAdapter {
     }
 }
 
+/// Whether `uri` names a directory of the local filesystem. DST's `shared-memory://`
+/// does not: it is classified as local but served from elsewhere, so no [`LocalRoot`]
+/// reads it.
+pub fn names_local_path(uri: &str) -> bool {
+    matches!(storage_kind_for_uri(uri), Ok(StorageKind::Local))
+        && (uri.starts_with(FILE_SCHEME_PREFIX)
+            || !has_uri_scheme(uri)
+            || is_windows_drive_path(uri))
+}
+
 pub fn storage_kind_for_uri(uri: &str) -> Result<StorageKind> {
-    // `shared-memory://` is the DST harness's in-memory scheme (Lance's
-    // shared-memory provider). Classified Local: universes need Local
-    // layout/probe semantics while all IO is served by the injected
-    // adapter. Gated on `dst`, so production builds refuse the scheme
-    // like any unknown one.
+    // Local, because a DST universe needs local layout and probes while the injected
+    // adapter serves all I/O.
     #[cfg(feature = "dst")]
     if uri.starts_with(SHARED_MEMORY_SCHEME_PREFIX) {
         return Ok(StorageKind::Local);
@@ -2787,6 +2785,8 @@ pub fn storage_kind_for_uri(uri: &str) -> Result<StorageKind> {
         Ok(StorageKind::S3)
     } else if uri.starts_with(AZURE_SCHEME_PREFIX) {
         Ok(StorageKind::Azure)
+    } else if uri.starts_with(GCS_SCHEME_PREFIX) {
+        Ok(StorageKind::Gcs)
     } else if uri.starts_with(FILE_SCHEME_PREFIX)
         || !has_uri_scheme(uri)
         || is_windows_drive_path(uri)
@@ -2806,34 +2806,30 @@ pub fn storage_for_uri(uri: &str) -> Result<Arc<dyn StorageAdapter>> {
     Ok(storage_handle_for_uri(uri)?.adapter())
 }
 
-/// Select a concrete backend for control-plane authority reads and locks.
 pub fn storage_handle_for_uri(uri: &str) -> Result<StorageHandle> {
-    match storage_kind_for_uri(uri)? {
-        StorageKind::Local => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::local()),
-            kind: StorageKind::Local,
-        }),
-        StorageKind::S3 => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::s3_from_root_uri(uri)?),
-            kind: StorageKind::S3,
-        }),
-        StorageKind::Azure => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::azure_from_root_uri(uri)?),
-            kind: StorageKind::Azure,
-        }),
-    }
+    storage_handle_for_uri_with_scope(uri, None)
 }
 
-/// Select a concrete single-attempt backend belonging to one mutation owner.
 pub fn storage_handle_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result<StorageHandle> {
+    storage_handle_for_uri_with_scope(uri, Some(scope))
+}
+
+fn storage_handle_for_uri_with_scope(
+    uri: &str,
+    scope: Option<StorageIoScope>,
+) -> Result<StorageHandle> {
     let kind = storage_kind_for_uri(uri)?;
     let adapter = match kind {
-        StorageKind::Local => ObjectStorageAdapter::local_scoped(scope),
-        StorageKind::S3 => ObjectStorageAdapter::s3_from_root_uri_scoped(uri, scope)?,
-        StorageKind::Azure => ObjectStorageAdapter::azure_from_root_scoped(
+        StorageKind::Local => match scope {
+            None => ObjectStorageAdapter::local(),
+            Some(scope) => ObjectStorageAdapter::local_scoped(scope),
+        },
+        StorageKind::S3 => ObjectStorageAdapter::s3_from_root_uri_with_scope(uri, scope)?,
+        StorageKind::Azure => ObjectStorageAdapter::azure_from_root_with_scope(
             &CanonicalAzureRoot::from_env(uri)?,
             scope,
         )?,
+        StorageKind::Gcs => ObjectStorageAdapter::gcs_from_root_uri_with_scope(uri, scope)?,
     };
     Ok(StorageHandle {
         adapter: Arc::new(adapter),
@@ -2841,8 +2837,24 @@ pub fn storage_handle_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result
     })
 }
 
-/// Logged with the error class alone: paths and messages can carry
-/// bucket names and credentials-adjacent detail.
+/// [`ObjectStorageAdapter::durable_read_through_scoped`] as a handle for the control
+/// plane.
+pub async fn storage_handle_read_through_scoped(
+    base_uri: &str,
+    root_uri: &str,
+    scope: StorageIoScope,
+) -> Result<StorageHandle> {
+    let kind = storage_kind_for_uri(root_uri)?;
+    let adapter =
+        ObjectStorageAdapter::durable_read_through_scoped(base_uri, root_uri, scope).await?;
+    Ok(StorageHandle {
+        adapter: Arc::new(adapter),
+        kind,
+    })
+}
+
+/// Logs the error's class alone: paths and messages can carry bucket names and
+/// credentials-adjacent detail.
 fn log_conditional_reissue(op: &'static str, reissue: u32, error: &object_store::Error) {
     tracing::warn!(
         op,
@@ -2852,8 +2864,6 @@ fn log_conditional_reissue(op: &'static str, reissue: u32, error: &object_store:
     );
 }
 
-/// No answer settled a conditional write and the key does not show it, so
-/// a copy may still land.
 fn unresolved_conditional_error(action: &str, uri: &str, err: object_store::Error) -> StorageError {
     let kind = classify_object_store_error(&err);
     StorageError::Unresolved(StorageFailure::new(
@@ -2872,8 +2882,7 @@ fn single_attempt_retry_config() -> object_store::RetryConfig {
     }
 }
 
-/// A scoped adapter's reads retry the way Lance's own clients do: three
-/// retries within three minutes. Its writes keep the single attempt above.
+/// Three retries within three minutes, as Lance's own clients do.
 fn scoped_read_retry_config() -> object_store::RetryConfig {
     object_store::RetryConfig {
         max_retries: 3,
@@ -2883,77 +2892,60 @@ fn scoped_read_retry_config() -> object_store::RetryConfig {
 }
 
 pub fn normalize_root_uri(uri: &str) -> Result<String> {
-    // DST: Lance's `shared-memory://` scheme is opaque —
-    // normalized like other object-store URIs, never as a local path.
-    // Gated like the classification arm below, so production builds
-    // refuse the scheme at every step.
     #[cfg(feature = "dst")]
     if uri.starts_with(SHARED_MEMORY_SCHEME_PREFIX) {
         return Ok(trim_trailing_slashes(uri));
     }
     match storage_kind_for_uri(uri)? {
         StorageKind::Local => {
-            let path = local_path_from_uri(uri)?;
-            Ok(normalize_local_path(&path))
+            // Keep the spelling as written. The resolved identity of an alias is
+            // `write_queue_root_identity`'s. A relative path is validated as the root
+            // it names from this directory but stays relative, because its caller
+            // anchors it (a config directory, the working directory).
+            let root = LocalRoot::parse_as_written(uri)?;
+            if !uri.starts_with(FILE_SCHEME_PREFIX) && Path::new(uri).is_relative() {
+                return local_root::spell(Path::new(uri)).ok_or_else(|| {
+                    StorageError::backend(
+                        StorageFailureKind::Configuration,
+                        format!("local storage root '{uri}' is not valid UTF-8"),
+                    )
+                });
+            }
+            Ok(root.as_storage_str().to_owned())
         }
-        StorageKind::S3 => Ok(trim_trailing_slashes(uri)),
+        StorageKind::S3 => {
+            s3_root_key(uri)?;
+            Ok(trim_trailing_slashes(uri))
+        }
         StorageKind::Azure => Ok(parse_azure_uri(uri)?.canonical_uri),
+        StorageKind::Gcs => Ok(parse_gcs_uri(uri)?.canonical_uri),
     }
 }
 
-/// Process-local identity used to share writer queues across handles for the
-/// same graph root.
+/// One spelling for every alias of a graph root, so that all handles on it in this
+/// process share their writer queues.
 ///
-/// The storage URI remains unchanged: this identity is used only as the key in
-/// the in-process queue registry. Local paths are first made absolute
-/// lexically, then the deepest canonicalizable ancestor is resolved so aliases
-/// through symlinks converge. Any suffix that does not exist yet is appended
-/// unchanged, which makes the identity safe to compute before `init` creates
-/// the graph directory. Object-store and caller-defined URI schemes are opaque
-/// and retain their normalized spelling.
+/// A local path is resolved through its deepest existing ancestor, so symlink aliases
+/// converge. The rest is appended unchanged, so the identity is safe to compute before
+/// `init` creates the directory. Other URI schemes are opaque and keep their normalized
+/// spelling.
 #[doc(hidden)]
 pub fn write_queue_root_identity(normalized_root: &str) -> Result<String> {
-    let local_path = if normalized_root.starts_with(FILE_SCHEME_PREFIX) {
-        local_path_from_file_uri(normalized_root)?
-    } else if Path::new(normalized_root).is_absolute() {
-        PathBuf::from(normalized_root)
-    } else if has_uri_scheme(normalized_root) {
+    if !normalized_root.starts_with(FILE_SCHEME_PREFIX)
+        && !Path::new(normalized_root).is_absolute()
+        && has_uri_scheme(normalized_root)
+    {
         return Ok(normalized_root.to_string());
-    } else {
-        PathBuf::from(normalized_root)
-    };
-
-    let absolute = absolutize_lexically(local_path)?;
-    let mut ancestor = absolute.as_path();
-    let mut suffix = Vec::new();
-
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-            let mut identity = canonical;
-            for component in suffix.iter().rev() {
-                identity.push(component);
-            }
-            return Ok(normalize_local_path(&identity));
-        }
-
-        let Some(name) = ancestor.file_name() else {
-            // Filesystem roots should always canonicalize. Falling back to the
-            // lexical absolute path preserves queue availability on unusual
-            // platforms/filesystems without changing the storage root.
-            return Ok(normalize_local_path(&absolute));
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = ancestor.parent() else {
-            return Ok(normalize_local_path(&absolute));
-        };
-        ancestor = parent;
     }
+    Ok(LocalRoot::parse(normalized_root)?
+        .as_storage_str()
+        .to_owned())
 }
 
 pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
     let relative_path = relative_path.trim_start_matches('/');
     match storage_kind_for_uri(root_uri) {
-        Ok(StorageKind::S3 | StorageKind::Azure) => {
+        Ok(kind) if kind.is_object_store() => {
             let root = trim_trailing_slashes(root_uri);
             if root.is_empty() {
                 relative_path.to_string()
@@ -2961,21 +2953,18 @@ pub fn join_uri(root_uri: &str, relative_path: &str) -> String {
                 format!("{}/{}", root, relative_path)
             }
         }
-        Ok(StorageKind::Local) => {
-            let root = if root_uri.starts_with(FILE_SCHEME_PREFIX) {
-                local_path_from_file_uri(root_uri)
-                    .map(|path| normalize_local_path(&path))
-                    .unwrap_or_else(|_| trim_trailing_slashes(root_uri))
-            } else {
-                normalize_local_path(Path::new(root_uri))
-            };
-            let joined = Path::new(&root).join(relative_path);
-            normalize_local_path(&joined)
+        Ok(_) if !names_local_path(root_uri) => {
+            format!("{}/{}", trim_trailing_slashes(root_uri), relative_path)
         }
+        Ok(_) => LocalRoot::parse_as_written(root_uri)
+            .and_then(|root| root.join(relative_path))
+            .map(|joined| joined.as_storage_str().to_owned())
+            // `normalize_root_uri` refuses such a root first. Here it keeps its text,
+            // so the caller's own open fails loudly on it.
+            .unwrap_or_else(|_| format!("{}/{}", trim_trailing_slashes(root_uri), relative_path)),
         Err(_) => {
-            // Joining is intentionally infallible for legacy internal callers,
-            // but an unknown URI is never reinterpreted as a filesystem path.
-            // Backend selection/normalization remains the fail-closed gate.
+            // Joining cannot fail, so an unknown URI is joined as text, never read as a
+            // filesystem path. Backend selection is what refuses it.
             let root = trim_trailing_slashes(root_uri);
             format!("{root}/{relative_path}")
         }
@@ -3009,8 +2998,8 @@ fn is_windows_drive_path(value: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-/// `path` with its longest existing ancestor resolved through symlinks, so
-/// two spellings of one directory compare equal.
+/// `path` with its longest existing ancestor resolved through symlinks, so two
+/// spellings of one directory compare equal.
 fn resolve_existing(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut existing = path;
@@ -3029,11 +3018,9 @@ fn resolve_existing(path: &Path) -> PathBuf {
     }
 }
 
-/// Lexically absolutize a local path: join relative paths onto the current
-/// working directory and fold `.` / `..` components, without touching the
-/// filesystem. Required because `object_store::path::Path` rejects
-/// relative and dot segments, while callers (the CLI in particular) pass
-/// paths like `./graph.omni` verbatim.
+/// Join a relative path onto the working directory and fold `.` and `..`, without
+/// touching the filesystem. `object_store::path::Path` rejects both, and the CLI passes
+/// paths such as `./graph.omni` as given.
 #[doc(hidden)]
 pub fn absolutize_lexically(path: PathBuf) -> Result<PathBuf> {
     let joined = if path.is_absolute() {
@@ -3064,23 +3051,9 @@ pub fn absolutize_lexically(path: PathBuf) -> Result<PathBuf> {
 }
 
 fn local_path_from_file_uri(uri: &str) -> Result<PathBuf> {
-    let url = Url::parse(uri).map_err(|err| {
-        StorageError::backend(
-            StorageFailureKind::Configuration,
-            format!("invalid file uri '{}': {}", uri, err),
-        )
-    })?;
-    url.to_file_path().map_err(|_| {
-        StorageError::backend(
-            StorageFailureKind::Configuration,
-            format!("invalid file uri '{}'", uri),
-        )
-    })
+    Ok(LocalRoot::parse_as_written(uri)?.as_path().to_path_buf())
 }
 
-/// An S3 client builder for `bucket` from the standard `AWS_*` environment:
-/// the endpoint override, plain HTTP where the endpoint or `AWS_ALLOW_HTTP`
-/// asks for it, and path-style requests under `AWS_S3_FORCE_PATH_STYLE`.
 fn s3_bucket_builder(bucket: &str) -> AmazonS3Builder {
     let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
     if let Some(endpoint) = env::var("AWS_ENDPOINT_URL_S3")
@@ -3098,50 +3071,158 @@ fn s3_bucket_builder(bucket: &str) -> AmazonS3Builder {
     builder
 }
 
-fn build_s3_store(builder: AmazonS3Builder, root_uri: &str) -> Result<object_store::aws::AmazonS3> {
-    builder.build().map_err(|err| {
-        let kind = classify_object_store_error(&err);
-        StorageError::backend(
-            kind,
+/// For a test that reads a bucket beside the adapter under test.
+#[cfg(any(test, feature = "test-util"))]
+fn s3_store(
+    bucket: &str,
+    root_uri: &str,
+    configure: impl FnOnce(AmazonS3Builder) -> AmazonS3Builder,
+) -> Result<Arc<DynObjectStore>> {
+    build_s3_store(configure(s3_bucket_builder(bucket)), root_uri)
+}
+
+/// In a test or a DST build, a simulated bucket that answers to `builder`'s bucket name
+/// is the client, and nothing is built.
+fn build_s3_store(builder: AmazonS3Builder, root_uri: &str) -> Result<Arc<DynObjectStore>> {
+    #[cfg(any(test, feature = "dst"))]
+    if let Some(simulated) = builder
+        .get_config_value(&object_store::aws::AmazonS3ConfigKey::Bucket)
+        .and_then(|bucket| simulated_bucket::bucket(simulated_bucket::Provider::S3, &bucket))
+    {
+        return Ok(simulated);
+    }
+    match builder.build() {
+        Ok(store) => Ok(Arc::new(store)),
+        Err(err) => Err(StorageError::backend(
+            classify_object_store_error(&err),
             format!("failed to initialize s3 storage for '{root_uri}': {err}"),
+        )),
+    }
+}
+
+/// Every key in `bucket` under the literal key prefix `prefix`, sorted. The keys are as
+/// stored, so a test sees what each route wrote, whichever spelling it used.
+#[cfg(any(test, feature = "test-util"))]
+pub async fn s3_bucket_keys(bucket: &str, prefix: &str) -> Result<Vec<String>> {
+    let uri = format!("s3://{bucket}/{prefix}");
+    let store = s3_store(bucket, &uri, |builder| builder)?;
+    let prefix = ObjectPath::parse(prefix).map_err(|err| {
+        StorageError::backend(
+            StorageFailureKind::Configuration,
+            format!("invalid s3 key prefix '{prefix}': {err}"),
+        )
+    })?;
+    let mut keys = store
+        .list(Some(&prefix))
+        .map_ok(|meta| meta.location.to_string())
+        .try_collect::<Vec<_>>()
+        .await
+        .map_err(|err| storage_backend_error("list", &uri, err))?;
+    keys.sort();
+    Ok(keys)
+}
+
+/// [`remote_clients`] for an `s3://` root. A scoped root replaces whatever retry
+/// `builder` carries; an unscoped one keeps it.
+fn s3_clients_from(
+    builder: AmazonS3Builder,
+    root_uri: &str,
+    scoped: bool,
+) -> Result<(Arc<DynObjectStore>, Option<Arc<DynObjectStore>>)> {
+    remote_clients(scoped, |retry| {
+        let builder = builder.clone();
+        build_s3_store(
+            match retry {
+                Some(retry) => builder.with_retry(retry),
+                None => builder,
+            },
+            root_uri,
         )
     })
 }
 
-/// The clients of one `s3://` root: the store its reads and writes go to and,
-/// when `scoped`, a second client with bounded retries for its reads, the
-/// first then single-attempt (`ObjectStorageAdapter::with_scope_and_retrying`).
-fn s3_clients(
-    bucket: &str,
-    root_uri: &str,
+/// The clients of one remote root, each from `build` with the retry policy it is given.
+/// A scoped root gets a single-attempt store and a second client that retries its
+/// reads. An unscoped root gets one client and no policy.
+fn remote_clients(
     scoped: bool,
-) -> Result<(
-    object_store::aws::AmazonS3,
-    Option<object_store::aws::AmazonS3>,
-)> {
-    let mut builder = s3_bucket_builder(bucket);
-    let retrying = match scoped {
-        true => Some(build_s3_store(
-            builder.clone().with_retry(scoped_read_retry_config()),
-            root_uri,
-        )?),
-        false => None,
-    };
-    if scoped {
-        builder = builder.with_retry(single_attempt_retry_config());
+    build: impl Fn(Option<object_store::RetryConfig>) -> Result<Arc<DynObjectStore>>,
+) -> Result<(Arc<DynObjectStore>, Option<Arc<DynObjectStore>>)> {
+    if !scoped {
+        return Ok((build(None)?, None));
     }
-    Ok((build_s3_store(builder, root_uri)?, retrying))
+    let retrying = build(Some(scoped_read_retry_config()))?;
+    let single = build(Some(single_attempt_retry_config()))?;
+    Ok((single, Some(retrying)))
 }
 
-/// Whether two canonical key prefixes of one bucket (object-store paths: no
-/// empty or trailing segment) name one set of objects or one lies inside the
-/// other; the empty prefix is the bucket itself.
+/// Whether one of two canonical key prefixes (no empty or trailing segment) equals or
+/// contains the other. The empty prefix is the whole bucket.
 fn s3_prefixes_overlap(a: &str, b: &str) -> bool {
     a == b
         || a.is_empty()
         || b.is_empty()
         || a.starts_with(&format!("{b}/"))
         || b.starts_with(&format!("{a}/"))
+}
+
+/// The key of the `s3://` root `uri`, which is also the prefix of every child's key. A
+/// root whose children would not lie under its own key (a query, a fragment) is
+/// refused.
+fn s3_root_key(uri: &str) -> Result<ObjectPath> {
+    let root = trim_trailing_slashes(uri);
+    let key = ObjectPath::parse(s3_object_key(&root)?)
+        .map_err(|_| s3_key_refusal(uri, S3KeyRefusal::NoKey))?;
+    let child = ObjectPath::parse(s3_object_key(&format!("{root}/child"))?)
+        .map_err(|_| s3_key_refusal(uri, S3KeyRefusal::NoKey))?;
+    if child != key.clone().join("child") {
+        return Err(s3_key_refusal(uri, S3KeyRefusal::NoKey));
+    }
+    Ok(key)
+}
+
+/// Two bucket names can address one bucket, so overlapping keys are checked here: the
+/// root's client is asked for one of the base's objects. Finding it refuses the open,
+/// and so does a base with no object to ask for.
+async fn s3_clone_mount(
+    base_store: Arc<DynObjectStore>,
+    base_uri: &str,
+    base_key: ObjectPath,
+    layer: &DynObjectStore,
+    root_uri: &str,
+    root_key: ObjectPath,
+) -> Result<ReadThroughMount> {
+    let frozen = FrozenDirectory::over(Arc::new(PrefixStore::new(base_store, base_key.clone())))
+        .await
+        .map_err(|err| storage_backend_error("read_through_open", base_uri, err))?;
+    if s3_prefixes_overlap(root_key.as_ref(), base_key.as_ref()) {
+        let shown = frozen.shown_by(layer, &base_key).await.map_err(|err| {
+            StorageError::backend(
+                classify_object_store_error(&err),
+                format!(
+                    "read-through storage could not tell whether '{root_uri}' and '{base_uri}' share a bucket: {err}"
+                ),
+            )
+        })?;
+        let refusal = match shown {
+            Some(false) => None,
+            Some(true) => Some(format!(
+                "read-through storage needs a clone root and a base that do not contain each other, got '{root_uri}' and '{base_uri}': the root's bucket returns the base's object at the base's key, so the two bucket names address one bucket or the root's bucket holds a copy of the base; use a root key outside the base's key"
+            )),
+            None => Some(format!(
+                "read-through storage could not tell whether '{root_uri}' and '{base_uri}' share a bucket: the base holds no object"
+            )),
+        };
+        if let Some(message) = refusal {
+            return Err(StorageError::backend(
+                StorageFailureKind::Configuration,
+                message,
+            ));
+        }
+    }
+    ReadThroughMount::open(layer, frozen, root_key)
+        .await
+        .map_err(|err| storage_backend_error("read_through_open", root_uri, err))
 }
 
 fn parse_s3_uri(uri: &str) -> Result<S3Location> {
@@ -3165,8 +3246,297 @@ fn parse_s3_uri(uri: &str) -> Result<S3Location> {
     })?;
     Ok(S3Location {
         bucket: bucket.to_string(),
-        key: url.path().trim_start_matches('/').to_string(),
+        key: s3_object_key(uri)?,
     })
+}
+
+fn gcs_store(
+    bucket: &str,
+    environment: &gcs::GcsEnvironment,
+    root_uri: &str,
+    retry: Option<object_store::RetryConfig>,
+) -> Result<Arc<DynObjectStore>> {
+    #[cfg(any(test, feature = "dst"))]
+    if let Some(simulated) = simulated_bucket::bucket(simulated_bucket::Provider::Gcs, bucket) {
+        return Ok(simulated);
+    }
+    let builder = gcs::gcs_bucket_builder(bucket, environment);
+    let builder = match retry {
+        Some(retry) => builder.with_retry(retry),
+        None => builder,
+    };
+    match builder.build() {
+        Ok(store) => Ok(Arc::new(store)),
+        Err(err) => Err(StorageError::backend(
+            classify_object_store_error(&err),
+            format!(
+                "failed to initialize gcs storage for '{}': {err}",
+                redacted_storage_uri(root_uri)
+            ),
+        )),
+    }
+}
+
+fn gcs_configuration_error(message: impl Into<String>) -> StorageError {
+    StorageError::backend(StorageFailureKind::Configuration, message)
+}
+
+/// Parse `gs://<bucket>[/<object-prefix>]` strictly. A spelling that another one would
+/// alias is refused rather than normalized, so one root has one canonical URI.
+fn parse_gcs_uri(uri: &str) -> Result<GcsLocation> {
+    let diagnostic_uri = redacted_storage_uri(uri);
+    let remainder = uri.strip_prefix(GCS_SCHEME_PREFIX).ok_or_else(|| {
+        gcs_configuration_error(format!(
+            "unsupported gcs uri '{diagnostic_uri}': expected gs://<bucket>[/<prefix>]"
+        ))
+    })?;
+    let (bucket, key) = remainder.split_once('/').unwrap_or((remainder, ""));
+    if bucket.is_empty() {
+        return Err(gcs_configuration_error(format!(
+            "missing gcs bucket in '{diagnostic_uri}'"
+        )));
+    }
+    validate_gcs_bucket_name(bucket, &diagnostic_uri)?;
+    if key.contains(['?', '#', '%', '\\']) || key.chars().any(char::is_control) {
+        return Err(gcs_configuration_error(format!(
+            "invalid gcs object path in '{diagnostic_uri}': queries, fragments, percent \
+             escapes, backslashes and control characters are not accepted"
+        )));
+    }
+    let key = key.trim_end_matches('/');
+    if !key.is_empty()
+        && key
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(gcs_configuration_error(format!(
+            "invalid gcs object path in '{diagnostic_uri}': empty or dot segments are not accepted"
+        )));
+    }
+    let canonical_uri = if key.is_empty() {
+        format!("{GCS_SCHEME_PREFIX}{bucket}")
+    } else {
+        format!("{GCS_SCHEME_PREFIX}{bucket}/{key}")
+    };
+    Ok(GcsLocation {
+        bucket: bucket.to_string(),
+        key: key.to_string(),
+        canonical_uri,
+    })
+}
+
+/// Google's bucket naming rules
+/// (<https://cloud.google.com/storage/docs/buckets#naming>), checked here so that
+/// userinfo, a port or a malformed name cannot reach a request.
+fn validate_gcs_bucket_name(bucket: &str, diagnostic_uri: &str) -> Result<()> {
+    let invalid = || {
+        gcs_configuration_error(format!(
+            "invalid gcs bucket name in '{diagnostic_uri}': expected 3-63 lowercase letters, \
+             digits, '-', '_' or '.', starting and ending with a letter or digit"
+        ))
+    };
+    let dotted = bucket.contains('.');
+    let max_len = if dotted { 222 } else { 63 };
+    if bucket.len() < 3 || bucket.len() > max_len {
+        return Err(invalid());
+    }
+    let alnum = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if !bucket
+        .chars()
+        .all(|c| alnum(c) || matches!(c, '-' | '_' | '.'))
+        || !bucket.starts_with(alnum)
+        || !bucket.ends_with(alnum)
+    {
+        return Err(invalid());
+    }
+    if dotted
+        && bucket
+            .split('.')
+            .any(|component| component.is_empty() || component.len() > 63)
+    {
+        return Err(invalid());
+    }
+    if bucket.starts_with("goog")
+        || bucket.contains("google")
+        || bucket.parse::<std::net::Ipv4Addr>().is_ok()
+    {
+        return Err(gcs_configuration_error(format!(
+            "invalid gcs bucket name in '{diagnostic_uri}': Google reserves names that \
+             begin with 'goog', contain 'google' or form an IP address"
+        )));
+    }
+    Ok(())
+}
+
+/// The object key the `s3://` URI `uri` names. Every Omnigraph route derives its S3
+/// keys here.
+///
+/// The adapter uses the URL path as written, and Lance the percent-decoded path
+/// (`lance-io`'s `extract_path`, which Omnigraph does not route). A URI on which the
+/// two differ, at it or below it, is refused, so a root never splits its objects across
+/// two prefixes. They differ on a character a URL escapes (a space, a non-ASCII letter,
+/// a brace), an escape Lance decodes (`%41`) and a trailing space. A query or a
+/// fragment is refused too.
+///
+/// A URI must also be the one spelling of its key, `s3://<bucket>/<key>` (trailing
+/// slashes aside), so two spellings of one key are never two identities. An escaped dot
+/// segment (`%2e%2e`) is such a respelling: the URL parser resolves it before either
+/// key is derived.
+#[doc(hidden)]
+pub fn s3_object_key(uri: &str) -> Result<String> {
+    s3_one_key(uri, true)
+}
+
+/// `suggest` says whether the refusal of a respelling may name a replacement. The
+/// replacement is itself checked by this function, with `suggest` off.
+fn s3_one_key(uri: &str, suggest: bool) -> Result<String> {
+    let trimmed = trim_trailing_slashes(uri);
+    let (written, lance) = s3_key_pair(uri, &trimmed, false)?;
+    // An object below a root is named by appending to the root's URI, and the URL
+    // parser strips a trailing space or control character only at the end of the
+    // string. `s3://bucket/graph ` names `graph`, but below it `graph%20/x` (the
+    // adapter) and `graph /x` (Lance). So the keys of a child are compared as well.
+    let child = format!("{trimmed}/child");
+    let (_, below) = s3_key_pair(uri, &child, true)?;
+    // The URL parser resolves dot segments, drops tabs and newlines, and ignores user
+    // information and a port, so each of those spells a key that a shorter URI names
+    // too.
+    let bucket = Url::parse(&trimmed)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .unwrap_or_default();
+    let canonical = if lance.as_ref().is_empty() {
+        format!("s3://{bucket}")
+    } else {
+        format!("s3://{bucket}/{}", lance.as_ref())
+    };
+    if trimmed != canonical {
+        // Name a replacement only when it is one key in one spelling and names the same
+        // keys as this URI, at the root and below it.
+        let same_keys = suggest
+            && below == lance.clone().join("child")
+            && s3_one_key(&canonical, false).ok().as_deref() == Some(lance.as_ref())
+            && s3_one_key(&format!("{canonical}/child"), false)
+                .ok()
+                .as_deref()
+                == Some(below.as_ref());
+        return Err(s3_key_refusal(
+            uri,
+            S3KeyRefusal::Respelled {
+                canonical: same_keys.then_some(canonical.as_str()),
+            },
+        ));
+    }
+    Ok(written)
+}
+
+/// The adapter's key and Lance's for `address`, which is the URI `uri` or, when
+/// `below`, a child of it. Refused unless both exist and are one key.
+fn s3_key_pair(uri: &str, address: &str, below: bool) -> Result<(String, ObjectPath)> {
+    let url = Url::parse(address).map_err(|err| {
+        StorageError::backend(
+            StorageFailureKind::Configuration,
+            format!("invalid s3 uri '{}': {err}", redacted_storage_uri(uri)),
+        )
+    })?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(s3_key_refusal(uri, S3KeyRefusal::NoKey));
+    }
+    let written = s3_key_as_written(address, &url);
+    let lance = ObjectPath::from_url_path(url.path())
+        .map_err(|_| s3_key_refusal(uri, S3KeyRefusal::NoKey))?;
+    if ObjectPath::parse(&written).ok().as_ref() != Some(&lance) {
+        return Err(s3_key_refusal(
+            uri,
+            S3KeyRefusal::TwoKeys {
+                adapter: &written,
+                lance: lance.as_ref(),
+                below,
+            },
+        ));
+    }
+    Ok((written, lance))
+}
+
+enum S3KeyRefusal<'a> {
+    /// No spelling names its objects, at the URI or below it.
+    NoKey,
+    /// Two keys for the URI itself or, when `below`, for an object below it.
+    TwoKeys {
+        adapter: &'a str,
+        lance: &'a str,
+        below: bool,
+    },
+    /// `canonical` is the one spelling, when it names the same keys at the root and
+    /// below it.
+    Respelled { canonical: Option<&'a str> },
+}
+
+fn s3_key_refusal(uri: &str, refusal: S3KeyRefusal<'_>) -> StorageError {
+    // The refusal is about the spelling, so show the URI as written, with a tab or a
+    // newline made visible. One with credentials, a query or a fragment is redacted
+    // instead.
+    let secret = Url::parse(uri).map_or(true, |url| {
+        !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+    });
+    let uri = if secret {
+        redacted_storage_uri(uri)
+    } else {
+        uri.escape_debug().to_string()
+    };
+    let why = match refusal {
+        S3KeyRefusal::NoKey => "a query, a fragment, an empty path segment or an escape that decodes to no text, at it or below it, names no key, so no spelling names its objects; use a prefix of plain characters".to_string(),
+        S3KeyRefusal::TwoKeys {
+            adapter,
+            lance,
+            below,
+        } => format!(
+            "Omnigraph would store {} under the key '{adapter}' and Lance under '{lance}'; a character a URL escapes (a space, a non-ASCII letter, a brace, a quote), an escape Lance decodes (`%41`, `%20`, `%2F`) or a space at the end of the path has two spellings, so use a path without them",
+            if below { "an object below it" } else { "its objects" }
+        ),
+        S3KeyRefusal::Respelled {
+            canonical: Some(canonical),
+        } => format!(
+            "it is another spelling of '{canonical}' (a dot segment, a port, user information, or a tab or newline the URL parser drops), and one key has one spelling; use that one"
+        ),
+        S3KeyRefusal::Respelled { canonical: None } => "the URL parser rewrites it (a dot segment, a port, user information, or a tab or newline it drops), and no one spelling names the same objects at it and below it; use a prefix of plain characters".to_string(),
+    };
+    StorageError::backend(
+        StorageFailureKind::Configuration,
+        format!("an s3 path must name one object key, got '{uri}': {why}"),
+    )
+}
+
+/// The URL path as `url` spelled it through 2.5.8, which the store takes literally.
+/// From 2.5.9 a `^` is written `%5E`; here it stays a caret, so no `url` release moves
+/// an object.
+fn s3_key_as_written(uri: &str, url: &Url) -> String {
+    let path = url.path().trim_start_matches('/');
+    let tilde_for_caret = uri
+        .contains('^')
+        .then(|| Url::parse(&uri.replace('^', "~")).ok())
+        .flatten();
+    let Some(tilde_for_caret) = tilde_for_caret else {
+        return path.to_string();
+    };
+    let mut twin = tilde_for_caret.path().trim_start_matches('/');
+    let mut rest = path;
+    let mut key = String::with_capacity(path.len());
+    while let Some(character) = rest.chars().next() {
+        if twin.starts_with('~') && !rest.starts_with('~') {
+            key.push('^');
+            rest = rest.strip_prefix("%5E").unwrap_or(&rest[1..]);
+            twin = &twin[1..];
+        } else {
+            key.push(character);
+            rest = &rest[character.len_utf8()..];
+            twin = twin.get(character.len_utf8()..).unwrap_or_default();
+        }
+    }
+    key
 }
 
 fn storage_backend_error(action: &str, uri: &str, err: object_store::Error) -> StorageError {
@@ -3244,9 +3614,8 @@ fn parse_azure_uri(uri: &str) -> Result<AzureLocation> {
     let container = url.host_str().ok_or_else(|| {
         azure_configuration_error(format!("missing Azure container in '{}'", diagnostic_uri))
     })?;
-    // URL parsing normalizes hosts. Requiring the raw authority to equal the
-    // validated container rejects account-qualified, case, IDNA, and escaped
-    // aliases instead of giving one container multiple accepted spellings.
+    // The URL parser normalizes hosts. Comparing with the raw authority refuses
+    // account-qualified, upper-case, IDNA and escaped aliases of one container.
     if raw_authority != container {
         return Err(azure_configuration_error(format!(
             "Azure container authority is not canonical in '{}'",
@@ -3459,13 +3828,12 @@ fn capture_azure_environment_values(
             "AZURITE_BLOB_STORAGE_URL"
                 | "IDENTITY_ENDPOINT"
                 | "IDENTITY_HEADER"
-                // Azure Container Apps may inject this deprecated alias
-                // alongside IDENTITY_ENDPOINT. Capture it so normalization
-                // can prove both clients received one identical endpoint.
+                // Azure Container Apps may inject this deprecated alias beside
+                // IDENTITY_ENDPOINT. Captured so that normalization can prove the two
+                // agree.
                 | "MSI_ENDPOINT"
-                // Lance reads these outside AzureConfigKey. Capture them so
-                // later client construction can detect drift and mirror the
-                // effective HTTP allowance in the control adapter.
+                // Lance reads these outside `AzureConfigKey`. Captured to detect drift
+                // and to mirror the effective HTTP allowance in the control adapter.
                 | "AZURE_STORAGE_ALLOW_HTTP"
                 | "AZURE_STORAGE_USE_HTTP"
                 | "AWS_ALLOW_HTTP"
@@ -3476,17 +3844,17 @@ fn capture_azure_environment_values(
         if direct || (key.starts_with("AZURE_") && recognized) {
             values.insert(key, value);
         } else if recognized {
-            // Lance accepts generic aliases such as TOKEN and ENDPOINT while
-            // object_store::MicrosoftAzureBuilder::from_env deliberately does
-            // not. Refuse them instead of letting unrelated process variables
-            // become Azure credentials or silently split the two clients.
+            // Lance accepts generic aliases such as TOKEN and ENDPOINT, while
+            // `MicrosoftAzureBuilder::from_env` does not. Refuse them, or an unrelated
+            // process variable could become an Azure credential or split the two
+            // clients.
             unsupported_aliases.push(key);
         }
     }
     if values.contains_key("MSI_ENDPOINT") && !values.contains_key("IDENTITY_ENDPOINT") {
-        // object_store's Azure builder reads IDENTITY_ENDPOINT directly while
-        // Lance also recognizes MSI_ENDPOINT. Accept the legacy alias only as
-        // a matching platform duplicate, never as an independent selector.
+        // object_store's builder reads IDENTITY_ENDPOINT, while Lance also recognizes
+        // MSI_ENDPOINT. So the alias is accepted only as a matching duplicate, never
+        // alone.
         unsupported_aliases.push("MSI_ENDPOINT".to_string());
     }
     if !unsupported_aliases.is_empty() {
@@ -3533,7 +3901,7 @@ fn normalize_azure_environment(
 
 fn lance_allow_http_override(values: &BTreeMap<String, String>) -> Result<Option<bool>> {
     let mut effective = None;
-    // This is Lance StorageOptions::new's load order. Later values win.
+    // The load order of Lance's `StorageOptions::new`. Later values win.
     for key in [
         "AZURE_STORAGE_ALLOW_HTTP",
         "AZURE_STORAGE_USE_HTTP",
@@ -3616,22 +3984,24 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn required_remote_etag(action: &str, uri: &str, etag: Option<String>) -> Result<String> {
-    etag.filter(|etag| !etag.is_empty()).ok_or_else(|| {
+    required_remote_token(action, uri, etag, "ETag")
+}
+
+/// A content hash is never substituted for a token the backend did not return.
+fn required_remote_token(
+    action: &str,
+    uri: &str,
+    token: Option<String>,
+    name: &str,
+) -> Result<String> {
+    token.filter(|token| !token.is_empty()).ok_or_else(|| {
         StorageError::backend(
             StorageFailureKind::Permanent,
             format!(
-                "storage {action} failed for '{uri}': remote backend omitted the required ETag"
+                "storage {action} failed for '{uri}': remote backend omitted the required {name}"
             ),
         )
     })
-}
-
-fn normalize_local_path(path: &Path) -> String {
-    let raw = path.as_os_str().to_string_lossy();
-    if raw == "/" {
-        return raw.to_string();
-    }
-    trim_trailing_slashes(&raw)
 }
 
 fn trim_trailing_slashes(value: &str) -> String {
@@ -3790,6 +4160,257 @@ mod tests {
             served
         });
         (endpoint, server)
+    }
+
+    /// The method a scripted server expects, and the raw response it writes back.
+    /// `None` never answers and holds the connection until the client gives up.
+    pub(crate) type Exchange = (&'static str, Option<Vec<u8>>);
+
+    /// Serves `exchanges` in order, one connection each, and returns how many requests
+    /// it received.
+    pub(crate) fn spawn_scripted_server(
+        exchanges: Vec<Exchange>,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::time::{Duration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind local scripted server");
+        listener
+            .set_nonblocking(true)
+            .expect("configure local scripted server");
+        let endpoint = format!(
+            "http://{}",
+            listener.local_addr().expect("local server address")
+        );
+        let server = tokio::task::spawn_blocking(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut served = 0;
+            for (method, response) in exchanges {
+                let (mut stream, _) = loop {
+                    match listener.accept() {
+                        Ok(connection) => break connection,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            if Instant::now() >= deadline {
+                                return served;
+                            }
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        Err(error) => panic!("scripted server accept failed: {error}"),
+                    }
+                };
+                stream
+                    .set_nonblocking(false)
+                    .expect("configure blocking scripted connection");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .expect("configure scripted server read timeout");
+                let mut request = [0_u8; 16 * 1024];
+                let mut request_len = 0;
+                while !request[..request_len]
+                    .windows(4)
+                    .any(|window| window == b"\r\n\r\n")
+                {
+                    let read = stream
+                        .read(&mut request[request_len..])
+                        .expect("read local scripted request");
+                    assert!(read != 0, "scripted request ended before its headers");
+                    request_len += read;
+                }
+                assert!(
+                    request[..request_len].starts_with(format!("{method} ").as_bytes()),
+                    "expected a real object-store {method}, got {:?}",
+                    String::from_utf8_lossy(&request[..request_len])
+                );
+                served += 1;
+                let Some(response) = response else {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(30)))
+                        .expect("configure scripted stall");
+                    let mut rest = [0_u8; 1024];
+                    while matches!(stream.read(&mut rest), Ok(read) if read > 0) {}
+                    continue;
+                };
+                stream
+                    .write_all(&response)
+                    .expect("write scripted response");
+                stream.flush().expect("flush scripted response");
+            }
+            served
+        });
+        (endpoint, server)
+    }
+
+    pub(crate) fn object_response(
+        status: u16,
+        range: Option<&str>,
+        length: usize,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let range = range.map_or(String::new(), |range| {
+            format!("Content-Range: bytes {range}\r\n")
+        });
+        let mut response = format!(
+            "HTTP/1.1 {status} Test\r\nContent-Length: {length}\r\n{range}ETag: \"e\"\r\nLast-Modified: Mon, 23 Nov 2026 00:00:00 GMT\r\nConnection: close\r\n\r\n"
+        )
+        .into_bytes();
+        response.extend_from_slice(body);
+        response
+    }
+
+    fn spawn_head_server(statuses: Vec<u16>) -> (String, tokio::task::JoinHandle<usize>) {
+        spawn_scripted_server(
+            statuses
+                .into_iter()
+                .map(|status| ("HEAD", Some(object_response(status, None, 0, b""))))
+                .collect(),
+        )
+    }
+
+    fn scoped_test_adapter(endpoint: String) -> ObjectStorageAdapter {
+        let builder = AmazonS3Builder::new()
+            .with_bucket_name("test-bucket")
+            .with_region("us-east-1")
+            .with_access_key_id("test-access-key")
+            .with_secret_access_key("test-secret-key")
+            .with_endpoint(endpoint)
+            .with_allow_http(true)
+            .with_retry(single_attempt_retry_config());
+        ObjectStorageAdapter::s3_from_builder(
+            builder,
+            "test-bucket".into(),
+            "s3://test-bucket/root",
+            Some(StorageIoScope::new()),
+        )
+        .expect("scoped S3 adapter")
+    }
+
+    /// object_store's retrying get stream resumes the body with a range request
+    /// validated by ETag. Lance covers this case for its own reads with an outer retry
+    /// (`download_retry_count`); this adapter needs none of its own.
+    #[tokio::test]
+    async fn a_scoped_s3_full_read_resumes_a_body_that_ends_early() {
+        let truncated = || object_response(200, None, 5, b"he");
+        let rest = || object_response(206, Some("2-4/5"), 3, b"llo");
+        for read in ["read_text", "read_text_if_exists"] {
+            let (endpoint, server) =
+                spawn_scripted_server(vec![("GET", Some(truncated())), ("GET", Some(rest()))]);
+            let adapter = scoped_test_adapter(endpoint);
+            let uri = "s3://test-bucket/root/object";
+            let text = match read {
+                "read_text" => adapter.read_text(uri).await.map(Some),
+                _ => adapter.read_text_if_exists(uri).await,
+            }
+            .unwrap_or_else(|error| panic!("{read}: a resumed read answers: {error}"));
+            assert_eq!(text.as_deref(), Some("hello"), "{read}");
+            assert_eq!(server.await.expect("scripted server"), 2, "{read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scoped_s3_full_read_does_not_retry_a_failure_that_repeats() {
+        for (response, kind) in [
+            (
+                object_response(403, None, 0, b""),
+                StorageFailureKind::Configuration,
+            ),
+            (
+                object_response(200, None, 2, b"\xff\xfe"),
+                StorageFailureKind::Permanent,
+            ),
+        ] {
+            // One response only: a retry would find no server and fail with another
+            // class.
+            let (endpoint, server) = spawn_scripted_server(vec![("GET", Some(response))]);
+            let adapter = scoped_test_adapter(endpoint);
+            let error = adapter
+                .read_text("s3://test-bucket/root/object")
+                .await
+                .expect_err("the read fails");
+            assert_eq!(error.failure_kind(), kind, "{error}");
+            assert_eq!(server.await.expect("scripted server"), 1, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_scoped_s3_adapter_retries_its_reads_whatever_its_builder_carries() {
+        let (endpoint, server) = spawn_head_server(vec![503, 200]);
+        let adapter = scoped_test_adapter(endpoint);
+        assert!(
+            adapter
+                .exists("s3://test-bucket/root/object")
+                .await
+                .expect("a retried read answers")
+        );
+        assert_eq!(server.await.expect("head server"), 2);
+    }
+
+    fn empty_listing() -> Vec<u8> {
+        let body = r#"<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>test-bucket</Name><KeyCount>0</KeyCount><MaxKeys>1000</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"#;
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    /// The base is a simulated bucket and the root a scripted server. The root's key
+    /// overlaps the base's, so the open also asks whether the two buckets are one.
+    #[tokio::test]
+    async fn a_scoped_s3_clone_open_retries_its_reads_and_not_its_marker_write() {
+        let base = simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+        let _names = base.answer_to(&["scoped-clone-open-base"]).unwrap();
+        base.put(
+            &ObjectPath::from("graph/object"),
+            PutPayload::from_static(b"base"),
+        )
+        .await
+        .unwrap();
+        let unavailable = || object_response(503, None, 0, b"");
+        let absent = || object_response(404, None, 0, b"");
+        // The open's requests to the root, in order.
+        let open = || {
+            vec![
+                ("HEAD", Some(absent())),       // the base's object, in the root's bucket
+                ("HEAD", Some(absent())),       // graph/__clone/created
+                ("GET", Some(empty_listing())), // anything under graph/
+                ("GET", Some(empty_listing())), // graph/__clone/deleted/
+                ("PUT", Some(object_response(200, None, 0, b""))), // graph/__clone/created
+            ]
+        };
+        // A 503 before each request in turn.
+        for failing in 0..open().len() {
+            let mut exchanges = open();
+            let method = exchanges[failing].0;
+            exchanges.insert(failing, (method, Some(unavailable())));
+            let (endpoint, server) = spawn_scripted_server(exchanges);
+            let builder = move |bucket: &str| {
+                AmazonS3Builder::new()
+                    .with_bucket_name(bucket)
+                    .with_region("us-east-1")
+                    .with_access_key_id("test-access-key")
+                    .with_secret_access_key("test-secret-key")
+                    .with_endpoint(endpoint.clone())
+                    .with_allow_http(true)
+            };
+            let opened = ObjectStorageAdapter::s3_read_through(
+                "s3://scoped-clone-open-base/graph",
+                "s3://test-bucket/graph",
+                Some(StorageIoScope::new()),
+                builder,
+            )
+            .await;
+            let served = server.await.expect("scripted server");
+            if method == "PUT" {
+                let error = opened
+                    .map(|_| ())
+                    .expect_err("the marker write is not retried");
+                assert_eq!(served, failing + 1, "{error}");
+            } else {
+                opened.unwrap_or_else(|error| panic!("a 503 on {method} #{failing}: {error}"));
+                assert_eq!(served, open().len() + 1, "{method} #{failing}");
+            }
+        }
     }
 
     async fn exhausted_s3_status_error(status: u16) -> object_store::Error {
@@ -4085,9 +4706,8 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_http_status_wrappers_remain_unknown_without_public_typed_evidence() {
-        // object_store 0.13.2 retains these status codes in a private retry
-        // wrapper. The controlled server proves the status supplied to the
-        // public client; classification must not recover it from display text.
+        // object_store 0.13.2 keeps these status codes in a private retry wrapper.
+        // Classification must not recover them from display text.
         for status in [408, 429, 500, 502, 503, 504] {
             let error = exhausted_s3_status_error(status).await;
             assert!(
@@ -4382,6 +5002,7 @@ mod tests {
                 supports_conditional_update: true,
                 omit_read_etag: false,
                 omit_write_etag: false,
+                binding: None,
                 read_through: None,
             },
             probe,
@@ -4403,9 +5024,9 @@ mod tests {
     }
 
     /// Shared backend assertions; S3 runs in
-    /// `tests/integration/s3_storage.rs::s3_adapter_conditional_writes_contract`.
+    /// `tests/integration/s3_storage.rs::s3_adapter_conditional_writes_contract`,
+    /// GCS in `contract_suite_gcs_when_configured`.
     async fn contract_suite(adapter: &dyn StorageAdapter, root: &str) {
-        // Write/read round-trip; replace is in-place and atomic.
         let a = format!("{root}/contract/a.json");
         adapter.write_text(&a, "v1").await.unwrap();
         assert_eq!(adapter.read_text(&a).await.unwrap(), "v1");
@@ -4451,8 +5072,8 @@ mod tests {
             None
         );
 
-        // exists: object yes; missing no; non-empty prefix yes (the
-        // directory-shaped probe Lance dataset roots rely on).
+        // A non-empty prefix exists too: the probe of a Lance dataset root relies on
+        // it.
         assert!(adapter.exists(&a).await.unwrap());
         assert!(
             !adapter
@@ -4462,15 +5083,12 @@ mod tests {
         );
         assert!(adapter.exists(&format!("{root}/contract")).await.unwrap());
 
-        // A recursive prefix probe must remain path-component delimited. A
-        // sibling with a longer, byte-sharing name is not the requested
-        // dataset root.
+        // A sibling whose longer name starts with the same bytes is not below the
+        // prefix.
         let sibling_only = format!("{root}/graphical/__manifest/latest");
         adapter.write_text(&sibling_only, "manifest").await.unwrap();
         assert!(!adapter.exists(&format!("{root}/graph")).await.unwrap());
 
-        // if_absent: exactly one claim wins; the loser leaves the winner's
-        // object untouched.
         let claim = format!("{root}/contract/claim.json");
         assert!(adapter.write_text_if_absent(&claim, "first").await.unwrap());
         assert!(
@@ -4481,8 +5099,6 @@ mod tests {
         );
         assert_eq!(adapter.read_text(&claim).await.unwrap(), "first");
 
-        // Versioned CAS: fresh token wins, stale token loses with Ok(None)
-        // (never a silent overwrite), missing object can't match.
         let state = format!("{root}/contract/state.json");
         adapter.write_text(&state, "s1").await.unwrap();
         let (text, v1) = adapter.read_text_versioned(&state).await.unwrap();
@@ -4553,15 +5169,12 @@ mod tests {
                 .is_some()
         );
 
-        // rename: destination is replaced; source is gone.
         let src = format!("{root}/contract/src.json");
         adapter.write_text(&src, "moved").await.unwrap();
         adapter.rename_text(&src, &a).await.unwrap();
         assert_eq!(adapter.read_text(&a).await.unwrap(), "moved");
         assert!(!adapter.exists(&src).await.unwrap());
 
-        // list_dir: direct children only, no sibling-prefix bleed, output
-        // URIs round-trip verbatim into read_text, missing dir is empty.
         let dir_uri = format!("{root}/contract/list");
         adapter
             .write_text(&format!("{dir_uri}/one.json"), "1")
@@ -4596,7 +5209,6 @@ mod tests {
                 .is_empty()
         );
 
-        // delete: idempotent.
         adapter.delete(&claim).await.unwrap();
         assert_eq!(adapter.read_text_if_exists(&claim).await.unwrap(), None);
         adapter.delete(&claim).await.unwrap();
@@ -4605,8 +5217,6 @@ mod tests {
         let sibling = format!("{root}/contract-peer/keep.json");
         adapter.write_text(&sibling, "peer").await.unwrap();
 
-        // delete_prefix: recursive + idempotent; nothing under the prefix
-        // (including local directory skeletons) survives.
         adapter
             .delete_prefix(&format!("{root}/contract"))
             .await
@@ -4633,12 +5243,10 @@ mod tests {
 
     #[tokio::test]
     async fn contract_suite_in_memory() {
-        // InMemory implements true conditional updates, so this runs the
-        // strong-CAS path (ETag tokens + PutMode::Update) without a bucket.
         let adapter = ObjectStorageAdapter::in_memory();
         contract_suite(&adapter, "mem-root").await;
-        // Object stores permit an exact root marker alongside descendants.
-        // A purge must remove both, without matching a sibling name.
+        // An object store permits an object at the exact root beside its descendants. A
+        // purge must remove both, and no sibling.
         adapter
             .write_text("mem-root/graph", "marker")
             .await
@@ -4678,8 +5286,7 @@ mod tests {
         let adapter = Arc::new(ObjectStorageAdapter::azure_from_root(&root).unwrap());
         contract_suite(adapter.as_ref(), root.canonical_uri()).await;
 
-        // The provider-level race is part of Azure's contract: exactly one
-        // If-None-Match claimant wins and the losing payload is never visible.
+        // The provider decides this race, so it is checked against the provider.
         let claim = format!("{}/concurrent-claim.json", root.canonical_uri());
         let first = {
             let adapter = Arc::clone(&adapter);
@@ -4701,8 +5308,8 @@ mod tests {
             "first" | "second"
         ));
 
-        // Cross the multipart threshold against the actual Azure adapter,
-        // not only the in-memory fault seam used by the focused unit tests.
+        // Cross the multipart threshold on the real adapter, not only on the in-memory
+        // fault store.
         let large_source = format!("{}/large-rename-source.json", root.canonical_uri());
         let large_destination = format!("{}/large-rename-destination.json", root.canonical_uri());
         let large_payload = "x".repeat(usize::try_from(AZURE_RENAME_PART_BYTES + 17).unwrap());
@@ -4750,8 +5357,6 @@ mod tests {
             .unwrap();
         assert_eq!(listed, vec![matching.clone()]);
 
-        // The existing unbounded API keeps its direct-child, unfiltered
-        // contract; introducing the bounded path must not change it.
         let mut unbounded = adapter.list_dir(&dir_uri).await.unwrap();
         unbounded.sort();
         assert_eq!(unbounded, vec![matching, irrelevant]);
@@ -4902,10 +5507,9 @@ mod tests {
         adapter.write_text(&nested_residue, "n").await.unwrap();
         adapter.write_text(&sibling, "s").await.unwrap();
 
-        // Every object genuinely below the requested directory is charged in
-        // its input-anchored URI form. The similarly named sibling is outside
-        // the path-delimited prefix and must neither be returned nor consume
-        // either bound.
+        // Every object below the directory is charged in its input-anchored URI form.
+        // The similarly named sibling is outside the prefix: it is neither returned nor
+        // charged.
         let exact_uri_bytes =
             u64::try_from(matching.len() + direct_residue.len() + nested_residue.len()).unwrap();
         let bounds = |max_uri_bytes| ListDirBounds {
@@ -4960,10 +5564,8 @@ mod tests {
         )
         .await;
 
-        // Exercise the S3 URI codec without credentials/network. InMemory has
-        // the same component-aware ObjectStore::list contract; the production
-        // S3 implementation additionally sends the wire prefix with a trailing
-        // slash before streaming pages.
+        // The S3 codec without credentials. `InMemory` also lists by whole path
+        // segments; the real S3 store sends the prefix with a trailing slash.
         let s3_adapter = ObjectStorageAdapter {
             store: Arc::new(InMemory::new()),
             scope: None,
@@ -4973,6 +5575,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         assert_bounded_list_prefix_and_uri_contract(
@@ -5004,15 +5607,9 @@ mod tests {
         );
     }
 
-    /// `write_text_if_absent` must make the contents visible to any
-    /// subsequent reader before it returns — callers acknowledge
-    /// success the moment it resolves (cluster state bootstrap reads
-    /// the file back; init ownership claims depend on it).
-    /// Regression: the previous hand-rolled local adapter wrote through a
-    /// buffered `tokio::fs::File` without flushing, so the bytes could
-    /// still be in flight on the blocking pool while a reader saw an empty
-    /// or partial file. Reads back through `std::fs` deliberately —
-    /// cross-API visibility is the point.
+    /// Callers acknowledge success the moment the write returns, so a reader must then
+    /// see all of it, never bytes still buffered. The read goes through `std::fs` on
+    /// purpose: visibility outside this adapter is the point.
     #[tokio::test]
     async fn local_write_text_if_absent_is_read_visible_on_return() {
         let dir = tempfile::tempdir().unwrap();
@@ -5032,12 +5629,7 @@ mod tests {
         }
     }
 
-    /// Regression for the write_text_if_absent buffering bug, via the
-    /// `storage_for_uri` + `file://` construction path and a multi-thread
-    /// runtime (complements `local_write_text_if_absent_is_read_visible_-
-    /// on_return`, which uses the direct constructor and plain paths): a
-    /// reader immediately after Ok(true) must never see the created file
-    /// empty or short.
+    /// The same through `storage_for_uri`, a `file://` URI and a multi-thread runtime.
     #[tokio::test(flavor = "multi_thread")]
     async fn write_text_if_absent_is_read_consistent_immediately() {
         let dir = tempfile::tempdir().unwrap();
@@ -5051,27 +5643,23 @@ mod tests {
         }
     }
 
-    /// What the scripted store does with one put; puts past the script pass
-    /// through.
+    /// What the scripted store does with one put. Puts past the script pass through.
     #[derive(Debug, Clone)]
     enum PutScript {
         /// Apply the put, then lose its answer.
         LoseAnswer,
         /// Lose the put before it reaches the object.
         LoseRequest,
-        /// Lose the put before it reaches the object, and fail every read
-        /// from then on, as a store that stops answering does.
+        /// `LoseRequest`, and every read fails from then on.
         LoseRequestAndReads,
-        /// Refuse the put before it applies.
         Refuse,
-        /// Answer as S3 answers a conditional put while another one to the
-        /// key is in flight (409, which object_store maps to "already
-        /// exists"), without applying.
+        /// Answer 409 without applying, as S3 does while another conditional put to the
+        /// key is in flight. object_store maps it to "already exists".
         InFlight,
         /// Another writer puts these bytes first; then the put runs.
         ForeignFirst(&'static str),
-        /// Apply the put, lose its answer and send it again, as a client
-        /// that retries internally does: the second answer returns.
+        /// Apply the put, lose its answer and send it again, as a client that retries
+        /// internally does. The second answer returns.
         Repeat,
     }
 
@@ -5080,7 +5668,6 @@ mod tests {
         inner: Arc<InMemory>,
         script: Mutex<std::collections::VecDeque<PutScript>>,
         puts: std::sync::atomic::AtomicUsize,
-        /// Reads still to fail, as a store that stops answering does.
         failing_gets: std::sync::atomic::AtomicUsize,
     }
 
@@ -5213,7 +5800,6 @@ mod tests {
         }
     }
 
-    /// A conditional-update adapter over `store` with this codec and scope.
     fn scripted_adapter(
         store: &Arc<ScriptedPutStore>,
         codec: UriCodec,
@@ -5226,6 +5812,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         match scope {
@@ -5236,11 +5823,6 @@ mod tests {
 
     const LOCK: &str = "__cluster/lock.json";
 
-    /// On a local root, `write_text_if_match` is a read, a compare and an
-    /// unconditional put. A put that fails has finished, so it settles its
-    /// key: the next write of the record goes through, instead of every
-    /// write of it being refused until the process restarts. Whether the
-    /// failed put applied is read back from the file.
     #[tokio::test]
     async fn a_failed_local_if_match_write_settles_its_key() {
         const RECORD: &str = "/graph/__cluster/operations.json";
@@ -5257,6 +5839,7 @@ mod tests {
                 supports_conditional_update: false,
                 omit_read_etag: false,
                 omit_write_etag: false,
+                binding: None,
                 read_through: None,
             }
             .with_scope(scope.clone());
@@ -5288,10 +5871,6 @@ mod tests {
         }
     }
 
-    /// A read-back that was to settle a write's outcome and failed leaves
-    /// that outcome unknown, so the write is unresolved, never a refusal that
-    /// applied nothing: a create or an if-match whose every answer was lost,
-    /// and a failed local put, each with its read-back failing.
     #[tokio::test(start_paused = true)]
     async fn a_failed_read_back_leaves_the_write_unresolved() {
         let all_lost = 1 + CONDITIONAL_REQUEST_REISSUES as usize;
@@ -5305,6 +5884,7 @@ mod tests {
                     supports_conditional_update: false,
                     omit_read_etag: false,
                     omit_write_etag: false,
+                    binding: None,
                     read_through: None,
                 },
                 _ => scripted_adapter(&store, UriCodec::Memory, None),
@@ -5337,11 +5917,6 @@ mod tests {
         vec![PutScript::LoseRequest; times]
     }
 
-    /// Every answer a create-if-absent can meet: a lost answer resolves by
-    /// re-issue and read-back, another writer's object stays theirs, a
-    /// refusal returns at once, and an answer never found stays an error
-    /// with the object absent, as does a conflict over an absent object,
-    /// which an earlier copy still in flight can cause.
     #[tokio::test(start_paused = true)]
     async fn write_text_if_absent_resolves_lost_answers_issue_1067() {
         let all_lost = 1 + CONDITIONAL_REQUEST_REISSUES as usize;
@@ -5395,11 +5970,6 @@ mod tests {
         }
     }
 
-    /// The if-match sibling: a lost answer resolves to this call's version,
-    /// which the next CAS can use; a version moved by another writer is a
-    /// lost CAS; an answer never found while the object still holds the
-    /// expected version stays an error; and a 409, which leaves the version
-    /// in place, is re-issued.
     #[tokio::test(start_paused = true)]
     async fn write_text_if_match_resolves_lost_answers_issue_1067() {
         let all_lost = 1 + CONDITIONAL_REQUEST_REISSUES as usize;
@@ -5454,10 +6024,6 @@ mod tests {
         }
     }
 
-    /// An unscoped remote client retries internally, so a precondition
-    /// conflict can answer its own earlier copy: the read-back finds this
-    /// call's bytes. A client that sends each request once reports the
-    /// conflict as it is.
     #[tokio::test]
     async fn repeating_client_reads_back_its_own_copy_issue_1067() {
         let s3 = || UriCodec::S3 {
@@ -5502,13 +6068,6 @@ mod tests {
         assert!(!adapter.write_text_if_absent(LOCK, "owner-a").await.unwrap());
     }
 
-    /// What a failed copy says depends on the client and the store. A local
-    /// error means the put did not apply, so it is not re-issued. On a
-    /// repeating client, an authorization failure can follow an earlier
-    /// attempt that applied, so it is re-issued, and a first conflict over
-    /// an absent object (S3's 409 for a write still in flight) stays
-    /// unresolved. Equal bytes read back as this call's own, which is why
-    /// `contents` must identify its writer.
     #[tokio::test(start_paused = true)]
     async fn the_client_decides_what_a_failed_copy_says_issue_1067() {
         let local_lock = "/omnigraph-test/lock.json";
@@ -5570,10 +6129,6 @@ mod tests {
         );
     }
 
-    /// Through a storage scope: the owner's re-issue of a lost conditional
-    /// write is admitted, its answer settles the key, and a refusal leaves
-    /// nothing unsettled. An answer never found keeps the key unsettled, and
-    /// only the same request is admitted to it.
     #[tokio::test(start_paused = true)]
     async fn scoped_conditional_writes_settle_by_reissue_issue_1067() {
         let scope = StorageIoScope::new();
@@ -5624,9 +6179,6 @@ mod tests {
         assert!(!scope.is_uncertain());
     }
 
-    /// Object-store semantics on the local filesystem: only objects exist.
-    /// An empty directory is not an object and not a non-empty prefix —
-    /// callers that genuinely probe local directories use std::fs.
     #[tokio::test]
     async fn local_exists_is_object_semantics_for_directories() {
         let dir = tempfile::tempdir().unwrap();
@@ -5644,9 +6196,29 @@ mod tests {
         );
     }
 
-    /// list_dir output is anchored on the INPUT dir_uri, so `file://`
-    /// anchors and paths with spaces round-trip byte-identically into
-    /// read_text — the cluster store passes file://-schemed roots.
+    #[test]
+    fn a_denied_open_of_a_directory_is_no_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("object");
+        std::fs::write(&file, "x").unwrap();
+        let adapter = ObjectStorageAdapter::local();
+        let denied = || object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::PermissionDenied)),
+        };
+        assert!(adapter.head_found_no_object(dir.path().to_str().unwrap(), &denied()));
+        assert!(!adapter.head_found_no_object(file.to_str().unwrap(), &denied()));
+        assert!(
+            !adapter.head_found_no_object(dir.path().join("missing").to_str().unwrap(), &denied())
+        );
+        let other = object_store::Error::Generic {
+            store: "LocalFileSystem",
+            source: Box::new(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        };
+        assert!(!adapter.head_found_no_object(dir.path().to_str().unwrap(), &other));
+    }
+
+    /// The cluster store passes `file://` roots.
     #[tokio::test]
     async fn local_list_round_trips_file_scheme_and_spaces() {
         let dir = tempfile::tempdir().unwrap();
@@ -5665,9 +6237,6 @@ mod tests {
         assert_eq!(adapter.read_text(&listed[0]).await.unwrap(), "x");
     }
 
-    /// Relative and dot-segment paths are lexically absolutized before
-    /// hitting the object-path layer (which rejects them) — the CLI passes
-    /// `./graph.omni`-shaped URIs verbatim.
     #[tokio::test]
     async fn local_paths_with_dot_segments_are_absolutized() {
         let dir = tempfile::tempdir().unwrap();
@@ -5678,9 +6247,7 @@ mod tests {
         assert!(dir.path().join("dotted.json").exists());
     }
 
-    /// Upstream local rename creates missing destination parents — more
-    /// lenient than the previous bare fs::rename; pinned so an upstream
-    /// regression is loud.
+    /// Upstream behavior, pinned so that a change is loud.
     #[tokio::test]
     async fn local_rename_creates_missing_destination_parents() {
         let dir = tempfile::tempdir().unwrap();
@@ -5891,14 +6458,22 @@ mod tests {
 
     #[test]
     fn normalize_root_uri_preserves_local_s3_and_azure_shapes() {
-        assert_eq!(
-            normalize_root_uri("/tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
-        assert_eq!(
-            normalize_root_uri("file:///tmp/omnigraph/").unwrap(),
-            "/tmp/omnigraph"
-        );
+        // On Windows a rooted path is absolute only with its drive.
+        let (path, uri, spelled) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph/",
+                "file:///C:/tmp/omnigraph/",
+                "C:/tmp/omnigraph",
+            )
+        } else {
+            (
+                "/tmp/omnigraph/",
+                "file:///tmp/omnigraph/",
+                "/tmp/omnigraph",
+            )
+        };
+        assert_eq!(normalize_root_uri(path).unwrap(), spelled);
+        assert_eq!(normalize_root_uri(uri).unwrap(), spelled);
         assert_eq!(
             normalize_root_uri("s3://bucket/prefix/").unwrap(),
             "s3://bucket/prefix"
@@ -5923,14 +6498,21 @@ mod tests {
 
     #[test]
     fn join_uri_handles_local_file_s3_and_azure_roots() {
-        assert_eq!(
-            join_uri("/tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
-        assert_eq!(
-            join_uri("file:///tmp/omnigraph", "_schema.pg"),
-            "/tmp/omnigraph/_schema.pg"
-        );
+        let (path, uri, joined) = if cfg!(windows) {
+            (
+                "C:/tmp/omnigraph",
+                "file:///C:/tmp/omnigraph",
+                "C:/tmp/omnigraph/_schema.pg",
+            )
+        } else {
+            (
+                "/tmp/omnigraph",
+                "file:///tmp/omnigraph",
+                "/tmp/omnigraph/_schema.pg",
+            )
+        };
+        assert_eq!(join_uri(path, "_schema.pg"), joined);
+        assert_eq!(join_uri(uri, "_schema.pg"), joined);
         assert_eq!(
             join_uri("s3://bucket/prefix", "_schema.pg"),
             "s3://bucket/prefix/_schema.pg"
@@ -5946,11 +6528,565 @@ mod tests {
         );
     }
 
+    /// Over a simulated GCS bucket, which refuses a replace conditioned on the ETag, so
+    /// an adapter that conditions on the ETag cannot pass the contract.
+    fn gcs_generation_adapter() -> ObjectStorageAdapter {
+        ObjectStorageAdapter {
+            store: simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::Gcs),
+            scope: None,
+            codec: UriCodec::Gcs {
+                bucket: "bucket".to_string(),
+            },
+            supports_conditional_update: true,
+            omit_read_etag: false,
+            omit_write_etag: false,
+            binding: None,
+            read_through: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn gcs_conditions_on_the_object_generation_not_the_etag_issue_1461() {
+        let adapter = gcs_generation_adapter();
+        contract_suite(&adapter, "gs://bucket/root").await;
+
+        let state = "gs://bucket/root/state.json";
+        adapter.write_text(state, "s1").await.unwrap();
+        let (_, v1) = adapter.read_text_versioned(state).await.unwrap();
+        assert!(
+            !v1.contains("gcs-etag"),
+            "the token is the generation, not the ETag: {v1}"
+        );
+        let v2 = adapter
+            .write_text_if_match(state, "s2", &v1)
+            .await
+            .unwrap()
+            .expect("the current generation must win");
+        assert!(
+            !v2.contains("gcs-etag"),
+            "a write returns the new generation: {v2}"
+        );
+        assert_eq!(adapter.read_text_versioned(state).await.unwrap().1, v2);
+        assert!(
+            adapter
+                .write_text_if_match(state, "s3", &v1)
+                .await
+                .unwrap()
+                .is_none(),
+            "a stale generation must lose"
+        );
+        assert_eq!(adapter.read_text(state).await.unwrap(), "s2");
+
+        // A scoped owner's requests and reads account by the same token.
+        let scope = StorageIoScope::new();
+        let scoped = gcs_generation_adapter().with_scope(scope.clone());
+        contract_suite(&scoped, "gs://bucket/scoped").await;
+        assert_eq!(scope.unsettled_keys(), 0);
+    }
+
+    #[tokio::test]
+    async fn gcs_missing_generation_fails_closed() {
+        let mut adapter = gcs_generation_adapter();
+        let state = "gs://bucket/root/state.json";
+        adapter.write_text(state, "s1").await.unwrap();
+        adapter.omit_read_etag = true;
+        let error = adapter.read_text_versioned(state).await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("omitted the required object generation"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn parse_gcs_uri_is_strict_and_canonical() {
+        let location = parse_gcs_uri("gs://knowledge-bucket/projects/p1/graph.omni/").unwrap();
+        assert_eq!(location.bucket, "knowledge-bucket");
+        assert_eq!(location.key, "projects/p1/graph.omni");
+        assert_eq!(
+            location.canonical_uri,
+            "gs://knowledge-bucket/projects/p1/graph.omni"
+        );
+        assert_eq!(
+            parse_gcs_uri("gs://bucket").unwrap().canonical_uri,
+            "gs://bucket"
+        );
+        assert_eq!(
+            parse_gcs_uri("gs://bucket/").unwrap().canonical_uri,
+            "gs://bucket"
+        );
+        assert_eq!(
+            parse_gcs_uri("gs://my.dotted_bucket-1/a").unwrap().bucket,
+            "my.dotted_bucket-1"
+        );
+        for refused in [
+            "gs:///prefix",
+            "gs://ab/prefix",
+            "gs://Bucket/prefix",
+            "gs://user@bucket/prefix",
+            "gs://bucket:443/prefix",
+            "gs://-bucket/prefix",
+            "gs://bucket./prefix",
+            "gs://bucket..name/prefix",
+            "gs://goog-bucket/prefix",
+            "gs://my-google-bucket/prefix",
+            "gs://192.168.5.4/prefix",
+            "gs://bucket/prefix?token=secret",
+            "gs://bucket/prefix#fragment",
+            "gs://bucket/a//b",
+            "gs://bucket/a/./b",
+            "gs://bucket/a/../b",
+            "gs://bucket/a%2Fb",
+            "gs://bucket/a\\b",
+            "gs://bucket/a\nb",
+            "s3://bucket/prefix",
+        ] {
+            let error = parse_gcs_uri(refused).expect_err(refused);
+            assert_eq!(
+                error.failure_kind(),
+                StorageFailureKind::Configuration,
+                "{refused}: {error}"
+            );
+            assert!(!error.to_string().contains("secret"), "{error}");
+        }
+    }
+
+    #[test]
+    fn gcs_roots_classify_normalize_and_join_as_object_store_roots() {
+        assert_eq!(
+            storage_kind_for_uri("gs://bucket/graph").unwrap(),
+            StorageKind::Gcs
+        );
+        assert_eq!(
+            normalize_root_uri("gs://bucket/graph/").unwrap(),
+            "gs://bucket/graph"
+        );
+        assert!(normalize_root_uri("gs://bucket/a//b").is_err());
+        assert_eq!(
+            join_uri("gs://bucket/graph", "/__manifest"),
+            "gs://bucket/graph/__manifest"
+        );
+        assert_eq!(
+            write_queue_root_identity("gs://bucket/graph").unwrap(),
+            "gs://bucket/graph"
+        );
+        let adapter = gcs_generation_adapter();
+        assert!(adapter.object_path("gs://bucket/graph/a.json").is_ok());
+        assert!(adapter.object_path("gs://other/graph/a.json").is_err());
+        assert!(adapter.object_path("gs://bucket").is_err());
+        assert!(adapter.object_path("s3://bucket/graph/a.json").is_err());
+        assert_eq!(adapter.request_client(), RequestClient::Repeating);
+    }
+
+    #[tokio::test]
+    async fn gcs_roots_refuse_read_through_and_captured_bindings() {
+        let error =
+            ObjectStorageAdapter::durable_read_through("gs://bucket/base", "gs://bucket/root")
+                .await
+                .unwrap_err();
+        assert_eq!(error.failure_kind(), StorageFailureKind::Configuration);
+        let error =
+            CapturedStorageBinding::capture("gs://bucket/graph", &StorageDestination::Local)
+                .unwrap_err();
+        assert!(error.to_string().contains("gs://"), "{error}");
+    }
+
+    /// A fresh root in the configured bucket, or `None` to skip. Credentials come from
+    /// the application-default chain.
+    fn gcs_test_root(suite: &str) -> Option<String> {
+        let bucket = env::var("OMNIGRAPH_GCS_TEST_BUCKET").ok()?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        Some(format!(
+            "gs://{bucket}/omnigraph-storage-{suite}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    /// Touches single objects only (PUT, GET, DELETE): the part a store must prove
+    /// before anything above it can rely on CAS.
+    #[tokio::test]
+    async fn conditional_contract_gcs_when_configured() {
+        let Some(root) = gcs_test_root("conditional") else {
+            eprintln!("skipping GCS conditional contract: OMNIGRAPH_GCS_TEST_BUCKET is not set");
+            return;
+        };
+        let adapter = Arc::new(ObjectStorageAdapter::gcs_from_root_uri(&root).unwrap());
+        let scoped = Arc::new(
+            ObjectStorageAdapter::gcs_from_root_uri_scoped(&root, StorageIoScope::new()).unwrap(),
+        );
+        for (name, adapter) in [("unscoped", &adapter), ("scoped", &scoped)] {
+            let claim = format!("{root}/{name}/claim.json");
+            let claimants = (0..8).map(|index| {
+                let adapter = Arc::clone(adapter);
+                let claim = claim.clone();
+                tokio::spawn(async move {
+                    let payload = format!("claimant-{index}");
+                    let won = adapter.write_text_if_absent(&claim, &payload).await;
+                    won.map(|won| (won, payload))
+                })
+            });
+            // Unwrap after joining every task, so that a failure is reported once.
+            let outcomes = futures::future::join_all(claimants)
+                .await
+                .into_iter()
+                .map(|joined| joined.unwrap())
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let winners: Vec<_> = outcomes.into_iter().filter(|(won, _)| *won).collect();
+            assert_eq!(winners.len(), 1, "{name}: exactly one claimant wins");
+            assert_eq!(adapter.read_text(&claim).await.unwrap(), winners[0].1);
+
+            let state = format!("{root}/{name}/state.json");
+            adapter.write_text(&state, "s1").await.unwrap();
+            let (text, v1) = adapter.read_text_versioned(&state).await.unwrap();
+            assert_eq!(text, "s1");
+            assert_eq!(
+                adapter
+                    .read_text_versioned_if_exists_bounded(&state, 2)
+                    .await
+                    .unwrap(),
+                Some(("s1".to_string(), v1.clone()))
+            );
+            let racers = (0..4).map(|index| {
+                let adapter = Arc::clone(adapter);
+                let state = state.clone();
+                let v1 = v1.clone();
+                tokio::spawn(async move {
+                    let payload = format!("racer-{index}");
+                    let won = adapter.write_text_if_match(&state, &payload, &v1).await;
+                    won.map(|won| (won, payload))
+                })
+            });
+            let outcomes = futures::future::join_all(racers)
+                .await
+                .into_iter()
+                .map(|joined| joined.unwrap())
+                .collect::<Result<Vec<_>>>()
+                .unwrap();
+            let winners: Vec<_> = outcomes
+                .into_iter()
+                .filter_map(|(won, payload)| won.map(|token| (token, payload)))
+                .collect();
+            assert_eq!(winners.len(), 1, "{name}: exactly one if-match wins");
+            let (v2, payload) = &winners[0];
+            assert_ne!(v2, &v1);
+            assert_eq!(
+                adapter.read_text_versioned(&state).await.unwrap(),
+                (payload.clone(), v2.clone())
+            );
+            assert!(
+                adapter
+                    .write_text_if_match(&state, "stale", &v1)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: a stale generation loses"
+            );
+            let v3 = adapter
+                .write_text_if_match(&state, "s3", v2)
+                .await
+                .unwrap()
+                .expect("the current generation wins");
+            assert_eq!(adapter.read_text(&state).await.unwrap(), "s3");
+            assert_ne!(&v3, v2);
+            let missing = format!("{root}/{name}/missing.json");
+            assert!(
+                adapter
+                    .write_text_if_match(&missing, "x", &v3)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "{name}: an if-match cannot create"
+            );
+            assert_eq!(adapter.read_text_if_exists(&missing).await.unwrap(), None);
+            for key in [&claim, &state] {
+                adapter.delete(key).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contract_suite_gcs_when_configured() {
+        let Some(root) = gcs_test_root("contract") else {
+            eprintln!("skipping GCS storage contract: OMNIGRAPH_GCS_TEST_BUCKET is not set");
+            return;
+        };
+        let adapter = ObjectStorageAdapter::gcs_from_root_uri(&root).unwrap();
+        contract_suite(&adapter, &root).await;
+        adapter.delete_prefix(&root).await.unwrap();
+    }
+
     #[test]
     fn parse_s3_uri_splits_bucket_and_key() {
         let location = parse_s3_uri("s3://bucket/graph/_schema.pg").unwrap();
         assert_eq!(location.bucket, "bucket");
         assert_eq!(location.key, "graph/_schema.pg");
+    }
+
+    /// GQT cannot name its store's root, and only an `s3://` path has this key.
+    #[test]
+    fn s3_key_keeps_a_caret_as_written() {
+        for (uri, key) in [
+            ("s3://bucket/a^b/x", "a^b/x"),
+            ("s3://bucket/y^z~^", "y^z~^"),
+        ] {
+            assert_eq!(parse_s3_uri(uri).unwrap().key, key, "{uri}");
+        }
+        // An escape that Lance decodes and a dot segment are both refused (#1527).
+        for uri in [
+            "s3://bucket/a%5Eb^c",
+            "s3://bucket/a%5eb^c",
+            "s3://bucket/x^/../y^z~^",
+        ] {
+            let text = parse_s3_uri(uri).expect_err("no one key").to_string();
+            assert!(text.contains("must name one object key"), "{uri}: {text}");
+        }
+    }
+
+    /// A `url` release that spells one more character differently would move an object
+    /// under such a path; this test fails first. A character the URL escapes is
+    /// refused, since Lance stores it decoded (#1527).
+    #[test]
+    fn s3_key_spelling_is_fixed_for_printable_ascii() {
+        for byte in b' '..=b'~' {
+            let character = char::from(byte);
+            if matches!(character, '/' | '?' | '#') {
+                continue;
+            }
+            let uri = format!("s3://bucket/a{character}b");
+            if matches!(character, ' ' | '"' | '<' | '>' | '`' | '{' | '}') {
+                let text = parse_s3_uri(&uri).expect_err("no one key").to_string();
+                assert!(
+                    text.contains("must name one object key"),
+                    "{character:?}: {text}"
+                );
+            } else {
+                assert_eq!(
+                    parse_s3_uri(&uri).unwrap().key,
+                    format!("a{character}b"),
+                    "{character:?}"
+                );
+            }
+        }
+    }
+
+    /// An earlier release split the objects below such a root across two keys, so no
+    /// replacement can name them all (#1527).
+    #[tokio::test]
+    async fn s3_root_that_splits_below_itself_is_refused_with_no_replacement_issue_1527() {
+        for (uri, adapter, lance) in [
+            ("s3://bucket/graph ", "graph%20/child", "graph /child"),
+            ("s3://bucket/graph  ", "graph%20%20/child", "graph  /child"),
+            (
+                "s3://bucket/a/graph \t",
+                "a/graph%20/child",
+                "a/graph /child",
+            ),
+        ] {
+            let mut texts = vec![
+                parse_s3_uri(uri).expect_err("adapter key").to_string(),
+                s3_object_key(uri).expect_err("one key").to_string(),
+                normalize_root_uri(uri).expect_err("root").to_string(),
+                s3_root_key(uri).expect_err("root key").to_string(),
+                ObjectStorageAdapter::s3_from_root_uri(uri)
+                    .map(|_| ())
+                    .expect_err("adapter")
+                    .to_string(),
+            ];
+            texts.push(
+                ObjectStorageAdapter::durable_read_through("s3://bucket/base", uri)
+                    .await
+                    .map(|_| ())
+                    .expect_err("clone root")
+                    .to_string(),
+            );
+            for text in texts {
+                assert!(
+                    text.contains(&format!(
+                        "an object below it under the key '{adapter}' and Lance under '{lance}'"
+                    )) && !text.contains("another spelling of"),
+                    "{uri:?}: {text}"
+                );
+            }
+        }
+        // A control character at the end names no key below the root.
+        let text = s3_object_key("s3://bucket/graph\u{1}")
+            .expect_err("no key below")
+            .to_string();
+        assert!(
+            text.contains("names no key") && !text.contains("another spelling of"),
+            "{text}"
+        );
+    }
+
+    /// An earlier release wrote its objects under the refused spelling, so a
+    /// replacement that names other keys would lose them (#1527). Checked over every
+    /// decoration of a few keys.
+    #[test]
+    fn s3_refusal_names_only_a_replacement_with_the_same_keys_issue_1527() {
+        let mut uris = Vec::new();
+        for key in ["graph", "a/b", "c^1/g", "x~[y]"] {
+            for (before, after) in [
+                ("", " "),
+                ("", "  "),
+                ("", "\t"),
+                ("", "\n"),
+                ("", " \t"),
+                ("", "\t "),
+                ("", "\u{1}"),
+                ("", "/."),
+                ("", "/x/.."),
+                ("", "/%2e"),
+                ("", "/z/%2e%2e"),
+                ("x/../", ""),
+                ("./", ""),
+                ("%2e/", ""),
+                ("a/%2e%2e/", ""),
+                ("a/.%2E/", ""),
+                ("\t", ""),
+                ("x/../", " "),
+                ("./", "/."),
+            ] {
+                uris.push(format!("s3://bucket/{before}{key}{after}"));
+                uris.push(format!("s3://user:pw@bucket/{before}{key}{after}"));
+                uris.push(format!("s3://bucket:9000/{before}{key}{after}"));
+            }
+        }
+        let mut named = 0;
+        for uri in &uris {
+            let Err(error) = s3_object_key(uri) else {
+                panic!("{uri:?} is not its key's one spelling, yet was accepted");
+            };
+            let text = error.to_string();
+            let Some(rest) = text.split("another spelling of '").nth(1) else {
+                continue;
+            };
+            let replacement = rest.split('\'').next().unwrap();
+            named += 1;
+            let trimmed = trim_trailing_slashes(uri);
+            let (_, root) = s3_key_pair(uri, &trimmed, false)
+                .unwrap_or_else(|e| panic!("{uri:?} named {replacement} with no root key: {e}"));
+            let (old_adapter, below) = s3_key_pair(uri, &format!("{trimmed}/child"), true)
+                .unwrap_or_else(|e| {
+                    panic!("{uri:?} named {replacement} though it splits below: {e}")
+                });
+            assert_eq!(old_adapter, below.as_ref(), "{uri:?}");
+            assert_eq!(
+                s3_object_key(replacement).unwrap(),
+                root.as_ref(),
+                "{uri:?}"
+            );
+            assert_eq!(normalize_root_uri(replacement).unwrap(), replacement);
+            assert_eq!(
+                s3_object_key(&format!("{replacement}/child")).unwrap(),
+                below.as_ref(),
+                "{uri:?}"
+            );
+        }
+        assert!(named > uris.len() / 3, "{named} of {}", uris.len());
+    }
+
+    /// Each of these names the objects of `s3://bucket/cluster` under a second identity
+    /// (#1527).
+    #[test]
+    fn s3_uri_that_respells_a_key_is_refused_by_every_route_issue_1527() {
+        for uri in [
+            "s3://bucket/a/../cluster",
+            "s3://bucket/a/%2e%2e/cluster",
+            "s3://bucket/a/.%2E/cluster",
+            "s3://bucket/./cluster",
+            "s3://bucket/%2e/cluster",
+            "s3://bucket/cluster/.",
+            "s3://bucket/cluster/x/..",
+            "s3://bucket/clu\tster",
+            "s3://bucket/clu\nster",
+            "s3://user:secret@bucket/cluster",
+            "s3://bucket:9000/cluster",
+        ] {
+            for text in [
+                parse_s3_uri(uri).expect_err("adapter key").to_string(),
+                s3_object_key(uri).expect_err("one key").to_string(),
+                normalize_root_uri(uri).expect_err("root").to_string(),
+                s3_root_key(uri).expect_err("root key").to_string(),
+                ObjectStorageAdapter::s3_from_root_uri(uri)
+                    .map(|_| ())
+                    .expect_err("adapter")
+                    .to_string(),
+            ] {
+                assert!(
+                    text.contains("must name one object key")
+                        && text.contains("another spelling of 's3://bucket/cluster'")
+                        && !text.contains("secret"),
+                    "{uri:?}: {text}"
+                );
+            }
+        }
+        let text = s3_object_key("s3://bucket/a/%2e%2e/cluster")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            text.contains("got 's3://bucket/a/%2e%2e/cluster'"),
+            "{text}"
+        );
+        assert_eq!(s3_object_key("s3://bucket/cluster").unwrap(), "cluster");
+        assert_eq!(s3_object_key("s3://bucket/cluster//").unwrap(), "cluster");
+        assert_eq!(
+            normalize_root_uri("s3://bucket/cluster/").unwrap(),
+            "s3://bucket/cluster"
+        );
+    }
+
+    /// Two roots that differ only in escaping must never be two sets of keys (#1527).
+    #[test]
+    fn s3_uri_whose_lance_key_differs_is_refused_by_every_route_issue_1527() {
+        for uri in [
+            "s3://bucket/my data/root",
+            "s3://bucket/my%20data/root",
+            "s3://bucket/\u{e9}t\u{e9}/root",
+            "s3://bucket/%C3%A9t%C3%A9/root",
+            "s3://bucket/a%41b",
+            "s3://bucket/{x}/root",
+            "s3://bucket/50%25off",
+            "s3://bucket/a%2eb",
+            "s3://bucket/root?x",
+            "s3://bucket/root#f",
+        ] {
+            for text in [
+                parse_s3_uri(uri).expect_err("adapter key").to_string(),
+                s3_object_key(uri).expect_err("one key").to_string(),
+                normalize_root_uri(uri).expect_err("root").to_string(),
+                s3_root_key(uri).expect_err("root key").to_string(),
+                ObjectStorageAdapter::s3_from_root_uri(uri)
+                    .map(|_| ())
+                    .expect_err("adapter")
+                    .to_string(),
+            ] {
+                // The upgrade guide keys its recovery on this text: two keys mean a
+                // split, and a query or fragment names none.
+                let case = if uri.contains(['?', '#']) {
+                    "names no key"
+                } else {
+                    "and Lance under"
+                };
+                assert!(
+                    text.contains("must name one object key") && text.contains(case),
+                    "{uri:?}: {text}"
+                );
+            }
+        }
+        for (uri, key) in [
+            ("s3://bucket/aAb", "aAb"),
+            ("s3://bucket/a%zz", "a%zz"),
+            ("s3://bucket/c^1/g", "c^1/g"),
+            ("s3://bucket/my-data_1.x/root", "my-data_1.x/root"),
+        ] {
+            assert_eq!(s3_object_key(uri).unwrap(), key, "{uri:?}");
+            assert_eq!(normalize_root_uri(uri).unwrap(), uri, "{uri:?}");
+        }
     }
 
     #[test]
@@ -6331,8 +7467,6 @@ mod tests {
         assert!(!unvalidated_config_debug.contains("config-debug-secret"));
         assert!(!unvalidated_config_debug.contains("identity-debug-secret"));
 
-        // The hidden handoff must carry the exact captured credential set to
-        // Lance; callers pass this directly into its redacted accessor.
         let lance_options = root.lance_storage_options().unwrap();
         assert_eq!(
             lance_options
@@ -6395,6 +7529,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         assert!(
@@ -6496,11 +7631,8 @@ mod tests {
         assert_eq!(adapter.read_text(uri).await.unwrap(), "new");
     }
 
-    /// A caller answering its own client by the failure's class (the served
-    /// cluster's control-object reads) gets it from the error, never from its
-    /// text: bytes that are not UTF-8 and an object over the bound fail the
-    /// same way on every read, while an I/O error with no typed kind is
-    /// `Unknown`.
+    /// The served cluster's control-object reads answer their own client by this class,
+    /// never by the error's text.
     #[tokio::test]
     async fn a_failed_bounded_versioned_read_carries_its_failure_kind_issue_1356() {
         let dir = tempfile::tempdir().unwrap();
@@ -6539,9 +7671,8 @@ mod tests {
         );
     }
 
-    /// Where hard links work the probe is negative and cleans up after
-    /// itself. (The positive branch needs a filesystem that refuses
-    /// `hard_link(2)`, e.g. FAT32, which this suite cannot assume.)
+    /// The positive branch needs a filesystem that refuses `hard_link(2)`, such as
+    /// FAT32, which this suite cannot assume.
     #[test]
     fn hard_link_probe_negative_where_links_work_and_leaves_no_residue() {
         let dir = tempfile::tempdir().unwrap();
@@ -6572,8 +7703,6 @@ mod tests {
         }
     }
 
-    /// A missing directory is an inconclusive probe, not a capability
-    /// verdict: callers keep their original error.
     #[test]
     fn hard_link_probe_inconclusive_on_missing_dir() {
         let dir = tempfile::tempdir().unwrap();
@@ -6604,9 +7733,8 @@ mod tests {
             ("s3://bucket/graph/sub", "s3://bucket/graph"),
             ("s3://bucket", "s3://bucket/clone"),
             ("s3://bucket/graph/", "s3://bucket/graph"),
-            ("s3://bucket/graph//sub", "s3://bucket/graph/sub"),
-            ("s3://bucket/graph/sub", "s3://bucket/graph//sub/"),
-            ("s3://bucket//graph", "s3://bucket/graph/clone"),
+            ("s3://bucket/graph//", "s3://bucket/graph/clone/"),
+            ("s3://bucket/graph", "s3://bucket"),
         ] {
             let text = ObjectStorageAdapter::durable_read_through(base, root)
                 .await
@@ -6617,8 +7745,340 @@ mod tests {
                 "{base} and {root}: {text}"
             );
         }
+        for (base, root) in [
+            ("s3://bucket/a^b", "s3://bucket/a%5Eb"),
+            ("s3://bucket/graph", "s3://bucket/gr%61ph/clone"),
+            ("s3://bucket/gr%61ph", "s3://bucket/clone"),
+            ("s3://bucket/graph//sub", "s3://bucket/graph/sub"),
+            ("s3://bucket/graph/sub", "s3://bucket/graph//sub/"),
+            ("s3://bucket//graph", "s3://bucket/graph/clone"),
+            ("s3://bucket/graph", "s3://bucket/graph?clone"),
+            ("s3://bucket/graph", "s3://bucket/graph/./clone"),
+        ] {
+            let text = ObjectStorageAdapter::durable_read_through(base, root)
+                .await
+                .expect_err("a root with two spellings")
+                .to_string();
+            assert!(
+                text.contains("must name one object key"),
+                "{base} and {root}: {text}"
+            );
+        }
         assert!(!s3_prefixes_overlap("graph", "graphs"));
         assert!(!s3_prefixes_overlap("a/graph", "b/graph"));
+    }
+
+    /// GQT cannot name its store's root, and only an `s3://` clone has this prefix.
+    #[test]
+    fn s3_root_key_keeps_a_caret_as_written() {
+        for (uri, key) in [
+            ("s3://bucket/graph", "graph"),
+            ("s3://bucket/a/b//", "a/b"),
+            ("s3://bucket/c^1", "c^1"),
+            ("s3://bucket/c~1/[x]", "c~1/[x]"),
+            ("s3://bucket/~^/g", "~^/g"),
+            ("s3://bucket/a|b*c", "a|b*c"),
+            ("s3://bucket/a%zz", "a%zz"),
+            ("s3://bucket/100%", "100%"),
+            ("s3://bucket", ""),
+        ] {
+            assert_eq!(s3_root_key(uri).unwrap().as_ref(), key, "{uri:?}");
+        }
+        for uri in [
+            "s3://bucket/c%41",
+            "s3://bucket/my graph",
+            "s3://bucket/caf\u{e9}",
+            "s3://bucket/a%5Eb",
+            "s3://bucket/a^%5E",
+            "s3://bucket/a%2Fb",
+            "s3://bucket/{x}",
+            "s3://bucket/gr%61ph/clone",
+            "s3://bucket/a%2520b",
+            "s3://bucket/clone ",
+            "s3://bucket/clone?x",
+            "s3://bucket/clone#f",
+            "s3://bucket/child?x",
+            "s3://bucket//clone",
+            "s3://bucket/a//b",
+            "s3://bucket/graph/../other",
+            "s3://bucket/graph\n",
+        ] {
+            let text = s3_root_key(uri).expect_err("no one key").to_string();
+            assert!(text.contains("must name one object key"), "{uri:?}: {text}");
+        }
+    }
+
+    /// A `.gqt` case cannot name its store's root, give one bucket two names,
+    /// nor put a folder marker in it.
+    #[tokio::test]
+    async fn s3_roots_overlap_in_every_spelling_of_their_bucket() {
+        struct Open {
+            other: Option<&'static [(&'static str, &'static str)]>,
+            folder_marker: Option<&'static str>,
+            base_key: &'static str,
+            root_key: &'static str,
+            base_objects: &'static [(&'static str, &'static str)],
+            refused: Option<&'static str>,
+        }
+        let one = |base_key, root_key, base_objects, refused| Open {
+            other: None,
+            folder_marker: None,
+            base_key,
+            root_key,
+            base_objects,
+            refused,
+        };
+        let object: &'static [(&'static str, &'static str)] = &[("graph/object", "base")];
+        for open in [
+            one("graph", "graph/clone", object, Some("address one bucket")),
+            one(
+                "graph/sub",
+                "graph",
+                &[("graph/sub/a", "1")],
+                Some("address one bucket"),
+            ),
+            one("graph", "graph", object, Some("address one bucket")),
+            one("", "clone", &[("a", "1")], Some("address one bucket")),
+            one("graph", "", object, Some("address one bucket")),
+            one(
+                "graph",
+                "graph/clone",
+                &[("elsewhere/x", "1")],
+                Some("holds no object"),
+            ),
+            one("graph", "other", object, None),
+            one("a/b", "a/bc", &[("a/b/x", "1")], None),
+            Open {
+                other: Some(&[]),
+                ..one("graph", "graph/clone", object, None)
+            },
+            Open {
+                other: Some(&[("graph/object", "another graph")]),
+                ..one("graph", "graph/clone", object, None)
+            },
+            Open {
+                other: Some(object),
+                ..one("graph", "graph/clone", object, Some("holds a copy"))
+            },
+            Open {
+                folder_marker: Some("graph/"),
+                ..one("graph", "graph/clone", object, Some("address one bucket"))
+            },
+            Open {
+                folder_marker: Some("graph/a/"),
+                ..one("graph", "graph/clone", object, Some("address one bucket"))
+            },
+            Open {
+                folder_marker: Some("graph/"),
+                ..one("graph", "graph/clone", &[], Some("holds no object"))
+            },
+            Open {
+                folder_marker: Some("graph/a/"),
+                ..one(
+                    "graph",
+                    "graph/clone",
+                    &[("graph/a", "base")],
+                    Some("address one bucket"),
+                )
+            },
+            Open {
+                folder_marker: Some("graph/a/"),
+                ..one(
+                    "graph",
+                    "graph/clone",
+                    &[("graph/a", "base"), ("graph/object", "base")],
+                    Some("address one bucket"),
+                )
+            },
+        ] {
+            let shape = format!(
+                "root '{}' over base '{}', folder marker {:?}",
+                open.root_key, open.base_key, open.folder_marker
+            );
+            let put = |store: Arc<DynObjectStore>,
+                       objects: &'static [(&'static str, &'static str)]| async move {
+                for (key, bytes) in objects {
+                    let key = ObjectPath::parse(key).unwrap();
+                    store
+                        .put(&key, PutPayload::from_static(bytes.as_bytes()))
+                        .await
+                        .unwrap();
+                }
+            };
+            let held = |store: Arc<DynObjectStore>| async move {
+                let mut keys: Vec<String> = store
+                    .list(None)
+                    .map_ok(|meta| meta.location.to_string())
+                    .try_collect()
+                    .await
+                    .unwrap();
+                keys.sort();
+                keys
+            };
+            let bucket = simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+            if let Some(marker) = open.folder_marker {
+                bucket.put_empty(marker).await.unwrap();
+            }
+            let base_store: Arc<DynObjectStore> = bucket;
+            put(Arc::clone(&base_store), open.base_objects).await;
+            let layer: Arc<DynObjectStore> = match open.other {
+                None => Arc::clone(&base_store),
+                Some(objects) => {
+                    let other: Arc<DynObjectStore> = Arc::new(InMemory::new());
+                    put(Arc::clone(&other), objects).await;
+                    other
+                }
+            };
+            let before = held(Arc::clone(&layer)).await;
+            let root_key = ObjectPath::parse(open.root_key).unwrap();
+            let opened = s3_clone_mount(
+                base_store,
+                "s3://prod/base",
+                ObjectPath::parse(open.base_key).unwrap(),
+                layer.as_ref(),
+                "s3://scratch/root",
+                root_key.clone(),
+            )
+            .await;
+            let after = held(Arc::clone(&layer)).await;
+            match (opened, open.refused) {
+                (Err(error), Some(words)) => {
+                    assert!(error.to_string().contains(words), "{shape}: {error}");
+                    assert_eq!(after, before, "{shape}: written before the refusal");
+                }
+                (Ok(_), None) => {
+                    let mut marked = before.clone();
+                    marked.push(root_key.join("__clone").join("created").to_string());
+                    marked.sort();
+                    assert_eq!(after, marked, "{shape}");
+                }
+                (opened, refused) => panic!(
+                    "{shape}: expected {refused:?}, got {:?}",
+                    opened.map(|_| "an open mount")
+                ),
+            }
+        }
+
+        let failing = ScriptedPutStore::new(Vec::<PutScript>::new());
+        failing
+            .failing_gets
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        let base_store: Arc<DynObjectStore> = Arc::new(InMemory::new());
+        base_store
+            .put(
+                &ObjectPath::from("graph/object"),
+                PutPayload::from_static(b"base"),
+            )
+            .await
+            .unwrap();
+        let layer: Arc<DynObjectStore> = failing.clone();
+        let text = s3_clone_mount(
+            base_store,
+            "s3://prod/base",
+            ObjectPath::from("graph"),
+            layer.as_ref(),
+            "s3://scratch/root",
+            ObjectPath::from("graph/clone"),
+        )
+        .await
+        .expect_err("a probe that fails")
+        .to_string();
+        assert!(text.contains("could not tell"), "{text}");
+        assert_eq!(failing.puts(), 0, "written before the refusal");
+    }
+
+    /// A `.gqt` case cannot put a folder marker in its bucket.
+    #[tokio::test]
+    async fn a_simulated_base_object_beside_a_folder_marker_keeps_its_size_in_a_clone() {
+        let base = simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+        let object = ObjectPath::from("graph/a");
+        base.put(&object, PutPayload::from_static(b"base"))
+            .await
+            .unwrap();
+        base.put_empty("graph/a/").await.unwrap();
+        let own = base.head(&object).await.unwrap();
+        let layer: Arc<DynObjectStore> =
+            simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+        let mount = s3_clone_mount(
+            base,
+            "s3://prod/base",
+            ObjectPath::from("graph"),
+            layer.as_ref(),
+            "s3://scratch/root",
+            ObjectPath::from("clone"),
+        )
+        .await
+        .unwrap();
+        let seen = mount
+            .store(layer)
+            .head(&ObjectPath::from("clone/a"))
+            .await
+            .unwrap();
+        assert_eq!((seen.size, seen.e_tag), (own.size, own.e_tag));
+    }
+
+    /// The storage half of what a `.gqt` case reaches through the DST environment.
+    #[tokio::test]
+    async fn read_through_storage_opens_an_s3_clone_on_simulated_buckets() {
+        let base = simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+        let _base_names = base
+            .answer_to(&["simulated-open-base", "simulated-open-base-again"])
+            .unwrap();
+        let root = simulated_bucket::SimulatedBucket::new(simulated_bucket::Provider::S3);
+        let _root_names = root.answer_to(&["simulated-open-root"]).unwrap();
+        base.put(
+            &ObjectPath::from("graph/object"),
+            PutPayload::from_static(b"base"),
+        )
+        .await
+        .unwrap();
+        let held = |bucket: Arc<simulated_bucket::SimulatedBucket>| async move {
+            let mut keys: Vec<String> = bucket
+                .list(None)
+                .map_ok(|meta| meta.location.to_string())
+                .try_collect()
+                .await
+                .unwrap();
+            keys.sort();
+            keys
+        };
+
+        let clone = ObjectStorageAdapter::durable_read_through(
+            "s3://simulated-open-base/graph",
+            "s3://simulated-open-root/clone",
+        )
+        .await
+        .unwrap();
+        let read = clone
+            .read_text("s3://simulated-open-root/clone/object")
+            .await
+            .unwrap();
+        assert_eq!(read, "base", "an object the root lacks is the base's");
+        clone
+            .write_text("s3://simulated-open-root/clone/own", "clone")
+            .await
+            .unwrap();
+        assert_eq!(held(Arc::clone(&base)).await, ["graph/object"]);
+        assert_eq!(
+            held(root).await,
+            ["clone/__clone/created", "clone/own"],
+            "the marker and the write are the root's"
+        );
+
+        let refused = ObjectStorageAdapter::durable_read_through(
+            "s3://simulated-open-base/graph",
+            "s3://simulated-open-base-again/graph/clone",
+        )
+        .await
+        .err()
+        .map(|error| error.to_string());
+        assert!(
+            refused
+                .as_deref()
+                .is_some_and(|text| text.contains("address one bucket")),
+            "{refused:?}"
+        );
+        assert_eq!(held(base).await, ["graph/object"]);
     }
 
     #[tokio::test]
@@ -6723,6 +8183,7 @@ mod tests {
         let inner = outer.join("inner");
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(inner.join("a"), b"base a").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut pairs = vec![
             (outer.clone(), outer.clone()),
             (outer.clone(), inner.join("new")),
@@ -6755,16 +8216,12 @@ mod tests {
         assert!(!inner.join("new").exists());
     }
 
-    /// A generic create-if-absent failure on a link-capable filesystem keeps
-    /// the original backend error: the enriched diagnostic fires only when
-    /// the probe proves hard links are refused.
     #[tokio::test]
     async fn create_if_absent_failure_keeps_backend_error_where_links_work() {
         let dir = tempfile::tempdir().unwrap();
         let adapter = ObjectStorageAdapter::local();
-        // A destination whose parent is a regular FILE makes PutMode::Create
-        // fail at staging, before any hard link. The probe on the parent is
-        // inconclusive (unwritable dir), so the original error survives.
+        // The parent is a regular file, so the create fails at staging, before any hard
+        // link, and the probe of the parent is inconclusive.
         let blocker = dir.path().join("blocker");
         std::fs::write(&blocker, "not a directory").unwrap();
         let uri = format!("{}/child.txt", blocker.display());

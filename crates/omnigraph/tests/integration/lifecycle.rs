@@ -5,7 +5,7 @@ use std::fs;
 use omnigraph::db::{
     GraphCreateReconciliation, InitOptions, Omnigraph, PreparedGraphCreate, ReadTarget,
 };
-use omnigraph_compiler::schema::parser::{parse_persisted_schema_contract, parse_schema};
+use omnigraph_compiler::schema::parser::parse_schema;
 use omnigraph_compiler::{
     SchemaIR, SchemaIdentityDomain, compile_schema_shape, resolve_schema_ir, schema_ir_hash,
     schema_ir_pretty_json,
@@ -15,10 +15,6 @@ use crate::helpers::*;
 
 fn compile_shape(source: &str) -> omnigraph_compiler::SchemaShape {
     compile_schema_shape(&parse_schema(source).unwrap()).unwrap()
-}
-
-fn compile_persisted_shape(source: &str) -> omnigraph_compiler::SchemaShape {
-    compile_schema_shape(&parse_persisted_schema_contract(source).unwrap()).unwrap()
 }
 
 /// Replace the `schema_contract` row of main's `__manifest` with `source` and
@@ -448,13 +444,13 @@ async fn init_creates_graph() {
         db.internal_schema_version_of(ReadTarget::branch("main"))
             .await
             .unwrap(),
-        17,
-        "fresh graphs are stamped v17: current state in `__manifest`, settled commits in `__history`"
+        omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
+        "init writes the current format on main"
     );
     assert_eq!(
         omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION,
-        17,
-        "the writer's stamp constant is the released format number"
+        20,
+        "fresh graphs use the durable cleanup release format"
     );
     assert_eq!(contract_row.source, TEST_SCHEMA);
     assert!(snap.dataset("node:Person").is_some());
@@ -484,7 +480,7 @@ async fn init_creates_graph() {
 
     assert!(
         !dir.path().join("_stream_tokens.lance").exists(),
-        "fresh v6 roots must not create the abandoned token-authority dataset"
+        "fresh roots must not create the abandoned token-authority dataset"
     );
     let mut pending = vec![dir.path().to_path_buf()];
     while let Some(directory) = pending.pop() {
@@ -494,7 +490,7 @@ async fn init_creates_graph() {
             assert_ne!(
                 entry.file_name().to_string_lossy(),
                 "_mem_wal",
-                "fresh v6 roots must not create MemWAL storage"
+                "fresh roots must not create MemWAL storage"
             );
             if path.is_dir() {
                 pending.push(path);
@@ -505,16 +501,16 @@ async fn init_creates_graph() {
     assert_eq!(db.catalog().node_types.len(), 2);
     assert_eq!(db.catalog().edge_types.len(), 2);
     assert_eq!(
-        db.catalog().node_types["Person"].key_property(),
-        Some("name")
+        db.catalog().node_types["Person"].key,
+        Some(vec!["name".to_owned()])
     );
 }
 
 #[tokio::test]
-async fn open_accepts_historical_body_unique_but_init_rejects_it_issue_1305() {
+async fn init_and_open_reject_unenforceable_body_unique_issue_1305() {
     // Body-level `@unique` was admitted on Blob, list and vector members, none
     // of which the write path can enforce (issue 1305 for list and vector).
-    // New admission refuses each; a graph that already holds one still opens.
+    // Check the same rule for fresh and stored schema sources.
     const CASES: [(&str, &str, &str); 3] = [
         (
             r#"
@@ -581,117 +577,15 @@ node Document {
         let accepted = db.catalog().bound_schema_ir().unwrap().clone();
         drop(db);
 
-        let historical_ir =
-            resolve_schema_ir(&accepted, &compile_persisted_shape(historical_schema))
-                .unwrap()
-                .schema_ir;
-        publish_schema_contract_row(uri, historical_schema, &historical_ir).await;
-
-        let reopened = Omnigraph::open(uri)
-            .await
-            .unwrap_or_else(|error| panic!("historically admitted schema must open: {error}"));
-        assert_eq!(reopened.schema_source().as_str(), historical_schema);
-        assert!(
-            reopened
-                .snapshot_of(ReadTarget::branch("main"))
-                .await
-                .unwrap()
-                .dataset("node:Document")
-                .is_some()
-        );
+        publish_schema_contract_row(uri, historical_schema, &accepted).await;
+        for result in [
+            Omnigraph::open(uri).await,
+            Omnigraph::open_read_only(uri).await,
+        ] {
+            let error = result.err().expect("reject unsupported stored constraint");
+            assert!(error.to_string().contains(refusal), "{error}");
+        }
     }
-}
-
-#[tokio::test]
-async fn historical_body_unique_list_ends_by_dropping_its_property_issue_1305() {
-    // The guide's exit for a historically admitted `@unique` on a list:
-    // dropping every property it names removes it in one apply, and the
-    // property can then be added back without it and written. A constraint
-    // that also names a property that stays cannot be removed in place.
-    const BASE_SCHEMA: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-}
-"#;
-    const UNIQUE_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-    @unique(tags)
-}
-"#;
-    const UNIQUE_LABEL_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-    tags: [String]?
-    @unique(label, tags)
-}
-"#;
-    const WITHOUT_TAGS: &str = r#"
-node Document {
-    title: String @key
-    label: String?
-}
-"#;
-    const TAGS_ROW: &str = r#"{"type":"Document","data":{"title":"a","tags":["x","y"]}}"#;
-
-    async fn historical_graph(dir: &tempfile::TempDir, historical_schema: &str) -> Session {
-        let uri = dir.path().to_str().unwrap();
-        let db = Omnigraph::init(uri, BASE_SCHEMA).await.unwrap();
-        let accepted = db.catalog().bound_schema_ir().unwrap().clone();
-        drop(db);
-        let historical_ir =
-            resolve_schema_ir(&accepted, &compile_persisted_shape(historical_schema))
-                .unwrap()
-                .schema_ir;
-        publish_schema_contract_row(uri, historical_schema, &historical_ir).await;
-        helpers::session(Omnigraph::open(uri).await.unwrap())
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = historical_graph(&dir, UNIQUE_TAGS).await;
-    let error = db
-        .load("main", TAGS_ROW, omnigraph::loader::LoadMode::Merge)
-        .await
-        .expect_err("the historical @unique(tags) refuses a write that sets tags");
-    assert!(
-        error.to_string().contains("unsupported column type List(")
-            && error.to_string().contains("for @unique/@key enforcement"),
-        "{error}"
-    );
-
-    db.db()
-        .apply_schema(WITHOUT_TAGS)
-        .await
-        .expect("dropping the only property @unique names removes the constraint");
-    db.db()
-        .apply_schema(BASE_SCHEMA)
-        .await
-        .expect("the property comes back without the constraint");
-    db.load("main", TAGS_ROW, omnigraph::loader::LoadMode::Merge)
-        .await
-        .expect("a write that sets tags succeeds once the constraint is gone");
-    assert_eq!(db.db().schema_source().as_str(), BASE_SCHEMA);
-    assert_eq!(count_rows(db.db(), "node:Document").await, 1);
-
-    let dir = tempfile::tempdir().unwrap();
-    let db = historical_graph(&dir, UNIQUE_LABEL_TAGS).await;
-    let error = db
-        .db()
-        .apply_schema(WITHOUT_TAGS)
-        .await
-        .expect_err("a constraint that also names a kept property cannot end in place");
-    assert!(
-        error
-            .to_string()
-            .contains("removing constraints from 'Document' is not supported"),
-        "{error}"
-    );
-    assert_eq!(db.db().schema_source().as_str(), UNIQUE_LABEL_TAGS);
 }
 
 #[tokio::test]
@@ -988,7 +882,7 @@ async fn write_capture_rejects_schema_ir_tables_missing_from_manifest() {
     let err = db
         .load_jsonl(
             r#"{"type":"Person","data":{"name":"blocked"}}"#,
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .expect_err("write preparation must reject schema/manifest identity drift");
@@ -1035,13 +929,13 @@ async fn refresh_detects_identity_aba_when_source_bytes_are_unchanged() {
     );
 }
 
-/// An open of a root without a graph fails, and so does the open of a graph
-/// whose live manifest names a missing object, with the same storage kind.
-/// `exists` tells them apart: only a root without a `__manifest` dataset is
-/// absent, so a damaged graph never reads as a missing one. The bound form
-/// answers as the unbound one does.
+/// An open of a root without a graph is refused as a typed not-found, in both
+/// open modes, while the open of a graph whose live manifest names a missing
+/// object stays a storage failure. The open and `exists` agree: only a root
+/// without a `__manifest` dataset is absent, so a damaged graph never reads
+/// as a missing one. The bound form answers as the unbound one does.
 #[tokio::test]
-async fn open_nonexistent_fails_and_exists_reports_only_dataset_absence() {
+async fn open_nonexistent_is_refused_as_not_found_and_exists_reports_only_dataset_absence() {
     use omnigraph::error::StorageFailureKind;
     use omnigraph::storage::{CapturedStorageBinding, StorageDestination, storage_for_binding};
     let not_found = |error: omnigraph::error::OmniError| {
@@ -1067,8 +961,29 @@ async fn open_nonexistent_fails_and_exists_reports_only_dataset_absence() {
             .await
             .unwrap()
     );
-    not_found(Omnigraph::open(absent).await.err().unwrap());
-    not_found(Omnigraph::open_read_only(absent).await.err().unwrap());
+    let no_graph = |error: omnigraph::error::OmniError| {
+        assert!(
+            matches!(
+                &error,
+                omnigraph::error::OmniError::Manifest(manifest)
+                    if manifest.kind == omnigraph::error::ManifestErrorKind::NotFound
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("no graph at"), "{error}");
+    };
+    no_graph(Omnigraph::open(absent).await.err().unwrap());
+    no_graph(Omnigraph::open_read_only(absent).await.err().unwrap());
+    no_graph(
+        Omnigraph::open_with_storage(absent, bound(absent))
+            .await
+            .err()
+            .unwrap(),
+    );
+    assert!(
+        !std::path::Path::new(absent).exists(),
+        "a refused open creates nothing"
+    );
 
     let root = dir.path().join("graph");
     let uri = root.to_str().unwrap();
@@ -1294,8 +1209,9 @@ mod local_create_if_absent_probe {
 
     use async_trait::async_trait;
     use omnigraph::db::Omnigraph;
-    use omnigraph::error::{OmniError, Result};
-    use omnigraph::storage::{ListDirBounds, StorageAdapter, storage_for_uri};
+    use omnigraph::storage::{
+        ListDirBounds, StorageAdapter, StorageError, StorageResult, storage_for_uri,
+    };
 
     use crate::helpers;
 
@@ -1340,11 +1256,11 @@ mod local_create_if_absent_probe {
 
     #[async_trait]
     impl StorageAdapter for ProbeRefusingAdapter {
-        async fn read_text(&self, uri: &str) -> Result<String> {
+        async fn read_text(&self, uri: &str) -> StorageResult<String> {
             self.inner.read_text(uri).await
         }
 
-        async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>> {
+        async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists(uri).await
         }
 
@@ -1352,7 +1268,7 @@ mod local_create_if_absent_probe {
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists_bounded(uri, max_bytes).await
         }
 
@@ -1360,47 +1276,47 @@ mod local_create_if_absent_probe {
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<Vec<u8>>> {
+        ) -> StorageResult<Option<Vec<u8>>> {
             self.inner
                 .read_bytes_if_exists_bounded(uri, max_bytes)
                 .await
         }
 
-        async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
+        async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
             self.inner.write_text(uri, contents).await
         }
 
-        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
+        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
             self.inner.write_bytes(uri, contents).await
         }
 
-        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
+        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
             if Self::is_probe(uri) {
                 let attempt = self.probe_attempts.fetch_add(1, Ordering::Relaxed);
                 if self.collide_once && attempt == 0 {
                     return Ok(false);
                 }
-                return Err(OmniError::manifest_internal(SENTINEL));
+                return Err(StorageError::Internal(SENTINEL.into()));
             }
             self.inner.write_text_if_absent(uri, contents).await
         }
 
-        async fn exists(&self, uri: &str) -> Result<bool> {
+        async fn exists(&self, uri: &str) -> StorageResult<bool> {
             self.inner.exists(uri).await
         }
 
-        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()> {
+        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
             self.inner.rename_text(from_uri, to_uri).await
         }
 
-        async fn delete(&self, uri: &str) -> Result<()> {
+        async fn delete(&self, uri: &str) -> StorageResult<()> {
             if Self::is_probe(uri) {
                 self.deleted_probe.store(true, Ordering::Relaxed);
             }
             self.inner.delete(uri).await
         }
 
-        async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
+        async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
             self.inner.list_dir(dir_uri).await
         }
 
@@ -1409,14 +1325,24 @@ mod local_create_if_absent_probe {
             dir_uri: &str,
             matching_suffix: &str,
             bounds: ListDirBounds,
-        ) -> Result<Vec<String>> {
+        ) -> StorageResult<Vec<String>> {
             self.inner
                 .list_dir_bounded(dir_uri, matching_suffix, bounds)
                 .await
         }
 
-        async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)> {
+        async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
             self.inner.read_text_versioned(uri).await
+        }
+
+        async fn read_text_versioned_if_exists_bounded(
+            &self,
+            uri: &str,
+            max_bytes: u64,
+        ) -> StorageResult<Option<(String, String)>> {
+            self.inner
+                .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                .await
         }
 
         async fn write_text_if_match(
@@ -1424,13 +1350,13 @@ mod local_create_if_absent_probe {
             uri: &str,
             contents: &str,
             expected_version: &str,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner
                 .write_text_if_match(uri, contents, expected_version)
                 .await
         }
 
-        async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
+        async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
             self.inner.delete_prefix(prefix_uri).await
         }
     }

@@ -20,6 +20,7 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
 
 For object storage, replace `./company-brain` with the cluster root, for example
 `s3://company-data/omnigraph/company-brain`.
+`--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
@@ -44,22 +45,18 @@ claim, not a restart or recovery path; see
 
 ### Logs
 
-Use [server logs and traces](observability.md) for JSON logging, optional OTLP
-export and correlation with incoming W3C trace context.
+See [server logs and traces](observability.md) for JSON logs, OTLP export and W3C trace context.
 
 ## HTTP contract
 
-Refresh the CLI, server and HTTP integrations together ([0.14 release notes](../../releases/v0.14.0.md)). Every protected
-request requires exactly one `Omnigraph-Http-Api: 0.14`: graph, registry and
-cluster-deployment calls, including `/graphs/discovery`, JSON, streams and Blob GET/HEAD. Missing,
-duplicate, combined or unsupported values return `400 api_contract_mismatch`
-after authentication but before graph lookup, body decoding or execution. This HTTP identifier is
-separate from package/storage versions and grants no permission. Earlier prerelease builds also use `0.14`,
-so header admission cannot detect their older shapes; refresh components together and regenerate SDKs.
+Upgrade the CLI, server and integrations together for contract `0.15`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
+Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
+requires exactly one `Omnigraph-Http-Api: 0.15`. Missing, duplicate, combined or unsupported values return
+`400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution.
+The header grants no permission and identifies neither package nor storage version.
 
-Ordinary responses, including errors and streams, carry the same header. Check
-it before decoding or emitting the body. A missing/incompatible response header
-means unknown effects, never permission to replay. Proxies must preserve it both ways.
+Proxies must preserve the header both ways. Check it on all ordinary responses, including errors and streams,
+before decoding or emitting the body. A missing or incompatible response header leaves effects unknown. Never replay on that basis.
 
 Server URLs name the service root, including its proxy prefix. Select a graph
 with `--graph`, `default_graph` or `alias.graph`. Migrate graph-qualified server
@@ -73,15 +70,20 @@ Every composed route must retain that captured choice. A more specific target
 with another owner or anonymous access blocks the request before discovery;
 the CLI never switches credentials to match the nested route.
 
-Public `/healthz`, `/readyz` and `/openapi.json` need no header and identify the
-contract in their responses. Before every graph, registry or deployment request, the CLI sends
-`HEAD /healthz` to that base with a five-second bound, no bearer, body consumption
-or cache. Failure prevents data dispatch. Each request adds one discovery round
-trip; its existing deadline stays separate. Neither request follows redirects
-or retries automatically. Older clients/servers without this contract are unsupported.
+Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it. Before each protected request,
+the CLI sends an uncached, credential-free `HEAD /healthz` with a five-second deadline. Failure prevents dispatch.
+Neither request follows redirects or retries automatically. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
 
-MCP/OAuth metadata neither require nor return this header; managed control-plane
-APIs keep their separate protocol.
+Read responses include `columns` in projection order. Schema responses include `system_columns` and `catalogue_source`.
+
+### Request fields
+
+JSON request objects and branch selectors reject unknown keys with `400 bad_request`. Keep URL parameters off
+JSON operations. Upgrade every server first, since older builds can ignore extra keys even under HTTP 0.14.
+
+- Put `branch` in the body for JSON loads, queries and mutations. Raw NDJSON loads take `?branch=probe` in the URL. Omission selects `main`.
+- To preview a merge, send `{"source":"probe","dry_run":true}` to `POST /graphs/{graph_id}/branches/merge`.
+  Check the JSON your client sends. If it drops `dry_run`, the server receives a real merge request.
 
 ## Authentication
 
@@ -138,8 +140,8 @@ cluster id, and cluster incarnation. Invalid trust or a root mismatch refuses
 startup before graphs open. Trust alone requires bearer authentication. The
 server verifies tokens locally; it does not contact an identity or control
 service. The provisioning operator owns supplying the correct identity binding.
-The [trust and credential format](../../rfcs/0053-offline-data-token-verification.md#public-trust-and-root-binding)
-defines the machine-written file.
+[Data credential trust](identity-trust-files.md#data-credential-trust) is the
+reference for the machine-written file and the credential.
 
 Signed credentials use the actor `principal:<immutable-principal-id>`. A caller
 cannot change its actor through request headers or JSON. The server accepts
@@ -193,8 +195,8 @@ unqualified machine identities refuse. Every refresh must request the exact
 resource again and check the returned audience.
 
 Supply at most four RSA keys, 1,000 subject mappings and 256 KiB per public file.
-The [resource identity contract](../../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients)
-defines the versioned format. Authority is held by whoever can publish this
+[OIDC identity admission](identity-trust-files.md#oidc-identity-admission) is the
+reference for the file and the token. Authority is held by whoever can publish this
 file; it contains no provider secret or graph policy. Protect its filesystem
 permissions and publish complete updates atomically.
 
@@ -228,6 +230,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Run an inline conditional mutation |
 | `/graphs/{graph_id}/queries` | List and invoke stored queries, including conditional mutations |
 | `/graphs/{graph_id}/load`, `/load/ndjson` | Bounded batch loading |
+| `/graphs/{graph_id}/load/check`, `/load/ndjson/check` | [Validate a batch without writing](../mutations/load-check-and-report.md#check-a-load-without-writing) |
 | `/graphs/{graph_id}/blob` | GET/HEAD one Blob cell; PUT/DELETE to replace or clear it |
 | `/graphs/{graph_id}/branches` | Branch management and merge, a detailed listing (`GET /branches?detailed=true`), a merge dry run (`dry_run: true`), a branch's diff against its merge base (`GET /branches/diff`) and that merge base (`GET /branches/merge-base`) |
 | `/graphs/{graph_id}/snapshot`, `/commits` | Snapshot (`internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version), history (paged with `limit` and `page_token`), per-commit changes, and the unpublished commits of a branch (`GET /commits?listing=unpublished`, `POST /commits/{commit_id}/publish`, `DELETE /commits/{commit_id}`) |
@@ -235,6 +238,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | `/graphs/{graph_id}/schema` | Show the accepted schema |
 | `GET /graphs/{graph_id}/access` | The caller's own actor and the actions its credential allows; see [Learn your access](policy.md#learn-your-access) |
 | `/graphs/{graph_id}/export` | Stream a branch snapshot as JSONL |
+| `/graphs/{graph_id}/operations` | Submit a [recorded](recorded-operations.md) optimize (`POST /operations/optimize`), look one up (`GET /operations/{operation_id}`) or cancel it (`POST /operations/{operation_id}/cancel`); off unless `OMNIGRAPH_OPERATION_ROUTES=true` |
 
 `/query` also serves `branch list`, the branch reads (`branch diff`, `branch merge-base`, `branch merge … dry run`), `show`, and [explain](../queries/explain.md).
 `/mutate` serves `branch create`, `branch delete`, `branch merge`, `commit publish`,
@@ -247,7 +251,7 @@ parameter; see [Session settings](../queries/index.md#session-settings).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/query \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
@@ -266,15 +270,15 @@ writes go to `/mutate` and may select a target `branch`.
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
-  -d '{"params":{"name":"Ada"}}'
+  -d '{"expect_mutation":false,"params":{"name":"Ada"}}'
 ```
 
-Authorization denials for stored-query invocation appear as `404`, preventing
-callers from probing registry names. A stored query then receives the normal
-`read` or `change` authorization check for its body.
+Every JSON body requires `expect_mutation`, even without parameters. Use `false` for reads or `true` for mutations.
+Missing or mismatched intent and undeclared names in `params` return `400` before execution. Omitted nullable parameters bind null.
+Invocation denials return `404` to prevent registry probing. The normal `read` or `change` check still applies.
 
 ## Conditional mutations
 
@@ -283,7 +287,7 @@ acting on:
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
-  -H 'Omnigraph-Http-Api: 0.14' \
+  -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \
@@ -291,8 +295,8 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
 ```
 
 Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with
-that header. Ordinary `/mutate` and `/queries/{query_name}`
-reject it rather than ignore the condition. Never fall back to an unconditional
+that header and `"expect_mutation": true` in the JSON body. Ordinary `/mutate` and `/queries/{query_name}`
+reject the header. Never fall back to an unconditional
 route after a conditional request fails.
 
 The header must contain one raw commit id; wildcard, quoted, weak-ETag, and
@@ -301,24 +305,22 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-Successful mutation and load responses contain `commit`, the exact commit
-receipt for that attempt. A successful mutation with no matching entities
-returns `"commit": null`.
+A published mutation or load returns its exact `commit` receipt with `"kind":"published"` and `"published":true`.
+A mutation with no matches, a checked load or a load that rejects every record returns `"commit": null`.
 
 ## Load NDJSON
 
-`POST /graphs/{graph_id}/load/ndjson` accepts logical node and edge records with
-`Content-Type: application/x-ndjson`. The request is one bounded atomic graph
-batch; it is not a durable stream or an unbounded ingestion session. Split a
-larger feed into batches and wait for each response before acknowledging it
-upstream.
+`POST /graphs/{graph_id}/load/ndjson` takes one bounded atomic batch of
+[node and edge records](../mutations/index.md) with `Content-Type: application/x-ndjson`.
+Split larger feeds and read each [report](../mutations/load-check-and-report.md) before acknowledging upstream.
+The branch defaults to `main`. A missing target requires `from`.
+JSON and NDJSON loads and checks require `mode`. Choose `append`, `upsert`, `replace` or `overwrite`.
+Omitted and retired modes fail before branch creation. Send [CSV statements](../mutations/index.md#csv-loading) to `/mutate`.
 
-HTTP loading defaults to `mode=merge` and branch `main`. A missing target branch
-is an error unless the request supplies `from`. This differs from the CLI,
-where `--mode` is always required.
-
-See [Mutations and loading](../mutations/index.md) for the record shape and load
-modes, including [CSV statements on `/mutate`](../mutations/index.md#csv-loading).
+For validation, append `/check` to the NDJSON or JSON load path. Proxies must preserve that suffix.
+Removing it can publish the batch. Omit the `check` parameter or field on every HTTP load route.
+**Upgrade the CLI and server before [remote checks](../mutations/load-check-and-report.md#check-a-load-without-writing).**
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
 
 ## Deliver Blob values
 

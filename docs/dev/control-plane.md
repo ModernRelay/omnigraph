@@ -28,9 +28,21 @@ The CLI selects the storage root from its captured target. `--config` supplies
 source only; an optional source `storage:` is an equality assertion against that
 root. Relative assertions resolve against the source directory. Server capture
 checks its authenticated canonical root, and the server independently validates
-canonical identity under its admission. Graph roots are derived as
-`graphs/<graph_id>.omni` beneath that root. Embedded/server callers retain their
-existing configuration-owned root selection.
+canonical identity under its admission. Accepting a graph creation records the
+exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
+Recovery uses that root. The achieved revision keeps the root's name,
+`<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
+cluster root the ledger is read from, so the ledger records no location for an
+applied graph. That is all it settles about a cluster read from another path:
+a named branch still reads the data it inherited at the path where the branch
+was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+Every outstanding deployment settles only under the canonical root that
+accepted it, whatever it changes: its stored input records that root, and an
+outstanding create or delete records its exact graph root. Storage-owner
+status can inspect a copied ledger. Reconciliation at the copy returns
+`deployment_root_mismatch` with the original root, where the operator checks
+the ID's current status. Declaring a removed ID again allocates a fresh root.
+Embedded and server callers retain their configuration-owned cluster root selection.
 
 ## Managed CLI sessions
 
@@ -39,16 +51,13 @@ target references it and pins cluster identity/incarnation plus an optional data
 endpoint. Whole-document structural validation precedes selected credential and
 runtime capability checks. Registration consumes authenticated endpoint attestation;
 refresh verifies unchanged incarnation and never synthesizes a route. This does
-not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md)
-and [decision](../rfcs/2026-10-20-operator-connections-and-credential-providers.md).
+not qualify BYOC private routing. See the [operator reference](../user/cli/targets.md).
 
-Pending/accepted lifecycle evidence remains separate from configuration and
-credential custody. Preserve it across removal, logout and upgrade. Retiring the
-old grammar does not authorize discarding unresolved work or replaying it under
-a new identity. `config recover-operations --source DIR --profile NAME`
-preserves matching legacy folder evidence without accepting old configuration
-or submitting remote operations; `managed/lifecycle/pending` owns that copy/retire
-protocol.
+Pending and accepted lifecycle records remain separate from configuration
+and credentials. Preserve them across removal and logout. Finish outstanding
+work with the CLI that wrote the records before switching releases. The CLI
+refuses older bindings and journals. It cannot import prior project records
+or replay unresolved work under a new identity.
 
 The CLI's managed HTTP adapter obtains current access before each new request,
 including status polls. A rotating credential pair lives only in the OS
@@ -57,9 +66,9 @@ Profile-scoped coordination and a persisted pending marker prevent duplicate
 client exchanges; the provider owns credential rotation and session authority.
 The API verifies provider access and maps it to a stable principal. An uncertain
 exchange never authorizes a write replay.
-The protocol and cache compatibility boundaries are specified in
-[the identity and applied-policy RFC](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients); user behavior and limits
-are in the [CLI reference](../user/cli/reference.md#managed-cluster-commands).
+The retry budgets are constants of
+`crates/omnigraph-cli/src/managed/auth/renewal.rs`; session lifetimes and cache
+compatibility are in [managed data access](../user/cli/managed-data.md#cached-access-and-routing).
 
 Ordinary managed deployment uses immutable `/plans` previews and scoped
 `/deployments` delivery, separate from cloud lifecycle operations. The adapter
@@ -81,33 +90,37 @@ scope, response validation and refusal tests.
 
 | Path | Role |
 |---|---|
-| `__cluster/state.json` | Applied ledger; v2 also owns outstanding deployment authority and bounded results |
+| `__cluster/state.json` | Applied resources, outstanding deployment authority, bounded results and the admission stamp |
 | `__cluster/resources/` | Content-addressed queries, policies and immutable deployment bundles |
-| `__cluster/recoveries/` | Legacy evidence read only during explicit conversion checks |
+| `__cluster/recoveries/` | Retired evidence. Operation IDs cannot identify a graph. Serving and writer admission refuse pending records without reading their bodies. Plan, status and observe report their locations. |
 | `__cluster/approvals/` | Preserved legacy audit artifacts; no operational approval writer |
-| `__cluster/lock.json` | Persisted control lock; v2 lifetime cluster admission |
+| `__cluster/lock.json` | Persisted control lock for lifetime cluster admission |
+| `__cluster/lease/<lock_id>/` | Heartbeats and the takeover claim of a leased S3 serving lock |
 | `__cluster/operations.json` | The operation record: each admission scope's active operation, unresolved publications, bounded terminal results, the eviction mark and each kind's state per graph |
-| `graphs/<id>.omni/` | Derived graph roots managed through apply |
+| `graphs/<id>.<incarnation>.omni/` | One physical root per graph creation, recorded by name in the applied revision |
 
 All stored control objects use the shared storage adapter. Filesystem replacement and object-store PUT/CAS details stay below that boundary; higher layers deal in versioned reads, conditional writes, and normalized roots.
 
 The engine has no ordinary graph recovery sidecar: schema, table pins and
-lineage publish together in `__manifest`. Ledger v2 stores prepared schema and
-graph-birth and graph-deletion authority in one outstanding record. Legacy control evidence is
-preserved for explicit conversion checks, never executed by a fallback sweep.
+lineage publish together in `__manifest`. The deployment ledger stores prepared schema and
+graph-birth and graph-deletion authority in one outstanding record. Only the
+build that wrote older recovery evidence can resolve it.
 
 ## Operation record
 
 `__cluster/operations.json` (`omnigraph_cluster::OperationRecord`) is
-separate from `state.json`, whose `deny_unknown_fields` ledger older binaries
-must keep reading. It names the cluster's ledger id; a record naming another
-ledger is refused with `operation_record_foreign` and never merged. Only the
-lock holder writes it, and in that process every read a write follows and
-every write hold the admission's record gate (`ClusterAdmission::lock_operations`,
-`update_operations`: read, apply, one conditional put), the server's routes,
-the runs' state changes and the graph deletion's settlement alike; the
-server's live-run set changes under the same gate, so a lookup never meets a
-run that ended while its record was still active. Each write is a conditional put against the version read: at
+separate from the deployment ledger. Each serving admission copies the ledger's
+lock ID and generation into the valid operation record before serving. It
+conditionally creates an empty record on confirmed absence. Every ordinary
+record update checks the stamp and writes against the version it read. A
+late write that wins before transfer survives in the successor's record.
+A foreign, unreadable or unstamped record stays in place. Graph queries can
+still serve. Recorded operations report the reason, and graph deletion skips
+that record. Under the lock, `ClusterAdmission::lock_operations`
+serializes the server routes, run updates and deletion settlement. Each caller
+holds the gate from the initial read through the conditional write. The server
+updates its live-run set under the same gate so a lookup sees a consistent
+record and run state. Each write uses the version read at that transition:
 acceptance, when the run starts, in the optimize run's before-publish hook
 (`publishing`, with the intent nonce, the input head and the per-table
 outcomes), and at the end. The record is generic over `kind`: the header
@@ -136,20 +149,20 @@ deployment's drain of the graph.
 
 ## Deployment ledger
 
-`deployment.rs` and `deployment/execution.rs` own the sole v2 protocol. Fresh
-apply bootstraps v2 directly; explicit stopped-writer conversion preserves an
-existing v1 cluster's resources, identities and history. Conversion neither
-resets graphs nor migrates their storage format. Unknown versions and
-`state.lock: false` refuse. There is no offline/online mode field and no legacy
-apply, import, refresh or approval executor.
-
-The same explicit `cluster upgrade-ledger --writers-stopped` path removes
-obsolete runtime fields from completed v2 receipts after validating their prior
-shape and consistency. It preserves ledger identity, deployment sequence, exact
-outcomes and applied resources with one conditional replacement. Normal decoding
-uses that same validation to report `ledger_upgrade_required` for a recognized
-prior receipt, never to accept converted state. Malformed or unknown state stays
-invalid; outstanding work must finish under its originating build.
+Fresh apply creates ledger v5 under its bootstrap lock at `state_revision` 1.
+Every persisted ledger requires a positive revision, including an empty
+cluster's. A successful status read reports zero only when no ledger exists.
+Each new writer admission records its lock ID and advances the admission
+generation by a conditional ledger replacement. Stamping preserves the deployment revision,
+inputs and results. Only a definite version conflict permits another logical
+stamp attempt, up to six submissions per object per admission. An unresolved
+response requires read-back or recovery. When a served deployment or operation-record
+request detects a replaced lock or stamp, it closes process admission before
+returning, including for read-only observations. Only fresh bootstrap initializes
+ledger v5. Readers check the version before decoding the ledger body. Every
+other version fails with `unsupported_state_version`, including during plan,
+status and observe. There is no offline converter. Deployment refuses
+`state.lock: false`.
 
 Apply manages graphs, schemas, queries, policies and provider/Blob bindings.
 Runtime changes are validated before effects and activated with the achieved
@@ -157,10 +170,11 @@ revision. Retained roots, trust and storage format stay fixed. Removing a graph
 from desired configuration deletes its exact managed root, including all branches,
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
-repair refuse. Normal engine open requires v14 to v17; server HTTP requires v0.14.
+repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
+requires HTTP contract 0.15.
 
 The applied revision and every achieved base retain each graph's exact source/IR
-digests and identity domain/version, captured coherently during conversion and
+digests and identity domain/version, captured at graph creation and
 advanced by successful schema outcomes. Serving and preparation of every affected graph compare
 this identity even after receipt eviction, rejecting a recreated graph with
 identical schema text. Unaffected graph opens are skipped. Ordinary apply never
@@ -169,7 +183,7 @@ adopts foreign schema identity as an implicit correction.
 Config capture reads each source once, preserving exact bytes by digest.
 Immutable bundles and prepared engine intents are bounded before acceptance,
 with ledger/result capacity reserved for completion. Bounded versioned storage
-reads bind bytes and CAS token to the same GET; v2 writes compact JSON matching
+reads bind bytes and CAS token to the same GET. The ledger uses compact JSON matching
 the reservation calculation. Existing digest-named objects are verified before
 reuse. The [configuration reference](../user/clusters/config.md#limits) owns the
 numeric input/result limits; these are encoded control-state bounds, not a
@@ -183,8 +197,11 @@ precedes schema, graph-creation or graph-deletion invocation. Schema and birth
 recovery never replay the original invocation. They record `NotStarted` as not
 attempted, or persist an engine-issued settlement intent before reconciling
 `Started`. Strict numeric publication at the prepared base
-plus one permits a neutral lineage fence or a qualified occupied-version proof
-to establish nonpublication. Missing evidence remains unknown. Such proof
+plus one permits a qualified occupied-version proof to establish
+nonpublication: the reconciler claims `main` under its own admission, and
+that claim occupies the version when nothing else took it. A neutral lineage
+fence already at that version is read as the same proof. Missing evidence
+remains unknown. Such proof
 does not authorize adopting a foreign schema into the applied projection.
 
 Deletion is recorded in that same outstanding record with its exact canonical
@@ -201,8 +218,7 @@ graph. A replacement lifetime refuses, while an unreadable partial root remains
 bound to its original intent.
 Completion requires verified root absence before a `Deleted` outcome removes
 the graph's applied resources and contract. A lost completion acknowledgement is
-reconciled by original ID. No deletion queue, side record or retained-owner pool
-is introduced, and matching source text never authorizes a replacement root.
+reconciled by original ID. There is no deletion queue, side record or retained-owner pool, and matching source text never authorizes a replacement root.
 
 A graph-birth token binds canonical root, exact source/IR contract and genesis
 identity. Reconciliation accepts only that birth, not matching text. Under
@@ -226,14 +242,16 @@ sequences never execute again; after eviction even acceptance of a requested
 nonce is unknown. Applied result revision is distinct from server activation.
 
 `DeploymentCaller` preserves the storage-owner trust boundary and an optional
-actor label. Authenticated identity callers recheck current cluster
-`ConfigManage`; schema effects/recovery additionally require affected graph
-`Read` and `SchemaApply`. Deployment status and results expose management metadata
-under `ConfigManage`, without requiring data access on unrelated graphs.
+actor label. Authenticated identity callers need current cluster
+`ConfigManage` or `Deploy` and the extra grants for each proposed effect.
+Schema effects and recovery also require affected graph `Read` and
+`SchemaApply`. Delegation excludes recovery and cluster policy changes.
+Deployment status requires current deployment authority, independently
+of data access on unrelated graphs.
 Original authority stays immutable; recovery records the current executor while
-preserving the authored engine receipt. The accepted
-[server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md)
-owns the protocol rationale and qualification limits.
+preserving the authored engine receipt.
+[ADR: Server runtime and online deployment](../adr/2026-09-29-server-runtime-and-online-deployment.md)
+records the protocol rationale.
 
 ## Concurrency
 
@@ -241,7 +259,7 @@ Read-only `plan`, `observe` and deployment status neither acquire writer
 admission nor change the ledger. Live observations are not execution or takeover
 authority. Ledger publication uses the CAS read under the current owner.
 
-V2 requires locking. `admission.rs` issues an opaque canonical-root/exact-lock-ID
+Writable cluster admission requires locking. `admission.rs` issues an opaque canonical-root/exact-lock-ID
 capability only after acquiring that same lock and rechecking ledger/inventory.
 Server, supported direct CLI graph writers, native controls and cleanup hold
 it for their lifetime; outstanding work admits only exact-ID reconciliation.
@@ -249,12 +267,16 @@ Read-only CLI consumers instead validate canonical membership, captured ledger
 CAS and accepted schema through `graph_read.rs`, without taking writer admission.
 This is an observation, not a reclamation lease or a fence against later changes.
 Dropping a guard or returning from writable work, including success, retains its
-persisted lock. Completed read-only preflight refusals during new deployment,
-conversion, admission construction or read-only server settings validation
-explicitly release the exact lock. Recovery
+persisted lock unless the owner releases it explicitly as described here. A refusal before either control stamp is submitted can release the exact lock
+after a completed read-only preflight. A settings refusal after the stamps
+requires the normal checked release of a settled, exclusively held admission. Recovery
 of an accepted invocation retains admission even when its current preparation
 refuses. Other explicit release requires qualified terminal graph and control
-I/O; generic server drain does not establish that proof. Clean serving release
+I/O; generic server drain does not establish that proof. A direct deployment
+(`apply_direct_bundle`) runs its control and graph writes in one explicit
+storage scope and, when the deployment completes converged, releases through
+the same scope settlement as clean serving release; Azure, a non-converged or
+outstanding result, and an uncertain scope retain admission. Clean serving release
 adds an explicit storage scope covering native and Lance writes, described below.
 Other operator transfer requires stopped prior processes and accepted-I/O quiescence,
 then exact-ID unlock with all admissions and other unlocks excluded until it
@@ -364,7 +386,21 @@ hold from an earlier unacknowledged completion.
 Scoped stores hold two clients. Reads and fresh immutable writes go to one
 with Lance's own bounded transport and AIMD retries; conditional requests and
 mutable keys go to one that makes a single attempt, so their owners see every
-attempt. Scoped control adapters keep three read retries within three minutes.
+attempt. Scoped control adapters split the same way, whatever builds them: an
+`s3://` root from the environment or from a captured binding (one
+construction, `ObjectStorageAdapter::s3_from_builder`), a `gs://` or Azure
+root, and a scoped `s3://` clone open's requests to the clone root (its reads
+and its marker write). A clone's base is read through an S3 client with
+`object_store`'s default retry policy (ten retries within the same 180
+seconds), scoped or not. The scoped retrying client retries at most three
+times, after a 5xx, 429 or 408 answer, a connection failure, or a timeout of a
+safe or idempotent request; a decode or unclassified transport error is never
+retried. `object_store` 0.14.2 compares the time since the first attempt with
+180 seconds after each failure, before the backoff sleep: once more than 180
+seconds have passed it returns the error, and otherwise it sleeps (at most 15
+seconds) and sends the next attempt. A retry can therefore start after 180
+seconds, and the budget bounds neither when the last attempt starts nor how
+long the request takes.
 Local Lance uses its object-store file provider so direct file writes cannot
 bypass the scope. Embedded defaults and Azure serving clients are unchanged; the
 automatic scoped shutdown path applies only to local and S3 roots.
@@ -406,12 +442,15 @@ the server does not serve. A fence fences the
 owner's storage scope (`StorageIoScope::fence`) before it is reported: every
 later request is refused, the parts and cleanup of an admitted multipart
 upload included, and every admitted request is cancelled, so the owner sends
-nothing after the fence however long its shutdown grace lasts. The scope
-also holds the owner's deadline (`StorageIoScope::fence_at`), moved forward
-with each acknowledged beat, and fences itself at it: after a pause of the
-whole process, admission, a multipart part and each poll of an admitted
-request check it before sending, whichever task resumes first, and no beat
-starts at or after it. The server
+nothing after the fence however long its shutdown grace lasts. Once admitted,
+the owner advances its deadline in the scope for each acknowledged beat `n`
+(`StorageIoScope::fence_at`) before the keeper tries to delete beat `n−2`.
+The keeper waits for that delete only until the next renewal is due. A
+skipped or interrupted delete can leave an older beat for clean release to
+remove. The scope fences itself at its deadline. After a pause of the whole
+process, admission, a multipart part and each poll of an admitted request
+check the deadline before sending, whichever task resumes first, and no
+beat starts at or after it. The server
 then closes admission and exits 2 without releasing. A
 serving acquisition that finds a version-3 lock watches the beat listing on
 its own monotonic clock, and counts silence only up to the send of a listing
@@ -434,7 +473,7 @@ the claim, or the replaced record, stops it at its next beat. A clean release st
 beating, deletes the lease directory, then releases as above. The lease
 coordinates liveness only; requests a dead owner sent before it fenced are
 fresh keys, conditional publications or audited mutable keys, which the
-storage-outcomes RFC (2026-10-19) argues cannot corrupt state. Local roots
+storage-outcomes ADR (2026-10-19) argues cannot corrupt state. Local roots
 have no conditional update, so a successor could not replace `lock.json`
 without racing an exact-owner delete the old owner already sent; local
 locks, Azure locks and version-1 locks from older binaries carry no lease and
@@ -443,7 +482,7 @@ keep exact-ID unlock.
 Do not bypass the cluster API with direct filesystem writes, edit `state.json`, or derive a second mutable inventory. Content digests and live observations are recomputed from the declared and durable authorities.
 
 The distributed support boundary remains one mutation-capable writer process.
-V2 admission adds cooperative exclusion on all backends without claiming native
+Cluster admission adds cooperative exclusion on all backends without claiming native
 I/O settlement. Azure writers also acquire the external admission lease through
 `omnigraph-azure-admission`.
 
@@ -457,12 +496,15 @@ I/O settlement. Azure writers also acquire the external admission lease through
 
 A directory lets the server resolve the storage root from `cluster.yaml`; a URI reads the applied deployment artifact directly. There is no single-graph positional boot, `--target`, or independent graph add/remove API; inventory additions and destructive removals use deployment.
 
-Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. No attempt timeout, startup retry, reopen or native-settlement proof is introduced.
+`--base <URI>` beside a URI `--cluster` reads that root through a base cluster root (the [graph shallow clone ADR](../adr/2026-11-10-graph-shallow-clone.md)). The cluster store's storage is then read-through storage: the lock, both stamps and every graph write land under `--cluster`, the base's objects are never written, and each graph opens through a mount of its own under `graphs/`. The lease keeps the root's own unscoped adapter. Such a server refuses deployment planning and apply and reads deployment status through its admitted store, since the catalog payloads are the base's. An ordinary start refuses a root that holds `__clone/created`, before it takes the lock.
+
+Serving captures ledger/resource digests, graph identity, expected contracts and validated policies before binding the listener. The captured registry initially contains loading or preflight-blocked entries, with the same captured policy later installed on the engine. One process-owned startup batch opens at most four graphs concurrently, checks accepted contracts, projects external-Blob policy, and validates stored queries. Each completed graph becomes ready or blocked through the process/registry admission boundary; shutdown prevents late activation and drains entered opens. Default startup admits healthy graphs individually. `--require-all-graphs` installs successful handles atomically only when every graph succeeds; any failure stops startup. A nonempty inventory with zero healthy graphs fails after the batch finishes. There is no attempt timeout, startup retry, reopen or native-settlement proof.
 
 `POST /cluster/deployments` submits a bounded immutable bundle and original ID
-to the running owner. The bearer actor needs applied cluster `ConfigManage` and
-the graph permissions required by the shared executor. Graph-scoped data tokens
-cannot deploy. One process gate owns execution and activation after caller
+to the running owner. The bearer actor needs applied cluster management or
+[delegated deployment permissions](../user/operations/deployment-permissions.md)
+and the graph permissions required by the shared executor. A signed identity
+can deploy under those grants. Legacy graph-scoped tokens cannot deploy. One process gate owns execution and activation after caller
 disconnect; no polling worker or second storage-writing CLI is involved.
 POST returns 202 after the outstanding ledger CAS confirms acceptance. The CLI
 then polls exact-ID GET; its wait deadline does not cancel the owned operation.
@@ -473,10 +515,13 @@ receipt can precede activation. A missing receipt during preparation is not proo
 of refusal, and an outstanding receipt
 without a live owner requires recovery.
 
-Exact receipt reads also permit the authenticated initiating actor recorded in
-that receipt, even after management permission is revoked. This narrow observation
-cannot disclose current inventory, next sequence or lock identity and grants no
-effect permission. Aggregate status still needs current management permission.
+A current deployer can poll before acceptance or get a payload-free
+`identity_mismatch`, `different_ledger` or `result_expired` disposition.
+Only a current owner or the exact authenticated initiator can read an
+outstanding or completed receipt. Attribution by a storage owner does
+not authenticate an initiator. Revocation preserves the initiator's
+receipt access until eviction, without access to inventory, next sequence,
+lock identity or new deployments.
 
 `POST /cluster/plan` shares captured-input/current-policy validation and resource
 diffs. It plans migrations against a coherent accepted schema view without graph
@@ -520,15 +565,15 @@ revision alone. Old-ID submission validates immutable input and returns the
 original record before graph closure; it cannot reinstall an old view. Boot
 digests remain boot facts. Explicit OIDC public-admission refresh is separate below.
 
-Protected graph and registry HTTP calls require the v0.14 contract header after
+Protected graph and registry HTTP calls require the v0.15 contract header after
 authentication and before graph resolution. CLI discovery and response validation
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.
-This admission check changes no ledger or serving-reload behavior.
+
 
 Bearer authentication is a server concern. Cedar mutation enforcement also lives in the engine's `_as` APIs so embedded and CLI writers cannot bypass it. Cluster policy application publishes the bundles and bindings; it does not replace either enforcement layer.
 
-The optional [offline signed-token trust](../rfcs/0053-offline-data-token-verification.md)
+The optional [offline signed-token trust](../user/operations/identity-trust-files.md#data-credential-trust)
 uses immutable public trust loaded before graph open. The Core's opt-in
 root-bound serving snapshot supplies the canonical storage root from the same
 resolution as the applied revision; the server checks that root against trust
@@ -537,22 +582,25 @@ without reading a managed identity marker. The verifier resolves
 fields and unsupported token versions are refused. The common authorization
 gate requires applied Cedar policy for protected operations, with no token-derived
 graph/action ceiling. Static credential authority remains unchanged. Issuer
-reachability is outside the serving request path. The profile boundary and
-applied-policy ownership are described in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md).
+reachability is outside the serving request path. Why the
+credential carries no permissions is in
+[Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md).
 
-`GET /graphs/discovery` accepts only the verified identity profile and returns
-IDs and display names for the loading, ready and blocked graph inventory captured
-at boot. It neither scans storage nor discloses availability, paths, policy,
+`GET /graphs/discovery` accepts only the verified identity profile and returns IDs and display names for every graph in the current
+serving registry (loading, ready, transitioning or blocked), as last installed
+by boot or a deployment activation. It neither scans storage nor discloses availability, paths, policy,
 schema, or query definitions. It needs no policy membership. The separate
 `GET /graphs` uses the same registry with a `graph_list` gate and returns one
 list containing runtime availability, sanitized failure and action. Neither inventory synthesizes graph
 entries from the boot witness. Discovery still discloses no availability.
 
 HTTP and MCP graph resolution atomically capture a serving view with its graph-epoch lease. A loading, blocked or
-transitioning graph yields 503 only after graph `read` authorization on `main` or
-management `graph_list` authorization; otherwise it remains undisclosed as 404.
-An invalid graph policy or configuration cannot authorize the graph-read fallback.
+transitioning graph yields 503 to a caller that may know the graph exists: an
+admitted identity, which discovery names it to, a holder of some grant on the
+graph (`PolicyEngine::may_act_on_graph`, the predicate that admits a data request
+to a ready graph), or a holder of management `graph_list`. Any other caller gets
+the unknown graph's 404. A graph policy or configuration refused at startup
+grants nothing, so it discloses the graph only to an identity or a `graph_list` holder.
 Availability booleans describe the runtime, not a policy grant; route
 authorization still applies to ready graphs.
 
@@ -563,7 +611,7 @@ Both managed and standalone targets request the
 ordinary graph catalog unless `graphs list --discovery` is requested; the CLI never
 infers routing from an arbitrary bearer token's unverified shape.
 
-A replica reports what it booted from on `GET /readyz` (RFC 0049): the
+A replica reports what it booted from on `GET /readyz` (ADR 0049): the
 applied `config_digest` as `booted_serving_digest`, the ledger revision and
 CAS, and registry, ready, loading and blocked graph counts. `served_graph_count`
 counts every registry entry; closed transitions contribute to the blocked count.
@@ -665,9 +713,9 @@ replacement, cleanup or replay. Schema activation has a narrower proof: it
 retains the same engine and immutable read-tail owners, finishes interfering
 writers/controls, and never reclaims old inputs. Native accepted-I/O settlement,
 protected completion capacity, generic engine reuse and a process-RSS bound
-remain unqualified. The accepted
-[Owned server operations](../rfcs/2026-09-30-owned-server-operations.md) decision
-owns this boundary and its evidence; the [workload module](../../crates/omnigraph-server/src/workload.rs)
+remain unqualified. Why the server owns
+an admitted write is in
+[Owned server operations](../adr/2026-09-30-owned-server-operations.md); the [workload module](../../crates/omnigraph-server/src/workload.rs)
 owns admission limits.
 
 ### Public embedding APIs
@@ -678,7 +726,7 @@ Ordinary callers use `read_serving_snapshot` or
 trust-disabled boot does not add root canonicalization solely for signed
 credentials.
 
-V2 serving acquires lifetime admission before reading its boot snapshot and
+The server acquires lifetime admission before reading its boot snapshot and
 opening graphs. Settings retain that opaque ownership in `ServerConfig`; a
 hand-built configuration cannot use a deployment/reconciliation capability as
 serving authority. Read-only snapshot APIs alone do not grant serving admission.
@@ -702,12 +750,54 @@ server. Public actor construction cannot grant signed-token permissions.
 `IdentityTokenClaims` is the strict signed identity type; its read-only accessor
 on `AuthenticatedActor` exposes only verified claims.
 
+For [delegated deployments](../user/operations/deployment-permissions.md),
+compare the validated resource maps under the applied policy before resolving
+provider credentials. Compose permissions across effects and keep graph
+schema checks independent. A change only to `metadata.name` or a local
+source path may change the desired config digest and result revision.
+The server consumes captured bytes at its admitted root. Unchanged
+resource identities, contents and bindings need no extra grants.
+
+The [optional policy invariants](../user/operations/policy-changes.md#block-unwanted-changes)
+run over captured policy bytes. Source validation checks indirect reads.
+Deployment compares both revisions under the union of their constraints
+after loading the applied authority and before effects. A fresh cluster
+sets the initial baseline. An unbound graph in an existing cluster has
+zero policy grants. If the first graph creation failed, a fresh deployment
+may compare a still-missing graph against its original authorized input.
+The retained results must span sequence 1 through the current revision,
+start from an empty base and show only nonconverged attempts with the
+same input digest. Every attempt must have refused or skipped that graph.
+The ledger keeps at most 32 results and 4 MiB of result data. Eviction
+ends this option. No retained result grants authority or replays effects.
+
+The management-only `bootstrap_serving` path refuses a graph permission
+freeze before taking the lock. Standalone server constructors reject
+deployment constraints with `InsertError::UnmanagedPolicyInvariants`.
+Use the cluster's applied management policy for these checks. Rust callers
+matching `InsertError` exhaustively must handle the additional variant.
+
+Branch observations remain advisory, so enforcement
+does not depend on a potentially stale listing. Rust literals for
+`PolicyConfig` include the `invariants` list.
+
 Policy embedders must handle `PolicyAction::ConfigManage`,
+`PolicyAction::Deploy`, `PolicyAction::PolicyManage`, `PolicyAction::InfrastructureManage`,
 `PolicyAction::Maintain`, `PolicyAction::Reclaim`,
 `PolicyResourceKind::Cluster`, and `PolicyEngineKind::Cluster`. These public
 enums are exhaustive, so an external exhaustive match must add the relevant
 arm when upgrading. Preserving existing constructors and direct storage-holder
 behavior does not remove that source compatibility requirement.
+
+MCP hosts implement `omnigraph_mcp::Host`. `start_tool` answers
+`Encoded::new(&dto)`, which encodes the DTO under the 1 MiB memory cap and
+replaces `bounded_result`; `HostError::from_output` wraps an error body and
+cannot fail. Neither judges size: the protocol crate does, and replaces an
+answer past its limit with `Host::error`'s refusal for the call. `router` takes
+the build's documentation revision (`build::docs_revision`, or `None` to link
+no guide page), and `McpSettings::resolve` takes the setup URL (`None` when
+unset). `ProtocolError` is exhaustive and adds `ReadOverBudget(ReadBudget)`:
+project it as `result_too_large`, naming the budget.
 
 In-process hosts that assemble `AppState` and call its existing
 `with_data_token_trust` method continue to own their graph/root binding. Use
@@ -743,13 +833,15 @@ The server reads no provider secret and performs no request-time network calls.
 An external publisher refreshes a bounded, revisioned snapshot; local checks
 run every five seconds and access refuses at the original 300-second snapshot
 or token expiry. The exact format and limits are in
-[Identity credentials and applied policy authorization](../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients).
+[identity trust files](../user/operations/identity-trust-files.md#oidc-identity-admission).
 
 The server mounts `/mcp` whenever it has a bearer credential source: static
 tokens, signed data tokens or OIDC. OIDC additionally enables
 `/.well-known/oauth-protected-resource` and the metadata path advertised in the
-authentication challenge. Ad-hoc reads and write tools require their separate
-boot opt-ins; every invocation uses the same handlers and policy as HTTP.
+authentication challenge. `/mcp` lists every tool; its boot settings are the
+allowed-host list (`--mcp-allowed-host`) and the setup page an empty `graphs`
+listing offers (`--mcp-setup-url`). Every invocation uses the same handlers and
+policy as HTTP.
 A registered resource or listed tool is never a permission grant.
 
 `omnigraph-mcp` owns the SDK integration, tool/resource catalog, settings,
@@ -758,6 +850,9 @@ owns authentication, OAuth metadata, handler dispatch and admission, retaining
 execution ownership when the caller stops waiting. It also supplies the canonical
 `ApiError` projection for protocol refusals and handler failures, including the
 unknown-effect disposition when an admitted write's result cannot be delivered.
-The protocol crate wraps these bodies without a second error-code registry.
+The protocol crate wraps these bodies without a second error-code registry, and
+judges the size of every complete response in one place: a successful read by
+the read budget, a write's result or a refusal by the 1 MiB cap, replacing an
+answer past its limit with the adapter's refusal for the same call.
 Both transports share one listener and serving lifecycle. The supported tools
 and limits live in the [MCP guide](../user/operations/mcp.md).

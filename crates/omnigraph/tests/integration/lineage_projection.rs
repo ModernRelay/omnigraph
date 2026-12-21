@@ -1,4 +1,4 @@
-//! RFC-013 Phase 7 acceptance gate: graph lineage lives ONLY in `__manifest`.
+//! RFC-013 acceptance gate: graph lineage lives ONLY in `__manifest`.
 //!
 //! The `graph_commit` + `graph_head` rows ride the same publish CAS as the
 //! table-version rows, so no standalone commit-lineage dataset exists. This
@@ -10,7 +10,7 @@
 //!    parents, the merge commit's two parents + merge actor, per-branch heads,
 //!    and the inline actors.
 //! 2. `_graph_commits.lance` and `_graph_commit_actors.lance` are NEVER CREATED
-//!    (Phase B retired them — the commit graph opens no Lance dataset). This is
+//!    (the commit graph opens no Lance dataset). This is
 //!    the load-bearing "single source" assertion.
 
 use crate::helpers;
@@ -58,7 +58,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Alice")], &[("$age", 30)]),
         Some("act-alice"),
     )
@@ -67,7 +67,7 @@ async fn graph_lineage_lives_only_in_manifest() {
     main.mutate_as(
         "main",
         MUTATION_QUERIES,
-        "insert_person",
+        "upsert_person",
         &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
         Some("act-bob"),
     )
@@ -122,8 +122,8 @@ async fn graph_lineage_lives_only_in_manifest() {
     );
 
     // ── single source: the commit-graph tables are never created ─────────────
-    // RFC-013 Phase 7 folds lineage into `__manifest`; Phase B then retired the
-    // two commit-graph datasets entirely (the projection opens no Lance dataset).
+    // RFC-013 folds lineage into `__manifest` and has no commit-graph datasets
+    // (the projection opens no Lance dataset).
     // A full realistic history — commits on main, a branch, a merge, all with
     // actors — must not bring either directory into existence. If a stray
     // dataset write reappears, this turns red.
@@ -175,7 +175,6 @@ async fn graph_lineage_lives_only_in_manifest() {
         .expect("a merge commit with a merged parent must exist");
     assert_eq!(merge_commit.actor_id.as_deref(), Some("act-merger"));
     assert!(merge_commit.parent_commit_id.is_some());
-    // The merge is the head of main.
     assert_eq!(
         head_id(&uri, None).await,
         merge_commit.graph_commit_id,

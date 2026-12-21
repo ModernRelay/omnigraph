@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
+expected = "The token validates against its source, schema identity and genesis attempt"
+varying = "/root, /contract/schema_identity_domain, /contract/schema_ir_hash, /genesis/lineage/graph_commit_id, /genesis/lineage/created_at"
+
+[files]
+"body.json" = "5d63366d99b65e1caaed3abfd287718726b2fc8d1a7487776655d885a913ed4d"

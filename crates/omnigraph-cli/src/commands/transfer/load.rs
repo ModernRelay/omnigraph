@@ -1,9 +1,11 @@
 //! Graph-batch loading. Source reads and backend-specific limits stay in GraphClient.
-use super::{CliLoadMode, LoadArgs, TransferScope};
-use crate::client::{self, GraphClient};
+use super::args::CliOnError;
+use super::{LoadArgs, TransferScope};
+use crate::client::{self, GraphClient, LoadRequestOptions};
 use crate::helpers::{confirm_destructive, resolve_branch};
 use crate::output::{write_json, write_load_human};
 use color_eyre::eyre::Result;
+use omnigraph::loader::LoadMode;
 use omnigraph::settings::{SettingId, SettingValue};
 use std::io::Write;
 use std::path::PathBuf;
@@ -13,8 +15,9 @@ pub(crate) struct LoadOperation {
     pub branch: String,
     pub from: Option<String>,
     pub data: PathBuf,
-    pub mode: CliLoadMode,
+    pub mode: LoadMode,
     pub settings: Vec<(SettingId, SettingValue)>,
+    pub options: LoadRequestOptions,
     pub json: bool,
 }
 
@@ -32,9 +35,13 @@ pub(crate) async fn run_load(
         from,
         mode,
         settings,
+        check,
+        on_error,
+        max_rejected,
         json,
     } = args;
     let settings = client::parse_set_flags(&settings)?;
+    let skip_max = (on_error == CliOnError::Skip).then_some(max_rejected);
     let client = GraphClient::from_target(
         scope.operator,
         scope.target,
@@ -49,6 +56,7 @@ pub(crate) async fn run_load(
         data,
         mode,
         settings,
+        options: LoadRequestOptions { check, skip_max },
         json,
     };
     execute_load(&client, operation, scope.yes, input, stdout, stderr).await
@@ -68,9 +76,11 @@ pub(crate) async fn execute_load(
         data,
         mode,
         settings,
+        options,
         json,
     } = operation;
-    if matches!(mode, CliLoadMode::Overwrite) {
+    // A check writes nothing, so even an overwrite needs no confirmation.
+    if matches!(mode, LoadMode::Overwrite) && !options.check {
         confirm_destructive(
             "load --mode overwrite",
             client.uri(),
@@ -81,12 +91,13 @@ pub(crate) async fn execute_load(
         )?;
     }
     let payload = client
-        .load(
+        .load_with_options(
             &branch,
             from.as_deref(),
             &data.to_string_lossy(),
             mode,
             &settings,
+            options,
             stderr,
         )
         .await?;

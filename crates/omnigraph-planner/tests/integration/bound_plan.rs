@@ -163,6 +163,7 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
     for version in [BOUND_PLAN_VERSION - 1, BOUND_PLAN_VERSION + 1] {
         let mut other = encoded.clone();
         other["bound_plan_version"] = serde_json::json!(version);
+        other["body"] = serde_json::json!({"unfamiliar": true});
         let error = serde_json::from_value::<BoundPlan>(other).unwrap_err();
         assert!(
             error
@@ -170,6 +171,42 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
                 .contains(&format!("unsupported bound plan version {version}")),
             "{error}"
         );
+    }
+    let duplicate = format!(
+        r#"{{"bound_plan_version":0,"bound_plan_version":{BOUND_PLAN_VERSION},"body":{{}}}}"#
+    );
+    let error = serde_json::from_str::<BoundPlan>(&duplicate).unwrap_err();
+    assert!(error.to_string().contains("duplicate field"), "{error}");
+    // A current envelope cannot authorize retired physical spellings.
+    let mut retired = encoded.clone();
+    let scan = retired["body"]["plan"]["slots"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["node"] == "Scan")
+        .unwrap();
+    assert_eq!(scan["spec"]["columns"]["id"], "__id");
+    scan["spec"]["columns"] = serde_json::json!({"id":"id", "src":"src", "dst":"dst"});
+    let error = serde_json::from_value::<BoundPlan>(retired).unwrap_err();
+    assert!(
+        error.to_string().contains("unknown system-column spelling"),
+        "{error}"
+    );
+
+    for (path, field) in [
+        ("/body/plan/assumptions", "env"),
+        ("/body/plan/properties/0", "schema_metadata"),
+    ] {
+        let mut missing = encoded.clone();
+        missing
+            .pointer_mut(path)
+            .unwrap()
+            .as_object_mut()
+            .unwrap()
+            .remove(field)
+            .unwrap();
+        let error = serde_json::from_value::<BoundPlan>(missing).unwrap_err();
+        assert!(error.to_string().contains(field), "{error}");
     }
     let mut missing_distinct = encoded.clone();
     let aggregate = missing_distinct["body"]["plan"]["slots"]
@@ -521,7 +558,6 @@ fn a_contains_join_plan_reads_back_with_its_scan_marker() {
     );
 }
 
-/// The `CrossJoin` node of the serialized `bound`, as JSON.
 fn cross_join_json(bound: &BoundPlan, tag: &str) -> serde_json::Value {
     let value = serde_json::to_value(bound).expect("the bound plan serializes");
     value["body"]["plan"]["slots"]
@@ -838,6 +874,7 @@ fn block_bound(left: omnigraph_compiler::ir::BlockAggregateExpr, right: IRExpr) 
             right,
         },
         strategy: omnigraph_planner::AntiJoinStrategy::KeySet,
+        fallback: None,
     });
     plan.set_root(root);
     BoundPlan {

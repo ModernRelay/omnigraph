@@ -21,7 +21,7 @@ use omnigraph::{
 };
 use omnigraph_server::api::{
     BranchCreateRequest, BranchMergeRequest, ChangeRequest, ErrorCode, ErrorOutput, ExportRequest,
-    GraphBatchLoadOutput, IngestRequest, QueryRequest,
+    IngestRequest, LoadReportOutput, QueryRequest,
 };
 use omnigraph_server::{AppState, ProcessDefaults, build_app};
 use serde_json::{Value, json};
@@ -628,6 +628,10 @@ async fn blob_get_preserves_empty_null_edge_and_target_semantics() {
             "invalid entity kind",
             g("/blob?entity=dataset&type=Document&id=readme&property=content"),
         ),
+        (
+            "misspelled branch",
+            blob_uri("node", "Document", "readme", "content", "&branchh=probe"),
+        ),
     ];
     for method in [Method::GET, Method::HEAD] {
         for (case, uri) in &malformed_selectors {
@@ -1219,7 +1223,7 @@ async fn export_route_returns_jsonl_for_branch_snapshot() {
         .unwrap();
     drop(db);
 
-    // MR-723: tokens-without-policy is now default-deny. Install a
+    // Tokens without a policy are denied by default. Install a
     // permit-all policy alongside the bearer token so /export
     // (action=Export) passes Cedar evaluation. The test is exercising
     // export semantics, not policy — the policy is just enough to clear
@@ -1667,7 +1671,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let ingest = IngestRequest {
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}
 {"type":"Person","data":{"name":"Bob","age":26}}"#
             .to_string(),
@@ -1689,7 +1693,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     assert_eq!(body["branch"], "feature-ingest");
     assert_eq!(body["base_branch"], "main");
     assert_eq!(body["branch_created"], true);
-    assert_eq!(body["mode"], "merge");
+    assert_eq!(body["mode"], "replace");
     assert_eq!(body["actor_id"], "act-andrew");
     assert_eq!(body["nodes"][0]["name"], "Person");
     assert_eq!(body["nodes"][0]["entities_loaded"], 2);
@@ -1722,7 +1726,7 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let refused = IngestRequest {
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Append),
+        mode: LoadMode::Append,
         data: r#"{"type":"Person","data":{"name":"Bob","age":26}}"#.to_string(),
     };
     let (status, body) = json_response(
@@ -1782,6 +1786,73 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     assert_eq!(
         db.list_commits(Some("feature-ingest")).await.unwrap().len(),
         commits
+    );
+}
+
+/// A load the engine refuses before its first effect answers a plain code,
+/// with no typed details: a malformed or unknown row, a missing key or a
+/// missing endpoint. Nothing ran, so on either load route the
+/// answer is no effects and a fixed request, never a reconcile, and the head
+/// does not move. After a fork of a missing branch the same refusal follows
+/// that fork's publication, which stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn load_refused_before_its_first_effect_reports_no_effects() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let ndjson = |query: &str, data: &str| ndjson_post(&format!("/load/ndjson?{query}"), data);
+    let refused = [
+        ("{not json", "invalid"),
+        (r#"{"type":"Nope","data":{}}"#, "unknown node type 'Nope'"),
+        (r#"{"type":"Person","data":{"age":3}}"#, "'name'"),
+        (
+            r#"{"edge":"Knows","from":"nobody","to":"nada","data":{}}"#,
+            "'nobody' not found",
+        ),
+    ];
+    for (data, needle) in refused {
+        for request in [
+            ndjson("branch=main&mode=append", data),
+            json_post(
+                "/load",
+                &json!({"branch": "main", "mode": "append", "data": data}),
+            ),
+        ] {
+            let path = request.uri().path().to_string();
+            let (status, body) = json_response(&app, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path} {data}: {body}");
+            assert_eq!(body["code"], "bad_request", "{path} {data}: {body}");
+            assert!(
+                body["error"].as_str().unwrap().contains(needle),
+                "{path} {data}: {body}"
+            );
+            assert_eq!(
+                body["disposition"],
+                json!({"effects": "none", "action": "fix"}),
+                "{path} {data}: {body}"
+            );
+        }
+    }
+    assert_eq!(main_head_commit_id(&app).await, head);
+
+    let (status, body) = json_response(
+        &app,
+        ndjson("branch=forked&from=main&mode=append", "{not json"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["disposition"],
+        json!({"effects": "partial", "action": "fix"}),
+        "the fork published before the rows: {body}"
+    );
+    let (_, branches) =
+        json_response(&app, json_post("/query", &json!({"query": "branch list"}))).await;
+    assert!(
+        branches["rows"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name": "forked"})),
+        "{branches}"
     );
 }
 
@@ -1886,7 +1957,7 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     let ingest = IngestRequest {
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -1915,7 +1986,7 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let ingest = IngestRequest {
         branch: Some("feature-typo".to_string()),
         from: None,
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -1957,7 +2028,7 @@ async fn ingest_without_from_loads_into_existing_branch() {
     let ingest = IngestRequest {
         branch: Some("feature".to_string()),
         from: None,
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -1988,7 +2059,7 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     let ingest = IngestRequest {
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2022,7 +2093,7 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     let ingest = IngestRequest {
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#.to_string(),
     };
 
@@ -2052,7 +2123,7 @@ async fn ingest_rejects_payloads_over_32_mib() {
     let oversize = IngestRequest {
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: "x".repeat(33 * 1024 * 1024),
     };
 
@@ -2156,6 +2227,14 @@ async fn branch_merge_conflict_response_includes_structured_conflicts() {
     }));
 }
 
+fn ndjson_post(path: &str, body: &str) -> Request<Body> {
+    Request::post(g(path))
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .header("content-type", "application/x-ndjson")
+        .body(Body::from(body.to_owned()))
+        .unwrap()
+}
+
 fn json_post(path: &str, body: &Value) -> Request<Body> {
     Request::builder()
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
@@ -2195,9 +2274,7 @@ impl omnigraph::seams::Decide for MergeReturnHold {
 /// This is router cancellation evidence, not an HTTP/2 reset claim.
 #[tokio::test(flavor = "multi_thread")]
 async fn disconnected_writes_keep_admission_until_the_original_operation_finishes() {
-    use omnigraph::seams::catalog::{
-        BRANCH_CREATE_POST_INVENTORY_PRE_NATIVE, SCHEMA_RELOAD_BEFORE_CONTRACT_READ,
-    };
+    use omnigraph::seams::catalog::{BRANCH_CREATE_POST_ROW, SCHEMA_RELOAD_BEFORE_CONTRACT_READ};
     const ATOMIC: &str = r#"query atomic() {
         insert Person { name: "Owned", age: 41 }
         insert Company { name: "OwnedCo" }
@@ -2283,7 +2360,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
             "/load/ndjson" => Request::builder()
                 .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
                 .method(Method::POST)
-                .uri(g(door))
+                .uri(g("/load/ndjson?mode=append"))
                 .header("content-type", "application/x-ndjson")
                 .body(Body::from(BATCH))
                 .unwrap(),
@@ -2314,7 +2391,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         });
         let hold = Arc::new(omnigraph::seams::Hold::default());
         let seam = if door == "/branches/merge" {
-            &BRANCH_CREATE_POST_INVENTORY_PRE_NATIVE
+            &BRANCH_CREATE_POST_ROW
         } else {
             &SCHEMA_RELOAD_BEFORE_CONTRACT_READ
         };
@@ -2709,6 +2786,267 @@ async fn branch_merge_receipts_keep_own_publication_when_a_later_writer_finishes
     }
 }
 
+/// The source takes writes while the merge runs. One confirmed after the merge captured
+/// the source must survive `delete_branch`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)]
+async fn branch_merge_keeps_a_source_written_during_the_merge_issue_1723() {
+    use omnigraph::seams::catalog::BRANCH_MERGE_PRE_RETURN;
+
+    for outcome in ["fast_forward", "already_up_to_date"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let insert = |name: &str| {
+            json_post(
+                "/mutate",
+                &json!({
+                    "query": MUTATION_QUERIES,
+                    "name": "insert_person",
+                    "params": {"name": name, "age": 31},
+                    "branch": "feature"
+                }),
+            )
+        };
+        let create = json_post("/mutate", &json!({"query": "branch create feature"}));
+        let (status, body) = json_response(&app, create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if outcome == "fast_forward" {
+            let (status, body) = json_response(&app, insert("Merged")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let request = json_post(
+            "/branches/merge",
+            &json!({"source": "feature", "target": "main", "delete_branch": true}),
+        );
+        let request_app = app.clone();
+        let (start, started) = std::sync::mpsc::channel();
+        let request_thread = std::thread::spawn(move || {
+            started.recv().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(json_response(&request_app, request))
+        });
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let guard = BRANCH_MERGE_PRE_RETURN.install(Arc::new(MergeReturnHold {
+            thread: request_thread.thread().id(),
+            hold: hold.clone(),
+        }));
+        start.send(()).unwrap();
+        hold.wait_until_reached();
+        let (status, confirmed) = json_response(&app, insert("Confirmed")).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        hold.release();
+        let (status, receipt) = request_thread.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        drop(guard);
+
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["branch_deleted"], false, "{receipt}");
+        let refusal = &receipt["branch_delete_error_details"];
+        assert_eq!(refusal["code"], "precondition_failed", "{receipt}");
+        let commits = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/commits?branch=feature"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, commits) = json_response(&app, commits).await;
+        assert_eq!(status, StatusCode::OK, "{commits}");
+        assert_eq!(
+            commits["commits"][0], confirmed["commit"],
+            "the confirmed write is still the head of its branch"
+        );
+    }
+}
+
+/// A client that lost the response to a merge and sends the same merge again
+/// while the first is still running must not merge twice. The first request
+/// is held after its detached table effects, right before it publishes. The
+/// resend is admitted meanwhile and has to wait on the target branch gate the
+/// first holds through publication, then finds the source already merged.
+/// Both publishing routes: a fast-forward (main unmoved) and a three-way merge
+/// (main moved). A `.gqt` concurrent block cannot pin this: its host runs a
+/// session again when its write authority changed, while the server never
+/// retries, and its expect names no merge outcome.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_identical_merges_publish_once_issue_415() {
+    use omnigraph::seams::catalog::{
+        BRANCH_MERGE_POST_PHASE_B_PRE_MANIFEST_COMMIT, GATE_BRANCH_ACQUIRE, GATE_BRANCH_HOLD,
+    };
+    use std::sync::atomic::AtomicU64;
+
+    for outcome in ["fast_forward", "merged"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let (status, body) = json_response(
+            &app,
+            json_post("/mutate", &json!({"query": "branch create feature"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        for (branch, name, write) in [
+            ("feature", "Source", true),
+            ("main", "Target", outcome == "merged"),
+        ] {
+            if write {
+                let (status, body) = json_response(
+                    &app,
+                    json_post(
+                        "/mutate",
+                        &json!({
+                            "query": MUTATION_QUERIES,
+                            "name": "insert_person",
+                            "params": {"name": name, "age": 31},
+                            "branch": branch
+                        }),
+                    ),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "{body}");
+            }
+        }
+        let commits = |app: axum::Router| async move {
+            let request = Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/commits?branch=main"))
+                .body(Body::empty())
+                .unwrap();
+            json_response(&app, request).await.1["commits"]
+                .as_array()
+                .unwrap()
+                .clone()
+        };
+        let people = |app: axum::Router| async move {
+            let (status, rows) = json_response(
+                &app,
+                json_post(
+                    "/query",
+                    &json!({"query": "query people() { match { $p: Person } return { $p.name } }"}),
+                ),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{rows}");
+            rows["rows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["p.name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let main_before = commits(app.clone()).await;
+        let people_before = people(app.clone()).await;
+        assert!(!people_before.iter().any(|name| name == "Source"));
+
+        // Each request runs on a thread of its own, so a seam decision can
+        // pick out one request's crossings.
+        let spawn_merge = |app: axum::Router| {
+            let (start, started) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                started.recv().unwrap();
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(json_response(
+                        &app,
+                        json_post(
+                            "/branches/merge",
+                            &json!({"source": "feature", "target": "main"}),
+                        ),
+                    ))
+            });
+            (start, thread)
+        };
+
+        let (first_start, first) = spawn_merge(app.clone());
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let hold_guard =
+            BRANCH_MERGE_POST_PHASE_B_PRE_MANIFEST_COMMIT.install(Arc::new(MergeReturnHold {
+                thread: first.thread().id(),
+                hold: hold.clone(),
+            }));
+        first_start.send(()).unwrap();
+        hold.wait_until_reached();
+        assert_eq!(
+            commits(app.clone()).await,
+            main_before,
+            "the held merge has not published"
+        );
+
+        // The resend: count its branch-gate acquisitions and holds. An
+        // acquisition without its hold is a wait on a gate.
+        let (second_start, second) = spawn_merge(app.clone());
+        let second_thread = second.thread().id();
+        let acquires = Arc::new(AtomicU64::new(0));
+        let holds = Arc::new(AtomicU64::new(0));
+        let acquire_guard = GATE_BRANCH_ACQUIRE.observe({
+            let acquires = acquires.clone();
+            move || {
+                if std::thread::current().id() == second_thread {
+                    acquires.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let gate_hold_guard = GATE_BRANCH_HOLD.observe({
+            let holds = holds.clone();
+            move || {
+                if std::thread::current().id() == second_thread {
+                    holds.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+        let waiting = || acquires.load(Ordering::SeqCst) > holds.load(Ordering::SeqCst);
+        second_start.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !waiting() {
+            assert!(
+                std::time::Instant::now() < deadline && !second.is_finished(),
+                "{outcome}: the resend never waited on a branch gate \
+                 (finished: {})",
+                second.is_finished()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Still waiting a while later: blocked behind the held merge, not
+        // between an acquisition and its hold.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            waiting() && !second.is_finished(),
+            "{outcome}: the resend ran past the target gate while the first merge held it"
+        );
+
+        hold.release();
+        let (status, first_receipt) = first.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        assert_eq!(status, StatusCode::OK, "{outcome}: {first_receipt}");
+        let (status, second_receipt) = second.join().unwrap();
+        drop((hold_guard, acquire_guard, gate_hold_guard));
+        assert_eq!(status, StatusCode::OK, "{outcome}: {second_receipt}");
+
+        assert_eq!(first_receipt["outcome"], outcome, "{first_receipt}");
+        assert_eq!(
+            second_receipt["outcome"], "already_up_to_date",
+            "{outcome}: the resend must find the source merged: {second_receipt}"
+        );
+        assert_eq!(second_receipt["commit"], Value::Null, "{second_receipt}");
+        let main_after = commits(app.clone()).await;
+        assert_eq!(
+            main_after.len(),
+            main_before.len() + 1,
+            "{outcome}: one merge publication"
+        );
+        assert_eq!(main_after[0], first_receipt["commit"]);
+        let people_after = people(app.clone()).await;
+        assert_eq!(
+            people_after.iter().filter(|name| *name == "Source").count(),
+            1,
+            "{outcome}: the merged row lands once: {people_after:?}"
+        );
+        assert_eq!(people_after.len(), people_before.len() + 1);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn branch_statements_dispatch_to_their_route_bodies() {
     let (_temp, app) = app_for_loaded_graph().await;
@@ -2938,6 +3276,11 @@ async fn load_csv_statement_is_denied_served_without_a_policy_and_moves_no_head(
         assert!(
             error.contains("ingress is denied for this graph"),
             "{request}: {error}"
+        );
+        assert_eq!(
+            body["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{request}: {body}"
         );
     }
     assert_eq!(
@@ -3191,9 +3534,15 @@ async fn branch_statement_refusals_name_the_door_and_the_envelope() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn parse_error_precedes_policy_denial_on_every_door() {
+    // The writer may change unprotected branches, so its read reaches the
+    // route. The team member likewise reaches the route on protected main.
+    let policy = POLICY_YAML.replace(
+        "  admins: [act-ragnor]\n",
+        "  admins: [act-ragnor]\n  writers: [act-writer]\n",
+    ) + "  - id: writers-change\n    allow:\n      actors: { group: writers }\n      actions: [change]\n      branch_scope: unprotected\n";
     let (_temp, app) = app_for_loaded_graph_with_auth_tokens_and_policy(
-        &[("act-bruno", "team-token"), ("act-nobody", "nobody-token")],
-        POLICY_YAML,
+        &[("act-bruno", "team-token"), ("act-writer", "writer-token")],
+        &policy,
     )
     .await;
     let send = |path: &str, token: &str, body: Value, expected_head: bool| {
@@ -3218,7 +3567,7 @@ async fn parse_error_precedes_policy_denial_on_every_door() {
         "branch": "main"
     });
     let denied = [
-        ("/query", "nobody-token", read.clone(), false),
+        ("/query", "writer-token", read, false),
         ("/mutate", "team-token", write.clone(), false),
         ("/mutate/if-graph-commit", "team-token", write, true),
     ];
@@ -3348,10 +3697,16 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
             }
         }
     }
-    for query in ["listing=unknown", "listing=history&listing=unpublished"] {
+    for query in [
+        "listing=unknown",
+        "listing=history&listing=unpublished",
+        "future_option=ignored",
+        "branchh=probe",
+    ] {
         let (status, body) = get_json(&app, g(&format!("/commits?{query}"))).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{query}: {body}");
         assert_eq!(body["code"], "bad_request", "{body}");
+        assert_eq!(body["disposition"]["effects"], "none", "{body}");
     }
     assert_eq!(main_head_commit_id(&app).await, head_before);
     let pia = propose_person(&app, "Pia").await;
@@ -3368,12 +3723,6 @@ async fn commit_routes_list_publish_and_drop_unpublished_commits() {
     let (status, explicit_history) = get_json(&app, g("/commits?listing=history")).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(explicit_history, history);
-    let (status, with_unknown) = get_json(&app, g("/commits?future_option=ignored")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        with_unknown, history,
-        "only the two retired keys change unknown-key handling"
-    );
     assert!(
         history["commits"]
             .as_array()
@@ -3497,7 +3846,6 @@ async fn sprout_person(app: &axum::Router, name: &str, base: Option<&str>) -> Va
     body["commit"].clone()
 }
 
-/// `row_count` of every `Person` at the snapshot.
 async fn person_count_at_snapshot(app: &axum::Router, snapshot: &str) -> u64 {
     let (status, body) = json_response(
         app,
@@ -3694,7 +4042,11 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
     .await;
     let (status, body) = json_response(
         &app,
-        invoke_request("sprout_root", "t-full", json!({"params": {"name": "Root"}})),
+        invoke_request(
+            "sprout_root",
+            "t-full",
+            json!({"expect_mutation":true,"params": {"name": "Root"}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3710,7 +4062,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Child", "base": root_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Child", "base": root_id}}),
         ),
     )
     .await;
@@ -3729,7 +4081,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Grandchild", "base": child_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Grandchild", "base": child_id}}),
         ),
     )
     .await;
@@ -3742,7 +4094,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
+            json!({"expect_mutation":true,"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
         ),
     )
     .await;
@@ -3752,7 +4104,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Lost"}}),
+            json!({"expect_mutation":true,"params": {"name": "Lost"}}),
         ),
     )
     .await;
@@ -4578,6 +4930,423 @@ async fn write_max_bytes_request_override_reset_and_load_process_default() {
     );
 }
 
+/// `/readyz` counts the declared indexes of the served graphs by state (a load builds none, so a
+/// freshly loaded graph counts `missing`), as counts only: the first request starts a background
+/// probe and answers without waiting, a later one carries the figure, and no graph, type or
+/// property name appears in the unauthenticated body. Rust: the figure is a background derived
+/// view of a served process.
+// contract: E7, maintain:1, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn readyz_counts_declared_indexes_by_state_without_names_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let counts = &ready["index_counts"];
+    assert!(counts["missing"].as_u64().unwrap() > 0, "{ready}");
+    for state in [
+        "current",
+        "lagging",
+        "incompatible",
+        "unbuildable",
+        "unsupported",
+    ] {
+        assert!(counts[state].is_u64(), "{state}: {ready}");
+    }
+    let text = ready.to_string();
+    for name in ["Person", "Company", "node:", "edge:"] {
+        assert!(
+            !text.contains(name),
+            "/readyz names no schema element ({name}): {text}"
+        );
+    }
+}
+
+/// `GET /graphs/{id}/index-status` reports the state of every declared index of a branch: a read
+/// gated like the others, defaulting to `main`, with a reason and the entities each index covers.
+/// A load builds no index, so the loaded fixture reports `missing`; an unknown branch is a 404.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn index_status_route_reports_declared_index_states_issue_1607() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["graph_branch"], "main");
+    assert!(report["graph_manifest_version"].as_u64().unwrap() > 0);
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty(), "{report}");
+    for index in indexes {
+        let property = index["property"].as_str().unwrap();
+        assert!(
+            !property.starts_with("__") && property != "id",
+            "{property}"
+        );
+    }
+    let person_key = indexes
+        .iter()
+        .find(|index| index["type_key"] == "node:Person")
+        .unwrap_or_else(|| panic!("a Person index is reported: {report}"));
+    assert_eq!(person_key["state"], "missing", "{report}");
+    assert_eq!(person_key["reason"], "not_built");
+    assert_eq!(person_key["entities_indexed"], 0);
+    assert!(person_key["entities_unindexed"].as_u64().unwrap() > 0);
+
+    let (status, again) = get_json(&app, g("/index-status?branch=main")).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again, report, "a read changes nothing");
+    let (status, refused) = get_json(&app, g("/index-status?branch=nope")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+}
+
+/// The raw NDJSON load route refuses a source over `load_source_max_bytes` as the one
+/// `load_source_bytes` refusal: from the declared `Content-Length` before the body is polled, and,
+/// for a body that declares nothing true, as it is collected. Both name the setting and the CSV
+/// bulk path and publish nothing. Rust: the declared length and the streamed bytes are transport
+/// facts; the embedded door's counterpart is
+/// `writes.rs::load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612`.
+#[tokio::test(flavor = "multi_thread")]
+async fn ndjson_load_source_over_load_source_max_bytes_is_refused_before_collection_issue_1612() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let limit = omnigraph_compiler::settings::SessionSettings::default().load_source_max_bytes();
+    let request = |declared: Option<u64>, body: Vec<u8>| {
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branch=main&mode=append"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson");
+        if let Some(declared) = declared {
+            builder = builder.header("content-length", declared.to_string());
+        }
+        builder.body(Body::from(body)).unwrap()
+    };
+    for (what, declared, body) in [
+        ("declared", Some(limit + 1), b"{ not json".to_vec()),
+        ("streamed", None, vec![b'x'; limit as usize + 1]),
+    ] {
+        let (status, body) = json_response(&app, request(declared, body)).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{what}: {body}");
+        assert_eq!(
+            body["resource_limit"]["resource"], "load_source_bytes",
+            "{what}: {body}"
+        );
+        assert_eq!(body["resource_limit"]["limit"], limit, "{what}: {body}");
+        let text = body["error"].as_str().unwrap_or_default();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(
+                text.contains(named),
+                "{what}: the refusal names {named}: {body}"
+            );
+        }
+        assert_eq!(
+            main_head_commit_id(&app).await,
+            head,
+            "{what}: nothing published"
+        );
+    }
+}
+
+/// Wire contract: no implicit replacement, even on a check or before a fork.
+// contract: write:2, write:5, write:8
+#[tokio::test(flavor = "multi_thread")]
+async fn load_and_check_require_explicit_write_intent_issue_1278() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let row = r#"{"type":"Person","data":{"name":"Alice"}}"#;
+    for suffix in ["", "/check"] {
+        for (mode, query) in [(None, ""), (Some("merge"), "&mode=merge")] {
+            let mut body = json!({"branch":"probe","from":"main","data":row});
+            if let Some(mode) = mode {
+                body["mode"] = json!(mode);
+            }
+            for request in [
+                json_post(&format!("/load{suffix}"), &body),
+                ndjson_post(
+                    &format!("/load/ndjson{suffix}?branch=probe&from=main{query}"),
+                    row,
+                ),
+            ] {
+                let path = request.uri().to_string();
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {error}");
+                assert_eq!(error["code"], "bad_request", "{path}: {error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{path}: {error}");
+                let message = error["error"].as_str().unwrap();
+                assert!(message.contains("mode"), "{path}: {error}");
+                if mode.is_some() {
+                    assert!(
+                        message.contains("replace") && message.contains("upsert"),
+                        "{path}: {error}"
+                    );
+                }
+            }
+        }
+    }
+    let (_, branches) = get_json(&app, g("/branches")).await;
+    assert_eq!(branches["branches"], json!(["main"]), "{branches}");
+    let (status, conflict) = json_response(
+        &app,
+        json_post(
+            "/mutate",
+            &json!({
+                "query": r#"query add() { insert Person { name: "Alice" } }"#
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{conflict}");
+    assert_eq!(conflict["code"], "conflict", "{conflict}");
+    assert_eq!(conflict["key_conflict"]["entity_id"], "Alice", "{conflict}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+
+    // Give each route a populated row so either one clearing a value is observable.
+    let bob = r#"{"type":"Person","data":{"name":"Bob"}}"#;
+    for mode in ["upsert", "replace"] {
+        for request in [
+            json_post("/load", &json!({"data":row,"mode":mode})),
+            ndjson_post(&format!("/load/ndjson?mode={mode}"), bob),
+        ] {
+            let (status, report) = json_response(&app, request).await;
+            assert_eq!(status, StatusCode::OK, "{report}");
+            assert_eq!(report["mode"], mode, "{report}");
+        }
+        for (name, age) in [("Alice", 30), ("Bob", 25)] {
+            let query = json!({"query": FIND_PERSON_GQ, "params": {"name": name}});
+            let (status, result) = json_response(&app, json_post("/query", &query)).await;
+            assert_eq!(status, StatusCode::OK, "{result}");
+            let expected = if mode == "upsert" {
+                json!([{"p.age":age}])
+            } else {
+                json!([{}])
+            };
+            assert_eq!(result["rows"], expected, "{name}: {result}");
+        }
+    }
+}
+
+/// Every JSONL door answers one load report: counts per type, the status and the commit (null for
+/// a check or a load that rejected everything), index states, rejected records and stage timings.
+/// `check` runs the load's validations and writes nothing (the head does not move) at both doors;
+/// `on_error=skip` at the strict door rejects record faults by line and commits the rest, or
+/// publishes no commit when it rejected them all; the ordinary JSON door refuses `skip`'s premise
+/// by not offering it. The two doors' reports have the same keys (one type), so a field dropped
+/// at one is seen. Rust: the property is the wire shape and the unmoved head.
+// contract: write:8, E2
+#[tokio::test(flavor = "multi_thread")]
+async fn load_doors_answer_one_report_with_check_and_skip() {
+    let (_temp, app) = app_for_loaded_graph().await;
+    let head = main_head_commit_id(&app).await;
+    let ndjson = |query: &str, body: &str| ndjson_post(&format!("/load/ndjson?{query}"), body);
+    let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
+
+    // Never interpret a request to validate as a write. The route alone
+    // selects the effect, including for a load that could create a branch.
+    for suffix in ["", "/check"] {
+        for check in [true, false] {
+            for request in [
+                json_post(
+                    &format!("/load{suffix}"),
+                    &json!({"branch":"planned","from":"main","mode":"replace","data":valid,"check":check}),
+                ),
+                ndjson_post(
+                    &format!(
+                        "/load/ndjson{suffix}?branch=planned&from=main&mode=replace&check={check}"
+                    ),
+                    valid,
+                ),
+            ] {
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{error}");
+                assert!(
+                    error["error"].as_str().unwrap().contains("check"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    // Strict door, check: no commit, the would-be counts, the report fields.
+    let (status, report) =
+        json_response(&app, ndjson_post("/load/ndjson/check?mode=replace", valid)).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 1);
+    assert_eq!(report["rejected_count"], 0);
+    assert!(report["timings"]["total_ms"].is_u64(), "{report}");
+    assert_eq!(report["timings"]["commit_ms"], 0);
+    assert_eq!(
+        main_head_commit_id(&app).await,
+        head,
+        "a check publishes nothing"
+    );
+
+    let strict_report = report;
+    // JSON door, check: the same shape.
+    let (status, report) = json_response(
+        &app,
+        json_post("/load/check", &json!({"mode": "replace", "data": valid})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+    // One report type: the same keys at both doors (the JSON door also echoes the graph's `uri`).
+    let keys = |report: &Value| {
+        let mut keys: Vec<String> = report.as_object().unwrap().keys().cloned().collect();
+        keys.retain(|key| key != "uri");
+        keys.sort();
+        keys
+    };
+    assert_eq!(keys(&report), keys(&strict_report));
+    assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
+    for field in [
+        "status",
+        "rejected_count",
+        "timings",
+        "total_entities",
+        "nodes",
+    ] {
+        assert!(report.get(field).is_some(), "the JSON door reports {field}");
+    }
+
+    // Check both an existing target and a load that would first create a branch.
+    let mixed = format!("{valid}\nnot json");
+    let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
+    for (request, branch, rejected) in [
+        (
+            json_post("/load/check", &json!({"data": edge, "mode": "overwrite"})),
+            "main",
+            0,
+        ),
+        (
+            ndjson_post("/load/ndjson/check?mode=overwrite", edge),
+            "main",
+            0,
+        ),
+        (
+            json_post(
+                "/load/check",
+                &json!({"branch": "planned", "from": "main", "mode": "upsert", "data": valid}),
+            ),
+            "planned",
+            0,
+        ),
+        (
+            ndjson_post(
+                "/load/ndjson/check?branch=planned&from=main&mode=upsert&on_error=skip&max_rejected=1",
+                &mixed,
+            ),
+            "planned",
+            1,
+        ),
+    ] {
+        let path = request.uri().to_string();
+        let (status, report) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {report}");
+        assert_eq!(report["status"], "checked", "{path}: {report}");
+        assert_eq!(report.get("commit"), Some(&Value::Null), "{path}: {report}");
+        assert_eq!(report["branch"], branch, "{path}: {report}");
+        assert_eq!(report["branch_created"], false, "{path}: {report}");
+        assert_eq!(report["total_entities"], 1, "{path}: {report}");
+        assert_eq!(report["rejected_count"], rejected, "{path}: {report}");
+    }
+    for request in [
+        json_post(
+            "/load/check",
+            &json!({"branch": "planned", "from": "main", "mode": "upsert", "data": "not json"}),
+        ),
+        ndjson_post(
+            "/load/ndjson/check?branch=planned&from=main&mode=upsert",
+            "not json",
+        ),
+    ] {
+        let (status, error) = json_response(&app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["disposition"]["effects"], "none", "{error}");
+    }
+    assert_eq!(main_head_commit_id(&app).await, head);
+    let (status, branches) = get_json(&app, g("/branches")).await;
+    assert_eq!(status, StatusCode::OK, "{branches}");
+    assert_eq!(branches["branches"], json!(["main"]), "{branches}");
+
+    // Strict door, skip: the faulty records are rejected by line, the rest is one commit.
+    let source = format!(
+        "{valid}\nnot json\n{}\n{}",
+        r#"{"type":"Nope","data":{"name":"x"}}"#,
+        r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+    );
+    let (status, report) = json_response(
+        &app,
+        ndjson("mode=replace&on_error=skip&max_rejected=5", &source),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "published", "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    let lines: Vec<u64> = report["rejected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|record| record["line"].as_u64().unwrap())
+        .collect();
+    assert_eq!(lines, [2, 3]);
+    assert!(report["commit"].is_object(), "{report}");
+    assert_ne!(main_head_commit_id(&app).await, head);
+
+    // Every record rejected: no commit, and the report says so.
+    let head = main_head_commit_id(&app).await;
+    let (status, report) = json_response(
+        &app,
+        ndjson(
+            "mode=replace&on_error=skip&max_rejected=5",
+            "not json\n{\"type\":\"Nope\",\"data\":{}}",
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["status"], "nothing_published", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(main_head_commit_id(&app).await, head, "no commit was made");
+
+    // Past the bound: nothing is published.
+    let (status, refused) = json_response(
+        &app,
+        ndjson("mode=replace&on_error=skip&max_rejected=1", &source),
+    )
+    .await;
+    assert!(!status.is_success(), "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("more than 1 records were rejected"),
+        "{refused}"
+    );
+    assert_eq!(main_head_commit_id(&app).await, head);
+    let (status, refused) =
+        json_response(&app, ndjson("mode=overwrite&on_error=skip", &source)).await;
+    assert!(!status.is_success(), "{refused}");
+    assert_eq!(main_head_commit_id(&app).await, head);
+}
+
 /// Both carriers are accepted at `branch merge` and the merge runs; that the
 /// mode they name selects a classifier is the mode oracle's claim, pinned by
 /// `crates/omnigraph/tests/integration/merge_cost.rs::merge_lineage_setting_selects_the_completed_classifier`.
@@ -5131,13 +5900,12 @@ async fn mutate_endpoint_runs_inline_mutation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load_endpoint_loads_into_existing_branch() {
-    // Canonical bulk-load endpoint (RFC-009 Phase 5). Same wire shape as
-    // /load, no deprecation signal.
+    // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
         branch: Some("main".to_string()),
         from: None,
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: r#"{"type":"Person","data":{"name":"Loaded","age":7}}"#.to_string(),
     };
     let response = app
@@ -5254,7 +6022,7 @@ node Plain { slug: String @key }
                 if path == "/load/ndjson" {
                     Request::builder()
                         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                        .uri(g("/load/ndjson?branch=main&mode=merge"))
+                        .uri(g("/load/ndjson?branch=main&mode=replace"))
                         .method(Method::POST)
                         .header("content-type", "application/x-ndjson")
                         .body(Body::from(data.to_owned()))
@@ -5262,7 +6030,7 @@ node Plain { slug: String @key }
                 } else {
                     json_post(
                         path,
-                        &json!({"branch": "main", "mode": "merge", "data": data}),
+                        &json!({"branch": "main", "mode": "replace", "data": data}),
                     )
                 }
             };
@@ -5417,7 +6185,7 @@ async fn raw_graph_batch_load_publishes_mixed_declarations_in_one_commit() {
         !text.contains("table_key"),
         "graph-batch responses must not expose physical table identity: {text}"
     );
-    let output: GraphBatchLoadOutput = serde_json::from_slice(&body).unwrap();
+    let output: LoadReportOutput = serde_json::from_slice(&body).unwrap();
     assert_eq!(output.branch, "main");
     assert_eq!(output.total_entities, 3);
     let receipt = output
@@ -5542,36 +6310,28 @@ async fn invalid_raw_graph_batch_has_no_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn raw_graph_batch_requires_ndjson_and_enforces_body_cap() {
     let (_temp, app) = app_for_loaded_graph().await;
-    let wrong_type = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/json")
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(wrong_type.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-
-    let oversized = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("content-type", "application/x-ndjson")
-                .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
-                .body(Body::from("{}"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(oversized.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    for path in [
+        "/load/ndjson?branch=main&mode=append",
+        "/load/ndjson/check?branch=main&mode=append",
+    ] {
+        let post = || Request::post(g(path)).header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT);
+        let wrong_type = post()
+            .header("content-type", "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let oversized = post()
+            .header("content-type", "application/x-ndjson")
+            .header("content-length", (32_u64 * 1024 * 1024 + 1).to_string())
+            .body(Body::from("{}"))
+            .unwrap();
+        for (request, expected) in [
+            (wrong_type, StatusCode::UNSUPPORTED_MEDIA_TYPE),
+            (oversized, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5581,34 +6341,39 @@ async fn raw_graph_batch_policy_refusal_does_not_poll_body() {
         INGEST_CREATE_ONLY_POLICY_YAML,
     )
     .await;
-    let polled = Arc::new(AtomicBool::new(false));
-    let body_polled = Arc::clone(&polled);
-    let body = Body::from_stream(futures::stream::once(async move {
-        body_polled.store(true, Ordering::SeqCst);
-        Ok::<Bytes, Infallible>(Bytes::from_static(
-            br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
-        ))
-    }));
+    for path in [
+        "/load/ndjson?branch=main&mode=append",
+        "/load/ndjson/check?branch=main&mode=append",
+    ] {
+        let polled = Arc::new(AtomicBool::new(false));
+        let body_polled = Arc::clone(&polled);
+        let body = Body::from_stream(futures::stream::once(async move {
+            body_polled.store(true, Ordering::SeqCst);
+            Ok::<Bytes, Infallible>(Bytes::from_static(
+                br#"{"type":"Person","data":{"name":"Denied","age":1}}"#,
+            ))
+        }));
 
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                .uri(g("/load/ndjson?branch=main"))
-                .method(Method::POST)
-                .header("authorization", "Bearer team-token")
-                .header("content-type", "application/x-ndjson")
-                .body(body)
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert!(
-        !polled.load(Ordering::SeqCst),
-        "Cedar refusal must happen before the NDJSON body is polled"
-    );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                    .uri(g(path))
+                    .method(Method::POST)
+                    .header("authorization", "Bearer team-token")
+                    .header("content-type", "application/x-ndjson")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "Cedar refusal must happen before the NDJSON body is polled"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -5694,7 +6459,7 @@ async fn query_rows_omit_null_cells() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn remote_branch_list_create_merge_flow_works() {
-    let (temp, app) = app_for_loaded_graph().await;
+    let (_temp, app) = app_for_loaded_graph().await;
 
     // Native name validation is a refusal before any branch effect. Both
     // creation doors must leave admission open for the valid flow below.
@@ -5761,23 +6526,7 @@ async fn remote_branch_list_create_merge_flow_works() {
         "the receipt names the head the branch starts at"
     );
 
-    // Target namespace inventory reads the ancestor ref before it can clone
-    // or reclaim anything. A failed read must leave server admission open.
-    let refs = graph_path(temp.path()).join("__manifest/_refs/branches");
-    let feature_ref = fs::read_dir(refs)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .find(|path| {
-            path.file_name()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .starts_with("feature.")
-        })
-        .unwrap();
-    let original = fs::read(&feature_ref).unwrap();
-    fs::write(&feature_ref, b"{").unwrap();
-    let (status, _) = json_response(
+    let (status, body) = json_response(
         &app,
         json_post(
             "/branches",
@@ -5785,8 +6534,11 @@ async fn remote_branch_list_create_merge_flow_works() {
         ),
     )
     .await;
-    fs::write(&feature_ref, original).unwrap();
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "a name below a live branch shares its physical path and is refused on main's rows: {body}"
+    );
 
     let (list_status, list_body) = json_response(
         &app,
@@ -5990,6 +6742,7 @@ async fn remote_branch_list_create_merge_flow_works() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)] // Shares branch deletion with the pre-tombstone failpoint test.
 async fn remote_branch_delete_flow_works() {
     let (_temp, app) = app_for_loaded_graph().await;
 
@@ -6256,7 +7009,7 @@ async fn branch_merge_delete_branch_refusal_is_non_fatal() {
 #[tokio::test(flavor = "multi_thread")]
 #[serial(branch_merge_pre_return)]
 async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_slow_reads() {
-    use omnigraph::seams::catalog::BRANCH_MERGE_PRE_RETURN;
+    use omnigraph::seams::catalog::BRANCH_DELETE_PRE_TOMBSTONE;
     for compound in [false, true] {
         let temp = init_loaded_graph().await;
         let graph = graph_path(temp.path());
@@ -6305,64 +7058,38 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
             .unwrap();
         assert_eq!(held_read.status(), StatusCode::OK);
         assert_eq!(operations.snapshot().active_reads, 1);
-        let mut branch_refs = fs::read_dir(graph.join("__manifest/_refs/branches"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.extension()
-                    .is_some_and(|extension| extension == "json")
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(branch_refs.len(), 1, "the fixture has one named branch");
-        let branch_ref = branch_refs.pop().unwrap();
-        let saved = fs::read(&branch_ref).unwrap();
-        let (status, output) = if compound {
-            let request_app = app.clone();
-            let (start, started) = std::sync::mpsc::channel();
-            let request = std::thread::spawn(move || {
-                started.recv().unwrap();
-                tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                    .unwrap()
-                    .block_on(json_response(
-                        &request_app,
-                        json_post(
-                            "/branches/merge",
-                            &json!({"source": "feature", "delete_branch": true}),
-                        ),
-                    ))
-            });
-            let thread = request.thread().id();
-            let source = branch_ref.clone();
-            let guard = BRANCH_MERGE_PRE_RETURN.observe(move || {
-                if std::thread::current().id() == thread {
-                    fs::write(&source, b"{").unwrap();
-                }
-            });
-            start.send(()).unwrap();
-            let result = request.join().unwrap();
-            drop(guard);
-            result
-        } else {
-            fs::write(&branch_ref, b"{").unwrap();
-            json_response(
-                &app,
-                Request::builder()
-                    .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-                    .uri(g("/branches/feature"))
-                    .method(Method::DELETE)
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let (status, output) = {
+            let _before_any_effect = BRANCH_DELETE_PRE_TOMBSTONE.fire_always();
+            if compound {
+                json_response(
+                    &app,
+                    json_post(
+                        "/branches/merge",
+                        &json!({"source": "feature", "delete_branch": true}),
+                    ),
+                )
+                .await
+            } else {
+                json_response(
+                    &app,
+                    Request::builder()
+                        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                        .uri(g("/branches/feature"))
+                        .method(Method::DELETE)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+            }
         };
-        fs::write(&branch_ref, &saved).unwrap();
         if compound {
             assert_eq!(status, StatusCode::OK, "{output}");
             assert_eq!(output["outcome"], "fast_forward");
             assert_eq!(output["branch_deleted"], false);
-            assert_eq!(output["branch_delete_error_details"]["code"], "internal");
+            assert_eq!(
+                output["branch_delete_error_details"]["code"], "bad_request",
+                "the injected seam failure is a manifest error: {output}"
+            );
             assert!(
                 !output["commit"]["graph_commit_id"]
                     .as_str()
@@ -6370,11 +7097,12 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
                     .is_empty()
             );
         } else {
-            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{output}");
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{output}");
+            assert_eq!(output["disposition"]["effects"], "none", "{output}");
         }
         assert!(
             !operations.snapshot().closed,
-            "a proven manifest read failure has no deletion effects"
+            "a failure proven before the delete's first effect closes nothing"
         );
         assert_eq!(workload.snapshot().ingress_count, 0);
         let (status, sentinel) = json_response(
@@ -7147,7 +7875,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
         1,             // per-actor in-flight cap (the fixture under test)
         1_000_000_000, // per-actor byte budget — large so it never bottlenecks
     );
-    // MR-723: install a permit-all policy alongside the bearer token so
+    // Install a permit-all policy alongside the bearer token so
     // /load (action=Change) passes Cedar evaluation. The test is
     // exercising the admission cap, not policy — the policy is just
     // enough to clear the State 3 path so the test reaches workload.
@@ -7185,7 +7913,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
                 ),
                 branch: Some("main".to_string()),
                 from: Some("main".to_string()),
-                mode: Some(omnigraph::loader::LoadMode::Merge),
+                mode: omnigraph::loader::LoadMode::Replace,
             })
             .unwrap();
             let req = Request::builder()
@@ -7921,6 +8649,68 @@ async fn diff_routes_refuse_malformed_and_unknown_sides() {
     }
 }
 
+/// Ignoring an input here can turn a dry run into a merge or direct a
+/// request to main. The probe branch has a commit that would fast-forward main.
+// contract: E4, E7, merge.changes, branch.changes
+#[tokio::test(flavor = "multi_thread")]
+async fn misspelled_or_misplaced_branch_options_have_no_effect_issue_528() {
+    let graph = matrix::Harness::new().await;
+    let app = &graph.app;
+    branch_one_commit_ahead(app, "probe", "Featured").await;
+    let (status, before) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let row = r#"{"type":"Person","data":{"name":"Unexpected","age":30}}"#;
+    for request in [
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "dryRun": true}),
+        ),
+        json_post(
+            "/branches/merge",
+            &json!({"source": "probe", "targetBranch": "other"}),
+        ),
+        json_post(
+            "/branches",
+            &json!({"name": "child", "fromBranch": "probe"}),
+        ),
+        json_post(
+            "/load",
+            &json!({"data": row, "mode": "append", "branchh": "probe"}),
+        ),
+        json_post(
+            "/load?branch=probe",
+            &json!({"data": row, "mode": "append"}),
+        ),
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/load/ndjson?branchh=probe&mode=append"))
+            .method(Method::POST)
+            .header("content-type", "application/x-ndjson")
+            .body(Body::from(row))
+            .unwrap(),
+        json_post("/changes/baseline", &json!({"branchh": "probe"})),
+        bodiless(Method::GET, "/snapshot?branchh=probe"),
+        bodiless(Method::GET, "/branches?branchh=probe"),
+    ] {
+        let uri = request.uri().clone();
+        let (status, body) = json_response(app, request).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["code"], "bad_request", "{uri}: {body}");
+        assert_eq!(
+            body["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{uri}: {body}"
+        );
+    }
+    let (status, after) = get_json(app, g("/branches?detailed=true")).await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before, "branch names and both heads must stay put");
+    assert!(!graph.person_exists("main", "Featured").await);
+    for branch in ["main", "probe"] {
+        assert!(!graph.person_exists(branch, "Unexpected").await, "{branch}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn merge_dry_run_answers_the_merge_without_writing() {
     let (_temp, app) = app_for_loaded_graph().await;
@@ -8006,7 +8796,7 @@ async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
         branch: Some("main".to_string()),
         from: None,
-        mode: Some(LoadMode::Merge),
+        mode: LoadMode::Replace,
         data: ndjson.to_string(),
     };
     let (status, body) = json_response(
@@ -8764,4 +9554,140 @@ async fn removed_routes_and_legacy_query_fields_refuse_without_graph_effects() {
         }
     }
     assert_eq!(main_head_commit_id(&app).await, before);
+}
+
+/// Rewrite every full-text analyzer certificate under `root` to name the previous analyzer
+/// generation (`lance11…` for `lance15…`: the same length, so the certificate's size still matches
+/// its inventory and verification reaches the generation check). This is the state a graph built
+/// by the previous engine generation is in when the current one opens it.
+fn stamp_previous_analyzer_generation(root: &std::path::Path) -> usize {
+    let mut rewritten = 0;
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else if path
+                .file_name()
+                .is_some_and(|name| name == "omnigraph_fts_compat.json")
+            {
+                let text = fs::read_to_string(&path).unwrap();
+                assert!(text.contains(omnigraph::FTS_ANALYZER_GENERATION), "{text}");
+                let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+                assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+                fs::write(
+                    &path,
+                    text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+                )
+                .unwrap();
+                rewritten += 1;
+            }
+        }
+    }
+    rewritten
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this build: `index status` and `/readyz` report them `incompatible` (reason, remedy token),
+/// the search is refused with the same verdict, and `index rebuild --kind full-text` makes them
+/// `current` and the search answers. The fixture is the previous generation's certificate, the
+/// one thing that generation leaves behind that this build checks.
+// contract: E7, maintain:4
+#[tokio::test(flavor = "multi_thread")]
+async fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    const SEARCH: &str =
+        "query q($q: String) { match { $d: Doc search($d.body, $q) } return { $d.slug } }";
+    let temp = init_graph_with_schema_and_data(
+        "node Doc { slug: String @key body: String @index }",
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    )
+    .await;
+    let graph = graph_path(temp.path());
+    let uri = graph.to_string_lossy().to_string();
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .ensure_indices_as(None)
+        .await
+        .unwrap();
+    let search = json!({"query": SEARCH, "name": "q", "params": {"q": "hello"}});
+
+    // Control: as built, the search answers and nothing is incompatible.
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    drop(app);
+
+    assert!(stamp_previous_analyzer_generation(&graph) >= 2);
+    let app = build_app(AppState::open(uri.clone()).await.unwrap());
+    let (status, report) = get_json(&app, g("/index-status")).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let incompatible: Vec<&Value> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    let mut properties: Vec<&str> = incompatible
+        .iter()
+        .map(|index| index["property"].as_str().unwrap())
+        .collect();
+    properties.sort_unstable();
+    assert_eq!(properties, ["body", "slug"], "{report}");
+    for index in &incompatible {
+        assert_eq!(index["reason"], "full_text_index_rebuild_required");
+        assert_eq!(index["remedy"], "full_text_rebuild");
+        assert!(
+            index["message"]
+                .as_str()
+                .unwrap()
+                .contains("index rebuild --kind full-text"),
+            "{index}"
+        );
+    }
+    let (status, refused) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert!(
+        refused
+            .to_string()
+            .contains("full_text_index_rebuild_required"),
+        "{refused}"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let ready = loop {
+        let (status, ready) = get_json(&app, "/readyz".to_string()).await;
+        assert_eq!(status, StatusCode::OK, "{ready}");
+        if ready.get("index_counts").is_some() {
+            break ready;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no index figure: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(ready["index_counts"]["incompatible"], 2, "{ready}");
+    drop(app);
+
+    // The explicit rebuild clears it, and the search answers again.
+    Omnigraph::open(&uri)
+        .await
+        .unwrap()
+        .rebuild_full_text_indices_on_as("main", None)
+        .await
+        .unwrap();
+    let app = build_app(AppState::open(uri).await.unwrap());
+    let (_, report) = get_json(&app, g("/index-status")).await;
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|index| index["property"] == "body" || index["property"] == "slug")
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let (status, answered) = json_response(&app, json_post("/query", &search)).await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
 }

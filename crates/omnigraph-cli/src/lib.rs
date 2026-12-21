@@ -3,7 +3,7 @@
 use color_eyre::eyre::{Result, bail};
 use omnigraph_api_types::{
     BlobContentKindOutput, BlobStatOutput, BranchOutcomeOutput, ChangeOutput, CommitKind,
-    CommitOutput, ErrorOutput, GraphBatchLoadOutput, SchemaApplyOutput, SnapshotDatasetOutput,
+    CommitOutput, ErrorOutput, LoadReportOutput, SchemaApplyOutput, SnapshotDatasetOutput,
 };
 use omnigraph_cluster::{DiagnosticSeverity, PlanOutput, StateSyncOutput, ValidateOutput};
 use omnigraph_compiler::{
@@ -41,6 +41,7 @@ mod graph_http;
 mod helpers;
 mod input;
 mod invocation;
+mod local_record;
 mod managed;
 #[cfg(test)]
 #[path = "../tests/support/managed_http.rs"]
@@ -48,10 +49,9 @@ mod managed_http_fixture;
 mod output;
 mod planes;
 mod presentation;
-mod schema_upgrade;
 mod scope;
 mod skill;
-mod target_identity;
+mod stats;
 mod targets;
 #[cfg(test)]
 #[path = "../tests/support/tls_gateway.rs"]
@@ -60,14 +60,12 @@ mod toon;
 #[cfg(all(test, unix))]
 #[path = "../tests/support/unix_gateway.rs"]
 mod unix_gateway_fixture;
-mod upgrade;
 use cli::*;
 use helpers::*;
 use invocation::{MachineErrors, ParsedInvocation};
 
 pub mod app;
 use app::{error_output_of, sync_dir};
-use output::*;
 
 #[cfg(test)]
 #[path = "main_tests.rs"]

@@ -24,11 +24,11 @@ use datafusion::prelude::{ident, lit};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::DeleteBuilder;
-use lance::dataset::transaction::{Operation, UpdateMode};
+use lance::dataset::transaction::{Operation, Transaction, UpdateMode};
 use lance::dataset::write::merge_insert::inserted_rows::KeyExistenceFilterBuilder;
 use lance::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_table::format::Fragment;
-use omnigraph_compiler::SYSTEM_COLUMNS_LEGACY;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
 /// A standalone Lance `Session` per test store (this binary is primitive-level
 /// and deliberately does not include the shared `helpers` module).
@@ -78,14 +78,14 @@ fn exact_effect_free_commit_adapter_is_the_only_generic_conflict_replay_signal()
 
 fn person_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
         Field::new("age", DataType::Int32, true),
     ]))
 }
 
 fn person_pk_schema() -> Arc<Schema> {
     Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false).with_metadata(
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false).with_metadata(
             [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]
                 .into_iter()
                 .collect(),
@@ -95,9 +95,7 @@ fn person_pk_schema() -> Arc<Schema> {
 }
 
 /// Test-only helper: raw `Dataset::append` to advance Lance HEAD without
-/// going through the manifest. Mirrors `TableStore::append_batch`'s body
-/// (which is `pub(crate)` after MR-854) — kept local so these
-/// drift-simulation tests don't depend on the demoted crate-internal API.
+/// going through the manifest, for these drift-simulation tests.
 async fn lance_append_inline_local(ds: &mut Dataset, batch: RecordBatch) {
     use lance::dataset::{WriteMode, WriteParams};
     let schema = batch.schema();
@@ -144,7 +142,7 @@ fn nested_person_pk_batch(rows: &[(&str, i32)]) -> RecordBatch {
         Arc::new(ranks) as Arc<dyn Array>,
     )]);
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false).with_metadata(
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false).with_metadata(
             [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]
                 .into_iter()
                 .collect(),
@@ -162,7 +160,7 @@ fn blob_person_pk_batch(id: &str, payload: &[u8]) -> RecordBatch {
     let mut content = lance::blob::BlobArrayBuilder::new(1);
     content.push_bytes(payload).unwrap();
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false).with_metadata(
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false).with_metadata(
             [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]
                 .into_iter()
                 .collect(),
@@ -276,7 +274,7 @@ fn collect_ids(batches: &[RecordBatch]) -> Vec<String> {
     let mut out = Vec::new();
     for b in batches {
         let ids = b
-            .column_by_name("id")
+            .column_by_name(SYSTEM_COLUMNS_V3.id)
             .unwrap()
             .as_any()
             .downcast_ref::<StringArray>()
@@ -292,7 +290,7 @@ fn collect_ids(batches: &[RecordBatch]) -> Vec<String> {
 fn collect_age_for_id(batches: &[RecordBatch], needle: &str) -> Option<i32> {
     for batch in batches {
         let ids = batch
-            .column_by_name("id")
+            .column_by_name(SYSTEM_COLUMNS_V3.id)
             .unwrap()
             .as_any()
             .downcast_ref::<StringArray>()
@@ -415,7 +413,7 @@ async fn stage_keyed_upsert_dedupes_superseded_committed_fragment() {
             "Person",
             person_pk_batch(&[("alice", Some(31))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -467,15 +465,15 @@ async fn keyed_upsert_forces_filter_route_and_preserves_conflict_metadata() {
         .await
         .unwrap();
 
-    // An id BTREE makes pinned Lance's default merge route select v1, which emits
-    // no key filter.  The keyed adapter must override that routing choice.
+    // A mixed batch with an id BTREE takes the bounded full-table key join.
     let staged_index = store
         .stage_create_indices(
             &ds,
             &[IndexBuildSpec::BTree {
-                column: "id".to_string(),
+                column: SYSTEM_COLUMNS_V3.id.to_string(),
                 name: None,
             }],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -483,16 +481,21 @@ async fn keyed_upsert_forces_filter_route_and_preserves_conflict_metadata() {
         .commit_staged(Arc::new(ds), staged_index)
         .await
         .unwrap();
-    assert!(store.has_btree_index(&ds, "id").await.unwrap());
+    assert!(
+        store
+            .has_btree_index(&ds, SYSTEM_COLUMNS_V3.id)
+            .await
+            .unwrap()
+    );
 
-    let id_field_id = ds.schema().field("id").unwrap().id;
+    let id_field_id = ds.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id;
     let staged = store
         .stage_keyed_write(
             ds.clone(),
             "Person",
             person_pk_batch(&[("alice", Some(31)), ("bob", Some(25))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -533,9 +536,10 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
         .stage_create_indices(
             &ds,
             &[IndexBuildSpec::BTree {
-                column: "id".to_string(),
+                column: SYSTEM_COLUMNS_V3.id.to_string(),
                 name: None,
             }],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -549,7 +553,7 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
     let original_id_index = &original_indices[0];
     assert_eq!(
         original_id_index.fields,
-        [ds.schema().field("id").unwrap().id]
+        [ds.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id]
     );
     let original_coverage = original_id_index.fragment_bitmap.as_ref().unwrap();
 
@@ -561,7 +565,7 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
             "Person",
             person_pk_batch(&[("alice", Some(99))]),
             KeyedWriteSemantics::KnownPresentUpdate,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         ),
     )
@@ -592,7 +596,7 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
             "Person",
             person_pk_batch(&[("bob", Some(25))]),
             KeyedWriteSemantics::KnownPresentUpdate,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -611,7 +615,12 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
     // Native duplicate matching stays strict; no index rebuild may hide it.
     assert!(ds.manifest.uses_stable_row_ids());
     let rewritten = store.commit_staged(Arc::new(ds), staged).await.unwrap();
-    assert!(store.has_btree_index(&rewritten, "id").await.unwrap());
+    assert!(
+        store
+            .has_btree_index(&rewritten, SYSTEM_COLUMNS_V3.id)
+            .await
+            .unwrap()
+    );
     let retained_indices = rewritten.load_indices().await.unwrap();
     assert_eq!(retained_indices.len(), 1);
     assert_eq!(retained_indices[0].uuid, original_id_index.uuid);
@@ -623,7 +632,7 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
     current_alice
         .with_row_address()
         .use_scalar_index(false)
-        .filter_expr(ident("id").eq(lit("alice")));
+        .filter_expr(ident(SYSTEM_COLUMNS_V3.id).eq(lit("alice")));
     let current_alice = current_alice.try_into_batch().await.unwrap();
     assert_eq!(current_alice.num_rows(), 1);
     let address = current_alice
@@ -643,7 +652,7 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
             "Person",
             person_pk_batch(&[("alice", Some(42))]),
             KeyedWriteSemantics::KnownPresentUpdate,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -672,14 +681,14 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
         TableStore::write_dataset(&uncovered_uri, person_pk_batch(&[("alice", Some(30))]))
             .await
             .unwrap();
-    let uncovered_id_field = uncovered.schema().field("id").unwrap().id;
+    let uncovered_id_field = uncovered.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id;
     let uncovered_stage = store
         .stage_keyed_write(
             uncovered,
             "Person",
             person_pk_batch(&[("alice", Some(31))]),
             KeyedWriteSemantics::KnownPresentUpdate,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -695,6 +704,44 @@ async fn known_present_update_is_update_only_and_fails_closed_on_missing_ids() {
         ),
         other => panic!("uncovered known-present update lost empty v2 filter: {other:?}"),
     }
+}
+
+/// Capture only the Omnigraph property after Lance has persisted and reopened it.
+/// Replay the saved key and value on the same transaction through the real reader.
+fn check_marker_specimen(
+    mut transaction: Transaction,
+    format: &'static omnigraph_formats::Format,
+    version: u32,
+    input: &str,
+    expected: &str,
+    recognizes: fn(&Transaction) -> bool,
+) {
+    let omnigraph_formats::Location::Nested(key) = format.location else {
+        panic!("{} must name a transaction property", format.id);
+    };
+    let value = Arc::make_mut(transaction.transaction_properties.as_mut().unwrap())
+        .remove(key)
+        .unwrap();
+    assert!(!recognizes(&transaction));
+    let emitted = serde_json::to_vec(&(key, value)).unwrap();
+    let original = crate::specimen::specimen(
+        format.id,
+        version,
+        "property.json",
+        &emitted,
+        crate::specimen::Description {
+            input,
+            expected,
+            varying: "none",
+        },
+    );
+    assert_eq!(original, emitted);
+    let (key, value): (String, String) = serde_json::from_slice(&original).unwrap();
+    Arc::make_mut(transaction.transaction_properties.as_mut().unwrap())
+        .insert(key.clone(), "v999".to_owned());
+    assert!(!recognizes(&transaction));
+    Arc::make_mut(transaction.transaction_properties.as_mut().unwrap()).insert(key, value);
+    assert!(recognizes(&transaction));
 }
 
 #[tokio::test]
@@ -713,7 +760,7 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
             "Person",
             person_pk_batch(&[("bob", Some(25))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -731,9 +778,10 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
     properties.remove(super::INSERT_ABSENCE_PROPERTY);
     properties.insert("lance.test_property".to_string(), "preserve-me".to_string());
     super::certify_insert_absence(
+        omnigraph_formats::Purpose("upsert"),
         &mut staged.transaction,
         base_version,
-        ds.schema().field("id").unwrap().id,
+        ds.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id,
         &schema_preorder_ids,
         &["bob".to_string()],
         "all_new_upsert_certificate_test",
@@ -777,6 +825,14 @@ async fn all_new_upsert_certifies_insert_absence_and_persists_it_in_history() {
             .map(String::as_str),
         Some("preserve-me")
     );
+    check_marker_specimen(
+        persisted,
+        &omnigraph_formats::catalog::insert_absence::FORMAT,
+        omnigraph_formats::catalog::insert_absence::V1,
+        "Insert bob, age 25, by keyed upsert into a table containing only alice, age 30.",
+        "The persisted property key and value certify that the inserted id was absent in the parent.",
+        super::has_insert_absence_certificate,
+    );
 
     let history = reopened
         .delta()
@@ -813,7 +869,7 @@ async fn keyed_upsert_stamps_no_by_source_delete_marker_and_persists_it() {
             "Person",
             person_pk_batch(&[("alice", Some(31))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -839,6 +895,14 @@ async fn keyed_upsert_stamps_no_by_source_delete_marker_and_persists_it() {
         super::has_no_by_source_delete_marker(&persisted),
         "the marker must survive commit and reopen"
     );
+    check_marker_specimen(
+        persisted,
+        &omnigraph_formats::catalog::no_by_source_delete::FORMAT,
+        omnigraph_formats::catalog::no_by_source_delete::V1,
+        "Update alice from age 30 to 31 by keyed upsert.",
+        "The persisted property key and value identify a merge without a delete-by-source arm.",
+        super::has_no_by_source_delete_marker,
+    );
 
     let history = reopened
         .delta()
@@ -859,7 +923,9 @@ async fn keyed_upsert_stamps_no_by_source_delete_marker_and_persists_it() {
 /// Issue #1248: with an id BTREE, an upsert whose rows are all new stages the
 /// join-free absence-proven insert and one whose rows are all present stages a
 /// known-present update; neither pays Lance's full-table merge join. A mixed
-/// batch, or a table without the BTREE, keeps the join.
+/// batch takes Lance's indexed merge route when the planner's lookup price
+/// favors it (`mixed_upsert_route_follows_the_lookup_price`); a table without
+/// the BTREE keeps the join.
 #[tokio::test]
 async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_1248() {
     use lance::index::DatasetIndexExt;
@@ -885,7 +951,7 @@ async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_12
                 "Person",
                 person_pk_batch(rows),
                 KeyedWriteSemantics::Upsert,
-                SYSTEM_COLUMNS_LEGACY,
+                SYSTEM_COLUMNS_V3,
                 WriteBudget::default(),
             ),
         );
@@ -906,10 +972,14 @@ async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_12
         "without the BTREE the probe would read every id, so the join stays"
     );
 
-    ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-        .name("id_idx".to_string())
-        .await
-        .unwrap();
+    ds.create_index_builder(
+        &[SYSTEM_COLUMNS_V3.id],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("id_idx".to_string())
+    .await
+    .unwrap();
 
     let (staged, all_new) = upsert(ds.clone(), &[("carol", Some(40))]).await;
     assert_eq!(routes(&all_new), (0, 1, 0), "all new: the fenced insert");
@@ -926,7 +996,21 @@ async fn upsert_skips_the_merge_join_when_the_id_btree_decides_its_rows_issue_12
     );
 
     let (_, mixed) = upsert(ds.clone(), &[("alice", Some(32)), ("dave", Some(50))]).await;
-    assert_eq!(routes(&mixed), (1, 0, 0), "a mixed batch keeps the join");
+    assert_eq!(
+        routes(&mixed),
+        (1, 0, 0),
+        "a mixed batch is one merge-insert"
+    );
+    assert_eq!(
+        mixed.stage_indexed_merge_insert_calls(),
+        0,
+        "a table this small prices the join below the per-key index reads"
+    );
+    assert_eq!(
+        unindexed.stage_indexed_merge_insert_calls(),
+        0,
+        "without the BTREE the join stays"
+    );
 }
 
 /// Issue #1248: Lance's indexed merge route scans each fragment the id BTREE
@@ -947,12 +1031,14 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
     let table = |name: &'static str, tail: Vec<String>| {
         let uri = format!("{}/{name}.lance", dir.path().to_str().unwrap());
         async move {
-            let ds = TableStore::write_dataset(
-                &uri,
-                person_pk_batch(&[("alice", Some(30)), ("bob", Some(25))]),
-            )
-            .await
-            .unwrap();
+            let mut seed = vec![
+                ("alice".to_string(), Some(30)),
+                ("bob".to_string(), Some(25)),
+            ];
+            seed.extend(filler_rows(8_200));
+            let ds = TableStore::write_dataset(&uri, person_rows(&seed))
+                .await
+                .unwrap();
             let mut ds = TableStore::append_or_create_batch(
                 &uri,
                 Some(ds),
@@ -960,10 +1046,14 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
             )
             .await
             .unwrap();
-            ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-                .name("id_idx".to_string())
-                .await
-                .unwrap();
+            ds.create_index_builder(
+                &[SYSTEM_COLUMNS_V3.id],
+                IndexType::BTree,
+                &ScalarIndexParams::default(),
+            )
+            .name("id_idx".to_string())
+            .await
+            .unwrap();
             let ds = Dataset::open(&uri).await.unwrap();
             let rows: Vec<(&str, Option<i32>)> =
                 tail.iter().map(|id| (id.as_str(), Some(1))).collect();
@@ -981,7 +1071,7 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
                 "Person",
                 person_pk_batch(&[("alice", Some(31))]),
                 KeyedWriteSemantics::Upsert,
-                SYSTEM_COLUMNS_LEGACY,
+                SYSTEM_COLUMNS_V3,
                 WriteBudget::default(),
             ),
         );
@@ -1011,7 +1101,8 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         .collect();
 
     let narrow = table("narrow", vec!["frank".to_string()]).await;
-    let tail = crate::dataset_index::key_column_uncovered_tail(&narrow, "id")
+    let narrow_for_mixed = narrow.clone();
+    let tail = crate::dataset_index::key_column_uncovered_tail(&narrow, SYSTEM_COLUMNS_V3.id)
         .await
         .unwrap()
         .unwrap();
@@ -1023,8 +1114,40 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         "a narrow tail: the known-present update"
     );
 
+    let mixed_route = |ds: Dataset| {
+        let probes = MergeWriteProbes::default();
+        let staged = with_merge_write_probes(
+            probes.clone(),
+            store.stage_keyed_write(
+                ds,
+                "Person",
+                person_pk_batch(&[("alice", Some(31)), ("zed", Some(1))]),
+                KeyedWriteSemantics::Upsert,
+                SYSTEM_COLUMNS_V3,
+                WriteBudget::default(),
+            ),
+        );
+        async move {
+            staged.await.unwrap();
+            (
+                probes.stage_merge_insert_calls(),
+                probes.stage_indexed_merge_insert_calls(),
+            )
+        }
+    };
+    assert_eq!(
+        mixed_route(narrow_for_mixed).await,
+        (1, 1),
+        "a mixed batch over a narrow tail: the indexed merge"
+    );
+
     let wide = table("wide", wide).await;
-    let tail = crate::dataset_index::key_column_uncovered_tail(&wide, "id")
+    assert_eq!(
+        mixed_route(wide.clone()).await,
+        (1, 0),
+        "a mixed batch over a tail above the byte budget keeps the join"
+    );
+    let tail = crate::dataset_index::key_column_uncovered_tail(&wide, SYSTEM_COLUMNS_V3.id)
         .await
         .unwrap()
         .unwrap();
@@ -1039,6 +1162,168 @@ async fn all_present_upsert_keeps_the_join_over_a_wide_uncovered_tail_issue_1248
         (1, 0, 0),
         "a tail above the byte budget keeps the join"
     );
+}
+
+/// `count` filler rows `fill-<i>`, to give a table the size the lookup price
+/// needs before it favors the id index.
+fn filler_rows(count: usize) -> Vec<(String, Option<i32>)> {
+    (0..count)
+        .map(|i| (format!("fill-{i:05}"), Some(1)))
+        .collect()
+}
+
+fn person_rows(rows: &[(String, Option<i32>)]) -> RecordBatch {
+    let borrowed: Vec<(&str, Option<i32>)> =
+        rows.iter().map(|(id, age)| (id.as_str(), *age)).collect();
+    person_pk_batch(&borrowed)
+}
+
+/// A mixed upsert takes the id index exactly when the planner's lookup price
+/// says per-key page reads beat the join: its keys times the BTREE page's
+/// rows below the table's rows. Two keys over 8,193 rows go indexed, over
+/// 8,192 rows they join; the transaction carries the inserted-key filter
+/// either way.
+#[tokio::test]
+async fn mixed_upsert_route_follows_the_lookup_price() {
+    use lance::index::DatasetIndexExt;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    for (table_rows, indexed) in [(8_192usize, false), (8_193, true), (20_000, true)] {
+        let uri = format!("{}/price_{table_rows}.lance", dir.path().to_str().unwrap());
+        let mut rows = vec![("alice".to_string(), Some(30))];
+        rows.extend(filler_rows(table_rows - 1));
+        let mut ds = TableStore::write_dataset(&uri, person_rows(&rows))
+            .await
+            .unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), table_rows);
+        ds.create_index_builder(
+            &[SYSTEM_COLUMNS_V3.id],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("id_idx".to_string())
+        .await
+        .unwrap();
+        let ds = Dataset::open(&uri).await.unwrap();
+        let probes = MergeWriteProbes::default();
+        let staged = with_merge_write_probes(
+            probes.clone(),
+            store.stage_keyed_write(
+                ds,
+                "Person",
+                person_pk_batch(&[("alice", Some(31)), ("dave", Some(2))]),
+                KeyedWriteSemantics::Upsert,
+                SYSTEM_COLUMNS_V3,
+                WriteBudget::default(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(probes.stage_merge_insert_calls(), 1, "{table_rows} rows");
+        assert_eq!(
+            probes.stage_indexed_merge_insert_calls(),
+            u64::from(indexed),
+            "2 keys over {table_rows} rows"
+        );
+        assert!(
+            matches!(
+                &staged.transaction.operation,
+                Operation::Update {
+                    inserted_rows_filter: Some(_),
+                    ..
+                }
+            ),
+            "{table_rows} rows: the route still carries the inserted-key filter"
+        );
+    }
+}
+
+/// Two writers that stage a mixed upsert from one base through the indexed
+/// merge route and insert the same new key must conflict at commit, and two
+/// that insert different keys must both commit. The indexed route's
+/// inserted-key filter is what Lance's conflict check reads, so a route that
+/// dropped it would let the second writer overwrite the first's insert.
+#[tokio::test]
+async fn indexed_mixed_upserts_inserting_the_same_key_conflict_at_commit() {
+    use lance::index::DatasetIndexExt;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    for (case, second_new_key, second_commits) in [
+        ("same key", "dave", false),
+        ("disjoint keys", "frank", true),
+    ] {
+        let uri = format!(
+            "{}/{}.lance",
+            dir.path().to_str().unwrap(),
+            case.replace(' ', "_")
+        );
+        // Two fragments, fully covered by the id BTREE, so each writer's
+        // present row lives in a different fragment and only the inserted key
+        // can make them conflict.
+        let mut first = vec![("alice".to_string(), Some(30))];
+        first.extend(filler_rows(8_200));
+        let ds = TableStore::write_dataset(&uri, person_rows(&first))
+            .await
+            .unwrap();
+        let mut ds = TableStore::append_or_create_batch(
+            &uri,
+            Some(ds),
+            person_pk_batch(&[("erin", Some(20))]),
+        )
+        .await
+        .unwrap();
+        ds.create_index_builder(
+            &[SYSTEM_COLUMNS_V3.id],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("id_idx".to_string())
+        .await
+        .unwrap();
+        let ds = Dataset::open(&uri).await.unwrap();
+
+        let stage = |rows: &'static [(&'static str, Option<i32>)]| {
+            let probes = MergeWriteProbes::default();
+            let staged = with_merge_write_probes(
+                probes.clone(),
+                store.stage_keyed_write(
+                    ds.clone(),
+                    "Person",
+                    person_pk_batch(rows),
+                    KeyedWriteSemantics::Upsert,
+                    SYSTEM_COLUMNS_V3,
+                    WriteBudget::default(),
+                ),
+            );
+            async move {
+                let staged = staged.await.unwrap();
+                assert_eq!(probes.stage_indexed_merge_insert_calls(), 1, "{case}");
+                staged
+            }
+        };
+        let first = stage(&[("alice", Some(31)), ("dave", Some(1))]).await;
+        let second = match second_new_key {
+            "dave" => stage(&[("erin", Some(21)), ("dave", Some(2))]).await,
+            _ => stage(&[("erin", Some(21)), ("frank", Some(2))]).await,
+        };
+        store
+            .commit_staged(Arc::new(ds.clone()), first)
+            .await
+            .unwrap();
+        let outcome = store.commit_staged(Arc::new(ds.clone()), second).await;
+        assert_eq!(
+            outcome.is_ok(),
+            second_commits,
+            "{case}: second writer outcome was {:?}",
+            outcome.as_ref().err()
+        );
+    }
 }
 
 /// Issue #1225: Lance plans the upsert probe's `IN` list once per fragment
@@ -1056,10 +1341,14 @@ async fn upsert_probe_runs_only_while_its_in_list_copies_fit_one_keyed_batch_iss
     let mut ds = TableStore::write_dataset(&uri, person_pk_batch(&[("alice", Some(30))]))
         .await
         .unwrap();
-    ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-        .name("id_idx".to_string())
-        .await
-        .unwrap();
+    ds.create_index_builder(
+        &[SYSTEM_COLUMNS_V3.id],
+        IndexType::BTree,
+        &ScalarIndexParams::default(),
+    )
+    .name("id_idx".to_string())
+    .await
+    .unwrap();
     let ds = Dataset::open(&uri).await.unwrap();
     let ds = TableStore::append_or_create_batch(&uri, Some(ds), person_pk_batch(&[("x1", None)]))
         .await
@@ -1067,7 +1356,7 @@ async fn upsert_probe_runs_only_while_its_in_list_copies_fit_one_keyed_batch_iss
     let ds = TableStore::append_or_create_batch(&uri, Some(ds), person_pk_batch(&[("x2", None)]))
         .await
         .unwrap();
-    let uncovered = crate::dataset_index::key_column_uncovered_tail(&ds, "id")
+    let uncovered = crate::dataset_index::key_column_uncovered_tail(&ds, SYSTEM_COLUMNS_V3.id)
         .await
         .unwrap()
         .unwrap()
@@ -1088,7 +1377,7 @@ async fn upsert_probe_runs_only_while_its_in_list_copies_fit_one_keyed_batch_iss
                     "Person",
                     person_pk_batch(&rows),
                     KeyedWriteSemantics::Upsert,
-                    SYSTEM_COLUMNS_LEGACY,
+                    SYSTEM_COLUMNS_V3,
                     WriteBudget::default(),
                 ),
             )
@@ -1130,7 +1419,7 @@ async fn keyed_strict_insert_preflights_typed_conflict_without_changing_mode_iss
             "Person",
             person_pk_batch(&[("alice", Some(99))]),
             KeyedWriteSemantics::StrictInsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1158,7 +1447,7 @@ async fn keyed_strict_insert_preflights_typed_conflict_without_changing_mode_iss
             "Person",
             person_pk_batch(&[("bob", Some(25))]),
             KeyedWriteSemantics::StrictInsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         ),
     )
@@ -1185,7 +1474,7 @@ async fn keyed_strict_insert_preflights_typed_conflict_without_changing_mode_iss
     );
     assert_eq!(
         staged_key_filter(&staged).field_ids,
-        vec![ds.schema().field("id").unwrap().id]
+        vec![ds.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id]
     );
     let committed = store.commit_staged(Arc::new(ds), staged).await.unwrap();
     let persisted = committed
@@ -1216,8 +1505,9 @@ async fn keyed_strict_insert_preflights_typed_conflict_without_changing_mode_iss
             stream,
             1,
             KeyedWriteSemantics::StrictInsert,
-            committed.schema().field("id").unwrap().id,
-            SYSTEM_COLUMNS_LEGACY,
+            false,
+            committed.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id,
+            SYSTEM_COLUMNS_V3,
             "issue_1261",
         ),
     )
@@ -1247,9 +1537,10 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
         .stage_create_indices(
             &ds,
             &[IndexBuildSpec::BTree {
-                column: "id".to_string(),
+                column: SYSTEM_COLUMNS_V3.id.to_string(),
                 name: None,
             }],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -1282,7 +1573,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
                 0,
             )
             .unwrap(),
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1302,6 +1593,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             new_fragments,
             fields_modified,
             compacted_sstables,
+            mem_wal_dir_id,
             fields_for_preserving_frag_bitmap,
             update_mode,
             inserted_rows_filter,
@@ -1312,6 +1604,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             assert!(!new_fragments.is_empty());
             assert!(fields_modified.is_empty());
             assert!(compacted_sstables.is_empty());
+            assert!(mem_wal_dir_id.is_none());
             assert_eq!(fields_for_preserving_frag_bitmap, &expected_field_ids);
             assert_eq!(
                 update_mode,
@@ -1319,7 +1612,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             );
             assert_eq!(
                 inserted_rows_filter.as_ref().unwrap().field_ids,
-                vec![ds.schema().field("id").unwrap().id]
+                vec![ds.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id]
             );
             assert!(updated_fragment_offsets.is_none());
         }
@@ -1340,7 +1633,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
         super::certified_insert_absence_rows(
             &persisted,
             persisted.read_version,
-            committed.schema().field("id").unwrap().id,
+            committed.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id,
             &expected_field_ids,
         ),
         Some(1),
@@ -1360,7 +1653,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
             );
             assert_eq!(
                 filter.field_ids,
-                vec![committed.schema().field("id").unwrap().id]
+                vec![committed.schema().field(SYSTEM_COLUMNS_V3.id).unwrap().id]
             );
         }
         other => panic!("persisted proven insert lost its Update/filter shape: {other:?}"),
@@ -1372,7 +1665,7 @@ async fn proven_strict_insert_pins_update_shape_and_leaves_new_fragments_unindex
         "the pre-existing BTREE must not claim the newly inserted fragment"
     );
     assert_eq!(
-        TableStore::first_existing_id(&committed, &["bob".to_string()], SYSTEM_COLUMNS_LEGACY)
+        TableStore::first_existing_id(&committed, &["bob".to_string()], SYSTEM_COLUMNS_V3)
             .await
             .unwrap(),
         Some("bob".to_string()),
@@ -1399,7 +1692,7 @@ async fn concurrent_proven_strict_inserts_of_same_key_land_exactly_one_effect() 
                 0,
             )
             .unwrap(),
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1414,7 +1707,7 @@ async fn concurrent_proven_strict_inserts_of_same_key_land_exactly_one_effect() 
                 1,
             )
             .unwrap(),
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1461,7 +1754,7 @@ async fn proven_insert_chunk_rejects_target_version_reuse_before_staging() {
             "Person",
             person_pk_batch(&[("carol", Some(40))]),
             KeyedWriteSemantics::StrictInsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1473,12 +1766,7 @@ async fn proven_insert_chunk_rejects_target_version_reuse_before_staging() {
     let version_before_rejection = advanced.version().version;
 
     let error = store
-        .stage_proven_strict_insert(
-            advanced,
-            chunk,
-            SYSTEM_COLUMNS_LEGACY,
-            WriteBudget::default(),
-        )
+        .stage_proven_strict_insert(advanced, chunk, SYSTEM_COLUMNS_V3, WriteBudget::default())
         .await
         .unwrap_err();
     assert!(
@@ -1531,7 +1819,7 @@ async fn proven_insert_rejects_prepared_blob_descriptors_before_staging() {
     let version_before_rejection = target.version().version;
 
     let error = store
-        .stage_proven_strict_insert(target, chunk, SYSTEM_COLUMNS_LEGACY, WriteBudget::default())
+        .stage_proven_strict_insert(target, chunk, SYSTEM_COLUMNS_V3, WriteBudget::default())
         .await
         .unwrap_err();
     assert!(
@@ -1577,7 +1865,7 @@ async fn proven_and_general_strict_same_key_conflict_in_both_commit_orders() {
                     0,
                 )
                 .unwrap(),
-                SYSTEM_COLUMNS_LEGACY,
+                SYSTEM_COLUMNS_V3,
                 budget,
             )
             .await
@@ -1588,7 +1876,7 @@ async fn proven_and_general_strict_same_key_conflict_in_both_commit_orders() {
                 "Person",
                 person_pk_batch(&[("bob", Some(26))]),
                 KeyedWriteSemantics::StrictInsert,
-                SYSTEM_COLUMNS_LEGACY,
+                SYSTEM_COLUMNS_V3,
                 budget,
             )
             .await
@@ -1626,7 +1914,7 @@ fn keyed_batch_validation_requires_non_null_utf8_unique_physical_ids() {
 
     let duplicate = person_pk_batch(&[("alice", Some(30)), ("alice", Some(31))]);
     let duplicate_error = store
-        .validate_keyed_write_batch("node:Person", &duplicate, SYSTEM_COLUMNS_LEGACY)
+        .validate_keyed_write_batch("node:Person", &duplicate, SYSTEM_COLUMNS_V3)
         .unwrap_err();
     assert!(matches!(
         duplicate_error,
@@ -1638,7 +1926,7 @@ fn keyed_batch_validation_requires_non_null_utf8_unique_physical_ids() {
     ));
 
     let nullable_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, true),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, true),
         Field::new("age", DataType::Int32, true),
     ]));
     let null_id = RecordBatch::try_new(
@@ -1651,14 +1939,14 @@ fn keyed_batch_validation_requires_non_null_utf8_unique_physical_ids() {
     .unwrap();
     assert!(
         store
-            .validate_keyed_write_batch("node:Person", &null_id, SYSTEM_COLUMNS_LEGACY)
+            .validate_keyed_write_batch("node:Person", &null_id, SYSTEM_COLUMNS_V3)
             .unwrap_err()
             .to_string()
-            .contains("null 'id'")
+            .contains("null '__id'")
     );
 
     let non_utf8_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Int32, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Int32, false),
         Field::new("age", DataType::Int32, true),
     ]));
     let non_utf8 = RecordBatch::try_new(
@@ -1671,7 +1959,7 @@ fn keyed_batch_validation_requires_non_null_utf8_unique_physical_ids() {
     .unwrap();
     assert!(
         store
-            .validate_keyed_write_batch("node:Person", &non_utf8, SYSTEM_COLUMNS_LEGACY)
+            .validate_keyed_write_batch("node:Person", &non_utf8, SYSTEM_COLUMNS_V3)
             .unwrap_err()
             .to_string()
             .contains("not Utf8")
@@ -1694,15 +1982,15 @@ async fn keyed_write_rejects_missing_or_non_id_primary_key() {
             "Person",
             person_batch(&[("bob", Some(25))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
         .unwrap_err();
-    assert!(missing_error.to_string().contains("exactly ['id']"));
+    assert!(missing_error.to_string().contains("exactly ['__id']"));
 
     let wrong_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
         Field::new("age", DataType::Int32, false).with_metadata(
             [(LANCE_UNENFORCED_PRIMARY_KEY.to_string(), "true".to_string())]
                 .into_iter()
@@ -1727,7 +2015,7 @@ async fn keyed_write_rejects_missing_or_non_id_primary_key() {
             "Person",
             wrong_batch,
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -1837,7 +2125,7 @@ async fn proven_insert_boundary_normalizer_splits_retained_parent_lazily() {
         "fixture must retain more than one transaction's byte ceiling"
     );
     let parent_values = parent
-        .column_by_name("id")
+        .column_by_name(SYSTEM_COLUMNS_V3.id)
         .unwrap()
         .as_any()
         .downcast_ref::<StringArray>()
@@ -1863,7 +2151,7 @@ async fn proven_insert_boundary_normalizer_splits_retained_parent_lazily() {
         assert_eq!(batch.num_rows(), KEYED_WRITE_MAX_ROWS);
         assert!(u64::try_from(batch.get_array_memory_size()).unwrap() <= KEYED_WRITE_MAX_BYTES);
         let values = batch
-            .column_by_name("id")
+            .column_by_name(SYSTEM_COLUMNS_V3.id)
             .unwrap()
             .as_any()
             .downcast_ref::<StringArray>()
@@ -1925,7 +2213,7 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
     let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
 
     let schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
         Field::new("note", DataType::Utf8, true),
     ]));
     let seed = RecordBatch::try_new(
@@ -1947,7 +2235,7 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
     )
     .unwrap();
 
-    // Bad call: key_column = "id" but projection doesn't include "id".
+    // The projection omits the key column.
     // Pre-fix this silently disabled merge-shadowing and returned both
     // committed "a" and pending "a" rows. Now it must error.
     let err = store
@@ -1957,7 +2245,7 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             None,
             Some(&["note"]),
             None,
-            Some("id"),
+            Some(SYSTEM_COLUMNS_V3.id),
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage::default(),
@@ -1968,7 +2256,7 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
         .expect_err("scan_with_pending must reject merge-shadow with missing key in projection");
     let msg = err.to_string();
     assert!(
-        msg.contains("key_column 'id'") && msg.contains("must appear in projection"),
+        msg.contains("key_column '__id'") && msg.contains("must appear in projection"),
         "unexpected error: {msg}"
     );
 
@@ -1981,9 +2269,9 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             &ds,
             std::slice::from_ref(&pending),
             None,
-            Some(&["id", "note"]),
+            Some(&[SYSTEM_COLUMNS_V3.id, "note"]),
             None,
-            Some("id"),
+            Some(SYSTEM_COLUMNS_V3.id),
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage {
@@ -2009,9 +2297,9 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             &ds,
             std::slice::from_ref(&pending),
             None,
-            Some(&["id", "note"]),
+            Some(&[SYSTEM_COLUMNS_V3.id, "note"]),
             None,
-            Some("id"),
+            Some(SYSTEM_COLUMNS_V3.id),
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage {
@@ -2177,7 +2465,7 @@ async fn stage_keyed_upsert_then_commit_persists_merged_view() {
             "Person",
             person_pk_batch(&[("alice", Some(31)), ("bob", Some(25))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -2222,7 +2510,7 @@ async fn known_present_update_commit_rebases_over_disjoint_committed_delete() {
             "Person",
             update_batch,
             KeyedWriteSemantics::KnownPresentUpdate,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -2434,7 +2722,6 @@ async fn scan_with_staged_with_filter_returns_matching_staged_rows() {
     let uri = format!("{}/people.lance", dir.path().to_str().unwrap());
     let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
 
-    // Committed: alice=30, carol=40
     let ds = TableStore::write_dataset(
         &uri,
         person_batch(&[("alice", Some(30)), ("carol", Some(40))]),
@@ -2505,7 +2792,7 @@ async fn chained_keyed_upserts_with_shared_key_document_duplicate_behavior() {
             "Person",
             person_pk_batch(&[("alice", Some(30))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -2521,7 +2808,7 @@ async fn chained_keyed_upserts_with_shared_key_document_duplicate_behavior() {
             "Person",
             person_pk_batch(&[("alice", Some(31))]),
             KeyedWriteSemantics::Upsert,
-            SYSTEM_COLUMNS_LEGACY,
+            SYSTEM_COLUMNS_V3,
             WriteBudget::default(),
         )
         .await
@@ -2716,7 +3003,7 @@ async fn stage_overwrite_empty_batch_replaces_all_rows() {
     let pre_version = ds.version().version;
 
     let target_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
         Field::new("age", DataType::Int32, true),
         Field::new("nickname", DataType::Utf8, true),
     ]));
@@ -2930,7 +3217,7 @@ fn ids_in_order(batches: &[RecordBatch]) -> Vec<String> {
         .iter()
         .flat_map(|batch| {
             let ids = batch
-                .column_by_name("id")
+                .column_by_name(SYSTEM_COLUMNS_V3.id)
                 .unwrap()
                 .as_any()
                 .downcast_ref::<StringArray>()
@@ -3114,7 +3401,7 @@ async fn stage_overwrite_batches_refuses_mixed_schemas_before_writing() {
         .unwrap();
     let pre_version = ds.version().version;
     let other_schema = Arc::new(Schema::new(vec![
-        Field::new("id", DataType::Utf8, false),
+        Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
         Field::new("age", DataType::Int32, true),
         Field::new("extra", DataType::Int32, true),
     ]));
@@ -3261,6 +3548,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
                     column: "embedding".to_string(),
                 },
             ],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -3303,28 +3591,35 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
     );
     assert!(store.has_vector_index(&new_ds, "embedding").await.unwrap());
 
-    // Metadata-only coverage cases, reusing this fixture's typed index
-    // inventory. The synthetic empty segment borrows another index UUID;
-    // no posting files are opened and these snapshots are never searched.
-    // A scalar's full union is a no-op, but a vector index split into
-    // segments costs a nearest scan one probe set per segment, so the fold
-    // still collapses it into one (RFC 0067 rebuilds it whole).
-    use lance::index::DatasetIndexExt;
+    // Model coverage withdrawn from one of two compatible segments. Lance
+    // validates the actual vector files when it commits the segment list.
+    use lance::index::{DatasetIndexExt, vector::VectorIndexParams};
+    use lance_index::{IndexParams, IndexType, scalar::ScalarIndexParams};
+    let scalar = ScalarIndexParams::default();
+    let vector = VectorIndexParams::ivf_flat(
+        super::ENGINE_VECTOR_PARTITIONS,
+        lance_linalg::distance::MetricType::L2,
+    );
+    let cases: [(_, _, &dyn IndexParams); 2] = [
+        ("id", IndexType::BTree, &scalar),
+        ("embedding", IndexType::Vector, &vector),
+    ];
     let inventory = new_ds.load_indices().await.unwrap();
     let mut coverage_ds = new_ds;
-    for (column, expected_work) in [("id", false), ("embedding", true)] {
+    for (column, kind, params) in cases {
         let field_id = coverage_ds.schema().field(column).unwrap().id;
         let complete = inventory
             .iter()
             .find(|index| index.fields == [field_id])
             .unwrap()
             .clone();
-        let mut empty = complete.clone();
-        empty.uuid = inventory
-            .iter()
-            .find(|index| index.uuid != complete.uuid)
-            .unwrap()
-            .uuid;
+        let mut empty = coverage_ds
+            .create_index_builder(&[column], kind, params)
+            .name(complete.name.clone())
+            .replace(true)
+            .execute_uncommitted()
+            .await
+            .unwrap();
         empty.fragment_bitmap.as_mut().unwrap().clear();
         let current = coverage_ds.load_indices().await.unwrap();
         let transaction = lance::dataset::transaction::Transaction::new(
@@ -3351,7 +3646,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
             [0, coverage_ds.fragments().len() as u64],
             "fixture must split {column} into an empty and a complete segment"
         );
-        // Issue #1298: coverage is the union of an index's segments (RFC
+        // Issue #1298: coverage is the union of an index's segments (ADR
         // 0046), so an empty segment beside a complete one leaves no row
         // uncovered.
         assert!(
@@ -3364,7 +3659,7 @@ async fn stage_create_indices_batches_mixed_types_into_one_exact_commit() {
             TableStore::has_foldable_unindexed_fragments(&coverage_ds)
                 .await
                 .unwrap(),
-            expected_work,
+            kind == IndexType::Vector,
             "scalar union coverage must not suppress the vector segment collapse on {column}"
         );
     }
@@ -3435,6 +3730,7 @@ async fn saved_lance10_full_text_index_requires_rebuild_and_preserves_history() 
             &[IndexBuildSpec::FullText {
                 column: "text".into(),
             }],
+            &crate::table_store::MaintenanceBudget::default(),
         )
         .await
         .unwrap();
@@ -3501,7 +3797,7 @@ async fn stage_delete_does_not_advance_head_and_reads_through_staged() {
     // Stage a delete of alice — writes the deletion file but does NOT advance
     // HEAD.
     let staged = store
-        .stage_delete(&ds, ident("id").eq(lit("alice")))
+        .stage_delete(&ds, ident(SYSTEM_COLUMNS_V3.id).eq(lit("alice")))
         .await
         .unwrap()
         .expect("alice matches → Some(StagedWrite)");
@@ -3534,7 +3830,7 @@ async fn stage_delete_does_not_advance_head_and_reads_through_staged() {
 
     // A 0-row delete is a true no-op: None, no version, no fragments.
     let none = store
-        .stage_delete(&committed, ident("id").eq(lit("nobody")))
+        .stage_delete(&committed, ident(SYSTEM_COLUMNS_V3.id).eq(lit("nobody")))
         .await
         .unwrap();
     assert!(none.is_none(), "a 0-row delete must stage nothing");
@@ -3544,7 +3840,7 @@ async fn stage_delete_does_not_advance_head_and_reads_through_staged() {
     let partial = store
         .stage_delete(
             &committed,
-            ident("id").in_list(vec![lit("bob"), lit("nobody")], false),
+            ident(SYSTEM_COLUMNS_V3.id).in_list(vec![lit("bob"), lit("nobody")], false),
         )
         .await
         .unwrap()
@@ -3653,19 +3949,37 @@ fn compaction_blob_batch_rows_bounds_one_batch() {
 
 /// Lance applies a per-run source budget only to the tasks its own planner
 /// returns, so the dropped-column tasks the graph planner appends would run
-/// outside it: options that set any budget are refused before planning.
+/// outside it: options that set any budget are refused before planning. A
+/// plan is executed against the version it was made for: optimize plans a
+/// table once, measures that plan and hands it to staging, which refuses a
+/// plan of any other version instead of rewriting fragments it never chose.
 #[tokio::test]
 async fn table_compaction_planning_refuses_source_budgets() {
+    use crate::table_store::MaintenanceBudget;
     use lance::dataset::optimize::CompactionOptions;
 
     let dir = tempfile::tempdir().unwrap();
     let uri = format!("{}/people.lance", dir.path().to_str().unwrap());
-    let ds = TableStore::write_dataset(&uri, person_batch(&[("alice", Some(30))]))
+    let mut ds = TableStore::write_dataset(&uri, person_batch(&[("alice", Some(30))]))
         .await
         .unwrap();
 
     let unbudgeted = TableStore::plan_table_compaction(&ds, &CompactionOptions::default()).await;
     assert!(unbudgeted.is_ok(), "{unbudgeted:?}");
+    let stale = unbudgeted.unwrap();
+    let planned_at = ds.manifest.version;
+    lance_append_inline_local(&mut ds, person_batch(&[("bob", Some(31))])).await;
+    assert_ne!(ds.manifest.version, planned_at);
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    match store
+        .stage_compaction(&ds, stale, &MaintenanceBudget::new(1))
+        .await
+    {
+        Err(OmniError::Manifest(manifest))
+            if manifest.kind == crate::error::ManifestErrorKind::Internal => {}
+        Err(other) => panic!("a plan of another version must be refused, got {other}"),
+        Ok(_) => panic!("a plan of another version was staged"),
+    }
 
     let budgets = [
         CompactionOptions {
@@ -4009,6 +4323,118 @@ async fn segments_of_one_btree_cover_together_issue_1298() {
     );
 }
 
+/// #1385: a full-text or vector build waits until every BTREE build has
+/// released its permit, and a BTREE requested after it waits behind it
+/// instead of overtaking it.
+#[tokio::test]
+async fn index_build_limit_runs_a_lone_build_after_every_shared_one_issue_1385() {
+    use futures::FutureExt;
+    use lance_index::IndexType;
+
+    let limit = crate::table_store::MaintenanceBudget::new(2);
+    assert_eq!(limit.width(), 2);
+    assert_eq!(
+        crate::table_store::MaintenanceBudget::new(usize::MAX).width(),
+        tokio::sync::Semaphore::MAX_PERMITS.min(u32::MAX as usize),
+        "a width beyond the semaphore is clamped, so a lone build still takes every permit"
+    );
+    let first = limit.permit_for(IndexType::BTree).await.unwrap();
+    let second = limit.permit_for(IndexType::BTree).await.unwrap();
+
+    let mut alone = Box::pin(limit.permit_for(IndexType::Inverted));
+    assert!(
+        (&mut alone).now_or_never().is_none(),
+        "a lone build waits for both BTREEs"
+    );
+    let mut later = Box::pin(limit.permit_for(IndexType::BTree));
+    drop(first);
+    assert!(
+        (&mut alone).now_or_never().is_none(),
+        "one BTREE is still running"
+    );
+    assert!(
+        (&mut later).now_or_never().is_none(),
+        "a later BTREE does not overtake the waiting lone build"
+    );
+    drop(second);
+    let held = alone.await.unwrap();
+    assert!(
+        (&mut later).now_or_never().is_none(),
+        "no BTREE runs beside a lone build"
+    );
+    drop(held);
+    let _permit = later.await.unwrap();
+    assert!(
+        limit.permit_for(IndexType::Vector).now_or_never().is_none(),
+        "a vector build also runs alone"
+    );
+
+    // An optimize run's budget is its rewrite width (8 on the direct path):
+    // a BTREE takes a share of it, so still at most four build at once.
+    let wide = crate::table_store::MaintenanceBudget::new(8);
+    let mut held = Vec::new();
+    for _ in 0..crate::table_store::INDEX_BUILD_CONCURRENCY {
+        held.push(wide.permit_for(IndexType::BTree).await.unwrap());
+    }
+    assert!(
+        wide.permit_for(IndexType::BTree).now_or_never().is_none(),
+        "a fifth BTREE waits in a budget of eight"
+    );
+    drop(held);
+    assert!(
+        crate::table_store::MaintenanceBudget::new(1)
+            .permit_for(IndexType::BTree)
+            .now_or_never()
+            .is_some(),
+        "a budget of one, the served path's, still admits a BTREE"
+    );
+}
+
+/// #1385: the first specification fails. At most the initial window can
+/// enter Lance's builder before that error ends the batch.
+#[tokio::test]
+async fn stage_create_indices_stops_at_the_first_failed_build_issue_1385() {
+    use crate::instrumentation::{IndexBuildProbes, with_index_build_probes};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = format!("{}/stop.lance", dir.path().to_str().unwrap());
+    let store = TableStore::new(dir.path().to_str().unwrap(), test_session());
+    let ds = TableStore::write_dataset(&uri, person_batch(&[("a", Some(1)), ("b", Some(2))]))
+        .await
+        .unwrap();
+    let mut specs = vec![IndexBuildSpec::BTree {
+        column: "no_such_column".to_string(),
+        name: None,
+    }];
+    specs.extend((0..4).map(|i| IndexBuildSpec::BTree {
+        column: SYSTEM_COLUMNS_V3.id.to_string(),
+        name: Some(format!("id_btree_{i}")),
+    }));
+
+    let limit = crate::table_store::MaintenanceBudget::new(2);
+    let probes = IndexBuildProbes::rendezvous(1);
+    let observed = probes.clone();
+    let Err(error) =
+        with_index_build_probes(probes, store.stage_create_indices(&ds, &specs, &limit)).await
+    else {
+        panic!("a build on a missing column fails the batch");
+    };
+    assert!(
+        error.to_string().contains("no_such_column"),
+        "the batch fails with the first build's error: {error}"
+    );
+    assert!(
+        observed.entered() <= 2,
+        "no build starts after the failed one; {} of 5 builds entered",
+        observed.entered()
+    );
+    assert_eq!(
+        ds.version().version,
+        Dataset::open(&uri).await.unwrap().version().version,
+        "a failed batch moves nothing"
+    );
+}
+
 /// #1384: a table's compaction tasks run at once, as Lance's own
 /// `compact_files` runs them, instead of one after another. Each task waits
 /// at a two-party rendezvous inside its execution, so tasks that never
@@ -4016,7 +4442,7 @@ async fn segments_of_one_btree_cover_together_issue_1298() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn compaction_runs_a_tables_tasks_concurrently_issue_1384() {
     use crate::instrumentation::{OptimizeStepProbes, with_optimize_step_probes};
-    use crate::table_store::OptimizeStepLimit;
+    use crate::table_store::MaintenanceBudget;
     use lance::dataset::optimize::CompactionOptions;
 
     let dir = tempfile::tempdir().unwrap();
@@ -4044,7 +4470,7 @@ async fn compaction_runs_a_tables_tasks_concurrently_issue_1384() {
         std::time::Duration::from_secs(30),
         with_optimize_step_probes(
             probes.clone(),
-            store.stage_compaction(&ds, &options, &OptimizeStepLimit::new(2)),
+            store.stage_compaction(&ds, plan.clone(), &MaintenanceBudget::new(2)),
         ),
     )
     .await
@@ -4073,7 +4499,7 @@ async fn compaction_runs_a_tables_tasks_concurrently_issue_1384() {
     let probes = OptimizeStepProbes::rendezvous(1);
     with_optimize_step_probes(
         probes.clone(),
-        store.stage_compaction(&ds, &options, &OptimizeStepLimit::new(1)),
+        store.stage_compaction(&ds, plan, &MaintenanceBudget::new(1)),
     )
     .await
     .unwrap()
@@ -4082,17 +4508,20 @@ async fn compaction_runs_a_tables_tasks_concurrently_issue_1384() {
     assert_eq!(probes.peak_in_flight(), 1);
 }
 
-/// #1384: the tables of one optimize run share one budget for every heavy
-/// step, not only for compaction tasks. Two tables' compaction tasks (two
-/// each) and two other tables' index folds run within one budget of two, as
-/// `apply_optimize_table_effects` runs them, and the run never has more than
-/// two steps executing at once. Each step waits at a two-party rendezvous, so
-/// a budget that serialized the steps would time out, and a step outside the
-/// budget (or a budget per table) would raise the peak above two.
+/// #1384: one `MaintenanceBudget` bounds every heavy step taken through it,
+/// not only compaction tasks. Two tables' compaction tasks (two each) and two
+/// other tables' index links (each the fold of a lagging index) run within
+/// one budget of two, and never more than two execute at once. Each step
+/// waits at a two-party rendezvous, so a budget that serialized the steps
+/// would time out, and a step outside the budget (or a budget per table)
+/// would raise the peak above two. This test wires the steps itself; that
+/// optimize takes each table's compaction tasks, index fold and index build
+/// through its run's one budget is owned by
+/// `db::omnigraph::optimize::tests::optimize_takes_every_tables_heavy_steps_through_one_budget_issue_1384`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn optimize_steps_of_several_tables_share_one_budget_issue_1384() {
     use crate::instrumentation::{OptimizeStepProbes, with_optimize_step_probes};
-    use crate::table_store::OptimizeStepLimit;
+    use crate::table_store::MaintenanceBudget;
     use lance::dataset::optimize::CompactionOptions;
     use lance::index::DatasetIndexExt;
     use lance_index::IndexType;
@@ -4120,10 +4549,14 @@ async fn optimize_steps_of_several_tables_share_one_budget_issue_1384() {
         let mut ds = TableStore::write_dataset(&uri, person_pk_batch(&[("alice", Some(30))]))
             .await
             .unwrap();
-        ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
-            .name("id_idx".to_string())
-            .await
-            .unwrap();
+        ds.create_index_builder(
+            &[SYSTEM_COLUMNS_V3.id],
+            IndexType::BTree,
+            &ScalarIndexParams::default(),
+        )
+        .name("id_idx".to_string())
+        .await
+        .unwrap();
         let ds = Dataset::open(&uri).await.unwrap();
         TableStore::append_or_create_batch(&uri, Some(ds), person_pk_batch(&[("bob", None)]))
             .await
@@ -4135,23 +4568,27 @@ async fn optimize_steps_of_several_tables_share_one_budget_issue_1384() {
         target_rows_per_fragment: 2,
         ..CompactionOptions::default()
     };
+    let mut plans = Vec::new();
     for ds in [&first, &second] {
         let plan = TableStore::plan_table_compaction(ds, &options)
             .await
             .unwrap();
         assert_eq!(plan.num_tasks(), 2, "the layout plans two tasks");
+        plans.push(plan);
     }
+    let second_plan = plans.pop().unwrap();
+    let first_plan = plans.pop().unwrap();
 
-    let limit = OptimizeStepLimit::new(2);
+    let limit = MaintenanceBudget::new(2);
     let probes = OptimizeStepProbes::rendezvous(2);
     let (first, second, third, fourth) = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         with_optimize_step_probes(probes.clone(), async {
             tokio::join!(
-                store.stage_compaction(&first, &options, &limit),
-                store.stage_compaction(&second, &options, &limit),
-                limit.run(store.stage_index_fold(&third)),
-                limit.run(store.stage_index_fold(&fourth)),
+                store.stage_compaction(&first, first_plan, &limit),
+                store.stage_compaction(&second, second_plan, &limit),
+                store.stage_index_fold(&third, &limit),
+                store.stage_index_fold(&fourth, &limit),
             )
         }),
     )
@@ -4164,5 +4601,148 @@ async fn optimize_steps_of_several_tables_share_one_budget_issue_1384() {
         probes.peak_in_flight(),
         2,
         "the steps of every table share the budget of two"
+    );
+}
+
+/// A lagging vector index is rebuilt whole. A column Lance cannot train (no
+/// finite, non-null vector left to train on: its typed `Unprocessable`) is
+/// skipped and reported, with the other lagging indexes still staged; any
+/// other failure of the rebuild is an error, so a storage fault is never
+/// reported as a column that cannot train.
+#[tokio::test]
+async fn index_fold_skips_only_a_vector_column_that_cannot_train() {
+    use arrow_array::{BooleanArray, FixedSizeListArray, Float32Array};
+    use arrow_schema::FieldRef;
+    use lance::index::DatasetIndexExt;
+    use lance::index::vector::VectorIndexParams;
+    use lance_index::IndexType;
+    use lance_index::scalar::ScalarIndexParams;
+    use lance_linalg::distance::MetricType;
+
+    const DIMENSION: usize = 4;
+    let item: FieldRef = Arc::new(Field::new("item", DataType::Float32, true));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Utf8, false),
+        Field::new(
+            "embedding",
+            DataType::FixedSizeList(item.clone(), DIMENSION as i32),
+            true,
+        ),
+    ]));
+    // Rows `first..first + rows`, with a vector when `with_vectors`.
+    let batch = |first: usize, rows: usize, with_vectors: bool| {
+        let ids = StringArray::from(
+            (first..first + rows)
+                .map(|row| format!("v{row}"))
+                .collect::<Vec<_>>(),
+        );
+        let validity = BooleanArray::from(vec![with_vectors; rows]);
+        let vectors = FixedSizeListArray::new(
+            item.clone(),
+            DIMENSION as i32,
+            Arc::new(Float32Array::from(
+                (0..rows * DIMENSION)
+                    .map(|value| (first * DIMENSION + value) as f32)
+                    .collect::<Vec<_>>(),
+            )),
+            Some(validity.values().clone().into()),
+        );
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vectors)]).unwrap()
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let store = TableStore::new(root, test_session());
+    // An embedding vector index and an id BTREE over the
+    // first fragment, then an appended fragment no index covers: each lags.
+    let lagging = |name: &'static str, appended_vectors: bool| {
+        let batch = &batch;
+        async move {
+            let uri = format!("{root}/{name}.lance");
+            let mut ds = TableStore::write_dataset(&uri, batch(0, 8, true))
+                .await
+                .unwrap();
+            ds.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+                .name("id_idx".to_string())
+                .await
+                .unwrap();
+            ds.create_index_builder(
+                &["embedding"],
+                IndexType::Vector,
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            )
+            .name("embedding_idx".to_string())
+            .await
+            .unwrap();
+            let ds = Dataset::open(&uri).await.unwrap();
+            let ds =
+                TableStore::append_or_create_batch(&uri, Some(ds), batch(8, 4, appended_vectors))
+                    .await
+                    .unwrap();
+            (uri, ds)
+        }
+    };
+
+    // The indexed rows are deleted and the appended ones hold no vector: the
+    // vector index lags over a column with nothing to train on.
+    let (uri, mut untrainable) = lagging("untrainable", false).await;
+    let indexed = (0..8)
+        .map(|row| format!("'v{row}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    untrainable
+        .delete(&format!("id IN ({indexed})"))
+        .await
+        .unwrap();
+    let untrainable = Dataset::open(&uri).await.unwrap();
+    assert_eq!(untrainable.count_rows(None).await.unwrap(), 4);
+    let budget = super::MaintenanceBudget::new(1);
+    let reconciliation = store
+        .stage_index_reconciliation(&untrainable, &[], &budget)
+        .await
+        .unwrap();
+    assert_eq!(reconciliation.skipped.len(), 1, "the vector column");
+    let (column, reason) = &reconciliation.skipped[0];
+    assert_eq!(column, "embedding");
+    assert!(reason.contains("KMeans cannot train"), "{reason}");
+    assert_eq!(
+        reconciliation.refreshed,
+        vec![super::RefreshedIndex {
+            column: "id".to_string(),
+            vector: false,
+        }],
+        "the lagging BTREE is still rebuilt"
+    );
+    assert!(reconciliation.staged.is_some());
+
+    // The trainable vector comes first in index-name order. With a width
+    // of one, its missing fragment must stop the fold before the BTREE starts.
+    let (uri, faulted) = lagging("faulted", true).await;
+    let appended = faulted
+        .get_fragments()
+        .into_iter()
+        .max_by_key(|fragment| fragment.id())
+        .unwrap();
+    let data_file = appended.metadata().files[0].path.clone();
+    std::fs::remove_file(format!("{uri}/data/{data_file}")).unwrap();
+    let probes = crate::instrumentation::IndexBuildProbes::rendezvous(1);
+    let result = crate::instrumentation::with_index_build_probes(
+        probes.clone(),
+        store.stage_index_reconciliation(&faulted, &[], &budget),
+    )
+    .await;
+    assert_eq!(probes.entered(), 0, "the later BTREE build must not start");
+    let error = match result {
+        Ok(reconciliation) => panic!(
+            "a rebuild that could not read its rows was reported as skipped {:?}",
+            reconciliation.skipped
+        ),
+        Err(error) => error,
+    };
+    assert!(
+        error
+            .to_string()
+            .contains("stage_index_fold: fold index 'embedding_idx'"),
+        "{error}"
     );
 }

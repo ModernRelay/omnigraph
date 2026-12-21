@@ -18,8 +18,7 @@ use crate::operations::ReadObserver;
 use crate::serving::GraphRequest;
 use crate::workload::IngressLease;
 use crate::{
-    ApiError, AppState, AuthenticatedActor, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    INGEST_REQUEST_BODY_LIMIT_BYTES, PolicyAction, PolicyRequest,
+    ApiError, AppState, DEFAULT_REQUEST_BODY_LIMIT_BYTES, INGEST_REQUEST_BODY_LIMIT_BYTES,
 };
 
 #[derive(Clone, Copy)]
@@ -42,35 +41,29 @@ enum AdmissionClass {
     Write,
 }
 
+pub(crate) fn graph_grant(method: &Method, route: &str) -> crate::handlers::GraphGrant {
+    let route = route.strip_prefix("/graphs/{graph_id}").unwrap_or(route);
+    crate::handlers::GraphGrant::for_query(
+        *method == Method::POST
+            && matches!(
+                route,
+                "/queries/{query_name}" | "/queries/{query_name}/if-graph-commit"
+            ),
+    )
+}
+
 async fn classify(parts: &mut Parts, route: &str) -> Result<AdmissionClass, ApiError> {
-    if parts.method == Method::POST
-        && matches!(
-            route,
-            "/queries/{query_name}" | "/queries/{query_name}/if-graph-commit"
-        )
-    {
+    if matches!(
+        graph_grant(&parts.method, route),
+        crate::handlers::GraphGrant::InvokeQuery
+    ) {
         let handle = parts
             .extensions
             .get::<GraphRequest>()
             .ok_or_else(|| ApiError::internal("stored query admission is missing its graph"))?
             .clone();
-        // Resolve permission before kind: otherwise saturated lanes could
-        // reveal a denied query's existence through a different refusal.
-        let actor = parts.extensions.get::<AuthenticatedActor>();
-        match crate::handlers::authorize(
-            actor,
-            handle.policy.as_deref(),
-            PolicyRequest {
-                action: PolicyAction::InvokeQuery,
-                branch: None,
-                target_branch: None,
-            },
-        )? {
-            crate::handlers::Authz::Allowed => {}
-            crate::handlers::Authz::Denied(_) => {
-                return Err(ApiError::not_found("stored query not found"));
-            }
-        }
+        // Graph admission checked invoke_query against this captured view before
+        // reserving input. Only an admitted caller can learn the query's kind.
         let Path(crate::handlers::QueryNamePath { query_name: name }) =
             Path::from_request_parts(parts, &())
                 .await
@@ -126,6 +119,19 @@ pub(crate) async fn admit(
         .unwrap_or(matched.as_str());
     let class = classify(&mut parts, route).await?;
     let graph = parts.extensions.get::<GraphRequest>().cloned();
+    let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
+    // Only raw NDJSON and Blob writes take URL selectors. A JSON handler
+    // would otherwise ignore e.g. ?branch=probe and write to main.
+    if graph.is_some()
+        && matches!(parts.method, Method::POST | Method::PUT | Method::DELETE)
+        && !ndjson
+        && route != "/blob"
+        && parts.uri.query().is_some_and(|query| !query.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "this route does not accept URL query parameters",
+        ));
+    }
     let mcp_graph = if route == "/mcp" {
         let slot = McpGraphRequest::default();
         parts.extensions.insert(slot.clone());
@@ -141,7 +147,7 @@ pub(crate) async fn admit(
     // A raw route authorizes before it polls its body, and collects the body
     // itself under the deadline and the lease reserved here.
     let blob_put = parts.method == Method::PUT && route == "/blob";
-    let raw = receives_body && (route == "/load/ndjson" || blob_put);
+    let raw = receives_body && (ndjson || blob_put);
     let limit = if !receives_body {
         0
     } else if blob_put {
@@ -151,7 +157,7 @@ pub(crate) async fn admit(
         crate::deployment::REQUEST_BYTES
     } else if route == "/mcp" {
         crate::mcp::REQUEST_BYTES
-    } else if matches!(route, "/load/ndjson" | "/load") {
+    } else if ndjson || matches!(route, "/load" | "/load/check") {
         INGEST_REQUEST_BODY_LIMIT_BYTES
     } else {
         DEFAULT_REQUEST_BODY_LIMIT_BYTES

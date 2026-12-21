@@ -10,8 +10,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use omnigraph::error::OmniError;
-use omnigraph::storage::{ListDirBounds, StorageAdapter};
+use omnigraph::storage::{ListDirBounds, StorageAdapter, StorageError, StorageResult};
 
 const PROBE_PREFIX: &str = "__create_if_absent_probe_";
 const MAX_PROBE_ATTEMPTS: u32 = 4;
@@ -116,16 +115,16 @@ impl fmt::Debug for PreparationStorageAdapter {
 }
 
 impl PreparationStorageAdapter {
-    fn measuring(&self) -> omnigraph::error::Result<bool> {
+    fn measuring(&self) -> StorageResult<bool> {
         self.gate
             .state
             .lock()
             .map(|state| state.measuring)
-            .map_err(|_| OmniError::manifest_internal("pre-measurement storage gate was poisoned"))
+            .map_err(|_| StorageError::Internal("pre-measurement storage gate was poisoned".into()))
     }
 
-    fn denied(&self, operation: &str, uri: &str) -> OmniError {
-        OmniError::manifest_internal(format!(
+    fn denied(&self, operation: &str, uri: &str) -> StorageError {
+        StorageError::Internal(format!(
             "pre-measurement storage firewall denied {operation} at {uri}"
         ))
     }
@@ -145,11 +144,11 @@ impl StorageAdapter for PreparationStorageAdapter {
         self.inner.read_through_mount()
     }
 
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.inner.read_text(uri).await
     }
 
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.inner.read_text_if_exists(uri).await
     }
 
@@ -157,7 +156,7 @@ impl StorageAdapter for PreparationStorageAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
     }
 
@@ -165,31 +164,27 @@ impl StorageAdapter for PreparationStorageAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
 
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         if !self.measuring()? {
             return Err(self.denied("write_bytes", uri));
         }
         self.inner.write_bytes(uri, contents).await
     }
 
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         if !self.measuring()? {
             return Err(self.denied("write_text", uri));
         }
         self.inner.write_text(uri, contents).await
     }
 
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         if self.measuring()? {
             return self.inner.write_text_if_absent(uri, contents).await;
         }
@@ -198,10 +193,10 @@ impl StorageAdapter for PreparationStorageAdapter {
         }
         {
             let mut state = self.gate.state.lock().map_err(|_| {
-                OmniError::manifest_internal("pre-measurement storage gate was poisoned")
+                StorageError::Internal("pre-measurement storage gate was poisoned".into())
             })?;
             state.attempts = state.attempts.checked_add(1).ok_or_else(|| {
-                OmniError::manifest_internal("capability-probe attempt counter overflowed")
+                StorageError::Internal("capability-probe attempt counter overflowed".into())
             })?;
             if state.attempts > MAX_PROBE_ATTEMPTS || state.claimed_uri.is_some() {
                 return Err(self.denied("extra write_text_if_absent", uri));
@@ -210,10 +205,10 @@ impl StorageAdapter for PreparationStorageAdapter {
         let created = self.inner.write_text_if_absent(uri, contents).await?;
         if created {
             let mut state = self.gate.state.lock().map_err(|_| {
-                OmniError::manifest_internal("pre-measurement storage gate was poisoned")
+                StorageError::Internal("pre-measurement storage gate was poisoned".into())
             })?;
             state.successful_claims = state.successful_claims.checked_add(1).ok_or_else(|| {
-                OmniError::manifest_internal("capability-probe claim counter overflowed")
+                StorageError::Internal("capability-probe claim counter overflowed".into())
             })?;
             if state.successful_claims != 1 || state.claimed_uri.replace(uri.to_string()).is_some()
             {
@@ -223,24 +218,24 @@ impl StorageAdapter for PreparationStorageAdapter {
         Ok(created)
     }
 
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.inner.exists(uri).await
     }
 
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         if !self.measuring()? {
             return Err(self.denied("rename_text", from_uri));
         }
         self.inner.rename_text(from_uri, to_uri).await
     }
 
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         if self.measuring()? {
             return self.inner.delete(uri).await;
         }
         {
             let state = self.gate.state.lock().map_err(|_| {
-                OmniError::manifest_internal("pre-measurement storage gate was poisoned")
+                StorageError::Internal("pre-measurement storage gate was poisoned".into())
             })?;
             if state.claimed_uri.as_deref() != Some(uri) {
                 return Err(self.denied("delete", uri));
@@ -248,19 +243,19 @@ impl StorageAdapter for PreparationStorageAdapter {
         }
         self.inner.delete(uri).await?;
         let mut state = self.gate.state.lock().map_err(|_| {
-            OmniError::manifest_internal("pre-measurement storage gate was poisoned")
+            StorageError::Internal("pre-measurement storage gate was poisoned".into())
         })?;
         if state.claimed_uri.as_deref() != Some(uri) {
             return Err(self.denied("raced capability-probe delete", uri));
         }
         state.claimed_uri = None;
         state.deletes = state.deletes.checked_add(1).ok_or_else(|| {
-            OmniError::manifest_internal("capability-probe delete counter overflowed")
+            StorageError::Internal("capability-probe delete counter overflowed".into())
         })?;
         Ok(())
     }
 
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.inner.list_dir(dir_uri).await
     }
 
@@ -269,14 +264,24 @@ impl StorageAdapter for PreparationStorageAdapter {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
 
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.inner.read_text_versioned(uri).await
+    }
+
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
 
     async fn write_text_if_match(
@@ -284,7 +289,7 @@ impl StorageAdapter for PreparationStorageAdapter {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         if !self.measuring()? {
             return Err(self.denied("write_text_if_match", uri));
         }
@@ -293,7 +298,7 @@ impl StorageAdapter for PreparationStorageAdapter {
             .await
     }
 
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         if !self.measuring()? {
             return Err(self.denied("delete_prefix", prefix_uri));
         }

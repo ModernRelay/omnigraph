@@ -1,4 +1,4 @@
-//! Local credential and version reports.
+//! Local version and format reports.
 
 use crate::output::write_json;
 use color_eyre::eyre::Result;
@@ -43,22 +43,8 @@ pub(crate) struct InternalSchemaOutput {
     pub(crate) serves: [u32; 2],
 }
 
-impl InternalSchemaOutput {
-    /// The line `omnigraph version` prints; the agent skill states it verbatim.
-    pub(crate) fn line(&self) -> String {
-        let [lowest, highest] = self.serves;
-        format!(
-            "internal-schema {} (serves v{lowest} to v{highest})",
-            self.writes
-        )
-    }
-}
-
 impl VersionOutput {
     pub(crate) fn current() -> Self {
-        use omnigraph::db::manifest::{
-            INTERNAL_MANIFEST_SCHEMA_VERSION, MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-        };
         Self {
             version: PACKAGE_VERSION.clone(),
             channel: omnigraph_api_types::build::RELEASE_CHANNEL,
@@ -71,29 +57,84 @@ impl VersionOutput {
                 access: crate::targets::ACCESS_PROTOCOL,
             },
             internal_schema: InternalSchemaOutput {
-                writes: INTERNAL_MANIFEST_SCHEMA_VERSION,
-                serves: [
-                    MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION,
-                    INTERNAL_MANIFEST_SCHEMA_VERSION,
-                ],
+                writes: omnigraph_api_types::build::INTERNAL_SCHEMA_WRITES,
+                serves: omnigraph_api_types::build::INTERNAL_SCHEMA_SERVES,
             },
         }
     }
 }
 
-pub(crate) fn write_version(
-    output: &VersionOutput,
-    json: bool,
-    stdout: &mut dyn Write,
-) -> Result<()> {
+/// `omnigraph version`: the JSON object, or the report
+/// `omnigraph-server --version` prints too.
+pub(crate) fn write_version(json: bool, stdout: &mut dyn Write) -> Result<()> {
     if json {
-        return write_json(output, stdout);
+        return write_json(&VersionOutput::current(), stdout);
     }
-    writeln!(stdout, "omnigraph {}", output.version)?;
-    writeln!(stdout, "{}", output.internal_schema.line())?;
-    writeln!(stdout, "http-contract {}", output.http_contract)?;
-    if let Some(commit) = output.commit {
-        writeln!(stdout, "commit {commit}")?;
+    writeln!(
+        stdout,
+        "omnigraph {}",
+        omnigraph_api_types::build::version_report(env!("CARGO_PKG_VERSION"))
+    )?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct FormatRow {
+    format: &'static str,
+    purpose: &'static str,
+    reads: Vec<u32>,
+    writes: Vec<u32>,
+}
+
+#[derive(Serialize)]
+struct FormatsOutput {
+    formats: Vec<FormatRow>,
+}
+
+fn version_list(numbers: &[u32]) -> String {
+    if numbers.is_empty() {
+        return "-".into();
+    }
+    numbers
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The registry supplies one row per operation, in the same order for both outputs.
+pub(crate) fn write_formats(json: bool, stdout: &mut dyn Write) -> Result<()> {
+    let formats = omnigraph_formats::operations()
+        .into_iter()
+        .map(|operation| FormatRow {
+            format: operation.id,
+            purpose: operation.purpose.0,
+            reads: operation.reads,
+            writes: operation.writes,
+        })
+        .collect();
+    let output = FormatsOutput { formats };
+    if json {
+        return write_json(&output, stdout);
+    }
+
+    let mut rows = vec![("FORMAT", "PURPOSE", "READS".to_owned(), "WRITES".to_owned())];
+    rows.extend(output.formats.iter().map(|row| {
+        (
+            row.format,
+            row.purpose,
+            version_list(&row.reads),
+            version_list(&row.writes),
+        )
+    }));
+    let format_width = rows.iter().map(|row| row.0.len()).max().unwrap_or_default();
+    let purpose_width = rows.iter().map(|row| row.1.len()).max().unwrap_or_default();
+    let reads_width = rows.iter().map(|row| row.2.len()).max().unwrap_or_default();
+    for (format, purpose, reads, writes) in rows {
+        writeln!(
+            stdout,
+            "{format:format_width$}  {purpose:purpose_width$}  {reads:reads_width$}  {writes}"
+        )?;
     }
     Ok(())
 }

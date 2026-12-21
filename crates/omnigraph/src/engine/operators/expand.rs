@@ -351,6 +351,8 @@ impl fmt::Display for ExpandStep {
 }
 
 impl ExecutionPlan for ExpandExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "ExpandExec"
     }

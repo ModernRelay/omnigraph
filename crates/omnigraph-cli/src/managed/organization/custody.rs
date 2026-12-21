@@ -111,14 +111,19 @@ impl Journal {
                 failure()
             }
         })?;
-        let records: Vec<Record> = files::read(&directory, RECORDS, MAX_BYTES)
-            .map_err(|_| failure())?
-            .unwrap_or_default();
+        let records: Vec<Record> = files::read(
+            &directory,
+            RECORDS,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::organization::FORMAT),
+            "resume",
+        )
+        .map_err(|_| failure())?
+        .unwrap_or_default();
         let mut keys = BTreeSet::new();
         if records.len() > MAX_RECORDS
             || records.iter().any(|record| {
-                record.version != 1
-                    || canonical_origin(&record.api).is_err()
+                canonical_origin(&record.api).is_err()
                     || organization_id(&record.organization_id).is_err()
                     || !plain(&record.principal_id, 1024)
                     || !plain(&record.owner_profile, 1024)
@@ -148,6 +153,16 @@ impl Journal {
                 .clone(),
             owner: crate::operator_routing::journal_owner().ok_or_else(failure)?,
         })
+    }
+
+    /// The private directory this identity's custody files share, under the lock.
+    pub fn directory(&self) -> &std::path::Path {
+        &self.directory
+    }
+
+    /// The API, organization, principal and owning profile every record binds.
+    pub fn identity(&self) -> [&str; 4] {
+        [&self.api, &self.organization, &self.principal, &self.owner]
     }
 
     pub fn retained(&self, key: &str, operation: &Operation) -> Result<Option<ExactRequest>> {
@@ -185,7 +200,7 @@ impl Journal {
             return Err(failure());
         }
         self.records.push(Record {
-            version: 1,
+            version: omnigraph_formats::cli::organization::V1,
             api: self.api.clone(),
             organization_id: self.organization.clone(),
             principal_id: self.principal.clone(),
@@ -202,7 +217,15 @@ impl Journal {
         {
             return Err(full());
         }
-        files::save(&self.directory, RECORDS, &self.records, MAX_BYTES).map_err(|_| failure())?;
+        files::save(
+            &self.directory,
+            RECORDS,
+            &self.records,
+            MAX_BYTES,
+            crate::local_record::Records::List(&omnigraph_formats::cli::organization::FORMAT),
+            "record",
+        )
+        .map_err(|_| failure())?;
         Ok(request)
     }
 }

@@ -49,16 +49,15 @@ commit-page default remains with the separate pagination design.
 
 `omnigraph-api-types::operations` names each HTTP operation once, with its
 method, path, write capability and existing MCP and CLI bindings. An absent
-or restricted binding has a reason. CLI commands whose owners are local
-storage, the operator configuration or the managed control plane have exact
-named entries with those reasons. The inventory adds no commands or tools.
+or restricted binding has a reason. Every CLI command with no HTTP operation has an exact named entry with
+its reason.
 
 The server registers native routes through this inventory. Its route owner
 also records branch actions from the actual `BranchAction` dispatch and OAuth
 metadata from the production constructor. Tests compare those registrations
 with the inventory and the generated specification. The CLI compares its
-Clap command leaves; the MCP integration owner compares real `tools/list`
-responses across its boot gates. The MCP crate remains engine-free.
+Clap command leaves; the MCP integration owner compares the real `tools/list` response
+with the inventory. The MCP crate remains engine-free.
 
 When adding an operation, update its inventory row, handler registration,
 OpenAPI annotation and existing test owner together. The convention test uses
@@ -84,15 +83,40 @@ facts; the OpenAPI owner tests their published description.
 
 Changing an operationId or schema name changes generated SDK source even when
 the wire is unchanged. The released 0.14 contract uses `actor_id` in access
-results and the `listing` enum for commit lists. When upgrading from a
-prerelease build, update clients and servers together and regenerate SDKs:
-earlier 0.14 builds share the header, so admission cannot distinguish their
-older shapes. Retired `unpublished` and `unattached` query keys are refused
+results and the `listing` enum for commit lists.  Retired `unpublished` and `unattached` query keys are refused
 even when false; they
 cannot silently select history. MCP has its own tool-schema migration and
 does not require the HTTP contract header. See the
 [client migration](../../changelog.d/http-contract-014.breaking.md) and
 [MCP guide](../user/operations/mcp.md).
+
+Graph request bodies and branch selectors reject unknown fields. Close
+JSON request types and URL selector types with Serde's `deny_unknown_fields`.
+Both stored invocation routes require a JSON body with `expect_mutation`.
+Check the asserted kind and `params` against the selected declaration before
+execution. CLI and MCP derive the boolean from the caller's verb.
+The server rejects misplaced URL parameters before it dispatches a JSON
+operation. See [request fields](../user/operations/server.md#request-fields).
+
+HTTP 0.15 requires an explicit load mode and makes keyed `insert` create-only.
+An older server could silently replace an existing row. Upgrade both peers
+together. See [keyed write migration](../../changelog.d/explicit-keyed-writes.breaking.md).
+Clients that sent extra keys must also remove them.
+
+An older server can ignore a new request field under the same HTTP contract.
+When ignoring it would turn validation into a write, use a separate route
+that the older server refuses. The [load check routes](ingestion.md#load-checks)
+always select validation. HTTP load routes reject a `check` field or parameter.
+The MCP `load` tool selects the same operation with its `check` argument.
+
+Read responses include `columns` in projection order, even when all values of
+a column are null. Schema responses include `system_columns` and
+`catalogue_source`. Commit receipts require both `kind` and `published`.
+Only `kind: published` sets `published` to true. Only `kind: unattached`
+carries a nonempty `root_commit_id`. Treat contradictory receipts after a
+write as an unknown outcome and never replay the request automatically.
+
+On fresh v20 graphs, a fork or merge that needs a released historical snapshot returns HTTP 410 with `code: snapshot_released` and `action: fix`. Other commit-specific branch-start refusals return HTTP 409 with their structured reason. A missing pin alone cannot prove a release.
 
 The specification includes graph, graph-management, deployment, probe and
 OAuth metadata operations. `/openapi.json` does not list itself. `/mcp` is

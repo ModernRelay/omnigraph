@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Record deletion progress for one fake application under the work profile"
+expected = "Resume remove-one for client_one without retaining a secret"
+varying = "none"
+
+[files]
+"body.json" = "81e69c10255e77f61e7fc5067e86a723901d8c0e179ae214129df51c9b9dbff9"

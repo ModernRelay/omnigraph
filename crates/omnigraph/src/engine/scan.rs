@@ -4,9 +4,13 @@
 use super::*;
 
 use super::operators::memory::WorkMemory;
+use super::planned_scans::{PlannedScans, ScanPlanKey};
 use crate::instrumentation::record_node_scan_projection;
 use crate::table_store::{PlannedScan, ScanTuning, TableStore};
 use arrow_schema::SchemaRef;
+use datafusion::logical_expr::{
+    ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl, Signature, Volatility,
+};
 use datafusion::prelude::{Expr, col, lit as df_lit};
 use datafusion::scalar::ScalarValue;
 use lance_core::ROW_ADDR;
@@ -31,15 +35,6 @@ pub(crate) fn id_in_list_expr(ids: &[String], id_col: &str) -> datafusion::prelu
     let id_list: Vec<Expr> = ids.iter().map(|id| df_lit(id.clone())).collect();
     col(id_col).in_list(id_list, false)
 }
-
-/// Lance batches a pipelined read decodes ahead, which the pool does not see.
-const PIPELINED_READAHEAD: usize = 2;
-
-/// Bytes Lance may hold fetched and not yet decoded for one pipelined read,
-/// which the pool does not see either. Lance's default is 32 MiB per I/O
-/// thread (2 GiB on a cloud store), read ahead of a consumer that may stop
-/// after its first batch; two 32 MiB pages keep its throughput.
-const PIPELINED_IO_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 
 /// One node scan resolved before any Lance read: the dataset, the pushed
 /// filter (the literal filters, a gate's eligible set, a BM25 filter's member
@@ -270,8 +265,7 @@ impl<'n> NodeRead<'n> {
         if let Some((rows, bytes)) = pipelined_batch {
             scanner.batch_size(rows);
             scanner.batch_size_bytes(bytes as u64);
-            scanner.batch_readahead(PIPELINED_READAHEAD);
-            scanner.io_buffer_size(PIPELINED_IO_BUFFER_BYTES);
+            scanner.pipelined();
         }
         if let Some(fts_query) = &self.fts_query {
             scanner
@@ -288,12 +282,73 @@ impl<'n> NodeRead<'n> {
         self.filter_expr.is_none() && self.fts_query.is_none()
     }
 
-    pub(super) fn plan_with_filter(
+    /// What fixes the Lance plan of this read as an unranked pipeline reads it
+    /// with `batch` and `limit`, or `None` where the plan is not one a key can
+    /// stand for (a full-text read). Every setting `configure` applies to such
+    /// a read is a member of the key.
+    fn plan_key(&self, batch: (usize, usize), limit: Option<i64>) -> Option<ScanPlanKey> {
+        if self.fts_query.is_some() || self.proven_empty {
+            return None;
+        }
+        Some(ScanPlanKey {
+            dataset_uri: self.ds.uri().to_string(),
+            dataset_version: self.ds.version().version,
+            filter: self.filter_expr.clone(),
+            projection: self
+                .columns
+                .read_projection()
+                .map(|columns| columns.into_iter().map(str::to_string).collect()),
+            scalar_index: self.scalar_index,
+            batch,
+            limit,
+        })
+    }
+
+    /// The plan an unranked pipeline executes: the one planning built under
+    /// the same key if `planned` still holds it, else a fresh one.
+    pub(super) fn unranked_plan(
         &self,
+        batch: (usize, usize),
+        limit: Option<i64>,
+        planned: &PlannedScans,
+    ) -> futures::future::BoxFuture<
+        'static,
+        Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
+    > {
+        if let Some(plan) = self
+            .plan_key(batch, limit)
+            .and_then(|key| planned.take(&key))
+        {
+            return Box::pin(futures::future::ready(Ok(plan)));
+        }
+        self.plan(Some(batch), move |scanner| {
+            if let Some(rows) = limit {
+                scanner.limit(rows)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// The Lance plan of this read, planned as an unranked pipeline will run
+    /// it with `batch`, and the filter Lance holds: the access planning
+    /// inspects. The plan is left in `planned` for the run to take.
+    pub(super) fn plan_inspected(
+        &self,
+        batch: (usize, usize),
+        planned: &PlannedScans,
     ) -> futures::future::BoxFuture<'static, Result<PlannedScan>> {
         let projection = self.columns.read_projection();
-        TableStore::scan_plan_with_filter(&self.ds, projection.as_deref(), |scanner| {
-            self.configure(scanner, None)
+        let key = self.plan_key(batch, None);
+        let planned = planned.clone();
+        let built = TableStore::scan_plan_with_filter(&self.ds, projection.as_deref(), |scanner| {
+            self.configure(scanner, Some(batch))
+        });
+        Box::pin(async move {
+            let (plan, filter) = built.await?;
+            if let Some(key) = key {
+                planned.keep(key, Arc::clone(&plan));
+            }
+            Ok((plan, filter))
         })
     }
 
@@ -1198,6 +1253,7 @@ fn constant_truth(expr: &datafusion::prelude::Expr) -> Option<Option<bool>> {
         expr,
         &DFSchema::empty(),
         &Default::default(),
+        &Default::default(),
     )
     .ok()?;
     let batch = RecordBatch::try_new_with_options(
@@ -1328,17 +1384,37 @@ fn comparison_to_df_expr(
     right: &IRExpr,
     params: &ParamMap,
 ) -> Option<datafusion::prelude::Expr> {
-    if matches!(op, CompOp::Contains) {
-        if super::constant::is_constant(left) {
-            return list_membership_to_df_expr(left, right, params);
-        }
-        return Some(datafusion::functions_nested::expr_fn::array_has(
-            typed_expr_to_df_expr(left, params)?,
-            typed_expr_to_df_expr(right, params)?,
-        ));
+    if op == CompOp::Contains && super::constant::is_constant(left) {
+        return list_membership_to_df_expr(left, right, params);
     }
+    let domain = right.ty().to_arrow()?;
+    let left_type = left.ty();
     let left = typed_expr_to_df_expr(left, params)?;
     let right = typed_expr_to_df_expr(right, params)?;
+    if domain.is_floating() && can_be_zero(&left) && can_be_zero(&right) {
+        let left_type = left_type.to_arrow()?;
+        if left.as_literal().is_none() && right.as_literal().is_none() || op == CompOp::Contains {
+            return Some(float_comparison(op, left_type, domain).call(vec![left, right]));
+        }
+        // A literal still gives Lance an indexable superset. Both zeros
+        // must reach the exact comparison, even for strict inequalities.
+        // Negating the whole equality keeps one visible test for the
+        // repeated-column limit and preserves null under NOT.
+        let candidate = match op {
+            CompOp::Eq | CompOp::Ne => left.clone().eq(right.clone()),
+            CompOp::Gt | CompOp::Ge => left.clone().gt_eq(right.clone()),
+            CompOp::Lt | CompOp::Le => left.clone().lt_eq(right.clone()),
+            _ => return None,
+        };
+        let exact_op = if op == CompOp::Ne { CompOp::Eq } else { op };
+        let exact = float_comparison(exact_op, left_type, domain).call(vec![left, right]);
+        let predicate = candidate.and(exact);
+        return Some(if op == CompOp::Ne {
+            datafusion::logical_expr::not(predicate)
+        } else {
+            predicate
+        });
+    }
     Some(match op {
         CompOp::Eq => left.eq(right),
         CompOp::Ne => left.not_eq(right),
@@ -1348,8 +1424,73 @@ fn comparison_to_df_expr(
         CompOp::Le => left.lt_eq(right),
         CompOp::StartsWith => datafusion::functions::expr_fn::starts_with(left, right),
         CompOp::StringContains => datafusion::functions::expr_fn::contains(left, right),
-        CompOp::Contains => unreachable!("handled above"),
+        CompOp::Contains => datafusion::functions_nested::expr_fn::array_has(left, right),
     })
+}
+
+/// Parameters and constant casts are already typed literals here. A nonzero
+/// bound makes the sign of a stored zero immaterial, so keep native ranges.
+fn can_be_zero(expr: &Expr) -> bool {
+    expr.as_literal().is_none_or(is_float_zero)
+}
+
+fn is_float_zero(value: &ScalarValue) -> bool {
+    matches!(
+        value,
+        ScalarValue::Float32(Some(0.0)) | ScalarValue::Float64(Some(0.0))
+    )
+}
+
+/// Lance 15 equates the two zeros, including when it removes a widening
+/// integer cast. Keep the comparison inside the scanner but give the typed
+/// operands to the same Arrow comparison as a projection. A constant list
+/// never comes through here, so broadcasting a scalar is bounded by the batch.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct FloatComparison {
+    op: CompOp,
+    name: String,
+    signature: Signature,
+}
+
+// ScanPlanKey compares filters across planning and execution. A closure
+// supplied to create_udf would compare by address instead of by operation.
+fn float_comparison(op: CompOp, left: DataType, right: DataType) -> ScalarUDF {
+    ScalarUDF::new_from_impl(FloatComparison {
+        op,
+        name: format!("omnigraph_float_{op:?}"),
+        signature: Signature::exact(vec![left, right], Volatility::Immutable),
+    })
+}
+
+impl ScalarUDFImpl for FloatComparison {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn signature(&self) -> &Signature {
+        &self.signature
+    }
+
+    fn return_type(&self, _: &[DataType]) -> datafusion::error::Result<DataType> {
+        Ok(DataType::Boolean)
+    }
+
+    fn invoke_with_args(
+        &self,
+        args: ScalarFunctionArgs,
+    ) -> datafusion::error::Result<datafusion::logical_expr::ColumnarValue> {
+        use datafusion::error::DataFusionError;
+        use datafusion::functions::utils::make_scalar_function;
+
+        make_scalar_function(
+            |arrays| {
+                let result = super::expr::compare_arrays(&arrays[0], self.op, &arrays[1])
+                    .map_err(|err| DataFusionError::External(Box::new(err)))?;
+                Ok(Arc::new(result))
+            },
+            vec![],
+        )(&args.args)
+    }
 }
 
 /// A constant list keeps one recorded element domain, including its explicit cast.
@@ -1378,6 +1519,22 @@ fn list_membership_to_df_expr(
         .collect::<Option<Vec<_>>>()?;
     if values.is_empty() {
         return Some(needle.is_null().and(df_lit(ScalarValue::Boolean(None))));
+    }
+    // Lance expands either zero to both. Keep one indexable IN and exclude
+    // the other sign only if it was absent. ScalarValue equality is bitwise.
+    let domain = items.data_type();
+    if domain.is_floating()
+        && let Some(zero) = values
+            .iter()
+            .filter_map(Expr::as_literal)
+            .find(|v| is_float_zero(v))
+    {
+        let other = df_lit(zero.arithmetic_negate().ok()?);
+        if !values.contains(&other) {
+            let exclude = float_comparison(CompOp::Ne, domain.clone(), domain.clone())
+                .call(vec![needle.clone(), other]);
+            return Some(needle.in_list(values, false).and(exclude));
+        }
     }
     Some(needle.in_list(values, false))
 }
@@ -1528,12 +1685,12 @@ mod coercion_tests {
 
 /// What Lance does to a pushed filter, on a three-row table with a nullable
 /// `s` (`null`, `"x"`, `"y"`), a nullable `n` (`null`, `1`, `2`) and a
-/// non-null `k` (`"a"`, `"b"`, `"c"`).
+/// non-null `k` (`"a"`, `"b"`, `"c"`) and a nullable `f` (`null`, `-0.0`, `0.0`).
 #[cfg(test)]
 pub(crate) mod lance_filter_support {
     use std::sync::Arc;
 
-    use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+    use arrow_array::{Array, BooleanArray, Float64Array, Int64Array, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use datafusion::prelude::Expr;
     use lance_datafusion::planner::Planner;
@@ -1543,7 +1700,43 @@ pub(crate) mod lance_filter_support {
             Field::new("s", DataType::Utf8, true),
             Field::new("n", DataType::Int64, true),
             Field::new("k", DataType::Utf8, false),
+            Field::new("f", DataType::Float64, true),
         ]))
+    }
+
+    #[test]
+    fn float_filter_identity_survives_planning_and_execution() {
+        use datafusion::prelude::{col, lit};
+        use omnigraph_compiler::query::ast::CompOp;
+
+        let filter = |op, bound: f64| {
+            super::float_comparison(op, DataType::Float64, DataType::Float64)
+                .call(vec![col("f"), lit(bound)])
+        };
+        let planned = filter(CompOp::Eq, -0.0);
+        assert_eq!(planned, filter(CompOp::Eq, -0.0));
+        assert_ne!(planned, filter(CompOp::Eq, 0.0));
+        assert_ne!(planned, filter(CompOp::Ne, -0.0));
+    }
+
+    /// DataFusion's apply_cmp normalizes zeros even without Lance's
+    /// optimizer. Revisit the fence when the native filters keep the sign.
+    #[test]
+    fn lance_prepares_both_signs_for_one_float_zero() {
+        use datafusion::prelude::{col, lit};
+        use omnigraph_compiler::query::ast::CompOp;
+
+        let eq = col("f").eq(lit(-0.0_f64));
+        assert_eq!(selected_rows(eq.clone(), false), [1, 2]);
+        let exact = super::float_comparison(CompOp::Eq, DataType::Float64, DataType::Float64)
+            .call(vec![col("f"), lit(-0.0_f64)]);
+        for written in [
+            eq,
+            col("f").in_list(vec![lit(-0.0_f64), lit(1.0_f64)], false),
+        ] {
+            assert_eq!(selected_rows(written.clone(), true), [1, 2]);
+            assert_eq!(selected_rows(written.and(exact.clone()), true), [1]);
+        }
     }
 
     /// The rows `expr` holds true for: as written when `optimize` is false,
@@ -1564,6 +1757,7 @@ pub(crate) mod lance_filter_support {
                 Arc::new(StringArray::from(vec![None, Some("x"), Some("y")])),
                 Arc::new(Int64Array::from(vec![None, Some(1), Some(2)])),
                 Arc::new(StringArray::from(vec!["a", "b", "c"])),
+                Arc::new(Float64Array::from(vec![None, Some(-0.0), Some(0.0)])),
             ],
         )
         .expect("a valid batch");

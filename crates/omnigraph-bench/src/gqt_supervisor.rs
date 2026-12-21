@@ -15,8 +15,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use crate::gqt_case::BoundGqt as ValidatedCase;
-use crate::gqt_runner::GqtRepObservation as RepObservation;
+use crate::executable::Executable;
+use crate::gqt_case::BoundGqt;
+use crate::gqt_runner::GqtRepObservation;
 
 use crate::gqt_protocol::{
     ChildFrameV2, MAX_WORKER_FRAME_BYTES, ParentFrameV2, WORKER_PROTOCOL_VERSION, WorkerBuildV1,
@@ -29,8 +30,10 @@ use crate::runner::{
     validate_worker_build_attestation,
 };
 
-const AUXILIARY_DEADLINE_FLOOR: Duration = Duration::from_secs(300);
-const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
+/// The least a phase outside the measured step gets: a store open over a large
+/// base, a setup step, a verification read, however small the budget.
+pub(crate) const AUXILIARY_DEADLINE_FLOOR: Duration = Duration::from_secs(300);
+pub(crate) const UNDECLARED_MEASUREMENT_WATCHDOG: Duration = Duration::from_secs(3_600);
 const PROTOCOL_WRITE_DEADLINE: Duration = Duration::from_secs(30);
 const REAP_DEADLINE: Duration = Duration::from_secs(10);
 const PROCESS_GROUP_POLL: Duration = Duration::from_millis(10);
@@ -42,25 +45,42 @@ const STDERR_TAIL_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SupervisionInput {
-    pub worker_executable: PathBuf,
+    pub worker_executable: Executable,
     pub expected_worker_executable_sha256: String,
     /// The first worker establishes this identity. Later workers must report
     /// it exactly before the supervisor sends Begin.
     pub expected_machine: Option<MachineIdentityV1>,
     pub execution: RepetitionInputV2,
     pub repetition: u32,
-    pub case: ValidatedCase,
+    /// The instant the phases are measured from. The clone route takes it
+    /// before its clone root is witnessed; the other routes, whose phases
+    /// nothing reads, when this input is built.
+    pub repetition_started: Instant,
+    pub case: BoundGqt,
     pub worker_scratch_root: PathBuf,
     pub deadline: Option<Duration>,
     #[cfg(test)]
     pub auxiliary_deadline_override: Option<Duration>,
 }
 
+/// Microseconds from `repetition_started` to each event the supervisor saw,
+/// in the order they happen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SupervisorPhases {
+    pub worker_spawned_us: u64,
+    pub ready_us: u64,
+    pub begin_us: u64,
+    pub settled_us: u64,
+    pub complete_us: u64,
+    pub worker_exited_us: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedRepetition {
-    pub sample: RepObservation,
+    pub sample: GqtRepObservation,
     pub worker_build: WorkerBuildV1,
     pub machine: MachineIdentityV1,
+    pub phases: SupervisorPhases,
 }
 
 /// Supervise one fresh worker process through exactly one selected operation.
@@ -87,7 +107,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
     crate::gqt_protocol::write_frame(&mut std::io::sink(), &request)
         .map_err(|e| RunnerError::new("worker_protocol_error", e.to_string()))?;
     let measurement_watchdog = measurement_watchdog(&input);
-    let mut command = Command::new(&input.worker_executable);
+    let mut command = input.worker_executable.command();
     configure_benchmark_worker_environment(&mut command, &input.worker_scratch_root);
     command
         .arg("__gqt-worker-v2")
@@ -100,11 +120,12 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             "worker_spawn_failed",
             format!(
                 "could not spawn repetition worker {}: {error}",
-                input.worker_executable.display()
+                input.worker_executable.path().display()
             ),
         )
         .with_repetition(input.repetition)
     })?;
+    let worker_spawned_us = duration_us(input.repetition_started.elapsed());
     let process_group = i32::try_from(child.id()).map_err(|_| {
         let _ = child.kill();
         let _ = child.wait();
@@ -221,6 +242,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("prepare-protocol", "worker_protocol_error", message);
         }
     };
+    let ready_us = duration_us(input.repetition_started.elapsed());
     let (worker_build, machine) = match ready {
         ChildFrameV2::Ready {
             protocol_version,
@@ -320,11 +342,39 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         }
     }
 
+    if let crate::gqt_protocol::RepetitionInputV2::Clone { input: clone } = &input.execution {
+        let written = crate::gqt_runner::block_on_own_thread(async {
+            crate::store::FixtureStore::open(&clone.store_uri)?
+                .clone_writes_outside_marker(&clone.clone)
+                .await
+        })
+        .and_then(|written| written);
+        match written {
+            Ok(written) if written.is_empty() => {}
+            Ok(written) => {
+                return worker.kill_error(
+                    "prepare-protocol",
+                    "pre_measurement_write_detected",
+                    format!(
+                        "the preparation wrote {} object(s) under the clone before the measured step: {}",
+                        written.len(),
+                        written.join(", ")
+                    ),
+                );
+            }
+            Err(error) => {
+                return worker.kill_error("prepare-protocol", &error.code, error.message);
+            }
+        }
+    }
+
     let begin = ParentFrameV2::Begin {
         protocol_version: WORKER_PROTOCOL_VERSION,
         repetition: input.repetition,
     };
     let measured_started = Instant::now();
+    let begin_offset = measured_started.saturating_duration_since(input.repetition_started);
+    let begin_us = duration_us(begin_offset);
     if let Err(error) = worker.write(
         &begin,
         remaining(measurement_watchdog, measured_started.elapsed()),
@@ -344,6 +394,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         }
     };
     let supervisor_settled_elapsed = measured_started.elapsed();
+    let settled_us = duration_us(begin_offset.saturating_add(supervisor_settled_elapsed));
     if supervisor_settled_elapsed > measurement_watchdog {
         let (code, message) = measurement_timeout_failure(
             &input,
@@ -420,6 +471,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("verify-protocol", "worker_protocol_error", message);
         }
     };
+    let complete_us = duration_us(input.repetition_started.elapsed());
     let mut sample = match complete {
         ChildFrameV2::Complete {
             protocol_version,
@@ -489,6 +541,7 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
             return worker.kill_error("exit-timeout", "worker_exit_timeout", message);
         }
     };
+    let worker_exited_us = duration_us(input.repetition_started.elapsed());
     let group_gone = match process_group_is_gone(process_group) {
         Ok(gone) => gone,
         Err(error) => {
@@ -550,7 +603,9 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         RepetitionInputV2::Embedded { .. } => {
             sample.peak_rss_bytes = Some(child_exit.peak_rss_bytes)
         }
-        RepetitionInputV2::Served { .. } => {
+        RepetitionInputV2::Served { .. }
+        | RepetitionInputV2::Clone { .. }
+        | RepetitionInputV2::OwnedServer { .. } => {
             sample.client_peak_rss_bytes = Some(child_exit.peak_rss_bytes)
         }
     }
@@ -565,12 +620,15 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
 
     if let Some(deadline) = input.deadline {
         let deadline_us = duration_us(deadline);
-        if settled_elapsed_us > deadline_us {
+        if settled_elapsed_us > duration_us(input.case.plan.past_declared_run(deadline)) {
             return Err(RunnerError::new(
                 "operation_deadline_exceeded",
                 format!(
-                    "repetition {} settled in {}us, beyond the declared {}us deadline",
-                    input.repetition, settled_elapsed_us, deadline_us
+                    "repetition {} settled in {}us, beyond the declared {}us deadline{}",
+                    input.repetition,
+                    settled_elapsed_us,
+                    deadline_us,
+                    past_block(&input)
                 ),
             )
             .with_repetition(input.repetition)
@@ -581,6 +639,14 @@ pub(crate) fn supervise_repetition(input: SupervisionInput) -> RunnerResult<Supe
         sample,
         worker_build,
         machine,
+        phases: SupervisorPhases {
+            worker_spawned_us,
+            ready_us,
+            begin_us,
+            settled_us,
+            complete_us,
+            worker_exited_us,
+        },
     })
 }
 
@@ -620,9 +686,9 @@ struct WorkerProcess {
 
 #[cfg(unix)]
 #[derive(Debug, Clone)]
-struct ReapedChild {
-    status: ExitStatus,
-    peak_rss_bytes: u64,
+pub(crate) struct ReapedChild {
+    pub(crate) status: ExitStatus,
+    pub(crate) peak_rss_bytes: u64,
 }
 
 #[cfg(unix)]
@@ -702,7 +768,7 @@ impl WorkerProcess {
         stage: WorkerStageV1,
         code: String,
         message: String,
-        settled_sample: Option<Box<RepObservation>>,
+        settled_sample: Option<Box<GqtRepObservation>>,
     ) -> RunnerResult<T> {
         let status = self.wait_for_exit(REAP_DEADLINE).ok();
         let group_gone = process_group_is_gone(self.process_group).unwrap_or(false);
@@ -1145,7 +1211,7 @@ fn process_evidence(
 }
 
 #[cfg(unix)]
-fn wait4_nonblocking(pid: i32) -> Result<Option<ReapedChild>, String> {
+pub(crate) fn wait4_nonblocking(pid: i32) -> Result<Option<ReapedChild>, String> {
     use std::os::unix::process::ExitStatusExt;
 
     let mut status = 0;
@@ -1204,6 +1270,8 @@ fn kill_process_group(process_group: i32) -> Result<(), String> {
     }
 }
 
+/// `EPERM` says the group still exists: macOS answers it while every member
+/// has exited and at least one awaits its reap.
 #[cfg(unix)]
 fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::errno::Errno;
@@ -1211,7 +1279,7 @@ fn process_group_is_gone(process_group: i32) -> Result<bool, String> {
     use nix::unistd::Pid;
 
     match kill(Pid::from_raw(-process_group), None) {
-        Ok(()) => Ok(false),
+        Ok(()) | Err(Errno::EPERM) => Ok(false),
         Err(Errno::ESRCH) => Ok(true),
         Err(error) => Err(error.to_string()),
     }
@@ -1233,7 +1301,7 @@ fn wait_for_process_group_gone(process_group: i32, timeout: Duration) -> Result<
 
 #[cfg(unix)]
 fn validate_sample_admission(
-    sample: &RepObservation,
+    sample: &GqtRepObservation,
     input: &SupervisionInput,
     settled_elapsed_us: u64,
 ) -> Result<(), String> {
@@ -1248,7 +1316,7 @@ fn validate_sample_admission(
     .map_err(|error| error.to_string())
 }
 
-fn duration_us(duration: Duration) -> u64 {
+pub(crate) fn duration_us(duration: Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
@@ -1257,19 +1325,50 @@ fn auxiliary_deadline(input: &SupervisionInput) -> Duration {
     if let Some(override_deadline) = input.auxiliary_deadline_override {
         return override_deadline;
     }
-    measurement_watchdog(input).max(AUXILIARY_DEADLINE_FLOOR)
+    outside_the_step(measurement_watchdog(input))
 }
 
+/// The ceiling of a phase outside the measured step (open and setup before
+/// Begin, verification and exit after Settled): the step's own ceiling with
+/// the floor under it, so a small budget still leaves room for a store open.
+pub(crate) fn outside_the_step(step: Duration) -> Duration {
+    step.max(AUXILIARY_DEADLINE_FLOOR)
+}
+
+/// The worker's ceiling over the whole file: the supervisor's three ceilings
+/// in a row, preparation, the measured step past a block's declared run, and
+/// verification. The worker's own stop never comes before the supervisor's,
+/// and the budget bounds the measured step alone.
+pub(crate) fn whole_file_ceiling(step: Duration) -> Duration {
+    outside_the_step(step) + step + outside_the_step(step)
+}
+
+/// The ceiling from Begin to Settled: the declared deadline, or the watchdog
+/// of a scenario without one, past what the measured step takes by declaration.
 fn measurement_watchdog(input: &SupervisionInput) -> Duration {
-    input.deadline.unwrap_or(UNDECLARED_MEASUREMENT_WATCHDOG)
+    input
+        .case
+        .plan
+        .past_declared_run(input.deadline.unwrap_or(UNDECLARED_MEASUREMENT_WATCHDOG))
+}
+
+/// What a ceiling message adds for a measured block; empty for one operation.
+fn past_block(input: &SupervisionInput) -> String {
+    input.case.plan.block.map_or_else(String::new, |run| {
+        format!(
+            " past the measured block's declared {} second run",
+            run.declared().as_secs()
+        )
+    })
 }
 
 fn measurement_timeout_failure(input: &SupervisionInput, action: &str) -> (&'static str, String) {
+    let past = past_block(input);
     match input.deadline {
         Some(deadline) => (
             "operation_deadline_exceeded",
             format!(
-                "repetition {} {action} within the declared {} second deadline; the worker process group was killed and reaped",
+                "repetition {} {action} within the declared {} second deadline{past}; the worker process group was killed and reaped",
                 input.repetition,
                 deadline.as_secs()
             ),
@@ -1277,7 +1376,7 @@ fn measurement_timeout_failure(input: &SupervisionInput, action: &str) -> (&'sta
         None => (
             "worker_measurement_watchdog_exceeded",
             format!(
-                "repetition {} {action} within the independent {} second safety watchdog for an operation with no declared deadline; the worker process group was killed and reaped",
+                "repetition {} {action} within the independent {} second safety watchdog{past} for an operation with no declared deadline; the worker process group was killed and reaped",
                 input.repetition,
                 UNDECLARED_MEASUREMENT_WATCHDOG.as_secs()
             ),
@@ -1331,4 +1430,221 @@ pub(crate) fn preflight_plan(plan: &crate::gqt_case::PlannedGqt, cache: &Path) -
     };
     crate::gqt_protocol::write_frame(&mut std::io::sink(), &request)
         .map_err(|e| RunnerError::new("worker_protocol_error", e.to_string()))
+}
+
+#[cfg(test)]
+mod ceiling_tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_bounds_the_step_and_the_floor_the_phases_around_it() {
+        let ten = Duration::from_secs(10);
+        assert_eq!(outside_the_step(ten), AUXILIARY_DEADLINE_FLOOR);
+        assert_eq!(whole_file_ceiling(ten), Duration::from_secs(300 + 10 + 300));
+        let long = Duration::from_secs(400);
+        assert_eq!(outside_the_step(long), long);
+        assert_eq!(whole_file_ceiling(long), Duration::from_secs(1200));
+        assert_eq!(
+            whole_file_ceiling(UNDECLARED_MEASUREMENT_WATCHDOG),
+            UNDECLARED_MEASUREMENT_WATCHDOG * 3
+        );
+        for ms in [
+            0u64, 1, 999, 1_000, 299_999, 300_000, 300_001, 599_999, 600_000,
+        ] {
+            let step = Duration::from_millis(ms);
+            let outside = outside_the_step(step);
+            assert_eq!(outside, step.max(AUXILIARY_DEADLINE_FLOOR), "{ms} ms");
+            assert_eq!(
+                whole_file_ceiling(step),
+                outside + step + outside,
+                "{ms} ms"
+            );
+        }
+        assert_eq!(
+            whole_file_ceiling(Duration::ZERO),
+            AUXILIARY_DEADLINE_FLOOR * 2
+        );
+        let cap = Duration::from_millis(600_000);
+        assert_eq!(whole_file_ceiling(cap), cap * 3);
+        let hour_of_block = UNDECLARED_MEASUREMENT_WATCHDOG + Duration::from_secs(3_600);
+        assert_eq!(whole_file_ceiling(hour_of_block), hour_of_block * 3);
+    }
+
+    /// The worker builds its ceiling from the plan's budget in whole seconds,
+    /// as the supervisor does, so a fractional `timeout_ms` (1500) never leaves
+    /// the worker's stop before the supervisor's third ceiling.
+    #[test]
+    fn the_workers_ceiling_is_built_from_the_same_rounded_budget_as_the_supervisors() {
+        for ms in [
+            1u64, 999, 1_500, 10_001, 299_999, 300_001, 400_500, 599_999, 600_000,
+        ] {
+            let step = Duration::from_secs(crate::gqt_case::budget_seconds(ms));
+            let supervisor = outside_the_step(step) + step + outside_the_step(step);
+            assert_eq!(whole_file_ceiling(step), supervisor, "timeout_ms {ms}");
+            assert!(
+                whole_file_ceiling(Duration::from_millis(ms)) <= supervisor,
+                "timeout_ms {ms}: the exact milliseconds would stop the worker first"
+            );
+            assert!(
+                whole_file_ceiling(step) > outside_the_step(step) + step,
+                "timeout_ms {ms}"
+            );
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+pub(crate) mod process_group_tests {
+    use super::*;
+
+    pub(crate) fn assert_unreaped_process_group_is_not_gone(
+        wait_for_gone: fn(i32, Duration) -> Result<bool, String>,
+    ) {
+        let mut command = Command::new("/bin/sh");
+        command.arg("-c").arg("exit 0").stdout(Stdio::piped());
+        configure_child_process_group(&mut command);
+        let mut exited_child = command.spawn().unwrap();
+        let process_group = i32::try_from(exited_child.id()).unwrap();
+        let mut output_until_exit = Vec::new();
+        exited_child
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_end(&mut output_until_exit)
+            .unwrap();
+
+        assert_eq!(
+            wait_for_gone(process_group, PROCESS_GROUP_POLL * 5),
+            Ok(false),
+            "an exited child that nobody reaped still holds its group"
+        );
+        exited_child.wait().unwrap();
+        assert_eq!(wait_for_gone(process_group, REAP_DEADLINE), Ok(true));
+    }
+
+    #[test]
+    fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
+        assert_unreaped_process_group_is_not_gone(wait_for_process_group_gone);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    #[cfg(unix)]
+    use std::sync::{Mutex, MutexGuard};
+
+    #[cfg(unix)]
+    static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    pub(crate) fn machine_identity() -> MachineIdentityV1 {
+        MachineIdentityV1 {
+            format_version: crate::machine::MACHINE_IDENTITY_FORMAT_VERSION,
+            os_name: "macos".to_string(),
+            os_version: "15.6".to_string(),
+            kernel_version: "24.6.0".to_string(),
+            architecture: "aarch64".to_string(),
+            cpu_model: "Apple M4".to_string(),
+            logical_cores: 10,
+            physical_cores: 10,
+            total_memory_bytes: 32 * 1024 * 1024 * 1024,
+            resource_control: crate::machine::ResourceControlV1::MacosNative,
+            scheduling: crate::machine::SchedulingIdentityV1 {
+                nice_level: 0,
+                policy: crate::machine::SchedulerPolicyV1::Other,
+                priority: 0,
+                reset_on_fork: false,
+            },
+            resource_limits: crate::machine::ResourceLimitIdentityV1 {
+                scope_version: crate::machine::RESOURCE_LIMIT_SCOPE_VERSION,
+                values_sha256: "9".repeat(64),
+            },
+            machine_label: format!("hostname-sha256:{}", "8".repeat(64)),
+        }
+    }
+
+    pub(crate) fn worker_build() -> WorkerBuildV1 {
+        WorkerBuildV1 {
+            source_commit: "0".repeat(40),
+            source_tree_dirty: Some(false),
+            cargo_profile: "release".to_string(),
+            cargo_opt_level: "2".to_string(),
+            debug_assertions: false,
+            effective_lance_mem_pool_size: Box::new(
+                crate::runner::EffectiveEnvironmentValue::Unset,
+            ),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            rustc_version: "rustc 1.97.1".to_string(),
+            declared_release_lto: "thin".to_string(),
+            declared_release_codegen_units: Some(16),
+            declared_release_strip: Some(true),
+            cargo_encoded_rustflags_present: Some(false),
+            release_profile_environment_overrides_supported: Some(true),
+            effective_codegen_options_proved: false,
+            engine_feature_flags: omnigraph::instrumentation::enabled_engine_cargo_features()
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+            enabled_techniques: Vec::new(),
+            executable_sha256: "d".repeat(64),
+        }
+    }
+
+    #[cfg(unix)]
+    /// A stand-in worker that runs `body` under the name `worker-stub` in a
+    /// fresh directory, where the sidecar files it writes land.
+    pub(crate) fn worker_script(
+        body: &str,
+    ) -> (MutexGuard<'static, ()>, tempfile::TempDir, Executable) {
+        let guard = WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let worker = Executable::shell(body, &directory.path().join("worker-stub"));
+        (guard, directory, worker)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn run_fifo_operation_with_deadline<T, F>(fifo: &Path, operation: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(PathBuf) -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let fifo_for_thread = fifo.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let result = operation(fifo_for_thread);
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => {
+                handle.join().expect("FIFO protocol reader panicked");
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                use std::os::unix::fs::OpenOptionsExt;
+
+                // A read/write nonblocking endpoint releases a buggy blocking
+                // read-open without introducing another unbounded test wait.
+                let mut options = std::fs::OpenOptions::new();
+                options
+                    .read(true)
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK);
+                let unblocker = options.open(fifo).expect("could not unblock test FIFO");
+                drop(unblocker);
+                if receiver.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    handle
+                        .join()
+                        .expect("blocked FIFO protocol reader panicked after release");
+                }
+                panic!("protocol reader blocked while opening a FIFO");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("FIFO protocol reader panicked");
+                panic!("protocol reader exited without reporting a result");
+            }
+        }
+    }
 }

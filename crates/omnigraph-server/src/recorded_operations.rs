@@ -39,10 +39,12 @@ use omnigraph::db::{
     RunCancellation, TableCeilings, TableOptimizeOutcome,
 };
 use omnigraph_cluster::{
-    AdmissionRefusal, AdmissionScope, Admitted, ClusterAdmission, Operation, OperationKind,
-    OperationRecord, OperationRequest, OperationState, OperationWrite, OperationsLock,
-    OperationsUpdate, OptimizeOptions, Resolution, ResolutionProgress, TableOutcome, TailOutcome,
+    AdmissionRefusal, AdmissionScope, Admitted, CancellationOutcome, ClusterAdmission, Operation,
+    OperationKind, OperationRecord, OperationRequest, OperationState, OperationWrite,
+    OperationsLock, OperationsUpdate, OptimizeOptions, Resolution, ResolutionProgress,
+    TableOutcome, TailOutcome,
 };
+use omnigraph_seams::decide_seam;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, oneshot};
 use tokio::time::Instant;
@@ -313,6 +315,12 @@ impl RecordedOperations {
             }
             run.cancel_reason.get_or_insert_with(|| reason.to_string());
             run.cancellation.cancel();
+            tracing::info!(
+                operation_id = %run.operation_id,
+                graph = %run.graph,
+                reason,
+                "recorded operation told to cancel"
+            );
             told = true;
         }
         told
@@ -341,9 +349,10 @@ pub(crate) struct StartOptimizeRequest {
     /// A canonical ULID the caller chose; a repeated submission with the same
     /// request answers the existing record.
     operation_id: String,
-    /// Only these table keys (`node:<Type>`, `edge:<Type>`), in this order.
+    /// Only these datasets, each named by its type key (`node:<Type>`,
+    /// `edge:<Type>`), in this order.
     #[serde(default)]
-    tables: Option<Vec<String>>,
+    datasets: Option<Vec<String>>,
     /// How long writers to main wait at most, within the server's ceiling.
     #[serde(default)]
     max_gate_hold_ms: Option<u64>,
@@ -352,7 +361,7 @@ pub(crate) struct StartOptimizeRequest {
 impl StartOptimizeRequest {
     fn request(&self) -> OperationRequest {
         OperationRequest::Optimize(OptimizeOptions {
-            tables: self.tables.clone(),
+            datasets: self.datasets.clone(),
             max_gate_hold_ms: self.max_gate_hold_ms,
         })
     }
@@ -413,7 +422,7 @@ fn authorize(
 
 fn admission(state: &AppState) -> Result<ClusterAdmission, ApiError> {
     state.cluster_admission.clone().ok_or_else(|| {
-        ApiError::conflict("a recorded operation requires a v2 cluster with serving admission")
+        ApiError::conflict("a recorded operation requires cluster serving admission")
     })
 }
 
@@ -446,6 +455,19 @@ fn request_mismatch(operation_id: &str) -> ApiError {
     ))
 }
 
+/// An unlocked read can fall back to the gated record path. A definitive loss
+/// of this process's admission ends the request even on these observation paths.
+async fn peek_record(
+    state: &AppState,
+    owner: &ClusterAdmission,
+) -> Result<Option<OperationRecord>, ApiError> {
+    match owner.peek_operations().await {
+        Ok(entry) => Ok(entry.map(|(record, _)| record)),
+        Err(error) if state.operations.retire_if_displaced(&error) => Err(refusal(error)),
+        Err(_) => Ok(None),
+    }
+}
+
 /// One page of the settlement branch's history for each unresolved
 /// publication, read outside the record gate from the record as it stands.
 /// Each answer carries the resolution progress it started from, so the gate
@@ -453,9 +475,9 @@ fn request_mismatch(operation_id: &str) -> ApiError {
 async fn walk_unresolved(
     state: &AppState,
     owner: &ClusterAdmission,
-) -> Vec<(String, Option<ResolutionProgress>, Resolution)> {
-    let Ok(Some((record, _))) = owner.peek_operations().await else {
-        return Vec::new();
+) -> Result<Vec<(String, Option<ResolutionProgress>, Resolution)>, ApiError> {
+    let Some(record) = peek_record(state, owner).await? else {
+        return Ok(Vec::new());
     };
     let limit = state.recorded.settings.resolution_walk_limit;
     let mut walks = Vec::new();
@@ -524,7 +546,7 @@ async fn walk_unresolved(
             resolution,
         ));
     }
-    walks
+    Ok(walks)
 }
 
 fn record_refusal(error: omnigraph_cluster::Diagnostic) -> ApiError {
@@ -609,6 +631,7 @@ async fn update<T>(
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .extend(pending);
+            state.operations.retire_if_displaced(&error);
             Err(record_refusal(error))
         }
     }
@@ -705,7 +728,7 @@ pub(crate) async fn start_optimize(
         .schema_contract_digest()
         .schema_identity_domain;
 
-    let walks = walk_unresolved(&state, &owner).await;
+    let walks = walk_unresolved(&state, &owner).await?;
     let lock = owner.lock_operations().await;
     let loaded = update(&state, &owner, &lock, &walks, |_| (false, ())).await?;
     let OperationsUpdate {
@@ -714,7 +737,7 @@ pub(crate) async fn start_optimize(
         outstanding_deployment,
         ..
     } = loaded;
-    let start_at = if input.tables.is_none() {
+    let start_at = if input.datasets.is_none() {
         admitted
             .kind_state
             .optimize
@@ -877,7 +900,10 @@ pub(crate) async fn start_optimize(
                 }
                 // The lock check and the record's encoding: both come before
                 // the put, so nothing was accepted.
-                Err(error) => Err(refusal(error).applied_nothing()),
+                Err(error) => {
+                    run_state.operations.retire_if_displaced(&error);
+                    Err(refusal(error).applied_nothing())
+                }
             };
             let cancellation = OptimizeCancellation::new();
             let landed = answer.is_ok();
@@ -917,24 +943,35 @@ pub(crate) async fn start_optimize(
             Err(_) => {
                 result.await?;
                 let owner = admission(&state)?;
-                Ok(output(&state, owner_record(&owner, &input.operation_id).await))
+                Ok(output(&state, owner_record(&state, &owner, &input.operation_id).await?))
             }
         },
         result = &mut result => {
             result?;
             let owner = admission(&state)?;
-            Ok(output(&state, owner_record(&owner, &input.operation_id).await))
+            Ok(output(&state, owner_record(&state, &owner, &input.operation_id).await?))
         }
     }
 }
 
 /// The operation as the record holds it, read for a response.
-async fn owner_record(owner: &ClusterAdmission, operation_id: &str) -> Option<Operation> {
-    let (record, _) = owner.peek_operations().await.ok()??;
-    record
-        .operations()
-        .find(|op| op.operation_id == operation_id)
-        .cloned()
+async fn owner_record(
+    state: &AppState,
+    owner: &ClusterAdmission,
+    operation_id: &str,
+) -> Result<Option<Operation>, ApiError> {
+    Ok(peek_record(state, owner).await?.and_then(|record| {
+        record
+            .operations()
+            .find(|op| op.operation_id == operation_id)
+            .cloned()
+    }))
+}
+
+decide_seam! {
+    /// After a run decided its ending, before it takes the record gate for
+    /// the terminal write: the window a cancel's 202 must still be kept in.
+    pub static RECORDED_OPERATION_BEFORE_TERMINAL_WRITE = ("recorded_operation.before_terminal_write", Unreachable, [Fail]);
 }
 
 /// Apply `change` to the active operation and write the record once.
@@ -1034,14 +1071,14 @@ async fn run(
             let landed = Arc::clone(&landed);
             let in_doubt = Arc::clone(&in_doubt);
             async move {
-                let tables = publication.tables.iter().map(table_outcome).collect();
+                let tables = publication.datasets.iter().map(table_outcome).collect();
                 match transition(&state, &owner, &id, |active| {
                     active.state = OperationState::Publishing;
                     active.nonce = Some(publication.nonce.clone());
                     active.input_commit = publication.input_commit.clone();
                     active.input_manifest_version = Some(publication.input_manifest_version);
                     if let Some(outcome) = active.optimize_outcome_mut() {
-                        outcome.set_tables(tables);
+                        outcome.set_datasets(tables);
                     }
                 })
                 .await
@@ -1070,8 +1107,8 @@ async fn run(
         .with_authority(AuthorityCapture::UnderGates)
         .with_cancellation(cancellation)
         .with_before_publish(hook);
-    if let Some(tables) = &options.tables {
-        request = request.with_tables(tables.clone());
+    if let Some(table_keys) = &options.datasets {
+        request = request.with_datasets(table_keys.clone());
     } else if let Some(start_at) = operation
         .optimize_outcome()
         .and_then(|outcome| outcome.start_at.clone())
@@ -1103,6 +1140,13 @@ async fn run(
             ))),
             None,
         ),
+        Err(error) if error.is_writer_admission_superseded() => {
+            // The current owner settles the saved running or publishing record.
+            // Close the process before any terminal record I/O can wait or land.
+            state.operations.contain();
+            state.recorded.clear_live(&id);
+            return Err(ApiError::from_omni(error)).into();
+        }
         Err(error) => {
             let landed = publishing_landed.load(std::sync::atomic::Ordering::SeqCst);
             let in_doubt = publishing_in_doubt.load(std::sync::atomic::Ordering::SeqCst);
@@ -1145,6 +1189,9 @@ async fn run(
             tracing::warn!("recorded operation's publishing write is in doubt");
         }
     }
+    // The ending is decided; a cancel that arrives from here to the record
+    // gate is still kept on the record by that gate's own transition.
+    let _ = crate::seams::fail(&RECORDED_OPERATION_BEFORE_TERMINAL_WRITE);
     {
         // The run leaves the live set in the same step as its final write, so
         // a lookup under the gate never meets an ended run still marked active.
@@ -1192,17 +1239,20 @@ async fn run(
 }
 
 fn table_outcome(stat: &omnigraph::db::DatasetOptimizeStats) -> TableOutcome {
-    let (reason, detail) = match stat.outcome {
-        TableOptimizeOutcome::Deferred(reason) => (Some(reason.as_str()), Some(reason.to_string())),
-        TableOptimizeOutcome::Failed => {
-            (None, stat.failure.as_ref().map(|error| error.to_string()))
+    let detail = match stat.outcome {
+        TableOptimizeOutcome::Deferred(reason) => Some(reason.to_string()),
+        TableOptimizeOutcome::Failed => stat.failure.as_ref().map(|error| error.to_string()),
+        // The committed links are in the publication; the index link that
+        // failed after them is not, and the reason says so (`index_failed`).
+        TableOptimizeOutcome::Optimized => {
+            stat.index_failure.as_ref().map(|error| error.to_string())
         }
-        _ => (None, None),
+        _ => None,
     };
     TableOutcome {
         type_key: stat.type_key.clone(),
         outcome: stat.outcome.as_str().to_string(),
-        reason: reason.map(str::to_string),
+        reason: stat.reason().map(str::to_string),
         detail: detail.map(omnigraph_cluster::truncate_detail),
         fragments_removed: stat.fragments_removed as u64,
         fragments_added: stat.fragments_added as u64,
@@ -1228,7 +1278,7 @@ fn terminal_from_report(
     operation.published_commit = report.graph_commit_id.clone();
     operation.timings.gate_hold_ms = Some(report.gate_hold.as_millis() as u64);
     if let Some(outcome) = operation.optimize_outcome_mut() {
-        outcome.set_tables(report.tables.iter().map(table_outcome).collect());
+        outcome.set_datasets(report.datasets.iter().map(table_outcome).collect());
         outcome.resume_at = report.resume_at.clone();
         outcome.configuration_clear = Some(tail(
             report.configuration_clear.as_str(),
@@ -1253,15 +1303,8 @@ fn terminal_from_report(
             operation.state = OperationState::Cancelled;
             operation.reason = Some(cancel_reason.unwrap_or_else(|| "cancelled".to_string()));
         }
-        RunCancellation::ArrivedLate => {
-            operation.state = OperationState::Succeeded;
-            operation.reason = Some(format!(
-                "a cancellation arrived after the publication started{}",
-                cancel_reason
-                    .map(|reason| format!(": {reason}"))
-                    .unwrap_or_default()
-            ));
-        }
+        // A cancellation that came too late leaves the run `succeeded`; the
+        // request, when a caller made one, is on the record.
         _ => operation.state = OperationState::Succeeded,
     }
     operation
@@ -1287,7 +1330,7 @@ async fn unlocked_answer(
     owner: &ClusterAdmission,
     graph: &str,
     operation_id: &str,
-) -> Option<Operation> {
+) -> Result<Option<Operation>, ApiError> {
     let owes_an_ending = state
         .recorded
         .pending
@@ -1295,13 +1338,15 @@ async fn unlocked_answer(
         .unwrap_or_else(PoisonError::into_inner)
         .contains_key(operation_id);
     if owes_an_ending {
-        return None;
+        return Ok(None);
     }
-    let Ok(Some((record, _))) = owner.peek_operations().await else {
-        return None;
+    let Some(record) = peek_record(state, owner).await? else {
+        return Ok(None);
     };
-    let found = record.find(graph, operation_id)?;
-    answers_without_the_gate(found, &state.recorded.live_ids(), false).then(|| found.clone())
+    Ok(record
+        .find(graph, operation_id)
+        .filter(|found| answers_without_the_gate(found, &state.recorded.live_ids(), false))
+        .cloned())
 }
 
 /// Find the record under the gate and authorize the actor for its kind's
@@ -1317,32 +1362,56 @@ async fn find_authorized(
     let owner = admission(state)?;
     let graph = handle.key.graph_id.to_string();
     if cancel_by.is_none()
-        && let Some(found) = unlocked_answer(state, &owner, &graph, operation_id).await
+        && let Some(found) = unlocked_answer(state, &owner, &graph, operation_id).await?
     {
         authorize(handle, actor, found.kind())?;
         return Ok(Some(found));
     }
-    let walks = walk_unresolved(state, &owner).await;
+    let walks = walk_unresolved(state, &owner).await?;
     let lock = owner.lock_operations().await;
     let updated = update(state, &owner, &lock, &walks, |record| {
         (false, record.find(&graph, operation_id).cloned())
     })
     .await?;
-    let operation = updated.value;
+    let mut operation = updated.value;
     let kind = operation
         .as_ref()
         .map_or(OperationKind::Optimize, Operation::kind);
     authorize(handle, actor, kind)?;
-    if let (Some(actor), Some(op)) = (cancel_by, &operation)
-        && !op.state.is_terminal()
-        && op.state != OperationState::Publishing
+    if let Some(actor) = cancel_by
+        && operation.is_some()
     {
-        state.recorded.cancel_under(
-            &lock,
-            Some(&op.operation_id),
-            None,
-            &format!("cancelled by {actor}"),
-        );
+        // The answer and the record are one transition under the gate the run
+        // also takes for its terminal write: the request is on the record
+        // before anything says 202, and the run's ending carries it.
+        let requested = update(state, &owner, &lock, &[], |record| {
+            match record.request_cancellation(&graph, operation_id, actor) {
+                CancellationOutcome::Requested { operation, first } => (first, Ok(Some(*operation))),
+                CancellationOutcome::Ended(operation) => (false, Ok(Some(*operation))),
+                CancellationOutcome::Unknown => (false, Ok(None)),
+                CancellationOutcome::ActorTooLong => (false, Err(())),
+            }
+        })
+        .await?
+        .value
+        .map_err(|()| {
+            ApiError::bad_request(format!(
+                "[cancellation_actor_too_long] the actor id is longer than {} bytes, so a cancellation request cannot record it; nothing changed",
+                omnigraph_cluster::MAX_CANCELLATION_ACTOR_BYTES
+            ))
+        })?;
+        if let Some(op) = &requested
+            && !op.state.is_terminal()
+            && op.state != OperationState::Publishing
+        {
+            state.recorded.cancel_under(
+                &lock,
+                Some(&op.operation_id),
+                None,
+                "cancelled by a caller",
+            );
+        }
+        operation = requested;
     }
     Ok(operation)
 }
@@ -1378,7 +1447,8 @@ pub(crate) async fn get_operation(
     params(("operation_id" = String, Path, description = "The id the caller submitted")),
     responses(
         (status = 200, description = "The operation is terminal, unchanged; or `lookup: unknown`", body = OperationOutput),
-        (status = 202, description = "Cancellation requested; a `publishing` operation is unchanged", body = OperationOutput),
+        (status = 202, description = "The operation had not ended and its record holds the first accepted caller request as `cancellation_request`, which stays through every ending; the state keeps its usual meaning (`cancelled` means the run stopped). A cancel while the record shows `publishing` is recorded without signalling the live run", body = OperationOutput),
+        (status = 400, description = "The actor id is longer than 256 bytes (`[cancellation_actor_too_long]`); nothing changed", body = crate::api::ErrorOutput),
         (status = 403, body = crate::api::ErrorOutput),
         (status = 409, description = "Conflict (code `conflict`): a record from another ledger at this root, the record changed during resolution, or a state file or operation record whose stored text is corrupt (`[invalid_state_json]`, `[operation_record_invalid]`; bytes that are not text answer 500)", body = crate::api::ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), including a storage read of the cluster state, its lock or the operation record that fails the same way on every read (nothing changed), or a resolution write with no definite answer (code `outcome_unknown`); look the operation up by its id", body = crate::api::ErrorOutput),
@@ -1463,7 +1533,7 @@ mod tests {
             "g",
             "domain",
             OperationRequest::Optimize(omnigraph_cluster::OptimizeOptions {
-                tables: None,
+                datasets: None,
                 max_gate_hold_ms: None,
             }),
             "operator",
@@ -1494,6 +1564,117 @@ mod tests {
             assert!(answers_without_the_gate(&op, &[], false));
             assert!(!answers_without_the_gate(&op, &[], true));
         }
+    }
+
+    #[test]
+    fn a_filtered_retry_returns_the_stored_dataset_record() {
+        use serde_json::json;
+
+        let id = "000000YGJ00000000000000001";
+        // Pin a stored operation independently of the encoder used by admission.
+        let saved = json!({
+            "version": 1, "ledger_id": "01JBQZ0000000000000000ABCD",
+            "terminal": [{
+                "operation_id": id, "graph": "g", "schema_identity_domain": "domain-a",
+                "settlement_branch": "main", "principal": "p",
+                "request": {"kind": "optimize", "datasets": ["node:Person"]},
+                "request_digest": "sha256:2d8f01f95c7efe313e8cec982bc5563d70f6c5cba0a2e6e13f1b7d355e1fa8ba",
+                "accepted_at": "2026-11-18T07:00:00Z", "state": "succeeded", "timings": {},
+                "outcome": {
+                    "kind": "optimize", "datasets": [{
+                        "type_key": "node:Person", "outcome": "unchanged",
+                        "fragments_removed": 0, "fragments_added": 0, "duration_ms": 0
+                    }]
+                }
+            }]
+        });
+        let mut record: OperationRecord = serde_json::from_value(saved.clone()).unwrap();
+        record.validate().unwrap();
+        let input: StartOptimizeRequest = serde_json::from_value(json!({
+            "operation_id": id, "datasets": ["node:Person"]
+        }))
+        .unwrap();
+        let retry = Operation::accepted(id, "g", "domain-a", input.request(), "p", None);
+        let Admitted::Existing(existing) = record.admit(retry, now_ms()).unwrap() else {
+            panic!("a retry must return the retained operation");
+        };
+        assert_eq!(serde_json::to_value(record).unwrap(), saved);
+        let response = serde_json::to_value(OperationOutput {
+            lookup: OperationLookup::Found,
+            operation: Some(*existing),
+            in_progress: false,
+        })
+        .unwrap();
+        assert_eq!(response["operation"], saved["terminal"][0]);
+    }
+
+    /// A report from a tiny graph, for the fields a record is built from: the
+    /// engine's report types are `non_exhaustive`.
+    async fn report_with_one_table() -> (tempfile::TempDir, OptimizeReport) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = omnigraph::db::Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Person {\n    slug: String @key\n}\n",
+        )
+        .await
+        .unwrap();
+        let report = db
+            .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(report.datasets.len(), 1);
+        (dir, report)
+    }
+
+    fn accepted() -> Operation {
+        Operation::accepted(
+            "01JBQZ00000000000000000001",
+            "g",
+            "d",
+            OperationRequest::Optimize(OptimizeOptions {
+                datasets: None,
+                max_gate_hold_ms: None,
+            }),
+            "p",
+            None,
+        )
+    }
+
+    /// A cancellation that arrived after the run's last cancellation point
+    /// leaves the run `succeeded` with no reason of its own: whether a caller
+    /// asked is the record's `cancellation_request`, never prose.
+    #[tokio::test]
+    async fn a_late_cancellation_leaves_the_run_succeeded_without_a_reason() {
+        let (_dir, mut report) = report_with_one_table().await;
+        report.cancellation = RunCancellation::ArrivedLate;
+        for commit in [None, Some("hb1.child".to_string())] {
+            report.graph_commit_id = commit.clone();
+            let ended = terminal_from_report(accepted(), &report, Some("shutdown".to_string()));
+            assert_eq!(ended.state, OperationState::Succeeded);
+            assert_eq!(ended.published_commit, commit);
+            assert_eq!(ended.reason, None);
+        }
+    }
+
+    /// An optimized table whose index link failed after its rewrite keeps its
+    /// outcome and carries the failure as the reason `index_failed`, with the
+    /// error as its detail; a clean optimized table has neither.
+    #[tokio::test]
+    async fn an_optimized_table_records_the_index_failure_after_its_rewrite() {
+        let (_dir, mut report) = report_with_one_table().await;
+        let mut stat = report.datasets.pop().unwrap();
+        stat.outcome = TableOptimizeOutcome::Optimized;
+        let clean = table_outcome(&stat);
+        assert_eq!((clean.reason, clean.detail), (None, None));
+
+        stat.index_failure = Some(Arc::new(omnigraph::error::OmniError::manifest(
+            "index build lost",
+        )));
+        let recorded = table_outcome(&stat);
+        assert_eq!(recorded.outcome, "optimized");
+        assert_eq!(recorded.reason.as_deref(), Some("index_failed"));
+        let detail = recorded.detail.expect("the failure is recorded");
+        assert!(detail.contains("index build lost"), "{detail}");
     }
 
     #[test]

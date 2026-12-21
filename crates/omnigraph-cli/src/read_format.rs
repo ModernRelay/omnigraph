@@ -1,8 +1,17 @@
+use std::collections::HashSet;
+use std::io::{BufWriter, Write};
+
 use clap::ValueEnum;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use color_eyre::eyre::Result;
+use omnigraph_api_types::ErrorCode;
+use omnigraph_compiler::error::CompilerError;
+use omnigraph_compiler::result::QueryResult;
 use omnigraph_server::api::ReadOutput;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
+
+use crate::helpers::CodedRefusal;
 
 /// Output rendering format for read-shaped commands (`read`/`query`/`alias`).
 /// A CLI presentation concern — lives here, not in the server.
@@ -17,8 +26,51 @@ pub enum ReadOutputFormat {
     Json,
     /// Same document as json, in TOON (specification 4.4).
     Toon,
-    /// The result as an Arrow IPC stream on stdout.
+    /// The result's columns and rows as an Arrow IPC stream on stdout. Direct
+    /// targets only; refused when stdout is a terminal.
     Arrow,
+}
+
+/// `--format` for a read whose answer is always a server's JSON (an alias
+/// invokes a stored query by name): every format but `arrow`.
+pub(crate) fn rendered_format_parser() -> impl TypedValueParser<Value = ReadOutputFormat> {
+    PossibleValuesParser::new(
+        ReadOutputFormat::value_variants()
+            .iter()
+            .filter(|format| **format != ReadOutputFormat::Arrow)
+            .filter_map(ValueEnum::to_possible_value),
+    )
+    .try_map(|name| ReadOutputFormat::from_str(&name, false))
+}
+
+/// The refusal of `--format arrow` for an answer that is rendered JSON and
+/// has no result batches: a control statement's (`branch list`, `show`), or
+/// one a server sent. `answer` names it.
+pub(crate) fn arrow_has_no_batches(answer: &str) -> color_eyre::Report {
+    CodedRefusal::report(
+        ErrorCode::BadRequest,
+        format!(
+            "`--format arrow` writes a query's result batches, and {answer} has none; use `--format json` or `--format jsonl`"
+        ),
+    )
+}
+
+/// Write the engine's result batches to `writer` as one Arrow IPC stream:
+/// the result's schema, its rows, and the end-of-stream marker. Nothing else
+/// travels with them: the read's target, graph commit and ranking stay in
+/// the JSON document. Every refusal precedes this call, so stdout never holds
+/// part of a stream a refusal cut short; a failed write fails delivery, as
+/// any format's does.
+pub(crate) fn write_arrow_stream(result: &QueryResult, writer: &mut dyn Write) -> Result<()> {
+    let mut writer = BufWriter::new(writer);
+    result
+        .write_arrow_ipc(&mut writer)
+        .map_err(|error| match error {
+            CompilerError::Io(error) => color_eyre::Report::from(error),
+            error => error.into(),
+        })?;
+    writer.flush()?;
+    Ok(())
 }
 
 /// How an over-wide table cell is laid out when rendering `--format table`.
@@ -40,23 +92,46 @@ pub fn render_read(
     format: ReadOutputFormat,
     options: &ReadRenderOptions,
 ) -> Result<String> {
+    let document = serde_json::to_value(output)?;
+    let rows = checked_rows(output, &document["rows"])?;
     match format {
-        ReadOutputFormat::Json => Ok(serde_json::to_string_pretty(output)?),
-        ReadOutputFormat::Toon => {
-            let value = serde_json::to_value(output)?;
-            Ok(crate::toon::encode(&value))
+        ReadOutputFormat::Json => {
+            // Keep Arrow's original number spellings and compact row encoding.
+            drop(document);
+            Ok(serde_json::to_string_pretty(output)?)
         }
-        ReadOutputFormat::Jsonl => render_jsonl(output),
-        ReadOutputFormat::Csv => render_csv(output),
-        ReadOutputFormat::Kv => Ok(render_kv(output)? + &page_footer(output)),
-        ReadOutputFormat::Table => Ok(render_table(output, options)? + &page_footer(output)),
-        ReadOutputFormat::Arrow => color_eyre::eyre::bail!(
-            "`--format arrow` writes an Arrow IPC byte stream to stdout and has no text rendering"
-        ),
+        ReadOutputFormat::Toon => Ok(crate::toon::encode(&document)),
+        ReadOutputFormat::Jsonl => render_jsonl(output, rows),
+        ReadOutputFormat::Csv => Ok(render_csv(&output.columns, rows)),
+        ReadOutputFormat::Kv => Ok(render_kv(output, rows) + &page_footer(output)),
+        ReadOutputFormat::Table => Ok(render_table(output, rows, options) + &page_footer(output)),
+        // Arrow output writes the engine's batches (`write_arrow_stream`);
+        // a rendered answer reaches here only without any.
+        ReadOutputFormat::Arrow => Err(arrow_has_no_batches("this answer")),
     }
 }
 
-fn render_jsonl(output: &ReadOutput) -> Result<String> {
+fn checked_rows<'a>(output: &ReadOutput, rows: &'a Value) -> Result<&'a [Value]> {
+    let Some(rows) = rows.as_array() else {
+        color_eyre::eyre::bail!("read result rows must be an array");
+    };
+    if rows.len() != output.row_count {
+        color_eyre::eyre::bail!("read result does not match its row count");
+    }
+    // Arrow omits null cells, so each row may contain a subset of the projection.
+    let columns = output.columns.iter().collect::<HashSet<_>>();
+    for row in rows {
+        let Some(fields) = row.as_object() else {
+            color_eyre::eyre::bail!("read result rows must be objects");
+        };
+        if columns.is_empty() || fields.keys().any(|key| !columns.contains(key)) {
+            color_eyre::eyre::bail!("read result does not match its projection");
+        }
+    }
+    Ok(rows)
+}
+
+fn render_jsonl(output: &ReadOutput, rows: &[Value]) -> Result<String> {
     let mut lines = Vec::new();
     let mut metadata = serde_json::json!({
         "kind": "metadata",
@@ -69,15 +144,13 @@ fn render_jsonl(output: &ReadOutput) -> Result<String> {
         metadata["ranking"] = serde_json::to_value(ranking)?;
     }
     lines.push(serde_json::to_string(&metadata)?);
-    for row in rows(output)? {
-        lines.push(serde_json::to_string(&row)?);
+    for row in rows {
+        lines.push(serde_json::to_string(row)?);
     }
     Ok(lines.join("\n"))
 }
 
-fn render_csv(output: &ReadOutput) -> Result<String> {
-    let rows = rows(output)?;
-    let columns = columns(output, &rows);
+fn render_csv(columns: &[String], rows: &[Value]) -> String {
     let mut lines = Vec::new();
     lines.push(
         columns
@@ -90,29 +163,28 @@ fn render_csv(output: &ReadOutput) -> Result<String> {
         lines.push(
             columns
                 .iter()
-                .map(|column| csv_escape(&stringify_value(row.get(column).unwrap_or(&Value::Null))))
+                .map(|column| csv_cell(row.get(column)))
                 .collect::<Vec<_>>()
                 .join(","),
         );
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
-fn render_kv(output: &ReadOutput) -> Result<String> {
+fn render_kv(output: &ReadOutput, rows: &[Value]) -> String {
     let mut lines = vec![header_line(output)];
-    let rows = rows(output)?;
     if rows.is_empty() {
         lines.push("(no rows)".to_string());
-        return Ok(lines.join("\n"));
+        return lines.join("\n");
     }
 
-    let columns = columns(output, &rows);
+    let columns = &output.columns;
     for (idx, row) in rows.iter().enumerate() {
         if idx > 0 {
             lines.push(String::new());
         }
         lines.push(format!("row {}", idx + 1));
-        for column in &columns {
+        for column in columns {
             lines.push(format!(
                 "{}: {}",
                 column,
@@ -120,24 +192,23 @@ fn render_kv(output: &ReadOutput) -> Result<String> {
             ));
         }
     }
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
-fn render_table(output: &ReadOutput, options: &ReadRenderOptions) -> Result<String> {
+fn render_table(output: &ReadOutput, rows: &[Value], options: &ReadRenderOptions) -> String {
     let mut lines = vec![header_line(output)];
-    let rows = rows(output)?;
-    let columns = columns(output, &rows);
+    let columns = &output.columns;
 
     if columns.is_empty() {
         lines.push("(no rows)".to_string());
-        return Ok(lines.join("\n"));
+        return lines.join("\n");
     }
 
     let widths = columns
         .iter()
         .map(|column| {
             let mut width = column.chars().count();
-            for row in &rows {
+            for row in rows {
                 let rendered =
                     normalize_cell(&stringify_value(row.get(column).unwrap_or(&Value::Null)));
                 let longest = rendered
@@ -151,7 +222,7 @@ fn render_table(output: &ReadOutput, options: &ReadRenderOptions) -> Result<Stri
         })
         .collect::<Vec<_>>();
 
-    lines.push(render_table_line(&columns, &widths));
+    lines.push(render_table_line(columns, &widths));
     lines.push(
         widths
             .iter()
@@ -186,7 +257,7 @@ fn render_table(output: &ReadOutput, options: &ReadRenderOptions) -> Result<Stri
         }
     }
 
-    Ok(lines.join("\n"))
+    lines.join("\n")
 }
 
 fn render_table_line(columns: &[String], widths: &[usize]) -> String {
@@ -240,37 +311,6 @@ fn page_footer(output: &ReadOutput) -> String {
         .unwrap_or_default()
 }
 
-fn rows(output: &ReadOutput) -> Result<Vec<Map<String, Value>>> {
-    let parsed: Value = serde_json::from_str(output.rows.get())?;
-    Ok(parsed
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|row| match row {
-            Value::Object(map) => map.clone(),
-            other => {
-                let mut map = Map::new();
-                map.insert("value".to_string(), other.clone());
-                map
-            }
-        })
-        .collect())
-}
-
-fn columns(output: &ReadOutput, rows: &[Map<String, Value>]) -> Vec<String> {
-    if !output.columns.is_empty() {
-        return output.columns.clone();
-    }
-
-    let mut columns = rows
-        .iter()
-        .flat_map(|row| row.keys().cloned())
-        .collect::<Vec<_>>();
-    columns.sort();
-    columns.dedup();
-    columns
-}
-
 fn stringify_value(value: &Value) -> String {
     match value {
         Value::Null => "null".to_string(),
@@ -322,6 +362,16 @@ fn pad_to_width(value: &str, width: usize) -> String {
         value.to_string()
     } else {
         format!("{}{}", value, " ".repeat(width - value_width))
+    }
+}
+
+/// One CSV field. A null (a JSON row omits its key) is an empty unquoted
+/// field, the spelling `load csv` reads as null, while an empty string is
+/// `""`; so the string `null` stays a string.
+fn csv_cell(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(value) => csv_escape(&stringify_value(value)),
     }
 }
 
@@ -509,9 +559,54 @@ rows[2]:
     }
 
     #[test]
-    fn render_falls_back_to_discovered_columns_for_legacy_payloads() {
+    fn read_rows_require_the_reported_count_and_projection() {
+        let options = ReadRenderOptions {
+            max_column_width: 80,
+            cell_layout: TableCellLayout::Truncate,
+        };
+        for &format in ReadOutputFormat::value_variants() {
+            if format == ReadOutputFormat::Arrow {
+                continue;
+            }
+            let mut output = sample_output();
+            for (count, rows, valid) in [
+                (1, r#"[{"other":"lost"}]"#, false),
+                (2, r#"[{},{"name":"Ada","other":42}]"#, false),
+                (2, r#"[{"name":"Ada"}]"#, false),
+                (1, "[42]", false),
+                (0, "{}", false),
+                (0, "[]", true),
+                (1, r#"[{"name":{"nested":42}}]"#, true),
+                (1, "[{}]", true),
+            ] {
+                output.row_count = count;
+                output.rows = serde_json::value::RawValue::from_string(rows.into()).unwrap();
+                assert_eq!(
+                    render_read(&output, format, &options).is_ok(),
+                    valid,
+                    "{format:?} count={count} rows={rows}"
+                );
+            }
+            output.columns.clear();
+            assert!(
+                render_read(&output, format, &options).is_err(),
+                "{format:?}"
+            );
+        }
+    }
+
+    /// A null cell (its key omitted from the JSON row) and the stored string
+    /// "null" must not be written as the same CSV field, or a reader cannot
+    /// tell them apart.
+    #[test]
+    fn csv_keeps_a_null_cell_distinct_from_the_string_null() {
         let mut output = sample_output();
-        output.columns.clear();
+        output.columns = vec!["slug".to_string(), "s".to_string()];
+        output.row_count = 3;
+        output.rows = serde_json::value::RawValue::from_string(
+            r#"[{"slug":"empty","s":""},{"slug":"nul"},{"slug":"word","s":"null"}]"#.to_string(),
+        )
+        .unwrap();
 
         let rendered = render_read(
             &output,
@@ -522,8 +617,20 @@ rows[2]:
             },
         )
         .unwrap();
+        let cells: Vec<&str> = rendered
+            .lines()
+            .skip(1)
+            .map(|line| line.split_once(',').unwrap().1)
+            .collect();
 
-        assert!(rendered.lines().next().unwrap().contains("age,name"));
+        assert_eq!(cells.len(), 3, "{rendered}");
+        assert_ne!(cells[0], cells[1], "empty string and null: {rendered}");
+        assert_ne!(
+            cells[1], cells[2],
+            "null and the string \"null\": {rendered}"
+        );
+        // The spelling `load csv` reads back: an empty field is null.
+        assert_eq!(rendered, "slug,s\nempty,\"\"\nnul,\nword,null");
     }
 
     #[test]

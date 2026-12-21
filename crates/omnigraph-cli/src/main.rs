@@ -12,7 +12,8 @@ fn main() -> Result<std::process::ExitCode> {
         .display_env_section(false)
         .display_location_section(false)
         .install()?;
-    let code = match runtime.block_on(omnigraph_cli::app::run_from(std::env::args_os())) {
+    let args: Vec<_> = std::env::args_os().collect();
+    let code = match runtime.block_on(omnigraph_cli::app::run_from(args.clone())) {
         Ok(completion) => completion.code(),
         Err(error) => {
             // Reported as returning it from `main` would, but with the exit
@@ -21,6 +22,11 @@ fn main() -> Result<std::process::ExitCode> {
             omnigraph_cli::app::exit_code(&error)
         }
     };
+    // After every report of the failure, whichever path wrote it. A closed
+    // stderr loses the hint, never the exit.
+    if code != 0 && omnigraph_cli::app::hints_skill(&args) {
+        let _ = writeln!(std::io::stderr(), "{}", omnigraph_cli::app::SKILL_HINT);
+    }
     finish_runtime(runtime, code);
     Ok(std::process::ExitCode::from(code as u8))
 }

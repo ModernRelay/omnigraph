@@ -15,6 +15,9 @@ pub mod changes;
 #[cfg(test)]
 mod core_tests;
 pub mod db;
+#[cfg(test)]
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
 #[cfg(not(feature = "dst"))]
@@ -27,6 +30,10 @@ pub(crate) use omnigraph_core::dst_gate;
 pub use omnigraph_core::dst_ids;
 #[cfg(not(feature = "dst"))]
 pub(crate) use omnigraph_core::dst_ids;
+/// The full-text analyzer generation this engine certifies indexes with: a
+/// term of the storage format a frozen benchmark fixture is keyed by (ADR
+/// 0039 §Fixture), beside the internal schema version it writes.
+pub use omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION;
 pub mod embedding;
 pub(crate) mod engine;
 pub mod error;
@@ -40,6 +47,8 @@ pub(crate) use omnigraph_core::lance_commit;
 pub(crate) use omnigraph_core::{dataset_index, staging};
 pub mod loader;
 pub(crate) mod ordered_cursor;
+#[cfg(feature = "dst")]
+pub mod publisher_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;
@@ -57,7 +66,7 @@ pub use blob::{
 pub use changes::EntityKind;
 pub use omnigraph_compiler::settings;
 pub use session::Session;
-pub use table_store::IndexCoverage;
+pub use table_store::{ExternalSourceProbe, IndexCoverage};
 
 /// Result of one mutation together with the exact commit published by it.
 /// `commit` is absent when the mutation changed no entities and published nothing.

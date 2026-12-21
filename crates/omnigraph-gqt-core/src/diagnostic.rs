@@ -140,11 +140,11 @@ impl CaseErrorCode {
                 "the runner section is YAML with `timeout_ms` in 1..=600000 and 1 to 16 distinct `environments`, each a known `target` with its `storage` and, under DST, 1 to 64 distinct `seeds`"
             }
             CaseErrorCode::SectionOrder => {
-                "`--- runner` leads the file; `--- schema` then `--- seed` follow it together, once each; no later section repeats them; a `--- seam` is followed by the step it arms"
+                "`--- runner` leads the file; `--- bench` follows it directly, in a case with one `--- concurrent measured` block and in no other; `--- schema` then `--- seed` follow together, once each, and `--- branches` only after them; no later section repeats them; a `--- seam` is followed by the step it arms"
             }
             CaseErrorCode::UnknownSection => "a section header names a known section kind",
             CaseErrorCode::BodyShape => {
-                "a section's body has the shape its kind takes: a header-only section carries none, a seed or expect body carries no `#` lines, `--- csv <name>` names one bare file, a generator recipe is YAML within its limits"
+                "a section's body has the shape its kind takes: a header-only section carries none, a seed or expect body carries no `#` lines, `--- csv <name>` names one bare file, a generator recipe is YAML within its limits, a bench section is YAML with `duration_seconds` and optionally `warmup_seconds`, `repetitions` and one swept name"
             }
             CaseErrorCode::QueryParse => {
                 "a query, mutate, schema or concurrent-session body parses under its grammar"
@@ -159,10 +159,10 @@ impl CaseErrorCode {
                 "an expect mode is ok, unordered, ordered, error: <needle>, affected: nodes=<N> edges=<M> or outcome: <word>"
             }
             CaseErrorCode::ExpectModeForStep => {
-                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape`, `plan` and `same as v1` on a read's rows expect"
+                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape` and `plan` on a read's rows expect"
             }
             CaseErrorCode::ExpectWithoutStep => {
-                "every `--- expect` follows the step it completes, and `shape`, `plan` and `same as v1` follow the expect they extend"
+                "every `--- expect` follows the step it completes, and `shape` and `plan` follow the expect they extend"
             }
             CaseErrorCode::MissingExpect => "every step is followed by its `--- expect` section",
             CaseErrorCode::MissingShape => {
@@ -184,7 +184,7 @@ impl CaseErrorCode {
                 "a `${name}` operand, a `snapshot: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
             }
             CaseErrorCode::SubstitutionPlacement => {
-                "`${...}` appears only in a params or expect body and names the enclosing loop's variable or a bound commit"
+                "`${...}` appears only in a params or expect body and names the enclosing loop's variable or a bound commit, or is `${branch}` in a branches recipe; a `${` in the branches header is refused as on any section header; a `# <key>: <value>` header before the first section is outside this rule; the name a `--- bench` section sweeps is replaced by its value before anything is parsed"
             }
             CaseErrorCode::BatchBound => {
                 "a generated load's batch stays within 16 MiB and 4096 rows, with `commits` in 1..=rows and `batch_rows` producing exactly `commits` nonempty batches"

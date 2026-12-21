@@ -10,8 +10,6 @@
 pub const CRASH_WINDOWS: [&str; 53] = [
     "blob_read.post_capture",
     "branch_control.pre_gates",
-    "branch_create.post_native",
-    "branch_delete.post_native",
     "branch_delete.post_table_gates",
     "branch_merge.adopt_after_append_pre_upsert",
     "branch_merge.adopt_after_upsert_pre_delete",
@@ -23,10 +21,7 @@ pub const CRASH_WINDOWS: [&str; 53] = [
     "branch_merge.post_phase_b_pre_manifest_commit",
     "branch_merge.rewrite_after_delete_pre_confirm",
     "branch_merge.rewrite_after_merge_pre_delete",
-    "classify.fresh_read",
     "cleanup.pre_gates",
-    "cleanup.reconcile_fork",
-    "cleanup.resolve_branch_snapshot",
     "cleanup.table_gc",
     "ensure_indices.post_phase_b_pre_manifest_commit",
     "ensure_indices.post_stage_pre_commit_btree",
@@ -61,9 +56,27 @@ pub const CRASH_WINDOWS: [&str; 53] = [
     "cleanup.sweep_pre_manifest_delete",
     "cleanup.sweep_between_manifests",
     "cleanup.sweep_pre_file_delete",
-    "branch_delete.post_archive",
     "cleanup.sweep_pre_dead_manifest_delete",
+    "branch_create.post_ref",
+    "branch_create.post_row",
+    "branch_create.post_tree",
+    "branch_delete.pre_tombstone",
+    "branch_delete.post_tombstone",
+    "branch_delete.post_retired_row",
 ];
+
+/// Keep each probe's seed stable as windows retire. Slots 2, 3, 15,
+/// 17, 18 and 51 belong to removed branch windows.
+pub fn census_seed_offset(index: usize) -> u64 {
+    let offset = match index {
+        0..2 => 0,
+        2..13 => 2,
+        13 => 3,
+        14..46 => 5,
+        _ => 6,
+    };
+    index as u64 + offset
+}
 
 #[cfg(test)]
 mod tests {

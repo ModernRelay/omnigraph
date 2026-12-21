@@ -1,6 +1,6 @@
 //! Unpublished graph commits: one write's complete result, readable by its
 //! graph commit id and invisible to every branch read, published or dropped
-//! later (RFC "Unpublished graph commits").
+//! later (ADR "Unpublished graph commits").
 //!
 //! The proposal is a detached version `D` of the target branch's `__manifest`
 //! holding the candidate rows: the result `table` rows, a head row whose id is
@@ -24,7 +24,7 @@ pub use omnigraph_core::branch_names::{
 use crate::commit_graph::{CommitGraph, GraphCommit, HistoryCache};
 use crate::error::{OmniError, Result};
 use crate::history::HistoryRecord;
-use crate::migrations::{read_stamp, require_unpublished_commits};
+use crate::migrations::guard_stamp;
 use crate::publisher::{
     CandidateOutcome, GraphHeadExpectation, LineageIntent, PublishPrecondition,
 };
@@ -42,10 +42,25 @@ use crate::{
 };
 
 /// The transaction property of a candidate `__manifest` version.
-pub const UNPUBLISHED_COMMIT_PROPERTY: &str = "omnigraph.unpublished_graph_commit";
+pub const UNPUBLISHED_COMMIT_PROPERTY: &str = omnigraph_formats::catalog::CANDIDATE_PROPERTY;
 
 /// The layout version of [`UnpublishedCommitProperty`]; any other is refused.
-pub const UNPUBLISHED_PROPERTY_VERSION: u32 = 1;
+pub const UNPUBLISHED_PROPERTY_VERSION: u32 = omnigraph_formats::catalog::candidate_property::V1;
+
+pub(crate) fn candidate_version(value: &str) -> Result<u32> {
+    #[derive(serde::Deserialize)]
+    struct CandidateVersion {
+        version: Option<u32>,
+    }
+    let probe: CandidateVersion = serde_json::from_str(value).map_err(|error| {
+        OmniError::manifest_internal(format!("the candidate property does not decode: {error}"))
+    })?;
+    probe.version.ok_or_else(|| {
+        OmniError::manifest_internal(
+            "candidate property version (absent) is neither a proposal nor an unattached branch",
+        )
+    })
+}
 
 pub fn unpublished_tag_name(graph_commit_id: &str) -> String {
     format!("{UNPUBLISHED_TAG_PREFIX}{graph_commit_id}")
@@ -92,7 +107,7 @@ impl ExpectedTableVersionRecord {
 #[serde(deny_unknown_fields)]
 pub struct UnpublishedMergeInputs {
     pub source_branch: String,
-    /// The source's native ref at capture, `None` for main.
+    /// The native ref that published the source head, `None` for main.
     pub source_native: Option<String>,
     /// The source `__manifest` version the held records are read from.
     pub source_manifest_version: u64,
@@ -118,7 +133,6 @@ pub struct UnpublishedCommitProperty {
     /// The captured authority held no exact head: the target had not written
     /// since its creation, so `parent_commit_id` is the head it inherited and
     /// its publication expects an absent head.
-    #[serde(default)]
     pub inherited_head: bool,
     pub captured_manifest_version: u64,
     pub actor_id: Option<String>,
@@ -169,6 +183,9 @@ impl UnpublishedCommitProperty {
     }
 
     pub(crate) fn encode(&self) -> Result<HashMap<String, String>> {
+        omnigraph_formats::catalog::candidate_property::FORMAT
+            .select(omnigraph_formats::Purpose("proposal"), self.version)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
         let value = serde_json::to_string(self).map_err(|error| {
             OmniError::manifest_internal(format!(
                 "failed to encode the unpublished commit property: {error}"
@@ -194,18 +211,16 @@ impl UnpublishedCommitProperty {
     /// The version 1 layout of one property value; a version 2 value is
     /// refused here and read through [`crate::unattached::CandidateProperty`].
     pub(crate) fn decode_value(value: &str) -> Result<Self> {
-        let property: Self = serde_json::from_str(value).map_err(|error| {
+        let version = candidate_version(value)?;
+        omnigraph_formats::catalog::candidate_property::FORMAT.admit(omnigraph_formats::Purpose("proposal"), version)
+            .map_err(|error| OmniError::manifest_internal(format!(
+                "the unpublished commit property does not decode: unpublished commit property version {version} is not the {UNPUBLISHED_PROPERTY_VERSION} this binary reads: {error}; use a compatible build"
+            )))?;
+        serde_json::from_str(value).map_err(|error| {
             OmniError::manifest_internal(format!(
                 "the unpublished commit property does not decode: {error}"
             ))
-        })?;
-        if property.version != UNPUBLISHED_PROPERTY_VERSION {
-            return Err(OmniError::manifest_internal(format!(
-                "unpublished commit property version {} is not the {} this binary reads",
-                property.version, UNPUBLISHED_PROPERTY_VERSION
-            )));
-        }
-        Ok(property)
+        })
     }
 
     pub fn tag_name(&self) -> String {
@@ -515,8 +530,17 @@ pub(crate) async fn resolve_recorded_target(
     match (graph_branch, native_branch) {
         (None, None) => Ok(Some(main.clone())),
         (Some(logical), Some(native)) => {
-            match crate::branch_control::resolve_live_native_branch(main, logical).await? {
-                Some(live) if live == native => match main.checkout_branch(native).await {
+            let live = crate::BranchRows::decode(main.manifest())?
+                .by_logical(logical)
+                .map(|row| row.native.clone());
+            match live {
+                Some(live) if live == native => match crate::layout::checkout_manifest_branch(
+                    main,
+                    native,
+                    crate::instrumentation::VersionResolution::Latest,
+                )
+                .await
+                {
                     Ok(dataset) => Ok(Some(dataset)),
                     Err(lance::Error::RefNotFound { .. }) => Ok(None),
                     Err(error) => Err(OmniError::storage(error)),
@@ -648,10 +672,7 @@ impl ManifestCoordinator {
             .checkout_version(Ref::Version(tag.branch.clone(), Some(tag.version)))
             .await
             .map_err(OmniError::storage)?;
-        let stamp = read_stamp(&detached).ok_or_else(|| {
-            OmniError::manifest_internal(format!("the version tag '{name}' names carries no stamp"))
-        })?;
-        require_unpublished_commits(stamp)?;
+        guard_stamp(&detached)?;
         let transaction = detached
             .read_transaction()
             .await

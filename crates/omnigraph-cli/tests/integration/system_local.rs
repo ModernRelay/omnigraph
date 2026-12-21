@@ -1,3 +1,6 @@
+mod graph_census;
+
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::env;
 use std::fs;
 
@@ -293,7 +296,10 @@ fn local_cli_end_to_end_init_load_read_change_read_flow() {
 
 #[test]
 fn local_cli_end_to_end_branch_change_merge_flow() {
-    let graph = SystemGraph::loaded();
+    let graph = SystemGraph::initialized();
+    graph_census::check(graph.path(), "init");
+    load_fixture(graph.path());
+    graph_census::check(graph.path(), "load");
     let mutation_file = insert_person_query(&graph, "system-local-change.gq");
 
     output_success(
@@ -306,6 +312,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("main")
             .arg("feature"),
     );
+    graph_census::check(graph.path(), "branch create");
 
     let change_payload = parse_stdout_json(&output_success(
         cli()
@@ -320,6 +327,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg(r#"{"name":"Zoe","age":33}"#)
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "mutate");
     assert_eq!(change_payload["branch"], "feature");
     assert_eq!(change_payload["affected_nodes"], 1);
     assert!(change_payload["commit"]["graph_commit_id"].is_string());
@@ -350,6 +358,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("feature")
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "branch merge");
     assert_eq!(merge_payload["target"], "main");
 
     let main_read = parse_stdout_json(&output_success(
@@ -394,7 +403,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&ingest_data)
             .arg("--branch")
@@ -411,7 +420,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
     assert_eq!(ingest_payload["branch_created"], true);
     assert!(ingest_payload["commit"]["graph_commit_id"].is_string());
     assert!(ingest_payload["commit"]["graph_manifest_version"].is_number());
-    assert_eq!(ingest_payload["mode"], "merge");
+    assert_eq!(ingest_payload["mode"], "replace");
     assert_eq!(ingest_payload["nodes"][0]["name"], "Person");
     assert_eq!(ingest_payload["nodes"][0]["entities_loaded"], 2);
     assert_eq!(ingest_payload["total_entities"], 2);
@@ -421,7 +430,7 @@ fn local_cli_ingest_creates_review_branch_and_keeps_it_readable() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&ingest_data)
             .arg("--branch")
@@ -497,7 +506,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -515,7 +524,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&extra)
             .arg("--branch")
@@ -529,7 +538,7 @@ fn local_cli_load_from_forks_branch_and_missing_branch_errors_without_from() {
     assert_eq!(payload["branch"], "feature-load");
     assert_eq!(payload["base_branch"], "main");
     assert_eq!(payload["branch_created"], true);
-    assert_eq!(payload["mode"], "merge");
+    assert_eq!(payload["mode"], "replace");
     assert_eq!(payload["nodes"][0]["name"], "Person");
     assert_eq!(payload["nodes"][0]["entities_loaded"], 1);
     assert_eq!(payload["total_entities"], 1);
@@ -558,18 +567,31 @@ fn local_cli_load_requires_mode_flag() {
         r#"{"type":"Person","data":{"name":"Zoe","age":33}}"#,
     );
 
-    let failure = output_failure(
-        cli()
-            .arg("load")
-            .arg("--data")
-            .arg(&extra)
-            .arg("--target")
-            .arg(graph.path()),
-    );
-    assert!(
-        String::from_utf8_lossy(&failure.stderr).contains("--mode"),
-        "clap should demand the missing --mode flag"
-    );
+    for check in [false, true] {
+        let load = || {
+            let mut command = cli();
+            command
+                .args(["load", "--data"])
+                .arg(&extra)
+                .arg("--target")
+                .arg(graph.path());
+            if check {
+                command.arg("--check");
+            }
+            command
+        };
+        let failure = output_failure(&mut load());
+        assert!(
+            String::from_utf8_lossy(&failure.stderr).contains("--mode"),
+            "clap should demand the missing --mode flag"
+        );
+        let failure = output_failure(load().args(["--mode", "merge"]));
+        let text = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            text.contains("replace") && text.contains("upsert"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1283,10 +1305,37 @@ fn local_cli_optimize_runs_a_recorded_operation() {
     assert_eq!(accepted.status.code(), Some(0), "{accepted:?}");
     assert_eq!(parse_stdout_json(&accepted)["lookup"], "found");
 
+    // An observation takes no request field: the operation ran with what it
+    // was submitted with, so a table list or a gate hold beside `--operation`
+    // is refused instead of ignored. The server keeps the resume position,
+    // so a start position is refused too. Each exits 1: nothing ran.
+    for (extra, message) in [
+        (
+            vec!["--operation", id.as_str(), "--datasets", "node:Person"],
+            "observes an existing operation",
+        ),
+        (
+            vec!["--operation", id.as_str(), "--max-gate-hold", "30s"],
+            "observes an existing operation",
+        ),
+        (
+            vec!["--start-at", "node:Person"],
+            "applies to a direct target only",
+        ),
+    ] {
+        let refused = optimize(&extra);
+        assert_eq!(refused.status.code(), Some(1), "{extra:?}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(message),
+            "{extra:?}: {refused:?}"
+        );
+        assert!(refused.stdout.is_empty(), "{extra:?}: {refused:?}");
+    }
+
     let direct = cli()
         .arg("optimize")
         .arg("--target")
-        .arg(cluster.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(cluster.path(), "knowledge"))
         .arg("--no-wait")
         .output()
         .unwrap();
@@ -1444,7 +1493,7 @@ fn local_cli_direct_store_write_is_unpoliced_regardless_of_actor() {
     assert_eq!(allowed["actor_id"], "act-bruno");
 }
 
-// ─── MR-722 PR A: CLI×writer matrix ───────────────────────────────────────
+// ─── CLI×writer matrix ────────────────────────────────────────────────────
 //
 // The change writer is covered above by `local_cli_change_enforces_engine_layer_policy`.
 // These tests extend the engine-layer-policy assertion to the other 6
@@ -1559,7 +1608,7 @@ fn local_cli_ingest_enforces_engine_layer_policy() {
         .envs(server.credential("bruno-tok"))
         .arg("load")
         .arg("--mode")
-        .arg("merge")
+        .arg("replace")
         .arg("--target")
         .fixture_target(&server.base_url)
         .arg("--graph")
@@ -1587,7 +1636,7 @@ fn local_cli_ingest_enforces_engine_layer_policy() {
             .envs(server.credential("ragnor-tok"))
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .fixture_target(&server.base_url)
             .arg("--graph")
@@ -1847,7 +1896,7 @@ fn local_cli_actor_flag_records_explicit_actor() {
     assert_eq!(result["actor_id"], "act-bruno");
 }
 
-/// Phase 5 (RFC-005): "applied means serving" — converge a cluster with the
+/// "Applied means serving" (ADR 0005): converge a cluster with the
 /// CLI, boot the real omnigraph-server binary with --cluster, and serve the
 /// applied stored query over HTTP with zero omnigraph.yaml involvement.
 #[test]
@@ -1896,7 +1945,7 @@ graphs:
         .arg("--data")
         .arg(&data)
         .arg("--target")
-        .arg(temp.path().join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(temp.path(), "knowledge"))
         .output()
         .unwrap();
     assert!(output.status.success(), "graph load failed");
@@ -1923,7 +1972,7 @@ graphs:
             "{}/graphs/knowledge/queries/find_person",
             server.base_url
         ))
-        .json(&serde_json::json!({"params": {"name": "Ada"}}))
+        .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
         .send()
         .unwrap();
     assert!(response.status().is_success(), "{:?}", response.status());
@@ -1945,10 +1994,8 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
     let applied = cluster_cli(temp.path(), &["apply"]);
     assert_eq!(applied["result"]["converged"], true, "{applied}");
     let state_path = temp.path().join("__cluster/state.json");
-    let bytes = fs::read(&state_path).unwrap();
-    let ledger: Value = serde_json::from_slice(&bytes).unwrap();
+    let mut ledger: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(ledger["state_revision"].as_u64().unwrap() > 0);
-    let state_cas = format!("sha256:{:x}", Sha256::digest(&bytes));
     let storage_root = std::path::PathBuf::from(format!(
         "file://{}",
         fs::canonicalize(temp.path()).unwrap().display()
@@ -1970,6 +2017,23 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
                 ("OMNIGRAPH_REQUIRE_ALL_GRAPHS", "true"),
             ],
         );
+        let lock: Value = serde_json::from_slice(
+            &fs::read(temp.path().join(omnigraph_cluster::CLUSTER_LOCK_FILE)).unwrap(),
+        )
+        .unwrap();
+        let lock_id = lock["lock_id"].as_str().unwrap();
+        let previous = &ledger["admission_stamp"];
+        assert_ne!(previous["lock_id"], lock_id);
+        let generation = previous["generation"].as_u64().unwrap() + 1;
+        ledger["admission_stamp"] =
+            serde_json::json!({"lock_id": lock_id, "generation": generation});
+        let served_bytes = fs::read(&state_path).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&served_bytes).unwrap(),
+            ledger
+        );
+        let state_cas = format!("sha256:{:x}", Sha256::digest(&served_bytes));
+
         let client = graph_http_client();
         let ready: Value = client
             .get(format!("{}/readyz", server.base_url))
@@ -2025,13 +2089,13 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
             .unwrap();
         assert_eq!(absent.status().as_u16(), 404);
         assert!(!temp.path().join("graphs").exists());
-        assert_eq!(fs::read(&state_path).unwrap(), bytes);
+        assert_eq!(fs::read(&state_path).unwrap(), served_bytes);
         drop(server);
         unlock_cluster_fixture(temp.path());
     }
 }
 
-// ---- Comprehensive full-cycle cluster e2e (Phases 1-5 composed) ----
+// ---- Comprehensive full-cycle cluster e2e ----
 
 /// Run a `cluster` subcommand and return its JSON output. Deliberately does
 /// NOT assert a zero exit code: deployment refusals emit structured diagnostics
@@ -2110,23 +2174,7 @@ graphs:
 }
 
 fn seed_graph(dir: &std::path::Path, graph: &str, row: &str) {
-    let data = dir.join(format!("{graph}-seed.jsonl"));
-    std::fs::write(&data, row).unwrap();
-    let output = cli()
-        .arg("load")
-        .arg("--mode")
-        .arg("overwrite")
-        .arg("--data")
-        .arg(&data)
-        .arg("--target")
-        .arg(dir.join(format!("graphs/{graph}.omni")))
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "seed {graph} failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    seed_as_storage_owner(&applied_graph_path(dir, graph), row);
     unlock_cluster_fixture(dir);
 }
 
@@ -2139,7 +2187,7 @@ fn invoke_query(
 ) -> (u16, serde_json::Value) {
     let response = client
         .post(format!("{base_url}/graphs/{graph}/queries/{query}"))
-        .json(&serde_json::json!({ "params": params }))
+        .json(&serde_json::json!({ "expect_mutation": false, "params": params }))
         .send()
         .unwrap();
     let status = response.status().as_u16();
@@ -2175,8 +2223,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     let dir = temp.path();
     write_two_graph_cluster(dir);
 
-    // Phase 1-2: declare + record.
-    // Phase 3-4: one apply creates both graphs and publishes the catalog.
+    // One apply creates both graphs and publishes the catalog.
     let converge = cluster_cli(dir, &["apply"]);
     assert_eq!(converge["result"]["converged"], true, "{converge}");
     seed_graph(
@@ -2190,7 +2237,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "{\"type\":\"Service\",\"data\":{\"name\":\"billing\"}}\n",
     );
 
-    // Phase 5: serve the applied revision.
+    // Serve the applied revision.
     let client = graph_http_client();
     {
         let server = spawn_server_with_cluster(dir);
@@ -2260,6 +2307,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     }
 
     unlock_cluster_fixture(dir);
+    let removed_root = applied_graph_path(dir, "engineering");
     // Removing a declaration deletes its entire owned root. Reboot from the
     // achieved catalog: the removed graph stays absent and its peer keeps data.
     fs::write(dir.join("cluster.yaml"), "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    queries:\n      find_person:\n        file: ./people.gq\n").unwrap();
@@ -2268,7 +2316,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         deleted["result"]["graphs"]["engineering"]["outcome"], "deleted",
         "{deleted}"
     );
-    assert!(!dir.join("graphs/engineering.omni").exists());
+    assert!(!removed_root.exists());
     {
         let server = spawn_server_with_cluster(dir);
         let (status, body) = invoke_query(
@@ -2290,15 +2338,9 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         assert_eq!(body["rows"][0]["p.name"], "Ada", "{body}");
     }
     unlock_cluster_fixture(dir);
-    // A raw storage holder deliberately changes the accepted contract. Desired
-    // text alone must not adopt that drift.
+    // Desired text alone must not adopt the stopped writer's contract drift.
     let rogue_pg = "node Person { name: String @key bio: String? rogue: String? }\n";
-    tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let db = Omnigraph::open(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap();
-        db.apply_schema(rogue_pg).await.unwrap();
-    });
+    apply_schema_outside_deployment(dir, "knowledge", rogue_pg);
     // Apply validates only affected graphs. Change this graph's query payload
     // so its exact achieved contract must be checked before catalog publication.
     let query_path = dir.join("people.gq");
@@ -2313,7 +2355,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         .arg("schema")
         .arg("show")
         .arg("--target")
-        .arg(dir.join("graphs/knowledge.omni"))
+        .arg(applied_graph_path(dir, "knowledge"))
         .output()
         .unwrap();
     assert!(!schema_show.status.success());
@@ -2322,11 +2364,15 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "schema show must refuse the achieved contract drift: {schema_show:?}"
     );
     let shown = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        Omnigraph::open_read_only(dir.join("graphs/knowledge.omni").to_string_lossy().as_ref())
-            .await
-            .unwrap()
-            .schema_source()
-            .to_owned()
+        Omnigraph::open_read_only(
+            applied_graph_path(dir, "knowledge")
+                .to_string_lossy()
+                .as_ref(),
+        )
+        .await
+        .unwrap()
+        .schema_source()
+        .to_owned()
     });
     assert!(
         shown.contains("Person"),
@@ -2448,7 +2494,7 @@ policies:
                 server.base_url
             ))
             .bearer_auth(token)
-            .json(&serde_json::json!({"params": {"name": "Ada"}}))
+            .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
             .send()
             .unwrap()
     };
@@ -2691,12 +2737,13 @@ fn local_cli_operator_alias_and_server_flag_invoke_stored_query() {
     output_success(
         cli()
             .arg("load")
+            .args(["--as", "act-op"])
             .arg("--data")
             .arg(fixture("test.jsonl"))
             .arg("--mode")
             .arg("overwrite")
             .arg("--target")
-            .arg(cluster.path().join("graphs").join("local.omni")),
+            .arg(applied_graph_path(cluster.path(), "local")),
     );
     unlock_cluster_fixture(cluster.path());
     let server = spawn_server_with_cluster_env(

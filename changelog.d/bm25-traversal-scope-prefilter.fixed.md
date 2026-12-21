@@ -1,0 +1,1 @@
+- A `bm25()` ordering scoped by a single-hop traversal to a filtered destination scores only the entities those rows reach, as `rrf()` and `nearest()` now do; same rows, the scan was the whole type ([#758](https://github.com/ModernRelay/omnigraph/issues/758)).

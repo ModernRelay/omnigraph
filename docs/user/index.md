@@ -1,6 +1,6 @@
-# OmniGraph user guide
+# Omnigraph user guide
 
-OmniGraph is a typed property-graph engine with atomic graph commits,
+Omnigraph is a typed property-graph engine with atomic graph commits,
 versioned branches, full-text and vector search, and local or object-storage
 deployment.
 
@@ -13,10 +13,10 @@ deployment.
 ## Model and data
 
 - [Schema language](schema/index.md)
-- [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
+- [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
 - [Traversal patterns and edge selections](queries/traversal.md)
 - [Diagnostics](queries/diagnostics.md)
-- [Mutations and loading](mutations/index.md) and [conditional mutations](mutations/conditional.md)
+- [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md) and [load check, skip and report](mutations/load-check-and-report.md)
 - [Search](search/index.md) and [embeddings](search/embeddings.md)
 - [Blob values](blobs.md)
 - [Storage and durability](concepts/storage.md)
@@ -34,10 +34,14 @@ deployment.
 - [Operator profiles, targets and credentials](cli/targets.md)
 - [Open Studio on a server target](cli/studio.md)
 - [Managed data credentials and queries](cli/managed-data.md)
+- [Sign in to a managed profile](cli/login.md)
 - [Managed creation, configuration and deletion](cli/managed-lifecycle.md)
 - [Managed organization members and invitations](cli/managed-team.md)
+- [Managed M2M applications for unattended workloads](cli/managed-m2m-applications.md)
 - [HTTP server](operations/server.md)
+- [Identity trust files](operations/identity-trust-files.md): the file formats for signed data credentials and OIDC
 - [MCP](operations/mcp.md)
+- [Connect Claude to Omnigraph Cloud](operations/claude.md)
 - [Troubleshooting](operations/troubleshooting.md)
 
 ## Operate a deployment
@@ -48,16 +52,22 @@ deployment.
 - [Storage failures and restart](operations/storage-failures.md)
 - [Server logs and traces](operations/observability.md)
 - [Authorization and actors](operations/policy.md)
+- [Review permission changes](operations/policy-changes.md)
+- [Delegate deployments](operations/deployment-permissions.md)
 - [Maintenance](operations/maintenance.md)
+- [Index status](operations/index-status.md)
+- [Operate on one machine](operations/one-machine.md): memory, threads, scratch, indexes after a load, many graphs, local S3, bulk loads
+- [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
-- [Upgrade from 0.13 to 0.14](operations/upgrade-0.14.md): checklist, YAML and CLI replacements
-- [Storage-format upgrades](operations/upgrade.md)
+- [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
+- [Storage requirements, rebuild and cluster cutover](operations/upgrade.md)
 
 ## Releases and internals
 
-User-visible changes are recorded in the [release notes](../releases/).
-See [0.14 highlights and upgrade actions](../releases/v0.14.0-overview.md)
-for a short overview of the release.
-Contributors should start with the [developer guide](../dev/index.md). Design
-decisions and proposals live in [RFCs](../rfcs/).
+- [Archived 0.13 to 0.14 checklist](operations/upgrade-0.14.md)
+
+The [November 20–December 4 changelog](../releases/2026-11-20-to-2026-12-04.md)
+covers all four stable releases in that period. Browse the [release notes](../releases/)
+for other versions.
+Contributors should start with the [developer guide](../dev/index.md).

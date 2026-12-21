@@ -74,13 +74,18 @@ impl LoadTarget {
     }
 }
 
-/// `mode overwrite | append | merge`, the load modes `omnigraph load` takes.
+/// The modes shared by `load csv` and data ingestion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "String")]
 pub enum LoadStmtMode {
+    /// Replace the whole table.
     Overwrite,
+    /// Add new rows, refusing an existing identity.
     Append,
-    Merge,
+    /// Write whole rows, clearing omitted nullable properties.
+    Replace,
+    /// Preserve omitted properties of existing rows.
+    Upsert,
 }
 
 impl LoadStmtMode {
@@ -88,8 +93,34 @@ impl LoadStmtMode {
         match self {
             LoadStmtMode::Overwrite => "overwrite",
             LoadStmtMode::Append => "append",
-            LoadStmtMode::Merge => "merge",
+            LoadStmtMode::Replace => "replace",
+            LoadStmtMode::Upsert => "upsert",
         }
+    }
+}
+
+impl std::str::FromStr for LoadStmtMode {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        match name {
+            "overwrite" => Ok(Self::Overwrite),
+            "append" => Ok(Self::Append),
+            "replace" => Ok(Self::Replace),
+            "upsert" => Ok(Self::Upsert),
+            "merge" => Err(
+                "mode merge was removed: use replace for whole rows or upsert to preserve omitted fields".into(),
+            ),
+            _ => Err("load mode must be overwrite, append, replace or upsert".into()),
+        }
+    }
+}
+
+impl TryFrom<String> for LoadStmtMode {
+    type Error = String;
+
+    fn try_from(name: String) -> Result<Self, Self::Error> {
+        name.parse()
     }
 }
 
@@ -328,7 +359,7 @@ impl QueryFile {
 }
 
 /// A top-level branch statement: a control write, `branch list`, or a
-/// control read that compares or previews branches (RFC 0030 §8). Only a
+/// control read that compares or previews branches (ADR 0030). Only a
 /// control write changes a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchStmt {
@@ -723,7 +754,6 @@ pub enum Expr {
 }
 
 impl Expr {
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: Expr, op: CompOp, right: Expr) -> Self {
         Expr::Binary {
             left: Box::new(left),
@@ -932,12 +962,12 @@ pub const DISTANCE_COLUMN: &str = "_distance";
 /// See [`DISTANCE_COLUMN`].
 pub const SCORE_COLUMN: &str = "_score";
 /// The fused score `RankFuse` appends under the primary arm's binding
-/// (`{var}._rrf`, RFC 0047 §One total order), reserved like the two above.
+/// (`{var}._rrf`, ADR 0047 §One total order), reserved like the two above.
 pub const RRF_COLUMN: &str = "_rrf";
 
 impl Expr {
     /// The `(binding, column)` a projected rank expression reads: the score
-    /// the executed retrieval wrote for that binding (RFC 0047 §Metric
+    /// the executed retrieval wrote for that binding (ADR 0047 §Metric
     /// projection); an `rrf()` reads the fused score under its primary arm's
     /// binding. `None` for every expression that is not a rank expression
     /// over a property.
@@ -1070,8 +1100,8 @@ impl std::hash::Hash for Literal {
 }
 
 /// The literal as explain text. It is the spelling the parser accepts except
-/// for `null`, a negative number and a non-finite float, which GQ has no
-/// literal for. A float prints in fixed notation with a decimal point.
+/// for `null` and a non-finite float, which GQ has no literal for. A float
+/// prints in fixed notation with a decimal point.
 impl std::fmt::Display for Literal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1151,8 +1181,30 @@ pub enum Mutation {
     Delete(DeleteMutation),
 }
 
+/// The intent of a row write. Only `insert` admits an unkeyed target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InsertMode {
+    /// Refuse an existing key.
+    Insert,
+    /// Preserve omitted properties on a match, require a complete row on a miss.
+    Upsert,
+    /// Supply a complete row whether or not the key exists.
+    Replace,
+}
+
+impl InsertMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Upsert => "upsert",
+            Self::Replace => "replace",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct InsertMutation {
+    pub mode: InsertMode,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
 }
@@ -1174,8 +1226,7 @@ pub struct DeleteMutation {
     pub predicate: Expr,
 }
 
-/// `property: value` in an insert or update; `value` is a constant as in
-/// [`PropMatch`].
+/// `property: value` in a mutation. As in [`PropMatch`], `value` is a constant.
 #[derive(Debug, Clone)]
 pub struct MutationAssignment {
     pub property: String,

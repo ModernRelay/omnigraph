@@ -65,11 +65,17 @@ one projected scan of the committed id column, when a `retained_edges` check
 reads them; `none` when no planned check does. A node target whose committed
 table holds no rows removes nothing, so its plan carries neither the
 `retained_edges` checks nor the scan; a node target no edge type references,
-an edge overwrite, an append and a merge carry `none` as well. Under `none`
+an edge overwrite, an append, an upsert and a replacement carry `none` as well. Under `none`
 no removed id is found, so the removed-id allowance of `write_max_bytes`
-charges nothing. Retained-edge access describes the filtered
-lookup in the incident edge table. Append and merge keep the consulted table,
-so their `edge_ri` and non-key `@unique` checks use `probe` only when every
+charges nothing. Retained-edge access describes the lookup in the incident
+edge table. Its plan always says `probe`, because the removed ids are known
+only when the overwrite runs. At run time the engine pushes them, 8,192 per
+endpoint per filter, to the edge fragments that a BTREE on each probed
+endpoint covers, and reads each other fragment once, whole, matching its rows
+in memory. When such a BTREE covers every fragment, or when one filter with
+every removed id, copied to each uncovered fragment, holds at most 8,192 ids
+per endpoint, every fragment gets the filter. Append, upsert and replace keep the
+consulted table, so their `edge_ri` and non-key `@unique` checks use `probe` only when every
 looked-up column carries a BTREE covering every fragment of that table (the
 `@key` column's own index, or an `@index` on an orderable scalar; an `@index`
 on a String is a full-text index and does not count) and `scan` otherwise, a
@@ -77,14 +83,14 @@ partly covered index included: an unindexed probe hands the store one filter
 of every key, copied per fragment for the whole read.
 
 The `FragmentWrite` row's `mode` pairs with its `adapter`: an overwrite writes
-`fragments`, an append uses `strict_insert`, and a merge uses `upsert`.
+`fragments`, an append uses `strict_insert`, and both `replace` and `upsert` use the physical `upsert` adapter.
 
 The `plan` rows are the query explain's, with these values for a load:
 
 | `node` | `detail` |
 |---|---|
 | `datafusion` | `unavailable`: a load's operators are lowered at execution, under the statement's transaction |
-| `route` | `engine` for overwrite, which runs the plan; `executor` for append and merge, which the plan describes while the keyed adapters run them (`reason` then says `mode_on_executor`) |
+| `route` | `engine` for overwrite, which runs the plan; `executor` for append, upsert and replace, which the plan describes while the keyed adapters run them (`reason` then says `mode_on_executor`) |
 | `explain_version` | the shared counter, `8` since a write's plan has the `DeltaSource` leaf |
 | `operation` | `kind` (`load`), `mode`, and `tables`: the target and each consulted committed table with its `type_key` and `version` |
 
@@ -92,7 +98,7 @@ The `plan` rows are the query explain's, with these values for a load:
 
 Every other write the engine validates is planned the same way, one plan
 per table it stages: a JSONL load (`POST /load`, `omnigraph load`), a
-`load csv` append or merge (whose one plan is the statement's own, above),
+`load csv` append, upsert or replace (whose one plan is the statement's own, above),
 a GQ `insert`, `update` or `delete`, a Blob cell write and a `branch
 merge`. The write's receipt carries one document per table it validated,
 and the engine's judge executes exactly the `Validate` node each document
@@ -104,7 +110,7 @@ shows while the keyed adapters write. Such a document has two nodes:
 | `DeltaSource` | `table`, `version` (the committed version the write pins, or `null` for a table new in the base), `rows` (the staged rows, exact), `delta` and `deletes` |
 
 `delta` is what the write does to the table's rows: `insert` (a strict
-insert, an append), `upsert` (a keyed upsert, a merge load, a staged
+insert, an append), `upsert` (a keyed upsert, an upsert or replace load, a staged
 mutation, a branch merge's effects), `replace` (an overwrite's whole new
 image) or `removal` (no rows: the write only removes ids). `deletes` says
 whether the write removes ids from the table (a `delete`, a branch merge's
@@ -134,9 +140,6 @@ An `edge_ri` check's `probe` follows the same rule as a load's: under
 before it sweeps the staged rows, and under `judged` it looks the endpoints
 up after the sweep. A load and a mutation refuse on the first missing
 endpoint; a branch merge lists every one among its conflicts.
-A GQT case pins these documents with `--- expect plan` after a mutate
-step's expect or a `branch merge` step's expect, in the `load validate …`
-lines of a load plan.
 
 An executed load's receipt carries the same document and an `executed`
 object with `partitions` (the widest operator's), `rows`, `source_bytes` and
@@ -152,4 +155,4 @@ its `rows`, `read_ns`, the wait for the slice's bytes, `elapsed_compute_ns`, and
 `start_ns` and `end_ns` from the source's first poll. The statement's answer, the `ChangeOutput` of
 `omnigraph mutate --json` and of `POST /mutate`, carries the object as
 `executed` beside the counts and the commit. The compute, wait and wall numbers
-are measurements of one run; a GQT case pins only the rows and the partitions.
+are measurements of one run and vary between runs; the rows and partitions do not.

@@ -127,48 +127,6 @@ pub(crate) async fn run(
                 .await?;
             }
         }
-        ClusterCommand::UpgradeLedger {
-            writers_stopped,
-            json,
-        } => {
-            if !target.is_explicit() {
-                bail!("upgrade-ledger requires an explicit --target");
-            }
-            let caller = omnigraph_cluster::DeploymentCaller::storage_owner(resolve_actor(
-                scope.operator,
-                scope.actor,
-                stderr,
-            )?);
-            let status = retain_delivery_identity(
-                core_deployment_result(
-                    omnigraph_cluster::upgrade_deployment_ledger_with_binding(
-                        &binding,
-                        writers_stopped,
-                        &caller,
-                    )
-                    .await,
-                    json,
-                    stdout,
-                ),
-                format!(
-                    "Cluster-root: {}; inspect this root's ledger status before further recovery actions",
-                    omnigraph::storage::redacted_storage_uri(root)
-                ),
-            )?;
-            let outcome_report = (|| -> Result<()> {
-                write_json(&status, stdout)?;
-                stdout.flush()?;
-                Ok(())
-            })();
-            let lock_report = report_deployment_lock(&status, stderr);
-            retain_delivery_identity(
-                finish_deployment_reports(outcome_report, lock_report),
-                format!(
-                    "{}; inspect this root's ledger status before further recovery actions",
-                    deployment_status_identity(&status)
-                ),
-            )?;
-        }
         ClusterCommand::Status {
             json,
             deployment_id,
@@ -319,10 +277,14 @@ pub(crate) async fn apply_source(
     let mut custody = None;
     let mut custody_report = Ok(());
     let result = omnigraph_cluster::apply_deployment_with_binding(
-        config, binding, requested_id, caller,
+        config,
+        binding,
+        requested_id,
+        caller,
         |id, root, lock| {
             let root = omnigraph::storage::redacted_storage_uri(root);
-            let message = format!("Deployment-ID: {id}\nCluster-root: {root}\nAdmission lock: {lock}; retain until prior work is quiescent, then exact-ID force-unlock");
+            let message =
+                format!("Deployment-ID: {id}\nCluster-root: {root}\nAdmission lock: {lock}");
             custody_report = (|| -> Result<()> {
                 writeln!(stderr, "{message}")?;
                 stderr.flush()?;
@@ -330,7 +292,8 @@ pub(crate) async fn apply_source(
             })();
             custody = Some(message);
         },
-    ).await;
+    )
+    .await;
     let outcome_report = finish_core_deployment(result, json, stdout);
     let reports = finish_deployment_reports(outcome_report, custody_report);
     match custody {

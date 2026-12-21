@@ -1,5 +1,6 @@
-//! Service-owned lifecycle operations and managed source preparation (RFC 0061).
+//! Service-owned lifecycle operations and managed source preparation (ADR 0061).
 use super::*;
+use std::path::Path;
 
 mod capture;
 pub(super) mod pending;
@@ -67,7 +68,7 @@ pub(super) async fn dispatch(
                 ));
             }
             binding.account()?;
-            let recovery = pending::directory(input, binding)?;
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let body = json!({"name":name});
             submit(
                 &binding.client().await?,
@@ -99,7 +100,7 @@ pub(super) async fn dispatch(
                     "--incarnation must equal the selected target's cluster_incarnation",
                 ));
             }
-            let recovery = pending::directory(input, binding)?;
+            let recovery = pending::directory(input, binding, run.idempotency_key.as_deref())?;
             let (kind, body, tombstone) = match command {
                 ClusterCommand::Delete {
                     retention_seconds, ..
@@ -142,38 +143,48 @@ pub(super) async fn dispatch(
             ..
         } => {
             identifier(id)?;
+            let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(300));
             let context = binding
                 .cluster
                 .as_ref()
                 .map(|_| binding.context())
                 .transpose()?;
-            let api = if let Some(context) = &context {
-                context.client().await?
+            let client = async {
+                match &context {
+                    Some(context) => context.client().await,
+                    None => binding.client().await,
+                }
+            };
+            let wait_timeout = || {
+                let mut error = Failure::new(
+                    "wait_timeout",
+                    &format!(
+                        "wait deadline reached before reading operation {id}; run cluster operation {id} --wait with the same profile or target"
+                    ),
+                    5,
+                );
+                error.body["operation_id"] = json!(id);
+                error
+            };
+            let api = if *wait {
+                tokio::time::timeout_at(deadline, client)
+                    .await
+                    .map_err(|_| wait_timeout())??
             } else {
-                binding.client().await?
+                client.await?
             };
             let options = ClusterRunArgs {
                 no_wait: !wait,
                 timeout: *timeout,
                 idempotency_key: None,
             };
-            let deadline = Instant::now() + Duration::from_secs(timeout.unwrap_or(300));
-            let path = format!("/v1/operations/{id}");
-            let request = api.request(Method::GET, &path, None, None);
             let body = if *wait {
-                tokio::time::timeout_at(deadline, request)
-                    .await
-                    .map_err(|_| {
-                        let mut error = Failure::new(
-                            "wait_timeout",
-                            "operation status exceeded the local wait deadline",
-                            5,
-                        );
-                        error.body["operation_id"] = json!(id);
-                        error
-                    })??
+                observe_operation(&api, id, deadline, Duration::ZERO)
+                    .await?
+                    .ok_or_else(wait_timeout)?
             } else {
-                request.await?
+                api.request(Method::GET, &format!("/v1/operations/{id}"), None, None)
+                    .await?
             };
             let identity = Identity::read(&body, None)?;
             identity.matches(context.as_ref(), None, Some(id))?;
@@ -446,6 +457,52 @@ async fn submit(api: &Api, intent: Submission<'_>, stderr: &mut dyn Write) -> Re
     .await
 }
 
+pub(super) fn transient_status(status: StatusCode) -> bool {
+    matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504)
+}
+
+/// Only the status GET can repeat. None means the caller's wait deadline expired.
+async fn observe_operation(
+    api: &Api,
+    id: &str,
+    deadline: Instant,
+    mut delay: Duration,
+) -> Result<Option<Value>> {
+    loop {
+        let now = Instant::now();
+        if !delay.is_zero() {
+            tokio::time::sleep_until(now + delay.min(deadline.saturating_duration_since(now)))
+                .await;
+        }
+        if Instant::now() >= deadline {
+            return Ok(None);
+        }
+        let Ok(result) = tokio::time::timeout_at(deadline, api.operation_status(id)).await else {
+            return Ok(None);
+        };
+        delay = match result {
+            Ok(response) => {
+                if transient_status(response.status)
+                    && let Some(next) = auth::retry_delay(&response.retry_after, POLL_INTERVAL)
+                {
+                    next
+                } else {
+                    return response.into_result().map(Some);
+                }
+            }
+            Err(error)
+                if error.body["type"] == "transport_failed"
+                    && error
+                        .response_status
+                        .is_none_or(|s| s.is_success() || transient_status(s)) =>
+            {
+                POLL_INTERVAL
+            }
+            Err(error) => return Err(error),
+        };
+    }
+}
+
 async fn wait_operation(
     api: &Api,
     mut body: Value,
@@ -459,7 +516,10 @@ async fn wait_operation(
         return Ok((body, 0));
     }
     loop {
-        if let Some(exit) = operation_exit(&body)? {
+        let state = body["data"]["state"]
+            .as_str()
+            .ok_or_else(Failure::protocol)?;
+        if let Some(exit) = outcome_exit(state)? {
             return Ok((body, exit));
         }
         let phase = body
@@ -468,11 +528,7 @@ async fn wait_operation(
             .unwrap_or("pending");
         identity.diagnostic(
             stderr,
-            format_args!(
-                "operation {}: {} ({phase})\n",
-                identity.operation_id,
-                body["data"]["state"].as_str().unwrap_or("pending")
-            ),
+            format_args!("operation {}: {state} ({phase})\n", identity.operation_id),
         )?;
         if tombstone && phase == "tombstoned" {
             identity.diagnostic(
@@ -486,29 +542,14 @@ async fn wait_operation(
             )?;
             return Ok((body, 0));
         }
-        let next = Instant::now() + POLL_INTERVAL;
-        if next >= deadline {
-            tokio::time::sleep_until(deadline).await;
+        let Some(next_body) =
+            observe_operation(api, &identity.operation_id, deadline, POLL_INTERVAL).await?
+        else {
             identity.diagnostic(stderr, format_args!(
-                "wait deadline reached; operation {} continues; use cluster operation {} --target NAME\n",
-                identity.operation_id, identity.operation_id
+                "wait deadline reached; last observed state: {state} ({phase}); run cluster operation {} --wait with the same profile or target\n",
+                identity.operation_id
             ))?;
             return Ok((body, 5));
-        }
-        tokio::time::sleep_until(next).await;
-        let response = tokio::time::timeout_at(
-            deadline,
-            api.request(
-                Method::GET,
-                &format!("/v1/operations/{}", identity.operation_id),
-                None,
-                None,
-            ),
-        )
-        .await;
-        let next_body = match response {
-            Ok(result) => result?,
-            Err(_) => return Ok((body, 5)),
         };
         let next_identity = Identity::read(&next_body, Some(&identity.kind))?;
         if next_identity.cluster_id != identity.cluster_id {

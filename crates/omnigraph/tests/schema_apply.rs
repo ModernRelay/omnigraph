@@ -1,5 +1,8 @@
 mod helpers;
 
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
 use base64::Engine;
 use lance::index::DatasetIndexExt;
 use std::collections::HashMap;
@@ -16,6 +19,7 @@ use omnigraph::{BlobContent, ExternalBlobBase, ExternalBlobExecutionScope, Exter
 use omnigraph_compiler::schema::ast::Cardinality;
 use omnigraph_compiler::{SchemaMigrationStep, SchemaTypeKind};
 use omnigraph_core::graph_commit_id::intent_nonce;
+use omnigraph_formats::cluster::{prepared_schema_apply, prepared_schema_settlement};
 use sha2::{Digest, Sha256};
 
 use helpers::*;
@@ -129,9 +133,14 @@ async fn apply_schema_interface_evolution_is_identity_only_and_durable() {
         .collect::<Vec<_>>();
     table_versions_before.sort();
 
+    let original = checked_fingerprint(&db, "main").await;
     let with_interface = format!("interface Named {{\n    name: String\n}}\n\n{TEST_SCHEMA}");
     let added = db.apply_schema(&with_interface).await.unwrap();
     assert!(added.supported && added.applied);
+    let named = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, named.schema_digest);
+    assert_ne!(original.graph_digest, named.graph_digest);
+    assert_eq!(original.types, named.types);
     assert!(added.steps.iter().any(|step| matches!(
         step,
         SchemaMigrationStep::AddType {
@@ -146,6 +155,10 @@ async fn apply_schema_interface_evolution_is_identity_only_and_durable() {
         format!("interface Named {{\n    name: String\n    alias: String?\n}}\n\n{TEST_SCHEMA}");
     let extended = db.apply_schema(&extended_interface).await.unwrap();
     assert!(extended.supported && extended.applied);
+    let aliased = checked_fingerprint(&db, "main").await;
+    assert_ne!(named.schema_digest, aliased.schema_digest);
+    assert_ne!(named.graph_digest, aliased.graph_digest);
+    assert_eq!(named.types, aliased.types);
     assert!(extended.steps.iter().any(|step| matches!(
         step,
         SchemaMigrationStep::AddProperty {
@@ -267,7 +280,7 @@ query insert_with_nickname($name: String, $age: I32, $nickname: String) {
         .load(
             "main",
             r#"{"type":"Person","data":{"name":"loaded-after-schema","age":32,"nickname":"fresh"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect("load parsing and validation must use the same token-bound catalog");
@@ -359,7 +372,7 @@ async fn stale_handle_branch_delete_gates_tables_added_by_schema_apply() {
         .load(
             "target",
             r#"{"type":"Project","data":{"name":"pending-index"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -947,7 +960,7 @@ async fn prepared_schema_receipt_reconciles_its_own_publication_after_restart_an
     );
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"After publication"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1113,6 +1126,51 @@ async fn prepared_schema_reconciliation_distinguishes_unpublished_effects_from_l
     }
 }
 
+// Decode and re-encode the untouched record first. Only the temporary root
+// and generated fields are rebound for inspection on this run's graph.
+fn prepared_schema_sample<T: serde::Serialize + serde::de::DeserializeOwned>(
+    id: &str,
+    version: u32,
+    issued: &T,
+    varying: &[&str],
+) -> (T, T) {
+    let bytes = serde_json::to_vec(issued).unwrap();
+    let original = specimen::specimen(
+        id,
+        version,
+        "body.json",
+        &bytes,
+        specimen::Description {
+            input: "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery",
+            expected: "The settlement binds the exact intent and inspection finds no publication",
+            varying: &varying.join(", "),
+        },
+    );
+    let captured: T = serde_json::from_slice(&original).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&captured).unwrap(),
+        original,
+        "{id} encoding"
+    );
+    let current = serde_json::to_value(issued).unwrap();
+    assert_eq!(current["version"], version);
+    let mut rebound = serde_json::to_value(&captured).unwrap();
+    for &path in varying {
+        let old = rebound.pointer_mut(path).unwrap();
+        let fresh = current.pointer(path).unwrap();
+        for value in [&*old, fresh] {
+            if path == "/lineage/created_at" {
+                assert!(value.as_i64().unwrap() > 0);
+            } else {
+                assert!(!value.as_str().unwrap().is_empty(), "{id} {path}");
+            }
+        }
+        *old = fresh.clone();
+    }
+    assert_eq!(rebound, current, "{id} stable fields");
+    (captured, serde_json::from_value(rebound).unwrap())
+}
+
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
@@ -1123,6 +1181,25 @@ async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
         .prepare_schema_apply_as(&desired, Some("deployer"))
         .await
         .unwrap();
+    let (saved_intent, prepared) = prepared_schema_sample(
+        prepared_schema_apply::FORMAT.id,
+        prepared_schema_apply::V2,
+        &prepared,
+        &[
+            "/root",
+            "/authority/head_commit_id",
+            "/base_contract/schema_identity_domain",
+            "/base_contract/schema_ir_hash",
+            "/desired_contract/schema_identity_domain",
+            "/desired_contract/schema_ir_hash",
+            "/lineage/graph_commit_id",
+            "/lineage/created_at",
+        ],
+    );
+    assert_eq!(
+        saved_intent.base_contract().schema_identity_domain,
+        saved_intent.desired_contract().schema_identity_domain
+    );
     let before = schema_storage_bytes(dir.path());
     let commits = db.list_commits(None).await.unwrap();
     assert!(commits.len() >= 2);
@@ -1185,6 +1262,28 @@ async fn prepared_schema_rejects_malformed_serialized_intents_before_effects() {
         .prepare_schema_settlement_as(&prepared, Some("recovery"))
         .await
         .unwrap();
+    let (saved_fence, fence) = prepared_schema_sample(
+        prepared_schema_settlement::FORMAT.id,
+        prepared_schema_settlement::V2,
+        &fence,
+        &[
+            "/original_digest",
+            "/lineage/graph_commit_id",
+            "/lineage/created_at",
+        ],
+    );
+    let digest = Sha256::digest(serde_json::to_vec(&saved_intent).unwrap());
+    assert_eq!(
+        serde_json::to_value(&saved_fence).unwrap()["original_digest"],
+        format!("{digest:x}")
+    );
+    assert_eq!(
+        db.inspect_prepared_schema_settlement_as(&prepared, &fence, Some("recovery"))
+            .await
+            .unwrap(),
+        SchemaApplySettlement::Unknown
+    );
+    assert_eq!(schema_storage_bytes(dir.path()), before);
     for (pointer, replacement) in [
         ("/version", serde_json::json!(1)),
         ("/original_digest", serde_json::json!("00".repeat(32))),
@@ -1254,7 +1353,7 @@ async fn prepared_schema_rejects_a_different_root_and_stale_predecessor_without_
 
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"Intervening writer"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1281,7 +1380,7 @@ async fn prepared_schema_rejects_a_different_root_and_stale_predecessor_without_
     replacement
         .load_jsonl(
             r#"{"type":"Person","data":{"name":"Replacement graph"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1368,7 +1467,7 @@ async fn prepared_schema_noop_is_bound_to_exact_source_and_live_authority() {
     // does not. Reconciliation must not invent a fresh no-op certificate.
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"Later head"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1428,8 +1527,7 @@ async fn apply_schema_unsupported_plan_does_not_advance_manifest() {
 //
 // Schema migration v1 accepts:
 // - Additive change: add type, add nullable property, add index, rename.
-// - DropProperty via the schema-lint v1 chassis (commit #3 of MR-694)
-//   and DropType: retention is stated on `SchemaMigrationStep::DropType`
+// - DropProperty and DropType: retention is stated on `SchemaMigrationStep::DropType`
 //   and `DropProperty`; see the cleanup tests below.
 //
 // Every other destructive shape (narrow type, add required without
@@ -1533,7 +1631,7 @@ node Document {
         .unwrap()
         .graph_manifest_version();
 
-    // Drop `note` from Document. v1 + chassis commit #3 emit
+    // Drop `note` from Document. The plan emits
     // `DropProperty`; a metadata-only Project removes the column from the
     // table's schema and keeps every data file. Row counts are unchanged —
     // only the column is dropped from the current schema view.
@@ -1736,6 +1834,46 @@ node Document {
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn apply_schema_column_changes_keep_data_files_ids_and_index_coverage_issue_1014() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let initial = r#"
+node Document {
+    title: String @key
+    rank: I32? @index
+    note: String? @index
+    content: Blob?
+}
+
+node Tag {
+    name: String @key
+    weight: I32? @index
+    color: I32? @index
+}
+"#;
+    let db = helpers::session(Omnigraph::init(uri, initial).await.unwrap());
+    let packed = base64::engine::general_purpose::STANDARD.encode(vec![b'p'; 96 * 1024]);
+    let dedicated = base64::engine::general_purpose::STANDARD.encode(vec![b'd'; 5 * 1024 * 1024]);
+    let rows = [
+        serde_json::json!({"type": "Document", "data": {"title": "inline", "rank": 1, "note": "n1", "content": "base64:SW5saW5l"}}),
+        serde_json::json!({"type": "Document", "data": {"title": "packed", "rank": 2, "note": "n2", "content": format!("base64:{packed}")}}),
+        serde_json::json!({"type": "Document", "data": {"title": "dedicated", "rank": 3, "note": "n3", "content": format!("base64:{dedicated}")}}),
+        serde_json::json!({"type": "Document", "data": {"title": "empty", "rank": 4, "note": "n4", "content": "base64:"}}),
+        serde_json::json!({"type": "Document", "data": {"title": "null", "rank": 5, "note": "n5", "content": null}}),
+        serde_json::json!({"type": "Tag", "data": {"name": "red", "weight": 7, "color": 1}}),
+        serde_json::json!({"type": "Tag", "data": {"name": "blue", "weight": 9, "color": 2}}),
+    ]
+    .iter()
+    .map(|row| row.to_string())
+    .collect::<Vec<_>>()
+    .join("\n");
+    db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+
+    let db = Box::pin(check_column_changes(db)).await;
+    Box::pin(check_writes_to_evolved_tables(db)).await;
+}
+
+async fn check_column_changes(db: Session) -> Session {
     use lance::index::DatasetIndexExt;
 
     const MARKER: &str = "omnigraph.stable_property_id";
@@ -1789,43 +1927,9 @@ async fn apply_schema_column_changes_keep_data_files_ids_and_index_coverage_issu
             .unwrap_or_else(|| panic!("no field '{name}' in {fields:?}"))
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().to_str().unwrap();
-    let initial = r#"
-node Document {
-    title: String @key
-    rank: I32? @index
-    note: String? @index
-    content: Blob?
-}
-
-node Tag {
-    name: String @key
-    weight: I32? @index
-    color: I32? @index
-}
-"#;
-    let db = helpers::session(Omnigraph::init(uri, initial).await.unwrap());
-    let packed = base64::engine::general_purpose::STANDARD.encode(vec![b'p'; 96 * 1024]);
-    let dedicated = base64::engine::general_purpose::STANDARD.encode(vec![b'd'; 5 * 1024 * 1024]);
-    let rows = [
-        serde_json::json!({"type": "Document", "data": {"title": "inline", "rank": 1, "note": "n1", "content": "base64:SW5saW5l"}}),
-        serde_json::json!({"type": "Document", "data": {"title": "packed", "rank": 2, "note": "n2", "content": format!("base64:{packed}")}}),
-        serde_json::json!({"type": "Document", "data": {"title": "dedicated", "rank": 3, "note": "n3", "content": format!("base64:{dedicated}")}}),
-        serde_json::json!({"type": "Document", "data": {"title": "empty", "rank": 4, "note": "n4", "content": "base64:"}}),
-        serde_json::json!({"type": "Document", "data": {"title": "null", "rank": 5, "note": "n5", "content": null}}),
-        serde_json::json!({"type": "Tag", "data": {"name": "red", "weight": 7, "color": 1}}),
-        serde_json::json!({"type": "Tag", "data": {"name": "blue", "weight": 9, "color": 2}}),
-    ]
-    .iter()
-    .map(|row| row.to_string())
-    .collect::<Vec<_>>()
-    .join("\n");
-    db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
-    db.ensure_indices_as(None).await.unwrap();
-
     let before = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
     let before_snapshot = db.resolve_snapshot("main").await.unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let mut before_state = HashMap::new();
     for table in ["node:Document", "node:Tag"] {
         let coverage_before = coverage(&db, table).await;
@@ -1886,6 +1990,13 @@ node Tag {
         );
     }
 
+    let changed = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, changed.schema_digest);
+    assert_ne!(original.graph_digest, changed.graph_digest);
+    for (old, new) in original.types.iter().zip(&changed.types) {
+        assert_eq!(old.name, new.name);
+        assert_ne!(old.content_digest, new.content_digest);
+    }
     let mut dropped_ids = Vec::new();
     for (table, renamed, from, dropped) in [
         ("node:Document", "score", "rank", "note"),
@@ -2029,6 +2140,10 @@ node Tag {
         vec![b'p'; 96 * 1024]
     );
 
+    db
+}
+
+async fn check_writes_to_evolved_tables(db: Session) {
     // Keyed writes, filtered queries and optimize work on the evolved tables.
     db.load_jsonl(
         &serde_json::json!({
@@ -2036,7 +2151,7 @@ node Tag {
             "data": {"title": "new", "score": 6, "summary": "fresh", "thumb": "base64:VGh1bWI="},
         })
         .to_string(),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2252,7 +2367,7 @@ async fn apply_schema_drops_node_and_referencing_edge() {
         .graph_manifest_version();
 
     // Drop the `Company` node type and the `WorksAt` edge that references it.
-    // Per schema-lint v1 chassis commit #4 (MR-694), this emits two
+    // This emits two
     // `DropType` steps; apply tombstones both manifest entries.
     // Lance dataset files are retained, so time-travel back to the
     // pre-drop manifest version still resolves both tables.
@@ -2366,7 +2481,7 @@ async fn apply_schema_drops_an_edge_type() {
         .unwrap()
         .graph_manifest_version();
 
-    // Drop only the `WorksAt` edge. Per chassis v1 commit #4, this
+    // Drop only the `WorksAt` edge. This
     // emits `DropType { Edge, WorksAt }`; apply tombstones the
     // edge:WorksAt manifest entry. The Company node and Person node
     // remain intact.
@@ -2592,6 +2707,7 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
         .map(|key| snapshot.dataset(key).unwrap().published_dataset_version)
     };
     let before = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let applied = db
         .apply_schema(&relaxed)
         .await
@@ -2604,6 +2720,10 @@ async fn relaxing_edge_cardinality_applies_as_metadata_issue_1403() {
         "relaxing @card writes no edge table"
     );
     assert!(after.graph_manifest_version() > before.graph_manifest_version());
+    let changed = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, changed.schema_digest);
+    assert_ne!(original.graph_digest, changed.graph_digest);
+    assert_eq!(original.types, changed.types);
 
     db.load_jsonl(&web_page_chunk("c-web", "w2"), LoadMode::Append)
         .await
@@ -2718,6 +2838,12 @@ async fn apply_schema_pure_type_rename_preserves_identity_path_and_version() {
     let before_incarnation = db.catalog().table_incarnation_id("Person").unwrap();
     let before_name_property_id = db.catalog().property_id("Person", "name").unwrap();
     let people_before = count_rows(&db, "node:Person").await;
+    // Each reader starts from Person. Only the first observes the unchanged
+    // pin under Human, the second must account for four untouched rows too.
+    let immediate = Omnigraph::open(uri).await.unwrap();
+    let delayed = Omnigraph::open(uri).await.unwrap();
+    let mut original = checked_fingerprint(&immediate, "main").await;
+    assert_eq!(original, checked_fingerprint(&delayed, "main").await);
     let before_avatar = db
         .read_blob_at(
             ReadTarget::branch("main"),
@@ -2791,6 +2917,14 @@ edge WorksAt: Human -> Company
     assert_eq!(count_rows(&db, "node:Human").await, people_before);
     assert!(after_snapshot.dataset("node:Person").is_none());
 
+    let renamed = checked_fingerprint(&immediate, "main").await;
+    assert_ne!(original.schema_digest, renamed.schema_digest);
+    assert_ne!(original.graph_digest, renamed.graph_digest);
+    let person = original.types.iter().find(|t| t.name == "Person").unwrap();
+    let human = renamed.types.iter().find(|t| t.name == "Human").unwrap();
+    assert_eq!(human.row_count, 4);
+    assert_ne!(person.content_digest, human.content_digest);
+
     let current_avatar = read_managed_blob_bytes(
         &db,
         ReadTarget::branch("main"),
@@ -2818,7 +2952,7 @@ edge WorksAt: Human -> Company
     );
     let historical_avatar = read_managed_blob_bytes(
         &db,
-        ReadTarget::snapshot(before_snapshot_id),
+        ReadTarget::snapshot(before_snapshot_id.clone()),
         node_blob_cell("Human", "Alice", "avatar"),
     )
     .await;
@@ -2851,6 +2985,28 @@ edge WorksAt: Human -> Company
         before.published_dataset_version
     );
     assert!(historical_snapshot.dataset("node:Human").is_none());
+
+    db.load_jsonl(
+        r#"{"type":"Human","data":{"name":"Eve"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let appended = checked_fingerprint(&delayed, "main").await;
+    let five = appended.types.iter().find(|t| t.name == "Human").unwrap();
+    assert_eq!(five.row_count, 5);
+    assert_ne!(human.content_digest, five.content_digest);
+    assert_ne!(renamed.graph_digest, appended.graph_digest);
+
+    // The historical read above uses today's alias. A fingerprint must
+    // still name Person and encode the schema that published its rows.
+    original.branch = None;
+    assert_eq!(
+        db.fingerprint(ReadTarget::snapshot(before_snapshot_id))
+            .await
+            .unwrap(),
+        original
+    );
 }
 
 #[tokio::test]
@@ -2889,6 +3045,7 @@ edge WorksAt: Human -> Company
     assert_eq!(after.dataset_path, before.dataset_path);
     assert!(after.published_dataset_version > before.published_dataset_version);
     assert!(after_snapshot.dataset("node:Person").is_none());
+    drop(before_snapshot);
     reclaim_dropped_history(&db).await;
     assert!(
         db.snapshot_at_graph_manifest_version(before_manifest_version)
@@ -3077,6 +3234,91 @@ edge WorksAt: Human -> Company
 
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn fingerprint_uses_effective_key_order_independently_of_property_allocations() {
+    const BASE: &str = "node Anchor { name: String @key }";
+    for (declaration, endpoints, row) in [
+        (
+            "node Pair",
+            "",
+            r#"{"type":"Pair","data":{"aaaa":"A","zzzz":"Z"}}"#,
+        ),
+        (
+            "edge Pair: Anchor -> Anchor",
+            "@src, @dst, ",
+            r#"{"edge":"Pair","from":"a","to":"a","data":{"aaaa":"A","zzzz":"Z"}}"#,
+        ),
+    ] {
+        let initial = format!(
+            "{BASE}\n{declaration} {{ alpha: String zeta: String @key({endpoints}alpha, zeta) }}"
+        );
+        let desired = format!(
+            r#"{BASE}
+{declaration} {{
+    aaaa: String @rename_from("zeta")
+    zzzz: String @rename_from("alpha")
+    @key({endpoints}aaaa, zzzz)
+}}"#
+        );
+        let final_schema = format!(
+            "{BASE}\n{declaration} {{ aaaa: String zzzz: String @key({endpoints}aaaa, zzzz) }}"
+        );
+        let key = |db: &Omnigraph| {
+            let catalog = db.catalog();
+            if endpoints.is_empty() {
+                catalog.node_types["Pair"].key.clone().unwrap()
+            } else {
+                catalog.edge_types["Pair"].key.clone().unwrap()
+            }
+        };
+        let evolved_dir = tempfile::tempdir().unwrap();
+        let evolved = Omnigraph::init(evolved_dir.path().to_str().unwrap(), &initial)
+            .await
+            .unwrap();
+        checked_fingerprint(&evolved, "main").await;
+        assert!(evolved.apply_schema(&desired).await.unwrap().applied);
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh = helpers::session(
+            Omnigraph::init(fresh_dir.path().to_str().unwrap(), &final_schema)
+                .await
+                .unwrap(),
+        );
+        assert!(key(&evolved).ends_with(&["zzzz".into(), "aaaa".into()]));
+        assert!(key(&fresh).ends_with(&["aaaa".into(), "zzzz".into()]));
+        let crossed = checked_fingerprint(&evolved, "main").await;
+        let lexical = checked_fingerprint(&fresh, "main").await;
+        assert_eq!(crossed.types, lexical.types);
+        assert_ne!(crossed.schema_digest, lexical.schema_digest);
+        assert_ne!(crossed.graph_digest, lexical.graph_digest);
+
+        // Adding Pair later shifts both property IDs while preserving the tuple.
+        let later_dir = tempfile::tempdir().unwrap();
+        let later = helpers::session(
+            Omnigraph::init(later_dir.path().to_str().unwrap(), BASE)
+                .await
+                .unwrap(),
+        );
+        assert!(later.apply_schema(&final_schema).await.unwrap().applied);
+        assert_eq!(key(&later), key(&fresh));
+        for property in ["aaaa", "zzzz"] {
+            assert_ne!(
+                later.catalog().property_id("Pair", property).unwrap(),
+                fresh.catalog().property_id("Pair", property).unwrap()
+            );
+        }
+        let data = format!("{{\"type\":\"Anchor\",\"data\":{{\"name\":\"a\"}}}}\n{row}");
+        for db in [&fresh, &later] {
+            db.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+        }
+        let added = checked_fingerprint(&later, "main").await;
+        let seeded = checked_fingerprint(&fresh, "main").await;
+        assert_eq!(added.schema_digest, seeded.schema_digest);
+        assert_eq!(added.types, seeded.types);
+        assert_eq!(added.graph_digest, seeded.graph_digest);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn composite_key_identity_survives_lexically_crossing_property_renames() {
     let initial = r#"
 node Pair {
@@ -3096,7 +3338,7 @@ node Pair {
 "#;
     let mutation = r#"
 query put_pair($aaaa: String, $zzzz: String, $label: String) {
-    insert Pair { aaaa: $aaaa, zzzz: $zzzz, label: $label }
+    upsert Pair { aaaa: $aaaa, zzzz: $zzzz, label: $label }
 }
 "#;
 
@@ -3165,6 +3407,14 @@ node Anchor { name: String @key }
     )
     .await
     .unwrap();
+    let db = helpers::session(db);
+    db.load_jsonl(
+        r#"{"type":"Person","data":{"name":"Eve"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let original = checked_fingerprint(&db, "main").await;
     let before = db
         .snapshot_of(ReadTarget::branch("main"))
         .await
@@ -3203,6 +3453,18 @@ node Anchor { name: String @key }
     );
     assert_ne!(after.dataset_path, before.dataset_path);
     assert_eq!(after.published_dataset_version, 1);
+    let recreated = checked_fingerprint(&db, "main").await;
+    assert_eq!(original.schema_digest, recreated.schema_digest);
+    assert_ne!(original.graph_digest, recreated.graph_digest);
+    assert_eq!(
+        recreated
+            .types
+            .iter()
+            .find(|t| t.name == "Person")
+            .unwrap()
+            .row_count,
+        0
+    );
 }
 
 // ─── Drops reclaim at cleanup, never at apply ────────────────────────────────
@@ -3286,9 +3548,11 @@ async fn apply_schema_property_drop_is_reclaimed_by_cleanup_not_apply() {
         "before cleanup, the pre-drop snapshot must still read the dropped 'age' values"
     );
 
-    // After `cleanup --keep 1` the pre-drop manifest version is no longer
-    // retained, so its table version is reclaimed and the snapshot's
-    // entry points at a version that no longer opens.
+    // The policy cannot reclaim an active historical read. Once every
+    // reader is gone, the same policy must reclaim the old version.
+    reclaim_dropped_history(&db).await;
+    assert!(pre_drop.open_dataset("node:Person").await.is_ok());
+    drop((scanner, pre_drop_ds, pre_drop));
     reclaim_dropped_history(&db).await;
     let pre_drop = db
         .snapshot_at_graph_manifest_version(before_version)
@@ -3296,12 +3560,19 @@ async fn apply_schema_property_drop_is_reclaimed_by_cleanup_not_apply() {
         .unwrap();
     let open_result = pre_drop.open_dataset("node:Person").await;
     assert!(
-        open_result.is_err(),
-        "after the drop + cleanup, pre-drop snapshot.open_dataset() must fail (prior version was reclaimed); got {open_result:?}",
+        matches!(
+            open_result,
+            Err(OmniError::HistoricalVersionReclaimed { .. })
+        ),
+        "the pre-drop Person version was reclaimed, got {open_result:?}",
     );
+    // A new historical view of a surviving table cannot resurrect an
+    // already missing pin or cause the next cleanup to report corruption.
+    reclaim_dropped_history(&db).await;
+    assert!(pre_drop.open_dataset("node:Company").await.is_ok());
 }
 
-// Regression (bug 3 / dev-graph iss-848): schema apply records index intent but
+// Schema apply records index intent but
 // performs no physical index work. That decoupling is load-bearing for a
 // `Vector @index` on a 0-row table: Lance cannot train IVF centroids on no
 // vectors, yet the logical migration must still succeed. A later
@@ -3340,7 +3611,7 @@ async fn apply_schema_defers_vector_index_on_empty_table() {
 
     // The deferred declarations are not dropped: after data arrives, the
     // explicit reconciler materializes every buildable index without error.
-    db.load_jsonl(r#"{"type":"Doc","data":{"slug":"d1","body":"hello","embedding":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}}"#, LoadMode::Merge, )
+    db.load_jsonl(r#"{"type":"Doc","data":{"slug":"d1","body":"hello","embedding":[0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8]}}"#, LoadMode::Replace, )
     .await
     .expect("loading a Doc with an embedding must succeed");
     db.ensure_indices_as(None)
@@ -3348,12 +3619,11 @@ async fn apply_schema_defers_vector_index_on_empty_table() {
         .expect("the deferred vector index must build once the table has a trainable vector");
 }
 
-// iss-848: adding an `@index` to an existing column is a pure metadata change.
+// Adding an `@index` to an existing column is a pure metadata change.
 // Schema apply records the intent (the catalog/IR now declares the index) but
 // must NOT build the index inline, so the table's data and manifest version are
 // untouched. The physical index is materialized later by ensure_indices /
-// optimize. Pre-iss-848 the indexed_tables block built the index inline and
-// bumped the table version.
+// optimize.
 #[tokio::test]
 #[cfg_attr(feature = "failpoints", serial_test::parallel)]
 async fn index_only_constraint_apply_touches_no_table_data() {
@@ -3363,7 +3633,7 @@ async fn index_only_constraint_apply_touches_no_table_data() {
     let db = helpers::session(Omnigraph::init(uri, v1).await.unwrap());
     db.load_jsonl(
         r#"{"type":"Doc","data":{"slug":"d1","n":1}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("load a Doc");
@@ -3421,7 +3691,7 @@ async fn full_text_analyzer_survives_schema_evolution_issue_904() {
     db.load_jsonl(
         r#"{"type":"Doc","data":{"slug":"d1","body":"Deep Learning"}}
 {"type":"Doc","data":{"slug":"d2","body":"deep dive"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3487,7 +3757,7 @@ async fn full_text_analyzer_survives_schema_evolution_issue_904() {
     assert_eq!(search("text").await, ["d1", "d2"]);
     db.load_jsonl(
         r#"{"type":"Doc","data":{"slug":"d3","text":"Shallow","summary":"Deep Learning"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3513,7 +3783,7 @@ async fn enum_widening_apply_is_metadata_only_and_accepts_new_variant() {
     let db = helpers::session(Omnigraph::init(uri, v1).await.unwrap());
     db.load_jsonl(
         r#"{"type":"Ticket","data":{"slug":"t1","status":"todo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("load a Ticket with an original variant");
@@ -3529,7 +3799,11 @@ async fn enum_widening_apply_is_metadata_only_and_accepts_new_variant() {
 
     let v2 =
         "node Ticket {\n    slug: String @key\n    status: enum(todo, doing, done, blocked)\n}\n";
+    let original = checked_fingerprint(&db, "main").await;
     let result = db.apply_schema(v2).await.expect("enum widening must apply");
+    let widened = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, widened.schema_digest);
+    assert_ne!(original.graph_digest, widened.graph_digest);
     assert!(result.supported, "widening must be a supported plan");
     assert!(result.applied, "widening must apply");
 
@@ -3554,14 +3828,14 @@ async fn enum_widening_apply_is_metadata_only_and_accepts_new_variant() {
     // The NEW variant is accepted on the write path...
     db.load_jsonl(
         r#"{"type":"Ticket","data":{"slug":"t2","status":"blocked"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("new variant must be accepted after widening");
     // ...an original variant still is...
     db.load_jsonl(
         r#"{"type":"Ticket","data":{"slug":"t3","status":"done"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("original variant must remain accepted");
@@ -3570,7 +3844,7 @@ async fn enum_widening_apply_is_metadata_only_and_accepts_new_variant() {
     let err = db
         .load_jsonl(
             r#"{"type":"Ticket","data":{"slug":"t4","status":"bogus"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await;
     assert!(err.is_err(), "out-of-set enum value must still be rejected");
@@ -3596,7 +3870,7 @@ async fn enum_narrowing_apply_is_refused() {
     // The graph stays healthy and writable on the original schema.
     db.load_jsonl(
         r#"{"type":"Ticket","data":{"slug":"t1","status":"doing"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("graph must remain writable after a refused narrowing");
@@ -3713,7 +3987,7 @@ async fn schema_settlement_fences_only_the_original_candidate_and_repeats_its_ow
         );
         db.load_jsonl(
             r#"{"type":"Person","data":{"name":"Later write"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3789,7 +4063,7 @@ async fn schema_settlement_proves_foreign_occupancy_but_missing_evidence_stays_u
         assert!(db.apply_prepared_schema_as(&original, None).await.is_err());
         db.load_jsonl(
             r#"{"type":"Person","data":{"name":"Later write"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3816,6 +4090,81 @@ async fn schema_settlement_proves_foreign_occupancy_but_missing_evidence_stays_u
                 .unwrap(),
             SchemaApplySettlement::Unknown
         );
+        assert_eq!(schema_storage_bytes(dir.path()), files);
+    }
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn schema_settlement_orders_the_original_against_the_successor_claim_issue_1528() {
+    for original_wins in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let first = Omnigraph::init(uri, TEST_SCHEMA)
+            .await
+            .unwrap()
+            .with_writer_admission(1);
+        first.claim_branch_writer("main").await.unwrap();
+        let desired = TEST_SCHEMA.replace("age: I32?", "age: I32?\n    nickname: String?");
+        let original = first
+            .prepare_schema_apply_as(&desired, Some("initiator"))
+            .await
+            .unwrap();
+        let fence = first
+            .prepare_schema_settlement_as(&original, Some("adopter"))
+            .await
+            .unwrap();
+        let successor = Omnigraph::open(uri).await.unwrap().with_writer_admission(2);
+        let receipt = if original_wins {
+            Some(
+                first
+                    .apply_prepared_schema_as(&original, Some("initiator"))
+                    .await
+                    .unwrap()
+                    .commit
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        successor.claim_branch_writer("main").await.unwrap();
+        assert_eq!(
+            successor.schema_source().as_str(),
+            if original_wins { &desired } else { TEST_SCHEMA }
+        );
+        let files = schema_storage_bytes(dir.path());
+        let result = successor
+            .inspect_prepared_schema_settlement_as(&original, &fence, Some("adopter"))
+            .await
+            .unwrap();
+        match (result, receipt) {
+            (SchemaApplySettlement::Committed { commit, contract }, Some(original_receipt)) => {
+                assert_eq!(commit, original_receipt);
+                assert_eq!(contract, *original.desired_contract());
+            }
+            (
+                SchemaApplySettlement::NotPublished {
+                    proof:
+                        SchemaNonPublicationProof::Occupied {
+                            graph_manifest_version,
+                            head_commit_id,
+                            contract,
+                        },
+                },
+                None,
+            ) => {
+                assert_eq!(graph_manifest_version, original.base_manifest_version() + 1);
+                assert_eq!(head_commit_id.as_deref(), original.base_head_commit_id());
+                assert_eq!(contract, *original.base_contract());
+                assert!(
+                    first
+                        .apply_prepared_schema_as(&original, Some("initiator"))
+                        .await
+                        .is_err()
+                );
+            }
+            outcome => panic!("incorrect outcome for original_wins={original_wins}: {outcome:?}"),
+        }
         assert_eq!(schema_storage_bytes(dir.path()), files);
     }
 }
@@ -3854,7 +4203,7 @@ async fn schema_settlement_noop_refuses_stale_authority_without_a_fence() {
     db.branch_delete("other").await.unwrap();
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"Later"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3956,32 +4305,36 @@ async fn issue_721_backfilled_nullable_property_promotes_to_required_unique() {
     db.load_jsonl(
         "{\"type\":\"Decision\",\"data\":{\"slug\":\"a\",\"ref\":\"D-1\"}}\n\
          {\"type\":\"Decision\",\"data\":{\"slug\":\"b\",\"ref\":\"D-2\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("backfilled rows load");
 
+    let original = checked_fingerprint(&db, "main").await;
     let result = db
         .apply_schema(ISSUE_721_V2)
         .await
         .expect("promotion of a fully backfilled, distinct property must apply");
     assert!(result.supported && result.applied);
+    let promoted = checked_fingerprint(&db, "main").await;
+    assert_ne!(original.schema_digest, promoted.schema_digest);
+    assert_ne!(original.graph_digest, promoted.graph_digest);
 
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"c"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect_err("a missing required value must be rejected after promotion");
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"d","ref":"D-1"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect_err("a duplicate unique value must be rejected after promotion");
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"e","ref":"D-3"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("a distinct value is accepted");
@@ -3996,7 +4349,7 @@ async fn issue_721_promotion_refuses_while_a_null_or_duplicate_remains() {
     db.load_jsonl(
         "{\"type\":\"Decision\",\"data\":{\"slug\":\"a\",\"ref\":\"D-1\"}}\n\
          {\"type\":\"Decision\",\"data\":{\"slug\":\"b\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4013,7 +4366,7 @@ async fn issue_721_promotion_refuses_while_a_null_or_duplicate_remains() {
 
     db.load_jsonl(
         "{\"type\":\"Decision\",\"data\":{\"slug\":\"b\",\"ref\":\"D-1\"}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4029,7 +4382,7 @@ async fn issue_721_promotion_refuses_while_a_null_or_duplicate_remains() {
     // The previous schema stays usable: a null is still accepted.
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"z"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .expect("failed validation leaves the accepted schema in force");
@@ -4043,7 +4396,7 @@ async fn issue_721_promoted_table_still_evolves_and_reopens() {
     let db = helpers::session(Omnigraph::init(uri, ISSUE_721_V1).await.unwrap());
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"a","ref":"D-1"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4063,14 +4416,14 @@ async fn issue_721_promoted_table_still_evolves_and_reopens() {
     reopened
         .load_jsonl(
             r#"{"type":"Decision","data":{"slug":"c","note":"n"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect_err("a reopened graph still requires ref");
     reopened
         .load_jsonl(
             r#"{"type":"Decision","data":{"slug":"d","ref":"D-9","note":"n"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect("a complete row loads");
@@ -4084,7 +4437,7 @@ async fn issue_721_promotion_tightens_the_lance_column() {
     let db = helpers::session(Omnigraph::init(uri, ISSUE_721_V1).await.unwrap());
     db.load_jsonl(
         r#"{"type":"Decision","data":{"slug":"a","ref":"D-1"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4181,7 +4534,7 @@ async fn issue_721_deleted_null_row_is_purged_by_promotion() {
             .map(|i| format!(r#"{{"type":"Decision","data":{{"slug":"s{i}","ref":"D-{i}"}}}}"#))
             .collect::<Vec<_>>();
         rows.push(r#"{"type":"Decision","data":{"slug":"gone"}}"#.to_string());
-        db.load_jsonl(&rows.join("\n"), LoadMode::Merge)
+        db.load_jsonl(&rows.join("\n"), LoadMode::Replace)
             .await
             .unwrap();
         mutate_main(
@@ -4243,7 +4596,7 @@ async fn issue_721_deleted_null_row_is_purged_by_promotion() {
             .expect("optimize succeeds");
         db.load_jsonl(
             r#"{"type":"Decision","data":{"slug":"d","ref":"D-new","note":"n"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect("a write after the later change succeeds");
@@ -4278,7 +4631,7 @@ async fn issue_721_promotion_with_a_rename_in_the_same_apply() {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let db = helpers::session(Omnigraph::init(uri, ISSUE_721_V1).await.unwrap());
-        db.load_jsonl(rows, LoadMode::Merge).await.unwrap();
+        db.load_jsonl(rows, LoadMode::Replace).await.unwrap();
         let plan = db.plan_schema(renamed).await.unwrap();
         assert!(plan.supported, "{plan:?}");
         match refusal {
@@ -4296,19 +4649,19 @@ async fn issue_721_promotion_with_a_rename_in_the_same_apply() {
                     .expect("the renamed promotion applies");
                 db.load_jsonl(
                     r#"{"type":"Decision","data":{"slug":"c"}}"#,
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .expect_err("code is required");
                 db.load_jsonl(
                     r#"{"type":"Decision","data":{"slug":"c","code":"D-2"}}"#,
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .expect_err("code is unique");
                 db.load_jsonl(
                     r#"{"type":"Decision","data":{"slug":"c","code":"D-3"}}"#,
-                    LoadMode::Merge,
+                    LoadMode::Replace,
                 )
                 .await
                 .expect("a distinct code loads");
@@ -4339,7 +4692,7 @@ async fn issue_721_unique_on_a_property_added_in_the_same_apply() {
         let uri = dir.path().to_str().unwrap();
         let db = helpers::session(Omnigraph::init(uri, ISSUE_721_V1).await.unwrap());
         if let Some(rows) = rows {
-            db.load_jsonl(rows, LoadMode::Merge).await.unwrap();
+            db.load_jsonl(rows, LoadMode::Replace).await.unwrap();
         }
         let plan = db.plan_schema(desired).await.unwrap();
         assert!(plan.supported, "{plan:?}");
@@ -4351,13 +4704,13 @@ async fn issue_721_unique_on_a_property_added_in_the_same_apply() {
 
         db.load_jsonl(
             r#"{"type":"Decision","data":{"slug":"c","ref":"D-1","code":"X"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect("a first code loads");
         db.load_jsonl(
             r#"{"type":"Decision","data":{"slug":"d","ref":"D-1","code":"X"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .expect_err("the new @unique rejects a duplicate key");

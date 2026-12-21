@@ -30,19 +30,40 @@ async fn stored_wildcard_keeps_both_authorization_gates_issue_659() {
     .await;
     let (missing_status, missing_body) = json_response(
         &app,
-        invoke_request("does_not_exist", "t-invoke", json!({})),
+        invoke_request(
+            "does_not_exist",
+            "t-invoke",
+            json!({ "expect_mutation": false }),
+        ),
     )
     .await;
-    let (hidden_status, hidden_body) =
-        json_response(&app, invoke_request("neighbors", "t-noinvoke", json!({}))).await;
+    let (hidden_status, hidden_body) = json_response(
+        &app,
+        invoke_request(
+            "neighbors",
+            "t-noinvoke",
+            json!({ "expect_mutation": false }),
+        ),
+    )
+    .await;
     assert_eq!(missing_status, StatusCode::NOT_FOUND);
     assert_eq!(hidden_status, StatusCode::NOT_FOUND);
     assert_eq!(hidden_body, missing_body);
-    let (status, body) =
-        json_response(&app, invoke_request("neighbors", "t-invokeonly", json!({}))).await;
+    let (status, body) = json_response(
+        &app,
+        invoke_request(
+            "neighbors",
+            "t-invokeonly",
+            json!({ "expect_mutation": false }),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    let (status, body) =
-        json_response(&app, invoke_request("neighbors", "t-invoke", json!({}))).await;
+    let (status, body) = json_response(
+        &app,
+        invoke_request("neighbors", "t-invoke", json!({ "expect_mutation": false })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["row_count"], 2);
 }
@@ -84,25 +105,40 @@ async fn signed_stored_invocation_requires_both_outer_and_inner_policy_permissio
     let app = omnigraph_server::build_app(state);
     let retired =
         tokens.token(json!([{"graph_id":"default","actions":["invoke_query","change","read"]}]));
-    let (status, _) =
-        json_response(&app, invoke_request("signed_insert", &retired, json!({}))).await;
+    let (status, _) = json_response(
+        &app,
+        invoke_request(
+            "signed_insert",
+            &retired,
+            json!({ "expect_mutation": true }),
+        ),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
         "retired grants cannot authorize invocation"
     );
     let read = tokens.identity_token();
-    let (status, _) = json_response(&app, invoke_request("signed_read", &read, json!({}))).await;
+    let (status, _) = json_response(
+        &app,
+        invoke_request("signed_read", &read, json!({ "expect_mutation": false })),
+    )
+    .await;
     assert_eq!(
         status,
         StatusCode::NOT_FOUND,
         "missing invoke grant must hide the query"
     );
     let invoke = tokens.identity_token_for(invoker);
-    let (status, _) = json_response(&app, invoke_request("signed_read", &invoke, json!({}))).await;
+    let (status, _) = json_response(
+        &app,
+        invoke_request("signed_read", &invoke, json!({ "expect_mutation": false })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let (_, before) = json_response(&app, get_request(&g("/commits?branch=main"), &read)).await;
-    let params = json!({"params":{"name":"Scoped","age":31}});
+    let params = json!({ "expect_mutation": true, "params":{"name":"Scoped","age":31}});
     let (status, _) = json_response(
         &app,
         invoke_request("signed_insert", &invoke, params.clone()),
@@ -244,7 +280,9 @@ async fn parked_stored_invocation_requires_a_serving_transition_barrier() {
         let body = Body::from_stream(futures::stream::once(async move {
             polled.send(()).unwrap();
             body_released.await.unwrap();
-            Ok::<_, std::io::Error>(Bytes::from_static(br#"{"params":{"name":"Alice"}}"#))
+            Ok::<_, std::io::Error>(Bytes::from_static(
+                br#"{"expect_mutation":false,"params":{"name":"Alice"}}"#,
+            ))
         }));
         let invocation_app = app.clone();
         let invocation =
@@ -275,7 +313,9 @@ async fn parked_stored_invocation_requires_a_serving_transition_barrier() {
             }
             let refused = app
                 .clone()
-                .oneshot(request(Body::from(r#"{"params":{"name":"Alice"}}"#)))
+                .oneshot(request(Body::from(
+                    r#"{"expect_mutation":false,"params":{"name":"Alice"}}"#,
+                )))
                 .await
                 .unwrap();
             assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -345,8 +385,13 @@ async fn parked_stored_invocation_requires_a_serving_transition_barrier() {
                 handle.engine.list_commits(None).await.unwrap()[0].graph_commit_id,
                 original_head
             );
-            let (status, output) =
-                json_response(&app, request(Body::from(r#"{"params":{"name":"Alice"}}"#))).await;
+            let (status, output) = json_response(
+                &app,
+                request(Body::from(
+                    r#"{"expect_mutation":false,"params":{"name":"Alice"}}"#,
+                )),
+            )
+            .await;
             assert_eq!(status, StatusCode::OK, "{output}");
             assert_eq!(output["rows"], json!([{ "p.age": 30 }]));
             assert!(!operations.snapshot().closed);
@@ -399,7 +444,9 @@ async fn parked_stored_invocation_requires_a_serving_transition_barrier() {
         .unwrap();
         let (status, output) = json_response(
             &build_app(state),
-            request(Body::from(r#"{"params":{"name":"Alice"}}"#)),
+            request(Body::from(
+                r#"{"expect_mutation":false,"params":{"name":"Alice"}}"#,
+            )),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{output}");
@@ -468,7 +515,7 @@ async fn invoke_stored_read_returns_rows() {
         invoke_request(
             "find_person",
             "t-invoke",
-            json!({ "params": { "name": "Alice" } }),
+            json!({ "expect_mutation": false, "params": { "name": "Alice" } }),
         ),
     )
     .await;
@@ -490,7 +537,7 @@ async fn invoke_stored_read_returns_rows() {
         invoke_request(
             "ranked_people",
             "t-invoke",
-            json!({ "params": { "q": "Alice" } }),
+            json!({ "expect_mutation": false, "params": { "q": "Alice" } }),
         ),
     )
     .await;
@@ -537,7 +584,11 @@ async fn invoke_stored_read_returns_rows() {
         drop(response);
         let (status, body) = json_response(
             &app,
-            invoke_request(name, "t-invoke", json!({"params":{"name":"Alice"}})),
+            invoke_request(
+                name,
+                "t-invoke",
+                json!({ "expect_mutation": false, "params":{"name":"Alice"}}),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::OK, "{name}: {body}");
@@ -554,7 +605,8 @@ async fn invoke_stored_read_returns_rows() {
         .header("authorization", "Bearer t-invoke")
         .header("omnigraph-if-graph-commit", "unused-on-reads")
         .body(Body::from(
-            serde_json::to_vec(&json!({ "params": { "name": "Alice" } })).unwrap(),
+            serde_json::to_vec(&json!({ "expect_mutation": false, "params": { "name": "Alice" } }))
+                .unwrap(),
         ))
         .unwrap();
     let (status, body) = json_response(&app, request).await;
@@ -625,10 +677,14 @@ async fn invoke_with_matching_expected_kind_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn invoke_stored_read_accepts_absent_or_empty_body() {
+async fn invoke_stored_read_distinguishes_omission_from_unknown_fields_issue_528() {
     let no_param_query = "query list_people() { match { $p: Person } return { $p.name } }";
+    let optional = "query opt_person($name: String?) { match { $p: Person { name: $name } } return { $p.name } }";
     let (_temp, app) = app_with_stored_queries(
-        &[("list_people", no_param_query, false)],
+        &[
+            ("list_people", no_param_query, false),
+            ("opt_person", optional, false),
+        ],
         &[("act-invoke", "t-invoke")],
         INVOKE_POLICY_YAML,
     )
@@ -636,54 +692,66 @@ async fn invoke_stored_read_accepts_absent_or_empty_body() {
 
     let (status, body) = json_response(
         &app,
-        invoke_request_bytes("list_people", "t-invoke", Body::empty(), None),
+        invoke_request(
+            "list_people",
+            "t-invoke",
+            json!({ "expect_mutation": false }),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["query_name"], "list_people");
 
+    // Even a parameterless read requires explicit intent and a JSON body.
     let (status, body) = json_response(
         &app,
         invoke_request_bytes(
             "list_people",
             "t-invoke",
-            Body::empty(),
-            Some("application/json"),
+            r#"{"expect_mutation":false}"#,
+            None,
         ),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{body}");
+    for input in ["", "{", "null", "{}", r#"{"expect_mutation":null}"#] {
+        let (status, body) = json_response(
+            &app,
+            invoke_request_bytes("list_people", "t-invoke", input, Some("application/json")),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{input}: {body}");
+        assert_eq!(body["code"], "bad_request", "{body}");
+    }
 
-    let (status, body) = json_response(
-        &app,
-        invoke_request_bytes(
-            "list_people",
-            "t-invoke",
-            Body::from("{}"),
-            Some("application/json"),
+    // Omission binds null. A typo must not silently do the same or select main.
+    let alice = json!({ "expect_mutation": false, "params": { "name": "Alice" } });
+    for (input, count) in [(json!({ "expect_mutation": false }), 0), (alice.clone(), 1)] {
+        let (status, body) =
+            json_response(&app, invoke_request("opt_person", "t-invoke", input)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["row_count"], count, "{body}");
+    }
+    for (name, input) in [
+        (
+            "opt_person",
+            json!({ "expect_mutation": false, "branchh": "probe", "params": { "name": "Alice" } }),
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "body: {body}");
-
-    let (status, body) = json_response(
-        &app,
-        invoke_request_bytes(
-            "list_people",
-            "t-invoke",
-            Body::from("{"),
-            Some("application/json"),
+        (
+            "opt_person",
+            json!({ "expect_mutation": false, "paramz": { "name": "Alice" } }),
         ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert!(
-        body["error"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("invalid stored-query invocation body"),
-        "malformed JSON should be rejected as bad request; body: {body}"
-    );
+        (
+            "opt_person",
+            json!({ "expect_mutation": false, "params": { "nmae": "Alice" } }),
+        ),
+        ("opt_person?branch=probe", alice),
+    ] {
+        let (status, body) =
+            json_response(&app, invoke_request(name, "t-invoke", input.clone())).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{name} {input}: {body}");
+        assert_eq!(body["code"], "bad_request", "{body}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -708,7 +776,7 @@ async fn invoke_stored_mutation_double_gates_on_change() {
         invoke_request(
             "add_person",
             "t-invoke",
-            json!({ "params": { "name": "Eve" } }),
+            json!({ "expect_mutation": true, "params": { "name": "Eve" } }),
         ),
     )
     .await;
@@ -731,8 +799,15 @@ async fn invoke_stored_mutation_double_gates_on_change() {
         assert_eq!(response.status(), StatusCode::OK);
         reads.push(response);
     }
-    let (status, _) =
-        json_response(&app, invoke_request("does_not_exist", "t-full", json!({}))).await;
+    let (status, _) = json_response(
+        &app,
+        invoke_request(
+            "does_not_exist",
+            "t-full",
+            json!({ "expect_mutation": false }),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
 
     // Has invoke_query + change → applied.
@@ -741,7 +816,7 @@ async fn invoke_stored_mutation_double_gates_on_change() {
         invoke_request(
             "add_person",
             "t-full",
-            json!({ "params": { "name": "Eve" } }),
+            json!({ "expect_mutation": true, "params": { "name": "Eve" } }),
         ),
     )
     .await;
@@ -765,7 +840,7 @@ async fn invoke_stored_query_bad_param_is_400() {
         invoke_request(
             "find_person",
             "t-invoke",
-            json!({ "params": { "name": 123 } }),
+            json!({ "expect_mutation": false, "params": { "name": 123 } }),
         ),
     )
     .await;
@@ -775,18 +850,25 @@ async fn invoke_stored_query_bad_param_is_400() {
         "400 should name the offending param; body: {body}"
     );
 
-    for params in [json!({}), json!({ "nmae": "Alice" })] {
+    for (params, error) in [
+        (json!({}), "parameter 'name' not provided"),
+        (
+            json!({ "nmae": "Alice" }),
+            "unknown stored query parameter 'nmae'",
+        ),
+    ] {
         let (status, body) = json_response(
             &app,
-            invoke_request("find_person", "t-invoke", json!({ "params": params })),
+            invoke_request(
+                "find_person",
+                "t-invoke",
+                json!({ "expect_mutation": false, "params": params }),
+            ),
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
         assert_eq!(body["code"], "bad_request", "body: {body}");
-        assert_eq!(
-            body["error"], "parameter 'name' not provided",
-            "body: {body}"
-        );
+        assert_eq!(body["error"], error, "body: {body}");
     }
 
     // The invocation's branch is used as written: a padded spelling of main
@@ -796,7 +878,7 @@ async fn invoke_stored_query_bad_param_is_400() {
         invoke_request(
             "find_person",
             "t-invoke",
-            json!({ "params": { "name": "Alice" }, "branch": "main " }),
+            json!({ "expect_mutation": false, "params": { "name": "Alice" }, "branch": "main " }),
         ),
     )
     .await;
@@ -825,7 +907,11 @@ async fn invoke_unknown_query_and_denied_actor_return_identical_404() {
     // Authorized actor, unknown query name → 404.
     let (unknown_status, unknown_body) = json_response(
         &app,
-        invoke_request("does_not_exist", "t-invoke", json!({})),
+        invoke_request(
+            "does_not_exist",
+            "t-invoke",
+            json!({ "expect_mutation": false }),
+        ),
     )
     .await;
     // Denied actor (no invoke_query), real query name → 404.
@@ -834,7 +920,7 @@ async fn invoke_unknown_query_and_denied_actor_return_identical_404() {
         invoke_request(
             "find_person",
             "t-noinvoke",
-            json!({ "params": { "name": "Alice" } }),
+            json!({ "expect_mutation": false, "params": { "name": "Alice" } }),
         ),
     )
     .await;
@@ -857,8 +943,11 @@ async fn invoke_unknown_query_and_denied_actor_return_identical_404() {
         reads.push(response);
     }
     for name in ["find_person", "add_person", "does_not_exist"] {
-        let (status, body) =
-            json_response(&app, invoke_request(name, "t-noinvoke", json!({}))).await;
+        let (status, body) = json_response(
+            &app,
+            invoke_request(name, "t-noinvoke", json!({ "expect_mutation": false })),
+        )
+        .await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
         assert_eq!(body, denied_body, "admission must not reveal {name}'s kind");
     }
@@ -883,13 +972,17 @@ async fn invoke_query_holder_without_read_sees_403_not_404() {
         invoke_request(
             "find_person",
             "t-invokeonly",
-            json!({ "params": { "name": "Alice" } }),
+            json!({ "expect_mutation": false, "params": { "name": "Alice" } }),
         ),
     )
     .await;
     let (absent_status, _) = json_response(
         &app,
-        invoke_request("does_not_exist", "t-invokeonly", json!({})),
+        invoke_request(
+            "does_not_exist",
+            "t-invokeonly",
+            json!({ "expect_mutation": false }),
+        ),
     )
     .await;
     assert_eq!(
@@ -1066,16 +1159,52 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
             .unwrap()
     }
 
-    let specs: &[(&str, &str, bool)] = &[(
-        "add_person",
-        "query add_person($name: String) { insert Person { name: $name } }",
-        false,
-    )];
+    let specs: &[(&str, &str, bool)] = &[
+        ("find_person", FIND_PERSON_GQ, false),
+        (
+            "add_person",
+            "query add_person($name: String) { insert Person { name: $name } }",
+            false,
+        ),
+    ];
     let (_temp, app) =
         app_with_stored_queries(specs, &[("act-full", "t-full")], INVOKE_POLICY_YAML).await;
     let stale_head = head_commit_id(&app).await;
 
-    let conditional_body = json!({ "params": { "name": "Refused" } });
+    let params = json!({ "name": "Refused" });
+    // Valid parameters and a matching head would allow the write on either
+    // route if a missing or mismatched assertion slipped through.
+    for input in [
+        json!({ "params": params }),
+        json!({ "expect_mutation": null, "params": params }),
+        json!({ "expect_mutation": false, "params": params }),
+        json!({ "expect_mutation": true, "branchh": "probe", "params": params }),
+        json!({ "expect_mutaton": false, "params": params }),
+    ] {
+        for request in [
+            invoke_request("add_person", "t-full", input.clone()),
+            invoke_with_graph_commit_precondition("add_person", input.clone(), &stale_head),
+        ] {
+            let (status, error) = json_response(&app, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{input}: {error}");
+            assert_eq!(error["code"], "bad_request", "{error}");
+            assert_eq!(error["disposition"]["effects"], "none", "{error}");
+        }
+    }
+    let (status, rows) = json_response(
+        &app,
+        invoke_request(
+            "find_person",
+            "t-full",
+            json!({ "expect_mutation": false, "params": params }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows["graph_commit_id"], stale_head, "{rows}");
+    assert_eq!(rows["row_count"], 0, "{rows}");
+
+    let conditional_body = json!({ "expect_mutation": true, "params": params });
     let request = axum::http::Request::builder()
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
         .uri(g("/queries/add_person/if-graph-commit"))
@@ -1112,7 +1241,7 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
         invoke_request(
             "add_person",
             "t-full",
-            json!({ "params": { "name": "Eve" } }),
+            json!({ "expect_mutation": true, "params": { "name": "Eve" } }),
         ),
     )
     .await;
@@ -1123,7 +1252,7 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
         &app,
         invoke_with_graph_commit_precondition(
             "add_person",
-            json!({ "params": { "name": "Zed" } }),
+            json!({ "expect_mutation": true, "params": { "name": "Zed" } }),
             &stale_head,
         ),
     )
@@ -1135,13 +1264,12 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
     );
     assert_eq!(body["precondition_failure"]["expected"], json!(stale_head));
 
-    // Current head passes and commits.
     let current_head = head_commit_id(&app).await;
     let (status, body) = json_response(
         &app,
         invoke_with_graph_commit_precondition(
             "add_person",
-            json!({ "params": { "name": "Zed" } }),
+            json!({ "expect_mutation": true, "params": { "name": "Zed" } }),
             &current_head,
         ),
     )
@@ -1180,7 +1308,7 @@ async fn app_with_stored_queries_on_process_defaults(
 #[tokio::test(flavor = "multi_thread")]
 async fn stored_read_with_a_compound_predicate_answers_on_the_process_engine() {
     let specs: &[(&str, &str, bool)] = &[("older_or_named", OLDER_OR_NAMED_GQ, false)];
-    let params = json!({ "params": { "name": "Bob" } });
+    let params = json!({ "expect_mutation": false, "params": { "name": "Bob" } });
     let (settings, sources) = omnigraph::settings::from_env_with(|variable| {
         (variable == "OMNIGRAPH_ENGINE").then(|| "v2".to_string())
     })
@@ -1362,17 +1490,27 @@ graphs:
         cluster_invoke(
             "knowledge",
             "add_person",
-            json!({ "params": { "slug": "one", "n": 1 } }),
+            json!({ "expect_mutation": true, "params": { "slug": "one", "n": 1 } }),
         ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
-    let (status, body) =
-        json_response(&app, cluster_invoke("knowledge", "clear_flag", json!({}))).await;
+    let (status, body) = json_response(
+        &app,
+        cluster_invoke(
+            "knowledge",
+            "clear_flag",
+            json!({ "expect_mutation": true }),
+        ),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["affected_nodes"], 1, "body: {body}");
-    let (status, body) =
-        json_response(&app, cluster_invoke("knowledge", "by_conj", json!({}))).await;
+    let (status, body) = json_response(
+        &app,
+        cluster_invoke("knowledge", "by_conj", json!({ "expect_mutation": false })),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     assert_eq!(body["row_count"], 1, "body: {body}");
     assert_eq!(body["rows"][0]["conj"], 0, "body: {body}");

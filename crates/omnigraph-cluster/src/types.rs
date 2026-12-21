@@ -1,8 +1,10 @@
-//! Public output/diagnostic types and internal state/sidecar/approval
+//! Public output/diagnostic types and internal state/approval
 //! models (moved verbatim from lib.rs in the modularization).
 
 use super::*;
 pub(crate) use crate::state_lock::StateLockFile;
+#[cfg(test)]
+pub(crate) use omnigraph_formats::cluster::ledger::STAMPED as STAMPED_LEDGER_VERSION;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -136,6 +138,31 @@ pub struct StateObservations {
 }
 
 impl StateObservations {
+    /// The observations of a ledger not yet read, under `root` as written:
+    /// the raw text of a root no store could be opened at is reported as it
+    /// was given.
+    pub(crate) fn unread(root: &str) -> Self {
+        Self {
+            state_path: omnigraph_storage::join_uri(root, crate::CLUSTER_STATE_FILE),
+            lock_path: omnigraph_storage::join_uri(root, crate::CLUSTER_LOCK_FILE),
+            state_found: false,
+            applied_config_digest: None,
+            state_revision: 0,
+            state_cas: None,
+            resource_count: 0,
+            locked: false,
+            lock_id: None,
+            lock_acquired: false,
+            acquired_lock_id: None,
+            lock_operation: None,
+            lock_created_at: None,
+            lock_pid: None,
+            lock_age_seconds: None,
+        }
+    }
+}
+
+impl StateObservations {
     pub(crate) fn observe_lock_metadata(&mut self, lock: &StateLockFile) {
         if lock.is_released() {
             self.locked = false;
@@ -187,7 +214,7 @@ pub enum PlanOperation {
 
 /// Expected disposition of a plan change; this is not an execution receipt.
 /// `Derived` is a graph composite that follows its accepted child resources;
-/// `Blocked` means v2 preflight forbids the complete proposed deployment.
+/// `Blocked` means preflight forbids the complete proposed deployment.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApplyDisposition {
@@ -209,8 +236,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// True for a policy change whose file digest is unchanged but whose
-    /// `applies_to` bindings differ from the applied revision (including the
-    /// pre-5A backfill case).
+    /// `applies_to` bindings differ from the applied revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub binding_change: bool,
     /// Metadata-only updates whose resource content digest is unchanged but
@@ -218,7 +244,7 @@ pub struct PlanChange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metadata_change: Option<PlanMetadataChange>,
     /// For schema updates: the engine's migration plan against the live
-    /// graph (RFC-004 §D7's data-aware preview). Absent when the preview is
+    /// graph (ADR 0004). Absent when the preview is
     /// unavailable (error `schema_preview_unavailable`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub migration: Option<SchemaMigrationPlan>,
@@ -277,7 +303,7 @@ pub enum StateSyncOperation {
     Observe,
 }
 
-/// Under which authority a command read the ledger (RFC 0049).
+/// Under which authority a command read the ledger (ADR 0049).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LedgerAuthority {
@@ -370,7 +396,7 @@ pub(crate) struct RawClusterConfig {
     #[serde(default)]
     pub(crate) metadata: Metadata,
     /// Storage root URI for everything the cluster stores: the state
-    /// ledger, catalog, sidecars, approvals, and derived graph roots.
+    /// ledger, catalog, sidecars, approvals, and graph roots.
     /// Absent ⇒ `file://<config-dir>` (the original layout, byte-compatible).
     /// `s3://bucket/prefix` or `az://container/prefix` puts the whole cluster
     /// on object storage.
@@ -461,14 +487,14 @@ impl From<ExternalBlobScopeConfig> for omnigraph::ExternalBlobExecutionScope {
     }
 }
 
-/// A named cluster embedding provider profile (RFC-012 Phase 5). `kind`/`base_url`/
+/// A named cluster embedding provider profile (RFC-012). `kind`/`base_url`/
 /// `model` default exactly as the engine's `EmbeddingConfig::from_env` does.
 /// `api_key`, when required, must be a `${NAME}` env reference resolved at
 /// serving boot, never an inline secret.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EmbeddingProviderConfig {
-    #[serde(default, alias = "provider", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
@@ -578,13 +604,34 @@ pub(crate) struct PolicyConfig {
     pub(crate) applies_to: Vec<String>,
 }
 
-// Historical audit sections survive explicit v1 conversion as data only.
-// No approval or recovery sidecar authorizes a v2 operation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AdmissionStamp {
+    pub(crate) lock_id: String,
+    pub(crate) generation: u64,
+}
+
+impl AdmissionStamp {
+    pub(crate) fn first(lock_id: &str) -> Self {
+        Self {
+            lock_id: lock_id.to_owned(),
+            generation: 1,
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.generation != 0 && crate::deployment::canonical_ulid(&self.lock_id)
+    }
+}
+
+// No approval or recovery sidecar authorizes a deployment operation.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClusterState {
     pub(crate) version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission_stamp: Option<AdmissionStamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) ledger_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -593,7 +640,6 @@ pub(crate) struct ClusterState {
     pub(crate) outstanding: Option<crate::deployment::OutstandingDeployment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
-    #[serde(default)]
     pub(crate) state_revision: u64,
     pub(crate) applied_revision: AppliedRevisionState,
     #[serde(default)]
@@ -609,6 +655,14 @@ pub(crate) struct ClusterState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AppliedRevisionState {
+    /// The root of each applied graph lifetime, by its name under `graphs/`
+    /// (`<id>.<incarnation>.omni`). The cluster's own location is not
+    /// recorded: [`ClusterStore::applied_graph_root`] resolves a name under
+    /// the root the ledger is read from.
+    ///
+    /// [`ClusterStore::applied_graph_root`]: crate::store::ClusterStore::applied_graph_root
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) graph_roots: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) schema_contracts: Option<BTreeMap<String, omnigraph::db::SchemaContractDigest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -623,11 +677,8 @@ pub(crate) struct AppliedRevisionState {
 #[serde(deny_unknown_fields)]
 pub(crate) struct StateResource {
     pub(crate) digest: String,
-    /// Policy resources only: the applied `applies_to` bindings, normalized
-    /// to typed refs (`cluster` | `graph.<id>`). Recorded so the state
-    /// ledger is serving-sufficient for the Phase-5 server boot (RFC-005
-    /// §D3). Absent on pre-5A entries (backfilled by the next apply) and on
-    /// non-policy resources.
+    /// Every policy resource records its applied `applies_to` bindings as
+    /// typed refs (`cluster` or `graph.<id>`). Other resources omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) applies_to: Option<Vec<String>>,
     /// Graph resources only: the applied `provider.embedding.<name>` binding.
@@ -640,53 +691,30 @@ pub(crate) struct StateResource {
     /// once at boot and injects the resulting engine config into the graph.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) embedding_profile: Option<EmbeddingProviderConfig>,
-    /// Graph resources only: the normalized policy for admitting new external
-    /// Blob references. Missing on older ledgers means the secure default,
-    /// [`omnigraph::ExternalBlobPolicy::Deny`].
+    /// The graph's policy for admitting new external Blob references.
+    /// An omitted policy defaults to [`omnigraph::ExternalBlobPolicy::Deny`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
 }
 
 impl ClusterState {
+    pub(crate) fn graph_root_name(&self, graph: &str) -> Result<&str, Diagnostic> {
+        self.applied_revision
+            .graph_roots
+            .get(graph)
+            .map(String::as_str)
+            .ok_or_else(|| {
+                Diagnostic::error(
+                    "graph_not_applied",
+                    graph_address(graph),
+                    "no applied graph root for this graph",
+                )
+            })
+    }
+
     pub(crate) fn outstanding_deployment_id(&self) -> Option<&str> {
         self.outstanding.as_ref().map(|pending| pending.id.as_str())
     }
-}
-
-/// Recovery-intent record for a graph-moving apply operation (RFC-004 §D2).
-/// Written under the state lock before the engine call that can create or
-/// move a graph manifest; deleted only after the cluster state CAS that
-/// records the outcome lands. The sweep (§D3) classifies survivors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct RecoverySidecar {
-    pub(crate) schema_version: u32,
-    pub(crate) operation_id: String,
-    pub(crate) started_at: String,
-    #[serde(default)]
-    pub(crate) actor: Option<String>,
-    pub(crate) kind: RecoverySidecarKind,
-    pub(crate) graph_id: String,
-    pub(crate) graph_uri: String,
-    #[serde(default)]
-    pub(crate) observed_manifest_version: Option<u64>,
-    #[serde(default)]
-    pub(crate) expected_manifest_version: Option<u64>,
-    pub(crate) desired_schema_digest: String,
-    #[serde(default)]
-    pub(crate) state_cas_base: Option<String>,
-    /// For graph_delete: the approval this operation consumes; lets a sweep
-    /// roll-forward consume it too.
-    #[serde(default)]
-    pub(crate) approval_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum RecoverySidecarKind {
-    GraphCreate,
-    SchemaApply,
-    GraphDelete,
 }
 
 #[cfg(test)]
@@ -703,6 +731,17 @@ mod embedding_provider_config_tests {
             model: Some("m".to_string()),
             api_key: Some("${OG_TEST_EMBED_KEY_A}".to_string()),
         };
+        // The ledger and captured config persist the canonical name and
+        // the unresolved reference, regardless of the process environment.
+        let stored = serde_json::to_value(&profile).unwrap();
+        assert_eq!(
+            stored,
+            serde_json::json!({
+                "kind": "openai-compatible",
+                "model": "m",
+                "api_key": "${OG_TEST_EMBED_KEY_A}",
+            })
+        );
         let config = profile.resolve().unwrap();
         assert_eq!(config.api_key, "secret-x");
         assert_eq!(config.model, "m");

@@ -1,8 +1,9 @@
 //! The read engine's operators, one per read `PhysicalNode` kind, with
 //! shared query memory accounting. Every operator holds one shape from
 //! `shape` (`Breaker`, `Streaming`, `Source`) and builds its output stream
-//! only through it, so its declared emission is the one it executes and the
-//! planner's `PipelineShape` needs no second declaration here. A breaker
+//! only through it, so its declared emission is the one it executes; the
+//! planner's `PipelineShape` is the same fact, and `lower.rs` `built` refuses
+//! a node whose operator emits otherwise. A breaker
 //! drains the input it needs, admits retained batches and work storage to
 //! the query's pool, and emits results in batch-size slices. The shape
 //! counts the polls of the stream it hands out and, where the node declares
@@ -24,6 +25,23 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
+
+// Graph operators with only Omnigraph IR or column slots have no DataFusion
+// expression roots for the physical-plan visitor.
+macro_rules! no_physical_expressions {
+    () => {
+        fn apply_expressions(
+            &self,
+            _visit: &mut dyn FnMut(
+                &std::sync::Arc<dyn datafusion::physical_expr::PhysicalExpr>,
+            ) -> datafusion::common::Result<
+                datafusion::common::tree_node::TreeNodeRecursion,
+            >,
+        ) -> datafusion::common::Result<datafusion::common::tree_node::TreeNodeRecursion> {
+            Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+        }
+    };
+}
 
 mod anti_join;
 mod catalogue;
@@ -55,7 +73,7 @@ mod text_match;
 mod validate;
 
 pub(super) use anti_join::{
-    AntiJoinMaskExec, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
+    AntiJoinMaskExec, KeptByKeys, OuterReferenceExec, OuterSlot, fresh_tag_column, tagged_schema,
 };
 pub(super) use catalogue::CatalogueExec;
 pub(super) use contains_join::ContainsJoinExec;
@@ -73,6 +91,7 @@ pub(super) use limit::LimitExec;
 pub(super) use metadata_count::MetadataCountExec;
 pub(super) use projection::ProjectionExec;
 pub(super) use rank_fuse::{ArmOrder, RankFuseExec};
+pub(super) use scan::lance_batch;
 use scan::{Filled, Needles};
 pub(super) use scan::{RuntimeFilterSlot, ScanExec, ScanSource};
 pub(super) use sort::{SortExec, SortKey};
@@ -84,7 +103,9 @@ pub(super) use validate::ValidateExec;
 const SWITCH: &str = "switch";
 
 /// One side of a switch the plan declares on a node: the access path a
-/// `HashJoin` ran through, the mode an `Expand` ended on.
+/// `HashJoin` ran through, the mode an `Expand` ended on, the way an
+/// `AntiJoin` with a declared fallback reached its kept rows (`Sequential`,
+/// its outer scan read whole, or `IdLookup`, the inner tree's keys fetched).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Switch {
@@ -92,10 +113,17 @@ pub(crate) enum Switch {
     IdLookup,
     Csr,
     IndexedScan,
+    Sequential,
 }
 
 impl Switch {
-    const ALL: [Self; 4] = [Self::HashJoin, Self::IdLookup, Self::Csr, Self::IndexedScan];
+    const ALL: [Self; 5] = [
+        Self::HashJoin,
+        Self::IdLookup,
+        Self::Csr,
+        Self::IndexedScan,
+        Self::Sequential,
+    ];
 
     fn from_slot(slot: usize) -> Option<Self> {
         Self::ALL.get(slot.checked_sub(1)?).copied()
@@ -201,8 +229,7 @@ pub(super) async fn drain_one(
 
 /// A produced batch under the schema the operator declared: columns matched
 /// by name, types exact, nothing missing or extra. A zero-row batch carries
-/// no data, so it is re-declared without a check (v1 shapes an empty
-/// hydration and an empty scan differently).
+/// no data, so it is re-declared without a check.
 pub(super) fn conform(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));
@@ -238,8 +265,7 @@ pub(super) fn conform(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBa
     RecordBatch::try_new(Arc::clone(schema), columns).map_err(OmniError::arrow_internal)
 }
 
-/// A produced batch re-declared by position: the RRF fusion concatenates
-/// slices of both legs positionally, as v1's `build_fused_batch` does.
+/// RRF fusion concatenates slices of both legs by column position.
 pub(super) fn conform_positional(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));

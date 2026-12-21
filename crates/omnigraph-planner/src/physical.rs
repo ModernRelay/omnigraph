@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::aggregate::AggregateSpec;
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
+use crate::cost::{
+    AccessPath, AntiJoinStrategy, EstimateRecord, ExpandMode, ExpandPolicy, ValidateRemoval,
+};
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
 use crate::logical::{
     ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, KeyJoinKind, LOGICAL_ID,
@@ -122,7 +124,6 @@ pub struct DatasetPin {
 pub struct Assumptions {
     pub params: BTreeSet<String>,
     pub settings: BTreeMap<String, String>,
-    #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub datasets: BTreeMap<String, Option<DatasetPin>>,
     pub gate_policy: GatePolicy,
@@ -189,11 +190,15 @@ fn is_false(value: &bool) -> bool {
 }
 
 /// One required first hop from a ranked binding: a top-level `Expand` that
-/// leaves it with `min_hops > 0`.
+/// leaves it with `min_hops > 0`. `far`, declared on an exact single hop
+/// only, is the filtered `Scan` a `HashJoin` builds the hop's destination
+/// from: the pre-pass then admits only the ranked rows with a neighbor that
+/// scan keeps, instead of any row with a neighbor at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hop {
     pub edge_type: String,
     pub direction: Direction,
+    pub far: Option<NodeId>,
 }
 
 /// A pre-pass the plan declares: before the tree runs, the run computes the
@@ -403,6 +408,48 @@ impl AccessPath {
     }
 }
 
+/// The `ScanSpec` of `input` when it is the unranked table scan of
+/// `outer_var` under no runtime filter: the outer side an `exists` block under
+/// `KeySet` may declare the `id_lookup` fallback over. Such a scan keeps
+/// exactly the rows of the table its pushed filters admit, and every key the
+/// block's inner tree yields names one of them, so the kept rows are the rows
+/// of the tree's distinct keys: when they are few against the table, the run
+/// fetches them by id through the scan's filters and projection and never
+/// reads the table; otherwise it reads the scan and keeps its rows by the key
+/// set. A `not` block keeps the complement and a count or aggregate block
+/// whose comparison is not an existence test (`count {…} > 0`, `>= 1` and
+/// `!= 0` are `exists` blocks) needs every match, so neither declares the
+/// fallback. A scan whose filter holds a full-text conjunct (`search`,
+/// `fuzzy`, `match_text`) declares a score column the id read does not yield,
+/// so it is not this scan either.
+pub fn outer_scan_of<'p>(
+    plan: &'p PhysicalPlan,
+    input: NodeId,
+    outer_var: &str,
+) -> Option<&'p ScanSpec> {
+    let Some(PhysicalNode::Scan {
+        source: ScanInput::Table,
+        spec,
+        ordered: false,
+        keys_only: false,
+        ranked: None,
+    }) = plan.node(input)
+    else {
+        return None;
+    };
+    let bound_to_outer = spec.binding.as_deref() == Some(outer_var);
+    let scores_text = spec.filter.as_ref().is_some_and(|predicate| {
+        predicate.gq_filters().iter().any(|filter| {
+            matches!(
+                filter.comparison_parts().map(|(left, _, _)| left),
+                Some(IRExpr::Search { .. } | IRExpr::Fuzzy { .. } | IRExpr::MatchText { .. })
+            )
+        })
+    });
+    (bound_to_outer && spec.runtime_filter.is_none() && !spec.table.is_catalogue() && !scores_text)
+        .then_some(spec.as_ref())
+}
+
 impl ScanInput {
     fn input(&self) -> Option<&NodeId> {
         match self {
@@ -470,7 +517,7 @@ pub enum OrderKey {
 
 impl OrderKey {
     /// A written or score sort key: ascending keys place nulls first,
-    /// descending keys nulls last (RFC 0047, "One total order").
+    /// descending keys nulls last (ADR 0047, "One total order").
     pub fn of(ordering: &IROrdering) -> Self {
         Self::Expr {
             expr: ordering.expr.clone(),
@@ -502,6 +549,9 @@ impl std::fmt::Display for OrderKey {
 /// The properties a physical node declares: derived after selection,
 /// recomputed when a later pass changes the node, never recomputed by an
 /// executor. Each is a bound the executor adapts within, never above.
+/// `estimate` is the planner's row estimate of the logical node this one was
+/// lowered from, with the rule that made it; `rows` is that number where the
+/// record exists.
 #[derive(Debug, Clone)]
 pub struct Properties {
     pub schema: SchemaRef,
@@ -510,6 +560,7 @@ pub struct Properties {
     pub work_bytes: Estimate,
     pub retained_limit: Option<u64>,
     pub sources: Vec<StatisticSource>,
+    pub estimate: Option<EstimateRecord>,
 }
 
 impl Properties {
@@ -526,6 +577,7 @@ impl Properties {
             "work_bytes": self.work_bytes,
             "retained_limit": self.retained_limit,
             "sources": self.sources,
+            "estimate": self.estimate,
         });
         if !query {
             let fields: Vec<&str> = self
@@ -933,10 +985,9 @@ physical_nodes! {
         sides: vec![],
         cut: None,
         order: None;
-    /// A correlated block over `input`. Under `Correlated` the `inner` tree's
-    /// leaf is an `OuterReference` to the input rows; under `KeySet` the inner
-    /// tree reads no outer rows and ends on `outer_var`'s identity, the key
-    /// the input rows are kept by.
+    /// A correlated block over `input`: `Correlated` starts the `inner` tree
+    /// from the input rows, `KeySet` ends it on `outer_var`'s identity; the
+    /// `fallback` is the `id_lookup` of `outer_scan_of`, or none.
     AntiJoin {
         input: NodeId,
         inner: NodeId,
@@ -944,6 +995,7 @@ physical_nodes! {
         predicate: SubqueryPredicate,
         aggregate: Option<AggregateSpec>,
         strategy: AntiJoinStrategy,
+        fallback: Option<AccessPath>,
     } => "AntiJoin" [input: NodeId, inner: NodeId]
         shape: PipelineShape::Breaker, sides: vec![*inner], cut: None, order: None;
     /// The enclosing rows, the leaf of a correlated `AntiJoin` inner tree.
@@ -1471,11 +1523,13 @@ impl PhysicalPlan {
                 predicate,
                 aggregate,
                 strategy,
+                fallback,
                 ..
             } => json!({
                 "node": node.name(),
                 "outer_var": outer_var,
                 "strategy": strategy,
+                "fallback": fallback,
                 "predicate": predicate.to_string(),
                 "aggregate": crate::typed::block_aggregate(&predicate.left, *aggregate),
                 "typed_left": crate::typed::block(&predicate.left),
@@ -1650,7 +1704,6 @@ impl PhysicalPlan {
         pipelines
     }
 
-    /// The output partitions of a pipeline's source.
     fn source_partitions(&self, source: &PipelineSource) -> u32 {
         match source {
             PipelineSource::Node(id) => match self.node(*id) {

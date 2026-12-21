@@ -1,6 +1,6 @@
 # Changes, Diffs and Change Feeds
 
-OmniGraph can describe what one commit changed, compare any two points in
+Omnigraph can describe what one commit changed, compare any two points in
 history, review what a branch changed, or deliver an ordered feed of changes
 on a branch. Every surface reports logical nodes and edges, not storage
 details, in one change shape.
@@ -44,6 +44,53 @@ A parentless commit returns `409` with reason `parentless_commit`. A diff
 that crosses a schema boundary returns `409` with reason
 `schema_boundary`; take a new baseline instead of treating either response
 as an empty change.
+
+## Compare copies in Rust
+
+The embedded Rust SDK can check a rebuilt graph against its source, even
+when they have different commit histories. Open each root separately.
+
+```rust
+use omnigraph::db::{ReadTarget, SnapshotId};
+
+let source = original.fingerprint(ReadTarget::branch("main")).await?;
+let copy = rebuilt.fingerprint(ReadTarget::branch("main")).await?;
+assert_eq!(source.algorithm, copy.algorithm);
+assert_eq!(source.graph_digest, copy.graph_digest);
+
+let pinned = ReadTarget::snapshot(SnapshotId::new(&source.commit_id));
+let again = original.fingerprint(pinned).await?;
+assert_eq!(source.graph_digest, again.graph_digest);
+```
+
+Compare the algorithm first. Different algorithms are incomparable. For
+`og-logical-v1`, a matching graph digest gives cryptographic evidence that
+the accepted schema and every logical row agree. On a mismatch, compare
+`schema_digest` and the entries in `types`. Each entry gives the kind,
+name, live row count and content digest, including for empty types.
+
+Generated IDs, key order, edge direction and managed Blob bytes matter.
+An external Blob contributes only its URI, offset and length. The read
+never opens the external object. Keep reports private because they reveal
+row counts and content equality.
+
+Each result names the captured commit. A branch selection also records
+its name and the lifetime ID when available. A later write can advance the
+branch during the read. For multiple branches, check the branch inventory,
+lifetimes and heads separately. There is no atomic cut across roots or
+branches. A historical read uses the schema accepted at that commit and
+fails if the complete view is unavailable.
+
+Each handle can reuse earlier reads by branch or commit ID. For a set of
+related branches, fingerprint their common base first on each root, then
+read the pinned commits on those same handles. Allow for a full scan when
+the engine cannot prove which rows changed.
+
+A fingerprint shares the local export slot with exports and change
+baselines. The operation returns a resource error on contention, after
+15 minutes, or above the memory budgets of 256 MiB per decoded batch
+including Blob buffers and 512 MiB per fingerprint tree across all types.
+A failed read returns no report.
 
 ## Compare two points
 
@@ -176,6 +223,31 @@ with a different scope, or using a page token as a cursor, returns `400`.
 The HTTP route is `GET /graphs/{graph_id}/changes`. Its `cursor`, `start`,
 and `page_token` parameters are mutually exclusive.
 
+### Resume after a permission change
+
+A new fork starts at its source's snapshot. Replaying the fork's history
+can also reveal values deleted before the fork. For HTTP polls and the MCP
+`changes_poll` tool, the server checks `read` on the requested branch and
+on the branch that wrote each commit before computing its changes.
+
+If the first commit requires a permission you lack, the poll fails with
+`403`. If the server already completed blocks, it returns them with
+`caught_up: false` and a cursor just before the denied commit. The next poll
+with that cursor fails with `403` while access remains denied. No commit is
+skipped. A saved cursor can reach this boundary after an upgrade or a policy
+change.
+
+- **To keep a replica in sync**, request the missing permission and resume
+  from the saved cursor, or install a [new baseline](#recover-from-a-retention-gap)
+  for the same branch and filters. The baseline requires `export`. If you
+  have only `read`, ask an authorized operator for the snapshot and its
+  matching `resume_cursor`. Starting further ahead would leave a gap.
+- **To follow only changes since the fork**, use `--start after:<commit-id>`
+  with the `from_commit_id` from that branch's creation receipt. You can also
+  find it in [`branch list --detailed`](index.md) if you have graph-wide
+  `read` for the listing. Otherwise ask the creator. A branch name can be
+  reused, so the name on an older commit cannot identify the fork point.
+
 ## Recover from a retention gap
 
 A cursor does not prevent `cleanup` from reclaiming old history. When a feed,
@@ -213,7 +285,7 @@ resumed feed begins with commits after the captured snapshot.
 
 Baseline kind and type filters select the snapshot contents. An operation
 filter applies only to the resumed feed. Baselines require the `export`
-policy action; commit changes, diffs and feed polling require `read`. A diff
+policy action. Commit changes, diffs and feed polling require `read`. A diff
 needs `read` on the branch each side resolves to; a side the actor cannot read
 answers `404` exactly as a side that names nothing, whatever the other side
 names. The engine reads a commit whose branch was deleted while a live

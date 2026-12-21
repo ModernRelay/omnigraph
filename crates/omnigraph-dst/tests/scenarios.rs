@@ -32,6 +32,26 @@ use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
 use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter};
 
+/// The test binary's global subscriber, installed before any test runs: it
+/// enables nothing and keeps every callsite's process-wide cached interest
+/// dynamic, so `trace::capture_trace` records every event its thread emits,
+/// whichever thread hit the callsite first
+/// ([log capture](../../../docs/dev/testing.md#log-capture)).
+#[ctor::ctor(unsafe)]
+fn keep_callsite_interest_dynamic() {
+    use tracing::subscriber::{Interest, NoSubscriber};
+    use tracing_subscriber::filter::dynamic_filter_fn;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    // No registry: a span closed outside its own subscriber's scope releases
+    // its parent through this one, which must ignore an id it never issued.
+    let keeper = NoSubscriber::new()
+        .with(dynamic_filter_fn(|_, _| false).with_callsite_filter(|_| Interest::sometimes()));
+    // Nothing else runs before `main`, so the global default is unset; a
+    // constructor must not panic, so a refusal is ignored, not unwrapped.
+    let _ = tracing::subscriber::set_global_default(keeper);
+}
+
 fn session(db: Omnigraph) -> Session {
     Session::from_defaults(Arc::new(db), SessionSettings::default())
 }
@@ -564,7 +584,19 @@ fn dst_sessions_agree_and_replay() {
 #[test]
 #[serial]
 fn dst_maintenance_commit_uses_execution_branch() {
-    for (seed, write, op) in [(228_301, 84, 13), (228_317, 95, 9)] {
+    for (seed, op) in [(228_301, 13), (228_317, 9)] {
+        // Both streams generate Optimize for b0, but maintenance acts on main.
+        // Cut its second physical write regardless of earlier control writes.
+        let prefix = run_universe(
+            &format!("shared-memory://dst-maintenance-prefix-{seed}"),
+            &Scenario {
+                seed,
+                ops: op,
+                die_at_write: Some(usize::MAX),
+                ..Default::default()
+            },
+        );
+        let write = prefix.writes_observed + 2;
         let report = run_universe(
             &format!("shared-memory://dst-maintenance-commit-{seed}"),
             &Scenario {
@@ -575,6 +607,10 @@ fn dst_maintenance_commit_uses_execution_branch() {
             },
         );
         assert!(report.crash_state_hit);
+        assert_eq!(
+            report.maintenance_reruns, 1,
+            "the cut must exercise maintenance"
+        );
         assert!(report.reconcile_verdicts.iter().any(|(tag, outcome, _)| {
             tag == &format!("crash-state:write#{write}@op{op}") && outcome == "Applied"
         }));
@@ -1275,7 +1311,7 @@ fn dst_unbounded_staleness_probe() {
 /// (the shim's documented "draw order binds" limitation) — so retry
 /// OUTCOMES, not just counters, can flip between same-seed runs. This is
 /// the exact leak the prepared upstream Lance deterministic-mode
-/// contribution closes (RFC 0037, Determinism: what remains, item 1);
+/// contribution closes (ADR 0037, Determinism: what remains, item 1);
 /// once it lands, assert two-run `replay_normalized` equality here.
 #[test]
 #[serial]
@@ -1307,7 +1343,7 @@ fn dst_lance_realm_faults_bite_and_oracles_hold() {
 
 /// Availability panel under a short, harsh fault plan (issue #554's
 /// descendant). The 13 seeds once wedged a live handle on its own failed
-/// attempt's recovery sidecar; since RFC 0067 no writer arms a recovery
+/// attempt's recovery sidecar; since ADR 0067 no writer arms a recovery
 /// operation, so nothing can wedge and every seed must run green under the
 /// same weather — any red here is a genuine availability or oracle
 /// regression. ops is deliberately SHORT and error_pct HIGH so retry
@@ -1340,7 +1376,7 @@ fn dst_availability_panel_survives_harsh_faults_issue_554() {
 
 // The arbitration-widening regression pin
 // (`dst_keep_serving_widened_arbitration_no_false_reds` and its seed
-// search) retired with RFC 0067's last sidecar writer: a keep-serving
+// search) retired with ADR 0067's last sidecar writer: a keep-serving
 // deferral needs a live handle refused on a pending recovery operation,
 // and no writer the workload reaches arms one any more (the 0..60 search
 // found no seed entering the shape). The keep-serving machinery itself
@@ -1387,7 +1423,7 @@ fn dst_ack_loss_bite_and_replay() {
     assert!(
         a.acks_lost > 0,
         "acknowledgements should actually be lost (acks_lost={}); the adapter realm's routine \
-         writes are Optimize's CSR persist since RFC 0067 removed the sidecars and the reaper \
+         writes are Optimize's CSR persist since ADR 0067 removed the sidecars and the reaper \
          moved to the Lance realm, so every one of them loses its ack here",
         a.acks_lost
     );
@@ -1395,7 +1431,7 @@ fn dst_ack_loss_bite_and_replay() {
 }
 
 // The ack-loss client-retry pin (`dst_ack_loss_client_retry` and its seed
-// search) retired with RFC 0067's last sidecar writer: the standard
+// search) retired with ADR 0067's last sidecar writer: the standard
 // workload's only adapter-realm write whose lost acknowledgement failed an
 // op was the recovery sidecar, so no fault seed can exercise a client
 // retry any more (the search enumerated 80 schedules with zero retries).
@@ -1408,7 +1444,7 @@ fn dst_ack_loss_bite_and_replay() {
 /// Write-class calls of Lance's own table IO — data files, txn files, and
 /// the `__manifest` dataset's commit puts, the graph-publication door
 /// itself — have their acknowledgement lost AFTER the store applied them.
-/// Under RFC 0067 nothing becomes graph-visible before the manifest
+/// Under ADR 0067 nothing becomes graph-visible before the manifest
 /// commit, a failed attempt is presumed aborted, and a promotion replay is
 /// refused over its own twin, so every schedule must land in a state the
 /// arbitration accepts ("reconcile arbitrates which picture holds"): an
@@ -2178,7 +2214,7 @@ fn dst_sensitivity_maintenance_rerun_failure_is_red() {
 /// engine ACCEPTED. Rerun exactly those census cells with the prediction
 /// reason log on (`DST_PREDICT_LOG`), so every disagreement names its
 /// rejecting rule (both-changed-differently / H-B referential; the H-A
-/// born-on-both rule is retired, RFC 0044) and its evidence — engine bug
+/// born-on-both rule is retired, ADR 0044) and its evidence — engine bug
 /// XOR wrong model belief, and the reason decides which.
 #[test]
 #[serial]
@@ -2199,7 +2235,7 @@ fn dst_predict_triage() {
             .expect("triage window in catalog");
         for base in [40_000u64, 50_000, 60_000] {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 probe_window: Some(window),
                 reach_target: Some(window),
@@ -2266,6 +2302,117 @@ fn dst_milestone_never_remerges_merged_branch() {
     );
     let b = run_universe("shared-memory://dst-milestone-remerge-b", &sc);
     omnigraph_dst::harness::assert_strict_replay(&a, &b, "milestone-remerge pin: strict replay");
+}
+
+/// A fresh fork checks the durable release in the gap between its completion
+/// and the first physical delete. Recovery keeps an independently rooted fork
+/// point and still removes other versions in the same table.
+#[cfg(feature = "failpoints")]
+#[test]
+#[serial]
+fn dst_fork_in_the_release_to_delete_window_issue_1589() {
+    use omnigraph::db::CleanupPolicyOptions;
+    use omnigraph::error::OmniError;
+    use omnigraph::seams::catalog::CLEANUP_POST_RELEASE_COMPLETION;
+
+    let _scenario = omnigraph::seams::FailScenario::setup();
+    struct ForkAfterRelease;
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ForkAfterRelease {
+        type Output = u64;
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _: u64) -> u64 {
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let retained = db.resolve_snapshot("main").await.unwrap();
+            let retained_rows = person_rows(&db).await;
+            db.branch_create("retaining-fork").await.unwrap();
+
+            let insert = |name| mixed_params(&[("$name", name)], &[("$age", 32)]);
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("middle"))
+                .await
+                .unwrap();
+            let released = db.resolve_snapshot("main").await.unwrap();
+            let middle_rows = person_rows(&db).await;
+            mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("head"))
+                .await
+                .unwrap();
+            let live_rows = person_rows(&db).await;
+            let policy = CleanupPolicyOptions {
+                keep_versions: Some(1),
+                older_than: None,
+            };
+            {
+                let _interrupted = CLEANUP_POST_RELEASE_COMPLETION.fail_once_at(1);
+                let err = db.cleanup_as(policy.clone(), None).await.unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains(CLEANUP_POST_RELEASE_COMPLETION.name()),
+                    "{err}"
+                );
+            }
+            drop(db);
+            let successor =
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap();
+            // Read the released commit while every table pin still opens. A fork
+            // must be refused even in this window or cleanup can delete its pins.
+            assert_eq!(
+                person_rows_target(&successor, released.clone().into()).await,
+                middle_rows
+            );
+            let refusal = successor
+                .branch_create_from(released.clone(), "late-fork")
+                .await
+                .unwrap_err()
+                .into_completion_evidence()
+                .0;
+            assert!(
+                matches!(&refusal, OmniError::SnapshotReleased { graph_commit_id }
+                if graph_commit_id == released.as_str()),
+                "{refusal:?}"
+            );
+            successor
+                .branch_create_from(retained, "from-retained-base")
+                .await
+                .unwrap();
+
+            let rows = successor.cleanup_as(policy, None).await.unwrap();
+            assert!(rows.iter().all(|table| table.error.is_none()), "{rows:?}");
+            let removed = rows
+                .iter()
+                .find(|table| table.type_key == "node:Person")
+                .unwrap()
+                .manifests_removed;
+            assert!(removed > 0);
+            assert_eq!(
+                person_rows_on(&successor, "from-retained-base").await,
+                retained_rows
+            );
+            assert_eq!(person_rows(&successor).await, live_rows);
+            removed
+        }
+    }
+    let replay = |name| {
+        let environment = omnigraph_dst::memory::MemoryEnvironment::new(
+            format!("shared-memory://dst-fork-after-release-{name}"),
+            1589,
+            omnigraph_dst::UniverseProcess::Shared,
+        );
+        let run = omnigraph_dst::run_universe(&environment, &ForkAfterRelease);
+        run.cleanup.unwrap().unwrap();
+        run.result.unwrap().unwrap()
+    };
+    assert_eq!(replay("a"), replay("b"));
 }
 
 /// Branch creation reads stay independent of unrelated retired history.
@@ -2642,6 +2789,100 @@ fn merge_history_cost_rows(replay: &str) -> String {
     rows
 }
 
+/// Keep the same sparse delta and vary the extent of its one parent fragment.
+fn commit_changes_cost_rows(replay: &str) -> String {
+    use omnigraph::changes::{ChangeFeedScope, ChangeOpKind};
+
+    struct CommitChangesCost {
+        extent: usize,
+        label: &'static str,
+        continuation: &'static str,
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for CommitChangesCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_changes_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    "node Person {\n    name: String @key\n    age: I32?\n}\n",
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let person = |index: usize, age: u32| {
+                format!(r#"{{"type":"Person","data":{{"name":"p{index:06}","age":{age}}}}}"#)
+            };
+            let rows: Vec<_> = (0..self.extent).map(|index| person(index, 0)).collect();
+            db.load("main", &rows.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let updates = [0, 128].map(|index| person(index, 1));
+            let updated = db
+                .load_with_receipt("main", &updates.join("\n"), LoadMode::Replace)
+                .await
+                .unwrap();
+            let detached = db.detach();
+            let db = detached.attach(Arc::new(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            ));
+            let page = async |token: Option<String>| {
+                db.commit_changes_page(
+                    &updated.commit.graph_commit_id,
+                    &ChangeFeedScope::default(),
+                    token.as_deref(),
+                    Some(1),
+                    None,
+                )
+                .await
+                .unwrap()
+            };
+            omnigraph_dst::cost::set_label(self.label);
+            let first = page(None).await;
+            omnigraph_dst::cost::set_label(self.continuation);
+            let next = page(Some(first.next_page_token.unwrap())).await;
+            omnigraph_dst::cost::set_label("_changes_verify");
+            assert!(next.next_page_token.is_none());
+            for (block, id) in [(first.block, "p000000"), (next.block, "p000128")] {
+                assert_eq!(block.changes.len(), 1);
+                assert_eq!(block.changes[0].id, id);
+                assert_eq!(block.changes[0].op, ChangeOpKind::Update);
+            }
+        }
+    }
+
+    let mut rows = String::new();
+    for (extent, label, continuation) in [
+        (512, "CommitChangesPage512", "CommitChangesContinuation512"),
+        (
+            8_192,
+            "CommitChangesPage8192",
+            "CommitChangesContinuation8192",
+        ),
+    ] {
+        rows.push_str(&labeled_cost_rows_of(
+            format!("shared-memory://dst-changes-cost-{replay}-{label}"),
+            &CommitChangesCost {
+                extent,
+                label,
+                continuation,
+            },
+            &[label, continuation],
+        ));
+    }
+    rows
+}
+
 /// The cost of a one-row update after `commits` one-row inserts, each on a
 /// reopened handle, before and after `optimize`. Every insert lands as its
 /// own fragment; the update's key filter reads every fragment until
@@ -2892,36 +3133,36 @@ query widen($title: String) {
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
-/// index bytes). A keyed `insert` (`KeyedInsert`), a whole-row `update`
-/// (`KeyedUpdate`) and a `load --mode merge` of one present and one new row
-/// (`MergeLoadPresent`, `MergeLoadNew`) reach their rows through the index:
-/// the update's `<key> = v` match adds the derived id conjunct, and an upsert
-/// whose rows are all new or all present skips Lance's full-table merge
-/// join. Their calls do not follow the fragment count. The rows of the two
-/// sizes differ only in one GET of `KeyedInsert`, the first write after the
-/// reopen, which the forced join paid as well (it read 10 and 25). At 2
-/// fragments the two writes before `MergeLoadPresent` leave as many fragments
-/// uncovered as covered, so it keeps the join; each write after the first
-/// finds the dataset the previous one committed in the handle cache, so that
-/// join reads no more objects than the probe does at 16 fragments.
+/// index bytes). Measure the strict insert, update and whole replacements
+/// of one present and one new id, then a sparse load and mutation of the
+/// same id. Both sparse writes keep `age` while changing `note` and probe
+/// the pinned image. The earlier writes leave uncovered fragments, so the
+/// two sizes can take different read paths. The call counts must stay
+/// bounded even when the fragment count grows eightfold.
 fn keyed_write_table_size_cost_rows(replay: &str) -> String {
-    const SCHEMA: &str = "node Person {\n    slug: String @key\n    age: I32\n}\n";
+    const SCHEMA: &str =
+        "node Person {\n    slug: String @key\n    age: I32\n    note: String?\n}\n";
     const WRITES: &str = r#"
 query insert_one() {
     insert Person { slug: "new-0", age: 1 }
+}
+query partial() {
+    upsert Person { slug: "p0005", note: "updated" }
 }
 query update_one() {
     update Person set { age: 2 } where slug = "p0003"
 }
 "#;
-    const SIZES: [(u32, [&str; 4]); 2] = [
+    const SIZES: [(u32, [&str; 6]); 2] = [
         (
             2,
             [
                 "KeyedInsertFragments2",
                 "KeyedUpdateFragments2",
-                "MergeLoadPresentFragments2",
-                "MergeLoadNewFragments2",
+                "ReplaceLoadPresentFragments2",
+                "ReplaceLoadNewFragments2",
+                "UpsertLoadFragments2",
+                "UpsertStatementFragments2",
             ],
         ),
         (
@@ -2929,15 +3170,17 @@ query update_one() {
             [
                 "KeyedInsertFragments16",
                 "KeyedUpdateFragments16",
-                "MergeLoadPresentFragments16",
-                "MergeLoadNewFragments16",
+                "ReplaceLoadPresentFragments16",
+                "ReplaceLoadNewFragments16",
+                "UpsertLoadFragments16",
+                "UpsertStatementFragments16",
             ],
         ),
     ];
 
     struct KeyedWriteCost {
         fragments: u32,
-        labels: [&'static str; 4],
+        labels: [&'static str; 6],
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for KeyedWriteCost {
@@ -2988,17 +3231,26 @@ query update_one() {
             omnigraph_dst::cost::set_label(self.labels[2]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"p0005","age":50}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
             omnigraph_dst::cost::set_label(self.labels[3]);
             db.load_jsonl(
                 r#"{"type":"Person","data":{"slug":"new-1","age":51}}"#,
-                LoadMode::Merge,
+                LoadMode::Replace,
             )
             .await
             .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[4]);
+            db.load_jsonl(
+                r#"{"type":"Person","data":{"slug":"p0005","note":"load"}}"#,
+                LoadMode::Upsert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label(self.labels[5]);
+            db.mutate("main", WRITES, "partial", &params).await.unwrap();
             omnigraph_dst::cost::set_label("_keyed_write_verify");
             assert_eq!(
                 count_rows(&db, "node:Person").await,
@@ -3047,6 +3299,11 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "ReadWarmHop",
         "ReadStaleLookup",
         "ReadStaleHop",
+        "FingerprintCold",
+        "FingerprintWarm",
+        "FingerprintDelta",
+        "FingerprintPinnedFork",
+        "FingerprintPinnedRepeat",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3181,6 +3438,61 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .to_rust_json()
             .unwrap();
         assert_eq!(bob, serde_json::json!([{"p.name": "Bob", "p.age": 40}]));
+
+        // Start the fingerprint with a fresh handle, then measure both
+        // reuse paths. The writer has never fingerprinted this graph.
+        let target = || omnigraph::db::ReadTarget::branch("main");
+        let fresh = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[7]);
+        let cold = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[8]);
+        let warm = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_external_commit");
+        writer
+            .mutate(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
+            )
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[9]);
+        let delta = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let reference = writer.fingerprint(target()).await.unwrap();
+        assert_eq!(cold.graph_digest, warm.graph_digest);
+        assert_ne!(warm.graph_digest, delta.graph_digest);
+        assert_eq!(delta.graph_digest, reference.graph_digest);
+
+        // Pin the fork by ID from a reader bound to main. On the repeat the
+        // cache holds both the initial base and the selected fork.
+        writer.branch_create("copy").await.unwrap();
+        writer
+            .mutate(
+                "copy",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 42)]),
+            )
+            .await
+            .unwrap();
+        let pinned =
+            omnigraph::db::ReadTarget::snapshot(writer.resolve_snapshot("copy").await.unwrap());
+        omnigraph_dst::cost::set_label(&labels[10]);
+        let fork = fresh.fingerprint(pinned.clone()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[11]);
+        let repeat = fresh.fingerprint(pinned).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let expected = writer
+            .fingerprint(omnigraph::db::ReadTarget::branch("copy"))
+            .await
+            .unwrap();
+        assert_ne!(delta.graph_digest, fork.graph_digest);
+        assert_eq!(fork.graph_digest, expected.graph_digest);
+        assert_eq!(fork, repeat);
     }
 }
 
@@ -3299,6 +3611,215 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
         format!("shared-memory://dst-graph-index-retention-cost-{replay}"),
         &GraphIndexRetentionCost,
         &GRAPH_INDEX_RETENTION_LABELS,
+    )
+}
+
+/// A cold read combining two posting-backed text predicates, an indexed ID
+/// list and a scalar refinement. Measure the row evaluation of the scalar
+/// filter while both text indexes contain postings.
+fn boolean_text_filter_cost_rows(replay: &str) -> String {
+    const LABEL: &str = "BooleanTextFilter";
+    const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
+    const QUERY: &str = r#"
+query matching() {
+    match {
+        $d: Doc { open: true }
+        $d.@id in ["hit", "closed", "body", "summary"]
+        search($d.body, "needle")
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+"#;
+
+    struct BooleanTextFilter;
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for BooleanTextFilter {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_boolean_text_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let data = [
+                r#"{"type":"Doc","data":{"slug":"hit","body":"needle","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"closed","body":"needle","summary":"beacon","open":false}}"#,
+                r#"{"type":"Doc","data":{"slug":"body","body":"needle","summary":"other","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"summary","body":"other","summary":"beacon","open":true}}"#,
+                r#"{"type":"Doc","data":{"slug":"outside","body":"needle","summary":"beacon","open":true}}"#,
+            ]
+            .join("\n");
+            writer.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(LABEL);
+            let matches = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERY,
+                    "matching",
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            assert_eq!(matches, serde_json::json!([{"d.slug": "hit"}]));
+        }
+    }
+
+    labeled_cost_rows(
+        format!("shared-memory://dst-boolean-text-cost-{replay}"),
+        &BooleanTextFilter,
+        LABEL,
+    )
+}
+
+/// An `exists` block over a 64-row table, each read on a freshly opened handle:
+/// one matching key before the id BTREE exists (the block reads its outer scan),
+/// then one key and six keys after it (few keys are fetched by id, many scanned).
+fn exists_block_cost_rows(replay: &str) -> String {
+    const SCHEMA: &str = "node Person {\n slug: String @key\n}\nnode Post {\n slug: String @key\n}\nnode Tag {\n slug: String @key\n}\nedge Authored: Person -> Post\nedge Tagged: Post -> Tag\n";
+    const QUERIES: &str = r#"
+query few() {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: "rare" }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+query many() {
+    match {
+        $p: Person
+        exists {
+            $post: Post
+            $t: Tag { slug: "common" }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+"#;
+    const LABELS: [&str; 3] = [
+        "ExistsBlockFewKeysNoIdIndex",
+        "ExistsBlockFewKeys",
+        "ExistsBlockManyKeys",
+    ];
+
+    struct ExistsBlockCost;
+
+    impl ExistsBlockCost {
+        async fn authors(
+            resources: &omnigraph_dst::memory::MemoryStorage,
+            label: &str,
+            query: &str,
+        ) -> Vec<String> {
+            omnigraph_dst::cost::set_label("_exists_block_open");
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(label);
+            let rows = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERIES,
+                    query,
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            omnigraph_dst::cost::set_label("_exists_block_verify");
+            let mut slugs: Vec<String> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["p.slug"].as_str().unwrap().to_string())
+                .collect();
+            slugs.sort();
+            slugs
+        }
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for ExistsBlockCost {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_exists_block_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut seed: Vec<String> = (0..64)
+                .map(|row| format!(r#"{{"type":"Person","data":{{"slug":"p{row:02}"}}}}"#))
+                .collect();
+            seed.push(r#"{"type":"Tag","data":{"slug":"rare"}}"#.to_string());
+            seed.push(r#"{"type":"Tag","data":{"slug":"common"}}"#.to_string());
+            for (post, author, tag) in [
+                ("r0", "p01", "rare"),
+                ("c0", "p10", "common"),
+                ("c1", "p11", "common"),
+                ("c2", "p12", "common"),
+                ("c3", "p13", "common"),
+                ("c4", "p14", "common"),
+                ("c5", "p15", "common"),
+            ] {
+                seed.push(format!(r#"{{"type":"Post","data":{{"slug":"{post}"}}}}"#));
+                seed.push(format!(
+                    r#"{{"edge":"Authored","from":"{author}","to":"{post}"}}"#
+                ));
+                seed.push(format!(
+                    r#"{{"edge":"Tagged","from":"{post}","to":"{tag}"}}"#
+                ));
+            }
+            writer
+                .load_jsonl(&seed.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+            let unindexed = Self::authors(resources, LABELS[0], "few").await;
+            omnigraph_dst::cost::set_label("_exists_block_index");
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            let few = Self::authors(resources, LABELS[1], "few").await;
+            let many = Self::authors(resources, LABELS[2], "many").await;
+            assert_eq!(unindexed, ["p01"]);
+            assert_eq!(few, ["p01"]);
+            assert_eq!(many, ["p10", "p11", "p12", "p13", "p14", "p15"]);
+        }
+    }
+
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-exists-block-cost-{replay}"),
+        &ExistsBlockCost,
+        &LABELS,
     )
 }
 
@@ -3434,6 +3955,167 @@ query nearest_docs($q: Vector(2)) {
     )
 }
 
+/// `index build` of a vector index on a reopened handle, in the two lagging
+/// states it rebuilds. `VectorIndexRefreshEmptied`: an `update` of the vector
+/// beside an unassigned Blob is a column patch, which withdrew the index's
+/// only fragment, so no segment covers a fragment; the build rebuilds the
+/// vector index alone, with the engine's own partition count and without a
+/// statistics read (before, that read named no count and the build failed on
+/// every run). `VectorIndexRefreshLagging`, for comparison: a load appended a
+/// second fragment, so the build reads the index's statistics to keep its
+/// partition count and rebuilds it over both fragments, and also refreshes
+/// the id BTREE, which the append left lagging too. The setup is the one of
+/// the engine test
+/// `index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
+/// whose carried columns make the patch cheaper than a row rewrite.
+fn vector_index_recovery_cost_rows(replay: &str) -> String {
+    const SCHEMA: &str = "node D {\n    slug: String @key\n    n: I64?\n    s: String?\n    b: Blob?\n    v: Vector(4)? @index\n}\n";
+    const PATCH: &str = r#"
+query patch($v: Vector(4)) {
+    update D set { v: $v } where slug in ["k2", "k5"]
+}
+"#;
+    const LABELS: [&str; 2] = ["VectorIndexRefreshLagging", "VectorIndexRefreshEmptied"];
+
+    struct VectorIndexRecoveryCost {
+        emptied: bool,
+    }
+
+    /// The segments of the vector index on `v`, and how many of them cover
+    /// a fragment.
+    async fn vector_segments(db: &Omnigraph) -> (usize, usize) {
+        let table = snapshot_main(db)
+            .await
+            .unwrap()
+            .open_dataset("node:D")
+            .await
+            .unwrap();
+        let field = table.schema().field("v").unwrap().id;
+        let indices = table.load_indices().await.unwrap();
+        let segments = indices
+            .iter()
+            .filter(|index| index.fields == [field])
+            .collect::<Vec<_>>();
+        let covering = segments
+            .iter()
+            .filter(|segment| {
+                segment
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_none_or(|bitmap| !bitmap.is_empty())
+            })
+            .count();
+        (segments.len(), covering)
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage>
+        for VectorIndexRecoveryCost
+    {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            use omnigraph::db::{BuiltIndex, BuiltIndexAction, BuiltIndexKind};
+            use omnigraph_compiler::query::ast::Literal;
+            omnigraph_dst::cost::set_label("_vector_recovery_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(
+                concat!(
+                    r#"{"type":"D","data":{"slug":"k2","v":null}}"#,
+                    "\n",
+                    r#"{"type":"D","data":{"slug":"k5","v":[1.0,-2.0,-2.0,-1.0]}}"#,
+                ),
+                LoadMode::Replace,
+            )
+            .await
+            .unwrap();
+            db.ensure_indices_as(None).await.unwrap();
+            assert_eq!(vector_segments(db.db()).await, (1, 1));
+            if self.emptied {
+                let mut params = omnigraph_compiler::ir::ParamMap::new();
+                params.insert(
+                    "v".to_string(),
+                    Literal::List(
+                        [2.0, 1.0, 0.5, 0.0]
+                            .into_iter()
+                            .map(Literal::Float)
+                            .collect(),
+                    ),
+                );
+                db.mutate("main", PATCH, "patch", &params).await.unwrap();
+                // The state this row measures: the index keeps its
+                // definition but no segment covers a fragment.
+                assert_eq!(vector_segments(db.db()).await, (1, 0));
+            } else {
+                db.load_jsonl(
+                    r#"{"type":"D","data":{"slug":"k7","v":[0.0,1.0,2.0,3.0]}}"#,
+                    LoadMode::Append,
+                )
+                .await
+                .unwrap();
+                assert_eq!(vector_segments(db.db()).await, (1, 1));
+            }
+            drop(db);
+            let db = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            let label = LABELS[usize::from(self.emptied)];
+            omnigraph_dst::cost::set_label(label);
+            let built = db.db().ensure_indices_on_as("main", None).await;
+            omnigraph_dst::cost::set_label("_vector_recovery_verify");
+            let built = built.unwrap();
+            let refreshed = |property: &str, kind| BuiltIndex {
+                type_key: "node:D".to_string(),
+                property: property.to_string(),
+                kind,
+                action: BuiltIndexAction::Refreshed,
+            };
+            let mut expected = vec![refreshed("v", BuiltIndexKind::Vector)];
+            if !self.emptied {
+                expected.insert(0, refreshed("@id", BuiltIndexKind::Btree));
+            }
+            assert_eq!(built.indexes, expected, "{label}");
+            assert!(
+                built.pending.iter().all(|pending| pending.property != "v"),
+                "{label}: {:?}",
+                built.pending
+            );
+            assert_eq!(vector_segments(db.db()).await, (1, 1), "{label}");
+            let again = db.db().ensure_indices_on_as("main", None).await.unwrap();
+            assert!(
+                again.indexes.iter().all(|index| index.property != "v"),
+                "{label}: the rebuilt vector index covers every fragment: {:?}",
+                again.indexes
+            );
+        }
+    }
+
+    let mut rows = String::new();
+    for emptied in [false, true] {
+        let label = LABELS[usize::from(emptied)];
+        rows.push_str(&labeled_cost_rows(
+            format!("shared-memory://dst-vector-index-recovery-cost-{replay}-{label}"),
+            &VectorIndexRecoveryCost { emptied },
+            label,
+        ));
+    }
+    rows
+}
+
 /// Where each warm-read call goes: per label, the calls by realm (the
 /// `__manifest` dataset, `__history`, a graph table, or the control-object
 /// adapter), Lance directory and verb, at several history depths. Prints
@@ -3540,6 +4222,18 @@ fn labeled_cost_rows_of<S>(root: String, scenario: &S, labels: &[&str]) -> Strin
 where
     S: omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage, Output = ()>,
 {
+    measured_cost_rows(root, scenario, labels.iter().map(|&label| (label, "l.get")))
+}
+
+/// Each pair names the physical storage verb that proves its label ran.
+fn measured_cost_rows<'a, S>(
+    root: String,
+    scenario: &S,
+    meters: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String
+where
+    S: omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage, Output = ()>,
+{
     omnigraph_dst::lance_faults::install();
     let environment = omnigraph_dst::memory::MemoryEnvironment::new(
         root,
@@ -3553,15 +4247,15 @@ where
     run.cleanup.unwrap().unwrap();
     run.result.unwrap().unwrap();
     let mut rows = String::new();
-    for label in labels {
-        let mut physical_reads = 0;
+    for (label, meter) in meters {
+        let mut calls = 0;
         for line in table.lines() {
             let fields = line.split_whitespace().collect::<Vec<_>>();
-            if fields[0] != *label {
+            if fields[0] != label {
                 continue;
             }
-            if fields[1] == "l.get" {
-                physical_reads = fields[2]
+            if fields[1] == meter {
+                calls = fields[2]
                     .strip_prefix("calls=")
                     .unwrap()
                     .parse::<u64>()
@@ -3570,10 +4264,7 @@ where
             rows.push_str(line);
             rows.push('\n');
         }
-        assert!(
-            physical_reads > 0,
-            "{label} must reach the physical read meter: {table}"
-        );
+        assert!(calls > 0, "{label} must reach the {meter} meter: {table}");
     }
     rows
 }
@@ -3601,6 +4292,33 @@ fn carried_write_cost_rows(replay: &str) -> String {
             .unwrap();
         }
 
+        async fn person_key_index(db: &Omnigraph) -> String {
+            let table = snapshot_main(db)
+                .await
+                .unwrap()
+                .open_dataset("node:Person")
+                .await
+                .unwrap();
+            let column = db.catalog().system_columns.id;
+            assert_eq!(
+                table.index_coverage(column).await.unwrap(),
+                omnigraph::IndexCoverage::Indexed
+            );
+            let key = table.schema().field(column).unwrap().id;
+            let indices = table.load_indices().await.unwrap();
+            let index = indices
+                .iter()
+                .find(|index| index.fields == [key] && index.supports_eager_remap())
+                .expect("Person must have an address-domain key index");
+            assert!(
+                index
+                    .fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bitmap| !bitmap.is_empty())
+            );
+            index.uuid.to_string()
+        }
+
         /// Compact on the writer's handle, on another thread and runtime,
         /// while the overtaken writer's thread waits: a server's optimize
         /// runs on the handle its writes use.
@@ -3622,7 +4340,7 @@ fn carried_write_cost_rows(replay: &str) -> String {
                                 .optimize_as(None, omnigraph::db::OptimizeRequest::default())
                                 .await
                                 .unwrap()
-                                .tables;
+                                .datasets;
                             assert!(
                                 stats
                                     .iter()
@@ -3715,18 +4433,45 @@ fn carried_write_cost_rows(replay: &str) -> String {
             Self::insert(&db, "plain").await;
             omnigraph_dst::cost::set_label("_carried_verify");
             assert_eq!(count_rows(&db, "node:Person").await, 12);
+
+            // Settle key coverage over the existing compacted fragments and
+            // the last append. This rewrite must move actual address-index
+            // entries and publish its replacement segment at the graph pin.
+            db.ensure_indices_as(None).await.unwrap();
+            let before = Self::person_key_index(&db).await;
+            omnigraph_dst::cost::set_label("OptimizeWithIndexRemap");
+            let report = db
+                .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+                .await
+                .unwrap();
+            omnigraph_dst::cost::set_label("_carried_verify");
+            assert!(
+                report
+                    .datasets
+                    .iter()
+                    .any(|stat| stat.type_key == "node:Person" && stat.fragments_removed > 0)
+            );
+            assert_ne!(Self::person_key_index(&db).await, before);
         }
     }
 
     labeled_cost_rows_of(
         format!("shared-memory://dst-carried-write-cost-{replay}"),
         &CarriedWriteCost,
-        &["CarriedInsert", "InsertAfterOptimize"],
+        &[
+            "CarriedInsert",
+            "InsertAfterOptimize",
+            "OptimizeWithIndexRemap",
+        ],
     )
 }
 
 fn branch_write_cost_rows(replay: &str) -> String {
     struct BranchWriteCost;
+    const DETAILS: [(i64, &str); 2] = [
+        (3, "BranchListDetailedHistory3"),
+        (32, "BranchListDetailedHistory32"),
+    ];
 
     impl BranchWriteCost {
         async fn set_age(db: &Session, age: i64) {
@@ -3773,20 +4518,57 @@ fn branch_write_cost_rows(replay: &str) -> String {
                 .find(|(name, _, _)| name == "Alice")
                 .unwrap();
             assert_eq!(alice.1, 33);
+
+            // Policy planning observes an advanced fork and an unchanged
+            // child through the already open handle. Deepening the fork's
+            // history must leave the cost of reading their origins flat.
+            omnigraph_dst::cost::set_label("_branch_details_setup");
+            db.branch_create_from(omnigraph::db::ReadTarget::branch("feature"), "nested")
+                .await
+                .unwrap();
+            let mut written = 3;
+            for (depth, label) in DETAILS {
+                omnigraph_dst::cost::set_label("_branch_details_setup");
+                for revision in written..depth {
+                    Self::set_age(&db, 31 + revision).await;
+                }
+                written = depth;
+                let reader = Omnigraph::open_read_only_with_storage(
+                    &resources.root,
+                    resources.adapter.clone(),
+                )
+                .await
+                .unwrap();
+                omnigraph_dst::cost::set_label(label);
+                let listing = reader.branch_list_detailed(&mut |_| true).await.unwrap();
+                omnigraph_dst::cost::set_label("_branch_details_verify");
+                assert_eq!(listing.branches, ["main", "feature", "nested"]);
+                let [_, feature, nested] = listing.details.as_slice() else {
+                    panic!("expected details for every branch");
+                };
+                assert!(feature.lifetime_id.is_some());
+                assert_eq!(nested.from_lifetime_id, feature.lifetime_id);
+                assert_eq!(
+                    nested.from_commit_id.as_ref().unwrap(),
+                    &nested.head.as_ref().unwrap().graph_commit_id
+                );
+            }
         }
     }
 
-    labeled_cost_rows(
+    labeled_cost_rows_of(
         format!("shared-memory://dst-branch-write-cost-{replay}"),
         &BranchWriteCost,
-        "BranchWrite",
+        &["BranchWrite", DETAILS[0].1, DETAILS[1].1],
     )
 }
 
-/// The first claim of `main` on a reopened handle: one `__manifest` version
-/// and no data-table call.
+/// The first claim of `main` on a reopened handle, the managed owner's held
+/// status, and the cost of refusing cleanup on a different handle.
 fn writer_claim_cost_rows(replay: &str) -> String {
-    struct WriterClaimCost;
+    struct WriterClaimCost {
+        admission: Option<u64>,
+    }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for WriterClaimCost {
         type Output = ();
@@ -3809,23 +4591,109 @@ fn writer_claim_cost_rows(replay: &str) -> String {
             );
             db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
             let detached = db.detach();
-            let db = detached.attach(Arc::new(
-                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
-                    .await
-                    .unwrap(),
-            ));
-            omnigraph_dst::cost::set_label("WriterClaim");
+            let db = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                .await
+                .unwrap();
+            let (db, label) = match self.admission {
+                Some(generation) => (db.with_writer_admission(generation), "ManagedWriterClaim"),
+                None => (db, "WriterClaim"),
+            };
+            let db = detached.attach(Arc::new(db));
+            omnigraph_dst::cost::set_label(label);
             let epoch = db.claim_branch_writer("main").await;
             omnigraph_dst::cost::set_label("_writer_claim_verify");
             assert_eq!(epoch.unwrap(), 1);
+            if self.admission.is_some() {
+                omnigraph_dst::cost::set_label("ManagedBranchHeld");
+                let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+                assert_eq!(listing.details.len(), 1);
+                let main = &listing.details[0];
+                assert_eq!(main.name, "main");
+                assert_eq!(main.writer_epoch, 1);
+                assert!(main.held);
+
+                // Isolate the authority check from the cost of opening the graph.
+                omnigraph_dst::cost::set_label("_cleanup_setup");
+                let unadmitted =
+                    Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                        .await
+                        .unwrap();
+                omnigraph_dst::cost::set_label("FencedCleanup");
+                let refused = unadmitted
+                    .cleanup_as(
+                        omnigraph::db::CleanupPolicyOptions {
+                            keep_versions: Some(1),
+                            older_than: None,
+                        },
+                        None,
+                    )
+                    .await
+                    .expect_err("an unadmitted cleanup must refuse before its first delete");
+                let omnigraph::error::OmniError::Manifest(error) =
+                    refused.into_completion_evidence().0
+                else {
+                    panic!("expected a manifest refusal");
+                };
+                assert!(
+                    matches!(
+                        error.details,
+                        Some(
+                            omnigraph::error::ManifestConflictDetails::WriterAdmissionSuperseded {
+                                current: 1,
+                                admission: None,
+                                current_admission: 1,
+                                ..
+                            }
+                        )
+                    ),
+                    "{error:?}"
+                );
+                for label in ["CleanupReleaseChanged", "CleanupReleaseUnchanged"] {
+                    omnigraph_dst::cost::set_label(label);
+                    let rows = db
+                        .cleanup_as(
+                            omnigraph::db::CleanupPolicyOptions {
+                                keep_versions: Some(1),
+                                older_than: None,
+                            },
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                    assert!(
+                        rows.iter().all(|row| row.error.is_none()),
+                        "{label}: {rows:?}"
+                    );
+                }
+                omnigraph_dst::cost::set_label("_historical_fork_setup");
+                let retained = db.resolve_snapshot("main").await.unwrap();
+                omnigraph_dst::cost::set_label("ForkFromRetainedCommit");
+                db.branch_create_from(retained, "from-retained")
+                    .await
+                    .unwrap();
+                omnigraph_dst::cost::set_label("_writer_claim_verify");
+            }
         }
     }
 
-    labeled_cost_rows(
+    let mut rows = labeled_cost_rows(
         format!("shared-memory://dst-writer-claim-cost-{replay}"),
-        &WriterClaimCost,
+        &WriterClaimCost { admission: None },
         "WriterClaim",
-    )
+    );
+    rows.push_str(&measured_cost_rows(
+        format!("shared-memory://dst-managed-claim-cost-{replay}"),
+        &WriterClaimCost { admission: Some(1) },
+        [
+            ("ManagedWriterClaim", "l.get"),
+            ("ManagedBranchHeld", "l.get"),
+            ("FencedCleanup", "l.list"),
+            ("CleanupReleaseChanged", "l.put"),
+            ("CleanupReleaseUnchanged", "l.list"),
+            ("ForkFromRetainedCommit", "l.put"),
+        ],
+    ));
+    rows
 }
 
 /// A graph diff's first page and its continuation on a reopened handle, for
@@ -4307,6 +5175,114 @@ fn overwrite_removal_cost_rows(replay: &str) -> String {
     )
 }
 
+/// A node removal's read of the edges touching its removed ids
+/// (`validate::RemovalEdgeReads`), on a reopened handle, for a delete's
+/// cascade and an overwrite's retained-edge check. The edge table holds two
+/// unindexed fragments, so 4 removed ids push one filter to both (`Probed`),
+/// and 8,193 removed ids, more than one filter holds, read both fragments
+/// once, whole, and match them in memory (`Matched`) (#1442).
+fn removal_edge_read_cost_rows(replay: &str) -> String {
+    struct RemovalEdgeReadCost {
+        removed: usize,
+        overwrite: bool,
+        label: &'static str,
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for RemovalEdgeReadCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_removal_edge_read_setup");
+            let schema = "node Doc { slug: String @key } edge Link: Doc -> Doc";
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    schema,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let docs: Vec<String> = std::iter::once("keep".to_string())
+                .chain((0..self.removed).map(|i| format!("d{i:05}")))
+                .map(|slug| format!(r#"{{"type":"Doc","data":{{"slug":"{slug}"}}}}"#))
+                .collect();
+            db.load_jsonl(&docs.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+            for to in ["keep", "d00000"] {
+                db.load_jsonl(
+                    &format!(r#"{{"edge":"Link","from":"keep","to":"{to}"}}"#),
+                    LoadMode::Append,
+                )
+                .await
+                .unwrap();
+            }
+            let detached = db.detach();
+            let db = detached.attach(Arc::new(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            ));
+
+            omnigraph_dst::cost::set_label(self.label);
+            if self.overwrite {
+                let refused = db
+                    .load_jsonl(
+                        r#"{"type":"Doc","data":{"slug":"keep"}}"#,
+                        LoadMode::Overwrite,
+                    )
+                    .await;
+                omnigraph_dst::cost::set_label("_removal_edge_read_verify");
+                let refused = refused.expect_err("Link(keep->d00000) is retained");
+                assert!(
+                    refused.to_string().contains("'d00000' not found"),
+                    "{refused}"
+                );
+                assert_eq!(count_rows(&db, "node:Doc").await, self.removed + 1);
+            } else {
+                let result = db
+                    .mutate(
+                        "main",
+                        r#"query drop_docs() { delete Doc where slug != "keep" }"#,
+                        "drop_docs",
+                        &mixed_params(&[], &[]),
+                    )
+                    .await;
+                omnigraph_dst::cost::set_label("_removal_edge_read_verify");
+                let result = result.unwrap();
+                assert_eq!(result.affected_nodes, self.removed);
+                assert_eq!(result.affected_edges, 1);
+                assert_eq!(count_rows(&db, "edge:Link").await, 1);
+            }
+        }
+    }
+
+    let mut rows = String::new();
+    for (removed, overwrite, label) in [
+        (4, false, "RemovalCascadeProbed"),
+        (8_193, false, "RemovalCascadeMatched"),
+        (4, true, "RemovalOverwriteProbed"),
+        (8_193, true, "RemovalOverwriteMatched"),
+    ] {
+        rows.push_str(&labeled_cost_rows(
+            format!("shared-memory://dst-removal-edge-read-cost-{replay}-{label}"),
+            &RemovalEdgeReadCost {
+                removed,
+                overwrite,
+                label,
+            },
+            label,
+        ));
+    }
+    rows
+}
+
 /// An edge `load csv` overwrite on a reopened handle, one label per `probe`
 /// the planner decides: `swept` (one integer-keyed type at both endpoints,
 /// one set read beside the parse) and `judged` (a text key, after the drain).
@@ -4428,6 +5404,155 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+fn direct_graph_admission_cost_rows(replay: &str) -> String {
+    use omnigraph_cluster::{
+        DeploymentCaller, DeploymentLookup, DirectGraphAdmissions, apply_deployment,
+    };
+    use omnigraph_storage::simulated_bucket::{Provider, SimulatedBucket};
+    use omnigraph_storage::{CapturedStorageBinding, StorageDestination};
+
+    let bucket_name = format!("dst-direct-graph-admission-{replay}");
+    let bucket = SimulatedBucket::with_request_observer(
+        Provider::S3,
+        Some(omnigraph_dst::cost::cluster_request),
+    );
+    let _name = bucket.answer_to(&[&bucket_name]).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        // Install an actual applied ledger. Admission opens no graph datasets.
+        let root = format!("s3://{bucket_name}/cluster");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("people.pg"),
+            "node Person {\n  name: String @key\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("cluster.yaml"),
+            format!("version: 1\nstorage: {root}\ngraphs:\n  people:\n    schema: people.pg\n"),
+        )
+        .unwrap();
+        let applied = apply_deployment(
+            dir.path(),
+            None,
+            &DeploymentCaller::storage_owner(None),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        let DeploymentLookup::Complete { result } = applied else {
+            panic!("fixture deployment did not complete");
+        };
+        assert!(result.converged);
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "people")
+            .await
+            .unwrap();
+        if let Some(lock) = omnigraph_cluster::deployment_status(
+            &root,
+            None,
+            &DeploymentCaller::storage_owner(None),
+        )
+        .await
+        .unwrap()
+        .lock_id
+        {
+            omnigraph_cluster::force_unlock_storage_root(&root, &lock)
+                .await
+                .unwrap();
+        }
+        // Activation takes roots and contracts from a single applied revision.
+        // Each newly opened engine validates its physical root before claiming.
+        let serving = omnigraph_cluster::acquire_cluster_admission(
+            &root,
+            omnigraph_cluster::ClusterAdmissionPurpose::Serve,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let db = Omnigraph::open_with_io_scope(&uri, serving.io_scope().unwrap())
+            .await
+            .unwrap();
+        let calls = omnigraph_dst::cost::arm_with_paths();
+        omnigraph_dst::cost::set_label("ServingActivationSnapshot");
+        let (snapshot, contracts) = serving
+            .activation_snapshot(result.result_revision, &["people".into()])
+            .await
+            .unwrap();
+        assert_eq!(snapshot.graphs[0].root.to_str(), Some(uri.as_str()));
+        assert_eq!(contracts["people"], db.schema_contract_digest());
+        omnigraph_dst::cost::set_label("ServingGraphBinding");
+        let db = serving.bind_graph(db).await.unwrap();
+        assert_eq!(db.writer_admission(), Some(serving.writer_generation()));
+        for label in ["ServingActivationSnapshot", "ServingGraphBinding"] {
+            let reads = calls
+                .path_log()
+                .into_iter()
+                .filter(|(call_label, verb, path)| {
+                    call_label == label
+                        && *verb == "a.get"
+                        && path == "cluster/__cluster/state.json"
+                })
+                .count();
+            assert_eq!(reads, 1, "{label} state reads");
+        }
+        let mut rows = calls.render_calls();
+        omnigraph_dst::cost::disarm();
+        drop(db);
+        let serving_lock_id = serving.lock_id().to_owned();
+        serving.release_after_settlement().await.unwrap();
+        // The direct-admission cost row starts with no lock object. Remove
+        // only this simulated fixture's successfully released serving lock.
+        let storage = omnigraph_storage::storage_for_uri(&root).unwrap();
+        let lock = format!("{root}/{}", omnigraph_cluster::CLUSTER_LOCK_FILE);
+        let released: serde_json::Value =
+            serde_json::from_str(&storage.read_text(&lock).await.unwrap()).unwrap();
+        assert_eq!(released["lock_id"], serving_lock_id);
+        assert!(released["release_id"].is_string());
+        storage.delete(&lock).await.unwrap();
+
+        let binding = CapturedStorageBinding::capture(
+            &uri,
+            &StorageDestination::S3 {
+                region: "us-east-1".into(),
+                endpoint: None,
+                virtual_hosted_style: false,
+            },
+        )
+        .unwrap();
+        let mut command = DirectGraphAdmissions::default();
+        let ledger = omnigraph_dst::cost::arm_with_paths();
+        for (label, fresh) in [
+            ("DirectGraphAdmission", true),
+            ("DirectGraphAdmissionReuse", false),
+        ] {
+            omnigraph_dst::cost::set_label(label);
+            let root = omnigraph_cluster::cluster_root_for_graph_binding(&binding)
+                .await
+                .unwrap()
+                .unwrap();
+            let (owner, acquired) = command.acquire(&binding, &root).await.unwrap();
+            assert_eq!(acquired, fresh);
+            assert!(owner.graph_policy(binding.uri()).await.unwrap().is_none());
+            let stamps = ledger
+                .path_log()
+                .into_iter()
+                .filter(|(call_label, verb, path)| {
+                    call_label == label
+                        && *verb == "a.cas"
+                        && path == "cluster/__cluster/state.json"
+                })
+                .count();
+            assert_eq!(stamps, usize::from(fresh), "{label} ledger stamp PUTs");
+        }
+        rows.push_str(&ledger.render_calls());
+        omnigraph_dst::cost::disarm();
+        rows
+    })
+}
+
 /// Storage calls per op kind plus reopened merge-history, branch-write, diff,
 /// commit-list and overwrite scenarios, replayed identically and compared with
 /// `cost_table.txt` (DST_REGEN_COSTS=1 to regen).
@@ -4446,37 +5571,49 @@ fn dst_bench_cost_count_golden() {
     let full = ledger.render();
     omnigraph_dst::cost::disarm();
     table.push_str(&merge_history_cost_rows("a"));
+    table.push_str(&commit_changes_cost_rows("a"));
     table.push_str(&branch_write_cost_rows("a"));
     table.push_str(&diff_cost_rows("a"));
     table.push_str(&commit_list_cost_rows("a"));
     table.push_str(&writer_buffer_cost_rows("a"));
     table.push_str(&overwrite_removal_cost_rows("a"));
     table.push_str(&endpoint_probe_cost_rows("a"));
+    table.push_str(&removal_edge_read_cost_rows("a"));
     table.push_str(&warm_read_cost_rows("a"));
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
+    table.push_str(&boolean_text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
+    table.push_str(&exists_block_cost_rows("a"));
+    table.push_str(&vector_index_recovery_cost_rows("a"));
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
+    table.push_str(&direct_graph_admission_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
     omnigraph_dst::cost::disarm();
     table2.push_str(&merge_history_cost_rows("b"));
+    table2.push_str(&commit_changes_cost_rows("b"));
     table2.push_str(&branch_write_cost_rows("b"));
     table2.push_str(&diff_cost_rows("b"));
     table2.push_str(&commit_list_cost_rows("b"));
     table2.push_str(&writer_buffer_cost_rows("b"));
     table2.push_str(&overwrite_removal_cost_rows("b"));
     table2.push_str(&endpoint_probe_cost_rows("b"));
+    table2.push_str(&removal_edge_read_cost_rows("b"));
     table2.push_str(&warm_read_cost_rows("b"));
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
+    table2.push_str(&boolean_text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
+    table2.push_str(&exists_block_cost_rows("b"));
+    table2.push_str(&vector_index_recovery_cost_rows("b"));
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));
+    table2.push_str(&direct_graph_admission_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"
@@ -5113,7 +6250,7 @@ fn dst_reborn_branch_cache_poison_minimal_shape_probe() {
 /// (edge duplication) widened to node rows under a declared `@key` —
 /// engine wrong-accept. One row = the engine resolves equal-content
 /// born-on-both exactly as the plain three-way arms predict (the H-A edge
-/// rule, since retired entirely by RFC 0044, never applied to persons).
+/// rule, since retired entirely by ADR 0044, never applied to persons).
 #[test]
 #[serial]
 #[ignore = "instrument: law-8 deciding probe — run explicitly"]
@@ -5226,7 +6363,7 @@ fn dst_window_reach_probe() {
         let mut verdict: Result<bool, ()> = Ok(false);
         for (attempt, base) in [40_000u64, 50_000, 60_000].into_iter().enumerate() {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 setup_crash: omnigraph_dst::harness::setup_crash_for(window),
                 probe_window: Some(window),
@@ -5747,7 +6884,7 @@ fn dst_v11_conservation_transfers() {
 
 /// DOUBLE-FAULT lever — CRASH-DURING-REOPEN: die in a workload window after a
 /// detached table commit, then die AGAIN inside the reopen, then let a clean
-/// reopen finish. Since RFC 0067 the reopen runs no recovery sweep over table
+/// reopen finish. Since ADR 0067 the reopen runs no recovery sweep over table
 /// effects (the unpublished detached commit is garbage), so the second fault
 /// lands on the open path itself, which every reopen crosses. Must still land
 /// atomically and replay identically.
@@ -6103,7 +7240,7 @@ fn dst_merge_duplicates_born_on_both_edge() {
                     bound_dup, 2,
                     "multiset default: an unkeyed born-on-both edge merges \
                      into two physical rows. If this is 1, unkeyed edges \
-                     started converging — a contract change beyond RFC 0044 \
+                     started converging — a contract change beyond ADR 0044 \
                      (which scopes convergence to @key(@src, @dst) types)."
                 );
                 println!(
@@ -7482,7 +8619,7 @@ fn dst_optimize_races_branch_delete_minimal_two_thread_negative() {
                             .await
                             {
                                 Ok(report) => report
-                                    .tables
+                                    .datasets
                                     .iter()
                                     .filter_map(|table| table.failure.as_ref())
                                     .map(|err| format!("{err:?}"))
@@ -7925,7 +9062,7 @@ async fn dst_publication_requests_get_a_definite_outcome_issue_1067() {
             .expect("fixtures");
         let persons = count_rows(&db, "node:Person").await;
         let commits = db.list_commits(None).await.unwrap().len();
-        let fault = PublicationFault::new(target, mode, times);
+        let fault = PublicationFault::new(target, mode.clone(), times);
         set_publication_fault(Some(fault.clone()));
         let result = mutate_main(
             &db,
@@ -7977,6 +9114,203 @@ async fn dst_publication_requests_get_a_definite_outcome_issue_1067() {
         )
         .await
         .unwrap_or_else(|error| panic!("case {n}: the next write publishes: {error:?}"));
+    }
+}
+
+/// Lose the serving owner after its conditional manifest create reached storage.
+/// Keep the request itself alive while the real lease admits the next owner.
+#[tokio::test]
+#[serial]
+async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
+    use omnigraph_cluster::{
+        ClusterAdmissionPurpose, DeploymentCaller, DeploymentLookup, acquire_cluster_admission,
+        apply_deployment, deployment_status, force_unlock_storage_root,
+    };
+    use omnigraph_dst::lance_faults::{
+        PublicationFault, PublicationFaultMode, PublicationTarget, set_publication_fault,
+    };
+    use omnigraph_storage::simulated_bucket::{Provider, SimulatedBucket};
+
+    async fn open_admitted(uri: &str, owner: &omnigraph_cluster::ClusterAdmission) -> Session {
+        let db = Omnigraph::open_with_io_scope(uri, owner.io_scope().unwrap())
+            .await
+            .unwrap();
+        session(owner.bind_graph(db).await.unwrap())
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Delivery {
+        BeforeClaim,
+        AfterClaim,
+        AfterCleanRelease,
+    }
+
+    omnigraph_dst::lance_faults::install();
+    for (case, delivery) in [
+        Delivery::BeforeClaim,
+        Delivery::AfterClaim,
+        Delivery::AfterCleanRelease,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bucket_name = format!("dst-main-claim-{case}");
+        let bucket = SimulatedBucket::new(Provider::S3);
+        let _registered = bucket.answer_to(&[&bucket_name]).unwrap();
+        let root = format!("s3://{bucket_name}/cluster");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("test.pg"), TEST_SCHEMA).unwrap();
+        std::fs::write(
+            dir.path().join("cluster.yaml"),
+            format!("version: 1\nstorage: {root}\ngraphs:\n  test:\n    schema: test.pg\n"),
+        )
+        .unwrap();
+        let caller = DeploymentCaller::storage_owner(None);
+        let applied = apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
+        if let Some(id) = deployment_status(&root, None, &caller)
+            .await
+            .unwrap()
+            .lock_id
+        {
+            force_unlock_storage_root(&root, &id).await.unwrap();
+        }
+
+        let admit = || acquire_cluster_admission(&root, ClusterAdmissionPurpose::Serve);
+        let owner_a = admit().await.unwrap().unwrap();
+        let uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "test")
+            .await
+            .unwrap();
+        let generation = owner_a.writer_generation();
+        let a = open_admitted(&uri, &owner_a).await;
+        assert_eq!(a.claim_branch_writer("main").await.unwrap(), 1);
+        a.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+        a.branch_create("peer").await.unwrap();
+        a.claim_branch_writer("peer").await.unwrap();
+        mutate_on(
+            &a,
+            "peer",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Peer")], &[("$age", 1)]),
+        )
+        .await
+        .unwrap();
+        let main_history = a.list_commits(None).await.unwrap();
+        let main_rows = person_rows(&a).await;
+        let peer_history = a.list_commits(Some("peer")).await.unwrap();
+        let peer_rows = person_rows_on(&a, "peer").await;
+
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let fault = PublicationFault::new(
+            PublicationTarget::ManifestVersion,
+            PublicationFaultMode::Hold(sender),
+            1,
+        );
+        set_publication_fault(Some(fault.clone()));
+        let params = mixed_params(&[("$name", "Delayed")], &[("$age", 2)]);
+        let (key, put) = tokio::select! {
+            result = mutate_main(&a, MUTATION_QUERIES, "insert_person", &params) => {
+                panic!("A's mutation finished without a pending manifest PUT: {result:?}");
+            }
+            received = receiver.recv() => received.unwrap(),
+        };
+        set_publication_fault(None);
+        assert_eq!(fault.hits(), 1);
+        assert!(
+            key.as_ref().starts_with(&format!(
+                "{}/__manifest/_versions/",
+                uri.strip_prefix(&format!("s3://{bucket_name}/")).unwrap()
+            )),
+            "{key}"
+        );
+        // The selected future has dropped the entire mutation before its reply.
+        // Dropping the lease keeper leaves A's held lock for the ordinary S3 takeover.
+        drop(a);
+        drop(owner_a);
+
+        tokio::time::pause();
+        let owner_b = admit().await.unwrap().unwrap();
+        tokio::time::resume();
+        assert_eq!(owner_b.writer_generation(), generation + 1);
+        let b = open_admitted(&uri, &owner_b).await;
+        let pending = if delivery == Delivery::BeforeClaim {
+            put.await.expect("the original version is still free");
+            None
+        } else {
+            Some(put)
+        };
+        assert_eq!(b.claim_branch_writer("main").await.unwrap(), 2);
+
+        let (owner, successor) = if delivery == Delivery::AfterCleanRelease {
+            drop(b);
+            owner_b.release_after_settlement().await.unwrap();
+            let owner_c = admit().await.unwrap().unwrap();
+            assert_eq!(owner_c.writer_generation(), generation + 2);
+            let c = open_admitted(&uri, &owner_c).await;
+            (owner_c, c)
+        } else {
+            (owner_b, b)
+        };
+        if let Some(put) = pending {
+            let error = put.await.expect_err("B took A's manifest version");
+            match error {
+                object_store::Error::AlreadyExists { path, .. } => assert_eq!(path, key.as_ref()),
+                other => panic!("expected a failed create on {key}, got {other}"),
+            }
+        }
+        if delivery == Delivery::AfterCleanRelease {
+            // A already lost, even though C has yet to claim the graph.
+            assert_eq!(successor.claim_branch_writer("main").await.unwrap(), 3);
+        }
+        let mut expected_rows = main_rows;
+        let history = successor.list_commits(None).await.unwrap();
+        if delivery == Delivery::BeforeClaim {
+            expected_rows.push(("Delayed".into(), 2, -1));
+            expected_rows.sort();
+            assert_eq!(&history[1..], &main_history);
+            assert_eq!(
+                history[0].parent_commit_id.as_ref(),
+                Some(&main_history[0].graph_commit_id)
+            );
+            let exact_commit = omnigraph::db::ReadTarget::snapshot(omnigraph::db::SnapshotId::new(
+                &history[0].graph_commit_id,
+            ));
+            assert_eq!(
+                person_rows_target(&successor, exact_commit).await,
+                expected_rows
+            );
+        } else {
+            assert_eq!(history, main_history);
+        }
+        assert_eq!(person_rows(&successor).await, expected_rows);
+        assert_eq!(
+            successor.list_commits(Some("peer")).await.unwrap(),
+            peer_history
+        );
+        assert_eq!(person_rows_on(&successor, "peer").await, peer_rows);
+
+        mutate_main(
+            &successor,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "Successor")], &[("$age", 3)]),
+        )
+        .await
+        .unwrap();
+        let next = successor.list_commits(None).await.unwrap();
+        assert_eq!(&next[1..], &history);
+        assert_eq!(
+            next[0].parent_commit_id.as_ref(),
+            Some(&history[0].graph_commit_id)
+        );
+        expected_rows.push(("Successor".into(), 3, -1));
+        expected_rows.sort();
+        assert_eq!(person_rows(&successor).await, expected_rows);
+        drop(successor);
+        owner.release_after_settlement().await.unwrap();
     }
 }
 

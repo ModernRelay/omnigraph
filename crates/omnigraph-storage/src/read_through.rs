@@ -89,13 +89,28 @@ impl FrozenDirectory {
     }
 
     /// Index every object of `files`, which may be any store whose keys start
-    /// at the directory's root: a local directory, a bucket prefix.
+    /// at the directory's root: a local directory, a bucket prefix. A location
+    /// listed twice, an object and a folder marker of one name in a bucket,
+    /// keeps the entry the store reads there.
     pub async fn over(files: Arc<dyn ObjectStore>) -> Result<Self> {
-        let objects = files
-            .list(None)
-            .map_ok(|meta| (meta.location.clone(), meta))
-            .try_collect()
-            .await?;
+        let mut objects = BTreeMap::new();
+        let mut twice = BTreeSet::new();
+        let mut listed = files.list(None);
+        while let Some(meta) = listed.try_next().await? {
+            let key = meta.location.clone();
+            if objects.insert(key.clone(), meta).is_some() {
+                twice.insert(key);
+            }
+        }
+        for key in twice {
+            match files.head(&key).await {
+                Ok(read) => {
+                    objects.insert(key, read);
+                }
+                Err(Error::NotFound { .. }) => {}
+                Err(error) => return Err(error),
+            }
+        }
         Ok(Self {
             files,
             objects,
@@ -135,6 +150,30 @@ impl FrozenDirectory {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(key);
+    }
+
+    /// Whether `other`, whose keys start above the directory, holds under `prefix`
+    /// the first object the directory's own store reads, by the entity tag and size
+    /// of that read. A listed key no request reaches is passed over; `None` for none.
+    pub(crate) async fn shown_by(
+        &self,
+        other: &dyn ObjectStore,
+        prefix: &Path,
+    ) -> Result<Option<bool>> {
+        for key in self.objects.keys() {
+            let own = match self.files.head(key).await {
+                Ok(own) => own,
+                Err(Error::NotFound { .. }) => continue,
+                Err(error) => return Err(error),
+            };
+            let at: Path = prefix.parts().chain(key.parts()).collect();
+            return match other.head(&at).await {
+                Ok(seen) => Ok(Some(seen.e_tag == own.e_tag && seen.size == own.size)),
+                Err(Error::NotFound { .. }) => Ok(Some(false)),
+                Err(error) => Err(error),
+            };
+        }
+        Ok(None)
     }
 
     /// The directory's object at `key`, `None` once deleted or never there.
@@ -378,16 +417,20 @@ impl ReadThroughMount {
     /// own objects: the harness leaves it out of a clone root's shape proof.
     pub const RESERVED_DIRECTORY: &'static str = RESERVED;
 
-    /// Mask the deletes an earlier mount recorded in `layer`, and give a
-    /// layer that has no reserved directory yet its `__clone/created` object,
-    /// so every clone root carries the directory from its first build.
+    /// Mask the deletes an earlier mount recorded in `layer`, and give an
+    /// empty layer its `__clone/created` object, so every clone root carries
+    /// the directory from its first build.
     ///
     /// # Errors
     /// When the layer's listing or that first write fails, or when `frozen`
     /// holds the reserved directory itself: it is then a clone root, and
     /// reading through a clone root would lose its base and its whiteouts.
     /// Also when `frozen` holds an object at the directory's name, which no
-    /// read or listing of a clone could show.
+    /// read or listing of a clone could show. Also, before any write, when
+    /// the layer holds objects under `prefix` but no `__clone/created`: it is
+    /// then not a clone root (an ordinary graph, say), and marking it would
+    /// turn it into one, so a command refused after the open would leave it
+    /// unopenable without the base.
     pub async fn open(
         layer: &dyn ObjectStore,
         frozen: FrozenDirectory,
@@ -413,6 +456,28 @@ impl ReadThroughMount {
             });
         }
         let reserved = prefix.clone().join(RESERVED);
+        let created = reserved.clone().join(CREATED);
+        let first_build = match layer.head(&created).await {
+            Ok(_) => false,
+            Err(Error::NotFound { .. }) => true,
+            Err(error) => return Err(error),
+        };
+        if first_build {
+            match layer.list(Some(&prefix)).try_next().await {
+                Ok(None) | Err(Error::NotFound { .. }) => {}
+                Ok(Some(found)) => {
+                    return Err(Error::Generic {
+                        store: "ReadThroughStore",
+                        source: format!(
+                            "the clone root already holds {} but no {RESERVED}/{CREATED}: it is not a clone root, and reading a base through it is not supported",
+                            found.location
+                        )
+                        .into(),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let deleted = reserved.clone().join(DELETED);
         let mut markers = layer.list(Some(&deleted));
         while let Some(marker) = markers.try_next().await? {
@@ -420,13 +485,8 @@ impl ReadThroughMount {
                 frozen.mark_deleted(key.collect());
             }
         }
-        let created = reserved.clone().join(CREATED);
-        match layer.head(&created).await {
-            Ok(_) => {}
-            Err(Error::NotFound { .. }) => {
-                layer.put(&created, PutPayload::new()).await?;
-            }
-            Err(error) => return Err(error),
+        if first_build {
+            layer.put(&created, PutPayload::new()).await?;
         }
         Ok(Self {
             frozen: Arc::new(frozen),
@@ -848,15 +908,24 @@ mod tests {
             .unwrap()
     }
 
+    /// The store key of the file at `path` below `root`: its components joined
+    /// by `/`, which a `Path` does not do on Windows.
+    fn store_key(root: &std::path::Path, path: &std::path::Path) -> String {
+        path.strip_prefix(root)
+            .unwrap()
+            .components()
+            .map(|component| component.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
     fn directory_files(dir: &tempfile::TempDir) -> Vec<(String, String)> {
         let mut out = Vec::new();
         for entry in walk(dir.path()) {
-            let relative = entry
-                .strip_prefix(dir.path())
-                .unwrap()
-                .to_string_lossy()
-                .into_owned();
-            out.push((relative, std::fs::read_to_string(&entry).unwrap()));
+            out.push((
+                store_key(dir.path(), &entry),
+                std::fs::read_to_string(&entry).unwrap(),
+            ));
         }
         out.sort();
         out
@@ -918,6 +987,8 @@ mod tests {
         );
     }
 
+    // Making a symlink needs `std::os::unix`; Windows asks a privilege for one.
+    #[cfg(unix)]
     #[tokio::test]
     async fn open_refuses_a_symlink_anywhere_under_the_root() {
         let dir = tempfile::tempdir().unwrap();
@@ -1354,6 +1425,7 @@ mod tests {
         a_durable_store_keeps_its_whiteouts_out_of_sight,
         durable_refuses_a_base_that_is_itself_a_clone_root,
         durable_refuses_a_base_that_holds_an_object_at_the_reserved_name,
+        durable_refuses_a_layer_that_is_not_a_clone_root,
         a_clone_root_carries_the_reserved_directory_from_its_first_build,
         a_stop_between_the_whiteout_and_the_delete_leaves_the_key_deleted_or_untouched,
         an_update_and_a_delete_of_one_base_object_take_turns,
@@ -1880,7 +1952,7 @@ mod tests {
                 .iter()
                 .map(|p| {
                     (
-                        p.strip_prefix(root).unwrap().to_string_lossy().into_owned(),
+                        super::store_key(root, p),
                         std::fs::read_to_string(p).unwrap(),
                     )
                 })

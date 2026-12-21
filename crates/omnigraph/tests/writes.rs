@@ -2,8 +2,7 @@
 //! branch-wide authority token, prepare exact per-table transactions, then
 //! acquire the root-shared schema → branch → sorted-table gates, revalidate,
 //! arm identity-bearing recovery-v9, commit the table effects, and publish once
-//! under the same exact-head/table precondition. (History: this replaced the
-//! removed Run state machine / `__run__` staging branches / RunRecord — MR-771.)
+//! under the same exact-head/table precondition.
 //!
 //! What this file covers:
 //! - No `__run__*` branches are created by load or mutate.
@@ -266,6 +265,777 @@ async fn publisher_failure_before_the_manifest_put_is_definite_issue_1067() {
     .await
     .expect("the next write on the same handle publishes");
     assert_eq!(count_rows(&db, "node:Person").await, 1);
+}
+
+/// `check` runs every validation and resolution a load would and writes nothing: it reports what it
+/// would load, leaves the manifest and every table where they were, never forks a missing branch,
+/// and refuses exactly what the real load refuses (a fault of the set as a whole, here an edge with
+/// no endpoint).
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_check_reports_what_would_load_and_writes_nothing() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people_before = count_rows(&db, "node:Person").await;
+    let check = LoadOptions {
+        check: true,
+        ..LoadOptions::default()
+    };
+
+    let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}
+{"type":"Person","data":{"name":"Yan","age":31}}"#;
+    for strict in [true, false] {
+        let outcome = if strict {
+            db.load_graph_batch_with_options_as("main", None, valid, LoadMode::Replace, None, check)
+                .await
+        } else {
+            db.load_with_options_as("main", None, valid, LoadMode::Replace, None, check)
+                .await
+        }
+        .unwrap();
+        let LoadOutcome::Checked(report) = outcome else {
+            panic!("a check does not publish")
+        };
+        assert_eq!(report.result.nodes_loaded["Person"], 2, "strict={strict}");
+        assert!(
+            !report.validated.is_empty(),
+            "the judge ran: strict={strict}"
+        );
+        assert_eq!(report.diagnostics.rejected_total, 0);
+        assert_eq!(
+            report.diagnostics.timings.commit_ms, 0,
+            "nothing was staged or published"
+        );
+    }
+    assert_eq!(head_commit_id(uri).await, head, "a check publishes nothing");
+    assert_eq!(count_rows(&db, "node:Person").await, people_before);
+
+    // The same refusal as the load: an edge whose endpoint exists nowhere.
+    let orphan = r#"{"edge":"Knows","from":"Nobody","to":"Alice","data":{}}"#;
+    let refused_check = db
+        .load_graph_batch_with_options_as("main", None, orphan, LoadMode::Replace, None, check)
+        .await
+        .unwrap_err();
+    let refused_load = db
+        .load_graph_batch_as("main", None, orphan, LoadMode::Replace, None)
+        .await
+        .unwrap_err();
+    assert_eq!(refused_check.to_string(), refused_load.to_string());
+    assert_eq!(head_commit_id(uri).await, head);
+
+    // A check never forks the branch a load would create: it reads the base.
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "main",
+            Some("main"),
+            valid,
+            LoadMode::Replace,
+            None,
+            check,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LoadOutcome::Checked(_)));
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "scratch",
+            Some("main"),
+            valid,
+            LoadMode::Replace,
+            None,
+            check,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(outcome, LoadOutcome::Checked(_)));
+    assert!(
+        !db.branch_list()
+            .await
+            .unwrap()
+            .contains(&"scratch".to_string()),
+        "a check created no branch"
+    );
+}
+
+/// `skip` rejects record-level faults (an unparseable line, an unknown type, a value of the wrong
+/// type), loads the rest as one atomic commit, and reports each rejected record by its line, up to
+/// a bound past which the whole load refuses and publishes nothing. A fault of the set as a whole
+/// is never skipped, and `skip` is refused with `overwrite`.
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_skip_rejects_record_faults_and_commits_the_rest_atomically() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people_before = count_rows(&db, "node:Person").await;
+    let skip = |max_rejected| LoadOptions {
+        check: false,
+        on_error: OnError::Skip { max_rejected },
+    };
+    let source = [
+        r#"{"type":"Person","data":{"name":"Ann2","age":1}}"#,
+        "this is not json",
+        r#"{"type":"Nope","data":{"name":"x"}}"#,
+        r#"{"type":"Person","data":{"name":"Bob2","age":"old"}}"#,
+        r#"{"type":"Person","data":{"name":"Cy2","age":3}}"#,
+    ]
+    .join("\n");
+
+    let outcome = db
+        .load_graph_batch_with_options_as("main", None, &source, LoadMode::Replace, None, skip(10))
+        .await
+        .unwrap();
+    let LoadOutcome::Published(receipt) = outcome else {
+        panic!("a skip load publishes")
+    };
+    assert_eq!(
+        receipt.result.nodes_loaded["Person"], 2,
+        "only the accepted records loaded"
+    );
+    assert_eq!(receipt.diagnostics.rejected_total, 3);
+    let lines: Vec<usize> = receipt
+        .diagnostics
+        .rejected
+        .iter()
+        .map(|record| record.line)
+        .collect();
+    assert_eq!(
+        lines,
+        [2, 3, 4],
+        "each rejected record is named by its source line"
+    );
+    assert!(
+        receipt.diagnostics.rejected[0]
+            .reason
+            .contains("invalid strict JSON")
+    );
+    assert!(
+        receipt.diagnostics.rejected[1]
+            .reason
+            .contains("unknown node type")
+    );
+    assert_eq!(count_rows(&db, "node:Person").await, people_before + 2);
+    assert_ne!(
+        head_commit_id(uri).await,
+        head,
+        "one commit published the accepted records"
+    );
+
+    // Past the bound the whole load refuses and publishes nothing.
+    let head = head_commit_id(uri).await;
+    let people = count_rows(&db, "node:Person").await;
+    let error = db
+        .load_graph_batch_with_options_as("main", None, &source, LoadMode::Replace, None, skip(2))
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("more than 2 records were rejected"),
+        "{error}"
+    );
+    assert_eq!(head_commit_id(uri).await, head);
+    assert_eq!(count_rows(&db, "node:Person").await, people);
+
+    // A fault of the set as a whole (an edge with no endpoint) is not a record fault: it is
+    // never skipped, and nothing is published.
+    let orphan = r#"{"edge":"Knows","from":"Nobody","to":"Alice","data":{}}"#;
+    let error = db
+        .load_graph_batch_with_options_as("main", None, orphan, LoadMode::Replace, None, skip(10))
+        .await
+        .unwrap_err();
+    assert!(!error.to_string().contains("rejected"), "{error}");
+    assert_eq!(head_commit_id(uri).await, head);
+
+    // Overwrite would delete the entity a rejected record meant to replace.
+    let error = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Overwrite,
+            None,
+            skip(10),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("refused with mode overwrite"),
+        "{error}"
+    );
+    // The ordinary JSON loader cannot resynchronize after a fault in its stream.
+    let error = db
+        .load_with_options_as("main", None, &source, LoadMode::Replace, None, skip(10))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("strict NDJSON door"), "{error}");
+    assert_eq!(head_commit_id(uri).await, head);
+}
+
+/// A `skip` load classifies a fault by whose it is, not by the stage that notices it: every
+/// per-record constraint (`@range`, an enum, `@check`, a missing required property, an unknown
+/// property, a missing key, a value of the wrong type) is rejected by line with its reason, and an
+/// edge whose endpoint was rejected is rejected with it (`endpoint rejected at line N`) and counted
+/// against the bound, where it used to refuse the whole load for an unrelated reason. One commit
+/// publishes the rest; a bound one short of the rejects refuses and publishes nothing.
+// contract: write:8, E2, E3
+#[tokio::test]
+async fn load_skip_rejects_each_per_record_fault_and_cascades_to_edges_of_rejected_nodes() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    const SCHEMA: &str = r#"
+node Doc {
+    slug: String @key
+    title: String
+    score: I32?
+    kind: enum(a, b)?
+    code: String?
+    @range(score, 0..100)
+    @check(code, "^[A-Z]+$")
+}
+node Tag { name: String @key }
+edge Has: Doc -> Tag
+"#;
+    // Cases as data: a record that carries one fault of its own, and what the reason says.
+    let cases: &[(&str, &str, &str)] = &[
+        (
+            "range",
+            r#"{"type":"Doc","data":{"slug":"d-range","title":"t","score":999}}"#,
+            "@range violation",
+        ),
+        (
+            "enum",
+            r#"{"type":"Doc","data":{"slug":"d-enum","title":"t","kind":"z"}}"#,
+            "invalid enum value",
+        ),
+        (
+            "check",
+            r#"{"type":"Doc","data":{"slug":"d-check","title":"t","code":"abc"}}"#,
+            "@check violation",
+        ),
+        (
+            "missing required property",
+            r#"{"type":"Doc","data":{"slug":"d-title"}}"#,
+            "title",
+        ),
+        (
+            "unknown property",
+            r#"{"type":"Doc","data":{"slug":"d-unknown","title":"t","nickname":"x"}}"#,
+            "unknown input field 'nickname'",
+        ),
+        (
+            "missing key",
+            r#"{"type":"Doc","data":{"title":"t"}}"#,
+            "slug",
+        ),
+        (
+            "value of the wrong type",
+            r#"{"type":"Doc","data":{"slug":"d-type","title":"t","score":"high"}}"#,
+            "score",
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap(),
+    );
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let skip = |max_rejected| LoadOptions {
+        check: false,
+        on_error: OnError::Skip { max_rejected },
+    };
+
+    let mut lines = vec![
+        r#"{"type":"Tag","data":{"name":"t1"}}"#.to_string(),
+        r#"{"type":"Doc","data":{"slug":"ok","title":"fine","score":5}}"#.to_string(),
+    ];
+    let mut expected: Vec<(usize, String)> = Vec::new();
+    for (label, record, reason) in cases {
+        lines.push((*record).to_string());
+        expected.push((lines.len(), format!("{label}: {reason}")));
+    }
+    let range_line = 3; // the first case, after the tag and the good doc
+    // An edge to the node rejected for `@range`, and an edge between accepted records.
+    lines.push(r#"{"edge":"Has","from":"d-range","to":"t1","data":{}}"#.to_string());
+    let cascaded_line = lines.len();
+    lines.push(r#"{"edge":"Has","from":"ok","to":"t1","data":{}}"#.to_string());
+    let source = lines.join("\n");
+
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Replace,
+            None,
+            skip(cases.len() + 1),
+        )
+        .await
+        .unwrap();
+    let LoadOutcome::Published(receipt) = outcome else {
+        panic!("the accepted records publish")
+    };
+    assert_eq!(receipt.result.nodes_loaded["Doc"], 1);
+    assert_eq!(receipt.result.nodes_loaded["Tag"], 1);
+    assert_eq!(receipt.result.edges_loaded["Has"], 1);
+    assert_eq!(receipt.diagnostics.rejected_total, cases.len() + 1);
+    let rejected = &receipt.diagnostics.rejected;
+    assert!(
+        rejected.windows(2).all(|pair| pair[0].line < pair[1].line),
+        "listed by line, whichever stage found them: {rejected:?}"
+    );
+    for ((line, label_reason), record) in expected.iter().zip(rejected) {
+        let (label, reason) = label_reason.split_once(": ").unwrap();
+        assert_eq!(record.line, *line, "{label}");
+        assert!(
+            record.reason.contains(reason),
+            "{label}: the reason names the fault: {}",
+            record.reason
+        );
+        assert!(
+            !record.reason.starts_with("line "),
+            "{label}: the line is its own field: {}",
+            record.reason
+        );
+    }
+    let cascade = rejected.last().unwrap();
+    assert_eq!(cascade.line, cascaded_line);
+    assert_eq!(
+        cascade.reason,
+        format!("endpoint rejected at line {range_line}")
+    );
+    assert_ne!(
+        head_commit_id(uri).await,
+        head,
+        "one commit published the rest"
+    );
+    assert_eq!(count_rows(&db, "node:Doc").await, 1);
+
+    // The cascaded edge counts against the bound: one short refuses, and publishes nothing.
+    let head = head_commit_id(uri).await;
+    let error = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Replace,
+            None,
+            skip(cases.len()),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains(&format!("more than {} records were rejected", cases.len())),
+        "{error}"
+    );
+    assert_eq!(head_commit_id(uri).await, head);
+
+    // A rejected replacement can name an existing node by id or by key.
+    // When they disagree, edges to either one must be rejected, in either order.
+    let stale = r#"{"edge":"Has","id":"stale","from":"ok","to":"t1"}"#;
+    let other = r#"{"edge":"Has","id":"second","from":"other","to":"t1"}"#;
+    let conflict = r#"{"type":"Doc","id":"ok","data":{"slug":"other","title":"replacement"}}"#;
+    let extra = r#"{"type":"Doc","extra":true,"data":{"slug":"ok","title":"replacement"}}"#;
+    let mistyped = r#"{"type":"Doc","id":"ok","data":{"slug":42,"title":"replacement"}}"#;
+    for records in [
+        &[stale, extra][..],
+        &[stale, mistyped],
+        &[stale, conflict, other],
+        &[other, conflict, stale],
+    ] {
+        let source = records.join("\n");
+        let total = records.len();
+        for check in [false, true] {
+            let load = |max_rejected| {
+                db.load_graph_batch_with_options_as(
+                    "main",
+                    None,
+                    &source,
+                    LoadMode::Replace,
+                    None,
+                    LoadOptions {
+                        check,
+                        ..skip(max_rejected)
+                    },
+                )
+            };
+            let report = match load(total).await.unwrap() {
+                LoadOutcome::Checked(report) if check => report,
+                LoadOutcome::NothingAccepted(report) if !check => report,
+                _ => panic!("expected all records rejected for {source}"),
+            };
+            assert_eq!(report.diagnostics.rejected_total, total);
+            assert_eq!(report.diagnostics.rejected.len(), total);
+            for (index, record) in report.diagnostics.rejected.iter().enumerate() {
+                assert_eq!(record.line, index + 1);
+                if record.line != 2 {
+                    assert_eq!(record.reason, "endpoint rejected at line 2");
+                }
+            }
+            let error = load(total - 1).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("more than {} records were rejected", total - 1)),
+                "{error}"
+            );
+            assert_eq!(head_commit_id(uri).await, head);
+        }
+    }
+    assert_eq!(count_rows(&db, "edge:Has").await, 1);
+}
+
+/// Rust: both JSON load doors and the check/skip receipts, including the
+/// original line numbers after errors discovered by the snapshot lookup.
+// contract: write:8, write:5, E2, E3
+#[tokio::test]
+async fn load_upsert_fills_only_omissions_before_check_and_skip_issue_1278() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = r#"
+node Doc { slug: String @key title: String note: String? }
+edge Cites: Doc -> Doc { weight: I64 note: String? @key(@src, @dst) }
+node Unkeyed { title: String }
+"#;
+    let db = helpers::session(Omnigraph::init(uri, schema).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Doc","data":{"slug":"one","title":"first","note":"old"}}
+{"type":"Doc","data":{"slug":"two","title":"second","note":"keep"}}
+{"edge":"Cites","from":"one","to":"two","data":{"weight":3,"note":"old"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let head = head_commit_id(uri).await;
+    let incomplete = r#"{"type":"Doc","data":{"slug":"new"}}"#;
+    let explicit_null = r#"{"type":"Doc","data":{"slug":"one","title":null}}"#;
+    let unkeyed = r#"{"type":"Unkeyed","id":"id1","data":{"title":"first"}}"#;
+    let invalid = r#"{"type":"Doc","data":{"slug":"one","note":42}}"#;
+    let duplicate = r#"{"type":"Doc","data":{"slug":"one","note":null,"note":"second"}}"#;
+    let wrong_id = r#"{"edge":"Cites","from":"one","to":"two","id":"wrong","data":{"weight":4}}"#;
+    for (fault, field) in [
+        (incomplete, "title"),
+        (explicit_null, "title"),
+        (unkeyed, "@key"),
+        (invalid, "note"),
+        (duplicate, "duplicate JSON member"),
+        (wrong_id, "explicit id"),
+    ] {
+        let source = format!(
+            "{}\n{fault}",
+            r#"{"type":"Doc","id":"two","data":{"slug":"two","title":"must not publish"}}"#
+        );
+        for strict in [false, true] {
+            let error = if strict {
+                db.load_graph_batch("main", &source, LoadMode::Upsert).await
+            } else {
+                db.load_jsonl(&source, LoadMode::Upsert).await
+            }
+            .unwrap_err();
+            assert!(error.to_string().contains(field), "{error}");
+        }
+    }
+    assert_eq!(head_commit_id(uri).await, head);
+    let source = [
+        r#"{"type":"Doc","data":{"slug":"bad","title":1}}"#,
+        r#"{"type":"Doc","data":{"slug":"one","note":null}}"#,
+        incomplete,
+        r#"{"edge":"Cites","from":"new","to":"one","data":{"weight":2}}"#,
+        r#"{"type":"Doc","data":{"slug":"two","title":"retitled"}}"#,
+        r#"{"type":"Doc","data":{"slug":"fresh","title":"added"}}"#,
+        r#"{"edge":"Cites","from":"one","to":"two","data":{"note":"changed"}}"#,
+    ]
+    .join("\n");
+    for check in [true, false] {
+        let options = LoadOptions {
+            check,
+            on_error: OnError::Skip { max_rejected: 3 },
+        };
+        let outcome = db
+            .load_graph_batch_with_options_as(
+                "main",
+                None,
+                &source,
+                LoadMode::Upsert,
+                None,
+                options,
+            )
+            .await
+            .unwrap();
+        let diagnostics = match outcome {
+            LoadOutcome::Checked(report) if check => {
+                assert_eq!(head_commit_id(uri).await, head);
+                report.diagnostics
+            }
+            LoadOutcome::Published(report) if !check => {
+                assert_eq!(report.result.nodes_loaded["Doc"], 3);
+                assert_eq!(report.result.edges_loaded["Cites"], 1);
+                report.diagnostics
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let rejected = diagnostics.rejected;
+        assert_eq!(
+            rejected.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [1, 3, 4]
+        );
+        assert!(rejected[1].reason.contains("title"));
+        assert_eq!(rejected[2].reason, "endpoint rejected at line 3");
+    }
+    // Streamed JSON and NDJSON use the same omission mask.
+    db.load_jsonl(
+        r#"{"type":"Doc","id":"two",
+            "data":{"slug":"two","title":"final"}}
+{"edge":"Cites","from":"one","to":"two","id":"[\"one\",\"two\"]","data":{"weight":4}}"#,
+        LoadMode::Upsert,
+    )
+    .await
+    .unwrap();
+    let result = query_main(
+        &db,
+        r#"query verify() { match {
+            $a: Doc { title: "first" }
+            $a.note is null
+            $a $e:cites $b
+            $e.note = "changed"
+            $e.weight = 4
+            $b.note = "keep"
+        } return { $b.title } }"#,
+        "verify",
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_column_sorted(&result), ["final"]);
+}
+
+/// A `skip` load that rejects every record publishes no commit and says so: the outcome is
+/// `NothingAccepted`, the head does not move, and the rejects are reported. A load of no records at
+/// all still publishes its empty commit (`G6`).
+// contract: write:8, E2
+#[tokio::test]
+async fn load_skip_with_every_record_rejected_publishes_no_commit() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome, OnError};
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let people = count_rows(&db, "node:Person").await;
+    let source = [
+        "this is not json",
+        r#"{"type":"Person","data":{"name":"Bob2","age":"old"}}"#,
+    ]
+    .join("\n");
+    let outcome = db
+        .load_graph_batch_with_options_as(
+            "main",
+            None,
+            &source,
+            LoadMode::Replace,
+            None,
+            LoadOptions {
+                check: false,
+                on_error: OnError::Skip { max_rejected: 5 },
+            },
+        )
+        .await
+        .unwrap();
+    let LoadOutcome::NothingAccepted(unpublished) = outcome else {
+        panic!("every record rejected is not a published load")
+    };
+    assert_eq!(unpublished.diagnostics.rejected_total, 2);
+    assert!(unpublished.result.nodes_loaded.is_empty());
+    assert_eq!(head_commit_id(uri).await, head, "no commit was made");
+    assert_eq!(count_rows(&db, "node:Person").await, people);
+}
+
+/// A memory refusal of a `load csv` names the setting that holds the limit, its environment variable,
+/// its `--set` spelling and a value that would pass, read from the settings table: 100,000 nodes of
+/// 27 MB track about 222 MB, more than the 150 MiB `query_memory_bytes` default admits. The value the
+/// message names admits the load, within a refusal or two (a refusal after a raise names the next
+/// value). The out-of-the-box limits are unchanged here.
+// contract: E5
+#[tokio::test]
+async fn a_load_refusal_names_its_setting_env_var_and_a_value_that_passes() {
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+    use omnigraph_compiler::query::ast::FileBody;
+    use omnigraph_compiler::query::parser::parse_query;
+    const SCHEMA: &str =
+        "node Person { id: I64 @key name: String email: String? bio: String? age: I32? }";
+    let dir = tempfile::tempdir().unwrap();
+    let mut csv = String::from("id,name,email,bio,age\n");
+    let bio = "lorem ipsum dolor sit amet ".repeat(8);
+    for id in 0..100_000 {
+        csv.push_str(&format!(
+            "{id},Person {id},person{id}@example.com,\"{bio}\",{}\n",
+            18 + id % 70
+        ));
+    }
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, &csv).unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let graph_path = graph_dir.path().join("graph");
+    let mut db = helpers::session(
+        Omnigraph::init(graph_path.to_str().unwrap(), SCHEMA)
+            .await
+            .unwrap()
+            .with_external_blob_policy(policy)
+            .unwrap(),
+    );
+    let statement = |mode: &str| -> omnigraph::loader::CsvLoadRequest {
+        let text = format!("load csv \"{source}\" into node:Person mode {mode} header");
+        match parse_query(&text).unwrap().body {
+            FileBody::Load(stmt) => omnigraph::loader::CsvLoadRequest::from_statement(&stmt),
+            other => panic!("expected a load statement, got {other:?}"),
+        }
+    };
+
+    // The refusal a first load used to hit, with the setting explicit (an operator's choice stands):
+    // it says which setting and what value would pass.
+    db.set(
+        SettingId::QueryMemoryBytes,
+        &SettingValue::Integer(150 * 1024 * 1024),
+        Source::Env,
+    )
+    .unwrap();
+    let error = db
+        .load_csv_as_with_receipt("main", &statement("overwrite"), None)
+        .await
+        .unwrap_err();
+    let text = error.to_string();
+    assert!(
+        matches!(&error, OmniError::ResourceLimitExceeded { resource, limit, actual }
+            if resource == "query_memory_bytes" && *limit == 150 * 1024 * 1024 && *actual > *limit),
+        "{text}"
+    );
+    for named in [
+        "`query_memory_bytes`",
+        "OMNIGRAPH_QUERY_MEMORY_BYTES",
+        "--set query_memory_bytes=",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    // The value it names passes, within a refusal or two: a run that held the whole share in
+    // one partition reported the floor, and a refusal after a raise names the next value.
+    let mut named = text.clone();
+    let mut receipt = None;
+    for _ in 0..3 {
+        let value: i64 = named
+            .split("--set query_memory_bytes=")
+            .nth(1)
+            .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
+            .and_then(|digits| digits.parse().ok())
+            .expect("the message states the value");
+        db.set(
+            SettingId::QueryMemoryBytes,
+            &SettingValue::Integer(value),
+            Source::Env,
+        )
+        .unwrap();
+        match db
+            .load_csv_as_with_receipt("main", &statement("overwrite"), None)
+            .await
+        {
+            Ok(loaded) => {
+                receipt = Some(loaded);
+                break;
+            }
+            Err(error) => named = error.to_string(),
+        }
+    }
+    let receipt = receipt.expect("the value the refusal names admits the load");
+    assert_eq!(receipt.result.nodes_loaded["Person"], 100_000);
+}
+
+/// A JSONL load source over `load_source_max_bytes` is refused from its length alone, before the
+/// parser sees a byte, at the file read the CLI uses and `check_load_source_len` (the server and CLI tests own
+/// their doors; the embedded loaders are deliberately unbounded here), with the same `load_source_bytes` refusal, which names the setting and the
+/// CSV bulk path, and publishes nothing. The payloads are not valid JSON (and the file not valid
+/// UTF-8), so a refusal that came after parsing or reading would be a different error.
+/// Rust: the property is "refused before work", which only a payload that cannot parse can show.
+#[tokio::test]
+async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_issue_1612() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let uri = dir.path().to_str().unwrap();
+    let head = head_commit_id(uri).await;
+    let limited = with_setting(&db, "load_source_max_bytes", "64");
+
+    let oversized = "{ not json ".repeat(10);
+    assert!(oversized.len() > 64);
+    let check = |error: OmniError| {
+        assert!(
+            matches!(
+                &error,
+                OmniError::ResourceLimitExceeded { resource, limit: 64, actual }
+                    if resource == "load_source_bytes" && *actual > 64
+            ),
+            "expected the source-length refusal, got {error}"
+        );
+        let text = error.to_string();
+        for named in [
+            "load_source_max_bytes",
+            "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+            "load csv",
+        ] {
+            assert!(text.contains(named), "the refusal names {named}: {text}");
+        }
+    };
+
+    // Source-length limits apply at the file and transport boundaries.
+    let stream = limited
+        .load("main", &oversized, LoadMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert!(
+        !matches!(stream, OmniError::ResourceLimitExceeded { .. }),
+        "the stream embedded loader is not source-bounded: {stream}"
+    );
+
+    // The file read the CLI door uses: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
+    let file = dir.path().join("big.jsonl");
+    std::fs::write(&file, [0xffu8; 128]).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    // A file of exactly the limit is read; one byte more is refused.
+    std::fs::write(&file, "x".repeat(64)).unwrap();
+    assert_eq!(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap()
+            .len(),
+        64
+    );
+    std::fs::write(&file, "x".repeat(65)).unwrap();
+    check(
+        limited
+            .read_load_source_file(file.to_str().unwrap())
+            .unwrap_err(),
+    );
+
+    assert_eq!(head_commit_id(uri).await, head, "nothing was published");
 }
 
 /// Mutation text the parser refuses keeps its diagnostic through the engine
@@ -537,10 +1307,7 @@ async fn cancelled_mutation_future_leaves_no_state() {
 
     // Cancel-safety property: no graph-level run/staging state remains.
     //
-    // No `__run__` branches can ever be created: the Run state machine
-    // (`begin_run` etc.) was deleted in MR-771 — verified by the build itself,
-    // those symbols no longer exist. Any legacy `__run__*` branch on an
-    // upgraded graph is swept by the v2→v3 manifest migration.
+    // No `__run__` branch can be created, because the Run state machine is gone.
     //
     // (1) The branch list is unchanged: cancellation/completion cannot
     //     synthesize new public branches.
@@ -790,22 +1557,6 @@ fn operation_refusal(error: &OmniError, label: &str) -> bool {
     )
 }
 
-fn files_under(root: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
-    let mut files = std::collections::BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        for entry in std::fs::read_dir(&directory).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                pending.push(path);
-            } else {
-                files.insert(path);
-            }
-        }
-    }
-    files
-}
-
 async fn native_heads(db: &Omnigraph, table_keys: &[&str]) -> Vec<u64> {
     let snapshot = snapshot_main(db).await.unwrap();
     let mut heads = Vec::with_capacity(table_keys.len());
@@ -868,7 +1619,7 @@ async fn keyed_bytes_summed_across_tables_refuse_mutation_and_every_load_door_be
         serde_json::json!({"type":"Other","data":{"key":"two","payload":payload}}),
     );
     drop(payload);
-    for mode in [LoadMode::Append, LoadMode::Merge] {
+    for mode in [LoadMode::Append, LoadMode::Replace, LoadMode::Upsert] {
         for strict in [false, true] {
             let outcome = if strict {
                 with_stage_write_probes(probes.clone(), db.load_graph_batch("main", &input, mode))
@@ -946,6 +1697,23 @@ edge LinkZ: Zed -> Zed { n: I32? }
     );
     let before_manifest = snapshot_main(&db).await.unwrap().graph_manifest_version();
 
+    // Bulk replacement can exceed the keyed budget, but even an omitted
+    // nullable vector needs a full allocation before Arrow can store it.
+    let limited = with_setting(&db, "write_max_bytes", "4096");
+    let error = limited
+        .load_jsonl(
+            r#"{"type":"WideA","data":{"key":"omitted"}}"#,
+            LoadMode::Overwrite,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OmniError::ResourceLimitExceeded {
+        ref resource, limit: 4096, actual: 8192
+    } if resource == "strict_input_arrow_bytes"),
+        "{error}"
+    );
+
     let mut nodes = String::new();
     let mut edges = String::new();
     for row in 0..ROWS {
@@ -989,7 +1757,7 @@ edge LinkZ: Zed -> Zed { n: I32? }
     assert_eq!(
         refusals,
         vec![KEYED_BATCH_BYTES; 4],
-        "doors are nodes/lenient, nodes/strict, edges/lenient, edges/strict; each must refuse \
+        "doors are nodes/stream, nodes/strict, edges/stream, edges/strict; each must refuse \
          at the second wide type, before the out-of-range I32 of the last type is converted"
     );
     assert_eq!(probes.entered(), 0, "refusal must precede fragment staging");
@@ -1388,7 +2156,7 @@ async fn explain_load_answers_the_plan_without_reading_the_source() {
 }
 
 /// One probe per statement in every mode; the payload reads are the route's:
-/// append and merge capture once and every attempt parses it, overwrite reads
+/// append, replace and upsert capture once and every attempt parses it, overwrite reads
 /// the head range then its one partition's one piece. Rust: process counters.
 #[tokio::test]
 async fn load_csv_statement_probes_and_reads_its_source_once() {
@@ -1420,7 +2188,8 @@ async fn load_csv_statement_probes_and_reads_its_source_once() {
 
     for (mode, expected_rows, payload_reads) in [
         (LoadMode::Append, 2, 1),
-        (LoadMode::Merge, 2, 1),
+        (LoadMode::Replace, 2, 1),
+        (LoadMode::Upsert, 2, 1),
         (LoadMode::Overwrite, 2, 2),
     ] {
         let request = CsvLoadRequest {
@@ -1453,6 +2222,87 @@ async fn load_csv_statement_probes_and_reads_its_source_once() {
             helpers::count_rows_branch(&db, "main", "node:Person").await,
             expected_rows
         );
+    }
+}
+
+/// The source probe, no row loaded: a readable `file://` object with its size, a missing
+/// one, a symlink to nothing, one outside every base, the default `Deny`. Rust: the engine
+/// surface `check --sources` calls, over a store no `.gqt` case reaches.
+#[tokio::test]
+async fn probe_external_source_answers_readable_missing_and_denied() {
+    use omnigraph::ExternalSourceProbe;
+    const SCHEMA: &str = "node Person { id: I64 @key name: String }";
+    let dir = tempfile::tempdir().unwrap();
+    let csv_path = dir.path().join("people.csv");
+    std::fs::write(&csv_path, "id,name\n2,bob\n").unwrap();
+    let source = format!("file://{}", csv_path.display());
+    let missing = format!("file://{}", dir.path().join("absent.csv").display());
+    let outside_dir = tempfile::tempdir().unwrap();
+    let outside = format!("file://{}", outside_dir.path().join("people.csv").display());
+    let policy = ExternalBlobPolicy::allow(vec![
+        ExternalBlobBase::new(
+            url::Url::from_directory_path(dir.path()).unwrap(),
+            ExternalBlobExecutionScope::EmbeddedOnly,
+        )
+        .unwrap(),
+    ])
+    .unwrap();
+    let graph_dir = tempfile::tempdir().unwrap();
+    let db = Omnigraph::init(graph_dir.path().join("graph").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap()
+        .with_external_blob_policy(policy)
+        .unwrap();
+
+    assert_eq!(
+        db.probe_external_source(&source).await,
+        ExternalSourceProbe::Readable {
+            size: 14,
+            versioned: false
+        }
+    );
+    match db.probe_external_source(&missing).await {
+        ExternalSourceProbe::Missing(text) => assert!(
+            text.contains("could not resolve external Blob file target"),
+            "{text}"
+        ),
+        other => panic!("a missing object: {other:?}"),
+    }
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("dangling.csv");
+        std::os::unix::fs::symlink(dir.path().join("gone.csv"), &link_path).unwrap();
+        let dangling = format!("file://{}", link_path.display());
+        match db.probe_external_source(&dangling).await {
+            ExternalSourceProbe::Missing(text) => assert!(
+                text.contains("could not resolve external Blob file target"),
+                "{text}"
+            ),
+            other => panic!("a symlink to nothing: {other:?}"),
+        }
+    }
+    match db.probe_external_source(&outside).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("URI is outside every configured external Blob base"),
+            "{text}"
+        ),
+        other => panic!("a URI outside the base: {other:?}"),
+    }
+    assert_eq!(
+        helpers::count_rows_branch(&db, "main", "node:Person").await,
+        0,
+        "a probe loads no row"
+    );
+
+    let denying = Omnigraph::init(graph_dir.path().join("denying").to_str().unwrap(), SCHEMA)
+        .await
+        .unwrap();
+    match denying.probe_external_source(&source).await {
+        ExternalSourceProbe::Denied(text) => assert!(
+            text.contains("new external Blob URI ingress is denied for this graph"),
+            "{text}"
+        ),
+        other => panic!("the default policy: {other:?}"),
     }
 }
 
@@ -2471,9 +3321,9 @@ query clear_both($content: Blob?, $preview: Blob?) {
             "from": "by-load", "to": "by-update",
             "data": {"payload": "base64:bmV3", "thumb": null}}),
     );
-    db.load_jsonl(&whole_rows, LoadMode::Merge)
+    db.load_jsonl(&whole_rows, LoadMode::Replace)
         .await
-        .expect("a merge load of the whole row never reads the stored cells");
+        .expect("a replace load of the whole row never reads the stored cells");
     for cell in [node("content"), edge("payload")] {
         assert_eq!(
             read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell).await,
@@ -2565,6 +3415,26 @@ query set_content($c: Blob?) {
     let omnigraph::BlobContent::External(stored) = stored.content else {
         panic!("overwrite load must retain the external descriptor");
     };
+    // A narrow upsert uses the same patch under deny. A load that
+    // requires a whole-row rewrite must fail before copying the reference.
+    db.mutate(
+        "main",
+        r#"query retitle() { upsert Document { title: "doc", note: "before" } }"#,
+        "retitle",
+        &params(&[]),
+    )
+    .await
+    .unwrap();
+    let original_head = head_commit_id(&uri).await;
+    let err = db
+        .load_jsonl(
+            r#"{"type":"Document","data":{"title":"doc","note":"unsafe"}}"#,
+            LoadMode::Upsert,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot preserve"), "{err}");
+    assert_eq!(head_commit_id(&uri).await, original_head);
     let before = snapshot_main(&db).await.unwrap();
     let before_manifest = before.graph_manifest_version();
     let before_table = before
@@ -2721,7 +3591,9 @@ async fn mutation_rejects_mixed_insert_and_delete_at_parse_time() {
         panic!("expected Manifest error, got {err:?}");
     };
     assert!(
-        manifest_err.message.contains("inserts/updates and deletes"),
+        manifest_err
+            .message
+            .contains("mixes deletes with inserts, upserts, replacements or updates"),
         "unexpected error message: {}",
         manifest_err.message,
     );
@@ -3105,7 +3977,7 @@ async fn mixed_insert_and_update_on_same_person_coalesces_to_one_merge() {
 
     // One-publish guarantee: manifest version advanced by exactly 1. The graph
     // commit (`graph_commit` + `graph_head` rows) rides the SAME publish CAS as
-    // the table-version rows (RFC-013 Phase 7), so one graph commit is exactly
+    // the table-version rows (RFC-013), so one graph commit is exactly
     // one manifest version bump.
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
@@ -3154,7 +4026,7 @@ async fn multiple_edge_inserts_coalesce_to_one_fenced_write() {
 
     // One manifest version bump for the two-edge query (atomic publish): the
     // graph commit rides the same publish CAS as the table-version rows
-    // (RFC-013 Phase 7).
+    // (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -3186,7 +4058,7 @@ async fn multi_statement_inserts_publish_exactly_once() {
     .unwrap();
 
     // One manifest version bump: the graph commit rides the same publish CAS
-    // as the table-version rows (RFC-013 Phase 7).
+    // as the table-version rows (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -3500,7 +4372,7 @@ async fn chained_updates_with_overlapping_predicate_respects_intermediate_value(
     );
 
     // One manifest version bump: the graph commit rides the same publish CAS
-    // as the table-version rows (RFC-013 Phase 7).
+    // as the table-version rows (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -3509,14 +4381,149 @@ async fn chained_updates_with_overlapping_predicate_respects_intermediate_value(
     );
 }
 
-/// Two `delete` ops on the same node table in one query. Pre-fix,
-/// op-2's `open_table_for_mutation` went through
-/// `open_for_mutation_on_branch` which trips `ensure_expected_version`
-/// (Lance HEAD has advanced past the manifest's pinned version after
-/// op-1's inline-commit, but the manifest hasn't moved). Post-fix,
-/// `open_table_for_mutation` reopens via `inline_committed[table_key]`
-/// at the post-delete Lance version. Test asserts both deletes succeed
-/// in one query, both rows are gone, manifest version advances by 1.
+/// Issue 925: repeated updates to the same row in one mutation must retain
+/// only the latest pending version per id, so 16 sequential updates stay at
+/// 1 pending entity (instead of doubling past `KEYED_WRITE_MAX_ROWS`),
+/// repeated Blob-row updates keep retained payload bytes bounded, and
+/// unordered `load` duplicate-key / `@unique` refusals stay unchanged.
+#[tokio::test]
+async fn issue_925_multi_update_keeps_one_pending_version_and_preserves_load_semantics() {
+    use omnigraph::loader::LoadMode;
+
+    const SCHEMA: &str = r#"
+node Item {
+    label: String
+    step: I64
+}
+node Doc {
+    slug: String @key
+    tag: String @unique
+    note: String?
+    body: Blob?
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+
+    db.load_jsonl(
+        concat!(
+            r#"{"type":"Item","data":{"label":"solo","step":0}}"#,
+            "\n",
+            r#"{"type":"Doc","data":{"slug":"d1","tag":"t1","note":"v0","body":"base64:AQIDBA=="}}"#,
+            "\n",
+        ),
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+
+    // 1. 16 sequential updates on one unkeyed row: pre-fix this reads 2^(k-2)
+    //    copies and fails at statement 15 with `keyed entities for node:Item`
+    //    (16,384 > 8,192). Post-fix it retains 1 pending row and reports 16.
+    let mut updates = String::from("query sixteen_updates() {\n");
+    for step in 1..=16 {
+        updates.push_str(&format!(
+            "    update Item set {{ step: {step} }} where label = \"solo\"\n"
+        ));
+    }
+    updates.push_str("}\n");
+    let res = db
+        .mutate(
+            "main",
+            &updates,
+            "sixteen_updates",
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .expect("16 sequential updates on one row must stay within keyed entity cap");
+    assert_eq!(res.affected_nodes, 16);
+    assert_eq!(count_rows(&db, "node:Item").await, 1);
+
+    // 2. Four sequential non-blob updates on a keyed Blob row with a tight
+    //    `write_max_bytes` (enough for 2 copies during a scan, less than 4
+    //    accumulated copies): retained payload bytes must reflect the latest
+    //    version so 4 updates succeed and preserve the Blob bytes.
+    let blob_payload = vec![0x5Au8; 1024];
+    use base64::Engine as _;
+    let b64 = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&blob_payload)
+    );
+    let blob_query = r#"set write_max_bytes = 3072;
+query four_blob_updates($b: String) {
+    insert Doc { slug: "d2", tag: "t2", note: "n0", body: $b }
+    update Doc set { note: "n1" } where slug = "d2"
+    update Doc set { note: "n2" } where slug = "d2"
+    update Doc set { note: "n3" } where slug = "d2"
+    update Doc set { note: "n4" } where slug = "d2"
+}"#;
+    let blob_res = db
+        .mutate(
+            "main",
+            blob_query,
+            "four_blob_updates",
+            &params(&[("$b", &b64)]),
+        )
+        .await
+        .expect("4 updates on a pending Blob row must not multiply retained payload bytes");
+    assert_eq!(blob_res.affected_nodes, 5);
+    let stored_blob = read_managed_blob_bytes(
+        &db,
+        ReadTarget::branch("main"),
+        node_blob_cell("Doc", "d2", "body"),
+    )
+    .await;
+    assert_eq!(&stored_blob[..], &blob_payload[..]);
+
+    // 3. Loads do not take the statement fold: a key repeated in one load's
+    //    input is refused in `append` and in `merge` mode alike, and so is a
+    //    `@unique` value shared by two keys. None of them writes a row.
+    for (label, mode, rows, refusal) in [
+        (
+            "append load with a repeated key",
+            LoadMode::Append,
+            [
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u1"}}"#,
+                r#"{"type":"Doc","data":{"slug":"dup","tag":"u2"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'dup'",
+        ),
+        (
+            "replace load with a repeated key",
+            LoadMode::Replace,
+            [
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r1","note":"first"}}"#,
+                r#"{"type":"Doc","data":{"slug":"rep","tag":"r2","note":"last"}}"#,
+            ],
+            "@unique violation on Doc.slug: value 'rep'",
+        ),
+        (
+            "replace load with one @unique value on two keys",
+            LoadMode::Replace,
+            [
+                r#"{"type":"Doc","data":{"slug":"m1","tag":"shared"}}"#,
+                r#"{"type":"Doc","data":{"slug":"m2","tag":"shared"}}"#,
+            ],
+            "@unique violation on Doc.tag: value 'shared'",
+        ),
+    ] {
+        let error = db
+            .load_jsonl(&format!("{}\n{}\n", rows[0], rows[1]), mode)
+            .await
+            .expect_err(label)
+            .to_string();
+        assert!(error.contains(refusal), "{label} must fail loudly: {error}");
+    }
+    assert_eq!(
+        count_rows(&db, "node:Doc").await,
+        2,
+        "no refused load wrote a row: only d1 and d2 remain"
+    );
+}
+
+/// Two deletes on the same node table use one pinned image and publish once.
 #[tokio::test]
 async fn multi_statement_delete_on_same_node_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -3541,7 +4548,7 @@ async fn multi_statement_delete_on_same_node_table() {
     );
     // One manifest version bump: the graph commit (delete-only queries record
     // one too) rides the same publish CAS as the table-version rows
-    // (RFC-013 Phase 7).
+    // (RFC-013).
     let post_version = version_main(&db).await.unwrap();
     assert_eq!(
         post_version,
@@ -3564,11 +4571,7 @@ async fn multi_statement_delete_on_same_node_table() {
     }
 }
 
-/// Cascade-then-explicit variant: deleting a node cascades to its
-/// edges, advancing Lance HEAD on the edge table. A subsequent
-/// `delete <Edge>` op in the same query must reopen at the
-/// post-cascade-commit version of the edge table — not trip
-/// `ensure_expected_version` against the manifest's pinned version.
+/// A cascade and an explicit delete on the same edge table share one pin.
 #[tokio::test]
 async fn cascade_delete_node_then_explicit_delete_edge_on_same_table() {
     const QUERY: &str = r#"
@@ -3611,6 +4614,92 @@ query cascade_then_explicit($name: String, $other: String) {
         post_knows, 0,
         "both cascade + explicit delete must complete (Bob→Diana would survive if op-2 no-op'd)",
     );
+}
+
+/// A node delete's cascade reads the edge table through
+/// `validate::RemovalEdgeReads`: never one filter over every removed id,
+/// whose memory grew with removed ids times edge fragments (#1442). The
+/// removal holds more ids than one filter, so with no index every fragment
+/// is read whole once and matched in memory; after `ensure_indices`, the
+/// indexed fragments are probed one chunk of 8,192 ids per scan and the two
+/// appended since are matched. Either way: an edge whose
+/// deleted endpoint sits in the last chunk is found, an edge with both
+/// endpoints deleted (first chunk as `src`, last chunk as `dst`) is counted
+/// once, and a later `delete <Edge>` statement that selects that edge again
+/// skips it by its recorded row address.
+/// The scale symptom, peak RSS, is guarded by the `heavy-repro:` tests in
+/// `integration/repro_issue_1442.rs`.
+#[tokio::test]
+async fn delete_cascade_across_removed_id_chunks_counts_each_edge_once_issue_1442() {
+    const SCHEMA: &str = "\
+node Doc { slug: String @key }
+edge Link: Doc -> Doc
+";
+    const QUERY: &str = r#"
+query drop_docs($first: String) {
+    delete Doc where slug != "keep"
+    delete Link where from = $first
+}
+"#;
+    let removed = 2 * 8_192 + 5;
+    let first = format!("d{:07}", 0);
+    let middle = format!("d{:07}", 8_192 + 3);
+    let last = format!("d{:07}", removed - 1);
+
+    for indexed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(dir.path().to_str().unwrap(), SCHEMA)
+                .await
+                .unwrap(),
+        );
+        let mut input = vec![serde_json::json!({"type":"Doc","data":{"slug":"keep"}}).to_string()];
+        input.extend((0..removed).map(|i| {
+            serde_json::json!({"type":"Doc","data":{"slug":format!("d{i:07}")}}).to_string()
+        }));
+        db.load_jsonl(&input.join("\n"), LoadMode::Overwrite)
+            .await
+            .unwrap();
+        // One edge per append, so every edge is its own fragment.
+        let append = |from: &str, to: &str| {
+            serde_json::json!({"edge":"Link","from":from,"to":to}).to_string()
+        };
+        for (from, to) in [("keep", last.as_str()), (first.as_str(), last.as_str())] {
+            db.load_jsonl(&append(from, to), LoadMode::Append)
+                .await
+                .unwrap();
+        }
+        if indexed {
+            db.ensure_indices_as(None).await.unwrap();
+        }
+        for (from, to) in [("keep", middle.as_str()), ("keep", "keep")] {
+            db.load_jsonl(&append(from, to), LoadMode::Append)
+                .await
+                .unwrap();
+        }
+
+        let result = db
+            .mutate(
+                "main",
+                QUERY,
+                "drop_docs",
+                &params(&[("$first", first.as_str())]),
+            )
+            .await
+            .expect("a cascade over several removed-id chunks must succeed");
+        assert_eq!(result.affected_nodes, removed, "indexed: {indexed}");
+        assert_eq!(
+            result.affected_edges, 3,
+            "keep->{last}, {first}->{last} and keep->{middle} are cascaded once each; \
+             the explicit delete adds nothing (indexed: {indexed})"
+        );
+        assert_eq!(count_rows(&db, "node:Doc").await, 1);
+        assert_eq!(
+            count_rows(&db, "edge:Link").await,
+            1,
+            "only keep->keep survives (indexed: {indexed})"
+        );
+    }
 }
 
 /// The engine cardinality path must enforce `min` bounds. Pre-fix the
@@ -3674,14 +4763,14 @@ query add_person($name: String, $friend: String) {
     );
 }
 
-/// `LoadMode::Merge` on edges must NOT double-count the committed
+/// `LoadMode::Replace` on edges must NOT double-count the committed
 /// edge AND its updated pending replacement. Build a custom
 /// schema where WorksAt has @card(0..1). Seed Alice with one WorksAt to
 /// Acme. Then Merge-load the SAME edge id (so it's an update, not an
 /// insert) pointing Alice's WorksAt at Bigco. Cardinality must count
 /// Alice's edges as 1 (the post-merge count), not 2 (committed + pending).
 #[tokio::test]
-async fn load_merge_mode_dedupes_edge_for_cardinality_count() {
+async fn load_replace_mode_dedupes_edge_for_cardinality_count() {
     use omnigraph::loader::LoadMode;
 
     const CARD_SCHEMA: &str = r#"
@@ -3710,7 +4799,7 @@ edge WorksAt: Person -> Company @card(0..1)
     // would trip @card(0..1). With merge dedupe, Alice has 1 WorksAt.
     let merge_data = r#"{"edge": "WorksAt", "id": "w1", "from": "Alice", "to": "Bigco", "data": {}}
 "#;
-    db.load_jsonl(merge_data, LoadMode::Merge)
+    db.load_jsonl(merge_data, LoadMode::Replace)
         .await
         .expect("Merge update must dedupe the committed edge by id");
 
@@ -3718,17 +4807,17 @@ edge WorksAt: Person -> Company @card(0..1)
     assert_eq!(count_rows(&db, "edge:WorksAt").await, 1);
 }
 
-/// A Merge load whose input has TWO rows with the same edge id must be
+/// A Replace load whose input has TWO rows with the same edge id must be
 /// deduped at cardinality-count time, not just during end-of-query staging. Without
 /// dedup, two pending rows count twice → spurious `@card` violation.
 /// With dedup (last-occurrence-wins, mirroring
 /// `dedupe_merge_batches_by_id`), the pending side counts once.
 ///
-/// This is a separate path from `load_merge_mode_dedupes_edge_for_cardinality_count`
+/// This is a separate path from `load_replace_mode_dedupes_edge_for_cardinality_count`
 /// (which dedupes committed-vs-pending). Here we verify pending-vs-pending
 /// dedup.
 #[tokio::test]
-async fn load_merge_mode_dedupes_within_pending_for_cardinality_count() {
+async fn load_replace_mode_dedupes_within_pending_for_cardinality_count() {
     use omnigraph::loader::LoadMode;
 
     const CARD_SCHEMA: &str = r#"
@@ -3751,16 +4840,16 @@ edge WorksAt: Person -> Company @card(0..1)
 "#;
     db.load_jsonl(seed, LoadMode::Overwrite).await.unwrap();
 
-    // Merge load with the SAME edge id twice — the second row supersedes
+    // Replace load with the SAME edge id twice — the second row supersedes
     // the first in the end-of-query dedupe. If pending-counting doesn't
     // dedupe, Alice has 2 pending edges → @card(0..1) trips → load
     // fails. With dedupe, Alice has 1 → load succeeds.
     let dup_data = r#"{"edge": "WorksAt", "id": "w1", "from": "Alice", "to": "Acme", "data": {}}
 {"edge": "WorksAt", "id": "w1", "from": "Alice", "to": "Bigco", "data": {}}
 "#;
-    db.load_jsonl(dup_data, LoadMode::Merge)
+    db.load_jsonl(dup_data, LoadMode::Replace)
         .await
-        .expect("Merge load with within-input dup ids must dedupe pending count");
+        .expect("Replace load with within-input dup ids must dedupe pending count");
 
     // Exactly one WorksAt edge after the dedup; the second row wins
     // (last-occurrence) so dst should be Bigco.
@@ -3912,6 +5001,167 @@ query insert_then_replace_blob(
     )
     .await;
     assert_eq!(&blob[..], b"last write wins");
+}
+
+/// GQT checks the scalar/vector result. Read the managed payload through
+/// the public Blob API and ensure a narrow node upsert leaves it unread.
+#[tokio::test]
+async fn omitted_managed_blob_survives_keyed_writes_issue_1278() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            uri,
+            "node Doc { slug: String @key\n title: String\n file: Blob?\n }",
+        )
+        .await
+        .unwrap(),
+    );
+    let bytes = vec![0x5a; 300_000];
+    let file = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&bytes)
+    );
+    let rows = ["a", "b"].map(|slug| {
+        serde_json::json!({"type":"Doc","data":{"slug":slug,"title":"old","file":file}}).to_string()
+    });
+    db.load_jsonl(&rows.join("\n"), LoadMode::Append)
+        .await
+        .unwrap();
+
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.mutate(
+            "main",
+            r#"query title() { upsert Doc { slug: "a", title: "changed" } }"#,
+            "title",
+            &params(&[]),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.blob_payload_read_calls(), 0);
+    let read = |key: &str| node_blob_cell("Doc", key, "file");
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("a")).await[..],
+        &bytes
+    );
+
+    // The two records omit different columns. Never read or carry a Blob
+    // that an explicit null clears on a different row of the same batch.
+    let probes = omnigraph::instrumentation::MergeWriteProbes::default();
+    omnigraph::instrumentation::with_merge_write_probes(
+        probes.clone(),
+        db.load_jsonl(
+            r#"{"type":"Doc","data":{"slug":"a","file":null}}
+{"type":"Doc","data":{"slug":"b","title":"via load"}}"#,
+            LoadMode::Upsert,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(probes.blob_payload_read_calls(), 1);
+    assert!(
+        db.read_blob_at(ReadTarget::branch("main"), read("a"))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("b")).await[..],
+        &bytes
+    );
+
+    db.mutate(
+        "main",
+        r#"query replace_b() { replace Doc { slug: "b", title: "whole" } }"#,
+        "replace_b",
+        &params(&[]),
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.read_blob_at(ReadTarget::branch("main"), read("b"))
+            .await
+            .is_err()
+    );
+
+    // Export omits nulls. Replaying a snapshot over populated rows requires
+    // whole-row replacement. The same bytes as a patch keep the old file.
+    let snapshot = db.export_jsonl("main", &[]).await.unwrap();
+    db.load_jsonl(&rows[0], LoadMode::Replace).await.unwrap();
+    db.load_jsonl(&snapshot, LoadMode::Upsert).await.unwrap();
+    assert_eq!(
+        &read_managed_blob_bytes(&db, ReadTarget::branch("main"), read("a")).await[..],
+        &bytes
+    );
+    db.load_jsonl(&snapshot, LoadMode::Replace).await.unwrap();
+    assert_eq!(db.export_jsonl("main", &[]).await.unwrap(), snapshot);
+}
+
+/// A load must stop before reading a second table's carried payload.
+/// Only a read probe can distinguish this from rejecting at staging.
+#[tokio::test]
+async fn load_upsert_limits_carried_blobs_before_reading_next_table_issue_1278() {
+    use base64::Engine as _;
+    use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+    use omnigraph::settings::{SettingId, SettingValue, Source};
+
+    let dir = tempfile::tempdir().unwrap();
+    let schema = r#"
+node Doc { slug: String @key file: Blob? }
+node Photo { slug: String @key file: Blob? }
+edge Shows: Doc -> Photo { file: Blob? @key(@src, @dst) }
+"#;
+    let mut db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), schema)
+            .await
+            .unwrap(),
+    );
+    let file = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(vec![5_u8; 300_000])
+    );
+    let seed = [
+        serde_json::json!({"type":"Doc","data":{"slug":"d","file":file}}),
+        serde_json::json!({"type":"Photo","data":{"slug":"p","file":file}}),
+        serde_json::json!({"edge":"Shows","from":"d","to":"p","data":{"file":file}}),
+    ]
+    .map(|row| row.to_string())
+    .join("\n");
+    db.load_jsonl(&seed, LoadMode::Append).await.unwrap();
+    let before = version_main(&db).await.unwrap();
+    db.set(
+        SettingId::WriteMaxBytes,
+        &SettingValue::Integer(500_000),
+        Source::File,
+    )
+    .unwrap();
+    for next in [
+        r#"{"type":"Photo","data":{"slug":"p"}}"#,
+        r#"{"edge":"Shows","from":"d","to":"p"}"#,
+    ] {
+        let source = format!("{}\n{next}", r#"{"type":"Doc","data":{"slug":"d"}}"#);
+        let probes = MergeWriteProbes::default();
+        let error = with_merge_write_probes(
+            probes.clone(),
+            db.load_graph_batch("main", &source, LoadMode::Upsert),
+        )
+        .await
+        .unwrap_err()
+        .into_completion_evidence()
+        .0;
+        assert!(
+            matches!(&error,
+                OmniError::ResourceLimitExceeded { resource, limit: 500_000, actual: 600_000 }
+                if resource == "materialized blob payload bytes"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(probes.blob_payload_read_calls(), 1);
+        assert_eq!(version_main(&db).await.unwrap(), before);
+    }
 }
 
 /// Two Blob properties interleaved with scalars: an update assigns one Blob and
@@ -4108,21 +5358,10 @@ async fn second_sequential_update_on_same_row_succeeds() {
     );
 }
 
-// An interrupted first-write fork (create_branch succeeded, the manifest
-// publish did not) leaves a fully-formed Lance branch ref on the table that
-// the manifest never references — a "manifest-unreferenced fork". The branch
-// itself stays a valid manifest branch, so `cleanup`'s reconciler (keyed on
-// the manifest branch list) never reclaims it. Today the next write to that
-// table on that branch re-enters the fork path, `create_branch` collides, and
-// the engine wedges with "incomplete prior delete; run `omnigraph cleanup`".
-//
-// We forge that exact residue (a live `feature` branch + a directly-created
-// `feature` ref on the Person table the manifest doesn't reference) and assert
-// the next write — via both `load` and `mutate` — self-heals by reclaiming the
-// orphan fork and re-forking, rather than wedging. No process death / timing
-// needed: the forge is the post-crash state.
+// A raw table ref may have the exact name of a live graph branch. Both
+// load and mutate must stage on the inherited table without replacing it.
 #[tokio::test]
-async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
+async fn first_write_preserves_a_same_named_native_table_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -4136,27 +5375,18 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         db.uri().trim_end_matches('/'),
         person_path.trim_start_matches('/')
     );
-    {
+    let original = {
         let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
-        ds.create_branch(&feature_native, base, None).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "precondition: forged orphan fork present on Person"
-        );
-    }
+        let branch = ds.create_branch(&feature_native, base, None).await.unwrap();
+        branch.branch_identifier().await.unwrap()
+    };
 
-    // load → must self-heal, not wedge with "incomplete prior delete".
     let row = r#"{"type":"Person","data":{"name":"Zoe","age":30}}"#;
-    db.load_as("feature", None, row, LoadMode::Merge, None)
+    db.load_as("feature", None, row, LoadMode::Replace, None)
         .await
-        .expect("load onto a manifest-unreferenced fork must self-heal, not wedge");
+        .unwrap();
 
-    // mutate → same path, must also self-heal.
     mutate_branch(
         &db,
         "feature",
@@ -4165,9 +5395,14 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         &mixed_params(&[("$name", "Yan")], &[("$age", 41)]),
     )
     .await
-    .expect("mutate onto a manifest-unreferenced fork must self-heal");
+    .unwrap();
 
-    // The healed branch holds the new rows; main is untouched (still no Zoe/Yan).
+    let table = lance::Dataset::open(&person_uri).await.unwrap();
+    assert_eq!(
+        table.list_branches().await.unwrap()[&feature_native].identifier,
+        original
+    );
+
     let feature_people = count_rows_branch(&db, "feature", "node:Person").await;
     let main_people = count_rows(&db, "node:Person").await;
     assert!(
@@ -4309,7 +5544,7 @@ query chain($repo: String) {
 }
 
 /// A node delete matching no edges cascades a 0-row delete into `edge:Knows`
-/// that commits no Lance version at all (MR-A): the registration keeps its pin,
+/// that commits no Lance version at all: the registration keeps its pin,
 /// no detached version is staged, and the linear HEAD does not move.
 #[tokio::test]
 async fn node_delete_with_no_incident_edges_leaves_no_edge_table_drift() {
@@ -4437,7 +5672,7 @@ query find_person($name: String) {
 
 /// Regression: iss-merge-rowid-overlap-corrupts-filtered-reads / lance#7444.
 ///
-/// An update-style merge (same-key merge load) reuses the updated rows'
+/// A same-key replace load reuses the updated rows'
 /// stable row ids in the rewritten fragments while the superseded fragment
 /// keeps its full row-id sequence plus a deletion vector — overlapping
 /// cross-fragment id ranges, legal per the Lance row-id-lineage spec. A
@@ -4455,7 +5690,7 @@ async fn filtered_read_after_merge_update_and_delete_keeps_row_ids_consistent() 
     let seed: String = (1..=40)
         .map(|i| format!("{{\"type\":\"Person\",\"data\":{{\"name\":\"p{i}\",\"age\":{i}}}}}\n"))
         .collect();
-    db.load_jsonl(&seed, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&seed, LoadMode::Replace).await.unwrap();
 
     // Same-key updates: Lance Operation::Update rewrites these 15 rows into
     // new fragments that keep their original stable row ids (the overlap).
@@ -4467,7 +5702,7 @@ async fn filtered_read_after_merge_update_and_delete_keeps_row_ids_consistent() 
             )
         })
         .collect();
-    db.load_jsonl(&updates, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&updates, LoadMode::Replace).await.unwrap();
 
     // The delete adds a deletion vector, so the overlapping region no longer
     // densely tiles its id range — the shape lance#7444 choked on.
@@ -4511,13 +5746,13 @@ async fn filtered_read_after_append_and_delete_is_consistent() {
     let seed: String = (1..=40)
         .map(|i| format!("{{\"type\":\"Person\",\"data\":{{\"name\":\"p{i}\",\"age\":{i}}}}}\n"))
         .collect();
-    db.load_jsonl(&seed, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&seed, LoadMode::Replace).await.unwrap();
 
     // Disjoint keys: plain inserts, no fragment rewrite, no id reuse.
     let more: String = (41..=55)
         .map(|i| format!("{{\"type\":\"Person\",\"data\":{{\"name\":\"p{i}\",\"age\":{i}}}}}\n"))
         .collect();
-    db.load_jsonl(&more, LoadMode::Merge).await.unwrap();
+    db.load_jsonl(&more, LoadMode::Replace).await.unwrap();
 
     mutate_main(
         &db,

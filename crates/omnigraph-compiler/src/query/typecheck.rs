@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::schema_ir::{SYSTEM_COLUMNS_META, SystemFieldRole};
-use crate::catalog::{Catalog, EdgeType};
+use crate::catalog::{Catalog, EdgeType, EmbedSource};
 use crate::error::{CompilerError, Result};
 use crate::traversal::{EDGE_TYPE_META, EdgeMember, EdgeSelection, common_edge_property};
 use crate::types::{
@@ -210,6 +210,7 @@ pub struct CheckedMutationQuery {
 #[derive(Debug, Clone)]
 pub(crate) enum CheckedMutationOp {
     Insert {
+        mode: InsertMode,
         target: MutationTarget,
         assignments: Vec<CheckedAssignment>,
     },
@@ -422,10 +423,8 @@ impl TypedExpr {
         }
     }
 
-    /// The alias an unaliased meta-field projection needs: the executor keys
-    /// a projection by its physical column, which is vintage-specific, so the
-    /// logical `var.@id` rides as the alias and result columns read as the
-    /// query wrote them.
+    /// The executor keys projections by physical column. Preserve the
+    /// logical name, such as `var.@id`, as the result alias.
     pub(crate) fn meta_field_result_key(&self) -> Option<String> {
         match self {
             Self::PropAccess {
@@ -848,7 +847,6 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
 
     refuse_reserved_variable_names(&query.match_clause)?;
 
-    // Typecheck match clauses
     let clauses = typecheck_clauses(
         catalog,
         &query.match_clause,
@@ -1054,8 +1052,7 @@ fn refuse_rrf_over_one_component(
     ))
 }
 
-/// T42 (RFC 2026-09-24-shared-expression-model, "Order keys bind against the
-/// return list"): a property key has a hidden column only on ungrouped rows;
+/// T42 (RFC 2026-09-24-shared-expression-model): a property key has a hidden column only on ungrouped rows;
 /// the leading rank key is the search node's; others bind to return.
 fn bind_order_key(
     index: usize,
@@ -1112,11 +1109,14 @@ fn typecheck_mutation(
             if insert.assignments.is_empty() {
                 return Err(CompilerError::typed(
                     T10,
-                    "insert mutation requires at least one assignment".to_string(),
+                    format!(
+                        "{} mutation requires at least one assignment",
+                        insert.mode.as_str()
+                    ),
                 ));
             }
 
-            ensure_no_duplicate_assignment_names(&insert.assignments)?;
+            let assigned = assignment_names(&insert.assignments)?;
 
             if let Some(node_type) = catalog.node_types.get(&insert.type_name) {
                 let mut assignments = Vec::with_capacity(insert.assignments.len());
@@ -1145,41 +1145,15 @@ fn typecheck_mutation(
                     )?);
                 }
 
-                let assigned_props: HashSet<&str> = insert
-                    .assignments
-                    .iter()
-                    .map(|assignment| assignment.property.as_str())
-                    .collect();
-                for (prop_name, prop_type) in &node_type.properties {
-                    if prop_type.nullable {
-                        continue;
-                    }
-                    if assigned_props.contains(prop_name.as_str()) {
-                        continue;
-                    }
-
-                    if let Some(embed) = node_type.embed_sources.get(prop_name) {
-                        if assigned_props.contains(embed.source.as_str()) {
-                            continue;
-                        }
-                        return Err(CompilerError::typed(
-                            T12,
-                            format!(
-                                "insert for `{}` must provide non-nullable property `{}` or @embed source `{}`",
-                                insert.type_name, prop_name, embed.source
-                            ),
-                        ));
-                    }
-
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide non-nullable property `{}`",
-                            insert.type_name, prop_name
-                        ),
-                    ));
-                }
+                check_insert_properties(
+                    insert,
+                    &assigned,
+                    node_type.key.as_deref(),
+                    &node_type.properties,
+                    Some(&node_type.embed_sources),
+                )?;
                 return Ok(CheckedMutationOp::Insert {
+                    mode: insert.mode,
                     target: MutationTarget::Node {
                         type_name: insert.type_name.clone(),
                     },
@@ -1188,20 +1162,11 @@ fn typecheck_mutation(
             }
 
             if let Some(edge_type) = catalog.edge_types.get(&insert.type_name) {
-                let mut has_from = false;
-                let mut has_to = false;
                 let mut assignments = Vec::with_capacity(insert.assignments.len());
 
                 for assignment in &insert.assignments {
                     let prop_type = match assignment.property.as_str() {
-                        "from" => {
-                            has_from = true;
-                            meta_field_type()
-                        }
-                        "to" => {
-                            has_to = true;
-                            meta_field_type()
-                        }
+                        "from" | "to" => meta_field_type(),
                         _ => edge_type
                             .properties
                             .get(&assignment.property)
@@ -1227,40 +1192,28 @@ fn typecheck_mutation(
                     )?);
                 }
 
-                if !has_from {
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide required endpoint `from`",
-                            insert.type_name
-                        ),
-                    ));
-                }
-                if !has_to {
-                    return Err(CompilerError::typed(
-                        T12,
-                        format!(
-                            "insert for `{}` must provide required endpoint `to`",
-                            insert.type_name
-                        ),
-                    ));
-                }
-
-                for (prop_name, prop_type) in &edge_type.properties {
-                    if prop_type.nullable {
-                        continue;
-                    }
-                    if !insert.assignments.iter().any(|a| &a.property == prop_name) {
+                for endpoint in ["from", "to"] {
+                    if !assigned.contains(endpoint) {
                         return Err(CompilerError::typed(
                             T12,
                             format!(
-                                "insert for `{}` must provide non-nullable property `{}`",
-                                insert.type_name, prop_name
+                                "{} for `{}` must provide required endpoint `{endpoint}`",
+                                insert.mode.as_str(),
+                                insert.type_name
                             ),
                         ));
                     }
                 }
+
+                check_insert_properties(
+                    insert,
+                    &assigned,
+                    edge_type.key.as_deref(),
+                    &edge_type.properties,
+                    None,
+                )?;
                 return Ok(CheckedMutationOp::Insert {
+                    mode: insert.mode,
                     target: MutationTarget::Edge {
                         type_name: insert.type_name.clone(),
                     },
@@ -1297,7 +1250,7 @@ fn typecheck_mutation(
                     "update mutation requires at least one assignment".to_string(),
                 ));
             }
-            ensure_no_duplicate_assignment_names(&update.assignments)?;
+            assignment_names(&update.assignments)?;
 
             let mut assignments = Vec::with_capacity(update.assignments.len());
             for assignment in &update.assignments {
@@ -1358,10 +1311,54 @@ fn typecheck_mutation(
     }
 }
 
-fn ensure_no_duplicate_assignment_names(assignments: &[MutationAssignment]) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+/// Every key member must be known before a lookup. Only an upsert may
+/// inherit other required properties, and only execution can see a miss.
+fn check_insert_properties(
+    insert: &InsertMutation,
+    assigned: &HashSet<&str>,
+    key: Option<&[String]>,
+    properties: &HashMap<String, PropType>,
+    embeds: Option<&HashMap<String, EmbedSource>>,
+) -> Result<()> {
+    let mode = insert.mode.as_str();
+    let target = &insert.type_name;
+    if insert.mode != InsertMode::Insert && key.is_none() {
+        return Err(CompilerError::typed(
+            T60,
+            format!("{mode} requires an `@key` on `{target}`"),
+        ));
+    }
+    for (name, ty) in properties {
+        if ty.nullable || assigned.contains(name.as_str()) {
+            continue;
+        }
+        if insert.mode == InsertMode::Upsert && !key.is_some_and(|members| members.contains(name)) {
+            continue;
+        }
+        if let Some(embed) = embeds.and_then(|sources| sources.get(name)) {
+            if assigned.contains(embed.source.as_str()) {
+                continue;
+            }
+            return Err(CompilerError::typed(
+                T12,
+                format!(
+                    "{mode} for `{target}` must provide non-nullable property `{name}` or @embed source `{}`",
+                    embed.source
+                ),
+            ));
+        }
+        return Err(CompilerError::typed(
+            T12,
+            format!("{mode} for `{target}` must provide non-nullable property `{name}`"),
+        ));
+    }
+    Ok(())
+}
+
+fn assignment_names(assignments: &[MutationAssignment]) -> Result<HashSet<&str>> {
+    let mut seen = HashSet::with_capacity(assignments.len());
     for assignment in assignments {
-        if !seen.insert(&assignment.property) {
+        if !seen.insert(assignment.property.as_str()) {
             return Err(CompilerError::typed(
                 T13,
                 format!(
@@ -1371,7 +1368,7 @@ fn ensure_no_duplicate_assignment_names(assignments: &[MutationAssignment]) -> R
             ));
         }
     }
-    Ok(())
+    Ok(seen)
 }
 
 enum MetaField {
@@ -1607,7 +1604,14 @@ fn typecheck_constant(
     type_name: &str,
 ) -> Result<TypedExpr> {
     let scope = Scope::Constant { clause, type_name };
-    let typed = resolve_expr(catalog, value, &TypeContext::empty(), params, scope)?;
+    let mut typed = resolve_expr(catalog, value, &TypeContext::empty(), params, scope)?;
+    if matches!(clause, ConstantClause::Assignment)
+        && expected.list
+        && let Some(ty) =
+            contextual_literal_type(&typed, &ResolvedType::Scalar(expected.clone()), None)
+    {
+        typed.set_ty(ty);
+    }
     check_constant(&typed, expected, property, clause)?;
     completed(typed)
 }
@@ -4005,6 +4009,17 @@ fn literal_type(lit: &Literal) -> Result<PropType> {
         // Null is compatible with any nullable type; default to String for inference.
         Literal::Null => Ok(PropType::scalar(ScalarType::String, true)),
         Literal::String(_) => Ok(PropType::scalar(ScalarType::String, false)),
+        Literal::Integer(value)
+            if *value > i128::from(u64::MAX) || *value < i128::from(i64::MIN) =>
+        {
+            Err(CompilerError::typed(
+                T3,
+                "integer literal is outside the I64 and U64 range".to_string(),
+            ))
+        }
+        Literal::Integer(value) if *value > i128::from(i64::MAX) => {
+            Ok(PropType::scalar(ScalarType::U64, false))
+        }
         Literal::Integer(_) => Ok(PropType::scalar(ScalarType::I64, false)),
         Literal::Float(value) if value.is_infinite() => Err(CompilerError::typed(
             T3,
@@ -4023,6 +4038,20 @@ fn literal_type(lit: &Literal) -> Result<PropType> {
             Ok(PropType::scalar(ScalarType::DateTime, false))
         }
         Literal::List(items) => {
+            let (mut negative, mut above_i64) = (false, false);
+            for item in items {
+                if let Literal::Integer(value) = item {
+                    negative |= *value < 0;
+                    above_i64 |= *value > i128::from(i64::MAX);
+                }
+            }
+            if negative && above_i64 {
+                return Err(CompilerError::typed(
+                    T3,
+                    "list literal mixes a negative member with one above 9223372036854775807; no integer type holds both"
+                        .to_string(),
+                ));
+            }
             let mut scalar = None;
             for item in items {
                 let item_type = literal_type(item)?;
@@ -4038,10 +4067,17 @@ fn literal_type(lit: &Literal) -> Result<PropType> {
                 scalar = Some(match scalar {
                     None => item_type.scalar,
                     Some(previous) if previous == item_type.scalar => previous,
-                    Some(ScalarType::I64 | ScalarType::F64)
-                        if matches!(item_type.scalar, ScalarType::I64 | ScalarType::F64) =>
+                    Some(previous @ (ScalarType::I64 | ScalarType::U64 | ScalarType::F64))
+                        if matches!(
+                            item_type.scalar,
+                            ScalarType::I64 | ScalarType::U64 | ScalarType::F64
+                        ) =>
                     {
-                        ScalarType::F64
+                        if previous == ScalarType::F64 || item_type.scalar == ScalarType::F64 {
+                            ScalarType::F64
+                        } else {
+                            ScalarType::U64
+                        }
                     }
                     Some(_) => {
                         return Err(CompilerError::typed(

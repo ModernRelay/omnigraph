@@ -42,12 +42,12 @@ query add_loop_on_branch() { insert Knows { from: "Diana", to: "Diana" } }
 --- expect affected: nodes=0 edges=1
 
 --- mutate branch: b0
-query upsert_branch_loop() { insert Knows { from: "Diana", to: "Diana" } }
+query upsert_branch_loop() { upsert Knows { from: "Diana", to: "Diana" } }
 
 --- expect affected: nodes=0 edges=1
 
 --- mutate branch: b0
-query upsert_inherited_edge() { insert Knows { from: "Alice", to: "Bob" } }
+query upsert_inherited_edge() { upsert Knows { from: "Alice", to: "Bob" } }
 
 --- expect affected: nodes=0 edges=1
 

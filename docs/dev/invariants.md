@@ -38,9 +38,10 @@ five more changes like this one?**
 
 3. **Every operation uses one coherent accepted view.** A read holds one
    immutable snapshot for its lifetime. A writer captures schema, catalog,
-   branch, graph head, native ref identity, and table baselines from one
-   attempt, then revalidates that complete authority before effects. A retry
-   starts a new attempt; it never combines fresh and stale facts.
+   branch, graph head, branch identity and table baselines from one attempt.
+   A named branch's identifier comes from its registration on `main`. The writer
+   revalidates the complete authority before effects. Each retry starts a new
+   attempt.
 
 4. **A mutation publishes once.** `mutate`, `load`, schema apply, merge, and
    equivalent multi-table operations stage all participants and publish once.
@@ -53,9 +54,9 @@ five more changes like this one?**
    collector reclaims such a version only when the publication authority
    its transaction properties record is provably gone; age does not prove
    abandonment. The two explicitly requested exceptions are the publishable
-   proposal (`as commit`, [RFC](../rfcs/2026-10-10-unpublished-graph-commits.md))
+   proposal (`as commit`, [ADR](../adr/2026-10-10-unpublished-graph-commits.md))
    and the nonpublishable snapshot (`as unattached branch`,
-   [RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): each writes a
+   [ADR](../adr/2026-10-11-unattached-graph-branches.md)): each writes a
    detached `__manifest` version reachable by its graph commit id through a
    reserved tag, `unpublished_<id>` for the proposal and
    `unattached_<root>_<C>` for the snapshot, which acknowledges durable
@@ -67,9 +68,21 @@ five more changes like this one?**
    remains. There is no side record to classify. The collector holds two properties
    on every run: safety, that every pin of every retained `__manifest`
    version on every live branch still opens and every path its manifest
-   lists still exists after the run; and progress, that a table version no
-   retained `__manifest` version names is gone after a run that retains
-   nothing else. Foreign movement fails closed: a linear commit above a
+   lists still exists after the run. Cleanup also protects the available pins
+   of reads admitted in this process through the last use of the captured view.
+   For progress, a table version no retained snapshot or active reader needs
+   is gone after a run that retains nothing else, except unpublished staging whose recorded publication
+   authority is still current at the run's cut, which a write in flight may
+   yet publish. Cleanup removes all selected manifests of one location before
+   any of their files. Files left without a manifest by a stopped sweep follow
+   the same age rule as uncommitted files. Both become eligible when the store
+   dates them more than the unverified-object
+   age before the store time the run read ahead of listing the table's
+   manifests. Age alone still never makes a publishable effect unreachable: a
+   write proves, after its detached commit lands and before it publishes,
+   that the store holds every object the commit added and dates each within
+   that age of the commit's manifest, and refuses otherwise, so a file age
+   reclaims is never published. Foreign movement fails closed: a linear commit above a
    table's last linear version is reported by the collector (`cleanup`'s
    `foreign_versions`), never deleted and never adopted.
    See [recovery.md](recovery.md).
@@ -131,8 +144,9 @@ five more changes like this one?**
 13. **Evidence matches the boundary.** Test the layer whose contract changed.
     Irreversible storage, protocol, or substrate decisions require an RFC plus
     compatibility, refusal, crash, and rebuild evidence. Cost claims require a
-    checked-in instrument. Extend the existing owner in
-    [testing.md](testing.md) before adding a parallel fixture.
+    checked-in instrument. Extend the existing owner
+    ([testing.md](testing.md), [test ownership](test-ownership.md)) before
+    adding a parallel fixture.
 
 ## Deny-list
 
@@ -159,18 +173,20 @@ different:
   durable graph visibility;
 - maintained parallel truth or cold full-history reconstruction per request.
 
-Cases an RFC has argued: the flat locator objects and legacy data files under
-`__history/legacy/`, written once by the storage upgrade (from stamp 8, 9 or 13), in the
-[RFC 0068 amendment](../rfcs/0068-graph-commit-record.md#why-this-is-not-a-deny-list-shape).
-
 ## Current support boundaries
 
-- The server is cluster-only and ledger v2 is the sole operational protocol.
+- All reads and writes require the current internal format for their
+  operation. Refuse obsolete inputs before interpreting their bodies or
+  attempting recovery. Preserve the original bytes for the owning build.
+
+- The server is cluster-only. All ledger access requires v5, which
+  records each writer admission's lock ID and generation and the name of each
+  applied graph's root. A new creation of the same graph ID gets a fresh root.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
   under existing writer admission.
   Runtime views share engine authority and retain immutable request bindings.
-  Direct apply bootstraps or deploys while serving is stopped. Legacy ledger
-  conversion is explicit and preserves data; no v1 executor remains. Removing
+  Direct apply bootstraps ledger v5 on a fresh root or deploys to an existing
+  v5 cluster while serving is stopped. Removing
   a graph declaration authorizes deletion of its exact managed root and all
   retained history, after affected admission closes and admitted work drains.
   The existing ledger records deletion intent before effects and owns resumption
@@ -180,7 +196,8 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   One outstanding durable authority owns completion/recovery. Generic drain
   does not prove native-I/O settlement. Clean server release additionally closes
   its explicit storage scope, drains accepted backend mutations and refuses
-  sticky uncertainty; S3 release/reacquisition uses the same lock key by CAS.
+  sticky uncertainty; a converged direct apply releases by the same proof.
+  S3 release/reacquisition uses the same lock key by CAS.
   Excluding raw and older writers remains an operator obligation.
 - Azure writes require the admission wrapper and remain a qualification preview
   pending the adversarial live-Azure matrix. The narrower managed-identity
@@ -188,14 +205,21 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
 - Schema apply retains its main-only, single-live-branch restriction and
   process-local gate ordering. Its contract and table references publish
   together; the removed file-installation protocol supplies no distributed
-  lock. Branch creation/deletion and cleanup retain their existing
-  single-writer-process control boundary.
+  lock. Branch creation/deletion and cleanup require a single writing process.
 - The writer epoch fences publications that move a branch's head, on a branch
-  some process claimed ([writes](writes.md#writer-epoch)). Only the embedded
-  engine claims: no command or route does, so a claimed branch refuses the
-  server and the CLI. Ref metadata and ref deletes, the collector's deletes
-  and `optimize`'s configuration commit are not fenced. The process that holds
-  its handle's bound branch reads it, and opens and revalidates its writes on
+  some process claimed ([writes](writes.md#writer-epoch)). A serving cluster
+  admission claims each graph's `main` before opening it to writes. Its
+  admission generation fences a delayed claim from an earlier owner.
+  Direct publishers can explicitly claim under their own admission.
+  The writer epoch on `main` fences the publication of a branch registration
+  and its retirement. The tombstone on the branch's chain asserts no epoch.
+  Cleanup commits its retention decision before deleting historical versions.
+  A new fork or merge cannot use a snapshot that decision released.
+  Cleanup checks `main` before it sweeps. Individual deletes and the removal
+  of a retired entry carry no epoch assertion, so a takeover can overlap the
+  sweep. The configuration commit of `optimize` has no fence.
+  The process that holds its handle's bound branch
+  reads it, and opens and revalidates its writes on
   it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process
   replaced, or whose branch another process deleted, are stale until its next
@@ -209,6 +233,8 @@ code, tests, guide, and—when irreversible—RFC.
 
 ## Review checklist
 
+- Which statements of [the contract](contract.md#citing) does it keep, close,
+  decide or change?
 - Does one snapshot or authority token cover the whole operation?
 - Is graph visibility still one manifest publication?
 - Is every pre-publication durable effect unreachable until the manifest names

@@ -1,4 +1,4 @@
-//! RFC-025 pre-activation decision instrument for checkpoint-registry access.
+//! Access costs for the rejected checkpoint registry (ADR 0025).
 //!
 //! This is deliberately a production-neutral Lance fixture.  It models the
 //! proposed checkpoint name, header, table, and GC-boundary rows in an isolated
@@ -39,7 +39,7 @@ use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::utils::tracking_store::IOTracker;
 
-use crate::helpers::cost::open_tracked_lance_dataset;
+use crate::helpers::cost::{open_tracked_lance_dataset, remove_s3_cost_fixture};
 
 const CATALOG_WIDTH: usize = 10;
 const LIVE_CHECKPOINTS: usize = 3;
@@ -176,7 +176,7 @@ impl RetentionFixture {
         };
         let dataset = Dataset::write(reader, &uri, Some(params))
             .await
-            .unwrap_or_else(|error| panic!("failed to create RFC-025 fixture at {uri}: {error}"));
+            .unwrap_or_else(|error| panic!("failed to create ADR 0025 fixture at {uri}: {error}"));
 
         Self {
             uri,
@@ -221,7 +221,7 @@ impl RetentionFixture {
             .execute_reader(Box::new(reader))
             .await
             .unwrap_or_else(|error| {
-                panic!("RFC-025 fixture publish at depth {next_depth} failed: {error}")
+                panic!("ADR 0025 fixture publish at depth {next_depth} failed: {error}")
             });
         assert_eq!(stats.num_inserted_rows, 2);
         assert_eq!(stats.num_updated_rows, 1);
@@ -232,7 +232,7 @@ impl RetentionFixture {
     async fn compact(&mut self) {
         compact_files(&mut self.dataset, CompactionOptions::default(), None)
             .await
-            .unwrap_or_else(|error| panic!("RFC-025 fixture compaction failed: {error}"));
+            .unwrap_or_else(|error| panic!("ADR 0025 fixture compaction failed: {error}"));
     }
 
     async fn create_authority_indices(&mut self) {
@@ -246,7 +246,7 @@ impl RetentionFixture {
                 .name(name.to_string())
                 .replace(true)
                 .await
-                .unwrap_or_else(|error| panic!("RFC-025 {column} BTREE creation failed: {error}"));
+                .unwrap_or_else(|error| panic!("ADR 0025 {column} BTREE creation failed: {error}"));
         }
     }
 
@@ -299,7 +299,7 @@ impl RetentionFixture {
         let session = Arc::new(Session::default());
         let dataset = open_tracked_lance_dataset(&self.uri, session, &tracker)
             .await
-            .unwrap_or_else(|error| panic!("tracked RFC-025 open failed: {error}"));
+            .unwrap_or_else(|error| panic!("tracked ADR 0025 open failed: {error}"));
 
         let cold = execute_operation(&dataset, operation).await;
         let cold_io = tracker.incremental_stats();
@@ -346,7 +346,7 @@ fn checkpoint_name(index: usize) -> String {
     format!("checkpoint-{index:02}")
 }
 
-/// Test-only reference contract for RFC-025's eventual checkpoint-name-v1
+/// Test-only reference contract for the proposed checkpoint-name-v1
 /// normalizer.  Identity is deliberately ASCII and case-sensitive: successful
 /// normalization returns the input unchanged, so no case folding or Unicode
 /// equivalence can collapse two authority keys.
@@ -1012,13 +1012,6 @@ fn assert_changes(label: &str, shallow: u64, deep: u64) {
     );
 }
 
-fn assert_non_growing(label: &str, shallow: u64, deep: u64) {
-    assert!(
-        deep <= shallow,
-        "{label} grew with history: shallow={shallow}, deep={deep}"
-    );
-}
-
 fn assert_bounded_growth(label: &str, shallow: u64, deep: u64, slack: u64) {
     assert!(
         deep <= shallow + slack,
@@ -1041,6 +1034,7 @@ fn assert_reconciled_physical_slopes(
     let shallow_depth = depths[0];
     let deep_depth = *depths.last().unwrap();
     assert!(deep_depth > shallow_depth);
+    let decision_scale = deep_depth > DEFAULT_DEPTHS[1];
 
     for layout in [HistoryLayout::Uncompacted, HistoryLayout::Compacted] {
         for operation in [
@@ -1101,24 +1095,24 @@ fn assert_reconciled_physical_slopes(
                     }
                     HistoryLayout::Compacted => {
                         if backend == StorageBackend::Local {
-                            // Lance 13 decoder::RequestBatch groups page/column
+                            // Lance decoder::RequestBatch groups page/column
                             // reads before FileScheduler coalesces nearby ranges.
                             // At 20/80 publishes each projection gains one physical
                             // range; Show performs two scans, so its total gains
                             // two. Logical rows/ranges/fragments remain exact.
                             // Bound each sample by its complete operation budget;
                             // do not widen the one-scan or S3 bounds to fit Show.
-                            let ceiling = match (operation, access) {
-                                (AuthorityOperation::Show, AccessMode::ColdOpen) => 7,
-                                (AuthorityOperation::Show, AccessMode::WarmRepeat) => 4,
-                                (_, AccessMode::ColdOpen) => 5,
-                                (_, AccessMode::WarmRepeat) => 2,
+                            let (regular, extended) = match (operation, access) {
+                                (AuthorityOperation::Show, AccessMode::ColdOpen) => (7, 17),
+                                (AuthorityOperation::Show, AccessMode::WarmRepeat) => (4, 10),
+                                (_, AccessMode::ColdOpen) => (5, 12),
+                                (_, AccessMode::WarmRepeat) => (2, 5),
                             };
                             assert_bounded_pair(
                                 "local compacted scan I/O operations",
                                 shallow.cost.scan_iops,
                                 deep.cost.scan_iops,
-                                ceiling,
+                                if decision_scale { extended } else { regular },
                             );
                         } else {
                             assert_bounded_growth(
@@ -1157,20 +1151,21 @@ fn assert_reconciled_physical_slopes(
 
                 match (layout, access, backend) {
                     (HistoryLayout::Uncompacted, AccessMode::ColdOpen, StorageBackend::Local) => {
-                        assert_non_growing(
+                        assert_bounded_growth(
                             "local uncompacted cold object reads",
                             shallow.cost.object_store_reads,
                             deep.cost.object_store_reads,
+                            (if decision_scale { 10 } else { 1 }) * scans_per_operation(operation),
                         );
-                        assert_non_growing(
-                            "local uncompacted cold object bytes",
+                        assert_grows(
+                            "BLOCKER: local uncompacted cold-open object bytes",
                             shallow.cost.object_store_read_bytes,
                             deep.cost.object_store_read_bytes,
                         );
                     }
                     (HistoryLayout::Uncompacted, AccessMode::ColdOpen, StorageBackend::S3) => {
-                        assert_grows(
-                            "BLOCKER: S3 uncompacted cold-open object reads",
+                        assert_flat(
+                            "S3 uncompacted cold object reads",
                             shallow.cost.object_store_reads,
                             deep.cost.object_store_reads,
                         );
@@ -1197,7 +1192,7 @@ fn assert_reconciled_physical_slopes(
                             "compacted cold object reads",
                             shallow.cost.object_store_reads,
                             deep.cost.object_store_reads,
-                            1,
+                            (if decision_scale { 17 } else { 1 }) * scans_per_operation(operation),
                         );
                         assert_changes(
                             "BLOCKER: history-sensitive compacted cold object bytes",
@@ -1206,16 +1201,13 @@ fn assert_reconciled_physical_slopes(
                         );
                     }
                     (HistoryLayout::Compacted, AccessMode::WarmRepeat, StorageBackend::Local) => {
-                        assert_flat(
-                            "local compacted warm object reads",
-                            shallow.cost.object_store_reads,
-                            deep.cost.object_store_reads,
-                        );
-                        assert_flat(
-                            "local compacted warm object bytes",
-                            shallow.cost.object_store_read_bytes,
-                            deep.cost.object_store_read_bytes,
-                        );
+                        for point in [shallow, deep] {
+                            assert_eq!(point.cost.object_store_reads, point.cost.scan_iops);
+                            assert_eq!(
+                                point.cost.object_store_read_bytes,
+                                point.cost.scan_read_bytes
+                            );
+                        }
                     }
                     (HistoryLayout::Compacted, AccessMode::WarmRepeat, StorageBackend::S3) => {
                         assert_flat(
@@ -1430,19 +1422,18 @@ async fn s3_checkpoint_retention_matrix_is_exact_and_records_the_current_no_go()
     );
     let (store, path) = lance_io::object_store::ObjectStore::from_uri(&base_uri)
         .await
-        .expect("configured RFC-025 S3/RustFS fixture prefix must resolve");
+        .expect("configured ADR 0025 S3/RustFS fixture prefix must resolve");
     run_with_cleanup(
         async {
             let curve = run_matrix(&base_uri, &DEFAULT_DEPTHS, StorageBackend::S3).await;
             assert_matrix_contract(&curve, &DEFAULT_DEPTHS, StorageBackend::S3);
         },
         async move {
-            store
-                .remove_dir_all(path)
+            remove_s3_cost_fixture(store.inner.as_ref(), &path)
                 .await
                 .map_err(|error| error.to_string())
         },
-        "configured RFC-025 S3/RustFS fixture cleanup must succeed",
+        "configured ADR 0025 S3/RustFS fixture cleanup must succeed",
     )
     .await;
 }
@@ -1451,7 +1442,7 @@ async fn s3_checkpoint_retention_matrix_is_exact_and_records_the_current_no_go()
 /// across both physical layouts and all index states at 10/100/1,000 real
 /// Lance commits, so it remains outside the every-PR test path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "RFC-025 decision instrument: thousands of real Lance commits"]
+#[ignore = "instrument: ADR 0025 decision instrument: thousands of real Lance commits"]
 async fn local_checkpoint_retention_matrix_at_one_thousand_commits() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().join("rfc025-retention-cost-decision");

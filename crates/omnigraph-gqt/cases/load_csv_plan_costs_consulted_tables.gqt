@@ -1,6 +1,7 @@
 # issue: none
 # traversal: auto
-# notes: The same CSV input probes a large indexed endpoint table and scans a small one.
+# notes: The same CSV input probes a large indexed endpoint table and scans a small one: the
+# notes: large table holds 256 rows, above 16 rows per estimated input row of the two-row file.
 # notes: The traversal header prepares the seed's indexes without pinning load access.
 
 --- runner
@@ -25,7 +26,7 @@ tables:
       id: {kind: key, prefix: p-, width: 4}
   - kind: node
     name: Large
-    rows: 96
+    rows: 256
     commits: 1
     columns:
       id: {kind: key, prefix: p-, width: 4}

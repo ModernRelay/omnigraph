@@ -19,8 +19,8 @@ pub(crate) enum Requirement {
     /// One graph of an existing server, reached only over HTTP: a client of
     /// the server, never of its storage.
     ServedGraph,
-    /// An existing server as a whole, handed to another client: `--graph` may
-    /// name one of its graphs but is not required, and no request is sent.
+    /// A graph of an existing server or managed cluster, named to another
+    /// client by its address; no request is sent.
     ServedTarget,
     Registry,
     Root,
@@ -33,6 +33,15 @@ pub(crate) enum Requirement {
     ManagedOperation,
     Authentication,
     Credential,
+}
+
+impl Requirement {
+    /// Whether an operation of this requirement sends a request to its
+    /// target: every one but a local one and one that names a served graph to
+    /// another client. Only those capture the target's transport.
+    pub(crate) fn sends_requests(&self) -> bool {
+        !matches!(self, Self::Local | Self::ServedTarget)
+    }
 }
 
 pub(crate) fn requirement(command: &Command) -> Requirement {
@@ -80,22 +89,26 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
                 | CommitCommand::Changes { .. },
         }
         // A server target runs it through served maintenance.
-        | Command::Optimize(_) => Graph {
+        | Command::Optimize(_)
+        // A read of index state, served or direct.
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        } => Graph {
             direct_only: false,
             root: true,
 
             catalogue: false,
         },
         Command::Init(_)
-        | Command::Upgrade(_)
         | Command::Schema {
-            command: SchemaCommand::Apply { .. } | SchemaCommand::UpgradeSystemColumns { .. },
+            command: SchemaCommand::Apply { .. },
         } => Standalone,
         Command::Schema {
             command: SchemaCommand::Plan { .. },
         }
-        | Command::Index { .. }
-        | Command::RebuildFullTextIndexes(_)
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::Cleanup(_) => Graph {
             direct_only: true,
             root: true,
@@ -130,8 +143,7 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
             | ClusterCommand::Apply { .. }
             | ClusterCommand::Status { .. } => Deployment,
             ClusterCommand::Observe { .. }
-            | ClusterCommand::ForceUnlock { .. }
-            | ClusterCommand::UpgradeLedger { .. } => Root,
+            | ClusterCommand::ForceUnlock { .. } => Root,
             ClusterCommand::Create { .. } | ClusterCommand::List { .. } => ManagedAccount,
             ClusterCommand::Members { .. }
             | ClusterCommand::Pull { .. }
@@ -163,13 +175,11 @@ pub(crate) fn requirement(command: &Command) -> Requirement {
         Command::Target {
             command: TargetCommand::Refresh { .. },
         } => ManagedCluster,
-        Command::Config {
-            command: crate::commands::targets::ConfigCommand::RecoverOperations { .. },
-        } => ManagedAccount,
         Command::Target { .. }
         | Command::Config { .. }
         | Command::Embed(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => Local,
     }
 }
@@ -192,12 +202,77 @@ pub(crate) fn admits_inline_s3_root(command: &Command) -> bool {
             command: ClusterCommand::Plan { .. }
                 | ClusterCommand::Apply { .. }
                 | ClusterCommand::Status { .. }
-                | ClusterCommand::ForceUnlock { .. }
-                | ClusterCommand::UpgradeLedger { .. },
+                | ClusterCommand::ForceUnlock { .. },
         } | Command::Optimize(_)
             | Command::Index { .. }
             | Command::Cleanup(_)
-            | Command::RebuildFullTextIndexes(_)
+    )
+}
+
+/// The commands that may name an `s3://` graph inline as direct storage: the
+/// reads the embedded client serves, which take no lock and change nothing a
+/// server guards, and the three writes that create and fill a graph nobody
+/// serves (`init`, `schema apply`, `load`), for a graph whose one writer is a
+/// batch loader, such as a benchmark harness publishing its run records.
+/// Every other write on cloud storage still reaches it through a server:
+/// `mutate`, `branch create|delete|merge`, `commit publish|drop`,
+/// `blob put|clear` and `changes` keep the refusal (`scope::resolve`). With
+/// `--graph` the reads and `load` take a cluster root, as the maintenance set
+/// does; `init` and `schema apply` take no `--graph`.
+pub(crate) fn admits_inline_s3_graph(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Query(_)
+            | Command::Export(_)
+            | Command::Snapshot(_)
+            | Command::Diff(_)
+            | Command::Index {
+                command: IndexCommand::Status(_),
+            }
+            | Command::Init(_)
+            | Command::Load(_)
+            | Command::Schema {
+                command: SchemaCommand::Show { .. } | SchemaCommand::Apply { .. }
+            }
+            | Command::Branch {
+                command: BranchCommand::List { .. }
+                    | BranchCommand::Diff { .. }
+                    | BranchCommand::MergeBase { .. }
+            }
+            | Command::Commit {
+                command: CommitCommand::List { .. }
+                    | CommitCommand::Show { .. }
+                    | CommitCommand::Changes { .. }
+            }
+            | Command::Blob {
+                command: BlobCommand::Get { .. } | BlobCommand::Stat { .. }
+            }
+    )
+}
+
+/// The commands that open a direct graph as a shallow clone under `--base`:
+/// the reads and writes the embedded client serves. Maintenance, schema
+/// changes and deployment keep the one root they are given, since what a
+/// a `cleanup` or an `optimize` leaves in a clone root is not
+/// defined. Under an `s3://` base these commands name the clone's `s3://`
+/// prefix inline (`scope::resolve`), the pair `open_clone` puts on one
+/// endpoint, where a registered direct target admits `file://` only.
+pub(crate) fn admits_base(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Query(_)
+            | Command::Mutate(_)
+            | Command::Load(_)
+            | Command::Branch { .. }
+            | Command::Commit { .. }
+            | Command::Changes { .. }
+            | Command::Diff(_)
+            | Command::Snapshot(_)
+            | Command::Export(_)
+            | Command::Blob { .. }
+            | Command::Schema {
+                command: SchemaCommand::Show { .. }
+            }
     )
 }
 
@@ -230,15 +305,6 @@ pub(crate) fn guard_addressing(cli: &Cli) -> Result<()> {
         && (cli.target.is_some() == cli.profile.is_some())
     {
         bail!("credentials requires exactly one explicit --profile or --target");
-    }
-    if matches!(
-        cli.command,
-        Command::Config {
-            command: crate::commands::targets::ConfigCommand::RecoverOperations { .. }
-        }
-    ) && cli.profile.is_none()
-    {
-        bail!("operation recovery requires explicit --profile");
     }
     if matches!(
         cli.command,
@@ -298,9 +364,13 @@ fn accepts_actor(command: &Command) -> bool {
         // The bridge asserts the actor on every request it relays.
         Command::Mutate(_)
         | Command::Load(_)
-        | Command::Index { .. }
-        | Command::RebuildFullTextIndexes(_)
+        | Command::Index {
+            command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
+        }
         | Command::Mcp(_) => true,
+        // A cluster graph's applied policy judges maintenance by this actor
+        // (`maintain`, `reclaim`); a served optimize asserts it.
+        Command::Optimize(_) | Command::Cleanup(_) => true,
         // The actor a direct target's policy decides for.
         Command::Access(_) => true,
         Command::Branch { command } => match command {
@@ -323,17 +393,13 @@ fn accepts_actor(command: &Command) -> bool {
         },
         Command::Schema { command } => match command {
             SchemaCommand::Apply { .. } => true,
-            SchemaCommand::Plan { .. }
-            | SchemaCommand::Show { .. }
-            | SchemaCommand::UpgradeSystemColumns { .. } => false,
+            SchemaCommand::Plan { .. } | SchemaCommand::Show { .. } => false,
         },
         Command::Cluster { command } => match command {
-            // Plan checks the intended actor; apply and upgrade attribute it.
+            // Plan checks the intended actor; apply attributes it.
             // A served plan or apply asserts it; validate_target refuses
             // --as on managed targets.
-            ClusterCommand::Plan { .. }
-            | ClusterCommand::Apply { .. }
-            | ClusterCommand::UpgradeLedger { .. } => true,
+            ClusterCommand::Plan { .. } | ClusterCommand::Apply { .. } => true,
             ClusterCommand::Validate { .. }
             | ClusterCommand::Status { .. }
             | ClusterCommand::Observe { .. }
@@ -353,6 +419,9 @@ fn accepts_actor(command: &Command) -> bool {
         Command::Catalogue(_)
         | Command::Query(_)
         | Command::Snapshot(_)
+        | Command::Index {
+            command: IndexCommand::Status(_),
+        }
         | Command::Export(_)
         | Command::Diff(_)
         | Command::Changes { .. }
@@ -361,9 +430,6 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Policy { .. }
         | Command::Organization { .. }
         | Command::Init(_)
-        | Command::Upgrade(_)
-        | Command::Optimize(_)
-        | Command::Cleanup(_)
         | Command::Lint(_)
         | Command::Alias(_)
         | Command::Embed(_)
@@ -374,6 +440,7 @@ fn accepts_actor(command: &Command) -> bool {
         | Command::Credential { .. }
         | Command::Studio(_)
         | Command::Skill { .. }
+        | Command::Formats { .. }
         | Command::Version { .. } => false,
     }
 }
@@ -387,25 +454,15 @@ pub(crate) fn validate_target(
     use Requirement::*;
     use TargetBinding::*;
     let need = requirement(&cli.command);
-    if (need == ServedGraph && !matches!(target.binding, Server { .. } | Managed(_)))
-        || (need == ServedTarget && !matches!(target.binding, Server { .. }))
+    if matches!(need, ServedGraph | ServedTarget)
+        && !matches!(target.binding, Server { .. } | Managed(_))
     {
-        let label = command_label(&cli.command);
-        let why = match &target.binding {
-            Managed(_) => {
-                format!("{label} does not open a managed target; it opens a server target")
-            }
-            _ => format!(
-                "{label} connects to an existing server, and target '{}' is direct storage; \
-                 select a {} target for a server that serves the graph",
-                target.label(),
-                if need == ServedGraph {
-                    "served"
-                } else {
-                    "server"
-                }
-            ),
-        };
+        let why = format!(
+            "{} connects to an existing server, and target '{}' is direct storage; \
+             select a served target for a server that serves the graph",
+            command_label(&cli.command),
+            target.label(),
+        );
         return Err(crate::targets::refusal("target_kind_unsupported", why));
     }
     let allowed = match (&need, &target.binding) {
@@ -439,6 +496,7 @@ pub(crate) fn validate_target(
                 direct_only: false, ..
             }
             | ServedGraph
+            | ServedTarget
             | RootOrServedGraph
             | Registry
             | Deployment
@@ -468,6 +526,22 @@ pub(crate) fn validate_target(
             }
             _ => {}
         }
+    }
+    // `--format arrow` writes the result batches of a query the engine in
+    // this process runs; a server runs the query itself and answers JSON.
+    if let Command::Query(args) = &cli.command
+        && args.format == Some(crate::read_format::ReadOutputFormat::Arrow)
+        && matches!(target.binding, Server { .. } | Managed(_))
+    {
+        return Err(crate::targets::refusal(
+            "target_kind_unsupported",
+            format!(
+                "`--format arrow` writes the result batches of a query run on direct storage; \
+                 target '{}' is served, and its server answers JSON: use `--format json` or \
+                 `--format jsonl`",
+                target.label()
+            ),
+        ));
     }
     let invocation = match &cli.command {
         Command::Query(args) => Some((
@@ -581,9 +655,7 @@ pub(crate) fn validate_target(
                     bail!("--wait requires a server or managed target");
                 }
             }
-            ClusterCommand::ForceUnlock { .. } | ClusterCommand::UpgradeLedger { .. }
-                if !target.is_explicit() =>
-            {
+            ClusterCommand::ForceUnlock { .. } if !target.is_explicit() => {
                 bail!("recovery effects require explicit --target")
             }
             _ => {}
@@ -594,6 +666,7 @@ pub(crate) fn validate_target(
 
 pub(crate) fn command_label(cmd: &Command) -> &'static str {
     match cmd {
+        Command::Formats { .. } => "formats",
         Command::Version { .. } => "version",
         Command::Login { .. } => "login",
         Command::Logout { .. } => "logout",
@@ -622,7 +695,6 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
             SchemaCommand::Plan { .. } => "schema plan",
             SchemaCommand::Apply { .. } => "schema apply",
             SchemaCommand::Show { .. } => "schema show",
-            SchemaCommand::UpgradeSystemColumns { .. } => "schema upgrade-system-columns",
         },
         Command::Lint(_) => "lint",
         Command::Queries { command } => match command {
@@ -654,13 +726,12 @@ pub(crate) fn command_label(cmd: &Command) -> &'static str {
         Command::Mutate(_) => "mutate",
         Command::Alias(_) => "alias",
         Command::Policy { .. } => "policy",
-        Command::Upgrade(_) => "upgrade",
         Command::Optimize(_) => "optimize",
         Command::Index { command } => match command {
             IndexCommand::Build(_) => "index build",
             IndexCommand::Rebuild(_) => "index rebuild",
+            IndexCommand::Status(_) => "index status",
         },
-        Command::RebuildFullTextIndexes(_) => "rebuild-full-text-indexes",
         Command::Cleanup(_) => "cleanup",
         Command::Cluster { .. } => "cluster",
         Command::Organization { .. } => "organization",
@@ -730,7 +801,6 @@ mod tests {
         let cases: &[(&[&str], bool)] = &[
             (&["mutate", "-e", "q"], true),
             (&["load", "--data", "d.jsonl", "--mode", "append"], true),
-            (&["rebuild-full-text-indexes"], true),
             (&["index", "build"], true),
             (&["index", "rebuild", "--kind", "full-text"], true),
             (&["access"], true),
@@ -764,10 +834,8 @@ mod tests {
             (&["schema", "apply", "--schema", "s.pg"], true),
             (&["schema", "plan", "--schema", "s.pg"], false),
             (&["schema", "show"], false),
-            (&["schema", "upgrade-system-columns"], false),
             (&["cluster", "plan"], true),
             (&["cluster", "apply"], true),
-            (&["cluster", "upgrade-ledger", "--writers-stopped"], true),
             (&["cluster", "validate"], false),
             (&["cluster", "status"], false),
             (&["cluster", "observe"], false),
@@ -809,8 +877,8 @@ mod tests {
             (&["diff", "--from", "a", "--to", "b"], false),
             (&["changes", "poll"], false),
             (&["changes", "baseline", "--out", "out"], false),
-            (&["optimize"], false),
-            (&["cleanup"], false),
+            (&["optimize"], true),
+            (&["cleanup"], true),
             (&["mcp"], true),
             (&["mcp", "--write"], true),
             // Studio's actor is its credential's; the link asserts none.

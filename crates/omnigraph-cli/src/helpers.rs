@@ -23,9 +23,9 @@ pub(crate) fn uri_is_local(uri: &str) -> bool {
     !uri.contains("://") || uri.starts_with("file://")
 }
 
-/// Gate a destructive write (`cleanup`, overwrite `load`, `branch delete`)
-/// against a non-local scope (RFC-011 Decision 9). A local target needs no
-/// confirmation; otherwise `--yes` consents, an interactive TTY is prompted, and
+/// Gate a destructive write (`cleanup`, overwrite `load`, `branch delete`,
+/// `organization m2m-applications delete`) against a non-local scope (RFC-011
+/// Decision 9). A local target needs no confirmation; otherwise `--yes` consents, an interactive TTY is prompted, and
 /// a non-TTY / `--json` run refuses rather than silently proceeding.
 pub(crate) fn confirm_destructive(
     label: &str,
@@ -88,13 +88,6 @@ pub(crate) fn remote_url(base: &str, segments: &[&str], query: &[(&str, &str)]) 
         }
     }
     Ok(url.to_string())
-}
-
-#[cfg(test)]
-pub(crate) fn normalize_bearer_token(value: Option<String>) -> Option<String> {
-    value
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
 }
 
 /// The Cedar resource id for a graph selection: the explicit graph name when one
@@ -211,14 +204,12 @@ pub(crate) fn with_missing_credential(
 
 /// A graph identifier is one unambiguous URL/storage path segment.
 pub(crate) fn require_graph_segment(graph: &str) -> Result<()> {
-    if graph != "og_catalog" {
-        omnigraph_server::GraphId::try_from(graph).map_err(|error| {
-            color_eyre::eyre::eyre!(
-                "invalid graph `{graph}`: a graph name is one path segment; {error}"
-            )
-        })?;
+    match omnigraph_config::served_graph_violation(graph) {
+        Some(violation) => Err(color_eyre::eyre::eyre!(
+            "invalid graph `{graph}`: {violation}"
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn valid_managed_identifier(value: &str, max_len: usize) -> bool {
@@ -321,6 +312,34 @@ impl std::fmt::Display for CodedRefusal {
 
 impl std::error::Error for CodedRefusal {}
 
+/// A reply that contradicts the request it answers, such as a merge receipt
+/// for another branch or a dry-run answer that says the server did not run a
+/// dry run. It is evidence that the server, or something in between, may
+/// have done something other than what was asked, so the command's effects
+/// are unknown whatever its kind: a command that sends a read through a
+/// route that can write is a read only when the reply confirms it.
+#[derive(Debug)]
+pub(crate) struct ContradictoryReply {
+    pub(crate) message: String,
+}
+
+impl ContradictoryReply {
+    pub(crate) fn report(message: impl Into<String>) -> color_eyre::Report {
+        Self {
+            message: message.into(),
+        }
+        .into()
+    }
+}
+
+impl std::fmt::Display for ContradictoryReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ContradictoryReply {}
+
 /// Build the typed CAS-lost error for the embedded transport, mirroring the
 /// structured body a server would have returned so `--json` output is
 /// transport-uniform. `message` is the engine error's own `Display` text, so
@@ -352,7 +371,32 @@ pub(crate) async fn remote_json_bounded<T: DeserializeOwned>(
     expected_commit: Option<&str>,
     response_limit: Option<usize>,
 ) -> Result<T> {
-    let request = apply_bearer_token(client.request(method, url)?, bearer_token);
+    remote_json_bounded_within(
+        client,
+        method,
+        url,
+        body,
+        bearer_token,
+        expected_commit,
+        response_limit,
+        crate::graph_http::RequestDeadline::Standard,
+    )
+    .await
+}
+
+/// [`remote_json_bounded`] under `deadline` on a managed transport.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn remote_json_bounded_within<T: DeserializeOwned>(
+    client: &crate::graph_http::GraphHttpClient,
+    method: Method,
+    url: String,
+    body: Option<Value>,
+    bearer_token: Option<&str>,
+    expected_commit: Option<&str>,
+    response_limit: Option<usize>,
+    deadline: crate::graph_http::RequestDeadline,
+) -> Result<T> {
+    let request = apply_bearer_token(client.request_within(method, url, deadline)?, bearer_token);
     let request = if let Some(commit_id) = expected_commit {
         request.header(
             omnigraph_api_types::GRAPH_COMMIT_PRECONDITION_HEADER,
@@ -414,15 +458,10 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
         response.text().await?
     };
     if !status.is_success() {
-        let text = match (response_limit, bearer_token) {
-            (Some(_), Some(token)) if !token.is_empty() => {
-                crate::managed::scrub_response_error(text, token)
-            }
-            _ => text,
-        };
+        let secret = bearer_token.filter(|token| response_limit.is_some() && !token.is_empty());
         return Err(remote_refusal(
             status,
-            text,
+            decode_refusal(text, secret),
             retry_after,
             expected_commit,
             missing.as_ref(),
@@ -437,6 +476,28 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
     }
 }
 
+/// Only the original envelope can establish the outcome. Redacting JSON for
+/// display normalizes duplicate fields and can change names containing a secret.
+fn decode_refusal(text: String, secret: Option<&str>) -> std::result::Result<ErrorOutput, String> {
+    let original = serde_json::from_str::<ErrorOutput>(&text);
+    let Some(secret) = secret else {
+        return original.map_err(|_| text);
+    };
+    let text = crate::managed::scrub_response_error(text, secret);
+    match (original, serde_json::from_str::<ErrorOutput>(&text)) {
+        (Ok(original), Ok(redacted))
+            if original.code == redacted.code
+                && original.disposition == redacted.disposition
+                && crate::command_outcome::is_plain_refusal(&original)
+                    == crate::command_outcome::is_plain_refusal(&redacted) =>
+        {
+            Ok(redacted)
+        }
+        (_, Ok(_)) => Err("invalid managed error response".to_owned()),
+        (_, Err(_)) => Err(text),
+    }
+}
+
 /// A non-success response as the typed refusal every remote call raises: a
 /// verified 412 as [`PreconditionFailedCli`], any other `ErrorOutput` body as
 /// [`RemoteErrorCli`], a body that is not one as the status and text. A
@@ -444,47 +505,50 @@ async fn remote_response_json_with_precondition<T: DeserializeOwned>(
 /// body, or after the plain text.
 fn remote_refusal(
     status: reqwest::StatusCode,
-    text: String,
+    body: std::result::Result<ErrorOutput, String>,
     retry_after: Option<String>,
     expected_commit: Option<&str>,
     missing: Option<&MissingCredential>,
 ) -> color_eyre::eyre::Report {
-    if let Ok(error) = serde_json::from_str::<ErrorOutput>(&text) {
-        let verified_precondition = status == reqwest::StatusCode::PRECONDITION_FAILED
-            && error
-                .precondition_failure
-                .as_ref()
-                .is_some_and(|details| Some(details.expected.as_str()) == expected_commit)
-            && matches!(
-                error.code,
-                None | Some(omnigraph_api_types::ErrorCode::PreconditionFailed)
-            )
-            && crate::command_outcome::single_request()
-            && {
-                let mut rest = error.clone();
-                rest.precondition_failure = None;
-                crate::command_outcome::is_plain_refusal(&rest)
-            };
-        if verified_precondition {
-            return PreconditionFailedCli {
-                output: error,
-                http_status: Some(status.as_u16()),
-                retry_after,
-            }
-            .into();
+    let error = match body {
+        Ok(error) => error,
+        Err(text) => {
+            return color_eyre::eyre::eyre!(
+                "{}",
+                with_missing_credential(format!("server returned {status}: {text}"), missing)
+            );
         }
-        return RemoteErrorCli {
+    };
+    let verified_precondition = status == reqwest::StatusCode::PRECONDITION_FAILED
+        && error
+            .precondition_failure
+            .as_ref()
+            .is_some_and(|details| Some(details.expected.as_str()) == expected_commit)
+        && matches!(
+            error.code,
+            None | Some(omnigraph_api_types::ErrorCode::PreconditionFailed)
+        )
+        && crate::command_outcome::single_request()
+        && {
+            let mut rest = error.clone();
+            rest.precondition_failure = None;
+            crate::command_outcome::is_plain_refusal(&rest)
+        };
+    if verified_precondition {
+        return PreconditionFailedCli {
             output: error,
-            status,
+            http_status: Some(status.as_u16()),
             retry_after,
-            missing_credential: missing.cloned(),
         }
         .into();
     }
-    color_eyre::eyre::eyre!(
-        "{}",
-        with_missing_credential(format!("server returned {status}: {text}"), missing)
-    )
+    RemoteErrorCli {
+        output: error,
+        status,
+        retry_after,
+        missing_credential: missing.cloned(),
+    }
+    .into()
 }
 
 /// [`remote_json`] for a route whose success carries no body
@@ -513,28 +577,21 @@ pub(crate) fn parse_duration_arg(s: &str) -> Result<std::time::Duration> {
     if s.is_empty() {
         bail!("duration is empty");
     }
-    let (num_part, unit) = match s
-        .char_indices()
-        .rev()
-        .find(|(_, c)| c.is_ascii_alphabetic())
-    {
-        Some((i, _)) => (
-            &s[..i + 1 - s[i..].chars().next().unwrap().len_utf8()],
-            &s[i..],
-        ),
-        None => (s, ""),
-    };
+    let (num_part, unit) = s.split_at(s.find(|c: char| c.is_ascii_alphabetic()).unwrap_or(s.len()));
     let n: u64 = num_part
         .parse()
         .map_err(|e| color_eyre::eyre::eyre!("invalid duration '{}': {}", s, e))?;
-    let secs = match unit {
-        "" | "s" => n,
-        "m" => n * 60,
-        "h" => n * 60 * 60,
-        "d" => n * 60 * 60 * 24,
-        "w" => n * 60 * 60 * 24 * 7,
+    let seconds_per_unit = match unit {
+        "" | "s" => 1,
+        "m" => 60,
+        "h" => 60 * 60,
+        "d" => 24 * 60 * 60,
+        "w" => 7 * 24 * 60 * 60,
         _ => bail!("unknown duration unit '{}'. Supported: s, m, h, d, w", unit),
     };
+    let secs = n
+        .checked_mul(seconds_per_unit)
+        .ok_or_else(|| color_eyre::eyre::eyre!("invalid duration '{s}': exceeds u64 seconds"))?;
     Ok(std::time::Duration::from_secs(secs))
 }
 
@@ -629,6 +686,29 @@ pub(crate) fn branch_statement_change_request(query_source: &str) -> ChangeReque
 mod tests {
     use super::*;
     use omnigraph_compiler::query::parser::parse_query;
+
+    #[test]
+    fn duration_units_preserve_the_largest_representable_value() {
+        for (unit, seconds) in [
+            ("", 1),
+            ("s", 1),
+            ("m", 60),
+            ("h", 3600),
+            ("d", 86400),
+            ("w", 604800),
+        ] {
+            let limit = u64::MAX / seconds;
+            assert_eq!(
+                parse_duration_arg(&format!("{limit}{unit}"))
+                    .unwrap()
+                    .as_secs(),
+                limit * seconds
+            );
+            if let Some(overflow) = limit.checked_add(1) {
+                assert!(parse_duration_arg(&format!("{overflow}{unit}")).is_err());
+            }
+        }
+    }
 
     #[test]
     fn graph_resource_id_for_selection_uses_name_or_anonymous_uri() {

@@ -1,6 +1,7 @@
 # Onboard and remove organization members
 
 Invite teammates and manage organization membership through the managed CLI.
+Identities for unattended workloads are [M2M applications](managed-m2m-applications.md).
 The identity provider owns membership and organization-wide service permissions;
 the applied cluster configuration owns graph, branch, schema and deployment
 permissions.
@@ -25,6 +26,31 @@ by the identity provider.
 These commands never use folder context or change the selected target. A
 cluster target cannot administer its organization implicitly. `--json` emits
 the validated API envelope.
+
+## Find your organizations
+
+```sh
+omnigraph organization list --profile work
+omnigraph organization list --profile work --json
+```
+
+This lists the organizations you are an active member of, with their names
+and IDs, and marks the one `work` signs in to. It answers from your own
+sign-in and needs no service permission; a workload profile is refused, since
+only a person has memberships. The API returns the complete list, up to
+1,000 active memberships. A larger or incomplete directory returns an error.
+
+A profile belongs to one organization. To work in another, create a profile
+for it with its ID:
+
+```sh
+omnigraph login --create-profile research --organization org_example
+```
+
+`--json` emits the validated API envelope, `data.organizations`, each with
+`organization_id` and a `name` that is null when the identity provider holds
+none. It does not mark the profile's own; read that from
+`credentials status --profile work --json`.
 
 ## Invite and find people
 
@@ -187,10 +213,13 @@ storage fallback.
 
 ## Configure an unattended workload profile
 
-The managed service must support workload sessions. Ask its administrator to
-configure an organization-owned client application and its service permissions.
-Obtain and rotate its secret through your identity provider's administration
-tools. Add a profile to
+The managed service must support workload sessions. Create an M2M application
+for the workload with
+[`organization m2m-applications create`](managed-m2m-applications.md), or in
+the managed console's Credentials page, and grant its actor ID graph access in
+Cedar. `--create-profile` writes the profile below for you; rotate its client
+secret with `organization m2m-applications secret rotate`. To write a profile by
+hand, add it to
 `~/.omnigraph/config.yaml` (or `$OMNIGRAPH_HOME/config.yaml`):
 
 ```yaml
@@ -216,7 +245,7 @@ secure-store client secrets are unsupported.
 ```sh
 omnigraph cluster list --profile ops
 omnigraph target add ops-cluster --profile ops --cluster CLUSTER_ID
-omnigraph --target ops-cluster --graph knowledge query -e 'query q() { return { 1 as ok } }'
+omnigraph --target ops-cluster --graph knowledge query -e 'branch list'
 omnigraph mcp --target ops-cluster
 ```
 

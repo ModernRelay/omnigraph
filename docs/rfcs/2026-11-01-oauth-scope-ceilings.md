@@ -58,7 +58,7 @@ less." Today there is no way to grant a credential less than its actor.
 
 ### What the identity RFC decided, and did not decide
 
-[Identity credentials and applied policy authorization](2026-09-09-identity-credentials-and-applied-policy.md)
+[Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md)
 removed mandatory token grants because every ordinary credential duplicated
 a second permission list that policy changes could not widen. It kept the
 door open in the same paragraph: "An explicit token ceiling is useful for
@@ -732,15 +732,15 @@ touched.
 
 ## Related RFCs and issues
 
-- [Identity credentials and applied policy authorization](2026-09-09-identity-credentials-and-applied-policy.md):
+- [Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md):
   this RFC adds the optional ceiling that RFC called useful and left out;
   admission, actor identity and the refusal of `act` are unchanged.
 - [MCP server surface](0003-mcp-server-surface.md): the check sits in the
   one shared `authorize`, and since every tool is listed and runs under its
   HTTP action the ceiling reaches MCP without a second path; the 403
   challenge rule is amended for `insufficient_scope` only.
-- [HTTP API conventions](2026-10-19-http-api-conventions.md): error shape.
-- [Graph access and cross-process writes](2026-10-16-graph-access-serving-and-cross-process-writes.md):
+- [HTTP API conventions](../adr/2026-10-19-http-api-conventions.md): error shape.
+- [Graph access and cross-process writes](../adr/2026-10-16-graph-access-serving-and-cross-process-writes.md):
   describes `/access` (its field list predates `actor_id` and `client_id`)
   and observes that "an OIDC server can scope a token per client". This RFC
   is the server side of that observation.

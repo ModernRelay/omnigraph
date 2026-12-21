@@ -36,7 +36,7 @@ paths and a 64 MiB JSON response (allowing JSON escaping). Its HTTP deadline is
 are refused. `.git`, credentials and server-side control records are not
 downloaded, and no local routing context is created.
 The service requires active membership and organization-wide `source_read`
-permission from WorkOS. An external repository binding must be checked out
+permission from the identity provider. An external repository binding must be checked out
 through its own Git provider instead.
 
 ## List cluster members
@@ -60,7 +60,7 @@ provider memberships. An overflow or incomplete provider read refuses instead
 of truncating. This read-only command does not calculate effective graph
 permissions: applied Cedar policy authorizes those separately. Organization
 administrators use [team administration](managed-team.md) to invite and remove
-people and WorkOS to assign service roles.
+people and the identity provider to assign service roles.
 
 ## Create an empty cluster
 
@@ -79,13 +79,19 @@ command waits for initial bootstrap and serving readiness. `data.state` is the
 operation outcome; `data.lifecycle.phase` reports provisioning progress.
 
 `--no-wait` returns as soon as the operation is accepted. `--timeout SECONDS`
-sets a local 1–3600-second deadline; the default is 300. A timeout does not
-cancel creation. Follow the saved operation explicitly:
+sets a local 1–3600-second deadline; the default is 300. Use `--timeout 900`
+to wait up to 15 minutes for provisioning. While waiting, the CLI retries
+temporary status-read failures for the same operation. When the deadline
+expires, creation can continue. Resume with the operation ID:
 
 ```sh
 omnigraph cluster operation OPERATION_ID --profile work --json
 omnigraph cluster operation OPERATION_ID --profile work --wait --timeout 600 --json
 ```
+
+For `cluster operation --wait`, the timeout includes session verification
+and the first status read. If time expires before that read succeeds, the
+CLI returns the operation ID so you can resume the wait.
 
 Profiles can observe creation before a cluster target exists. A cluster
 target can observe only an operation for its pinned cluster and incarnation.
@@ -118,7 +124,7 @@ against the exact revision downloaded:
 
 ```sh
 omnigraph cluster push --target production --config customer-config --expected-revision COMMIT \
-  --message "Add the knowledge graph" --json
+  --message "Add the catalog graph" --json
 # Use data.revision returned by push.
 omnigraph cluster plan --target production --rev NEW_COMMIT --json
 # Use data.preview_id from the ready preview.
@@ -216,11 +222,12 @@ recovery evidence. A completed request without an explicit key is not silently
 submitted again. Use `cluster operation ID` to observe; supplying the retained
 key explicitly resubmits only that same idempotent request.
 
-Preserve legacy pending and accepted lifecycle evidence. Use the explicit
-[operation-evidence recovery command](targets.md#upgrade-from-the-old-format)
-for old folder records; it does not convert config or submit operations. Resume
-with the original verified principal and original idempotency key. Never delete
-uncertain evidence to force a new submission.
+Keep pending and accepted lifecycle evidence with the CLI that recorded it.
+Verify the operation ID or original idempotency key with that build and the
+original principal before [moving operator homes](targets.md#upgrade-from-the-old-format).
+The CLI cannot import those records. Retained accepted history from an old
+migration requires an explicit `--idempotency-key`, including on retries.
+Never delete uncertain evidence to force a new submission.
 
 JSON output is one response on stdout; progress and idempotency information use
 stderr. A local deadline exits 5 and retains the latest operation response.

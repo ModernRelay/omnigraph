@@ -4,6 +4,7 @@
 use super::*;
 use crate::admission::ClusterAdmission;
 use crate::state_lock::StateLockGuard;
+use omnigraph_formats::cluster::bootstrap_receipt;
 use omnigraph_storage::StorageKind;
 
 #[cfg(test)]
@@ -16,7 +17,7 @@ pub const MAX_BOOTSTRAP_SERVING_RECEIPT_BYTES: usize = 16 * 1024;
 /// a bearer credential: claiming requires storage access and revalidates every
 /// binding against the existing native ledger, immutable input and lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct BootstrapServingReceipt {
     pub version: u32,
     pub canonical_root: String,
@@ -31,10 +32,24 @@ pub struct BootstrapServingReceipt {
     pub result_revision: u64,
 }
 
+gate::issued_json!(
+    BootstrapServingReceipt,
+    bootstrap_receipt::FORMAT,
+    "claim bootstrap",
+    "bootstrap"
+);
+
 impl BootstrapServingReceipt {
     fn validate(&self) -> Result<(), Diagnostic> {
-        if self.version != 1
-            || self.canonical_root.len() > 4096
+        bootstrap_receipt::FORMAT
+            .admit(omnigraph_formats::Purpose("claim bootstrap"), self.version)
+            .map_err(|error| {
+                refusal(
+                    "bootstrap_receipt_invalid",
+                    format!("{error}. Use a compatible build to claim this receipt."),
+                )
+            })?;
+        if self.canonical_root.len() > 4096
             || self.bootstrap_lock_version.is_empty()
             || self.bootstrap_lock_version.len() > 1024
             || self.bootstrap_lock_version.chars().any(char::is_control)
@@ -112,7 +127,8 @@ fn validate_bootstrap_bundle(
             "fresh serving bootstrap accepts cluster-scoped management policies only",
         ));
     }
-    execution::authorize_bootstrap_bundle(bundle, caller)
+    execution::authorize_bootstrap_bundle(bundle, caller)?;
+    Ok(())
 }
 
 async fn bootstrap_in_store(
@@ -121,16 +137,39 @@ async fn bootstrap_in_store(
     caller: &DeploymentCaller,
 ) -> Result<BootstrapServingReceipt, Diagnostic> {
     validate_bootstrap_bundle(bundle, caller)?;
+    for address in bundle.resources.keys() {
+        let policy =
+            omnigraph_policy::PolicyConfig::from_source(execution::source_for(bundle, address)?)
+                .map_err(|error| refusal("bootstrap_policy_required", error.to_string()))?;
+        if policy
+            .invariants
+            .contains(&omnigraph_policy::PolicyInvariant::NoNewGraphPermissions)
+        {
+            return Err(Diagnostic::error(
+                "policy_invariant_violation",
+                address,
+                "Serving bootstrap installs management policy only. Deploy the graph grants first, then enable no_new_graph_permissions in a separate deployment.",
+            ));
+        }
+    }
+
     store.require_fresh_bootstrap(false).await?;
     let (guard, lock_version) = store.acquire_bootstrap_lock().await?;
     // The lock is retained from this point, even if the second freshness read
     // or any later validation, write or response is interrupted.
     store.require_fresh_bootstrap(true).await?;
-    let state = execution::empty_ledger();
+    let stamp = crate::types::AdmissionStamp::first(guard.lock_id());
+    let state = execution::bootstrap_state(stamp.clone());
     store
         .write_state(&state, None, &mut store.observations())
         .await?;
-    let admission = ClusterAdmission::from_bootstrap_lock(store.clone(), guard, None);
+    let admission = ClusterAdmission::from_bootstrap_lock(
+        store.clone(),
+        guard,
+        None,
+        stamp,
+        state.ledger_id.expect("fresh ledger id"),
+    );
     let mut effects_started = false;
     let result = execution::execute_captured_deployment_in_store(
         store,
@@ -150,9 +189,9 @@ async fn bootstrap_in_store(
             "initial deployment is not terminal",
         ));
     };
-    let (state, state_cas) = execution::read_existing(store).await?;
+    let (state, state_cas) = execution::read_existing_for(store, gate::SERVE).await?;
     let receipt = BootstrapServingReceipt {
-        version: 1,
+        version: bootstrap_receipt::V1,
         canonical_root: bundle.canonical_root.clone(),
         bootstrap_lock_id: admission.lock_id().to_owned(),
         bootstrap_lock_version: lock_version,
@@ -209,8 +248,9 @@ async fn claim_in_store(
         .claim_bootstrap_lock(&receipt.bootstrap_lock_id, &receipt.bootstrap_lock_version)
         .await?;
     // There is intentionally no read/adopt fallback after an uncertain CAS.
-    let admission = ClusterAdmission::from_bootstrap_lock(store.clone(), guard, Some(result));
     validate_terminal(store, receipt).await?;
+    let (admission, stamped_cas) =
+        crate::admission::claim_bootstrap_stamp(store, guard, result, &receipt.state_cas).await?;
     let snapshot = serve::read_snapshot_with_store(store)
         .await
         .map_err(|mut errors| errors.remove(0))?;
@@ -219,7 +259,7 @@ async fn claim_in_store(
         || !snapshot.queries.is_empty()
         || !snapshot.diagnostics.is_empty()
         || snapshot.state_revision != receipt.state_revision
-        || snapshot.state_cas.as_deref() != Some(receipt.state_cas.as_str())
+        || snapshot.state_cas.as_deref() != Some(stamped_cas.as_str())
         || snapshot.config_digest.as_deref() != Some(receipt.config_digest.as_str())
     {
         return Err(refusal(
@@ -255,7 +295,7 @@ async fn validate_terminal(
     if store.canonical_root()? != receipt.canonical_root {
         return Err(refusal("bootstrap_root_mismatch", "bootstrap root changed"));
     }
-    let (state, cas) = execution::read_existing(store).await?;
+    let (state, cas) = execution::read_existing_for(store, gate::SERVE).await?;
     let result = state
         .deployment_results
         .as_ref()
@@ -267,7 +307,10 @@ async fn validate_terminal(
                 "expected exactly one terminal bootstrap result",
             )
         })?;
-    if state.version != 2
+    if state.admission_stamp
+        != Some(crate::types::AdmissionStamp::first(
+            &receipt.bootstrap_lock_id,
+        ))
         || state.ledger_id.as_deref() != Some(receipt.ledger_id.as_str())
         || state.state_revision != receipt.state_revision
         || cas != receipt.state_cas
@@ -380,22 +423,69 @@ mod tests {
         let (snapshot, root, admission) = captured.into_parts();
         assert_eq!(root, ROOT);
         assert!(snapshot.graphs.is_empty());
-        assert_eq!(
-            snapshot.state_cas.as_deref(),
-            Some(receipt.state_cas.as_str())
-        );
         let admission = admission.unwrap();
         admission.validate_serving().unwrap();
         assert_ne!(admission.lock_id(), receipt.bootstrap_lock_id);
-        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, state);
+
+        let claimed = bytes(&adapter, CLUSTER_STATE_FILE).await;
+        let claimed_cas = format!("sha256:{}", crate::sha256_hex(claimed.as_bytes()));
+        assert_eq!(snapshot.state_cas.as_deref(), Some(claimed_cas.as_str()));
+        assert_ne!(claimed_cas, receipt.state_cas);
+        let mut expected: serde_json::Value = serde_json::from_str(&state).unwrap();
+        assert_eq!(
+            expected["admission_stamp"]["lock_id"],
+            receipt.bootstrap_lock_id
+        );
+        assert_eq!(expected["admission_stamp"]["generation"], 1);
+        expected["admission_stamp"] =
+            serde_json::json!({"lock_id": admission.lock_id(), "generation": 2});
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&claimed).unwrap(),
+            expected
+        );
+        let operations: serde_json::Value =
+            serde_json::from_str(&bytes(&adapter, crate::CLUSTER_OPERATIONS_FILE).await).unwrap();
+        assert_eq!(operations["admission_stamp"], expected["admission_stamp"]);
         let lock = bytes(&adapter, CLUSTER_LOCK_FILE).await;
         assert_ne!(lock, before);
         drop(admission);
         assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, lock);
         assert!(claim_in_store(&store, &receipt).await.is_err());
         assert!(bootstrap_in_store(&store, &bundle, &owner()).await.is_err());
-        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, state);
+        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, claimed);
         assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, lock);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_handoff_requires_the_exact_ledger_verified_by_the_receipt() {
+        let (_dir, bundle, store, adapter) = fixture();
+        let receipt = bootstrap_in_store(&store, &bundle, &owner()).await.unwrap();
+        let result = validate_terminal(&store, &receipt).await.unwrap();
+        let guard = store
+            .claim_bootstrap_lock(&receipt.bootstrap_lock_id, &receipt.bootstrap_lock_version)
+            .await
+            .unwrap();
+
+        // A rewrite between receipt verification and the stamp can even
+        // preserve the decoded ledger. The handoff requires its exact version.
+        let changed = format!(" {} ", bytes(&adapter, CLUSTER_STATE_FILE).await);
+        adapter
+            .write_text(&format!("{ROOT}/{CLUSTER_STATE_FILE}"), &changed)
+            .await
+            .unwrap();
+        let err =
+            crate::admission::claim_bootstrap_stamp(&store, guard, result, &receipt.state_cas)
+                .await
+                .unwrap_err();
+        assert_eq!(err.code, "bootstrap_state_mismatch");
+        assert_eq!(bytes(&adapter, CLUSTER_STATE_FILE).await, changed);
+        assert!(
+            !adapter
+                .exists(&format!("{ROOT}/{}", crate::CLUSTER_OPERATIONS_FILE))
+                .await
+                .unwrap()
+        );
+        assert!(claim_in_store(&store, &receipt).await.is_err());
     }
 
     #[tokio::test]
@@ -440,6 +530,22 @@ mod tests {
         let mut value = serde_json::to_value(&receipt).unwrap();
         value["extra"] = serde_json::json!(true);
         assert!(serde_json::from_value::<BootstrapServingReceipt>(value).is_err());
+        let future = r#"{"extra":true,"version":2}"#;
+        let error = serde_json::from_str::<BootstrapServingReceipt>(future).unwrap_err();
+        assert!(
+            error.to_string().contains("cluster.bootstrap_receipt"),
+            "{error}"
+        );
+        assert!(
+            serde_json::from_str::<BootstrapServingReceipt>(r#"{"version":1,"version":2}"#)
+                .is_err()
+        );
+        let encoded = serde_json::to_string(&receipt).unwrap();
+        assert_eq!(
+            serde_json::from_str::<BootstrapServingReceipt>(&encoded).unwrap(),
+            receipt
+        );
+        assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, before);
     }
 
     #[tokio::test]
@@ -483,6 +589,22 @@ mod tests {
             IdentityAuthorization::bootstrap_config_dir("principal:owner", dir.path()).unwrap(),
         );
         validate_bootstrap_bundle(&bundle, &allowed).unwrap();
+        // This path has no graphs whose intended grants it could capture.
+        fs::write(
+            dir.path().join("policy.yaml"),
+            format!("{POLICY}invariants: [no_new_graph_permissions]\n"),
+        )
+        .unwrap();
+        let frozen = capture_deployment(dir.path()).unwrap();
+        let error = bootstrap_in_store(&store, &frozen, &owner())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "policy_invariant_violation");
+        assert!(error.message.contains("no_new_graph_permissions"));
+        for path in [CLUSTER_LOCK_FILE, CLUSTER_STATE_FILE] {
+            assert!(!adapter.exists(&format!("{ROOT}/{path}")).await.unwrap());
+        }
+        fs::write(dir.path().join("policy.yaml"), POLICY).unwrap();
         fs::write(
             dir.path().join(CLUSTER_CONFIG_FILE),
             format!("version: 1\nstorage: {ROOT}\n"),

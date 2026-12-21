@@ -200,7 +200,7 @@ def self_test() -> None:
         # `<module>::` prefix; the leaf is what the sources define.
         "          run_cell s3::module_owner --test integration\n"
         "          cargo test --locked -p b --test integration \\\n"
-        "            crossversion_upgrade::exact_module_owner \\\n"
+        "            cli::exact_module_owner \\\n"
         "            -- --exact --nocapture 2>&1 | tee -a \"$log\"\n"
     )
     defined = defined_functions([
@@ -211,7 +211,7 @@ def self_test() -> None:
     names, refused = required_names(workflow)
     assert refused == [], refused
     assert sorted(name for _, name in names) == [
-        "beta_owner", "crossversion_upgrade::exact_module_owner", "delta_owner", "gamma_owner",
+        "beta_owner", "cli::exact_module_owner", "delta_owner", "gamma_owner",
         "inline_owner", "quoted_owner", "s3::module_owner", "tests::alpha_owner",
     ], names
     assert validate({"ci.yml": workflow}, defined) == []
@@ -223,7 +223,7 @@ def self_test() -> None:
     # The prefix is discarded, so this check proves the leaf exists somewhere
     # under crates/, never that the module path does; the compiled test
     # inventory supplies that proof.
-    for qualified, leaf in (("s3::module_owner", "module_owner"), ("crossversion_upgrade::exact_module_owner", "exact_module_owner")):
+    for qualified, leaf in (("s3::module_owner", "module_owner"), ("cli::exact_module_owner", "exact_module_owner")):
         failures = validate({"ci.yml": workflow}, defined - {leaf})
         assert failures == [f"ci.yml:{dict((n, l) for l, n in names)[qualified]}: required test {qualified!r} is defined by no `fn` under crates/"], failures
     unclosed = validate({"ci.yml": "run_cell 'unterminated -p a\n"}, defined)

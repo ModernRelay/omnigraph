@@ -87,6 +87,67 @@ fn listed_names(output: &std::process::Output) -> Vec<String> {
 
 const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
 
+const AGE_OF: &str =
+    "query age_of($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+
+fn served_age(server: &TestServer, name: &str) -> Value {
+    let result = parse_stdout_json(&output_success(
+        served("query", server)
+            .arg("-e")
+            .arg(AGE_OF)
+            .arg("--params")
+            .arg(serde_json::json!({ "name": name }).to_string())
+            .arg("--json"),
+    ));
+    assert_eq!(result["row_count"], 1, "{result}");
+    result["rows"][0]["p.age"].clone()
+}
+
+/// A server started on an empty root with `--base` serves the base's graph,
+/// keeps a head-moving write under its own root, and leaves every file of the
+/// base as it was; a second root over the same base starts from the base again.
+#[test]
+fn a_server_over_a_clone_root_writes_nothing_into_its_base() {
+    let base = converged_loaded_cluster(STATEMENT_GRAPH_ID, None);
+    let before = tree_bytes(base.path());
+
+    let first = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(first.path(), base.path());
+    let seeded = served_age(&server, "Alice");
+    assert_ne!(
+        seeded, 77,
+        "the fixture's own age is not the one written below"
+    );
+    output_success(
+        served("mutate", &server)
+            .arg("-e")
+            .arg(SET_AGE)
+            .arg("--params")
+            .arg(r#"{"name":"Alice","age":77}"#),
+    );
+    assert_eq!(served_age(&server, "Alice"), 77);
+    server.stop();
+
+    assert!(
+        tree_bytes(base.path()) == before,
+        "the base is never written: a file under it was added, removed or changed"
+    );
+    for written in ["__clone/created", "__cluster/state.json"] {
+        assert!(
+            first.path().join(written).exists(),
+            "the clone root holds `{written}`"
+        );
+    }
+
+    let second = tempdir().unwrap();
+    let server = spawn_server_with_cluster_base(second.path(), base.path());
+    assert_eq!(
+        served_age(&server, "Alice"),
+        seeded,
+        "a second clone root starts from the base"
+    );
+}
+
 #[test]
 fn branch_statements_embedded_print_the_verb_lines() {
     let (_temp, graph) = loaded_graph();
@@ -969,6 +1030,7 @@ fn alias_setup_keeps_one_operator_config_across_params_file() {
                     "query_name": "find_person",
                     "target": {"branch": "main"},
                     "row_count": 1,
+                    "columns": ["p.name"],
                     "rows": [{"p.name": "original-server"}]
                 }),
             )
@@ -1342,15 +1404,24 @@ fn converged_cluster_with_query(
     query_src: &str,
     query_block: &str,
 ) -> tempfile::TempDir {
+    converged_cluster(
+        &format!("  knowledge:\n    schema: ./graph.pg\n    queries:\n{query_block}"),
+        &[(query_file, query_src)],
+    )
+}
+
+fn converged_cluster(graphs: &str, sources: &[(&str, &str)]) -> tempfile::TempDir {
     let temp = tempdir().unwrap();
     let dir = temp.path();
     std::fs::copy(fixture("test.pg"), dir.join("graph.pg")).unwrap();
-    write_query_file(&dir.join(query_file), query_src);
+    for (file, source) in sources {
+        write_query_file(&dir.join(file), source);
+    }
     std::fs::write(
         dir.join("cluster.yaml"),
         format!(
             "version: 1\nmetadata:\n  name: sys\nstate:\n  backend: cluster\n  lock: true\n\
-             graphs:\n  knowledge:\n    schema: ./graph.pg\n    queries:\n{query_block}"
+             graphs:\n{graphs}"
         ),
     )
     .unwrap();
@@ -1435,24 +1506,51 @@ fn cluster_apply_rejects_a_broken_query_naming_it_and_where() {
 }
 
 #[test]
-fn queries_list_prints_registered_query() {
-    let cluster = converged_cluster_with_query(
-        "find_person.gq",
-        "query find_person($name: String) { match { $p: Person { name: $name } } return { $p.age } }",
-        "      find_person:\n        file: ./find_person.gq\n",
+fn queries_list_preserves_graph_scope_for_same_named_queries() {
+    let cluster = converged_cluster(
+        concat!(
+            "  south:\n    schema: ./graph.pg\n    queries: [./south.gq]\n",
+            "  north:\n    schema: ./graph.pg\n    queries: [./north.gq]\n",
+            "  empty:\n    schema: ./graph.pg\n",
+        ),
+        &[
+            (
+                "north.gq",
+                "query find_person($north: String) { match { $p: Person { name: $north } } return { $p.age } }",
+            ),
+            (
+                "south.gq",
+                "query find_person($south: String) { match { $p: Person { name: $south } } return { $p.age } }",
+            ),
+        ],
     );
-    let output = output_success(
-        cli()
-            .arg("queries")
-            .arg("list")
-            .arg("--target")
-            .arg(cluster.path()),
+    let list = |args: &[&str]| {
+        output_success(
+            cli()
+                .args(["queries", "list", "--target"])
+                .arg(cluster.path())
+                .args(args),
+        )
+    };
+    let all = parse_stdout_json(&list(&["--json"]));
+    let entries = all["queries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2, "{all}");
+    for (entry, graph) in entries.iter().zip(["north", "south"]) {
+        assert_eq!(entry["graph_id"], graph);
+        assert_eq!(entry["name"], "find_person");
+        assert_eq!(entry["params"][0]["name"], graph);
+        assert_eq!(
+            parse_stdout_json(&list(&["--graph", graph, "--json"])),
+            serde_json::json!({"queries": [entry]})
+        );
+    }
+    assert_eq!(
+        stdout_string(&list(&[])),
+        "[north] read  find_person($north: String)\n[south] read  find_person($south: String)\n"
     );
-    let stdout = stdout_string(&output);
-    assert!(stdout.contains("find_person"), "stdout:\n{stdout}");
-    assert!(
-        stdout.contains("$name: String"),
-        "list should show typed params; stdout:\n{stdout}"
+    assert_eq!(
+        parse_stdout_json(&list(&["--graph", "empty", "--json"])),
+        serde_json::json!({"queries": []})
     );
 }
 
@@ -1627,21 +1725,29 @@ fn queries_validate_graph_filter_selects_one_graph() {
         ]),
     ));
     assert_eq!(listed["queries"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["queries"][0]["graph_id"], "knowledge");
     assert_eq!(listed["queries"][0]["name"], "find_person");
 
-    let missing = output_failure(
-        cli()
-            .args(["queries", "validate", "--target"])
-            .arg(dir)
-            .args(["--graph", "missing", "--json"]),
-    );
-    assert!(missing.stdout.is_empty());
-    assert!(stderr_string(&missing).contains("graph `missing` is not applied"));
+    let missing = |command: &str| {
+        output_failure(
+            cli()
+                .args(["queries", command, "--target"])
+                .arg(dir)
+                .args(["--graph", "missing", "--json"]),
+        )
+    };
+    let message = "graph `missing` is not applied";
+    let failed_list = parse_stdout_json(&missing("list"));
+    assert!(failed_list["error"].as_str().unwrap().contains(message));
+    assert!(failed_list.get("queries").is_none());
+    let failed_validation = missing("validate");
+    assert!(failed_validation.stdout.is_empty());
+    assert!(stderr_string(&failed_validation).contains(message));
     assert_eq!(fs::read(&state_path).unwrap(), before);
     assert!(!dir.join("__cluster/lock.json").exists());
 }
 
-/// RFC 0047's diagnostics contract at the CLI: a refused query reports its
+/// ADR 0047's diagnostics contract at the CLI: a refused query reports its
 /// code, position, expectation and one fix in every output format, with no
 /// colour and no backtrace, on both transports.
 #[test]
@@ -1672,6 +1778,9 @@ fn a_query_without_its_parameter_list_reports_q002_in_every_output_format() {
         json.get("code").is_none(),
         "an embedded refusal has no HTTP code: {json}"
     );
+    // The same source fails the same way again, on either transport.
+    let fix = serde_json::json!({"effects": "none", "action": "fix"});
+    assert_eq!(json["disposition"], fix, "{json}");
 
     let jsonl = output_failure(
         embedded("query", &graph)
@@ -1772,6 +1881,7 @@ fn a_query_without_its_parameter_list_reports_q002_in_every_output_format() {
             .arg("--json"),
     ));
     assert_eq!(json["code"], "bad_request");
+    assert_eq!(json["disposition"], fix, "{json}");
     assert_eq!(json["diagnostic"]["code"], "Q002");
     assert_eq!(json["diagnostic"]["suggestion"], suggestion);
     assert_eq!(json["diagnostic"]["fix"], "query name()");

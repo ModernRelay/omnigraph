@@ -1,6 +1,7 @@
 //! Data commands: load/query/mutate/branch/commit/export/snapshot/policy/embed/maintenance.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
+use omnigraph_cluster::test_support::applied_graph_path;
 use std::fs;
 
 use assert_cmd::Command;
@@ -330,6 +331,260 @@ fn blob_get_rejects_zero_overflow_and_out_of_bounds_ranges() {
     }
 }
 
+/// `omnigraph index status` reports each declared index's state, as a read: a loaded graph's
+/// indexes are `missing` (the load receipt says so too), `index build` makes them `current`, and
+/// the report publishes nothing. Human and `--json` output both name the type by its logical name.
+// contract: E7, maintain:4
+#[test]
+fn index_status_reports_missing_then_current_around_index_build_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let data = fixture("test.jsonl");
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--json", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    let listed = loaded["indexes_not_current"].as_array().unwrap();
+    assert!(
+        !listed.is_empty(),
+        "the load receipt lists the missing indexes: {loaded}"
+    );
+    assert!(
+        listed.iter().all(|index| index["state"] == "missing"),
+        "{loaded}"
+    );
+
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let head = resolved_snapshot_id(&graph, "main");
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert_eq!(report["graph_branch"], "main");
+    let indexes = report["indexes"].as_array().unwrap();
+    assert!(!indexes.is_empty() && indexes.iter().all(|index| index["state"] == "missing"));
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a status read publishes nothing"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("missing"), "{human}");
+    assert!(
+        human.contains("node Person"),
+        "the logical type name: {human}"
+    );
+    assert!(!human.contains("node:Person"), "{human}");
+
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    let human = stdout_string(&output_success(&mut status(&[])));
+    assert!(human.contains("0 of"), "{human}");
+}
+
+#[test]
+fn removed_upgrade_commands_refuse_before_opening_a_target() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    for args in [
+        &["upgrade"][..],
+        &["cluster", "upgrade-ledger"],
+        &["schema", "upgrade-system-columns"],
+    ] {
+        let output = output_failure(cli().args(args).arg("--target").arg(&graph));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand"),
+            "{output:?}"
+        );
+        assert!(!graph.exists());
+    }
+}
+
+fn walk_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                files.push(path);
+            }
+        }
+    }
+    files
+}
+
+/// `omnigraph load` against a local graph refuses a JSONL file over `load_source_max_bytes` from
+/// its length, before reading it: the file is not valid UTF-8, so a refusal after the read would be
+/// an I/O error instead. The refusal names the setting and nothing is published.
+#[test]
+fn load_refuses_a_file_over_load_source_max_bytes_before_reading_it_issue_1612() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("big.jsonl");
+    fs::write(&data, vec![0xff_u8; 128]).unwrap();
+
+    let output = output_failure(
+        cli()
+            .env("OMNIGRAPH_LOAD_SOURCE_MAX_BYTES", "64")
+            .arg("load")
+            .args(["--mode", "replace", "--json"])
+            .arg("--data")
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for named in [
+        "load_source_bytes",
+        "load_source_max_bytes",
+        "OMNIGRAPH_LOAD_SOURCE_MAX_BYTES",
+    ] {
+        assert!(text.contains(named), "the refusal names {named}: {text}");
+    }
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "nothing published"
+    );
+}
+
+/// `load --check` validates and writes nothing (the head does not move, the report says `check`),
+/// and refuses what the load would; `--on-error skip` loads the valid records as one commit and
+/// lists the rejected ones by line; it is refused with `--mode overwrite`. `--json` carries the one
+/// report: counts, commit (null for a check), rejected records and timings.
+// contract: write:5, E2
+#[test]
+fn load_check_and_on_error_skip_report_what_they_did() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let head = resolved_snapshot_id(&graph, "main");
+    let data = temp.path().join("batch.jsonl");
+    write_jsonl(
+        &data,
+        &[
+            r#"{"type":"Person","data":{"name":"Zed","age":30}}"#,
+            "not json",
+            r#"{"type":"Nope","data":{"name":"x"}}"#,
+            r#"{"type":"Person","data":{"name":"Yan","age":31}}"#,
+        ]
+        .join("\n"),
+    );
+    let load = |extra: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["load", "--mode", "replace", "--json", "--data"])
+            .arg(&data)
+            .args(extra)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+
+    // Without skip the first fault refuses the whole load; with --check nothing moves either way.
+    output_failure(&mut load(&[]));
+    output_failure(&mut load(&["--check"]));
+    assert_eq!(resolved_snapshot_id(&graph, "main"), head);
+
+    // A check under skip reports the rejected records and writes nothing.
+    let report = parse_stdout_json(&output_success(&mut load(&[
+        "--check",
+        "--on-error",
+        "skip",
+    ])));
+    assert_eq!(report["status"], "checked", "{report}");
+    assert!(report["commit"].is_null(), "{report}");
+    assert_eq!(report["total_entities"], 2, "{report}");
+    assert_eq!(report["rejected_count"], 2, "{report}");
+    assert_eq!(report["rejected"][0]["line"], 2);
+    assert_eq!(
+        resolved_snapshot_id(&graph, "main"),
+        head,
+        "a check writes nothing"
+    );
+
+    // The load itself: one commit of the accepted records.
+    let report = parse_stdout_json(&output_success(&mut load(&["--on-error", "skip"])));
+    assert_eq!(report["status"], "published", "{report}");
+    assert!(report["commit"].is_object(), "{report}");
+    assert_eq!(report["rejected_count"], 2);
+    assert!(report["timings"]["total_ms"].is_u64());
+    assert_ne!(resolved_snapshot_id(&graph, "main"), head);
+
+    // Human output: the checked line, the rejected records, the timings.
+    let human = stdout_string(&output_success(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "replace",
+                "--check",
+                "--on-error",
+                "skip",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    ));
+    assert!(human.contains("would load; nothing was written"), "{human}");
+    assert!(human.contains("2 records rejected:"), "{human}");
+    assert!(
+        human.contains("line 2:") && human.contains("timings:"),
+        "{human}"
+    );
+
+    // skip with overwrite is refused (by the engine's own rule, the one text) and changes nothing.
+    let refused = output_failure(
+        cli()
+            .args([
+                "load",
+                "--mode",
+                "overwrite",
+                "--on-error",
+                "skip",
+                "--yes",
+                "--data",
+            ])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("refused with mode overwrite"), "{text}");
+}
+
 #[test]
 fn blob_get_honors_branch_and_immutable_snapshot_targets() {
     let temp = tempdir().unwrap();
@@ -356,7 +611,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--branch")
             .arg("feature")
             .arg("--data")
@@ -374,7 +629,7 @@ fn blob_get_honors_branch_and_immutable_snapshot_targets() {
         cli()
             .arg("load")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--data")
             .arg(&main_data)
             .arg("--target")
@@ -886,6 +1141,19 @@ fn embed_seed_fills_missing_and_preserves_existing_vectors_by_default() {
     ));
     assert!(human.contains("embedded 1 records (selected 2, cleaned 0)"));
     assert!(!human.contains("embedded 1 rows"));
+
+    let output = temp.path().join("build/seed.embedded.jsonl");
+    let before = fs::read(&output).unwrap();
+    let old = fs::read_to_string(&seed)
+        .unwrap()
+        .replace("sources:\n  raw_seed:", "seed:\n  data:");
+    fs::write(&seed, old).unwrap();
+    let refusal = output_failure(cli().args(["embed", "--clean", "--seed"]).arg(&seed));
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr).contains("sources"),
+        "{refusal:?}"
+    );
+    assert_eq!(fs::read(output).unwrap(), before);
 }
 
 #[test]
@@ -966,6 +1234,73 @@ fn embed_seed_preserves_non_entity_rows() {
     assert_eq!(embedded[2]["edge"], "Triggered");
     assert_eq!(embedded[2]["from"], "sig-alpha");
     assert_eq!(embedded[2]["to"], "dec-alpha");
+}
+
+/// A direct run keeps no resume position between invocations, so a bounded
+/// run names the table it stopped before and the next one is started there
+/// with `--start-at`: it visits that table first and wraps, and successive
+/// bounded runs reach every table instead of starting at the first key each
+/// time.
+#[test]
+fn optimize_start_at_resumes_a_bounded_direct_run() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let optimize = |extra: &[&str]| {
+        output_success(
+            cli()
+                .arg("optimize")
+                .arg("--target")
+                .arg(&graph)
+                .args(["--max-gate-hold", "0s"])
+                .args(extra),
+        )
+    };
+    let visited = |payload: &Value| {
+        payload["datasets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|dataset| dataset["type_key"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // A zero hold runs the first table and defers the rest.
+    let first = parse_stdout_json(&optimize(&["--json"]));
+    let order = visited(&first);
+    assert!(order.len() >= 3, "{first}");
+    assert_ne!(first["datasets"][0]["outcome"], "deferred", "{first}");
+    assert_eq!(first["datasets"][1]["outcome"], "deferred", "{first}");
+    assert_eq!(first["resume_at"], order[1].as_str(), "{first}");
+
+    // Copy the human report's arguments verbatim into the next invocation.
+    let human = String::from_utf8(optimize(&[]).stdout).unwrap();
+    let hint = human
+        .lines()
+        .find_map(|line| line.strip_prefix("resume with: "))
+        .unwrap_or_else(|| panic!("missing resume hint in {human}"));
+    let mut args = vec!["--json"];
+    args.extend(hint.split_ascii_whitespace());
+    let second = parse_stdout_json(&optimize(&args));
+    let mut wrapped = order[1..].to_vec();
+    wrapped.push(order[0].clone());
+    assert_eq!(visited(&second), wrapped, "{second}");
+    assert_ne!(second["datasets"][0]["outcome"], "deferred", "{second}");
+    assert_eq!(second["resume_at"], order[2].as_str(), "{second}");
+
+    // A start position belongs to a full-catalog run; the refusal comes
+    // before the graph is opened.
+    let refused = output_failure(cli().arg("optimize").arg("--target").arg(&graph).args([
+        "--start-at",
+        &order[1],
+        "--datasets",
+        &order[0],
+    ]));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("applies to a full-catalog run"),
+        "{refused:?}"
+    );
 }
 
 #[test]
@@ -1117,6 +1452,135 @@ fn scan_access(graph: &std::path::Path, query: &std::path::Path, branch: &str) -
     )
 }
 
+/// The claim and the maintenance publication must run in the same CLI
+/// process. A fresh reader can inspect the epoch without adopting it.
+#[test]
+fn direct_writer_claim_ends_with_its_command_issue_1528() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let index = parse_stdout_json(&output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(index["branch"], "main");
+
+    let observe = || {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == "main")
+            .unwrap()
+            .clone()
+    };
+    let first = observe();
+    assert_eq!(first["writer_epoch"], 1);
+    assert_eq!(first["held"], false);
+
+    let stale = output_failure(
+        cli()
+            .args(["branch", "create", "peer", "--json", "--target"])
+            .arg(&graph),
+    );
+    assert_eq!(parse_stdout_json(&stale)["code"], "writer_fenced");
+    output_success(
+        cli()
+            .args(["branch", "create", "peer", "--claim", "--target"])
+            .arg(&graph),
+    );
+    let claimed = observe();
+    assert_eq!(claimed["writer_epoch"], 2);
+    for proposal in [
+        ["branch", "merge", "peer", "--as-commit"].as_slice(),
+        ["mutate", "-e", "branch merge peer as commit"].as_slice(),
+    ] {
+        let rejected = output_failure(
+            cli()
+                .args(proposal)
+                .args(["--claim", "--target"])
+                .arg(&graph),
+        );
+        let message = String::from_utf8_lossy(&rejected.stderr);
+        assert!(
+            message.contains("--claim requires a command that publishes"),
+            "{message}"
+        );
+        assert_eq!(observe(), claimed, "an unpublished proposal claimed main");
+    }
+
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    // A load that forks its destination publishes the branch row on `main`,
+    // so its claim is of `main`. The branch it creates starts at epoch 0.
+    let load_fork = |claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args([
+                "load", "--mode", "replace", "--branch", "forked", "--from", "main",
+            ])
+            .args(claim)
+            .arg("--json")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let fenced = output_failure(&mut load_fork(&[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+    output_success(&mut load_fork(&["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(3), Some(0)));
+
+    // A merge that deletes its source publishes the retired row on `main`
+    // after its commit on the target, so its claim is of both.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "forked", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], true, "{merged}");
+    assert_eq!(
+        (epoch_of("main"), epoch_of("peer"), epoch_of("forked")),
+        (Some(4), Some(1), None)
+    );
+
+    // Merging main into a named target still reports the source deletion
+    // failure separately. Only the target has a publication to claim.
+    let merged = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "merge", "main", "--into", "peer"])
+            .args(["--delete-branch", "--claim", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(merged["branch_deleted"], false, "{merged}");
+    assert_eq!(
+        merged["branch_delete_error_details"]["error"],
+        "cannot delete branch 'main'"
+    );
+    assert_eq!((epoch_of("main"), epoch_of("peer")), (Some(4), Some(2)));
+}
+
 /// `index build` builds the declared indexes a branch lacks (a type whose
 /// first rows land on the branch) and refreshes a BTREE whose coverage lags
 /// the branch's new rows, in one publication on that branch only. Full-text
@@ -1170,7 +1634,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     .unwrap();
     output_success(
         cli()
-            .args(["load", "--mode", "merge", "--branch", "feature", "--data"])
+            .args(["load", "--mode", "replace", "--branch", "feature", "--data"])
             .arg(&rows)
             .arg("--target")
             .arg(&graph),
@@ -1197,8 +1661,8 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     assert_eq!(
         built["indexes"],
         serde_json::json!([
-            {"type_key": "node:Person", "property": "__id", "kind": "btree", "action": "refreshed"},
-            {"type_key": "node:Tag", "property": "__id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "rank", "kind": "btree", "action": "built"},
             {"type_key": "node:Tag", "property": "slug", "kind": "full_text", "action": "built"},
         ])
@@ -1259,9 +1723,7 @@ fn maintenance_refuses_server_targets_before_network() {
     for command in [
         &["index", "build"][..],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
         &["cleanup"],
-        &["upgrade"],
     ] {
         let output = output_failure(
             cli()
@@ -1321,12 +1783,6 @@ fn optimize_timeout_bounds_a_stalled_submission() {
         "the deadline bounds the submission: {waited:?}"
     );
     assert!(stderr.contains("stopped waiting"), "{stderr}");
-}
-
-#[test]
-fn optimize_with_as_flag_errors() {
-    let output = output_failure(cli().args(["optimize", "--as", "act-op"]));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("optimize does not accept --as"));
 }
 
 #[test]
@@ -1392,7 +1848,6 @@ fn maintenance_positional_address_is_removed() {
         &["optimize"][..],
         &["index", "build"],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
     ] {
         let output = output_failure(cli().args(command).arg("https://graph.example.invalid"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
@@ -1429,22 +1884,14 @@ fn index_rebuild_json_noops_without_full_text_properties_issue_840() {
     assert_eq!(rebuilt["graph_commit_id"], Value::Null);
     assert_eq!(rebuilt["rebuilt_indexes"], serde_json::json!([]));
     assert_eq!(rebuilt["warnings"], serde_json::json!([]));
-    // The retired spelling still runs the same operation for one release and
-    // says so on stderr, leaving stdout the same JSON.
-    let alias = output_success(
+    let retired = output_failure(
         cli()
             .arg("rebuild-full-text-indexes")
             .arg("--target")
-            .arg(&graph)
-            .arg("--json"),
+            .arg(&graph),
     );
-    assert_eq!(parse_stdout_json(&alias), rebuilt);
-    let alias_stderr = String::from_utf8(alias.stderr).unwrap();
-    assert!(
-        alias_stderr.contains("`rebuild-full-text-indexes` is deprecated")
-            && alias_stderr.contains("omnigraph index rebuild --kind full-text"),
-        "{alias_stderr}"
-    );
+    assert_eq!(retired.status.code(), Some(64));
+    assert!(retired.stdout.is_empty());
     let human_output = output_success(
         cli()
             .args(["index", "rebuild", "--kind", "full-text", "--target"])
@@ -1993,7 +2440,7 @@ fn load_json_outputs_summary_for_main_branch() {
     assert_eq!(payload.get("base_branch"), Some(&Value::Null));
     assert_eq!(payload.get("actor_id"), Some(&Value::Null));
     assert_eq!(payload["actor_id"], payload["commit"]["actor_id"]);
-    let body: omnigraph_api_types::GraphBatchLoadOutput =
+    let body: omnigraph_api_types::LoadReportOutput =
         serde_json::from_value(payload.clone()).unwrap();
     assert_eq!(serde_json::to_value(&body).unwrap(), payload);
 
@@ -2012,7 +2459,7 @@ fn load_json_outputs_summary_for_main_branch() {
 }
 
 #[test]
-fn load_into_feature_branch_with_merge_mode_succeeds() {
+fn load_into_feature_branch_with_replace_mode_succeeds() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     init_graph(&graph);
@@ -2043,14 +2490,14 @@ fn load_into_feature_branch_with_merge_mode_succeeds() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );
     let stdout = stdout_string(&output);
 
     assert!(stdout.contains("branch feature"));
-    assert!(stdout.contains("with merge"));
+    assert!(stdout.contains("with replace"));
     assert!(stdout.contains("1 entities across 1 node types and 0 edge types"));
 }
 
@@ -2163,6 +2610,55 @@ fn read_named_and_default_targets_match_the_inline_target() {
     assert_eq!(via_default["rows"], baseline["rows"]);
 }
 
+// A graph made by the released writer exercises the complete on-disk layout.
+// Only its current encoding is in scope. See tests/fixtures/catalog-v20.
+#[test]
+fn released_catalog_v20_preserves_branch_exports_and_shared_history() {
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/catalog-v20");
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    copy_dir(&fixture.join("root"), &graph);
+    let read = |args: &[&str]| output_success(cli().args(args).arg("--target").arg(&graph));
+    let base = "hb1.01MA30THEB8WNQCBA2SEC4FWBX.1.01MA30THEB8WNQCBA2SEC4FWBX";
+    for (branch, tip) in [
+        (
+            "main",
+            "hb1.01MA30THEB8WNQCBA2SEC4FWBX.2.01MA30THHTX1GZS46TN631AJ6N",
+        ),
+        (
+            "draft",
+            "hb1.01MA30THGZDD0NXXQD23QQG1AP.2.01MA30THGZDD0NXXQD23QQG1AP",
+        ),
+    ] {
+        let export = read(&["export", "--branch", branch]);
+        assert_eq!(
+            stdout_string(&export),
+            fs::read_to_string(fixture.join(format!("{branch}.jsonl"))).unwrap()
+        );
+        let history = parse_stdout_json(&read(&["commit", "list", "--branch", branch, "--json"]));
+        let commits = history["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 3);
+        assert_eq!(commits[0]["graph_commit_id"], tip);
+        assert_eq!(commits[0]["parent_commit_id"], base);
+        assert_eq!(commits[1]["graph_commit_id"], base);
+    }
+    let shared = parse_stdout_json(&read(&[
+        "query",
+        "--snapshot",
+        base,
+        "-e",
+        "query notes() { match { $n: Note } return { $n.text } }",
+        "--json",
+    ]));
+    assert_eq!(shared["graph_commit_id"], base);
+    assert_eq!(shared["rows"], json!([{"n.text":"shared"}]));
+    assert!(
+        tree_bytes(&graph) == tree_bytes(&fixture.join("root")),
+        "reads changed the graph"
+    );
+}
+
 #[test]
 fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
     let temp = tempdir().unwrap();
@@ -2229,21 +2725,119 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
 
 #[test]
 fn policy_validate_accepts_cluster_bundle() {
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-
-    let output = output_success(
-        cli()
-            .arg("policy")
-            .arg("validate")
-            .arg("--target")
-            .arg(cluster.path())
-            .arg("--graph")
-            .arg("knowledge"),
-    );
+    let validate = |policy: &str| {
+        let cluster = converged_loaded_cluster("knowledge", Some(policy));
+        output_success(
+            cli()
+                .arg("policy")
+                .arg("validate")
+                .arg("--target")
+                .arg(cluster.path())
+                .arg("--graph")
+                .arg("knowledge"),
+        )
+    };
+    let output = validate(POLICY_YAML);
     let stdout = stdout_string(&output);
-
     assert!(stdout.contains("policy valid:"));
     assert!(stdout.contains("[2 actors]"));
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains("admins-promote") && warning.contains("any source"),
+        "{warning}"
+    );
+    let explicit = validate(&POLICY_YAML.replace(
+        "target_branch_scope: protected",
+        "branch_scope: any\n      target_branch_scope: protected",
+    ));
+    assert!(only_target_report(&explicit), "{explicit:?}");
+
+    // A scoped change rule also permits transfers into protected branches
+    // if those actions share the rule and omit the destination.
+    let mixed = validate(&POLICY_YAML.replace("[change]", "[change, branch_create, branch_merge]"));
+    let warning = String::from_utf8_lossy(&mixed.stderr);
+    for action in ["branch_create", "branch_merge"] {
+        assert!(
+            warning.lines().any(|s| s.contains("team-write")
+                && s.contains(action)
+                && s.contains("any destination")),
+            "{warning}"
+        );
+    }
+
+    // The same actor can merge into main and read it, but can no longer
+    // read the source. Validation still succeeds with the same stdout.
+    let policy = POLICY_YAML.replace("branch_scope: any", "branch_scope: protected");
+    let restricted = validate(&policy);
+    assert_eq!(restricted.stdout, output.stdout);
+    let warning = String::from_utf8_lossy(&restricted.stderr);
+    assert!(
+        warning.contains(r#"possible indirect read by "act-andrew" via branch_merge from unprotected to protected"#),
+        "{warning}"
+    );
+
+    assert!(warning.contains(r#"Rule "admins-promote" grants branch_merge to group "admins"."#));
+    assert!(warning.contains(r#"Rule "team-read" grants read to group "team"."#));
+    assert!(!warning.contains("team-write"));
+
+    let both = policy.replace("admins: [act-andrew]", "admins: [act-andrew, act-bruno]");
+    let output = validate(&both);
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        warning.matches("possible indirect read").count(),
+        2,
+        "{warning}"
+    );
+    assert!(warning.contains(r#"possible indirect read by "act-bruno" via branch_merge"#));
+
+    // The same bundle applied only to the catalogue has no possible transfers.
+    let catalogue = tempdir().unwrap();
+    fs::write(catalogue.path().join("policy.yaml"), policy).unwrap();
+    fs::write(
+        catalogue.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  catalogue:\n    file: ./policy.yaml\n    applies_to: [graph.og_catalog]\n",
+    )
+    .unwrap();
+    apply_cluster_fixture(catalogue.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(catalogue.path()),
+    );
+    assert!(stdout_string(&output).contains("policy valid: bundle 'catalogue'"));
+    assert!(only_target_report(&output), "{output:?}");
+
+    let management = tempdir().unwrap();
+    fs::write(
+        management.path().join("policy.yaml"),
+        r#"
+version: 1
+groups:
+  submitters: [alice, bob]
+  editors: [alice, chris]
+rules:
+  - id: ship
+    allow: {actors: {group: submitters}, actions: [deploy]}
+  - id: edit
+    allow: {actors: {group: editors}, actions: [policy_manage]}
+"#,
+    )
+    .unwrap();
+    fs::write(management.path().join("cluster.yaml"),
+        "version: 1\npolicies:\n  management:\n    file: ./policy.yaml\n    applies_to: [cluster]\n").unwrap();
+    apply_cluster_fixture(management.path());
+    let output = output_success(
+        cli()
+            .args(["policy", "validate", "--target"])
+            .arg(management.path()),
+    );
+    let warning = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        warning.contains(r#""alice" can edit graph policies"#),
+        "{warning}"
+    );
+    assert!(warning.contains("submitters") && warning.contains("editors"));
+    assert!(!warning.contains("bob") && !warning.contains("chris"));
 }
 
 #[test]
@@ -2503,6 +3097,192 @@ fn read_resolves_uri_from_default_store_scope() {
     assert_eq!(payload["row_count"], 1);
 }
 
+/// `--format arrow` writes the query's result as one Arrow IPC stream when
+/// stdout is a pipe or a file, with each column's declared type and nulls
+/// kept, and refuses a terminal before any work, writing nothing to it. A
+/// statement has no result batches and refuses too. All of these used to
+/// refuse alike.
+#[test]
+fn query_format_arrow_writes_a_query_s_batches_unless_stdout_is_a_terminal_issue_1428() {
+    const PEOPLE: &str =
+        "query people() { match { $p: Person } return { $p.name, $p.age } order { $p.name asc } }";
+    let graph = SystemGraph::loaded();
+    output_success(
+        cli()
+            .args(["mutate", "--target"])
+            .arg(graph.path())
+            .args(["-e", "query add() { insert Person { name: \"Eve\" } }"]),
+    );
+    let arrow_query = |source: &str| {
+        let mut command = cli_process();
+        command
+            .args(["query", "--target"])
+            .arg(graph.path())
+            .args(["-e", source, "--format", "arrow"])
+            .stdin(std::process::Stdio::null());
+        command
+    };
+
+    // A pipe.
+    let piped = arrow_query(PEOPLE).output().unwrap();
+    assert!(
+        piped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&piped.stderr)
+    );
+    assert_people_stream(&piped.stdout);
+
+    // A file.
+    let path = graph.path().with_extension("arrow");
+    let file = arrow_query(PEOPLE)
+        .stdout(fs::File::create(&path).unwrap())
+        .output()
+        .unwrap();
+    assert!(
+        file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&file.stderr)
+    );
+    assert_people_stream(&fs::read(&path).unwrap());
+
+    // A terminal.
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let (mut terminal, stdout) = open_terminal();
+        let refused = arrow_query(PEOPLE).stdout(stdout).output().unwrap();
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert_eq!(refused.status.code(), Some(1), "{stderr}");
+        assert!(
+            stderr.contains(
+                "`--format arrow` writes a binary Arrow IPC stream, and stdout is a terminal; \
+                 redirect stdout to a file or a pipe, for example `> result.arrow`\n\
+                 disposition: {\"effects\":\"none\",\"action\":\"fix\"}\n"
+            ),
+            "{stderr}"
+        );
+        // Every descriptor of the terminal's other end is closed now, so a
+        // read returns what the command wrote to it, then ends.
+        let mut written = Vec::new();
+        let mut buffer = [0_u8; 4096];
+        loop {
+            match terminal.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => written.extend_from_slice(&buffer[..count]),
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == Some(libc::EIO) =>
+                {
+                    break;
+                }
+                Err(error) => panic!("read the terminal: {error}"),
+            }
+        }
+        assert!(written.is_empty(), "wrote to the terminal: {written:?}");
+    }
+
+    // A statement's answer is rendered JSON with no batches.
+    let statement = arrow_query("branch list").output().unwrap();
+    let stderr = String::from_utf8_lossy(&statement.stderr);
+    assert_eq!(statement.status.code(), Some(1), "{stderr}");
+    assert!(statement.stdout.is_empty());
+    assert!(
+        stderr.contains(
+            "`--format arrow` writes a query's result batches, and `branch list` has none; \
+             use `--format json` or `--format jsonl`\n\
+             disposition: {\"effects\":\"none\",\"action\":\"fix\"}\n"
+        ),
+        "{stderr}"
+    );
+}
+
+/// The `people` result read back from an Arrow IPC stream: complete, with
+/// the declared column types and Eve's absent age a null.
+fn assert_people_stream(stream: &[u8]) {
+    use arrow_array::{Array, Int32Array, StringArray};
+    use arrow_schema::DataType;
+
+    assert!(
+        stream.ends_with(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]),
+        "the stream ends with its end-of-stream marker"
+    );
+    let reader =
+        arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(stream), None).unwrap();
+    let columns = reader
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| {
+            (
+                field.name().clone(),
+                field.data_type().clone(),
+                field.is_nullable(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        columns,
+        [
+            ("p.name".to_owned(), DataType::Utf8, false),
+            ("p.age".to_owned(), DataType::Int32, true),
+        ]
+    );
+    let mut rows = Vec::new();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let names = batch.column(0).as_any().downcast_ref::<StringArray>();
+        let ages = batch.column(1).as_any().downcast_ref::<Int32Array>();
+        let (names, ages) = (names.unwrap(), ages.unwrap());
+        for row in 0..batch.num_rows() {
+            rows.push((
+                names.value(row).to_owned(),
+                ages.is_valid(row).then(|| ages.value(row)),
+            ));
+        }
+    }
+    assert_eq!(
+        rows,
+        [
+            ("Alice".to_owned(), Some(30)),
+            ("Bob".to_owned(), Some(25)),
+            ("Charlie".to_owned(), Some(35)),
+            ("Diana".to_owned(), Some(28)),
+            ("Eve".to_owned(), None),
+        ]
+    );
+}
+
+/// A pseudo-terminal: its reading end, nonblocking, and the terminal a
+/// child takes as stdout.
+#[cfg(unix)]
+fn open_terminal() -> (fs::File, fs::File) {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // SAFETY: each call takes a descriptor this function owns, and
+    // `ptsname`'s buffer is copied before any other call can reuse it.
+    unsafe {
+        let master = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(master >= 0, "{}", std::io::Error::last_os_error());
+        let master = fs::File::from_raw_fd(master);
+        let fd = master.as_raw_fd();
+        assert_eq!(libc::grantpt(fd), 0, "{}", std::io::Error::last_os_error());
+        assert_eq!(libc::unlockpt(fd), 0, "{}", std::io::Error::last_os_error());
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+        let name = libc::ptsname(fd);
+        assert!(!name.is_null(), "{}", std::io::Error::last_os_error());
+        let name = std::ffi::CStr::from_ptr(name).to_str().unwrap().to_owned();
+        let terminal = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(name)
+            .unwrap();
+        (master, terminal)
+    }
+}
+
 #[test]
 fn read_csv_format_outputs_header_and_row_values() {
     let temp = tempdir().unwrap();
@@ -2527,6 +3307,99 @@ fn read_csv_format_outputs_header_and_row_values() {
 
     assert!(stdout.lines().next().unwrap().contains("p.name"));
     assert!(stdout.contains("Alice"));
+}
+
+/// `query --format csv` output loads back through `load csv` with the same
+/// values: a null stays null, the stored string "null" stays a string, and a
+/// null in a number column loads. The writer (`csv_cell`) and the reader
+/// (`utf8_without_empty`) spell null in two crates; this test keeps them in
+/// agreement. An empty string reads back as null, because `load csv` has no
+/// spelling for an empty string.
+#[test]
+fn csv_query_output_round_trips_through_load_csv() {
+    let temp = tempdir().unwrap();
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node X {\n    slug: String @key\n    s: String?\n    n: I32?\n}\n",
+    )
+    .unwrap();
+    let source = temp.path().join("source.omni");
+    let copy = temp.path().join("copy.omni");
+    for graph in [&source, &copy] {
+        output_success(cli().arg("init").arg("--schema").arg(&schema).arg(graph));
+    }
+    let rows = temp.path().join("rows.jsonl");
+    fs::write(
+        &rows,
+        concat!(
+            r#"{"type":"X","data":{"slug":"empty","s":"","n":1}}"#,
+            "\n",
+            r#"{"type":"X","data":{"slug":"nul","n":2}}"#,
+            "\n",
+            r#"{"type":"X","data":{"slug":"word","s":"null"}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    output_success(
+        cli()
+            .arg("load")
+            .arg("--data")
+            .arg(&rows)
+            .arg("--mode")
+            .arg("replace")
+            .arg("--target")
+            .arg(&source),
+    );
+
+    let read = "query q() { match { $x: X } \
+                return { $x.slug as slug, $x.s as s, $x.n as n } order { $x.slug } }";
+    let csv = stdout_string(&output_success(
+        cli()
+            .arg("query")
+            .arg("--target")
+            .arg(&source)
+            .arg("-e")
+            .arg(read)
+            .arg("--format")
+            .arg("csv"),
+    ));
+    let sources = temp.path().join("sources");
+    fs::create_dir(&sources).unwrap();
+    let csv_path = sources.join("x.csv");
+    fs::write(&csv_path, &csv).unwrap();
+    output_success(
+        cli()
+            .arg("mutate")
+            .arg("--target")
+            .arg(&copy)
+            .arg("--yes")
+            .arg("-e")
+            .arg(format!(
+                "load csv \"file://{}\" into node:X mode overwrite header",
+                csv_path.display()
+            )),
+    );
+
+    let loaded = parse_stdout_json(&output_success(
+        cli()
+            .arg("query")
+            .arg("--target")
+            .arg(&copy)
+            .arg("-e")
+            .arg(read)
+            .arg("--json"),
+    ));
+    assert_eq!(
+        loaded["rows"],
+        json!([
+            {"slug": "empty", "n": 1},
+            {"slug": "nul", "n": 2},
+            {"slug": "word", "s": "null"},
+        ]),
+        "csv written by query:\n{csv}"
+    );
 }
 
 /// RFC-007 PR 1: the format cascade's operator hop — `defaults.output` in
@@ -2934,6 +3807,68 @@ fn load_statement_answers_the_executed_plan_beside_the_change() {
         assert!(operator["wall_ns"].as_u64().unwrap() > 0, "{payload}");
         assert!(operator["elapsed_compute_ns"].is_u64(), "{payload}");
     }
+}
+
+/// A `load csv` whose source lies inside the graph's storage root is refused
+/// while the CLI installs the source's read permission, before the writable
+/// open and before the load starts. Nothing ran, so the failure reports no
+/// effects and asks for a fixed request, never a reconcile, and the graph does
+/// not move. `explain load csv` refuses the same source.
+#[test]
+fn load_statement_refused_before_its_first_effect_reports_no_effects() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let csv_path = graph.join("people.csv");
+    fs::write(&csv_path, "name,age\nzed,41\n").unwrap();
+    let statement = format!(
+        "load csv \"file://{}\" into node:Person mode append header",
+        csv_path.display()
+    );
+    let version_before = manifest_dataset_version(&graph);
+
+    let output = cli()
+        .arg("mutate")
+        .arg("--target")
+        .arg(&graph)
+        .arg("-e")
+        .arg(&statement)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refused = parse_stdout_json(&output);
+    let message = refused["error"].as_str().unwrap();
+    assert!(
+        message.contains("overlaps an Omnigraph storage root"),
+        "{refused}"
+    );
+    assert!(!message.contains("OmniGraph"), "{refused}");
+    assert_eq!(
+        refused["disposition"],
+        json!({"effects":"none","action":"fix"}),
+        "{refused}"
+    );
+
+    let output = cli()
+        .arg("query")
+        .arg("--target")
+        .arg(&graph)
+        .arg("-e")
+        .arg(format!("explain {statement}"))
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let refused = parse_stdout_json(&output);
+    assert!(
+        refused["error"]
+            .as_str()
+            .unwrap()
+            .contains("overlaps an Omnigraph storage root"),
+        "{refused}"
+    );
+    assert_eq!(manifest_dataset_version(&graph), version_before);
 }
 
 /// GitHub #365: the embedded transport must preserve the typed stale-head
@@ -3489,11 +4424,11 @@ fn an_embedded_load_reports_its_fork_from_the_engine() {
     assert_eq!(forked.status.code(), Some(2), "{forked:?}");
     let body = parse_stdout_json(&forked);
     // The fork published, and the engine marks the load's later error as
-    // following it without proving that the failing step wrote nothing, so
-    // the whole command's effects are unknown.
+    // following it. That error's type is a refusal of the rows, so the failing
+    // step wrote nothing: the fork alone stands, and the request needs fixing.
     assert_eq!(
         body["disposition"],
-        json!({"effects":"unknown","action":"reconcile"}),
+        json!({"effects":"partial","action":"fix"}),
         "{body}"
     );
     assert!(branches().contains("fresh"), "the fork published");
@@ -3522,7 +4457,7 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
         vec!["commit", "drop", "proposal", "--yes"],
         vec!["load", "--data", data, "--mode", "append"],
         vec![
-            "load", "--data", data, "--mode", "merge", "--branch", "review", "--from", "main",
+            "load", "--data", data, "--mode", "replace", "--branch", "review", "--from", "main",
         ],
         vec![
             "blob", "put", "node", "Document", "readme", "content", "--file", data,
@@ -3723,6 +4658,93 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
     }
 }
 
+/// A dry run of a merge is a read of both branches: when its answer is lost
+/// (a severed body here, a client deadline in the report), nothing can have
+/// changed, so it reports no effects and is not sent to reconcile a write. The
+/// same lost answer to a real merge stays unknown. A dry run travels on the
+/// merge route, so it is a read only when the reply confirms it: a reply that
+/// says the server did not run a dry run, or that a dry run wrote, leaves the
+/// effects unknown.
+#[test]
+fn a_dry_run_merge_whose_answer_is_lost_has_no_effects_issue_1447() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+    use serde_json::json;
+
+    let lost = || IntentReply {
+        status: 200,
+        headers: vec![("Content-Length".into(), "1024".into())],
+        body: b"{unfinished".to_vec(),
+    };
+    let cases = [
+        ("lost answer to a dry run", true, lost(), 1, "none"),
+        ("lost answer to a merge", false, lost(), 2, "unknown"),
+        (
+            "a dry run answered as a merge",
+            true,
+            IntentReply::json(
+                200,
+                json!({"source":"review", "target":"main", "outcome":"already_up_to_date",
+                    "actor_id":"alice", "dry_run":false, "commit":null}),
+            ),
+            2,
+            "unknown",
+        ),
+        (
+            "a dry run that reports a write",
+            true,
+            IntentReply::json(
+                200,
+                json!({"source":"review", "target":"main", "outcome":"fast_forward",
+                    "actor_id":"alice", "dry_run":true, "commit":null, "branch_deleted":true}),
+            ),
+            2,
+            "unknown",
+        ),
+    ];
+    for (case, dry_run, reply, exit, effects) in cases {
+        let server = IntentApiFixture::graph(vec![reply]);
+        let mut command = cli();
+        command
+            .args(["--target"])
+            .fixture_target(&server.origin)
+            .args([
+                "--graph",
+                "knowledge",
+                "branch",
+                "merge",
+                "review",
+                "--json",
+            ]);
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(exit), "{case}: {output:?}");
+        let actual = parse_stdout_json(&output);
+        assert_eq!(
+            actual["disposition"]["effects"], effects,
+            "{case}: {actual}"
+        );
+        if effects == "unknown" {
+            assert_eq!(
+                actual["disposition"]["action"], "reconcile",
+                "{case}: {actual}"
+            );
+        } else {
+            assert_ne!(
+                actual["disposition"]["action"], "reconcile",
+                "{case}: {actual}"
+            );
+        }
+        assert_eq!(
+            server.requests().len(),
+            2,
+            "{case}: one discovery and one merge request"
+        );
+        server.assert_complete();
+    }
+}
+
 #[test]
 fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
@@ -3862,13 +4884,8 @@ fn remote_human_and_invalid_json_errors_remain_diagnostics() {
             );
             assert_eq!(failure["http_status"], 403);
             assert_eq!(failure["disposition"]["effects"], "none");
-            // Only the resolved destination precedes it, on stderr.
-            assert!(
-                String::from_utf8_lossy(&output.stderr)
-                    .lines()
-                    .all(|line| line.starts_with("target ")),
-                "{output:?}"
-            );
+            // Only the resolved destination and the skill hint are on stderr.
+            assert!(only_target_report(&output), "{output:?}");
         } else {
             assert!(output.stdout.is_empty(), "{output:?}");
             assert!(
@@ -4041,6 +5058,7 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
                 "query_name": "q",
                 "target": {"branch": "main"},
                 "row_count": 1,
+                "columns": ["p.name"],
                 "rows": [{"p.name": "original-server"}]
             })
         };
@@ -4925,6 +5943,30 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
             .arg("--json"),
     );
     let output = parse_stdout_json(&output);
+    let error = output["error"].as_str().unwrap();
+    assert!(
+        error.contains(
+            "refusing destructive `load --mode overwrite` against non-local target \
+             s3://fake-bucket/g.omni without confirmation"
+        ),
+        "an admitted inline s3:// graph is refused by the consent gate, not the address rule: {error}"
+    );
+    assert_eq!(output["disposition"]["effects"], "none");
+    assert!(
+        bucket.requests().is_empty(),
+        "the consent refusal runs before any storage request"
+    );
+    let output = output_failure(
+        s3().arg("load")
+            .arg("--mode")
+            .arg("overwrite")
+            .arg("--data")
+            .arg(fixture("test.jsonl"))
+            .arg("--target")
+            .arg("az://fake-container/g.omni")
+            .arg("--json"),
+    );
+    let output = parse_stdout_json(&output);
     assert!(
         output["error"]
             .as_str()
@@ -4965,6 +6007,88 @@ fn overwrite_load_against_non_local_scope_refuses_without_yes() {
         "consent must precede storage access"
     );
     bucket.assert_complete();
+}
+
+// write:8 and E4. An older server can accept the same HTTP contract and
+// ignore an unknown check flag on a publishing route, even for overwrite.
+#[test]
+fn remote_load_check_never_posts_to_a_write_route() {
+    use crate::support::managed_http::{IntentApiFixture, IntentReply};
+
+    let check = |reply| {
+        let server = IntentApiFixture::graph(vec![reply]);
+        let output = output_failure(
+            cli()
+                .args(["load", "--mode", "overwrite", "--check", "--data"])
+                .arg(fixture("test.jsonl"))
+                .arg("--target")
+                .fixture_target(&server.origin)
+                .args(["--graph", "knowledge", "--json"]),
+        );
+        let requests = server.workflow_requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(
+            requests[0].path,
+            "/graphs/knowledge/load/ndjson/check?branch=main&mode=overwrite"
+        );
+        server.assert_complete();
+        parse_stdout_json(&output)
+    };
+
+    let refused = check(IntentReply::json(
+        404,
+        json!({
+            "error":"no route matches the request path", "code":"not_found",
+            "disposition":{"effects":"none","action":"fix"}
+        }),
+    ));
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(refused["http_status"], 404);
+    assert_eq!(refused["disposition"]["effects"], "none");
+
+    // Refuse to report a successful check when the reply indicates effects
+    // or describes a different load.
+    let checked = json!({
+        "branch":"main", "base_branch":null, "branch_created":false,
+        "mode":"overwrite", "nodes":[], "edges":[], "total_entities":0,
+        "embedding_generation":null, "status":"checked", "commit":null
+    });
+    for (field, value) in [
+        ("status", json!("published")),
+        ("status", json!("nothing_published")),
+        ("branch_created", json!(true)),
+        ("indexes_not_current", json!([])),
+        ("index_check_error", json!("load published")),
+        ("branch", json!("other")),
+        ("base_branch", json!("other")),
+        ("mode", json!("replace")),
+        (
+            "commit",
+            json!({
+                "graph_commit_id":"head-load", "graph_branch":"main",
+                "graph_manifest_version":7, "parent_commit_id":"before",
+                "merged_parent_commit_id":null, "actor_id":"principal:alice",
+                "created_at":12345, "published":true, "kind":"published", "root_commit_id":null
+            }),
+        ),
+    ] {
+        let mut report = checked.clone();
+        report[field] = value;
+        let refused = check(IntentReply::json(200, report));
+        assert!(
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("invalid load check response"),
+            "{field}: {refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects":"unknown", "action":"reconcile"}),
+            "{field}: {refused}"
+        );
+    }
 }
 
 #[test]
@@ -5056,11 +6180,22 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             "cleanup requires at least one of --keep or --older-than",
         ),
         (
+            vec!["--older-than", "307445734561825861m"],
+            false,
+            "invalid duration '307445734561825861m'",
+        ),
+        (
+            vec!["--older-than", "18446744073709551615s", "--confirm"],
+            false,
+            "earliest representable time",
+        ),
+        (
             vec!["--older-than", "invalid", "--confirm"],
             false,
             "invalid duration 'invalid'",
         ),
     ] {
+        let confirmed = flags.contains(&"--confirm");
         let output = cli()
             .arg("cleanup")
             .arg("--target")
@@ -5070,11 +6205,15 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .output()
             .unwrap();
         assert_eq!(output.status.success(), success, "{output:?}");
-        assert!(output.stdout.is_empty());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(message),
-            "{output:?}"
-        );
+        let diagnostic = if confirmed {
+            let refusal = parse_stdout_json(&output);
+            assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            assert!(output.stdout.is_empty());
+            String::from_utf8(output.stderr).unwrap()
+        };
+        assert!(diagnostic.contains(message), "{diagnostic}");
         assert_eq!(manifest_dataset_version(&graph), version_before);
         let after = parse_stdout_json(&output_success(
             cli()
@@ -5123,6 +6262,33 @@ fn cleanup_against_local_scope_executes_with_confirm() {
             .arg(&graph),
     ));
     assert!(human.contains("across 4 datasets"), "{human}");
+
+    // Each direct invocation has a fresh writer identity. An explicit claim
+    // belongs to the confirmed cleanup that takes it.
+    let cleanup = |flags: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["cleanup", "--keep", "1", "--target"])
+            .arg(&graph)
+            .args(flags);
+        command
+    };
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    let version = manifest_dataset_version(&graph);
+    output_success(&mut cleanup(&[]));
+    output_failure(&mut cleanup(&["--claim"]));
+    let stale = output_failure(&mut cleanup(&["--confirm", "--json"]));
+    assert_eq!(stale.status.code(), Some(1), "{stale:?}");
+    let refusal = parse_stdout_json(&stale);
+    assert_eq!(refusal["code"], "writer_fenced", "{refusal}");
+    assert_eq!(refusal["writer_fenced"], json!({"current": 1}));
+    assert_eq!(
+        refusal["disposition"],
+        json!({"effects": "none", "action": "refresh"})
+    );
+    assert_eq!(manifest_dataset_version(&graph), version);
+    output_success(&mut cleanup(&["--confirm", "--claim"]));
+    assert_eq!(manifest_dataset_version(&graph), version + 1);
 }
 
 #[test]
@@ -5255,7 +6421,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
         "graph_commit_id": "merge-a", "graph_manifest_version": 9,
         "graph_branch": null, "parent_commit_id": "target-before",
         "merged_parent_commit_id": "source-before", "actor_id": "alice",
-        "created_at": 1234567
+        "created_at": 1234567, "published": true, "kind": "published", "root_commit_id": null
     });
     let mut matrix = Vec::new();
     for statement in [false, true] {
@@ -5275,6 +6441,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
             ("parent_commit_id", Value::Null),
             ("merged_parent_commit_id", Value::Null),
             ("actor_id", json!("somebody-else")),
+            ("kind", json!("unpublished")),
         ] {
             let mut bad_commit = commit.clone();
             bad_commit[field] = value;
@@ -5317,13 +6484,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
                 "{body}: {output:?}"
             );
             if valid {
-                let mut shown = body.clone();
-                if let Some(commit) = shown.get_mut("commit").filter(|commit| commit.is_object()) {
-                    commit["published"] = json!(true);
-                    commit["kind"] = json!("published");
-                    commit["root_commit_id"] = json!(null);
-                }
-                assert_eq!(parse_stdout_json(&output), shown);
+                assert_eq!(parse_stdout_json(&output), body);
             } else {
                 assert!(
                     !stdout_string(&output).contains("graph_commit_id"),
@@ -5761,18 +6922,130 @@ fn commit_show_accepts_long_uri_flag() {
     assert!(!human.contains("manifest_branch:"));
 }
 
+/// A root that holds no graph (a typo, or a graph not yet initialized) is
+/// refused as not found before anything is written. A data write reports
+/// effects none and exits 1 like any refusal that did not start, not an
+/// unknown outcome to reconcile, and a read names it the same way. Nothing is
+/// created at the root.
 #[test]
-fn cli_fails_for_missing_graph() {
+fn cli_refuses_a_missing_graph_as_not_found_before_any_write() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
+    let data = fixture("test.jsonl");
+    let schema = fixture("test.pg");
 
     let output = output_failure(cli().arg("snapshot").arg("--target").arg(&graph));
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(
-        stderr.contains("_schema.pg")
-            || stderr.contains("No such file")
-            || stderr.contains("not found")
+    assert!(stderr.contains("no graph at"), "{stderr}");
+
+    let commands: [(&str, Vec<&std::ffi::OsStr>); 5] = [
+        (
+            "load",
+            vec![
+                "load".as_ref(),
+                "--mode".as_ref(),
+                "append".as_ref(),
+                "--data".as_ref(),
+                data.as_os_str(),
+            ],
+        ),
+        (
+            "mutate",
+            vec![
+                "mutate".as_ref(),
+                "-e".as_ref(),
+                "query q() { insert Person { name: \"a\" } }".as_ref(),
+            ],
+        ),
+        (
+            "branch create",
+            vec!["branch".as_ref(), "create".as_ref(), "feature".as_ref()],
+        ),
+        (
+            "schema apply",
+            vec![
+                "schema".as_ref(),
+                "apply".as_ref(),
+                "--schema".as_ref(),
+                schema.as_os_str(),
+            ],
+        ),
+        (
+            "query",
+            vec![
+                "query".as_ref(),
+                "-e".as_ref(),
+                "query q() { match { $p: Person } return { $p.name } }".as_ref(),
+            ],
+        ),
+    ];
+    for (command, args) in commands {
+        let output = cli()
+            .args(args)
+            .arg("--json")
+            .arg("--target")
+            .arg(&graph)
+            .output()
+            .unwrap();
+        let refused = parse_stdout_json(&output);
+        assert_eq!(refused["code"], "not_found", "{command}: {refused}");
+        assert!(
+            refused["error"].as_str().unwrap().contains("no graph at"),
+            "{command}: {refused}"
+        );
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects": "none", "action": "fix"}),
+            "{command}: {refused}"
+        );
+        assert_eq!(output.status.code(), Some(1), "{command}: {refused}");
+        assert!(!graph.exists(), "{command} created {}", graph.display());
+    }
+}
+
+/// Under `--base`, building read-through storage writes a new clone root's
+/// `__clone/created` marker before the engine opens the graph. When the base
+/// holds no graph, the open's not-found refusal covers the open alone: the
+/// marker stays, so the command does not report effects none. Once the root
+/// holds the marker, the same refusal writes nothing and reports effects none.
+#[test]
+fn cli_does_not_report_no_effects_after_writing_a_clone_marker() {
+    let temp = tempdir().unwrap();
+    let base = temp.path().join("base");
+    fs::create_dir(&base).unwrap();
+    let clone = temp.path().join("clone.omni");
+    let marker = clone.join("__clone").join("created");
+    let branch_create = || {
+        cli()
+            .args(["branch", "create", "feature", "--json", "--target"])
+            .arg(&clone)
+            .arg("--base")
+            .arg(&base)
+            .output()
+            .unwrap()
+    };
+
+    let output = branch_create();
+    let refused = parse_stdout_json(&output);
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(
+        refused["disposition"],
+        json!({"effects": "unknown", "action": "reconcile"}),
+        "{refused}"
     );
+    assert_eq!(output.status.code(), Some(2), "{refused}");
+    assert!(marker.exists(), "{}", marker.display());
+
+    let output = branch_create();
+    let refused = parse_stdout_json(&output);
+    assert_eq!(refused["code"], "not_found", "{refused}");
+    assert_eq!(
+        refused["disposition"],
+        json!({"effects": "none", "action": "fix"}),
+        "{refused}"
+    );
+    assert_eq!(output.status.code(), Some(1), "{refused}");
+    assert_eq!(fs::read_dir(&clone).unwrap().count(), 1);
 }
 
 #[test]
@@ -5949,18 +7222,15 @@ fn target_list_and_inspect_have_the_same_versioned_binding() {
     assert_eq!(shown["target"]["uri"], "file:///data/dev.omni");
     assert_eq!(&shown["target"], local);
     assert_eq!(shown["identity"]["status"], "unknown");
-    // Every inspection names its operator home by digest; only a server
-    // target has the binding digest a Studio link carries.
-    assert!(shown["home"].as_str().unwrap().starts_with("sha256:"));
-    assert!(shown.get("binding").is_none(), "{shown}");
     let server = parse_stdout_json(&output_success(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
             .args(["target", "inspect", "staging", "--json"]),
     ));
-    assert_eq!(&server["target"], &list["staging"]);
-    assert_eq!(server["home"], shown["home"]);
-    assert!(server["binding"].as_str().unwrap().starts_with("sha256:"));
+    assert_eq!(
+        server,
+        json!({"name": "staging", "target": list["staging"]})
+    );
     let missing = output_failure(
         cli()
             .env("OMNIGRAPH_HOME", home.path())
@@ -6084,46 +7354,48 @@ impl FakeOpeners {
     }
 }
 
-/// `studio` validates a server target offline and hands the platform one
-/// link, which names the target, the `--graph` given and the digests
-/// `target inspect --json` reports; it reads no credential. On other Unix
-/// desktops the link goes to the program Studio's registered desktop entry
-/// runs, never to `xdg-open`, so a browser on `PATH` cannot stand in for
-/// Studio. Without anything that opens Studio's links it prints the link and
-/// refuses with `studio_unavailable`. Direct and managed targets refuse
-/// before the platform is asked or any endpoint contacted.
+/// `studio` reads a server or managed target offline and hands the platform
+/// one link, which names the graph (`--graph`, else the target's
+/// `default_graph`) by its address: a server's endpoint, or a managed
+/// target's control plane, organization, cluster and incarnation. It reads no
+/// credential. On other Unix desktops the link goes to the program Studio's
+/// registered desktop entry runs, never to `xdg-open`, so a browser on `PATH`
+/// cannot stand in for Studio. Without anything that opens Studio's links it
+/// prints the link and refuses with `studio_unavailable`. A direct target,
+/// and a target with no graph to name, refuse before the platform is asked
+/// or any endpoint contacted.
 #[cfg(unix)]
 #[test]
-fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
+fn studio_opens_a_graph_of_a_server_or_managed_target_by_its_address() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     probe.set_nonblocking(true).unwrap();
     let endpoint = format!("https://{}", probe.local_addr().unwrap());
+    let encoded = |url: &str| url.replace(':', "%3A").replace('/', "%2F");
     let temp = tempdir().unwrap();
     let absent = temp.path().join("absent");
+    // The profile's and the server's CA files do not exist: the command sends
+    // no request, so it reads no transport.
+    let ca = absent.join("ca.pem");
+    let ca = ca.display();
     let document = format!(
-        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}}}\n\
+        "version: 1\nprofiles:\n  work: {{api: '{endpoint}', organization_id: org, auth: {{provider: omnigraph}}, \
+         transport: {{tls: {{ca: {{mode: append, file: '{ca}'}}}}}}}}\n\
          targets:\n  staging:\n    kind: server\n    endpoint: '{endpoint}/graph'\n    \
-         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n  \
+         auth: {{provider: token, source: {{env: OMNIGRAPH_STAGING_TOKEN}}}}\n    default_graph: knowledge\n    \
+         transport: {{tls: {{ca: {{mode: replace, file: '{ca}'}}}}}}\n  \
+         long:\n    kind: server\n    endpoint: 'https://graph.example/{long}'\n    auth: {{provider: anonymous}}\n    \
+         default_graph: notes\n  \
          local:\n    kind: server\n    endpoint: 'http://127.0.0.1:9'\n    auth: {{provider: anonymous}}\n  \
          scratch:\n    kind: direct\n    scope: graph\n    uri: 'file://{graph}'\n  \
          managed:\n    kind: managed\n    profile: work\n    cluster_id: c\n    cluster_incarnation: i\n    \
-         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n",
+         endpoint: '{endpoint}/data'\n    default_graph: knowledge\n  \
+         control:\n    kind: managed\n    profile: work\n    cluster_id: c2\n    cluster_incarnation: i2\n",
         graph = absent.join("graph.omni").display(),
+        long = "a".repeat(omnigraph_config::STUDIO_LINK_MAX),
     );
-    let homes: Vec<_> = (0..2)
-        .map(|_| {
-            let home = tempdir().unwrap();
-            fs::write(home.path().join("config.yaml"), &document).unwrap();
-            home
-        })
-        .collect();
-    let inspect = |home: &std::path::Path, name: &str| {
-        parse_stdout_json(&output_success(
-            cli()
-                .env("OMNIGRAPH_HOME", home)
-                .args(["target", "inspect", name, "--json"]),
-        ))
-    };
+    let home = tempdir().unwrap();
+    fs::write(home.path().join("config.yaml"), &document).unwrap();
+    let home = home.path();
     let opened = |openers: &FakeOpeners, link: &str| {
         let expected: Vec<Vec<String>> = if cfg!(target_os = "macos") {
             vec![vec![
@@ -6151,44 +7423,43 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     };
 
     let installed = FakeOpeners::new(StandInStudio::Installed);
-    let mut links = Vec::new();
-    for home in &homes {
-        let output =
-            output_success(&mut installed.studio(home.path(), &["--target", "staging", "--json"]));
-        let report = parse_stdout_json(&output);
-        let inspected = inspect(home.path(), "staging");
-        let (binding, home_digest) = (
-            inspected["binding"].as_str().unwrap(),
-            inspected["home"].as_str().unwrap(),
-        );
-        let link =
-            format!("omnigraph-studio://open?target=staging&binding={binding}&home={home_digest}");
+    let staging = format!(
+        "omnigraph-studio://graph?server={}&graph=knowledge",
+        encoded(&format!("{endpoint}/graph"))
+    );
+    let managed = format!(
+        "omnigraph-studio://graph?api={}&organization=org&cluster=c&incarnation=i&graph=notes",
+        encoded(&endpoint)
+    );
+    for (args, target, graph, link) in [
+        (
+            vec!["--target", "staging"],
+            "staging",
+            "knowledge",
+            &staging,
+        ),
+        (
+            vec!["--target", "managed", "--graph", "notes"],
+            "managed",
+            "notes",
+            &managed,
+        ),
+    ] {
+        let report = parse_stdout_json(&output_success(
+            &mut installed.studio(home, &[args.as_slice(), &["--json"]].concat()),
+        ));
         assert_eq!(
             report,
-            json!({"protocol": 1, "target": "staging", "binding": binding, "home": home_digest, "link": link})
+            json!({"protocol": 2, "target": target, "graph": graph, "link": link})
         );
-        opened(&installed, &link);
-        links.push((binding.to_owned(), home_digest.to_owned()));
+        opened(&installed, link);
     }
-    // The same target in another home: the same binding, another home.
-    assert_eq!(links[0].0, links[1].0);
-    assert_ne!(links[0].1, links[1].1);
-
-    // `--graph` rides in the link; an anonymous server opens too, with its
-    // own binding.
-    let home = homes[0].path();
-    let report = parse_stdout_json(&output_success(
-        &mut installed.studio(home, &["--target", "local", "--graph", "notes", "--json"]),
-    ));
-    let local = inspect(home, "local");
-    assert_ne!(local["binding"], links[0].0.as_str());
-    let link = format!(
-        "omnigraph-studio://open?target=local&binding={}&home={}&graph=notes",
-        local["binding"].as_str().unwrap(),
-        links[0].1
-    );
-    assert_eq!(report["link"], link.as_str());
-    opened(&installed, &link);
+    // Without --json the link is the only line on stdout.
+    let output =
+        output_success(&mut installed.studio(home, &["--target", "local", "--graph", "notes"]));
+    let link = "omnigraph-studio://graph?server=http%3A%2F%2F127.0.0.1%3A9&graph=notes";
+    assert_eq!(stdout_string(&output), format!("{link}\n"));
+    opened(&installed, link);
 
     // Without Studio the link is still printed, and nothing else is run. A
     // handler named without a desktop entry to run leaves the generic opener
@@ -6206,14 +7477,7 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
             refusal["install"],
             "https://github.com/ModernRelay/omnigraph-studio/releases"
         );
-        assert_eq!(
-            refusal["link"],
-            format!(
-                "omnigraph-studio://open?target=staging&binding={}&home={}",
-                links[0].0, links[0].1
-            )
-            .as_str()
-        );
+        assert_eq!(refusal["link"], staging.as_str());
         let calls = missing.take_calls(1);
         let asked = if cfg!(target_os = "macos") {
             "open"
@@ -6229,17 +7493,20 @@ fn studio_opens_a_server_target_whose_digests_target_inspect_reports() {
     }
 
     let inline = absent.join("inline.omni");
-    for target in ["scratch", "managed", inline.to_str().unwrap()] {
+    for (target, code) in [
+        // A link longer than Studio reads is refused before any opener runs.
+        ("long", "target_incompatible"),
+        ("scratch", "target_kind_unsupported"),
+        (inline.to_str().unwrap(), "target_kind_unsupported"),
+        ("local", "graph_required"),
+        ("control", "graph_required"),
+    ] {
         let output = installed
             .studio(home, &["--target", target, "--json"])
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2), "{target}: {output:?}");
-        assert_eq!(
-            parse_stdout_json(&output)["code"],
-            "target_kind_unsupported",
-            "{target}"
-        );
+        assert_eq!(parse_stdout_json(&output)["code"], code, "{target}");
         assert!(installed.take_calls(0).is_empty(), "{target}");
     }
     assert!(!absent.exists(), "a direct target's storage was touched");
@@ -6269,8 +7536,20 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
 
     // A cluster graph through a root target: its applied policy decides for
     // the declared actor.
-    let cluster = converged_loaded_cluster("knowledge", Some(POLICY_YAML));
-    let decide = |actor: Option<&str>, branch: &str| -> Value {
+    let policy = [
+        POLICY_YAML,
+        r#"
+  - id: team-transfers
+    allow:
+      actors: {group: team}
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+"#,
+    ]
+    .concat();
+    let cluster = converged_loaded_cluster("knowledge", Some(&policy));
+    let access = |actor: Option<&str>, branch: &str, target: Option<&str>| -> Value {
         let mut command = cli();
         command
             .arg("access")
@@ -6280,8 +7559,34 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
         if let Some(actor) = actor {
             command.args(["--as", actor]);
         }
+        if let Some(target) = target {
+            command.args(["--target-branch", target]);
+        }
         parse_stdout_json(&output_success(&mut command))
     };
+    // Contract E6. A rule constraining both ends grants only that pair
+    // of classes and never appears as graph-wide access.
+    for (source, target, allowed) in [
+        ("main", "review", true),
+        ("feature", "review", false),
+        ("main", "main", false),
+        ("review", "main", false),
+    ] {
+        let report = access(Some("act-bruno"), source, Some(target));
+        for action in ["branch_create", "branch_merge"] {
+            let action = action.to_string();
+            assert_eq!(
+                actions(&report, "actions").contains(&action),
+                allowed,
+                "{report}"
+            );
+            assert!(
+                !actions(&report, "graph_wide").contains(&action),
+                "{report}"
+            );
+        }
+    }
+    let decide = |actor: Option<&str>, branch: &str| access(actor, branch, None);
     let feature = decide(Some("act-bruno"), "feature");
     assert_eq!(feature["protocol"], 2, "{feature}");
     assert_eq!(feature["source"], "direct", "{feature}");
@@ -6323,7 +7628,7 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     // The same graph addressed by its store answers from the cluster's
     // applied ledger, exactly as the root target does, and an unapplied
     // `storage:` in the cluster's configuration moves neither answer.
-    let store = cluster.path().join("graphs").join("knowledge.omni");
+    let store = applied_graph_path(cluster.path(), "knowledge");
     let by_store = || {
         parse_stdout_json(&output_success(
             cli().arg("access").arg("--target").arg(&store).args([
@@ -6338,6 +7643,30 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let mut expected = main.clone();
     expected["target"] = json!(store.to_string_lossy());
     assert_eq!(by_store(), expected);
+    let by_uri = |uri: &str| {
+        let mut command = cli();
+        command.args([
+            "access",
+            "--target",
+            uri,
+            "--as",
+            "act-bruno",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        command
+    };
+    let file_uri = format!("file://{}", store.display());
+    let report = parse_stdout_json(&output_success(&mut by_uri(&file_uri)));
+    assert_eq!(report["graph_id"], main["graph_id"]);
+    assert_eq!(report["actions"], main["actions"]);
+    assert_eq!(report["graph_wide"], main["graph_wide"]);
+    let retired = store.with_file_name("knowledge.01K00000000000000000000024.omni");
+    fs::create_dir(&retired).unwrap();
+    let refusal = parse_stdout_json(&output_failure(&mut by_uri(retired.to_str().unwrap())));
+    assert_eq!(refusal["code"], "not_found", "{refusal}");
+    assert_eq!(refusal["disposition"]["effects"], "none", "{refusal}");
     let config = cluster.path().join("cluster.yaml");
     let applied = fs::read_to_string(&config).unwrap();
     let elsewhere = tempdir().unwrap();
@@ -6349,48 +7678,31 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     assert_eq!(by_store(), expected);
     assert_eq!(decide(Some("act-bruno"), "main"), main);
     fs::write(&config, applied).unwrap();
-    // Legacy recovery evidence quarantines the cluster's only graph, so the
-    // loader serves nothing; the graph is unavailable, not the cluster
-    // broken, through either address.
+    // A retired recovery record cannot safely identify the affected graph.
+    // Both direct addresses must refuse the entire cluster.
     let recoveries = cluster.path().join("__cluster").join("recoveries");
     fs::create_dir_all(&recoveries).unwrap();
-    fs::write(
-        recoveries.join("op-pending.json"),
-        json!({
-            "schema_version": 1,
-            "operation_id": "op-pending",
-            "started_at": "1970-01-01T00:00:00Z",
-            "kind": "schema_apply",
-            "graph_id": "knowledge",
-            "graph_uri": store.to_string_lossy(),
-            "desired_schema_digest": "pending",
-        })
-        .to_string(),
-    )
-    .unwrap();
+    let evidence = recoveries.join("op-pending.json");
+    fs::write(&evidence, b"opaque recovery evidence").unwrap();
     for target in [cluster.path().to_path_buf(), store.clone()] {
         let mut command = cli();
         command.arg("access").arg("--target").arg(&target);
         if target == cluster.path() {
             command.args(["--graph", "knowledge"]);
         }
-        let quarantined = output_failure(command.args(["--branch", "main", "--json"]));
-        // The code's own action and exit, as a server answers it.
-        assert_eq!(quarantined.status.code(), Some(75), "{quarantined:?}");
-        let refusal = parse_stdout_json(&quarantined);
-        assert_eq!(refusal["code"], "graph_unavailable", "{refusal}");
+        let failed = output_failure(command.args(["--branch", "main", "--json"]));
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        let refusal = parse_stdout_json(&failed);
+        assert!(refusal.get("code").is_none(), "{refusal}");
         assert_eq!(
             refusal["disposition"],
-            json!({"effects": "none", "action": "retry"}),
+            json!({"effects": "none", "action": "refresh"}),
             "{refusal}"
         );
-        assert!(
-            refusal["error"]
-                .as_str()
-                .unwrap()
-                .contains("awaits recovery"),
-            "{refusal}"
-        );
+        let message = refusal["error"].as_str().unwrap();
+        assert!(message.contains("not servable"), "{refusal}");
+        assert!(message.contains("original build"), "{refusal}");
+        assert_eq!(fs::read(&evidence).unwrap(), b"opaque recovery evidence");
     }
 
     // A store that holds no graph has no policy to report.
@@ -6549,6 +7861,235 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     assert_eq!(refusal["code"], "target_unknown", "{refusal}");
 }
 
+/// A graph policy where only `act-writer` may change `main`, `act-reader`
+/// may only read, and only `act-maintainer` may maintain and reclaim.
+const WRITER_READER_POLICY_YAML: &str = r#"
+version: 1
+groups:
+  writers: [act-writer]
+  maintainers: [act-maintainer]
+  everyone: [act-writer, act-reader]
+protected_branches: [main]
+rules:
+  - id: maintainers-maintain
+    allow:
+      actors: { group: maintainers }
+      actions: [maintain]
+      branch_scope: any
+  - id: maintainers-reclaim
+    allow:
+      actors: { group: maintainers }
+      actions: [reclaim]
+  - id: everyone-reads
+    allow:
+      actors: { group: everyone }
+      actions: [read]
+      branch_scope: any
+  - id: writers-change
+    allow:
+      actors: { group: writers }
+      actions: [change]
+      branch_scope: any
+"#;
+
+/// A direct write to a cluster graph is judged by the policy the cluster
+/// applied to it, as `access` reports and as a server would judge it: through
+/// the root target and through the graph's own store, for loads, mutations
+/// and maintenance. A refused write publishes nothing; an actor the policy
+/// admits writes, and the commit records it.
+#[test]
+fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
+    let cluster = converged_loaded_cluster("knowledge", Some(WRITER_READER_POLICY_YAML));
+    let root = cluster.path().to_path_buf();
+    let store = applied_graph_path(&root, "knowledge");
+    let temp = tempdir().unwrap();
+    let mutation = temp.path().join("insert.gq");
+    write_query_file(
+        &mutation,
+        r#"
+query insert_person($name: String, $age: I32) {
+    insert Person { name: $name, age: $age }
+}
+"#,
+    );
+    let with_actor = |command: &mut Command, actor: Option<&str>| {
+        if let Some(actor) = actor {
+            command.args(["--as", actor]);
+        }
+    };
+    let may_change_main = |actor: Option<&str>| -> bool {
+        let mut command = cli();
+        command.arg("access").arg("--target").arg(&root).args([
+            "--graph",
+            "knowledge",
+            "--branch",
+            "main",
+            "--json",
+        ]);
+        with_actor(&mut command, actor);
+        let report = parse_stdout_json(&output_success(&mut command));
+        report["actions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|action| action == "change")
+    };
+    // One command per address: the root with `--graph`, and the store.
+    let addressed = |command: &mut Command, by_store: bool| {
+        if by_store {
+            command.arg("--target").arg(&store);
+        } else {
+            command
+                .arg("--target")
+                .arg(&root)
+                .args(["--graph", "knowledge"]);
+        }
+    };
+    let mut row = 0;
+    let mut writes = |actor: Option<&str>, by_store: bool| -> Vec<std::process::Output> {
+        row += 1;
+        let data = temp.path().join(format!("row-{row}.jsonl"));
+        fs::write(
+            &data,
+            format!("{{\"type\": \"Person\", \"data\": {{\"name\": \"p{row}\", \"age\": 1}}}}\n"),
+        )
+        .unwrap();
+        let mut load = cli();
+        load.arg("load");
+        addressed(&mut load, by_store);
+        load.arg("--data")
+            .arg(&data)
+            .args(["--mode", "append", "--json"]);
+        with_actor(&mut load, actor);
+        let mut mutate = cli();
+        mutate.arg("mutate");
+        addressed(&mut mutate, by_store);
+        mutate
+            .arg("--query")
+            .arg(&mutation)
+            .arg("--params")
+            .arg(format!(r#"{{"name":"m{row}","age":2}}"#))
+            .arg("--json");
+        with_actor(&mut mutate, actor);
+        [load, mutate]
+            .into_iter()
+            .map(|mut command| {
+                let output = command.output().unwrap();
+                // A direct write keeps its cluster admission; release it so
+                // the next command is admitted.
+                unlock_cluster_fixture(&root);
+                output
+            })
+            .collect()
+    };
+
+    for actor in [Some("act-outsider"), Some("act-reader"), None] {
+        assert!(!may_change_main(actor), "{actor:?}");
+        for by_store in [false, true] {
+            let before = manifest_dataset_version(&store);
+            for output in writes(actor, by_store) {
+                assert!(!output.status.success(), "{actor:?}: {output:?}");
+                let refusal = parse_stdout_json(&output);
+                assert_eq!(refusal["code"], "forbidden", "{actor:?}: {refusal}");
+                assert_eq!(
+                    refusal["disposition"]["effects"], "none",
+                    "{actor:?}: {refusal}"
+                );
+                let message = refusal["error"].as_str().unwrap();
+                assert!(message.contains("'change'"), "{message}");
+                if actor.is_none() {
+                    assert!(message.contains("names no actor"), "{message}");
+                }
+            }
+            assert_eq!(manifest_dataset_version(&store), before, "{actor:?}");
+        }
+    }
+
+    // `--base` over the graph's store is refused before the read-through
+    // adapter writes its clone marker: the graph is not a clone root, and a
+    // refused write must leave it openable without the base.
+    let base = temp.path().join("base.omni");
+    init_graph(&base);
+    let before = manifest_dataset_version(&store);
+    let mut load = cli();
+    load.arg("load").arg("--target").arg(&store);
+    load.arg("--base")
+        .arg(&base)
+        .arg("--data")
+        .arg(temp.path().join("row-1.jsonl"))
+        .args(["--mode", "append", "--as", "act-outsider", "--json"]);
+    let refused = load.output().unwrap();
+    unlock_cluster_fixture(&root);
+    assert!(!refused.status.success(), "{refused:?}");
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(said.contains("not a clone root"), "{said}");
+    assert!(!store.join("__clone").exists());
+    assert_eq!(manifest_dataset_version(&store), before);
+    output_success(
+        cli()
+            .args(["schema", "show", "--target"])
+            .arg(&store)
+            .arg("--json"),
+    );
+
+    assert!(may_change_main(Some("act-writer")));
+    for by_store in [false, true] {
+        let before = manifest_dataset_version(&store);
+        for output in writes(Some("act-writer"), by_store) {
+            assert!(output.status.success(), "{output:?}");
+            let report = parse_stdout_json(&output);
+            assert_eq!(report["commit"]["actor_id"], "act-writer", "{report}");
+        }
+        assert_eq!(manifest_dataset_version(&store), before + 2);
+    }
+
+    // Maintenance takes the same handle and names its actor with `--as`:
+    // changing data grants neither `maintain` nor `reclaim`.
+    let maintenance: [(&[&str], &str); 3] = [
+        (&["index", "build", "--branch", "main"], "'maintain'"),
+        (&["optimize"], "'maintain'"),
+        (
+            &["cleanup", "--keep", "100", "--confirm", "--yes"],
+            "'reclaim'",
+        ),
+    ];
+    let maintain = |args: &[&str], actor: &str| {
+        let mut command = cli();
+        command.args(args);
+        addressed(&mut command, false);
+        command.args(["--as", actor, "--json"]);
+        let output = command.output().unwrap();
+        unlock_cluster_fixture(&root);
+        output
+    };
+    for (args, action) in maintenance {
+        let before = manifest_dataset_version(&store);
+        let refused = maintain(args, "act-writer");
+        assert!(!refused.status.success(), "{args:?}: {refused:?}");
+        let message = if args[0] == "cleanup" {
+            let refusal = parse_stdout_json(&refused);
+            assert_eq!(refused.status.code(), Some(1), "{refusal}");
+            assert_eq!(refusal["code"], "forbidden", "{refusal}");
+            assert_eq!(
+                refusal["disposition"],
+                json!({"effects": "none", "action": "refresh"}),
+                "{refusal}"
+            );
+            refusal["error"].as_str().unwrap().to_owned()
+        } else {
+            String::from_utf8(refused.stderr).unwrap()
+        };
+        assert!(message.contains(action), "{args:?}: {message}");
+        assert_eq!(manifest_dataset_version(&store), before, "{args:?}");
+        let admitted = maintain(args, "act-maintainer");
+        assert!(admitted.status.success(), "{args:?}: {admitted:?}");
+    }
+}
+
 #[test]
 fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
@@ -6592,7 +8133,7 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
             .headers
             .get("omnigraph-http-api")
             .map(String::as_str),
-        Some("0.14")
+        Some(omnigraph_api_types::HTTP_API_CONTRACT)
     );
     assert!(!stdout_string(&output).contains(&tokens[0]));
     api.assert_complete();
@@ -6652,7 +8193,7 @@ fn changes_baseline_succeeds_and_prints_the_paired_cursor() {
             .arg("--data")
             .arg(&data)
             .arg("--mode")
-            .arg("merge")
+            .arg("replace")
             .arg("--target")
             .arg(&graph),
     );
@@ -6945,6 +8486,7 @@ fn remote_catalogue_reads_preserve_optional_targets() {
                         "query_name": "engine",
                         "target": {"branch": null, "snapshot": null},
                         "row_count": 1,
+                        "columns": ["e.version"],
                         "rows": [{"e.version": "catalogue-reply"}]
                     })
                 };
@@ -7022,4 +8564,134 @@ fn remote_catalogue_reads_preserve_optional_targets() {
             }
         }
     }
+}
+
+/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
+/// this binary: `index status` reports the indexes `incompatible` (reason and
+/// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
+/// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
+/// certificate's recorded size still matches).
+// contract: E7, maintain:4
+#[test]
+fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    let schema = temp.path().join("schema.pg");
+    fs::write(
+        &schema,
+        "node Doc { slug: String @key body: String @index }\n",
+    )
+    .unwrap();
+    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
+    let data = temp.path().join("docs.jsonl");
+    write_jsonl(
+        &data,
+        r#"{"type":"Doc","data":{"slug":"a","body":"hello world"}}"#,
+    );
+    output_success(
+        cli()
+            .args(["load", "--mode", "overwrite", "--data"])
+            .arg(&data)
+            .arg("--target")
+            .arg(&graph),
+    );
+    output_success(cli().args(["index", "build", "--target"]).arg(&graph));
+    let query = temp.path().join("search.gq");
+    fs::write(
+        &query,
+        "query q() { match { $d: Doc search($d.body, \"hello\") } return { $d.slug } }\n",
+    )
+    .unwrap();
+    let search = || {
+        let mut command = cli();
+        command
+            .args(["query", "--query"])
+            .arg(&query)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    let status = |args: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["index", "status"])
+            .args(args)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    output_success(&mut search());
+
+    let current = fs::read_to_string(
+        walk_files(&graph)
+            .into_iter()
+            .find(|path| {
+                path.file_name()
+                    .is_some_and(|n| n == "omnigraph_fts_compat.json")
+            })
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(
+        current.contains(omnigraph::FTS_ANALYZER_GENERATION),
+        "{current}"
+    );
+    let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
+    assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
+    let mut stamped = 0;
+    for path in walk_files(&graph) {
+        if path
+            .file_name()
+            .is_some_and(|n| n == "omnigraph_fts_compat.json")
+        {
+            let text = fs::read_to_string(&path).unwrap();
+            fs::write(
+                &path,
+                text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
+            )
+            .unwrap();
+            stamped += 1;
+        }
+    }
+    assert!(stamped >= 2);
+
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    let mut incompatible: Vec<_> = report["indexes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|index| index["state"] == "incompatible")
+        .collect();
+    incompatible.sort_by_key(|index| index["property"].as_str().unwrap().to_string());
+    assert_eq!(incompatible.len(), 2, "{report}");
+    for index in &incompatible {
+        assert_eq!(
+            index["reason"], "full_text_index_rebuild_required",
+            "{report}"
+        );
+        assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
+    }
+    let refused = output_failure(&mut search());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&refused.stdout),
+        String::from_utf8_lossy(&refused.stderr)
+    );
+    assert!(text.contains("full-text"), "{text}");
+
+    output_success(
+        cli()
+            .args(["index", "rebuild", "--kind", "full-text", "--target"])
+            .arg(&graph),
+    );
+    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
+    assert!(
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|index| index["state"] == "current"),
+        "{report}"
+    );
+    output_success(&mut search());
 }

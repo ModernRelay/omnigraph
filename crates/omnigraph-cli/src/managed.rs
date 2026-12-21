@@ -1,4 +1,4 @@
-//! Managed control routing (RFC 0052) and offline data credentials (RFC 0053).
+//! Managed control routing (ADR 0052) and offline data credentials (ADR 0053).
 //! One resolved target supplies all managed authority for an invocation.
 
 use crate::cli::{Cli, ClusterCommand, ClusterMembersCommand, ClusterRunArgs, Command};
@@ -6,7 +6,6 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
@@ -19,15 +18,7 @@ mod deployment;
 mod lifecycle;
 mod members;
 mod organization;
-pub(crate) use auth::VerifiedIdentity;
-
-pub(crate) fn import_custody(
-    source: &Path,
-    home: &Path,
-    binding: &Binding,
-) -> color_eyre::Result<()> {
-    lifecycle::pending::import(source, home, binding)
-}
+pub(crate) use auth::{OrganizationChoice, ProfileRegistration, VerifiedIdentity};
 
 /// Managed transports must not render an endpoint's reflected credential.
 pub(crate) fn scrub_response_error(text: String, secret: &str) -> String {
@@ -48,14 +39,31 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 type Result<T> = std::result::Result<T, Failure>;
 
 #[derive(Debug)]
-struct Failure {
+pub(crate) struct Failure {
     body: Value,
     exit: i32,
     /// Trusted transport evidence, kept separate from an endpoint's error body.
     response_status: Option<StatusCode>,
 }
 
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.body.fmt(f)
+    }
+}
+
+impl std::error::Error for Failure {}
+
 impl Failure {
+    pub(crate) fn emit(
+        self,
+        json: bool,
+        stdout: &mut dyn Write,
+        stderr: &mut dyn Write,
+    ) -> color_eyre::Result<i32> {
+        Output::from_result(Err(self), json, 0).emit(stdout, stderr)
+    }
+
     fn new(kind: &str, detail: &str, exit: i32) -> Self {
         Self {
             body: json!({"type":kind,"title":kind.replace('_', " "),"detail":detail}),
@@ -409,26 +417,6 @@ pub(crate) async fn credential_lock() -> color_eyre::Result<auth::LockGuard> {
         .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
 }
 
-pub(crate) async fn register_login(
-    api: String,
-    organization: Option<&str>,
-    stderr: &mut dyn Write,
-) -> color_eyre::Result<Value> {
-    auth::login(api, organization, stderr)
-        .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
-}
-
-pub(crate) async fn discard_registration(
-    api: String,
-    organization: &str,
-) -> color_eyre::Result<()> {
-    auth::logout(api, Some(organization))
-        .await
-        .map(|_| ())
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
-}
-
 pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<String> {
     if binding.cluster.is_some() {
         let client = data::resource(binding, None).await?;
@@ -473,7 +461,7 @@ pub(crate) async fn register_target(
     cluster: &str,
 ) -> color_eyre::Result<crate::operator_schema::Target> {
     let result = async {
-        identifier(cluster)?;
+        cluster_identifier(cluster)?;
         let api = binding.client().await?;
         let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
         target_from_listing(binding, profile, cluster, &body)
@@ -488,7 +476,7 @@ fn target_from_listing(
     cluster: &str,
     body: &Value,
 ) -> Result<crate::operator_schema::Target> {
-    identifier(cluster)?;
+    cluster_identifier(cluster)?;
     let rows = body["data"]["clusters"]
         .as_array()
         .ok_or_else(Failure::protocol)?;
@@ -505,7 +493,7 @@ fn target_from_listing(
         return Err(Failure::protocol());
     }
     let incarnation = row["incarnation"].as_str().ok_or_else(Failure::protocol)?;
-    identifier(incarnation)?;
+    cluster_identifier(incarnation)?;
     if let Some(existing) = &binding.cluster {
         if existing.cluster_id != cluster || existing.cluster_incarnation != incarnation {
             return Err(Failure::refused(
@@ -587,10 +575,28 @@ fn identifier(value: &str) -> Result<()> {
 }
 
 fn organization_id(value: &str) -> Result<()> {
-    if !crate::helpers::valid_managed_identifier(value, 128) {
+    if !omnigraph_config::is_managed_id(value) {
         return Err(Failure::refused(
             "organization_invalid",
-            "organization IDs contain 1–128 ASCII letters, digits, underscores, or hyphens",
+            &format!(
+                "organization IDs contain 1–{} ASCII letters, digits, underscores, or hyphens",
+                omnigraph_config::MANAGED_ID_MAX_LEN
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// A cluster's or incarnation's id, by the rule the operator file holds it to.
+fn cluster_identifier(value: &str) -> Result<()> {
+    if !omnigraph_config::is_managed_id(value) {
+        return Err(Failure::refused(
+            "identifier_invalid",
+            &format!(
+                "cluster and incarnation ids contain 1–{} ASCII letters, digits, hyphens, or \
+                 underscores",
+                omnigraph_config::MANAGED_ID_MAX_LEN
+            ),
         ));
     }
     Ok(())
@@ -642,11 +648,27 @@ struct Response {
     retry_after: Vec<reqwest::header::HeaderValue>,
 }
 
+impl Response {
+    fn into_result(self) -> Result<Value> {
+        if self.status.is_success() {
+            Ok(self.body)
+        } else {
+            Err(Failure {
+                body: self.body,
+                response_status: Some(self.status),
+                exit: if self.status.is_client_error() { 2 } else { 1 },
+            })
+        }
+    }
+}
+
 struct ResponseLimits {
     timeout: Duration,
     max_body: usize,
-    preserve_contents: bool,
-    auth_verification_status: bool,
+    /// The one `data` field a successful response keeps verbatim, exempt from
+    /// credential scrubbing: exact source files, or a secret disclosed once.
+    preserved: Option<&'static str>,
+    observe_status: bool,
 }
 
 impl Api {
@@ -777,8 +799,25 @@ impl Api {
             ResponseLimits {
                 timeout,
                 max_body: MAX_BODY,
-                preserve_contents: false,
-                auth_verification_status: false,
+                preserved: None,
+                observe_status: false,
+            },
+        )
+        .await
+    }
+
+    async fn operation_status(&self, id: &str) -> Result<Response> {
+        identifier(id)?;
+        self.raw_bounded(
+            Method::GET,
+            &format!("/v1/operations/{id}"),
+            None,
+            None,
+            ResponseLimits {
+                timeout: REQUEST_TIMEOUT,
+                max_body: MAX_BODY,
+                preserved: None,
+                observe_status: true,
             },
         )
         .await
@@ -795,12 +834,20 @@ impl Api {
         let ResponseLimits {
             timeout,
             max_body,
-            preserve_contents,
-            auth_verification_status,
+            preserved,
+            observe_status,
         } = limits;
-        if auth_verification_status && (method != Method::GET || path != "/v1/auth/session") {
+        let session_check = path == "/v1/auth/session";
+        if observe_status
+            && (method != Method::GET
+                || !(session_check
+                    || path
+                        .strip_prefix("/v1/operations/")
+                        .is_some_and(|id| identifier(id).is_ok())))
+        {
             return Err(Failure::protocol());
         }
+        let read_only = method == Method::GET;
         let url = self.url(path)?;
         let mut request = self.client.request(method, url).timeout(timeout);
         if let Some(key) = key {
@@ -827,10 +874,18 @@ impl Api {
             request = request.header(reqwest::header::AUTHORIZATION, value);
         }
         let transport = || {
+            if observe_status && session_check {
+                return auth::verification_unavailable();
+            }
+            let hint = if read_only {
+                ""
+            } else {
+                "; a submitted operation may still exist; retain the original request and inspect its exact ID"
+            };
             Failure::new(
                 "transport_failed",
                 &format!(
-                    "managed API request failed or exceeded its {}-second deadline; a submitted operation may still exist; retain the original request and inspect its exact ID",
+                    "managed API request failed or exceeded its {}-second deadline{hint}",
                     timeout.as_secs()
                 ),
                 1,
@@ -844,18 +899,26 @@ impl Api {
             .iter()
             .cloned()
             .collect();
-        // This read-only verification path may see a proxy's HTML error or a
-        // disconnected body. Retry authority is its status/header, never that body.
-        // Ordinary requests retain their exact response validation and no retries.
-        if auth_verification_status && matches!(status.as_u16(), 408 | 429 | 500..=599) {
+        // A gateway can return HTML or close the body. These read-only observers
+        // can pace another GET from the HTTP status and Retry-After alone.
+        let unavailable = if observe_status
+            && session_check
+            && matches!(status.as_u16(), 408 | 429 | 500..=599)
+        {
+            Some(auth::verification_unavailable())
+        } else if observe_status && !session_check && lifecycle::transient_status(status) {
+            Some(Failure::new(
+                "operation_status_unavailable",
+                "the operation status is temporarily unavailable",
+                1,
+            ))
+        } else {
+            None
+        };
+        if let Some(failure) = unavailable {
             return Ok(Response {
                 status,
-                body: Failure::new(
-                    "identity_verification_unavailable",
-                    "the session verification service is temporarily unavailable",
-                    1,
-                )
-                .body,
+                body: failure.body,
                 retry_after,
             });
         }
@@ -880,7 +943,13 @@ impl Api {
             ));
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(|_| transport())? {
+        while let Some(chunk) = response.chunk().await.map_err(|_| {
+            let mut failure = transport();
+            if observe_status {
+                failure.response_status = Some(status);
+            }
+            failure
+        })? {
             if chunk.len() > max_body.saturating_sub(bytes.len()) {
                 return Err(Failure::new(
                     "api_response_too_large",
@@ -895,18 +964,18 @@ impl Api {
         }
         let mut body: Value = serde_json::from_slice(&bytes).map_err(|_| Failure::protocol())?;
         if let Some(token) = &token {
-            // Source export is byte-exact, but reflected credentials in its
+            // A preserved field is byte-exact, but reflected credentials in the
             // remaining metadata and in every error must still be redacted.
-            let files = (status.is_success() && preserve_contents)
-                .then(|| {
-                    body.get_mut("data")
-                        .and_then(Value::as_object_mut)?
-                        .remove("files")
-                })
-                .flatten();
+            let kept = preserved.filter(|_| status.is_success()).and_then(|field| {
+                let value = body
+                    .get_mut("data")
+                    .and_then(Value::as_object_mut)?
+                    .remove(field)?;
+                Some((field, value))
+            });
             auth::scrub_value(&mut body, token);
-            if let Some(files) = files {
-                body["data"]["files"] = files;
+            if let Some((field, value)) = kept {
+                body["data"][field] = value;
             }
         }
         let validate = || -> Result<()> {
@@ -964,22 +1033,9 @@ impl Api {
         key: Option<&str>,
         timeout: Duration,
     ) -> Result<Value> {
-        let response = self
-            .raw_with_timeout(method, path, body, key, timeout)
-            .await?;
-        if response.status.is_success() {
-            Ok(response.body)
-        } else {
-            Err(Failure {
-                body: response.body,
-                response_status: Some(response.status),
-                exit: if response.status.is_client_error() {
-                    2
-                } else {
-                    1
-                },
-            })
-        }
+        self.raw_with_timeout(method, path, body, key, timeout)
+            .await?
+            .into_result()
     }
 }
 
@@ -1055,11 +1111,28 @@ async fn cluster_command(
     deployment::dispatch(&api, context, command, stderr).await
 }
 
+/// Refuse, before anything writes, a client secret destination that another
+/// output of this invocation would replace. Returns the refusal and whether
+/// it should render as JSON.
+pub(crate) fn output_collision(
+    cli: &Cli,
+    input: &crate::operator::InvocationConfig,
+) -> Option<(Failure, bool)> {
+    match &cli.command {
+        Command::Organization { args, command } => {
+            organization::output_collision(command, input, cli.stats.as_deref())
+                .map(|failure| (failure, args.json))
+        }
+        _ => None,
+    }
+}
+
 /// Only a resolved managed target enters this dispatcher; project folders never route.
 pub(crate) async fn dispatch(
     cli: &Cli,
     binding: &Binding,
     input: &crate::operator::InvocationConfig,
+    prompt: &mut crate::input::Input<'_>,
     stderr: &mut dyn Write,
 ) -> Option<Output> {
     match &cli.command {
@@ -1067,7 +1140,21 @@ pub(crate) async fn dispatch(
             if let Err(error) = reject_scope(cli).and_then(|()| binding.account()) {
                 return Some(Output::from_result(Err(error), args.json, 2));
             }
-            Some(organization::dispatch(input, binding, args, command, stderr).await)
+            Some(
+                organization::dispatch(
+                    organization::Invocation {
+                        input,
+                        binding,
+                        profile: cli.profile.as_deref(),
+                        yes: cli.yes,
+                        prompt,
+                    },
+                    args,
+                    command,
+                    stderr,
+                )
+                .await,
+            )
         }
         Command::Login {
             json,

@@ -126,9 +126,9 @@ impl Drop for NativeBlockingGate {
     }
 }
 
-/// Negative qualification guard: cancelling the future and dropping its writer
-/// is not an I/O-settlement receipt. Lance 13's queued native persist still
-/// publishes the final file. See the server runtime RFC's full-B gate.
+/// A queued native write can publish the final file even after cancellation
+/// drops the writer. The engine needs separate evidence that native I/O
+/// has finished (ADR "Engine settlement and resource bounds").
 #[test]
 fn dropped_local_writer_can_persist_after_its_owner_returns() {
     use lance_io::object_store::ObjectStore;
@@ -642,13 +642,12 @@ async fn file_object_store_provider_preserves_canonical_uri_and_physical_content
     assert!(dataset_path.join("_versions").is_dir());
 }
 
-/// Even the public alternate provider retains an unwrapped native cleanup
-/// worker: a returned/dropped caller is not a whole-store settlement receipt.
+/// Native directory cleanup can continue after the caller drops its future
+/// only for a store that maps object paths directly onto the filesystem.
 #[cfg(unix)]
 #[test]
-fn file_object_store_empty_directory_cleanup_outlives_its_caller() {
+fn native_empty_directory_cleanup_requires_a_direct_local_mapping() {
     use lance_io::object_store::ObjectStore;
-
     let runtime = NativeIoProbeRuntime::new();
     let directory = tempfile::tempdir().unwrap();
     let indices = directory.path().join("_indices");
@@ -657,35 +656,44 @@ fn file_object_store_empty_directory_cleanup_outlives_its_caller() {
     let uri = url::Url::from_file_path(&indices).unwrap().to_string();
 
     runtime.block_on(async {
-        let (store, path) = ObjectStore::from_uri_and_params(
-            file_object_store_registry(),
-            &uri,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
-        assert_eq!(store.scheme(), "file-object-store");
-        assert_eq!(store.store_prefix, "file");
-        assert!(!store.has_direct_local_paths());
-        let gate = NativeBlockingGate::occupy_only_worker();
-        {
-            let mut cleanup =
-                Box::pin(store.remove_empty_dirs(path, HashSet::new(), HashSet::new(), None));
-            assert!(futures::poll!(&mut cleanup).is_pending());
+        for (registry, direct) in [
+            (file_object_store_registry(), false),
+            (Arc::new(ObjectStoreRegistry::default()), true),
+        ] {
+            let (store, path) =
+                ObjectStore::from_uri_and_params(registry, &uri, &Default::default())
+                    .await
+                    .unwrap();
+            assert_eq!(store.has_direct_local_paths(), direct);
+            let gate = NativeBlockingGate::occupy_only_worker();
+            {
+                let verified = HashSet::from([path.clone().join("unreferenced-index")]);
+                let mut cleanup =
+                    Box::pin(store.remove_empty_dirs(path, HashSet::new(), verified, None));
+                let result = futures::poll!(&mut cleanup);
+                if direct {
+                    assert!(result.is_pending());
+                } else {
+                    assert!(matches!(result, std::task::Poll::Ready(Ok(()))));
+                }
+            }
+            drop(store);
+            assert!(candidate.is_dir());
+            drop(gate);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                tokio::task::spawn_blocking(|| ()),
+            )
+            .await
+            .expect("queued native directory cleanup must settle")
+            .unwrap();
+            assert_eq!(
+                candidate.is_dir(),
+                !direct,
+                "direct local mapping: {direct}"
+            );
+            assert!(indices.is_dir(), "native cleanup preserves its root");
         }
-        drop(store);
-        assert!(candidate.is_dir());
-
-        drop(gate);
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            tokio::task::spawn_blocking(|| ()),
-        )
-        .await
-        .expect("queued native directory cleanup must settle")
-        .unwrap();
-        assert!(!candidate.exists());
-        assert!(indices.is_dir(), "native cleanup preserves its root");
     });
 }
 
@@ -721,7 +729,7 @@ fn compiler_rejects_five_surveyed_lance_virtual_system_columns() {
     }
 }
 
-/// Guard: a rename-only `Operation::Project` (the RFC 0040 system-column
+/// Guard: a rename-only `Operation::Project` (the ADR 0040 system-column
 /// upgrade's per-table effect) keeps every fragment file, field id, the
 /// unenforced primary-key marker, and the index on the renamed field.
 #[tokio::test]
@@ -920,7 +928,7 @@ async fn include_deleted_rows_returns_a_deleted_rows_stored_null_issue_721() {
 /// data file; surviving fields keep their ids, metadata and indexes with the
 /// same fragment coverage; the index on the dropped column leaves; every
 /// payload reads back; the added columns read null; HEAD never moves. Lance
-/// refuses a Merge that renames a field, which is why the engine chains.
+/// rejects a Merge that exchanges two existing field names; Project owns renames.
 #[tokio::test]
 async fn metadata_only_schema_evolution_keeps_blob_files_ids_and_index_coverage() {
     use arrow_array::types::UInt64Type;
@@ -1069,24 +1077,37 @@ async fn metadata_only_schema_evolution_keeps_blob_files_ids_and_index_coverage(
     let content_field = base.schema().field("content").unwrap().clone();
     let (_, row_ids) = ids_and_row_ids(&base).await;
 
-    // A Merge cannot carry a rename: Lance refuses to move a field id to
-    // another path without rewriting it.
-    let mut renamed_in_merge = base.schema().clone();
-    renamed_in_merge.mut_field_by_id(name.id).unwrap().name = "title".to_string();
-    let error = commit_detached(
+    // The native Merge can rename an existing ID to a free sibling name,
+    // but exchanging two bound names would remap field identity. Project is
+    // the metadata-only rename primitive for either case.
+    let mut free = base.schema().clone();
+    free.mut_field_by_id(name.id).unwrap().name = "title".into();
+    let renamed = commit_detached(
         &base,
         Operation::Merge {
-            fragments: base.manifest.fragments.as_ref().clone(),
-            schema: renamed_in_merge,
+            fragments: base.fragments().to_vec(),
+            schema: free,
             preserves_nullability: true,
         },
     )
     .await
-    .expect_err("a Merge that renames a field must be refused");
-    assert!(
-        error.to_string().contains("remaps field id"),
-        "unexpected refusal: {error}"
-    );
+    .unwrap();
+    assert_eq!(renamed.schema().field("title").unwrap().id, name.id);
+    let mut exchanged = base.schema().clone();
+    let note = exchanged.field("note").unwrap().id;
+    exchanged.mut_field_by_id(note).unwrap().name = "name".into();
+    exchanged.mut_field_by_id(name.id).unwrap().name = "note".into();
+    let error = commit_detached(
+        &base,
+        Operation::Merge {
+            fragments: base.fragments().to_vec(),
+            schema: exchanged,
+            preserves_nullability: true,
+        },
+    )
+    .await
+    .expect_err("Merge must refuse an exchange of existing field bindings");
+    assert!(error.to_string().contains("remaps field id"), "{error}");
 
     // Step 1: Project renames `name` to `title` and drops `note`.
     let mut projected = base.schema().clone();
@@ -1260,8 +1281,8 @@ async fn metadata_only_schema_evolution_keeps_blob_files_ids_and_index_coverage(
 /// `CompactionTask` naming that one fragment, executed and committed as a
 /// detached single-group `Rewrite`, writes data files whose `fields` are the
 /// current schema's ids only, writes no Blob sidecar for the dropped column
-/// while carrying the kept one, keeps every row, value and stable row id, and
-/// carries the surviving scalar index over to the new fragment.
+/// while carrying the kept one, and preserves every row, value and stable row
+/// ID. A raw Rewrite without a remapped scalar index drops its coverage.
 #[tokio::test]
 async fn compacting_a_chosen_fragment_drops_the_bytes_of_dropped_columns() {
     use arrow_array::types::UInt64Type;
@@ -1475,14 +1496,15 @@ async fn compacting_a_chosen_fragment_drops_the_bytes_of_dropped_columns() {
 
     // A task naming the fragment rewrites it from the current schema.
     let task = CompactionTask {
-        task: TaskData {
-            fragments: vec![projected.get_fragments()[0].metadata().clone()],
-        },
+        task: TaskData::rewrite_fragments(vec![projected.get_fragments()[0].metadata().clone()]),
         read_version: projected.version().version,
         options,
     };
     let result = task.execute(&projected).await.unwrap();
-    assert!(result.row_addrs.is_none(), "stable row ids are rechunked");
+    assert!(
+        result.row_addrs.is_some(),
+        "the address-domain BTREE requests the original row addresses for remapping"
+    );
     let next_id = projected.manifest.max_fragment_id().map_or(0, |id| id + 1);
     let mut new_fragments = result.new_fragments.clone();
     for (fragment, id) in new_fragments.iter_mut().zip(next_id..) {
@@ -1545,27 +1567,19 @@ async fn compacting_a_chosen_fragment_drops_the_bytes_of_dropped_columns() {
         "only the kept 5 MiB value is carried, not the dropped one: {sidecar_bytes} bytes"
     );
     assert_eq!(rows(&compacted).await, expected, "rows survive the rewrite");
-    let name_index = compacted
-        .load_indices()
-        .await
-        .unwrap()
-        .iter()
-        .find(|index| index.name == "name_idx")
-        .cloned()
-        .expect("the scalar index survives");
-    assert_eq!(
-        name_index
-            .fragment_bitmap
-            .as_ref()
-            .map(|bitmap| bitmap.iter().collect::<Vec<_>>()),
-        Some(
-            compacted
-                .get_fragments()
-                .iter()
-                .map(|fragment| fragment.id() as u32)
-                .collect()
-        ),
-        "the index covers the rewritten fragment"
+    let indices = compacted.load_indices().await.unwrap();
+    assert!(
+        indices
+            .iter()
+            .filter(|index| index.name == "name_idx")
+            .all(|index| index
+                .fragment_bitmap
+                .as_ref()
+                .is_some_and(|bitmap| compacted
+                    .fragments()
+                    .iter()
+                    .all(|f| !bitmap.contains(f.id as u32)))),
+        "an address-domain index without a remap cannot cover rewritten fragments"
     );
 }
 
@@ -1622,7 +1636,7 @@ async fn append_guard_row(dataset: &mut Dataset, id: &str, value: i32) {
         .unwrap();
 }
 
-/// RFC-024 Gate A candidate built exclusively from public Lance surfaces.
+/// Physical identity from public Lance surfaces (ADR 0024).
 ///
 /// `BranchIdentifier` distinguishes named-ref lifetimes, the current
 /// transaction UUID distinguishes main-dataset replacement where main's
@@ -2092,12 +2106,40 @@ async fn cached_and_zero_cache_sessions_share_store_registry_not_metadata_cache(
     assert_eq!(cached.version().version, control.version().version);
 }
 
-// --- Guard 2b: RFC-024 public physical-ref incarnation surfaces -----------
+/// Lance commits a reserved branch's tree through a
+/// `CommitBuilder` it hands no session, so the commit, its existence probe of
+/// the new location and the dataset it returns run on `Session::default()`, a
+/// registry the graph did not build. Fence: "Bound branch create". Goes red at
+/// the bump whose `create_branch` keeps the source's session; the fence's
+/// workaround and the ref protocol's gap close there.
+#[tokio::test]
+async fn create_branch_commits_its_tree_on_a_default_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("create-branch-session.lance");
+    let uri = path.to_str().unwrap();
+    drop(fresh_dataset(uri).await);
+    let registry = Arc::new(ObjectStoreRegistry::default());
+    let session = Arc::new(Session::new(0, 0, Arc::clone(&registry)));
+    let mut main = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::clone(&session))
+        .load()
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&main.session().store_registry(), &registry));
+
+    let version = main.version().version;
+    let branch = main.create_branch("feature", version, None).await.unwrap();
+    assert!(
+        !Arc::ptr_eq(&branch.session(), &session)
+            && !Arc::ptr_eq(&branch.session().store_registry(), &registry),
+        "Lance's create_branch now commits on the source's session: drop the bound-branch-create workaround"
+    );
+}
+
+// --- Guard 2b: Public physical-ref incarnation surfaces -----------
 //
-// RFC-024 may activate durable table heads only if a public, backend-portable
-// token rejects delete/recreate ABA at an unchanged URI/ref name and numeric
-// version. Pin all three candidate components at compile time, then exercise
-// them against real local and object-store datasets below.
+// A replacement can reuse the same URI, ref name and version. Pin the
+// three witnesses that distinguish it on local and object-store datasets.
 
 #[allow(
     dead_code,
@@ -2599,12 +2641,9 @@ async fn _compile_uncommitted_merge_insert_field_shape() -> lance::Result<()> {
 
 // --- Guard 9: force_delete_branch semantics --------------------------------
 //
-// The branch-delete reconciler (`db/omnigraph/optimize.rs::reconcile_orphaned_branches`)
-// and the eager best-effort reclaim in `cleanup_deleted_branch_tables` call
-// `force_delete_branch` to drop orphaned branch refs. The single-authority
-// design relies on six facts pinned here:
-//   1. plain `delete_branch` errors on a missing ref (so the design uses the
-//      force variant instead);
+// These are substrate properties. Omnigraph does not exercise this raw
+// operation during table cleanup, even for a missing or unregistered ref.
+//   1. plain `delete_branch` errors on a missing ref;
 //   2. `force_delete_branch` removes an existing (forked) branch — the orphan
 //      case, where a `tree/{branch}/` exists;
 //   3. `force_delete_branch` on a *fully-absent* branch (no tree dir) is
@@ -2612,12 +2651,10 @@ async fn _compile_uncommitted_merge_insert_field_shape() -> lance::Result<()> {
 //      branch cleanup now treats that as success. Pin the positive contract;
 //   4. a clone-only zombie (branch dataset present, BranchContents absent)
 //      blocks raw create and is reclaimed by `force_delete_branch`. Lance's
-//      create is explicitly two-phase, so this is the crash state OmniGraph's
-//      native branch-control wrapper must heal before retrying;
-//   5. a live slash-name path-child makes force delete remove an ancestor's
-//      BranchContents but intentionally retain its dataset files. OmniGraph's
-//      prefix-disjoint live-name invariant prevents this false-success shape.
-//   6. Lance 13 refuses even force deletion while a tag targets the branch.
+//      tree can survive interrupted deletion after the ref was removed;
+//   5. for a live slash-name path-child, force deletion cleans the ancestor's
+//      own dataset and preserves the child's separate branch;
+//   6. Lance refuses even force deletion while a tag targets the branch.
 //      The ref, tree, and tagged snapshot remain readable until the tag is
 //      explicitly removed. Graph-level retention authority remains separate.
 
@@ -2671,14 +2708,17 @@ async fn incarnation_suffixed_branch_names_are_path_disjoint() {
         !branches.contains_key(first),
         "the dead life is unlisted: ref absence is the only authority Lance keeps"
     );
-    // Lance's checkout is PATH-based: it reads tree/{name} whether or not
-    // the ref exists, so a dead life's lingering tree is still readable by
-    // name. That is why OmniGraph resolves a logical name through the ref
-    // listing and only checks out a name the listing proves live.
-    assert!(
-        ds.checkout_branch(first).await.is_ok(),
-        "Lance checkout reads a dead life's tree by path; if this now fails, the \
-         listing-first resolution rule could be relaxed"
+    // A lingering tree still holds files, but named checkouts require its ref.
+    assert!(tree.join(first).is_dir());
+    for version in [None, Some(base)] {
+        assert!(matches!(
+            ds.checkout_version((first, version)).await,
+            Err(lance::Error::RefNotFound { .. })
+        ));
+    }
+    assert_eq!(
+        ds.checkout_branch(second).await.unwrap().version().version,
+        base
     );
 }
 
@@ -2692,8 +2732,7 @@ async fn force_delete_branch_semantics() {
     // (1) Plain delete of a never-created branch errors (RefNotFound).
     assert!(
         ds.delete_branch("nope").await.is_err(),
-        "Dataset::delete_branch on a missing ref should error; if this is now \
-         Ok, the reconciler could drop the force variant."
+        "Dataset::delete_branch on a missing ref should error"
     );
 
     // (2) force_delete_branch removes an existing (forked) branch.
@@ -2707,7 +2746,7 @@ async fn force_delete_branch_semantics() {
     ds.tags()
         .create(branch_delete_tag, ("feature", feature_version))
         .await
-        .expect("the RFC-025 deterministic internal spelling must be a valid Lance tag");
+        .expect("the deterministic internal spelling must be a valid Lance tag");
     let error = ds
         .force_delete_branch("feature")
         .await
@@ -2749,9 +2788,7 @@ async fn force_delete_branch_semantics() {
     // (3) Force delete is idempotent even when both the ref and tree are absent.
     ds.force_delete_branch("never").await.unwrap();
 
-    // (4) Exact phase-1-only create state: create the shallow-cloned branch
-    // dataset, then remove only its authoritative BranchContents ref. This is
-    // the same fixture Lance's own dataset-versioning test uses for a zombie.
+    // (4) Interrupt deletion after the ref is gone and before tree removal.
     ds.create_branch("zombie", base, None).await.unwrap();
     std::fs::remove_file(
         std::path::Path::new(uri)
@@ -2777,34 +2814,35 @@ async fn force_delete_branch_semantics() {
         "force_delete_branch must reclaim the clone-only tree"
     );
 
-    // (5) Slash-separated names overlap physically. A path-child created from
-    // main is not a lineage descendant of its lexical ancestor, so raw force
-    // delete removes the ancestor ref but deliberately leaves its dataset
-    // files to avoid recursively deleting the child.
-    ds.create_branch("ancestor/child", base, None)
+    // (5) Slash-separated physical paths overlap even for independent clones.
+    let child = ds
+        .create_branch("ancestor/child", base, None)
         .await
         .unwrap();
+    let child_rows = rfc_detached_only_values(&child).await;
     ds.create_branch("ancestor", base, None).await.unwrap();
     ds.force_delete_branch("ancestor").await.unwrap();
+    let refs = ds.list_branches().await.unwrap();
+    assert!(!refs.contains_key("ancestor"));
+    assert!(refs.contains_key("ancestor/child"));
     assert!(
-        !ds.list_branches().await.unwrap().contains_key("ancestor"),
-        "raw force delete still removes authoritative ancestor metadata"
+        !std::path::Path::new(uri)
+            .join("tree/ancestor/_versions")
+            .exists()
     );
-    assert!(
-        std::path::Path::new(uri)
-            .join("tree")
-            .join("ancestor")
-            .join("_versions")
-            .exists(),
-        "Lance must retain ancestor dataset files while a physical path-child is live"
-    );
+    let child = DatasetBuilder::from_uri(uri)
+        .load()
+        .await
+        .unwrap()
+        .checkout_branch("ancestor/child")
+        .await
+        .unwrap();
+    assert_eq!(rfc_detached_only_values(&child).await, child_rows);
 }
 
-// --- Guard 9b: RFC-025 tag targets and sparse cleanup protection -----------
+// --- Guard 9b: Exact tag targets and sparse cleanup protection -----------
 //
-// This is deliberately a substrate-only activation gate: it writes no
-// OmniGraph checkpoint rows and changes no graph format. It pins the Lance
-// facts RFC-025 would consume:
+// These Lance properties were tested for the design recorded in ADR 0025.
 //   * the proposed deterministic `ogcp_v1_...` spellings are valid tag names;
 //   * exact main and named-branch targets remain distinct even at overlapping
 //     numeric versions;
@@ -2857,11 +2895,11 @@ async fn native_tags_pin_exact_main_and_named_branch_versions_through_cleanup() 
     main.tags()
         .create(MAIN_TAG, (None::<&str>, Some(main_v1)))
         .await
-        .expect("RFC-025's deterministic manifest-tag spelling must be accepted");
+        .expect("the deterministic manifest-tag spelling must be accepted");
     main.tags()
         .create(TABLE_TAG, ("checkpoint-feature", feature_v2))
         .await
-        .expect("RFC-025's deterministic table-tag spelling must be accepted");
+        .expect("the deterministic table-tag spelling must be accepted");
 
     let main_contents = main.tags().get(MAIN_TAG).await.unwrap();
     assert_eq!(main_contents.branch, None);
@@ -4004,15 +4042,10 @@ async fn _compile_scalar_index_coverage_surface() -> lance::Result<()> {
 
 // --- CDC C0 guards: exact-end deltas and production row-version shape -------
 //
-// Lance's explicit delta range controls the version-column predicate, but the
-// row images are scanned from the `Dataset` handle used to build the delta. A
-// historical interval therefore needs a handle checked out at its exact end:
-// asking a later HEAD for the same interval can lose a row that changed again.
-// Keep this regression beside the other Lance surface probes so a dependency
-// bump cannot silently invalidate RFC-030's candidate-pruning contract.
-
+// Lance 15 checks out the range's end before scanning row images. Both a
+// pinned handle and a later HEAD must return the original historical image.
 #[tokio::test]
-async fn dataset_delta_historical_images_require_the_exact_end_handle() {
+async fn dataset_delta_returns_exact_end_images_from_a_later_head() {
     async fn commit_alice_value(dataset: Dataset, value: i32) -> Dataset {
         let batch = pk_full_row(&dataset, "alice", value);
         let staged = stage_pk_merge(
@@ -4110,14 +4143,8 @@ async fn dataset_delta_historical_images_require_the_exact_end_handle() {
         .await
         .unwrap();
     assert_eq!(
-        head_batches
-            .iter()
-            .map(RecordBatch::num_rows)
-            .sum::<usize>(),
-        0,
-        "pinned Lance scans row images from the builder's handle: a later HEAD is \
-         not a valid source for an older interval whose row changed again; RFC-030 \
-         must check out the exact end version before constructing DatasetDelta"
+        head_batches, exact_batches,
+        "the later HEAD must yield the same values and version stamps as the exact end"
     );
 }
 
@@ -4518,7 +4545,7 @@ async fn linear_vector_dataset_with_format(
 async fn vector_optimize_after_delete_keeps_stable_ids_and_addresses_aligned() {
     use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
     use datafusion::physical_plan::displayable;
-    use lance::index::vector::VectorIndexParams;
+    use lance::index::vector::{StageParams, VectorIndexParams};
     use lance_linalg::distance::MetricType;
 
     const ROWS: usize = 20_000;
@@ -4530,7 +4557,13 @@ async fn vector_optimize_after_delete_keeps_stable_ids_and_addresses_aligned() {
     let uri = uri.to_str().unwrap();
     let mut dataset = linear_vector_dataset(uri, ROWS, DIMENSION, ROWS).await;
 
-    let params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+    let mut params = VectorIndexParams::ivf_flat(1, MetricType::L2);
+    let StageParams::Ivf(ivf) = &mut params.stages[0] else {
+        panic!("the first IVF_FLAT stage must be IVF");
+    };
+    // An explicit partition count otherwise derives a target equal to the
+    // training population. The retained rows must exceed the split threshold.
+    ivf.target_partition_size = Some(1_024);
     dataset
         .create_index_builder(&["vector"], IndexType::Vector, &params)
         .name(INDEX_NAME.to_string())
@@ -4657,7 +4690,7 @@ async fn nearest_scan_stats_report_partitions_searched_and_ranked() {
         .create_index_builder(
             &["vector"],
             IndexType::Vector,
-            &VectorIndexParams::ivf_flat(1, MetricType::L2),
+            &VectorIndexParams::ivf_flat(4, MetricType::L2),
         )
         .name(INDEX_NAME.to_string())
         .replace(true)
@@ -4884,17 +4917,11 @@ async fn fts_scan_accepts_score_in_a_projection_set_before_full_text_search() {
     );
 }
 
-/// The two Lance 13 facts BM25 eligibility placement rests on. Lance scores
-/// the fragments no full-text segment covers flat, counting documents and
-/// tokens over the rows its prefilter admits, so a prefilter changes an
-/// uncovered row's score; with `prefilter(false)` the full-text search
-/// scores the whole corpus and the filter refines its output, so the score is
-/// the unfiltered one. OmniGraph filters a bm25 scan before scoring only under
-/// full coverage (`Eligibility::BeforeScoring`) and runs Lance's postfilter
-/// otherwise. If the first assertion goes red (the flat tail scores from
-/// filter-independent statistics), the placement rule can be dropped.
+/// Lance's shared BM25 scorer uses filter-independent statistics for indexed
+/// and uncovered rows. Both prefilter and postfilter preserve the whole-corpus
+/// score of a surviving row and exclude documents outside the filter.
 #[tokio::test]
-async fn fts_prefilter_changes_unindexed_scores_and_postfilter_keeps_them() {
+async fn fts_prefilter_and_postfilter_preserve_scores_on_unindexed_rows() {
     use arrow_array::types::Float32Type;
 
     let dir = tempfile::tempdir().unwrap();
@@ -5001,33 +5028,20 @@ async fn fts_prefilter_changes_unindexed_scores_and_postfilter_keeps_them() {
     let unfiltered = search(None).await;
     let prefiltered = search(Some(("year >= 2000", true))).await;
     let postfiltered = search(Some(("year >= 2000", false))).await;
-    let whole = score_of(&unfiltered, "t1").expect("t1 matches");
-    assert_ne!(
-        score_of(&prefiltered, "t1"),
-        Some(whole),
-        "a prefilter changes the score of a row no full-text segment covers"
-    );
-    assert_eq!(
-        score_of(&postfiltered, "t1"),
-        Some(whole),
-        "a postfilter keeps the whole corpus's score"
-    );
-    assert_eq!(
-        score_of(&postfiltered, "t2"),
-        None,
-        "the postfilter still refines"
-    );
-    assert_eq!(
-        score_of(&prefiltered, "d1"),
-        score_of(&unfiltered, "d1"),
-        "an indexed row scores from the index's statistics either way"
-    );
+    assert!(score_of(&unfiltered, "t2").is_some());
+    for filtered in [prefiltered, postfiltered] {
+        assert_eq!(score_of(&filtered, "t2"), None);
+        for id in ["d1", "d2", "t1"] {
+            let whole = score_of(&unfiltered, id).expect("eligible row matched");
+            assert_eq!(score_of(&filtered, id), Some(whole), "{id}");
+        }
+    }
 }
 
 // --- Guard: parallel late-hydrated KNN preserves global order -----------
 //
-// Lance 13 carries sorted KNN candidate metadata through V2 row-stream payload
-// hydration, so the final merge preserves global order with parallel output.
+// Lance carries sorted KNN candidate metadata through parallel V2 payload
+// hydration and merges those streams in global rank order.
 // Pin the graph's V2_2 format with full payloads, stable row IDs and multiple
 // output batches.
 
@@ -5064,9 +5078,20 @@ async fn flat_knn_v2_late_payload_preserves_order() {
     parallel.use_index(false);
     parallel.target_parallelism(8);
     let parallel_plan = parallel.create_plan().await.unwrap();
+    // Lance 15 merges the sorted parallel hydration streams inside its plan.
+    // Its root therefore has one output partition even for parallel payloads.
+    let plan = format!(
+        "{}",
+        datafusion::physical_plan::displayable(parallel_plan.as_ref()).indent(true)
+    );
+    assert_eq!(parallel_plan.name(), "SortPreservingMergeExec", "{plan}");
     assert!(
-        parallel_plan.properties().partitioning.partition_count() > 1,
-        "the guard must exercise parallel late hydration"
+        parallel_plan.children()[0]
+            .output_partitioning()
+            .partition_count()
+            > 1
+            && plan.contains("source=stream(_rowid)"),
+        "the merge must consume parallel, late-hydrated payloads: {plan}"
     );
     assert!(
         parallel_plan.output_ordering().is_some(),
@@ -5476,18 +5501,10 @@ async fn unenforced_primary_key_is_immutable_once_set() {
     );
 }
 
-// --- Guard 19b: pinned Lance merge_insert PK-filter shape ------------------
-//
-// RFC-023 can rely on Lance's key-conflict fencing only when every keyed
-// insert produces an `Operation::Update.inserted_rows_filter`. On the pinned
-// Lance revision that
-// is a route-dependent contract: the v2 plan emits a filter when the ordered
-// ON field ids exactly match the unenforced PK, while the scalar-index v1 path
-// and non-PK ON shapes emit `None`. A matched-only v2 update still emits
-// `Some(empty Bloom)`, which is important because `Some` selects the strict
-// conflict-resolver branch even though this attempt inserted no key.
+// Insert-capable exact-PK merges must produce the key-existence filter
+// through both the indexed and full-scan routes. Non-PK joins carry none.
 #[tokio::test]
-async fn unenforced_pk_filter_shape_is_route_dependent() {
+async fn unenforced_pk_filter_covers_indexed_and_unindexed_insertions() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("rfc023_filter_v2.lance");
     let dataset = Arc::new(fresh_pk_dataset(uri.to_str().unwrap()).await);
@@ -5574,8 +5591,7 @@ async fn unenforced_pk_filter_shape_is_route_dependent() {
     assert_eq!(filter.field_ids, vec![id_field_id]);
     assert_bloom_empty(filter, true, "matched-only partial-schema PK update");
 
-    // With a scalar index on every ON column and the default `use_index=true`,
-    // pinned Lance selects v1. That route hardcodes `inserted_rows_filter=None`.
+    // The indexed route builds the same nonempty exact-PK filter.
     let indexed_uri = dir.path().join("rfc023_filter_indexed_v1.lance");
     let mut indexed = fresh_pk_dataset(indexed_uri.to_str().unwrap()).await;
     indexed
@@ -5593,10 +5609,10 @@ async fn unenforced_pk_filter_shape_is_route_dependent() {
         None, // preserve MergeInsertBuilder's default use_index=true
     )
     .await;
-    assert!(
-        staged_inserted_rows_filter(&indexed_route).is_none(),
-        "the pinned Lance all-keys-indexed v1 route must remain visibly unfenced"
-    );
+    let filter = staged_inserted_rows_filter(&indexed_route)
+        .expect("an indexed PK insert must carry its key filter");
+    assert_eq!(filter.field_ids, vec![id_field_id]);
+    assert_bloom_empty(filter, false, "indexed PK upsert");
 }
 
 /// The indexed v1 matched-only route is safe for OmniGraph's update-only merge
@@ -5977,6 +5993,224 @@ async fn unenforced_pk_conflict_matrix_is_directional() {
     }
 }
 
+/// Lance 15 builds the inserted-key conflict filter on the indexed merge route
+/// too (lance-format/lance#10606, fix(merge-insert): track indexed primary key
+/// inserts). The engine routes a mixed upsert through it, so two writers that
+/// stage the same new key from one base must still conflict whichever route
+/// each took, and disjoint keys must still both commit. A Lance change that
+/// drops the filter from either route turns this red.
+#[tokio::test]
+async fn indexed_route_concurrent_same_key_insert_conflicts() {
+    #[derive(Clone, Copy)]
+    enum Route {
+        Indexed,
+        Join,
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let mut case_index = 0;
+    for (name, committed_route, current_route, committed_key, current_key, conflicts) in [
+        (
+            "indexed/indexed same key",
+            Route::Indexed,
+            Route::Indexed,
+            "k",
+            "k",
+            true,
+        ),
+        (
+            "indexed/indexed disjoint keys",
+            Route::Indexed,
+            Route::Indexed,
+            "l",
+            "r",
+            false,
+        ),
+        (
+            "join committed, indexed current, same key",
+            Route::Join,
+            Route::Indexed,
+            "k",
+            "k",
+            true,
+        ),
+        (
+            "indexed committed, join current, same key",
+            Route::Indexed,
+            Route::Join,
+            "k",
+            "k",
+            true,
+        ),
+    ] {
+        case_index += 1;
+        let uri = dir
+            .path()
+            .join(format!("indexed_conflict_{case_index}.lance"));
+        let mut base = fresh_pk_dataset(uri.to_str().unwrap()).await;
+        base.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .replace(true)
+            .await
+            .unwrap();
+        let base = Arc::new(base);
+        let id_field_id = base.schema().field("id").unwrap().id;
+        let stage = |route: Route, key: &'static str, value: i32| {
+            let base = base.clone();
+            async move {
+                // One new key per writer. Updating rows of the one base
+                // fragment would conflict at fragment level whatever the
+                // keys, so a conflict here comes only from the inserted-key
+                // filter.
+                let schema = Arc::new(Schema::from(base.schema()));
+                let batch = RecordBatch::try_new(
+                    schema,
+                    vec![
+                        Arc::new(StringArray::from(vec![key])),
+                        Arc::new(Int32Array::from(vec![value])),
+                        Arc::new(StringArray::from(vec![Some("guard")])),
+                    ],
+                )
+                .unwrap();
+                let staged = stage_pk_merge(
+                    base,
+                    batch,
+                    "id",
+                    WhenMatched::UpdateAll,
+                    WhenNotMatched::InsertAll,
+                    match route {
+                        Route::Indexed => None,
+                        Route::Join => Some(false),
+                    },
+                )
+                .await;
+                assert_eq!(staged.stats.num_inserted_rows, 1, "{name}");
+                assert_eq!(staged.stats.num_updated_rows, 0, "{name}");
+                let filter = staged_inserted_rows_filter(&staged)
+                    .unwrap_or_else(|| panic!("{name}: a staged insert must carry its key filter"));
+                assert_eq!(filter.field_ids, vec![id_field_id], "{name}");
+                assert_bloom_empty(filter, false, name);
+                staged.transaction
+            }
+        };
+        let committed_tx = stage(committed_route, committed_key, 10).await;
+        let current_tx = stage(current_route, current_key, 11).await;
+        CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(committed_tx)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: first commit failed: {error}"));
+        let current = CommitBuilder::new(base)
+            .with_max_retries(0)
+            .execute(current_tx)
+            .await;
+        if conflicts {
+            assert!(
+                matches!(&current, Err(lance::Error::RetryableCommitConflict { .. })),
+                "{name}: two writers inserting the same key must conflict, got {current:?}"
+            );
+        } else {
+            assert!(
+                current.is_ok(),
+                "{name}: disjoint inserted keys must both commit, got {current:?}"
+            );
+        }
+    }
+}
+
+/// The planner prices an index lookup at one BTREE page of rows per key
+/// (`BTREE_PAGE_ROWS`), which is Lance's default BTREE batch size.
+#[test]
+fn btree_page_rows_matches_lance_default_batch_size() {
+    assert_eq!(
+        omnigraph_planner::cost::BTREE_PAGE_ROWS,
+        lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE,
+        "Lance changed its BTREE page size; re-price `choose_keyed_merge_route`"
+    );
+}
+
+/// The key-existence filter is a fixed 16 KiB split-block Bloom filter sized
+/// for 8,192 keys (`BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS`) whatever the batch.
+/// A Bloom filter has no false negatives at any load, so conflict detection
+/// stays complete above that size; only its false-positive rate, which makes
+/// disjoint writers conflict, grows. This guard pins the completeness the
+/// engine relies on above the sizing point, on both routes.
+#[tokio::test]
+async fn inserted_key_filter_has_no_false_negatives_above_its_sizing_point() {
+    const KEYS: usize = 40_000;
+    let dir = tempfile::tempdir().unwrap();
+    let batch = |base: &Dataset, ids: Vec<String>| {
+        let schema = Arc::new(Schema::from(base.schema()));
+        let rows = ids.len();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Int32Array::from(vec![1; rows])),
+                Arc::new(StringArray::from(vec![Some("guard"); rows])),
+            ],
+        )
+        .unwrap()
+    };
+    let ids = |prefix: &str| -> Vec<String> {
+        (0..KEYS).map(|row| format!("{prefix}-{row:06}")).collect()
+    };
+    for (name, use_index) in [("indexed", None), ("join", Some(false))] {
+        let uri = dir.path().join(format!("large_filter_{name}.lance"));
+        let mut base = fresh_pk_dataset(uri.to_str().unwrap()).await;
+        base.create_index_builder(&["id"], IndexType::BTree, &ScalarIndexParams::default())
+            .replace(true)
+            .await
+            .unwrap();
+        let base = Arc::new(base);
+        let left = ids("left");
+        let staged = stage_pk_merge(
+            base.clone(),
+            batch(&base, left.clone()),
+            "id",
+            WhenMatched::UpdateAll,
+            WhenNotMatched::InsertAll,
+            use_index,
+        )
+        .await;
+        assert_eq!(staged.stats.num_inserted_rows, KEYS as u64, "{name}");
+        let filter = staged_inserted_rows_filter(&staged).expect("filter");
+        let present = filter
+            .might_contain_columns(&[Arc::new(StringArray::from(left)) as _])
+            .unwrap();
+        assert!(
+            present.iter().all(|hit| *hit),
+            "{name}: a Bloom filter must report every inserted key at {KEYS} keys"
+        );
+
+        // Two large writers sharing exactly one key conflict.
+        let mut right = ids("right");
+        right[KEYS / 2] = "left-000007".to_string();
+        let committed = staged.transaction;
+        let current = stage_pk_merge(
+            base.clone(),
+            batch(&base, right),
+            "id",
+            WhenMatched::UpdateAll,
+            WhenNotMatched::InsertAll,
+            use_index,
+        )
+        .await
+        .transaction;
+        CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(committed)
+            .await
+            .unwrap();
+        let outcome = CommitBuilder::new(base.clone())
+            .with_max_retries(0)
+            .execute(current)
+            .await;
+        assert!(
+            matches!(&outcome, Err(lance::Error::RetryableCommitConflict { .. })),
+            "{name}: one shared key among {KEYS} must still conflict, got {outcome:?}"
+        );
+    }
+}
+
 // --- Guard 20: camelCase @index equality routes to the scalar index (#283) ----
 //
 // The #283 read-pushdown fix builds the filter column with datafusion `ident()`
@@ -6075,7 +6309,7 @@ async fn camelcase_index_equality_routes_to_scalar_index() {
 // This guard turns red if a future Lance bump regresses the upstream fix.
 // It also pins that the merge-update keeps the updated row's stable row id:
 // a Blob write reads that id back from its own detached commit to form the
-// ETag a later read at the published snapshot returns (RFC 0033 §4.3).
+// ETag a later read at the published snapshot returns (ADR 0033).
 #[tokio::test]
 async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
     use futures::TryStreamExt;
@@ -6190,8 +6424,8 @@ async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
 // registered external bases before writing. Its writer permits references
 // already carried from target columns, but a source supplying an outside URI
 // still refuses. The engine reads supplied references and stores managed bytes,
-// or refuses them under a denying policy (RFC 0033 §4.3). When this goes red,
-// reconsider the supplied-reference restriction (RFC 0033, Phase 4).
+// or refuses them under a denying policy (ADR 0033). When this goes red,
+// reconsider the supplied-reference restriction.
 #[tokio::test]
 async fn merge_insert_refuses_an_external_blob_outside_the_dataset_bases() {
     let dir = tempfile::tempdir().unwrap();
@@ -6989,6 +7223,7 @@ async fn fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover() 
         ("e1", "Deep Learning", "open"),
         ("e2", "deep dive", "open"),
         ("e3", "Diving deeper into graphs", "open"),
+        ("e4", "not once seen", "open"),
     ];
     let params = InvertedIndexParams::default();
 
@@ -7029,7 +7264,7 @@ async fn fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover() 
             "an untrained segment covers no fragment, so every row is scanned flat"
         );
     }
-    for query in ["deep", "Deep", "dive"] {
+    for query in ["deep", "Deep", "dive", "not"] {
         let built = segment_guard_search(&full, query).await;
         assert_eq!(
             segment_guard_search(&empty_first, query).await,
@@ -7043,6 +7278,11 @@ async fn fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover() 
         );
     }
     assert_eq!(
+        segment_guard_ids(&segment_guard_search(&full, "not").await),
+        ["e4"],
+        "the certified default English analyzer keeps negation"
+    );
+    assert_eq!(
         segment_guard_ids(&segment_guard_search(&full, "deep").await),
         ["e1", "e2"]
     );
@@ -7054,20 +7294,10 @@ async fn fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover() 
     );
 }
 
-/// Lance masks a logical index's results by the union of its segments'
-/// fragment coverage (`DatasetPreFilter::new`). On a stable-row-id dataset an
-/// update keeps the row id and moves the row to a new fragment; once a delta
-/// segment covers that fragment, the older segment's entry for the row passes
-/// the mask. Full-text search then returns the row for a term it no longer
-/// holds, and twice for a term both versions hold; a BTREE equality returns it
-/// for its old value. Lance applies per-segment ownership to vector search
-/// only (lance#7371, lance#8351). OmniGraph therefore keeps one segment per
-/// scalar and full-text index: a lagging index is rebuilt whole
-/// (`stage_index_fold`, the full-text rebuild), never folded into a delta.
-/// When this goes red, ownership covers these paths and a delta fold becomes
-/// safe after updates.
+/// An update moves a stable row id to a new fragment. An older index segment
+/// must neither match its obsolete value nor duplicate a match from the new one.
 #[tokio::test]
-async fn index_delta_segment_serves_stale_entries_of_an_updated_row() {
+async fn index_delta_segments_mask_obsolete_entries_of_an_updated_row() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("stale.lance");
     let uri = uri.to_str().unwrap();
@@ -7132,32 +7362,30 @@ async fn index_delta_segment_serves_stale_entries_of_an_updated_row() {
             "append-mode optimize leaves a delta segment for {name}"
         );
     }
-    let red = "a delta segment no longer serves an updated row's stale entry: \
-               Lance applies segment ownership here, so a delta fold is safe after updates";
     assert_eq!(
         segment_guard_ids(&segment_guard_search(&ds, "graph").await),
-        ["a1", "a2"],
-        "{red}"
+        ["a2"]
     );
     assert_eq!(
         segment_guard_ids(&segment_guard_search(&ds, "engines").await),
-        ["a1", "a1"],
-        "{red}"
+        ["a1"]
     );
     assert_eq!(
-        segment_guard_filter(&ds, "status = 'open'").await,
-        ["a1", "a2"],
-        "{red}"
+        segment_guard_ids(&segment_guard_search(&ds, "omega").await),
+        ["a1"]
+    );
+    assert_eq!(segment_guard_filter(&ds, "status = 'open'").await, ["a2"]);
+    assert_eq!(
+        segment_guard_filter(&ds, "status = 'done'").await,
+        ["a1", "a3"]
     );
 }
 
 /// A branch ref read racing `replace_metadata` on the same ref must succeed:
-/// the ref is never deleted, so any error is a torn read (Lance 13.0.0 reads refs
+/// the ref is never deleted, so any error is a torn read (Lance 15 reads refs
 /// as `head` then `get_range`, and a rewrite between the two calls yields a prefix).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "lance-one-get-ref-read: needs a Lance whose `from_path` reads a ref in one `get` \
-            (the 0179 Lance PR); still red on 13.0.0, which reads `head` then `get_range`. Un-ignore \
-            at that bump, where the `branch_control` stale-head tests go red and the retry arm leaves"]
+#[ignore = "hunt: Lance reads ref size and bytes separately; run when auditing the one-get ref read fence"]
 async fn branch_ref_read_survives_concurrent_metadata_rewrite() {
     let unique = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -7224,9 +7452,9 @@ async fn branch_ref_read_survives_concurrent_metadata_rewrite() {
     );
 }
 
-// ── RFC 0067: detached table commits ──
+// ── ADR 0067: detached table commits ──
 //
-// These fences pin the four Lance behaviours RFC 0067 depends on: a stale
+// These fences pin the four Lance behaviours ADR 0067 depends on: a stale
 // linear commit rebases over a moved HEAD even at zero retries (why the
 // design stages detached); a detached commit from a pinned base ignores the
 // HEAD, never moves it, chains, and needs a retry budget; replaying a
@@ -7366,7 +7594,7 @@ fn rfc0067_linear(ds: Dataset) -> CommitBuilder<'static> {
         .with_skip_auto_cleanup(true)
 }
 
-/// RFC 0067 §Motivation: a linear commit staged from a pinned base is not
+/// ADR 0067: a linear commit staged from a pinned base is not
 /// private. With the table's HEAD one ahead of the pin and zero retries,
 /// Lance rebases the commit onto the moved HEAD and carries the foreign rows
 /// along. This is the behaviour the recovery sidecar exists to undo.
@@ -7390,7 +7618,7 @@ async fn rfc_0067_stale_linear_commit_rebases_over_a_moved_head_at_zero_retries(
     );
 }
 
-/// RFC 0067 §Design: a detached commit from a pinned base ignores a moved
+/// ADR 0067: a detached commit from a pinned base ignores a moved
 /// HEAD, never moves it, is absent from the linear listing, is readable by
 /// id, chains from another detached version, and refuses a zero retry
 /// budget (the commit loop never runs).
@@ -7549,7 +7777,7 @@ async fn rfc_0067_create_index_keeps_every_fragment_of_its_read_version() {
 }
 
 /// The Lance rules a write carried over a row-preserving publication relies
-/// on (RFC 2026-11-10-writes-carried-over-row-preserving-publications,
+/// on (ADR 2026-11-10-writes-carried-over-row-preserving-publications,
 /// `table_store::rebase_staged_write`): `TransactionRebase` carries an append
 /// staged on a version over a compaction `Rewrite` of that version unchanged,
 /// and the append committed detached on the compacted version keeps the
@@ -7751,7 +7979,7 @@ async fn transaction_rebase_carries_keyed_inserts_and_overwrites_over_a_rewrite_
     );
 }
 
-/// RFC 0067 §Promotion: replaying the transaction recorded in a detached
+/// ADR 0067: replaying the transaction recorded in a detached
 /// manifest linearly at its base lands an identical twin: same uuid, same
 /// fragment ids, same rows, and the linear row stamps the change feed and
 /// merge windows rely on. A chained detached commit promotes onto the twin
@@ -7850,7 +8078,7 @@ async fn rfc_0067_replaying_a_detached_transaction_promotes_an_identical_twin() 
     assert_eq!(d2_fragments, twin2_fragments);
 }
 
-/// RFC 0067 §Promotion: two promoters racing on one pin both replay the same
+/// ADR 0067: two promoters racing on one pin both replay the same
 /// transaction at the same base, and the second is refused only when Lance's
 /// conflict rules see the twin. A keyed upsert, a delete, an index creation,
 /// a rewrite and a rename-only projection conflict with their twins; a bare
@@ -8164,7 +8392,7 @@ async fn rfc_0067_replay_over_its_own_twin_is_refused_only_for_self_conflicting_
     );
     assert_eq!(rfc0067_ids(&head).await, vec!["o1"]);
     let head = rfc0067_head(uri).await;
-    // Rename-only Project: refused (the RFC 0040 system-column upgrade's
+    // Rename-only Project: refused (the ADR 0040 system-column upgrade's
     // per-table effect), so it may stage detached like the others.
     let mut renamed = head.schema().clone();
     renamed
@@ -8211,7 +8439,7 @@ fn rfc_detached_only_batch(ids: &[&str], values: &[i32]) -> RecordBatch {
 }
 
 /// A detached commit of `transaction` on `base`: the only commit shape a
-/// table takes under the detached-only RFC.
+/// table takes under the detached-only tables ADR.
 async fn rfc_detached_only_commit(base: Dataset, transaction: Transaction) -> Dataset {
     CommitBuilder::new(Arc::new(base))
         .with_detached(true)
@@ -8298,9 +8526,9 @@ async fn rfc_detached_only_row_ids(ds: &Dataset) -> Vec<(String, u64)> {
     out
 }
 
-/// Detached-only RFC §Garbage collection, probe 1: a detached commit never
-/// runs Lance's auto-cleanup hook, whatever `lance.auto_cleanup.*` says; the
-/// hook lives on the linear commit path only (`record_successful_commit`).
+/// A detached commit never runs Lance's auto-cleanup hook, whatever
+/// `lance.auto_cleanup.*` says; the hook lives on the linear commit path only
+/// (`record_successful_commit`).
 #[tokio::test]
 async fn rfc_detached_only_detached_commit_never_triggers_auto_cleanup() {
     let dir = tempfile::tempdir().unwrap();
@@ -8352,179 +8580,68 @@ async fn rfc_detached_only_detached_commit_never_triggers_auto_cleanup() {
     );
 }
 
-/// Detached-only RFC §Garbage collection, probe 1b: stock cleanup is
-/// destructive on a graph table. Lance 13 never reads a `d{n}.manifest`, so no
-/// detached commit's files count as referenced, and since lance#8944 it lists
-/// `data/` through `max(retained-manifest floor, now − 7 days)` and deletes
-/// every listed file no attached manifest references (`unverified` mode). A
-/// graph table's one attached version is its `v1` create, so stock default
-/// cleanup keeps every detached manifest but deletes week-old data files used
-/// only by detached versions. Their pins still open but fail to read, including
-/// a recent descendant that reuses an aged file. Lance 11 listed `data/` only
-/// below the retained floor, which the `v1` create sets earlier than its detached
-/// files, so the same run left them alone (`_indices/` has always been listed
-/// whole). This is why the engine never calls stock cleanup on a graph table
-/// (`forbidden_apis.rs`) and why an external Lance cleanup of a graph root is a
-/// data-loss path. Both halves are pinned: the seven-day floor keeps a fresh
-/// detached-only file, while an aged one is swept despite its detached readers.
+/// Stock cleanup retains every detached manifest and the files its readers need.
+/// It can discard an equally old uncommitted file, but only the graph knows
+/// which published detached versions have fallen outside its retention policy.
 #[tokio::test]
-async fn stock_cleanup_sweeps_a_week_old_detached_data_file_lance_13() {
+async fn stock_cleanup_retains_detached_versions_and_their_aged_files() {
     use std::time::{Duration, SystemTime};
 
-    const DAY: u64 = 24 * 60 * 60;
-    let now = SystemTime::now();
-    let retained_time = now - Duration::from_secs(10 * DAY);
-    let aged_file_time = now - Duration::from_secs(8 * DAY);
-    let verification_cutoff = now - Duration::from_secs(7 * DAY);
     let dir = tempfile::tempdir().unwrap();
-    let uri = dir.path().join("t.lance");
-    let uri = uri.to_str().unwrap();
-    let created = rfc0067_create(uri).await;
-    // Cleanup derives its listing floor from the manifest's embedded commit
-    // timestamp, not the manifest file's mtime. Model an old attached create
-    // followed by a newer detached write, and cold-open the rewritten bytes.
-    let mut manifest = created.manifest().clone();
-    assert!(manifest.index_section.is_none());
-    let transaction = created.read_transaction().await.unwrap();
-    let inline_transaction = manifest.transaction_section.map(|_| {
-        lance_table::format::Transaction::from(
-            transaction
-                .as_ref()
-                .expect("an inline transaction section must decode"),
-        )
-    });
-    manifest.set_timestamp(
-        retained_time
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-    );
-    let store = created.object_store(None).await.unwrap();
-    lance_table::io::commit::write_manifest_file_to_path(
-        &store,
-        &mut manifest,
-        None,
-        &created.manifest_location().path,
-        inline_transaction,
-    )
-    .await
-    .unwrap();
-    drop(created);
-    let base = rfc0067_pinned(uri, 1).await;
-    assert_eq!(
-        base.manifest().timestamp(),
-        chrono::DateTime::<chrono::Utc>::from(retained_time),
-        "the cold open must observe the old embedded commit timestamp"
-    );
-    assert_eq!(
-        base.read_transaction().await.unwrap(),
-        transaction,
-        "rewriting the timestamp must preserve the original transaction"
-    );
-    let aged = rfc_detached_only_append(&base, &["c1"]).await;
-    let fresh = rfc_detached_only_append(&aged, &["d1"]).await;
-    let aged_version = aged.version().version;
-    let fresh_version = fresh.version().version;
-    assert!(lance_table::format::is_detached_version(aged_version));
-    assert!(lance_table::format::is_detached_version(fresh_version));
-    assert!(
-        fresh.manifest().timestamp() > chrono::DateTime::<chrono::Utc>::from(verification_cutoff),
-        "the descendant whose reads fail after cleanup is recent"
-    );
-
-    let data_dir = dir.path().join("t.lance").join("data");
-    let protected_file = rfc_detached_only_fragment_files(&base, 0);
-    let aged_file = rfc_detached_only_fragment_files(&aged, 1);
-    let fresh_file = rfc_detached_only_fragment_files(&fresh, 2);
-    assert_eq!(
-        (protected_file.len(), aged_file.len(), fresh_file.len()),
-        (1, 1, 1)
-    );
-    let protected_file = data_dir.join(&protected_file[0]);
-    let aged_file = data_dir.join(&aged_file[0]);
-    let fresh_file = data_dir.join(&fresh_file[0]);
-    assert!(fresh_file.is_file());
-    // Both aged files are newer than the retained manifest floor but older
-    // than the seven-day threshold. Lance 11's listing misses both; Lance 13
-    // lists both, and only the attached reference protects the original file.
-    for file in [&protected_file, &aged_file] {
-        assert!(file.is_file());
+    let path = dir.path().join("t.lance");
+    let uri = path.to_str().unwrap();
+    let base = rfc0067_create(uri).await;
+    let first = rfc_detached_only_append(&base, &["c1"]).await;
+    let second = rfc_detached_only_append(&first, &["d1"]).await;
+    let staged = rfc0067_staged_append(&base, &["uncommitted"]).await;
+    let Operation::Append { fragments } = staged.operation else {
+        panic!("expected a staged append");
+    };
+    let data_dir = path.join("data");
+    let base_files = rfc_detached_only_fragment_files(&base, 0);
+    let first_files = rfc_detached_only_fragment_files(&first, 1);
+    assert_eq!((base_files.len(), first_files.len()), (1, 1));
+    let attached_file = data_dir.join(&base_files[0]);
+    let old_pin = data_dir.join(&first_files[0]);
+    let orphan = data_dir.join(&fragments[0].files[0].path);
+    let aged = SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+    for file in [&attached_file, &old_pin, &orphan] {
         std::fs::File::options()
             .write(true)
             .open(file)
             .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(aged_file_time))
+            .set_times(std::fs::FileTimes::new().set_modified(aged))
             .unwrap();
-        let modified = std::fs::metadata(file).unwrap().modified().unwrap();
-        assert!(retained_time < modified);
-        assert!(modified < verification_cutoff);
     }
-    let fresh_modified = std::fs::metadata(&fresh_file).unwrap().modified().unwrap();
-    assert!(verification_cutoff < fresh_modified);
 
     let head = rfc0067_head(uri).await;
-    assert_eq!(
-        head.version().version,
-        1,
-        "the graph-table shape: v1 is the only attached version"
-    );
-    assert_eq!(head.manifest().timestamp(), base.manifest().timestamp());
-    assert_eq!(head.list_detached_manifests().await.unwrap().len(), 2);
+    assert_eq!(head.version().version, 1);
     let removed = cleanup_old_versions(&head, CleanupPolicy::default())
         .await
         .unwrap();
-    assert_eq!(
-        (removed.old_versions, removed.data_files_removed),
-        (0, 1),
-        "the only attached version is retained, yet one data file is swept: the aged \
-         detached commit's, which no attached manifest references"
+    assert_eq!((removed.old_versions, removed.data_files_removed), (0, 1));
+    assert!(
+        !orphan.exists(),
+        "cleanup must exercise its unverified file sweep"
     );
     assert!(
-        !aged_file.exists(),
-        "the week-old detached data file is deleted as unverified"
+        attached_file.is_file(),
+        "the attached manifest still owns its file"
     );
-    assert!(
-        protected_file.is_file(),
-        "the equally old original data file is protected by the attached manifest"
-    );
-    assert!(
-        fresh_file.is_file(),
-        "the fresh detached data file survives on the seven-day floor alone"
-    );
-    assert_eq!(
-        head.list_detached_manifests().await.unwrap().len(),
-        2,
-        "stock cleanup never traces a detached manifest, so it deletes neither"
-    );
-    let aged = rfc0067_pinned(uri, aged_version).await;
-    assert!(
-        rfc_detached_only_scan_rows(&aged).await.is_err(),
-        "the aged detached version still opens but its rows are gone"
-    );
-    let fresh = rfc0067_pinned(uri, fresh_version).await;
-    assert!(
-        rfc_detached_only_scan_rows(&fresh).await.is_err(),
-        "the chain above the swept file is unreadable too: the fresh manifest \
-         lists the aged fragment by its own file"
-    );
-    let v1 = rfc0067_pinned(uri, 1).await;
-    assert_eq!(
-        rfc_detached_only_scan_rows(&v1).await.unwrap(),
-        2,
-        "control: the attached create's rows are untouched"
-    );
+    assert!(old_pin.is_file(), "the detached parent still owns its file");
+    assert_eq!(head.list_detached_manifests().await.unwrap().len(), 2);
+    for (version, expected) in [
+        (base.version().version, vec!["a1", "a2"]),
+        (first.version().version, vec!["a1", "a2", "c1"]),
+        (second.version().version, vec!["a1", "a2", "c1", "d1"]),
+    ] {
+        let reopened = rfc0067_pinned(uri, version).await;
+        assert_eq!(rfc0067_ids(&reopened).await, expected);
+    }
 }
 
-async fn rfc_detached_only_scan_rows(ds: &Dataset) -> lance::Result<usize> {
-    let mut scanner = ds.scan();
-    scanner.project(&["id"]).unwrap();
-    let batches: Vec<RecordBatch> = scanner.try_into_stream().await?.try_collect().await?;
-    Ok(batches.iter().map(|batch| batch.num_rows()).sum())
-}
-
-/// Detached-only RFC §Garbage collection, probe 2: a detached manifest lists
-/// every fragment of its version by its own file, so marking a version's
-/// files needs no walk of the chain behind it.
+/// A detached manifest lists every fragment of its version by its own file, so
+/// marking a version's files needs no walk of the chain behind it.
 #[tokio::test]
 async fn rfc_detached_only_detached_manifest_lists_every_fragment_of_its_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -8561,8 +8678,8 @@ async fn rfc_detached_only_detached_manifest_lists_every_fragment_of_its_version
     );
 }
 
-/// Detached-only RFC §Content writers, probe 3: two writers on one dataset
-/// take detached ids with no coordination and never collide; each id opens.
+/// Two writers on one dataset take detached ids with no coordination and never
+/// collide; each id opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rfc_detached_only_detached_ids_do_not_collide_across_writers() {
     let dir = tempfile::tempdir().unwrap();
@@ -8604,9 +8721,9 @@ async fn rfc_detached_only_detached_ids_do_not_collide_across_writers() {
     }
 }
 
-/// Detached-only RFC §Content writers, probe 4: compaction is planned on a
-/// detached version and its `Rewrite` stages detached from it, the shape
-/// `TableStore::stage_compaction` takes once nothing is linear.
+/// Compaction is planned on a detached version and its `Rewrite` stages detached
+/// from it, the shape `TableStore::stage_compaction` takes once nothing is
+/// linear.
 #[tokio::test]
 async fn rfc_detached_only_rewrite_is_planned_on_and_staged_from_a_detached_version() {
     use lance::dataset::optimize::plan_compaction;
@@ -8686,9 +8803,8 @@ async fn rfc_detached_only_rewrite_is_planned_on_and_staged_from_a_detached_vers
     );
 }
 
-/// Detached-only RFC §Garbage collection, probe 5: transaction properties
-/// set on a staged transaction survive on its detached manifest and read
-/// back cold, by id and through `list_detached_manifests`.
+/// Transaction properties set on a staged transaction survive on its detached
+/// manifest and read back cold, by id and through `list_detached_manifests`.
 #[tokio::test]
 async fn rfc_detached_only_transaction_properties_are_readable_from_a_detached_manifest() {
     let dir = tempfile::tempdir().unwrap();
@@ -8735,9 +8851,9 @@ async fn rfc_detached_only_transaction_properties_are_readable_from_a_detached_m
     );
 }
 
-/// Detached-only RFC §Branches, probe 6: two detached chains from one base
-/// carry equal fragment and row ids, and one `Session` scans and merges
-/// each correctly with nothing of the other chain consumed.
+/// Two detached chains from one base carry equal fragment and row ids, and one
+/// `Session` scans and merges each correctly with nothing of the other chain
+/// consumed.
 #[tokio::test]
 async fn rfc_detached_only_two_chains_with_equal_ids_scan_and_merge_in_one_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -8799,8 +8915,8 @@ async fn rfc_detached_only_two_chains_with_equal_ids_scan_and_merge_in_one_sessi
     );
 }
 
-/// Detached-only RFC §Resolution, probe 7: a dataset whose only linear
-/// manifest is `v1` opens cold by a detached id and chains on from it.
+/// A dataset whose only linear manifest is `v1` opens cold by a detached id and
+/// chains on from it.
 #[tokio::test]
 async fn rfc_detached_only_dataset_whose_only_linear_manifest_is_v1_opens_by_detached_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -8828,9 +8944,9 @@ async fn rfc_detached_only_dataset_whose_only_linear_manifest_is_v1_opens_by_det
     assert_eq!(rfc0067_ids(&d3).await, vec!["a1", "a2", "c1", "d1", "e1"]);
 }
 
-/// Detached-only RFC Unresolved question 2, probe 8: Lance accepts a
-/// detached id as a branch source, but the branch has no head: the shallow
-/// clone keeps the source's version number (`Manifest::shallow_clone`).
+/// Lance accepts a detached id as a branch source, but the branch has no head:
+/// the shallow clone keeps the source's version number
+/// (`Manifest::shallow_clone`).
 #[tokio::test]
 async fn rfc_detached_only_lance_branch_from_a_detached_version_has_no_head() {
     let dir = tempfile::tempdir().unwrap();
@@ -8886,7 +9002,8 @@ async fn rfc_detached_only_lance_branch_from_a_detached_version_has_no_head() {
     assert_eq!(rfc0067_ids(&chained).await, vec!["a1", "a2", "c1", "f1"]);
 }
 
-/// Ref-only retirement preserves descendant HEAD, fork-point and indexed origins.
+/// Removing an ancestor's ref breaks checkout by its native name, but a
+/// registered descendant still reads inherited files from its stored base paths.
 #[tokio::test]
 async fn native_ref_unlink_keeps_descendant_head_and_fork_point_readable() {
     use object_store::ObjectStoreExt;
@@ -8940,6 +9057,10 @@ async fn native_ref_unlink_keeps_descendant_head_and_fork_point_readable() {
     let refs = cold_root.list_branches().await.unwrap();
     assert_eq!(refs.len(), 1);
     assert!(refs.contains_key("c"));
+    assert!(matches!(
+        cold_root.checkout_version(("b", fork_point)).await,
+        Err(lance::Error::RefNotFound { .. })
+    ));
     let cold = cold_root
         .checkout_branch("c")
         .await
@@ -9176,7 +9297,7 @@ async fn row_identity_discovery_stamps_row_ids_and_rewrites_lance_13() {
             .await
             .unwrap(),
     );
-    let merge = omnigraph::loader::LoadMode::Merge;
+    let merge = omnigraph::loader::LoadMode::Replace;
     db.load_with_receipt("main", &row_identity_rows(0..32, 0), merge)
         .await
         .unwrap();
@@ -9274,7 +9395,7 @@ async fn row_identity_discovery_stamps_row_ids_and_rewrites_lance_13() {
         .await
         .unwrap();
     let person = stats
-        .tables
+        .datasets
         .iter()
         .find(|stat| stat.type_key == "node:Person")
         .expect("optimize reports the Person table");
@@ -9442,18 +9563,9 @@ async fn delete_chunk_reads_by_filter_form_issue_1295() {
     }
 }
 
-/// Issue #1264: the column patch an `update` stages. A `RewriteColumns`
-/// merge-insert of `(id, score)` over a table with a Blob and a vector column
-/// attaches one data file per touched fragment and never touches the Blob or
-/// vector bytes; it lists the join key in `fields_modified`, so as Lance
-/// stages it the touched fragments leave the `id` index. With the key removed
-/// from `fields_modified`, which the engine does because the patch rewrites
-/// the key byte for byte and moves no row, the index keeps them and still
-/// finds every row. Only the patched rows are restamped, with the read
-/// version plus one, and every row keeps its stable row id. Goes red if
-/// Lance stops listing the key (drop `keep_key_index_coverage`) or stops
-/// restamping or keeping row ids (revisit the change-feed's row-identity
-/// route for column patches).
+/// Issue #1264: a native RewriteColumns merge on the unenforced key writes
+/// only its non-key assignments, preserving the key index, Blob and vector
+/// files, stable row ids and the row versions of unmatched rows.
 #[tokio::test]
 async fn column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264() {
     use arrow_array::types::{Int32Type, UInt64Type};
@@ -9614,7 +9726,6 @@ async fn column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264
     assert_eq!(base.get_fragments().len(), 1);
     let fragment = base.get_fragments()[0].metadata().clone();
     assert_eq!(id_coverage(&base).await, vec![fragment.id as u32]);
-    let id_field = base.schema().field("id").unwrap().id as u32;
     let score_field = base.schema().field("score").unwrap().id as u32;
     let before = rows(&base).await;
 
@@ -9675,37 +9786,13 @@ async fn column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264
     for (old, new) in fragment.files.iter().zip(&patched.files) {
         assert_eq!(old.path, new.path, "the existing data files are kept");
     }
-    let mut patch_fields = patched.files.last().unwrap().fields.to_vec();
-    patch_fields.sort();
     assert_eq!(
-        patch_fields,
-        vec![id_field as i32, score_field as i32],
-        "the patch file holds the key and the patched column, never the Blob or vector"
+        patched.files.last().unwrap().fields.as_ref(),
+        &[score_field as i32],
+        "the patch only writes the assigned column"
     );
-    let mut modified = fields_modified.clone();
-    modified.sort();
-    assert_eq!(
-        modified,
-        vec![id_field, score_field],
-        "Lance lists the rewritten key in fields_modified"
-    );
-
-    // As staged, the touched fragment leaves the id index.
-    let as_staged = commit_detached(&base, staged.transaction.clone()).await;
-    assert!(
-        id_coverage(&as_staged).await.is_empty(),
-        "a listed key withdraws the touched fragment from the key's index"
-    );
-
-    // Without the key in fields_modified, the index keeps the fragment.
-    let mut transaction = staged.transaction.clone();
-    if let Operation::Update {
-        fields_modified, ..
-    } = &mut transaction.operation
-    {
-        fields_modified.retain(|field| *field != id_field);
-    }
-    let kept = commit_detached(&base, transaction).await;
+    assert_eq!(fields_modified.as_slice(), &[score_field]);
+    let kept = commit_detached(&base, staged.transaction).await;
     assert_eq!(id_coverage(&kept).await, vec![fragment.id as u32]);
     let after = rows(&kept).await;
     for (old, new) in before.iter().zip(&after) {
@@ -9737,5 +9824,101 @@ async fn column_patch_keeps_blob_files_row_ids_and_key_index_coverage_issue_1264
             vec![(id.clone(), expected)],
             "{id}: the kept index finds the row once, with its patched value"
         );
+    }
+}
+
+// --- Guard: an untrainable vector column is `Error::Unprocessable` ---------
+//
+// `TableStore::stage_index_fold` rebuilds a lagging vector index
+// whole and skips, as pending index work, exactly the column Lance cannot
+// train: it matches the typed `lance::Error::Unprocessable` of the uncommitted
+// build and treats every other failure as an error, so a storage fault during
+// a rebuild is never reported as a column that "cannot train". Lance 13 raises
+// `Unprocessable` only from vector training (`train_kmeans` and the PQ
+// trainers), when the finite, non-null vectors are fewer than the centroids to
+// train; a column whose vectors are all null or all non-finite has none. A
+// column with at least one such vector builds, even with fewer vectors than
+// partitions. When this goes red the variant or the training rule moved:
+// re-derive the fold's skip from the new one before changing the test.
+#[tokio::test]
+async fn vector_index_build_without_trainable_vectors_is_unprocessable_lance_13() {
+    use arrow_array::{BooleanArray, FixedSizeListArray, Float32Array};
+    use lance::index::vector::VectorIndexParams;
+    use lance_linalg::distance::MetricType;
+
+    const DIMENSION: usize = 4;
+    const ROWS: usize = 8;
+
+    /// A nullable vector column whose first `valid` rows are non-null and
+    /// hold `value` in every component.
+    async fn vector_dataset(uri: &str, valid: usize, value: f32) -> Dataset {
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "vector",
+                DataType::FixedSizeList(item.clone(), DIMENSION as i32),
+                true,
+            ),
+        ]));
+        let validity = BooleanArray::from((0..ROWS).map(|row| row < valid).collect::<Vec<_>>());
+        let vectors = FixedSizeListArray::new(
+            item,
+            DIMENSION as i32,
+            Arc::new(Float32Array::from(vec![value; ROWS * DIMENSION])),
+            Some(validity.values().clone().into()),
+        );
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..ROWS as i32)),
+                Arc::new(vectors),
+            ],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            uri,
+            Some(WriteParams {
+                mode: WriteMode::Create,
+                enable_stable_row_ids: true,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    for (name, valid, value, partitions, trainable) in [
+        ("every vector null", 0, 1.0, 1, false),
+        ("every vector non-finite", ROWS, f32::NAN, 1, false),
+        ("one vector", 1, 1.0, 1, true),
+        ("fewer vectors than partitions", 3, 1.0, 4, true),
+    ] {
+        let uri = format!(
+            "{}/{}.lance",
+            dir.path().to_str().unwrap(),
+            name.replace(' ', "_")
+        );
+        let mut ds = vector_dataset(&uri, valid, value).await;
+        let params = VectorIndexParams::ivf_flat(partitions, MetricType::L2);
+        let built = ds
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .name("vector_idx".to_string())
+            .replace(true)
+            .execute_uncommitted()
+            .await;
+        match built {
+            Ok(_) => assert!(trainable, "{name}: Lance built an index it cannot train"),
+            Err(error) => {
+                assert!(!trainable, "{name}: {error}");
+                assert!(
+                    matches!(error, lance::Error::Unprocessable { .. }),
+                    "{name}: an untrainable column must surface as Unprocessable: {error:?}"
+                );
+            }
+        }
     }
 }

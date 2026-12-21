@@ -178,7 +178,9 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         support::apply_cluster_fixture(dir.path()).await;
 
-        let graph_uri = format!("{root}/graphs/knowledge.omni");
+        let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+            .await
+            .unwrap();
         let db = session(Omnigraph::open(&graph_uri).await.unwrap());
         db.load_jsonl(
             "{\"type\":\"Person\",\"data\":{\"name\":\"Ada\"}}\n",
@@ -231,7 +233,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     let load = IngestRequest {
         branch: None,
         from: None,
-        mode: Some(LoadMode::Append),
+        mode: LoadMode::Append,
         data: json!({
             "type": "Person",
             "data": {
@@ -255,7 +257,9 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     assert_eq!(load_status, StatusCode::OK, "{load_body}");
     assert_eq!(load_body["nodes"][0]["entities_loaded"], 1, "{load_body}");
 
-    let graph_uri = format!("{root}/graphs/knowledge.omni");
+    let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+        .await
+        .unwrap();
     let reopened = Omnigraph::open(&graph_uri).await.unwrap();
     let copied = read_managed_blob_bytes(&reopened, "Person", "Grace", "avatar").await;
     assert_eq!(copied, external_blob_payload.as_bytes());
@@ -268,7 +272,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     let missing = IngestRequest {
         branch: None,
         from: None,
-        mode: Some(LoadMode::Append),
+        mode: LoadMode::Append,
         data: json!({
             "type": "Person",
             "data": {
@@ -321,7 +325,9 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
             .method(Method::POST)
             .uri("/graphs/knowledge/queries/find_person")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"params": {"name": "Ada"}}).to_string()))
+            .body(Body::from(
+                json!({"expect_mutation":false,"params": {"name": "Ada"}}).to_string(),
+            ))
             .unwrap(),
     )
     .await
@@ -373,7 +379,9 @@ async fn server_boots_azure_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         support::apply_cluster_fixture(dir.path()).await;
 
-        let graph_uri = format!("{root}/graphs/knowledge.omni");
+        let graph_uri = omnigraph_cluster::resolve_graph_storage_uri(&root, "knowledge")
+            .await
+            .unwrap();
         let db = session(Omnigraph::open(&graph_uri).await.unwrap());
         db.load_jsonl(
             "{\"type\":\"Person\",\"data\":{\"name\":\"Ada\"}}\n",
@@ -424,7 +432,9 @@ async fn server_boots_azure_cluster_from_bare_storage_uri_and_serves_query() {
             .method(Method::POST)
             .uri("/graphs/knowledge/queries/find_person")
             .header("content-type", "application/json")
-            .body(Body::from(json!({"params": {"name": "Ada"}}).to_string()))
+            .body(Body::from(
+                json!({"expect_mutation":false,"params": {"name": "Ada"}}).to_string(),
+            ))
             .unwrap(),
     )
     .await

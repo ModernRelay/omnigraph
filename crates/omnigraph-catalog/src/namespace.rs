@@ -1,10 +1,7 @@
-// Both the read namespace (BranchManifestNamespace) and the write namespace
-// (StagedTableNamespace) are now test-only contract validation. Reads open
-// sub-tables directly by location+version (DatasetEntry::open, Fix 2), and
-// writes open the table head directly by URI (TableStore::open_dataset_head,
-// RFC-013 step 3a), so nothing in production routes through the Lance namespace
-// anymore. These impls are retained only to validate the LanceNamespace
-// contract in unit tests.
+// The read namespace (BranchManifestNamespace) and the write namespace
+// (StagedTableNamespace) only check the LanceNamespace contract in unit tests. In
+// production, reads open a table by location and version (DatasetEntry::open) and
+// writes open it by URI (TableStore::open_dataset_head).
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -206,7 +203,11 @@ impl LanceNamespace for BranchManifestNamespace {
             table: Some(entry.type_key.clone()),
             namespace: Some(Vec::new()),
             version: Some(entry.published_dataset_version as i64),
-            location: Some(table_uri.clone()),
+            // A managed Lance open qualifies the storage root with its requested branch.
+            location: Some(
+                table_uri_for_path(&self.root_uri, &entry.dataset_path, None)
+                    .map_err(|e| namespace_internal_error(e.to_string()))?,
+            ),
             table_uri: request.with_table_uri.unwrap_or(false).then_some(table_uri),
             schema: None,
             storage_options: None,
@@ -358,7 +359,11 @@ impl LanceNamespace for StagedTableNamespace {
             table: Some(self.table_key().to_string()),
             namespace: Some(Vec::new()),
             version: Some(ds.version().version as i64),
-            location: Some(table_uri.clone()),
+            // A managed Lance open qualifies the storage root with its requested branch.
+            location: Some(
+                table_uri_for_path(&self.root_uri, &self.table_path, None)
+                    .map_err(|e| namespace_internal_error(e.to_string()))?,
+            ),
             table_uri: request.with_table_uri.unwrap_or(false).then_some(table_uri),
             schema: None,
             storage_options: None,
@@ -447,14 +452,7 @@ impl LanceNamespace for StagedTableNamespace {
             .await
             .map_err(|e| namespace_internal_error(e.to_string()))?;
         let version_info = self
-            .to_table_version(
-                &ds,
-                &lance::dataset::Version {
-                    version: ds.version().version,
-                    timestamp: ds.version().timestamp,
-                    metadata: ds.version().metadata,
-                },
-            )
+            .to_table_version(&ds, &ds.version())
             .map_err(|e| namespace_internal_error(e.to_string()))?;
         Ok(DescribeTableVersionResponse::new(version_info))
     }

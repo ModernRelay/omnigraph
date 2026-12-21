@@ -6,6 +6,7 @@ use futures::TryStreamExt;
 use lance::Dataset;
 use lance_table::format::Fragment;
 
+use crate::branch_rows::BranchRows;
 use crate::error::{OmniError, Result};
 use crate::history::{self, Appended, HistoryRecord};
 use crate::record::expand_from_storage;
@@ -21,7 +22,7 @@ use super::layout::{
     history_block_object_id, history_merge_object_id, replaced_table_object_id, table_object_id,
 };
 use super::metadata::TableVersionMetadata;
-use super::migrations::{guard_row_layout, read_stamp};
+use super::migrations::{guard_row_layout, guard_stamp};
 use super::{
     HistoryReleaseBytes, MAIN_BRANCH_HEAD_KEY, OBJECT_TYPE_GRAPH_COMMIT, OBJECT_TYPE_HISTORY_BLOCK,
     OBJECT_TYPE_HISTORY_MERGE, OBJECT_TYPE_REPLACED_TABLE, OBJECT_TYPE_SETTLED_COMMIT,
@@ -40,7 +41,7 @@ pub struct DatasetEntry {
     pub entity_count: u64,
     pub version_metadata: TableVersionMetadata,
     /// The `__manifest` version whose publish wrote this registration: the
-    /// clock the projection orders registrations by (RFC 0062).
+    /// clock the projection orders registrations by (ADR 0062).
     pub manifest_version: u64,
 }
 
@@ -64,9 +65,7 @@ impl DatasetEntry {
             && self.dataset_path == other.dataset_path
             && self.published_dataset_version == other.published_dataset_version
             && self.native_dataset_branch == other.native_dataset_branch
-            && self
-                .version_metadata
-                .same_read_witness(&other.version_metadata)
+            && self.version_metadata == other.version_metadata
     }
 }
 
@@ -84,6 +83,11 @@ pub struct ManifestState {
     /// its `writer_epoch` row's when that branch incarnation wrote the row, 0
     /// with no row or with one its fork source wrote.
     pub writer_epoch: u64,
+    /// The branch rows of this SAME manifest version's config map: the live
+    /// branch set when the version is main's, a tree's tombstone otherwise
+    /// (ADR "Branch existence in the catalog"); decoded once per version and
+    /// shared by every state and snapshot of it.
+    pub branch_rows: Arc<BranchRows>,
 }
 
 /// The `writer_epoch` row, a control fact: the JSON payload of its `metadata`
@@ -94,6 +98,9 @@ pub struct ManifestState {
 pub struct WriterEpochRow {
     /// The generation of the process allowed to move the branch's head.
     pub(crate) epoch: u64,
+    /// Cluster ledger generation captured by a managed claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) admission: Option<u64>,
     /// The Lance native ref the row was written on, `None` on main.
     pub(crate) native: Option<String>,
     /// The ULID the operation that wrote the row minted before its first
@@ -173,7 +180,6 @@ pub struct GraphLineageRow {
     pub graph_manifest_version: u64,
     /// The greatest generation among the commit's parents plus one; the
     /// genesis commit is generation 0.
-    #[serde(default)]
     pub generation: u64,
     pub parent_commit_id: Option<String>,
     pub merged_parent_commit_id: Option<String>,
@@ -818,6 +824,9 @@ pub(crate) struct ManifestRows {
     pub(crate) schema_contract: Option<SchemaContractRow>,
     pub(crate) registry: LineageRegistry,
     pub(crate) writer_epoch: Option<WriterEpochRow>,
+    /// The rows the version file's config map carries; nothing of them is in
+    /// the data file, so [`Self::to_batch`] writes none.
+    pub(crate) branch_rows: Arc<BranchRows>,
 }
 
 /// The columns of a [`manifest_schema`] batch under construction, one entry
@@ -1000,7 +1009,6 @@ impl ManifestRows {
         }
     }
 
-    /// The record of the head or of the buffered commit `graph_commit_id`.
     pub(crate) fn record(&self, graph_commit_id: &str) -> Option<HistoryRecord> {
         let held = std::iter::once(&self.head).chain(self.buffer.commits());
         held.into_iter()
@@ -1016,6 +1024,7 @@ impl ManifestRows {
             &self.tables,
             &self.head,
             self.writer_epoch.as_ref(),
+            &self.branch_rows,
             version,
             native_branch,
         )?;
@@ -1024,13 +1033,15 @@ impl ManifestRows {
     }
 }
 
-/// The visible state of the `table` rows, the head commit's record and the
-/// `writer_epoch` row of one `__manifest` version, as [`ManifestRows::state`]
-/// reads it. A commit's own record holds no control fact and passes `None`.
+/// The visible state of the `table` rows, the head commit's record, the
+/// `writer_epoch` row and the branch rows of one `__manifest` version, as
+/// [`ManifestRows::state`] reads it. A commit's own record holds no control
+/// fact and passes `None` and an empty row set.
 pub(crate) fn manifest_state(
     tables: &[TableRow],
     head: &GraphLineageRow,
     writer_epoch: Option<&WriterEpochRow>,
+    branch_rows: &Arc<BranchRows>,
     version: u64,
     native_branch: Option<&str>,
 ) -> Result<ManifestState> {
@@ -1060,6 +1071,7 @@ pub(crate) fn manifest_state(
             .into_iter()
             .collect(),
         writer_epoch: WriterEpochRow::resolved(writer_epoch, native_branch),
+        branch_rows: Arc::clone(branch_rows),
     })
 }
 
@@ -1113,18 +1125,27 @@ pub(crate) async fn read_manifest_rows_projected(dataset: &Dataset) -> Result<Ma
 pub(crate) async fn read_manifest_rows_with_contract(
     dataset: &Dataset,
 ) -> Result<(ManifestRows, Result<SchemaContractRow>)> {
+    let (rows, contract, _) = read_manifest_rows_with_contract_and_batch(dataset).await?;
+    Ok((rows, contract))
+}
+
+/// [`read_manifest_rows_with_contract`] keeping the stored batch when the
+/// scan read every column cleanly: the hot fragment's rows as
+/// [`rows_of_batch`] reads them back, for the coordinator's publisher to hold
+/// as its acknowledged image, so its first publish rereads nothing.
+pub(crate) async fn read_manifest_rows_with_contract_and_batch(
+    dataset: &Dataset,
+) -> Result<(ManifestRows, Result<SchemaContractRow>, Option<RecordBatch>)> {
+    guard_row_layout(dataset)?;
     let content_shape = require_schema_content(dataset);
-    let scan_dataset = if content_shape.is_ok()
-        && !dataset
-            .schema()
-            .metadata
-            .contains_key(crate::migrations::UPGRADE_PENDING_KEY)
-    {
+    let scan_dataset = if content_shape.is_ok() {
         crate::instrumentation::manifest_scan_dataset(dataset).await?
     } else {
         dataset.clone()
     };
-    let (rows, error) = scan_manifest_rows(&scan_dataset, content_shape.is_ok()).await?;
+    let with_content = content_shape.is_ok();
+    let (rows, error, batches) = scan_rows_and_batches(&scan_dataset, with_content).await?;
+    let clean = error.is_none();
     let contract = content_shape.and(error.map_or(Ok(()), Err)).and_then(|()| {
         finish_schema_contract_row(
             rows.schema_contract.clone(),
@@ -1132,7 +1153,14 @@ pub(crate) async fn read_manifest_rows_with_contract(
             dataset.version().version,
         )
     });
-    Ok((rows, contract))
+    let batch = match (with_content && clean, batches.first()) {
+        (true, Some(first)) => Some(
+            datafusion::arrow::compute::concat_batches(&first.schema(), &batches)
+                .map_err(OmniError::arrow_internal)?,
+        ),
+        _ => None,
+    };
+    Ok((rows, contract, batch))
 }
 
 async fn scan_manifest_rows(
@@ -1140,7 +1168,8 @@ async fn scan_manifest_rows(
     with_content: bool,
 ) -> Result<(ManifestRows, Option<OmniError>)> {
     guard_row_layout(dataset)?;
-    scan_rows_unguarded(dataset, with_content).await
+    let (rows, error, _) = scan_rows_and_batches(dataset, with_content).await?;
+    Ok((rows, error))
 }
 
 /// The fragment of a `__manifest` version that holds its head row, buffer,
@@ -1183,27 +1212,55 @@ fn hot_scanner(dataset: &Dataset) -> Result<lance::dataset::scanner::Scanner> {
     Ok(scanner)
 }
 
-/// [`scan_manifest_rows`] without the stamp and pending-key guard, which the
-/// caller has answered for. Reads the hot fragment only.
-async fn scan_rows_unguarded(
+/// [`read_manifest_rows`] with the stored batch the rows were decoded from,
+/// the hot fragment's rows as [`rows_of_batch`] reads them back, for a
+/// publisher to hold as its acknowledged image.
+pub(crate) async fn read_manifest_rows_and_batch(
+    dataset: &Dataset,
+) -> Result<(ManifestRows, RecordBatch)> {
+    guard_row_layout(dataset)?;
+    let (rows, content_error, batches) = scan_rows_and_batches(dataset, true).await?;
+    if let Some(error) = content_error {
+        return Err(error);
+    }
+    let schema = batches
+        .first()
+        .ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "`__manifest` version {} holds no row",
+                dataset.version().version
+            ))
+        })?
+        .schema();
+    let batch = datafusion::arrow::compute::concat_batches(&schema, &batches)
+        .map_err(OmniError::arrow_internal)?;
+    Ok((rows, batch))
+}
+
+/// Scan the hot fragment and retain the batches for the publisher.
+async fn scan_rows_and_batches(
     dataset: &Dataset,
     with_content: bool,
-) -> Result<(ManifestRows, Option<OmniError>)> {
+) -> Result<(ManifestRows, Option<OmniError>, Vec<RecordBatch>)> {
     crate::instrumentation::record_manifest_scan();
     let mut scanner = hot_scanner(dataset)?;
     scanner
         .project(&crate::record::packed_projection(dataset, with_content))
         .map_err(OmniError::storage)?;
-    let mut batches = scanner
+    let mut stream = scanner
         .try_into_stream()
         .await
         .map_err(OmniError::storage)?;
     let mut rows = RowsDecoder::default();
-    while let Some(batch) = batches.try_next().await.map_err(OmniError::storage)? {
+    let mut batches = Vec::new();
+    while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
         rows.push(&batch, Some(dataset.version().version), with_content)?;
+        batches.push(batch);
     }
     let error = rows.content_error.take();
-    Ok((rows.finish()?, error))
+    let mut rows = rows.finish()?;
+    rows.branch_rows = Arc::new(BranchRows::decode(dataset.manifest())?);
+    Ok((rows, error, batches))
 }
 
 /// The registry rows of `fragments`, cold fragments of `dataset`, which hold
@@ -1213,6 +1270,7 @@ pub(crate) async fn read_cold_registry(
     dataset: &Dataset,
     fragments: &[Fragment],
 ) -> Result<LineageRegistry> {
+    guard_stamp(dataset)?;
     if fragments.is_empty() {
         return Ok(LineageRegistry::default());
     }
@@ -1234,6 +1292,8 @@ pub(crate) async fn read_cold_registry(
 }
 
 /// Strict decoding of the acknowledged batch retained by the publisher cache.
+/// The batch holds the data file's rows alone; the caller decodes the branch
+/// rows from the version file it retained beside the batch.
 pub(crate) fn rows_of_batch(stored: &RecordBatch) -> Result<ManifestRows> {
     let mut rows = RowsDecoder::default();
     rows.push(stored, None, true)?;
@@ -1554,6 +1614,7 @@ impl RowsDecoder {
             buffer: CommitBuffer { commits, replaced },
             registry,
             writer_epoch: self.writer_epoch,
+            branch_rows: Arc::default(),
         })
     }
 
@@ -1588,35 +1649,6 @@ pub async fn read_manifest_state(dataset: &Dataset) -> Result<ManifestState> {
         dataset.version().version,
         dataset.manifest().branch.as_deref(),
     )
-}
-
-/// The visible state and the schema contract of a version the offline storage
-/// upgrade wrote, from one scan. Unlike every other reader it reads through
-/// the pending key main's conversion carries, so the upgrade can compare and
-/// validate what it converted before it activates the root. The stamp must
-/// still be one this build serves, and the version must hold the contract.
-#[doc(hidden)]
-pub async fn read_converted_state(dataset: &Dataset) -> Result<(ManifestState, SchemaContractRow)> {
-    let version = dataset.version().version;
-    let stamp = read_stamp(dataset).ok_or_else(|| {
-        OmniError::manifest(format!(
-            "__manifest version {version} carries no internal-schema stamp that is a version \
-             number; a converted version is stamped"
-        ))
-    })?;
-    crate::migrations::refuse_if_stamp_unsupported(stamp)?;
-    require_schema_content(dataset)?;
-    let (rows, content_error) = scan_rows_unguarded(dataset, true).await?;
-    if let Some(error) = content_error {
-        return Err(error);
-    }
-    let state = rows.state(version, dataset.manifest().branch.as_deref())?;
-    let contract = finish_schema_contract_row(
-        rows.schema_contract,
-        rows.schema_contract_head.as_ref(),
-        version,
-    )?;
-    Ok((state, contract))
 }
 
 /// The visible table state of `dataset`'s version and the rows it was read
@@ -1692,17 +1724,6 @@ pub(crate) async fn read_manifest_entries(
             Ok(dataset_entry(registration, &pin))
         })
         .collect()
-}
-
-pub(crate) async fn read_manifest_table_registrations(
-    dataset: &Dataset,
-) -> Result<Vec<TableRegistration>> {
-    Ok(read_manifest_rows_projected(dataset)
-        .await?
-        .tables
-        .into_iter()
-        .map(|table| table.registration)
-        .collect())
 }
 
 pub(crate) fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
@@ -1797,17 +1818,14 @@ pub(crate) fn schema_contract_from_batch(
 }
 
 fn require_schema_content(dataset: &Dataset) -> Result<()> {
-    let stamp = read_stamp(dataset);
-    if !stamp.is_some_and(crate::migrations::is_served_stamp)
-        || crate::record::SCHEMA_CONTENT_COLUMNS
-            .iter()
-            .any(|name| dataset.schema().field(name).is_none())
+    guard_stamp(dataset)?;
+    if crate::record::SCHEMA_CONTENT_COLUMNS
+        .iter()
+        .any(|name| dataset.schema().field(name).is_none())
     {
         return Err(OmniError::manifest_internal(format!(
-            "__manifest version {} carries no schema_contract row: it was written at internal \
-             schema v{}, before the contract lived in the manifest",
-            dataset.version().version,
-            stamp.map_or("?".to_string(), |stamp| stamp.to_string())
+            "__manifest version {} carries no schema_contract row: schema content columns are missing",
+            dataset.version().version
         )));
     }
     for name in crate::record::SCHEMA_CONTENT_COLUMNS {

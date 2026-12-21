@@ -51,24 +51,13 @@ target explicitly; nullable targets may remain null. See [`search.md`](search.md
 
 Use `@id`, `@src`, and `@dst` for system fields in queries. Edge constraints may
 name `@src`/`@dst`; no constraint may name `@id` (identity is already the row
-key). Name rules depend on the graph's vintage:
+key). Schema IR v5 requires `system-columns`. The physical names are
+`__id`, `__src` and `__dst`. Ordinary properties may use `id`, `src` and `dst`.
+Every name beginning `_` is reserved. Edge types also reserve `from` and `to`
+for endpoint arguments.
 
-- **New graphs** store system fields as `__id`, `__src`, and `__dst`,
-  and may declare ordinary properties named `id`, `src`, or `dst`. Every
-  property name beginning `_` is reserved.
-- **Legacy graphs** (spellings kept by `omnigraph upgrade`) retain physical
-  `id`/`src`/`dst` and refuse `id` and `__id` on any type, `src`/`dst` and
-  `__src`/`__dst` on edges, and Lance's virtual column names (`_rowid`,
-  `_rowaddr`, …). Other `_` names are still accepted there, but they block
-  `schema upgrade-system-columns`.
-- **All vintages:** `from` and `to` are reserved edge property names (insert
-  endpoints), and `_distance`/`_score` are refused as property names.
-
-Inspect `system_columns` in `schema show --json` rather than inferring the
-graph vintage from the binary. Writing bare `src` in an edge constraint on a
-new graph fails at `init`/`schema plan` (offline `lint` does not catch it) with
-`unknown property reference 'Knows.src'; the system field is '@src'`; respell
-local `.pg` files after `schema upgrade-system-columns`.
+Inspect `system_columns` in `schema show --json`. Bare `src` in an edge constraint
+names a user property. To constrain the source endpoint, use `@src`.
 
 ### Edge constraints go inside a body block
 
@@ -83,11 +72,11 @@ edge PartOfArtifact: Chunk -> InformationArtifact @card(1..1) {
 An edge may declare `@key(@src, @dst)` (plus additional non-null scalar
 properties) to derive identity from that tuple. Both endpoints are required
 key members. Declare it when creating the type: adding, removing, or changing
-a key on an existing edge type is refused by the planner. Repeated inserts of
-the same key upsert the edge; without a key, repeated endpoint pairs remain
+a key on an existing edge type is refused by the planner. A repeated key fails on `insert`.
+Use `upsert` to edit the edge. Without a key, repeated endpoint pairs remain
 distinct edges. The derived id orders `@src`, `@dst`, then scalar members in
 catalog order (not declaration order), so omit `id` rather than building it by
-hand. Edges cannot be `update`d (`T16`): re-insert a keyed edge to change its
+hand. Edges cannot be `update`d (`T16`): use `upsert` on a keyed edge to change its
 non-key properties. The property-level `@key` shorthand is refused on edge
 properties.
 
@@ -151,10 +140,9 @@ unsupported. Pattern:
 
 1. Add as optional: `new_prop: String?`
 2. Apply
-3. Backfill via a `mutate` or `load --mode merge`
-4. Keep it optional: tightening `T?` -> `T` is currently refused by the planner
-   (a property-type change, OG-MF-106). Enforce presence at write time by
-   convention until required-tightening ships as a migration step.
+3. Backfill via `update` or a keyed `load --mode upsert`
+4. Promote it: change `new_prop: String?` to `new_prop: String` and apply. The
+   constraints section below says when that apply is refused.
 
 ### Enum widening is a supported apply
 
@@ -209,7 +197,7 @@ No concurrent mutations during an apply. Plan for a short read-only window.
 **Property-level shorthand:**
 - `@key` — single-property node key
 - `@unique` — single-property uniqueness constraint
-- `@index` — single-property index intent (currently materialized automatically only for node properties). A String property used in `search`, `fuzzy`, `match_text` or `bm25` must declare it, or the call is refused at type check (`T27`); an enum takes no full-text index (compare it with `=`)
+- `@index` — single-property index intent (currently materialized automatically only for node properties). A String property used in `search`, `fuzzy`, `match_text` or `bm25` must declare it (or be a one-property `@key`), or the call is refused at type check (`T27`); an enum takes no full-text index (compare it with `=`)
 - `@embed("source_prop")` — associates a node Vector property with a String source; does not populate it during writes
 - `@description("...")` — metadata (no migration impact)
 

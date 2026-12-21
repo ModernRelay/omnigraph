@@ -73,20 +73,20 @@ fn refuses_unknown_or_unobserved_faults() {
     }
 }
 
-/// A concurrent block runs under the DST runner only; a script entry the run
-/// never makes starves the block (the session names the entry), and a script
-/// whose next entry never arrives starves it after half the case budget.
+/// A scripted concurrent block runs under the DST runner only; an entry the
+/// run never makes starves the block (the session names it), and one whose
+/// next entry never arrives starves it after half the case budget.
 #[test]
 fn concurrent_block_refusals() {
     let expected = if cfg!(tokio_unstable) {
         [
-            "omnigraph-engine/local-filesystem without seams or concurrent blocks",
+            "has no door for step 1 (concurrent: gates)",
             "finished without its entry 2 `put no_such_object_is_ever_written`",
-            "starved: neither an entry nor a request arrived for 2.0 s of wall time after entry 2 `start`",
+            "starved: neither an entry nor a request arrived for 4.0 s of wall time after entry 2 `start`",
         ]
     } else {
         [
-            "omnigraph-engine/local-filesystem without seams or concurrent blocks",
+            "has no door for step 1 (concurrent: gates)",
             "DST runner is unavailable",
             "DST runner is unavailable",
         ]
@@ -151,6 +151,29 @@ fn report(output: &std::process::Output) -> (std::path::PathBuf, serde_json::Val
     let value = serde_json::from_slice(&std::fs::read(&path).expect("read retained report"))
         .expect("structured summary");
     (path, value)
+}
+
+/// A free-running block replays under `--measure`, where each session's request
+/// counts are replay-compared: its work on Lance's CPU pool takes no virtual
+/// time, so one seed gives one schedule.
+#[cfg(tokio_unstable)]
+#[test]
+fn free_running_block_replays_under_measure() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("cases/concurrent_free_running_block_replays_under_measure.gqt");
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(case)
+        .args(["--measure", "--artifacts"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(tokio_unstable)]
@@ -492,7 +515,7 @@ fn trace_flag_requires_a_selected_dst_environment() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--trace requires a selected DST environment")
+            .contains("has no door for --trace (request ledger)")
     );
     assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
     assert!(!dir.path().join("trace").exists());
@@ -627,7 +650,7 @@ fn external_store_admission_refuses_before_workers() {
         (
             text.clone(),
             Some("memory://unsupported"),
-            "--store requires a file://, s3:// or az:// URI",
+            "--store requires a file://, s3://, az:// or gs:// URI",
         ),
     ] {
         std::fs::write(&path, text).unwrap();
@@ -670,7 +693,7 @@ fn measure_requires_a_selected_dst_environment() {
     assert!(!output.status.success());
     assert!(
         String::from_utf8_lossy(&output.stderr)
-            .contains("--measure requires a selected DST environment")
+            .contains("has no door for --measure (request ledger)")
     );
     assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
 }
@@ -769,9 +792,9 @@ fn server_target_admission_refuses_before_workers() {
     for (fixture, expected) in [
         (
             "--- csv people.csv\nid\n1\n",
-            "`--- csv` fixtures (engine execution only)",
+            "has no door for `--- csv` fixtures (csv fixtures)",
         ),
-        ("", "load csv source without an absolute URI"),
+        ("", "load csv source without an absolute URI: local files"),
     ] {
         std::fs::write(
             &csv_case,
@@ -979,12 +1002,12 @@ fn prepared_store_under_dst_runs_a_concurrent_block_and_leaves_the_root_unchange
     let path = dir.path().join("prepared.gqt");
     std::fs::write(
         &path,
-        "# issue: none\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine-dst\n    storage: in-memory-object-store\n    seeds: [0]\n\n--- concurrent\nw1: query add_bob() { insert Person { name: \"bob\" } }\nr1: query all() { match { $p: Person } return { $p.name } }\norder: w1 park put __manifest/_versions/, r1 start, w1 put __manifest/_versions/, w1, r1\n--- expect\nw1: ok\nr1: ok\n\n--- query\nquery all() { match { $p: Person } return { $p.name } }\n--- expect unordered\n{\"p.name\":\"alice\"}\n{\"p.name\":\"bob\"}\n--- expect shape\np.name: String\n",
+        "# issue: none\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine-dst\n    storage: in-memory-object-store\n    seeds: [0]\n\n--- concurrent scripted\nw1: query add_bob() { insert Person { name: \"bob\" } }\nr1: query all() { match { $p: Person } return { $p.name } }\norder: w1 park put __manifest/_versions/, r1 start, w1 put __manifest/_versions/, w1, r1\n--- expect\nw1: ok\nr1: ok\n\n--- query\nquery all() { match { $p: Person } return { $p.name } }\n--- expect unordered\n{\"p.name\":\"alice\"}\n{\"p.name\":\"bob\"}\n--- expect shape\np.name: String\n",
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
         .arg(&path)
-        .args(["--store", &uri, "--measure"])
+        .args(["--store", &uri, "--measure", "--jobs", "2"])
         .arg("--artifacts")
         .arg(dir.path())
         .output()
@@ -1539,8 +1562,29 @@ fn selecting_engine_does_not_allow_blessing_a_shared_case() {
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
 
-/// The measured counts are report output, not case evidence: the case format
-/// has no expect mode for them.
+/// A case that bounds a step's requests is refused under a direct engine
+/// environment before any worker: the ledger the section reads runs under DST.
+#[test]
+fn expect_requests_requires_dst_environments() {
+    const CASE: &str = "# issue: none\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n--- schema\nnode Person { name: String @key }\n--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n--- mutate\nquery add_bob() { insert Person { name: \"bob\" } }\n--- expect affected: nodes=1 edges=0\n--- expect requests\ntotal <= 100\n";
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capped_on_the_engine.gqt");
+    std::fs::write(&path, CASE).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("has no door for step 1 (expect requests: request ledger)"),
+        "{error}"
+    );
+    assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
+}
+
+/// The measured counts of a run are report output; a case that pins them
+/// bounds a step with `--- expect requests`.
 #[cfg(tokio_unstable)]
 #[test]
 fn measure_counts_schema_contract_requests_issue_817() {
@@ -1867,6 +1911,81 @@ fn clone_cases_run_against_a_bucket() {
     });
 }
 
+/// A clone in a simulated bucket reads its base and writes its own root through
+/// the control adapter and Lance: the S3 clone path with no bucket to run it on.
+/// A `.gqt` case cannot give its bucket a second name, nor put a folder marker in it.
+#[test]
+fn a_clone_runs_on_a_simulated_bucket() {
+    let bucket = omnigraph_storage::simulated_bucket::SimulatedBucket::new(
+        omnigraph_storage::simulated_bucket::Provider::S3,
+    );
+    let _names = bucket
+        .answer_to(&["gqt-simulated-clone", "gqt-simulated-clone-again"])
+        .unwrap();
+    let base = "s3://gqt-simulated-clone/base";
+    let clone = "s3://gqt-simulated-clone/clone";
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let load = |db: omnigraph::db::Omnigraph, name: &str, mode: omnigraph::loader::LoadMode| {
+        let row = format!("{{\"type\":\"Person\",\"data\":{{\"name\":\"{name}\"}}}}");
+        async move {
+            omnigraph::Session::from_defaults(std::sync::Arc::new(db), Default::default())
+                .load_jsonl(&row, mode)
+                .await
+                .unwrap();
+        }
+    };
+    runtime.block_on(async {
+        let db = omnigraph::db::Omnigraph::init(base, "node Person { name: String @key }")
+            .await
+            .unwrap();
+        load(db, "alice", omnigraph::loader::LoadMode::Overwrite).await;
+    });
+    let before = listing(&runtime, base);
+    assert_eq!(person_names(&runtime, clone, Some(base), "main"), ["alice"]);
+    runtime.block_on(async {
+        let db = omnigraph::db::Omnigraph::open_clone(base, clone)
+            .await
+            .unwrap();
+        load(db, "bob", omnigraph::loader::LoadMode::Append).await;
+    });
+    assert_eq!(
+        person_names(&runtime, clone, Some(base), "main"),
+        ["alice", "bob"]
+    );
+    assert_eq!(person_names(&runtime, base, None, "main"), ["alice"]);
+    assert_eq!(
+        listing(&runtime, base),
+        before,
+        "the base's listing and ETags are as they were"
+    );
+
+    runtime.block_on(async { bucket.put_empty("base/").await.unwrap() });
+    let marked = listing(&runtime, base);
+    assert_eq!(
+        person_names(&runtime, clone, Some(base), "main"),
+        ["alice", "bob"],
+        "a folder marker at the base's key changes nothing for a clone beside it"
+    );
+    let inside = "s3://gqt-simulated-clone-again/base/inner";
+    let refused = runtime.block_on(async {
+        omnigraph::db::Omnigraph::open_clone(base, inside)
+            .await
+            .err()
+            .map(|error| error.to_string())
+    });
+    assert!(
+        refused
+            .as_deref()
+            .is_some_and(|text| text.contains("do not contain each other")),
+        "a clone root inside its base under the bucket's second name: {refused:?}"
+    );
+    assert_eq!(
+        listing(&runtime, base),
+        marked,
+        "a refused open writes nothing into the base"
+    );
+}
+
 /// A case cannot name the paths and file kinds `--check` is handed.
 #[test]
 fn check_reports_a_path_that_names_no_case_and_checks_the_rest() {
@@ -1947,4 +2066,342 @@ name: String
         ]
     );
     assert_eq!(objects[0]["path"], empty.display().to_string());
+}
+
+/// Every shape of a concurrent block the parser refuses, one fixture per
+/// shape under `tests/fixtures/check/concurrent/`, read by `--check`: the
+/// refusal texts are the format's contract, pinned by files, not Rust strings.
+#[test]
+fn check_refuses_every_concurrent_block_shape() {
+    const REFUSALS: &[(&str, &str)] = &[
+        (
+            "free_running_with_order",
+            "takes no `order:` line; a block with a script is `--- concurrent scripted`",
+        ),
+        (
+            "scripted_without_order",
+            "ends with its `order:` line; a block with no named interleaving is `--- concurrent`",
+        ),
+        ("header_other_word", "got `--- concurrent extra`"),
+        (
+            "counted_label_in_scripted",
+            "a worker count belongs to a free-running `--- concurrent` block",
+        ),
+        ("zero_workers", "`x0` is not a worker count"),
+        ("count_not_a_number", "`xabc` is not a worker count"),
+        ("one_session", "at least two sessions"),
+        ("five_labels", "at most 4 labels"),
+        ("unbound_marker", "only `${worker}` is bound inside a block"),
+        ("per_worker_expect", "`w1.0` is not a session of the block"),
+        ("expect_missing_label", "session `r1` has no expect line"),
+        ("expect_twice", "session `w1` has two expect lines"),
+        ("expect_unknown_label", "`zz` is not a session of the block"),
+        ("expect_with_mode_word", "`--- expect` is bare"),
+        (
+            "expect_hash_line",
+            "`#` lines are refused inside the expect section",
+        ),
+        ("params_after_block", "takes no params"),
+        ("session_with_params", "declares parameters"),
+        ("two_declarations", "holds exactly one declaration"),
+        (
+            "branch_create_statement",
+            "a `branch merge` or a `load generate:` recipe",
+        ),
+        ("settings_line_in_session", "carries `set` or `reset` lines"),
+        ("recipe_too_few_rows", "deals 2 rows to 3 workers"),
+        ("recipe_without_key", "needs a `kind: key` column"),
+        (
+            "recipe_branch_header",
+            "a session's branch is its `on <branch>`",
+        ),
+        ("recipe_two_tables", "a dealt recipe has one table, got 2"),
+        (
+            "recipe_with_marker",
+            "bound on the session line and nowhere in the recipe",
+        ),
+        (
+            "recipe_edge_table",
+            "`Knows` is an edge table, which the readback after the block cannot match by key",
+        ),
+        (
+            "recipe_blob_column",
+            "column `doc` is a blob, which the readback after the block cannot project through GQ",
+        ),
+        ("block_in_loop", "inside a loop"),
+        ("reserved_label", "`setup` is reserved"),
+        ("duplicate_label", "session `w1` is declared twice"),
+        (
+            "uppercase_label",
+            "a block opens with `<label>[ x<n>][ on <branch>]: <statement>`",
+        ),
+        (
+            "empty_branch",
+            "a block opens with `<label>[ x<n>][ on <branch>]: <statement>`",
+        ),
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/check/concurrent");
+    let fixtures = std::fs::read_dir(&dir)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "gqt")
+        })
+        .count();
+    assert_eq!(
+        fixtures,
+        REFUSALS.len(),
+        "a fixture without a row, or a row without a fixture"
+    );
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg("--check")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let text = String::from_utf8(output.stdout).unwrap();
+    for (name, needle) in REFUSALS {
+        let path = dir.join(format!("{name}.gqt"));
+        let prefix = format!("{}:", path.display());
+        let lines: Vec<&str> = text
+            .lines()
+            .filter(|line| line.starts_with(&prefix))
+            .collect();
+        assert!(
+            lines.iter().any(|line| line.contains(needle)),
+            "{name}: expected `{needle}` in {lines:?}"
+        );
+    }
+}
+
+/// A dealt row deleted after it was dealt fails the block at the readback, and
+/// the red names the pass and the session order that produced it (the dealing
+/// worker is declared first, so pass 0 deals the row and then deletes it).
+#[test]
+fn a_dealt_row_tampered_after_dealing_fails_the_block_naming_the_order() {
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/dealt_row_tampered.gqt");
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&path)
+        .output()
+        .expect("run the tampered dealt fixture");
+    assert!(!output.status.success(), "accepted a deleted dealt row");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for needle in [
+        "session `writer` acknowledged dealt row 0 (slug = \"cw-000\") on main and the readback found 0 rows",
+        "pass 0 of 2: step 1 ran its sessions in the order writer, tamper",
+    ] {
+        assert!(stderr.contains(needle), "missing `{needle}` in {stderr}");
+    }
+}
+
+/// `--jobs` is the worker processes in flight: a positive integer, given once.
+#[test]
+fn jobs_takes_a_positive_integer_once() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");
+    for (arguments, expected) in [
+        (vec!["--jobs"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "0"], "--jobs requires a positive integer"),
+        (vec!["--jobs", "two"], "--jobs requires a positive integer"),
+        (
+            vec!["--jobs", "2", "--jobs", "2"],
+            "unknown or repeated option",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(&arguments)
+            .output()
+            .expect("run the runner with a --jobs spelling");
+        assert!(!output.status.success(), "accepted {arguments:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+}
+
+/// A seed's two executions at once (`--jobs 2`) write the report that one
+/// after the other (`--jobs 1`) writes, for a passing case and for one whose
+/// assertion fails in every execution.
+#[cfg(tokio_unstable)]
+#[test]
+fn both_executions_at_once_write_the_report_of_one_after_the_other() {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/two_seeds.gqt");
+    let text = std::fs::read_to_string(fixture).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (name, passes) in [("passing", true), ("failing", false)] {
+        let path = dir.path().join(format!("{name}.gqt"));
+        let bob = "{\"p.name\":\"bob\"}\n";
+        std::fs::write(
+            &path,
+            if passes {
+                text.clone()
+            } else {
+                text.replacen(bob, "", 1)
+            },
+        )
+        .unwrap();
+        let run = |jobs: &str| {
+            let artifacts = tempfile::tempdir().unwrap();
+            let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+                .arg(&path)
+                .args(["--jobs", jobs, "--artifacts"])
+                .arg(artifacts.path())
+                .output()
+                .expect("run the two-seed fixture");
+            assert_eq!(
+                output.status.success(),
+                passes,
+                "{name} at --jobs {jobs}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let mut summary = report(&output).1;
+            summary.as_object_mut().unwrap().remove("invocation_id");
+            for attempt in summary["attempts"].as_array_mut().unwrap() {
+                attempt.as_object_mut().unwrap().remove("documents");
+            }
+            summary
+        };
+        let (one_after_the_other, at_once) = (run("1"), run("2"));
+        assert_eq!(
+            one_after_the_other["attempts"].as_array().map(Vec::len),
+            Some(4),
+            "{name}: two seeds, two executions each: {one_after_the_other}"
+        );
+        assert_eq!(one_after_the_other, at_once, "{name}");
+    }
+}
+
+/// A seed whose executions outlast the file budget: the first is the timeout,
+/// and the second has no attempt and is reported not run, whether it was in
+/// flight beside the first or not.
+#[cfg(tokio_unstable)]
+#[test]
+fn file_deadline_ends_a_second_execution_in_flight() {
+    let case =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runner/outlasts_its_budget.gqt");
+    for jobs in ["1", "2"] {
+        let artifacts = tempfile::tempdir().unwrap();
+        let started = std::time::Instant::now();
+        let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+            .arg(&case)
+            .args(["--jobs", jobs, "--artifacts"])
+            .arg(artifacts.path())
+            .output()
+            .expect("run the fixture that outlasts its budget");
+        let elapsed = started.elapsed();
+        assert!(
+            !output.status.success(),
+            "--jobs {jobs} finished 5000 commits in 5 s"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(8),
+            "--jobs {jobs}: the runner returned {elapsed:?} after a 5 s budget"
+        );
+        let summary = report(&output).1;
+        assert_eq!(summary["code"], "timeout", "--jobs {jobs}: {summary}");
+        let attempts = summary["attempts"].as_array().unwrap();
+        assert_eq!(attempts.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(attempts[0]["replay"], 0, "--jobs {jobs}: {summary}");
+        assert!(
+            attempts[0]["outcome"]["Err"]
+                .as_str()
+                .is_some_and(|error| error.starts_with("timeout: worker exceeded wall-time budget")),
+            "--jobs {jobs}: {summary}"
+        );
+        let not_run = summary["not_run"].as_array().unwrap();
+        assert_eq!(not_run.len(), 1, "--jobs {jobs}: {summary}");
+        assert_eq!(
+            not_run[0]["execution"]["replay"], 1,
+            "--jobs {jobs}: {summary}"
+        );
+        assert_eq!(
+            not_run[0]["reason"]["kind"], "suppressed",
+            "--jobs {jobs}: {summary}"
+        );
+    }
+}
+
+/// A case cannot read the runner's own output directory.
+#[test]
+fn artifacts_hold_a_document_per_inspected_query_step() {
+    let case = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt");
+    let artifacts = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .arg("--artifacts")
+        .arg(artifacts.path())
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, summary) = report(&output);
+    let attempts = summary["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    let dir = Path::new(attempts[0]["documents"].as_str().unwrap());
+    assert_eq!(
+        dir,
+        artifacts
+            .path()
+            .join("documents/cost_decisions_made_again_from_counted_rows/attempt-1")
+    );
+    let mut names = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "001-step-1.json",
+            "002-step-2.json",
+            "003-step-3.json",
+            "004-step-4.json"
+        ]
+    );
+    for (index, name) in names.iter().enumerate() {
+        let document: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        assert_eq!(document["step"], index as u64 + 1, "{name}");
+        assert!(document["query"].is_string(), "{name}: {document}");
+        assert!(
+            document["explain"]["physical_plan"].is_object(),
+            "{name}: {document}"
+        );
+        assert!(
+            !document["explain"]["decisions"]
+                .as_array()
+                .unwrap()
+                .is_empty(),
+            "{name}: {document}"
+        );
+        let profile = document["profile"].as_array().unwrap();
+        assert!(
+            profile.iter().any(|row| row["node"] == "Scan"),
+            "{name}: {document}"
+        );
+        if index < 3 {
+            assert!(
+                profile.iter().any(|row| row["node"] == "decision"),
+                "{name}: {document}"
+            );
+        }
+    }
+    let plain = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(&case)
+        .output()
+        .unwrap();
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert!(report(&plain).1["attempts"][0].get("documents").is_none());
 }

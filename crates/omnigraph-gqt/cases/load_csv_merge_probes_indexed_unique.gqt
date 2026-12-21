@@ -1,13 +1,19 @@
 # issue: none
 # traversal: auto
-# notes: A CSV node merge checks a non-key integer @unique column whose @index built a BTREE over
-# notes: every fragment by index probe, not by a scan of the table, and the merge adds both new rows.
+# notes: A CSV replacement checks a non-key integer @unique column whose @index built a BTREE over
+# notes: every fragment by index probe, not by a scan of the table, and the load adds both new rows.
 
 --- runner
 timeout_ms: 10000
 environments:
   - target: omnigraph-engine
     storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: s3-compatible
+    seeds: [0]
+  - target: omnigraph-engine-dst
+    storage: google-cloud-storage
+    seeds: [0]
 
 --- schema
 node Person {
@@ -32,7 +38,7 @@ p000008,108
 p000009,109
 
 --- mutate
-load csv "people.csv" into node:Person mode merge header
+load csv "people.csv" into node:Person mode replace header
 --- expect ok
 --- expect plan
 load route: pipeline

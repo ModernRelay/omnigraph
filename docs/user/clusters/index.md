@@ -1,6 +1,6 @@
 # Operating a cluster
 
-An OmniGraph cluster is a declarative bundle of graphs, schemas, stored queries
+An Omnigraph cluster is a declarative bundle of graphs, schemas, stored queries
 and authorization policies. Apply converges graph inventory, schemas, queries,
 policies and provider/Blob settings. Submit to the running server to activate
 changes without a restart.
@@ -46,12 +46,13 @@ server submission requires an absolute assertion or no `storage:`. Omitting
 directory (`.`). `cluster validate` reads source only and needs no target. The [configuration reference](config.md)
 covers storage roots, embedding providers, external Blob policy and limits.
 
-For server-owned deployment, the applied policy must grant the operator
-`config_manage` at cluster scope. Schema changes and graph deletions additionally
+For server-owned deployment, grant `config_manage` or
+[delegate specific changes](../operations/deployment-permissions.md).
+Schema changes and graph deletions additionally
 require `read` and `schema_apply` on the affected graphs. Direct deletion also
 enforces an installed graph policy and requires an authorized `--as` actor.
-Deployment status requires `config_manage`, not unrelated data access. New graphs
-need suitable declared policies too.
+Aggregate deployment status requires `deploy` or `config_manage`. New
+graphs need suitable declared policies too.
 The server derives the actor from its bearer token; there `--as` only asserts it.
 
 ## Bootstrap a cluster
@@ -73,15 +74,15 @@ Fresh apply creates the ledger and declared graphs in the selected root, capture
 source bytes before execution and prints the original `Deployment-ID` with exact
 outcomes. Use `load` or `mutate` for rows.
 
-Direct apply retains its admission lock after completion. Establish that the
-owner and its accepted I/O have settled, then follow
-[ownership transfer](../deployment.md#writer-topology) using the exact printed
-lock ID before starting the server:
+A writable direct apply on local storage or S3 releases admission after convergence and write settlement.
+If release is unconfirmed, compare the diagnostic's admission ID with the current `lock_id`
+from `cluster status --json` on the same root. Only a matching ID belongs to that apply. Reading the receipt again leaves the lock unchanged.
+A writable apply retains admission on Azure, on failure to converge, or with unsettled writes.
+For a retained lock, follow [ownership transfer](../deployment.md#writer-topology) before starting the server.
 
 ```bash
-omnigraph --target file:///srv/company-brain cluster force-unlock '<LOCK_ID>'
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
-  omnigraph-server --cluster file:///srv/company-brain --bind 0.0.0.0:8080
+  omnigraph-server --cluster "file://$PWD/company-data" --bind 0.0.0.0:8080
 ```
 
 Use the actual root printed by apply. A directory boot resolves its storage root
@@ -91,9 +92,9 @@ local files alone never changes serving behavior. See
 
 ### First boot from a bootstrap receipt
 
-Administrators using the `omnigraph-cluster` library can prepare a fresh S3
-cluster with `bootstrap_serving`, containing only its initial cluster management
-policy. After that initializer has stopped, supply its exact receipt at first boot:
+For fresh S3 clusters, `omnigraph_cluster::bootstrap_serving` installs only management policy.
+It rejects `no_new_graph_permissions`. [Freeze grants](../operations/policy-changes.md#block-unwanted-changes) after deploying them.
+After the initializer stops, supply its exact receipt at first boot.
 
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
@@ -193,36 +194,35 @@ the server owns preparation, completion and activation through the existing
 shutdown boundary. There is one deployment protocol and no legacy execution fallback.
 
 Upgrade the CLI, server and cluster tools together. Finish outstanding deployments
-with the build that accepted them before upgrading: captured inputs are exact
-and are not translated into a different request. Use the stopped-ledger upgrade
-command to remove obsolete completed-result runtime fields; graph data and exact
-achieved receipts are preserved. The graph storage format is unchanged.
+with the build that accepted their exact inputs before upgrading.
 
 ## Direct deployments and conversion
 
-With a direct root target, apply executes under its own exclusive admission and requires
-the serving owner to have stopped and handed off the lock. Start the server after
-settlement to activate the applied revision. Direct apply never takes over a live
-server or writes around its lock.
+Direct apply requires the serving owner to stop and hand off its lock. Start the
+server after apply settles to activate the applied revision.
 
-Use explicit stopped-ledger conversion for a v1 ledger or a v2 ledger whose
-completed receipts still contain obsolete runtime activation fields:
+The ledger names each graph's root. Reusing a removed ID creates a new graph with its own files
+and history. Select it by cluster and graph ID. Named branches read inherited data at their original absolute path.
 
-```bash
-omnigraph --target file:///srv/company-brain \
-  cluster upgrade-ledger --writers-stopped --json
-```
+On `deployment_root_mismatch`, run `cluster status --deployment-id ID` at the original root
+named in the error. Reconcile outstanding work there. If the root is missing, stop writers,
+settle prior I/O and restore the backup at that path before checking the ID.
 
-Stop serving, writers and maintenance and establish prior graph/control I/O
-quiescence first. Conversion preserves rows, graph identities, branches, history
-and applied resources. It does not reset graphs, replay old work or convert graph
-storage formats. There is no automatic migration or v1 execution fallback.
-For v2, conversion removes only those obsolete runtime fields, preserving the
-ledger identity, next deployment sequence and exact achieved receipts. Outstanding
-deployments and unsupported receipt shapes refuse; finish accepted work with
-its originating build before upgrading.
-Normal reads report `ledger_upgrade_required` with the stopped-upgrade command
-for a recognized prior receipt; malformed or unknown state remains an error.
+All ledger access requires v5, including `plan`, `status` and `observe`. On `unsupported_state_version`,
+preserve the root and use its original build. There is no in-place conversion. Deploy to a fresh root.
+Every ledger requires a positive `state_revision`, even for an empty cluster. If it is missing
+(`invalid_state_json`) or zero (`invalid_state`), stop writers, settle prior I/O and restore the
+ledger from a trusted copy. Do not guess a revision or rerun `apply` to repair it.
+
+Serving stamps `state.json` and then `operations.json`, even with recorded operations disabled.
+A successor preserves operation updates between stamps. Direct graph commands stamp the ledger once
+per cluster root. Stamping preserves `state_revision`.
+
+On `cluster_stamp_contention` or `cluster_stamp_outcome_unknown`, inspect cluster
+status and the retained lock. Settle outstanding I/O before transferring an unleased
+lock by exact ID. A serving process that observes its lock or stamp has been replaced
+closes admission for all graphs, including when a preview or operation lookup detects
+the change. Look up prior work by its original ID with the current owner.
 
 A completed read-only preflight refusal releases a newly acquired direct lock.
 Accepted work, cancellation and uncertain effects retain it for reconciliation.
@@ -249,8 +249,8 @@ Status never reads source files. `cluster apply --deployment-id ID` without
 `--config` is also source-free: on a direct root it observes the recorded ID,
 and `--writers-stopped` permits reconciliation only with an explicit `--target`.
 For a new source-bearing submission with a caller-chosen ID, provide both
-`--config DIR` and `--deployment-id ID`. The writer attestation cannot accompany
-source input. On a server target, use `cluster status --deployment-id ID` for
+`--config DIR` and `--deployment-id ID`. Build the ID as `<ledger_id>:<next_sequence>:<ULID>`: the first two come from
+`cluster status --json`, and the ULID is new. Nothing is reserved, so an ID is refused once another deployment is accepted. The writer attestation cannot accompany source input. On a server target, use `cluster status --deployment-id ID` for
 observation; an ID-bearing apply requires explicit `--config`.
 
 Status is read-only. `active` is false for an older result after a newer revision
@@ -273,6 +273,13 @@ omnigraph --target file:///srv/company-brain cluster force-unlock '<LOCK_ID>'
 omnigraph --target file:///srv/company-brain \
   cluster apply --deployment-id '<DEPLOYMENT_ID>' --writers-stopped --json
 ```
+
+Recovery on a graph with an applied policy runs as an actor that the policy
+must permit: settling a started schema change needs `schema_apply`, and a graph
+deletion needs `read` and `schema_apply`. Add `--as <ACTOR>` with such an
+actor. When the policy refuses the caller, including a recovery with no `--as`,
+reconciliation refuses with `policy_denied` before it takes the lock and
+changes nothing.
 
 An S3 root works the same way inline, for example
 `--target s3://bucket/company-brain`; see

@@ -204,7 +204,7 @@ impl Credential {
     fn validate(&self, context: &Context) -> Result<()> {
         let now = OffsetDateTime::now_utc();
         let expires = OffsetDateTime::parse(&self.expires_at, &Rfc3339).map_err(|_| invalid())?;
-        if self.version != 2
+        if self.version != omnigraph_formats::cli::credential::V2
             || self.api != context.api
             || self.cluster_id != context.cluster
             || !canonical_origin(&self.endpoint).is_ok_and(|o| o == self.endpoint)
@@ -381,7 +381,7 @@ async fn issue_for_principal(
             .ok_or_else(Failure::protocol)
     };
     let credential = Credential {
-        version: 2,
+        version: omnigraph_formats::cli::credential::V2,
         api: context.api.clone(),
         cluster_id: context.cluster.clone(),
         endpoint: string("endpoint")?,
@@ -405,6 +405,12 @@ async fn issue_for_principal(
     {
         return Err(Failure::protocol());
     }
+    omnigraph_formats::cli::credential::FORMAT
+        .select(
+            omnigraph_formats::Purpose("cache"),
+            u32::from(credential.version),
+        )
+        .map_err(|_| invalid())?;
     let saved = serde_json::to_string(&credential).map_err(|_| invalid())?;
     if saved.len() > MAX_CREDENTIAL {
         return Err(invalid());
@@ -477,6 +483,16 @@ async fn token_with_store(
     mint(store, context, &api, ttl.unwrap_or(3600)).await
 }
 
+fn decode_credential(raw: &str) -> Result<Credential> {
+    crate::local_record::check(
+        raw.as_bytes(),
+        &omnigraph_formats::cli::credential::FORMAT,
+        "lookup",
+    )
+    .map_err(|detail| Failure::refused("data_credential_invalid", &detail))?;
+    serde_json::from_str(raw).map_err(|_| invalid())
+}
+
 fn load_credential(store: &impl Store, context: &Context) -> Result<Credential> {
     let raw = store.get(&key(context))?.ok_or_else(|| {
         Failure::refused(
@@ -487,7 +503,7 @@ fn load_credential(store: &impl Store, context: &Context) -> Result<Credential> 
     if raw.len() > MAX_CREDENTIAL {
         return Err(invalid());
     }
-    let credential: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+    let credential: Credential = decode_credential(&raw)?;
     credential.validate(context)?;
     Ok(credential)
 }
@@ -524,13 +540,15 @@ fn resolve_resource(
     resolve_loaded(graph, context, credential)
 }
 
-fn load_resource(graph: Option<&str>, context: &Context, store: &impl Store) -> Result<Credential> {
-    if context.endpoint.is_none() {
-        return Err(Failure::refused(
+fn target_endpoint(context: &Context) -> Result<&str> {
+    context.endpoint.as_deref().ok_or_else(|| Failure::refused(
             "data_endpoint_required",
-            "complete the managed target's endpoint before data operations; cluster token reports the issuer endpoint",
-        ));
-    }
+            "once the cluster is ready, run omnigraph target refresh <TARGET> to save its data endpoint",
+    ))
+}
+
+fn load_resource(graph: Option<&str>, context: &Context, store: &impl Store) -> Result<Credential> {
+    target_endpoint(context)?;
     if let Some(graph) = graph {
         graph_id(graph)?;
     }
@@ -543,7 +561,7 @@ fn resolve_loaded(
     credential: Credential,
 ) -> Result<GraphClient> {
     credential.validate(context)?;
-    let endpoint = context.endpoint.as_deref().ok_or_else(|| Failure::refused("data_endpoint_required", "complete the managed target's endpoint before data operations; cluster token reports the issuer endpoint"))?;
+    let endpoint = target_endpoint(context)?;
     use crate::credential_sources::{
         AcquiredCredential, CredentialRequest, OwnerBinding, OwnerKind, Purpose, ResourceIdentity,
     };
@@ -682,7 +700,7 @@ async fn acquire_resource(
                 if raw.len() > MAX_CREDENTIAL {
                     return Err(invalid());
                 }
-                let saved: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+                let saved: Credential = decode_credential(&raw)?;
                 match saved.validate(context) {
                     Ok(()) => {
                         if expected
@@ -788,7 +806,7 @@ fn remove_refused(store: &impl Store, context: &Context, refused_token: &str) ->
         if raw.len() > MAX_CREDENTIAL {
             return Err(invalid());
         }
-        let credential: Credential = serde_json::from_str(&raw).map_err(|_| invalid())?;
+        let credential: Credential = decode_credential(&raw)?;
         if credential.token == refused_token {
             store.remove(&key(context))?;
         }

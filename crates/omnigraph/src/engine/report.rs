@@ -2,7 +2,7 @@
 //! every live node of the plan, read from that operator's own metrics after
 //! the tree ran. A rerun appends an [`Attempt`] to every row.
 
-use omnigraph_planner::{BoundPlan, Evidence, Explain, NodeId};
+use omnigraph_planner::{BoundPlan, CostChoice, CostDecision, Evidence, Explain, NodeId};
 use serde::{Deserialize, Serialize};
 
 use super::explain::ExplainRows;
@@ -44,7 +44,8 @@ pub(crate) struct Attempt {
     /// 0 for the first pass, then one per rerun of the overfetch ladder.
     pub(crate) rung: usize,
     /// Whether the operator polled, or on a node with a declared switch,
-    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`).
+    /// which side ran (`hash_join` / `id_lookup`, `csr` / `indexed_scan`,
+    /// `sequential` / `id_lookup` on a block with a declared fallback).
     pub(crate) ran: Ran,
     /// The rows the operator's consumer received: complete when `drained` is
     /// `Some(true)`, a lower bound otherwise.
@@ -128,6 +129,18 @@ impl ReportRow {
             spill: spilled.map(|spilled| SpillRow { id, rung, spilled }),
         }
     }
+}
+
+/// One cost decision made again from the run: the record, the rows the last
+/// pass counted for its `rows_of` node (complete when `drained` is
+/// `Some(true)`), and what the decision's rule chooses from those rows.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct DecisionAgain<'a> {
+    #[serde(flatten)]
+    pub(crate) decision: &'a CostDecision,
+    pub(crate) actual_rows: u64,
+    pub(crate) drained: Option<bool>,
+    pub(crate) chosen_from_actual_rows: CostChoice,
 }
 
 /// One adaptive search decision the run took inside the policy its plan
@@ -216,7 +229,6 @@ impl ExecutionReport {
         &self.rows
     }
 
-    /// The `spill` entries of node `id`, as `(rung, spilled)`.
     #[cfg(test)]
     pub(crate) fn spills(&self, id: NodeId) -> Vec<(usize, Spilled)> {
         self.spill
@@ -229,6 +241,26 @@ impl ExecutionReport {
     #[cfg(test)]
     pub(crate) fn row(&self, id: NodeId) -> Option<&ReportRow> {
         self.rows.iter().find(|row| row.id == id)
+    }
+
+    /// `decision` made again from the rows the last pass counted for the node
+    /// its row estimate stands for; `None` when no one node's rows made it,
+    /// or that pass did not poll the node's operator.
+    pub(crate) fn again<'a>(&self, decision: &'a CostDecision) -> Option<DecisionAgain<'a>> {
+        let node = decision.rows_of()?;
+        let counted = self
+            .rows
+            .iter()
+            .find(|row| row.id == node)?
+            .attempts
+            .last()
+            .filter(|attempt| attempt.ran.polled())?;
+        Some(DecisionAgain {
+            decision,
+            actual_rows: counted.actual_rows,
+            drained: counted.drained,
+            chosen_from_actual_rows: decision.chosen_from(counted.actual_rows)?,
+        })
     }
 
     /// Record one adaptive search decision.
@@ -323,7 +355,11 @@ impl Executed {
     /// `profile`, no `depth`, `node` the plan node's kind, `detail` the row's
     /// own fields (`id`, `operator`, `status`, `attempts`), then one row per
     /// search decision (`node` `gate` or `probes`), measured nearest attempt
-    /// (`node` `ann_metrics`) and operator pass that spilled (`node` `spill`).
+    /// (`node` `ann_metrics`), operator pass that spilled (`node` `spill`)
+    /// and cost decision made again from the rows the run counted (`node`
+    /// `decision`, [`DecisionAgain`]). A node row also carries `estimate`,
+    /// the planner's row estimate of the node as the plan's properties hold
+    /// it, beside the `actual_rows` of its attempts; nothing is computed.
     /// The third public surface beside rows and explain.
     pub fn profile(&self) -> Result<omnigraph_compiler::result::QueryResult> {
         let mut rows = ExplainRows::default();
@@ -333,12 +369,18 @@ impl Executed {
                 .plan
                 .node(row.id)
                 .map_or("tombstone", |node| node.name());
-            let detail = serde_json::to_value(row).map_err(|error| {
+            let mut detail = serde_json::to_value(row).map_err(|error| {
                 OmniError::manifest_internal(format!(
                     "profile row {} cannot serialize: {error}",
                     row.id
                 ))
             })?;
+            let estimate = self
+                .plan
+                .plan
+                .properties(row.id)
+                .and_then(|properties| properties.estimate.as_ref());
+            detail["estimate"] = serde_json::json!(estimate);
             rows.push(PROFILE_TREE, None, node, detail.to_string());
         }
         for decision in &self.report.search {
@@ -371,6 +413,19 @@ impl Executed {
                 ))
             })?;
             rows.push(PROFILE_TREE, None, "spill", detail.to_string());
+        }
+        for again in self
+            .explain
+            .decisions
+            .iter()
+            .filter_map(|decision| self.report.again(decision))
+        {
+            let detail = serde_json::to_value(&again).map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "a cost decision made again cannot serialize: {error}"
+                ))
+            })?;
+            rows.push(PROFILE_TREE, None, "decision", detail.to_string());
         }
         rows.into_result()
     }

@@ -7,11 +7,12 @@ use std::io::Read;
 use std::path::Path;
 
 /// Build serving settings from a cluster directory's applied revision
-/// (RFC-005 §D2): graphs at derived roots, stored queries from verified
+/// (ADR 0005): graphs at their recorded roots, stored queries from verified
 /// catalog blob content, policy bundles from blob paths with their applied
 /// bindings. Always multi-graph routing.
 pub(crate) async fn load_cluster_settings(
     cluster_dir: &Path,
+    cli_base: Option<&str>,
     cli_bind: Option<String>,
     cli_allow_unauthenticated: bool,
     cli_require_all_graphs: bool,
@@ -23,9 +24,11 @@ pub(crate) async fn load_cluster_settings(
     // Any supported scheme-qualified argument (s3://, az://, file://) is a storage root; a
     // bare path is a config directory.
     let cluster_arg = cluster_dir.to_string_lossy();
-    let admitted = omnigraph_cluster::admit_serving_snapshot(&cluster_arg)
-        .await
-        .map_err(|diagnostics| serving_snapshot_error(cluster_dir, &diagnostics))?;
+    let admitted = match cli_base {
+        Some(base) => omnigraph_cluster::admit_serving_snapshot_over(&cluster_arg, base).await,
+        None => omnigraph_cluster::admit_serving_snapshot(&cluster_arg).await,
+    }
+    .map_err(|diagnostics| serving_snapshot_error(cluster_dir, &diagnostics))?;
     let (snapshot, _, admission) = admitted.into_parts();
     let mut config = match settings_from_snapshot(
         cluster_dir,
@@ -41,9 +44,9 @@ pub(crate) async fn load_cluster_settings(
     Ok(config)
 }
 
-/// Only completed read-only settings validation reaches this release. No graph
-/// open, native effect or child owner has started; cancellation still retains
-/// admission because it does not execute this branch.
+/// Both control stamps have settled and settings validation has ended before
+/// any graph open or child owner. Use the checked release, which also verifies
+/// exclusive ownership and storage settlement. Cancellation retains the lock.
 async fn release_settings_refusal(
     error: color_eyre::Report,
     admission: Option<omnigraph_cluster::ClusterAdmission>,
@@ -51,7 +54,7 @@ async fn release_settings_refusal(
     if let Some(admission) = admission {
         if let Err(release) = admission.release_after_settlement().await {
             return eyre!(
-                "{error}; preflight admission release failed: [{}] {}",
+                "{error}; settled admission release failed: [{}] {}",
                 release.code,
                 release.message
             );
@@ -147,41 +150,15 @@ fn settings_from_snapshot_inner(
         );
     }
 
-    // Bindings -> Cedar slots. The serving pipeline loads one bundle per
-    // graph plus one server-level bundle; stacked bundles per scope are a
-    // later slice — refuse loudly rather than silently merging policy.
-    let mut server_policy: Option<PolicySource> = None;
-    let mut graph_policies: BTreeMap<String, PolicySource> = BTreeMap::new();
-    for policy in &snapshot.policies {
-        for binding in &policy.applies_to {
-            if binding == "cluster" {
-                if server_policy
-                    .replace(PolicySource::Inline(policy.source.clone()))
-                    .is_some()
-                {
-                    bail!(
-                        "multiple policy bundles bind the cluster scope; cluster-mode serving supports one bundle per scope — split or merge bundles (multi-bundle scopes are a later slice)"
-                    );
-                }
-            } else if let Some(graph_id) = binding.strip_prefix("graph.") {
-                if graph_policies
-                    .insert(
-                        graph_id.to_string(),
-                        PolicySource::Inline(policy.source.clone()),
-                    )
-                    .is_some()
-                {
-                    bail!(
-                        "multiple policy bundles bind graph '{graph_id}'; cluster-mode serving supports one bundle per scope — split or merge bundles (multi-bundle scopes are a later slice)"
-                    );
-                }
-            } else {
-                bail!("unrecognized policy binding '{binding}' in the applied revision");
-            }
-        }
-    }
-
-    let catalogue_policy = graph_policies.remove(omnigraph_compiler::CATALOGUE_SCOPE);
+    // Bindings -> Cedar slots: one bundle per graph plus one server-level
+    // bundle, selected by the cluster's one binding rule, which refused any
+    // ledger binding a scope twice before this snapshot was read.
+    let inline =
+        |policy: &omnigraph_cluster::ServingPolicy| PolicySource::Inline(policy.source.clone());
+    let server_policy = snapshot.cluster_policy().map(inline);
+    let catalogue_policy = snapshot
+        .graph_policy(omnigraph_compiler::CATALOGUE_SCOPE)
+        .map(inline);
     let mut graphs = Vec::new();
     let mut skipped_graphs = Vec::new();
     for graph in &snapshot.quarantined_graphs {
@@ -205,9 +182,7 @@ fn settings_from_snapshot_inner(
             .map(|query| queries::RegistrySpec {
                 name: query.name.clone(),
                 source: query.source.clone(),
-                // The §D5 bridge: the cluster registry has no expose flag
-                // (exposure becomes a policy decision in Phase 6) — cluster
-                // mode lists every stored query.
+                // The cluster registry has no per-query exposure flag (ADR 0005).
                 expose: true,
                 tool_name: None,
             })
@@ -259,7 +234,7 @@ fn settings_from_snapshot_inner(
             startup_failure,
             graph_id: graph.graph_id.clone(),
             uri: graph.root.to_string_lossy().to_string(),
-            policy: graph_policies.get(&graph.graph_id).cloned(),
+            policy: snapshot.graph_policy(&graph.graph_id).map(inline),
             embedding,
             external_blob_policy: graph.external_blob_policy.clone(),
             queries: registry,
@@ -323,6 +298,28 @@ pub async fn load_server_settings(
     let cluster_dir = required_cluster(cli_cluster)?;
     load_cluster_settings(
         cluster_dir,
+        None,
+        cli_bind,
+        cli_allow_unauthenticated,
+        cli_require_all_graphs,
+    )
+    .await
+}
+
+/// [`load_server_settings`] for a storage root read through the applied
+/// cluster root `cli_base` (`--base`): the root holds only what this server
+/// writes, and the base is never written.
+pub async fn load_server_settings_over_base(
+    cli_cluster: Option<&PathBuf>,
+    cli_base: &str,
+    cli_bind: Option<String>,
+    cli_allow_unauthenticated: bool,
+    cli_require_all_graphs: bool,
+) -> Result<ServerConfig> {
+    let cluster_dir = required_cluster(cli_cluster)?;
+    load_cluster_settings(
+        cluster_dir,
+        Some(cli_base),
         cli_bind,
         cli_allow_unauthenticated,
         cli_require_all_graphs,
@@ -376,7 +373,7 @@ pub async fn load_server_settings_with_identity_trust(
         cli_require_all_graphs,
         bound,
         (data_trust_path, oidc_trust_path),
-        SettingsRefusal::ReleaseReadOnlyAdmission,
+        SettingsRefusal::ReleaseSettledAdmission,
     )
     .await
 }
@@ -439,7 +436,7 @@ fn read_bootstrap_handoff(path: &Path) -> Result<omnigraph_cluster::BootstrapSer
 }
 
 enum SettingsRefusal {
-    ReleaseReadOnlyAdmission,
+    ReleaseSettledAdmission,
     RetainClaimedAdmission,
 }
 
@@ -474,7 +471,7 @@ async fn settings_from_admitted(
         Ok(validated) => validated,
         Err(error) => {
             return Err(match refusal {
-                SettingsRefusal::ReleaseReadOnlyAdmission => {
+                SettingsRefusal::ReleaseSettledAdmission => {
                     release_settings_refusal(error, admission).await
                 }
                 // Even a completed settings refusal must retain a claimed lock:
@@ -515,7 +512,7 @@ fn env_flag(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// MR-723 server runtime state, classified from the three-state matrix
+/// The server's runtime state, classified from the three-state matrix
 /// of (bearer tokens configured) × (policy file configured) at startup.
 ///
 /// * **Open** — neither tokens nor policy; requires explicit
@@ -706,9 +703,12 @@ pub(crate) fn server_bearer_tokens_from_env() -> Result<Vec<(String, String)>> {
 
 #[cfg(test)]
 mod tests {
+    use omnigraph_cluster::test_support::applied_graph_path;
+
+    use std::collections::BTreeMap;
+
     use super::{
-        BTreeMap, DEFAULT_SHUTDOWN_GRACE, Path, PathBuf, open_multi_graph_state,
-        settings_from_snapshot,
+        DEFAULT_SHUTDOWN_GRACE, Path, PathBuf, open_multi_graph_state, settings_from_snapshot,
     };
     use super::{
         GraphId, GraphKey, GraphStartupConfig, RegistryLookup, ServerConfig, ServerConfigMode,
@@ -807,6 +807,7 @@ mod tests {
         use axum::body::{Body, to_bytes};
         use axum::http::{Request, StatusCode};
         use serde_json::{Value, json};
+        use sha2::{Digest, Sha256};
         use tower::ServiceExt;
 
         let Ok(bucket) = env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
@@ -903,9 +904,17 @@ mod tests {
         assert_ne!(owner.lock_id(), receipt.bootstrap_lock_id);
         assert_eq!(owner.canonical_root(), receipt.canonical_root);
         assert_eq!(config.witness.state_revision, receipt.state_revision);
+        let serving_ledger = storage
+            .read_text(&format!("{root}/{}", omnigraph_cluster::CLUSTER_STATE_FILE))
+            .await
+            .unwrap();
+        let stamped: Value = serde_json::from_str(&serving_ledger).unwrap();
+        assert_eq!(stamped["admission_stamp"]["lock_id"], owner.lock_id());
+        let serving_cas = format!("sha256:{:x}", Sha256::digest(serving_ledger.as_bytes()));
+        assert_ne!(serving_cas, receipt.state_cas);
         assert_eq!(
             config.witness.state_cas.as_deref(),
-            Some(receipt.state_cas.as_str())
+            Some(serving_cas.as_str())
         );
         let serving_lock = storage.read_text(&lock_uri).await.unwrap();
         assert!(
@@ -954,6 +963,7 @@ mod tests {
         let (code, ready) = response(&app, "GET", "/readyz", Value::Null).await;
         assert_eq!(code, StatusCode::OK, "{ready}");
         assert_eq!(ready["ready_graph_count"], 0);
+        assert_eq!(ready["state_cas"], serving_cas);
         let (code, inventory) = response(&app, "GET", "/graphs", Value::Null).await;
         assert_eq!(code, StatusCode::OK, "{inventory}");
         assert!(inventory["graphs"].as_array().unwrap().is_empty());
@@ -1250,6 +1260,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn admitted_startup_accepts_applied_invariants() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("cluster.yaml"),
+            "version: 1\npolicies:\n  management:\n    file: policy.yaml\n    applies_to: [cluster]\n").unwrap();
+        fs::write(
+            dir.path().join("policy.yaml"),
+            "version: 1\ninvariants: [no_indirect_reads]\nrules: []\n",
+        )
+        .unwrap();
+        let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
+        omnigraph_cluster::apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        let settings =
+            super::load_server_settings(Some(&dir.path().to_owned()), None, false, false)
+                .await
+                .unwrap();
+        let ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            ..
+        } = settings.mode;
+        let state = super::open_multi_graph_state_admitted(
+            graphs,
+            Vec::new(),
+            server_policy.as_ref(),
+            config_path,
+            false,
+            settings.cluster_admission,
+        )
+        .await
+        .unwrap();
+        let snapshot = state.routing.registry.snapshot_ref();
+        assert!(
+            snapshot
+                .server_policy
+                .as_ref()
+                .unwrap()
+                .invariants()
+                .contains(&omnigraph_policy::PolicyInvariant::NoIndirectReads)
+        );
+    }
+
+    #[tokio::test]
     async fn server_settings_require_cluster_boot_source() {
         // RFC-011 cluster-only: with no --cluster the server refuses to
         // start and names the cluster-required remedy.
@@ -1312,11 +1367,9 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn serve_refuses_to_start_with_policy_but_no_tokens_multi_mode() {
-        // Bug 2 from the bot-review pass: multi-mode startup was missing
-        // the "policy requires tokens" check that single-mode enforces.
-        // After centralizing the check in `classify_server_runtime_state`,
-        // both modes get the same enforcement. This test guards the
-        // multi-mode propagation path.
+        // `classify_server_runtime_state` makes the "policy requires tokens" check
+        // for both modes. This test guards its propagation through multi-mode
+        // startup.
         //
         // Sibling test below pins single mode. Together they pin that
         // the classifier is called from both branches of `serve()`.
@@ -1373,7 +1426,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn serve_refuses_to_start_in_state_1_without_unauthenticated() {
-        // MR-723 PR A: pin the integration boundary that the classifier
+        // Pin the integration boundary that the classifier
         // is actually called by `serve()` before any side-effecting
         // work (Lance dataset open, TcpListener::bind). The classifier
         // itself is unit-tested above; this test guards the propagation
@@ -1623,8 +1676,87 @@ mod tests {
         assert!(read_bearer_tokens_file(link.to_str().unwrap()).is_err());
     }
 
-    /// Every file under `root` with its bytes, so a boot attempt can prove it
-    /// moved neither the ledger nor any graph's storage.
+    /// Every file under `root` with its bytes, including the control objects.
+    /// A successor stamps the ledger before it claims a graph, so the first
+    /// thing a delayed startup meets is the replaced stamp, when it binds its
+    /// first graph. That is the displacement of the whole admission, not one
+    /// graph's open failure: the process closes instead of reporting its
+    /// graphs as blocked.
+    #[tokio::test]
+    async fn replaced_admission_stamp_at_graph_bind_stops_the_whole_startup() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("people.pg"),
+            "node Person {\n  name: String @key\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("cluster.yaml"),
+            "version: 1\ngraphs:\n  knowledge:\n    schema: ./people.pg\n  archive:\n    schema: ./people.pg\n",
+        )
+        .unwrap();
+        let caller = omnigraph_cluster::DeploymentCaller::storage_owner(None);
+        let applied = omnigraph_cluster::apply_deployment(dir.path(), None, &caller, |_, _, _| {})
+            .await
+            .unwrap();
+        assert!(
+            matches!(applied, omnigraph_cluster::DeploymentLookup::Complete { ref result } if result.converged),
+            "{applied:?}"
+        );
+        let root = dir.path().to_str().unwrap();
+        let status = omnigraph_cluster::deployment_status(root, None, &caller)
+            .await
+            .unwrap();
+        if let Some(lock_id) = status.lock_id {
+            omnigraph_cluster::force_unlock_storage_root(root, &lock_id)
+                .await
+                .unwrap();
+        }
+
+        let config =
+            super::load_server_settings(Some(&dir.path().to_path_buf()), None, true, false)
+                .await
+                .unwrap();
+        let ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            ..
+        } = config.mode;
+        assert_eq!(graphs.len(), 2);
+        let (state, prepared) = crate::prepare_multi_graph_state(
+            graphs,
+            Vec::new(),
+            server_policy.as_ref(),
+            config_path,
+            config.cluster_admission,
+        )
+        .await
+        .unwrap();
+
+        let ledger_path = dir.path().join(omnigraph_cluster::CLUSTER_STATE_FILE);
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();
+        let generation = ledger["admission_stamp"]["generation"].as_u64().unwrap();
+        ledger["admission_stamp"] = serde_json::json!({
+            "lock_id": "01ARZ3NDEKTSV4RRFFQ69G5FAV", "generation": generation + 1
+        });
+        fs::write(&ledger_path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+
+        let owner = state.operations.own_startup().unwrap();
+        let error = crate::finish_graph_startup(state.clone(), prepared, false)
+            .await
+            .unwrap_err();
+        owner.finish();
+        assert!(
+            error.to_string().contains("cluster_admission_superseded"),
+            "{error:#}"
+        );
+        let runtime = state.operations.snapshot();
+        assert!(runtime.closed && runtime.startup_uncertain, "{runtime:?}");
+        assert!(state.routing.registry.list().is_empty());
+    }
+
     fn tree_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
         let mut files = BTreeMap::new();
         let mut pending = vec![root.to_path_buf()];
@@ -1645,7 +1777,7 @@ mod tests {
     /// A graph whose applied server-safe external Blob base overlaps the
     /// cluster storage root is quarantined at boot: an ordinary boot serves
     /// the healthy sibling and reports the quarantine, a strict boot refuses,
-    /// and neither moves the ledger or any graph. Server-safe bases are
+    /// and only the serving stamps and healthy graph claim advance. Server-safe bases are
     /// `s3://` only, so the cluster is applied in a local directory (where
     /// the base is disjoint and apply accepts it) and the production snapshot
     /// reader then reads it with the storage root spelled as the overlapping
@@ -1654,6 +1786,8 @@ mod tests {
     /// admission probes cluster membership; only the served sibling is opened.
     #[tokio::test]
     async fn boot_quarantines_overlapping_external_blob_base_and_strict_boot_refuses() {
+        use omnigraph::db::{Omnigraph, ReadTarget};
+
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("people.pg"),
@@ -1693,7 +1827,22 @@ graphs:
                 .await
                 .unwrap();
         }
-        let before = tree_bytes(dir.path());
+        let archive = applied_graph_path(dir.path(), "archive");
+        let reader = Omnigraph::open_read_only(archive.to_str().unwrap())
+            .await
+            .unwrap();
+        let original_version = reader
+            .graph_manifest_version_of(ReadTarget::branch("main"))
+            .await
+            .unwrap();
+        let original_history = reader.list_commits(None).await.unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut before = tree_bytes(&root);
+        let state_path = root.join(omnigraph_cluster::CLUSTER_STATE_FILE);
+        let record_path = root.join(omnigraph_cluster::CLUSTER_OPERATIONS_FILE);
+        let mut expected_state: serde_json::Value =
+            serde_json::from_slice(&before.remove(&state_path).unwrap()).unwrap();
+        assert!(!before.contains_key(&record_path));
 
         let snapshot = omnigraph_cluster::read_serving_snapshot_with_display_root(
             dir.path(),
@@ -1705,7 +1854,11 @@ graphs:
         assert_eq!(snapshot.quarantined_graphs[0].graph_id, "knowledge");
         assert_eq!(
             snapshot.quarantined_graphs[0].root,
-            PathBuf::from("s3://assets/cluster/graphs/knowledge.omni"),
+            PathBuf::from("s3://assets/cluster/graphs").join(
+                applied_graph_path(dir.path(), "knowledge")
+                    .file_name()
+                    .unwrap()
+            ),
         );
         assert!(snapshot.diagnostics.iter().any(|diagnostic| {
             diagnostic.code == "external_blob_base_overlaps_storage_root"
@@ -1744,11 +1897,15 @@ graphs:
             graphs[1].startup_failure,
             Some(StartupFailure::InvalidConfiguration)
         );
-        assert_eq!(graphs[0].uri, "s3://assets/cluster/graphs/archive.omni");
+        assert_eq!(
+            graphs[0].uri,
+            format!(
+                "s3://assets/cluster/graphs/{}",
+                archive.file_name().unwrap().to_str().unwrap()
+            )
+        );
         for graph in &mut graphs {
-            graph.uri = dir
-                .path()
-                .join(format!("graphs/{}.omni", graph.graph_id))
+            graph.uri = applied_graph_path(dir.path(), &graph.graph_id)
                 .to_string_lossy()
                 .to_string();
         }
@@ -1792,6 +1949,7 @@ graphs:
         drop(state);
         // This fixture has issued no requests; completed local opens have no
         // surviving native writer. Hand off its exact owner before another boot.
+        let mut serving_owners = vec![admission.lock_id().to_owned()];
         admission.release_after_settlement().await.unwrap();
 
         // Settings failures must retain the same complete inventory too.
@@ -1800,7 +1958,7 @@ graphs:
         let snapshot = omnigraph_cluster::read_serving_snapshot(dir.path())
             .await
             .unwrap();
-        let rejected_root = dir.path().join("graphs/knowledge.omni");
+        let rejected_root = applied_graph_path(dir.path(), "knowledge");
         let saved_root = dir.path().join("saved-knowledge");
         std::fs::rename(&rejected_root, &saved_root).unwrap();
         for failure in [
@@ -1858,10 +2016,46 @@ graphs:
             assert!(!rejected_root.exists());
             let admission = state.cluster_admission.clone().unwrap();
             drop(state);
+            serving_owners.push(admission.lock_id().to_owned());
             admission.release_after_settlement().await.unwrap();
         }
 
         std::fs::rename(&saved_root, &rejected_root).unwrap();
-        assert_eq!(tree_bytes(dir.path()), before);
+        // Each serving lifetime stamps both control objects and claims only the
+        // healthy graph. Its claim consumes a manifest version with no graph commit.
+        let claims = serving_owners.len() as u64;
+        for lock_id in serving_owners {
+            let stamp = &expected_state["admission_stamp"];
+            assert_ne!(stamp["lock_id"], lock_id);
+            let generation = stamp["generation"].as_u64().unwrap() + 1;
+            expected_state["admission_stamp"] =
+                serde_json::json!({ "generation": generation, "lock_id": lock_id });
+        }
+        let mut after = tree_bytes(&root);
+        let state: serde_json::Value =
+            serde_json::from_slice(&after.remove(&state_path).unwrap()).unwrap();
+        assert_eq!(state, expected_state);
+        let mut expected_record = serde_json::to_value(omnigraph_cluster::OperationRecord::new(
+            state["ledger_id"].as_str().unwrap(),
+        ))
+        .unwrap();
+        expected_record["admission_stamp"] = state["admission_stamp"].clone();
+        let record: serde_json::Value =
+            serde_json::from_slice(&after.remove(&record_path).unwrap()).unwrap();
+        assert_eq!(record, expected_record);
+        assert_eq!(
+            reader
+                .graph_manifest_version_of(ReadTarget::branch("main"))
+                .await
+                .unwrap(),
+            original_version + claims
+        );
+        assert_eq!(reader.list_commits(None).await.unwrap(), original_history);
+        // The healthy graph's manifest dataset contains its claim publications.
+        // Everything else, including every byte of the quarantined graph, stays intact.
+        let manifest = archive.join("__manifest");
+        before.retain(|path, _| !path.starts_with(&manifest));
+        after.retain(|path, _| !path.starts_with(&manifest));
+        assert_eq!(after, before);
     }
 }

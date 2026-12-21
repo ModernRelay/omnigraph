@@ -1,6 +1,6 @@
 # Documentation guide
 
-Documentation is part of OmniGraph's public contract. Keep each fact in one
+Documentation is part of Omnigraph's public contract. Keep each fact in one
 place, at the narrowest audience that needs it.
 
 ## Content ownership
@@ -9,7 +9,8 @@ place, at the narrowest audience that needs it.
 |---|---|---|
 | `docs/user/` | Supported behavior, concepts, workflows, configuration, limits, and operator action | Code structure, recovery protocols, test evidence, design history |
 | `docs/dev/` | Current architecture, invariants, support boundaries, and how to change/test the system | Roadmaps, stale implementation plans, release history |
-| `docs/rfcs/` | Proposals, decisions, rationale, alternatives, evidence, and disposition | The current user manual or a second implementation reference |
+| `docs/rfcs/` | Open proposals: design, rationale, alternatives, evidence, and review outcomes | Decided RFCs, the current user manual, or a second implementation reference |
+| `docs/adr/` | Decided designs: one page per decision, never edited | Current behavior, plans, or evidence |
 | `changelog.d/` | Permanent notes written with each user-visible change | Current user instructions |
 | `docs/releases/` | Published release history and generated version snapshots | Evergreen instructions |
 | Code and tests | Exact types, fields, constants, and executable assertions | Long-form product guidance |
@@ -28,6 +29,8 @@ reading the implementation.
 - Explain public consequences of atomicity, recovery, and indexing without
   naming internal tables, structs, sidecars, or protocol generations.
 - Document supported behavior only. Put planned work in an issue or draft RFC.
+- Do not link to an RFC or an ADR. State the behavior, or link to the page that
+  does.
 - State limits when they change what a user must do; omit internal tuning and
   implementation evidence.
 - Give a concept one owner. Other pages use a sentence and a link rather than a
@@ -46,7 +49,9 @@ true, and where should a change be made and tested?
 
 - Describe stable components and flows, not mutable source line numbers.
 - Link to code for exact serialized shapes and constants.
-- Link to an RFC for rationale, rejected alternatives, or historical evidence.
+- Link to an ADR, or an open RFC, only for why a design was chosen and what was
+  rejected, once per topic. Never use one as the reference for current behavior:
+  an ADR does not follow the code.
 - Keep benchmarks and migration evidence with the release or RFC that used
   them; do not grow an evergreen ledger.
 - Remove a plan after it lands. Transfer only the durable outcome into current
@@ -60,12 +65,14 @@ Every project RFC lives directly under `docs/rfcs/` and follows the metadata,
 filename, lifecycle, and template in [the RFC guide](../rfcs/README.md). There
 is one namespace and one lifecycle for public and maintainer-authored RFCs.
 
-An RFC remains a decision record after implementation. Update its disposition,
-but keep day-to-day instructions in user or developer docs.
+When an RFC is built or dropped, an
+[architecture decision record](../adr/README.md) of one or two pages replaces it.
+An ADR records a past decision and is never edited. Keep day-to-day instructions
+in user or developer docs.
 
 ## Documentation tools
 
-Use Python 3.10 or newer. From the repository root, create and activate a local
+Use Python 3.11 or newer. From the repository root, create and activate a local
 environment before running the documentation checker or release-note commands:
 
 ```bash
@@ -239,15 +246,12 @@ and an explicit date:
 python3 scripts/release_notes.py snapshot --target HEAD --date 2026-10-01
 ```
 
-Replace the example date with the intended release date. A release that still
-carries a hand-written document names it with `legacy` in `release.json`, a
-durable, already-landed ancestor containing that exact document, and passes
-`--replace-legacy` for its first snapshot. `--replace` regenerates an existing
+Replace the example date with the intended release date. `--replace` regenerates an existing
 generated snapshot before its tag exists. Nothing moves, deletes or stages
 fragments. Preview accepts `--base REF`, `--version vX.Y.Z` and
-`--initial-release` for comparison runs. A snapshot must agree with the version,
-base and legacy source in `release.json`, including `base: null` for an initial
-release. Configuration itself remains part of the recorded inputs.
+`--initial-release` for comparison runs. A snapshot must agree with the version
+and base in `release.json`, including `base: null` for an initial release.
+`legacy` stays `null`. Configuration itself remains part of the recorded inputs.
 
 The snapshot records the selected target SHA, base SHA and note digests. The
 target SHA documents where generation ran; squash merging may remove that
@@ -288,31 +292,35 @@ keep `"format": 2`.
 Advance the workspace package version too: edge builds are refused while it is
 not above the latest stable release ([release workflows](ci.md#release-workflows)).
 
-v0.12.0 through v0.14.0 are format 1, and each snapshot records its format, so
-their snapshots keep that shape. v0.14.0's GitHub release body was replaced
-by hand after publication with a format-2 page; its snapshot is unchanged. v0.12.0's hand-written document was converted
-into two notes, `changelog.d/a-release-highlights.added.md` and
-`changelog.d/a-compatibility-and-behavior-changes.changed.md`. The v0.15.0
-cycle is the first in format 2; a format-2 GitHub release body is the snapshot
-without its heading, status line and provenance comment. The length caps and
+Each snapshot records its format. The snapshots of v0.12.0 through v0.14.0 are
+format 1 and keep that shape; every later cycle is format 2. The initial
+format-2 GitHub release body is the snapshot without its heading, status line and provenance
+comment. The length caps and
 the release file apply only to a format-2 cycle. Generated snapshots require
 exact verification, and existing published documents and URLs stay unchanged.
 
 ### Release overviews
 
-A release may also have a curated `docs/releases/vX.Y.Z-overview.md`, linked
-from the generated release index. Reconcile superseded fragments against the
-code at the release tag and explain the final shipped behavior and upgrade
-actions. Write it for a reader deciding whether and how to upgrade: for each
-upgrade action, who is affected, what changes for them and why, and what to do;
-for each other change, what was slow, refused or wrong before and what works
-now. Keep the release page's sections, order and pull request links, so a
-reader finds each change where earlier releases put it. Link the complete
-immutable `vX.Y.Z.md` snapshot from the overview;
-do not edit the published snapshot or source notes to resolve contradictions.
-The overview is a maintained guide to that release, not a replacement for its
-recorded history. After adding it, regenerate the index with
-`python3 scripts/release_notes.py index --write`.
+The full changelog lives in the tagged `docs/releases/vX.Y.Z.md` snapshot.
+Keep its source notes and snapshot intact. Resolve superseded advice against
+the tagged code when preparing the following copy for readers.
+
+- **GitHub release page.** Maintain the reading copy in
+  `docs/releases/vX.Y.Z-overview.md`. Open with a brief user benefit. Follow
+  with highlights and the breaking changes that need action. Name the affected
+  users, what they should do and any consequence that matters before cutover.
+  Link the readable tagged changelog and the relevant upgrade guides.
+- **Slack.** Give the main benefit, the most important upgrade action and a
+  link to the GitHub release.
+- **Social.** Give the highlights and the release link. Keep both announcement
+  texts in the release's community document. [0.18.0 example](../releases/v0.18.0-community.md)
+
+Regenerate the release index with `python3 scripts/release_notes.py index --write`
+after adding an overview. To apply reviewed copy to GitHub, update the release
+description with the overview body, omitting its H1 because GitHub displays the
+release title. Use absolute links that already resolve for readers. An archive
+backfill renders the tagged snapshot again. Reapply the reviewed overview if
+the backfill restores the original description.
 
 ### Release checklist
 
@@ -323,6 +331,9 @@ Every release runs these steps in order.
 2. Smoke-test the candidate: install the edge build of the commit to be
    released ([release channels](../user/install.md#release-channels)) and run
    the [quickstart](../user/quickstart.md) against a fresh local graph.
+   Before first publishing AWS takeover support, or when the lock, stamp or
+   claim protocol changes, record the candidate’s
+   [native S3 qualification](native-s3-qualification.md#manual-release-qualification).
 3. Open the release-prep pull request. Run
    `python3 scripts/release_notes.py preview --working-tree`, read the page
    against the docs at that commit, fix each stale note in its own file, and
@@ -338,9 +349,17 @@ Every release runs these steps in order.
    commit the snapshot and the index to the same pull request, and merge it.
 7. Tag the merged commit `<version>` and push the tag. Tag CI audits it and
    `release.yml` publishes the archives and the GitHub release from the
-   snapshot. Do not edit the published page or its notes; correct a mistake
-   with a new note or in the release's overview.
-8. Open the next cycle: update `release.json` and the workspace package
+   snapshot. Apply the reviewed [release overview](#release-overviews) to the
+   GitHub description. Record later editorial corrections in the overview.
+8. Verify distribution against the published stable tag. Check the Homebrew
+   archive checksums and the container tags. Run the cookbooks with the
+   released CLI and server. Compare both SDKs' bundled OpenAPI files with the
+   tag, run their live suites and verify the published packages' server
+   targets on npm and PyPI. Record any lag in the release PR. Check Studio's
+   tested range and compiler pin separately from its managed conformance
+   pin. The [registry policy](versioning.md#registry-publication-status)
+   governs Rust packages.
+9. Open the next cycle: update `release.json` and the workspace package
    version as described above.
 
 ## Review checklist

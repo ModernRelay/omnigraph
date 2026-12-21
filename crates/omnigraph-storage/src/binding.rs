@@ -174,6 +174,13 @@ impl CapturedStorageBinding {
                 root.azure_options.extend(options.clone());
                 azure = Some(root);
             }
+            (StorageKind::Gcs, _) => {
+                // No captured GCS destination exists yet: `gs://` roots open
+                // unbound, with the process-captured GOOGLE_* configuration.
+                return Err(binding_error(
+                    "gs:// roots are a preview reached only through the embedded Rust API; CLI targets and servers do not support them yet",
+                ));
+            }
             _ => {
                 return Err(binding_error(
                     "storage destination kind does not match its URI",
@@ -364,7 +371,7 @@ impl CapturedStorageBinding {
 
     pub fn adapter(&self, scope: Option<StorageIoScope>) -> Result<ObjectStorageAdapter> {
         self.validate_environment()?;
-        match &self.destination {
+        let mut adapter = match &self.destination {
             StorageDestination::Local => Ok(match scope {
                 Some(scope) => ObjectStorageAdapter::local_scoped(scope),
                 None => ObjectStorageAdapter::local(),
@@ -383,34 +390,17 @@ impl CapturedStorageBinding {
                         builder = builder.with_config(key, value);
                     }
                 }
-                builder = builder.with_retry(if scope.is_some() {
-                    single_attempt_retry_config()
-                } else {
-                    captured_retry_config(
-                        self.options.get("client_max_retries").map(String::as_str),
-                        self.options.get("client_retry_timeout").map(String::as_str),
-                    )?
-                });
-                let store = builder.build().map_err(|_| binding_error("failed to initialize the captured S3 destination; verify its native credentials and transport options"))?;
-                let adapter = ObjectStorageAdapter {
-                    store: Arc::new(store),
-                    scope: None,
-                    codec: UriCodec::S3 {
-                        bucket: location.bucket,
-                    },
-                    supports_conditional_update: true,
-                    #[cfg(test)]
-                    omit_read_etag: false,
-                    #[cfg(test)]
-                    omit_write_etag: false,
-                    read_through: None,
-                };
-                Ok(match scope {
-                    Some(scope) => adapter.with_scope(scope),
-                    None => adapter,
-                })
+                // The retry an unscoped adapter keeps; a scoped one replaces it.
+                let builder = builder.with_retry(captured_retry_config(
+                    self.options.get("client_max_retries").map(String::as_str),
+                    self.options.get("client_retry_timeout").map(String::as_str),
+                )?);
+                ObjectStorageAdapter::s3_from_builder(builder, location.bucket, &self.uri, scope)
+                .map_err(|_| binding_error("failed to initialize the captured S3 destination; verify its native credentials and transport options"))
             }
-        }
+        }?;
+        adapter.binding = Some(Box::new(self.clone()));
+        Ok(adapter)
     }
 }
 
@@ -472,7 +462,8 @@ fn provider_option(kind: StorageKind, key: &str) -> Option<(String, bool)> {
             );
             Some((key.as_ref().into(), auth))
         }
-        StorageKind::Local => None,
+        // Neither has a captured destination (`CapturedStorageBinding::capture`).
+        StorageKind::Local | StorageKind::Gcs => None,
     }
 }
 
@@ -545,6 +536,87 @@ fn validate_endpoint(endpoint: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set only in the child process of the test below: the scripted
+    /// server's endpoint.
+    const CAPTURED_S3_ENDPOINT: &str = "OMNIGRAPH_TEST_CAPTURED_S3_ENDPOINT";
+
+    /// A scoped adapter from a captured S3 binding, the one a managed first
+    /// bootstrap reads through, retries a HEAD that times out. Capture takes
+    /// its credentials from the process environment, so the test runs itself
+    /// again as a child process whose environment holds only test
+    /// credentials and the endpoint. Under the single-attempt read client the
+    /// child fails on the first timeout.
+    #[tokio::test]
+    async fn a_scoped_captured_s3_adapter_retries_a_timed_out_head() {
+        if let Ok(endpoint) = env::var(CAPTURED_S3_ENDPOINT) {
+            let mut binding = CapturedStorageBinding::capture(
+                "s3://test-bucket/root",
+                &StorageDestination::S3 {
+                    region: "us-east-1".into(),
+                    endpoint: Some(endpoint),
+                    virtual_hosted_style: false,
+                },
+            )
+            .expect("capture the scripted destination");
+            // Capture sets no request timeout, so object_store's 30 s default
+            // applies; a short one turns the stall into a timeout here.
+            binding
+                .options
+                .insert(ClientConfigKey::Timeout.as_ref().into(), "1s".into());
+            let adapter = binding
+                .adapter(Some(StorageIoScope::new()))
+                .expect("scoped captured adapter");
+            let captured = adapter.binding().expect("S3 provider retained");
+            assert_eq!(captured.identity(), binding.identity());
+            assert_eq!(captured.lance_options(), binding.lance_options());
+            let debug = format!("{adapter:?}");
+            assert!(!debug.contains("test-access-key"));
+            assert!(!debug.contains("test-secret-key"));
+            assert!(
+                adapter
+                    .exists("s3://test-bucket/root/object")
+                    .await
+                    .expect("a timed-out HEAD answers on its retry")
+            );
+            return;
+        }
+        let (endpoint, server) = crate::tests::spawn_scripted_server(vec![
+            ("HEAD", None),
+            (
+                "HEAD",
+                Some(crate::tests::object_response(200, None, 0, b"")),
+            ),
+        ]);
+        let module = module_path!().split_once("::").expect("crate path").1;
+        let name = format!("{module}::a_scoped_captured_s3_adapter_retries_a_timed_out_head");
+        let output = tokio::task::spawn_blocking(move || {
+            let mut child = std::process::Command::new(env::current_exe().expect("test binary"));
+            child
+                .args([name.as_str(), "--exact", "--nocapture"])
+                .env_clear()
+                .env("AWS_ACCESS_KEY_ID", "test-access-key")
+                .env("AWS_SECRET_ACCESS_KEY", "test-secret-key")
+                .env(CAPTURED_S3_ENDPOINT, endpoint);
+            // Winsock cannot load its providers without `SystemRoot`: a child
+            // with a cleared environment fails every connection on Windows.
+            #[cfg(windows)]
+            if let Some(system_root) = env::var_os("SystemRoot") {
+                child.env("SystemRoot", system_root);
+            }
+            child.output().expect("run the child test")
+        })
+        .await
+        .expect("child test task");
+        let shown = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "{shown}");
+        assert!(shown.contains("1 passed"), "the child ran no test: {shown}");
+        assert_eq!(server.await.expect("scripted server"), 2, "{shown}");
+    }
 
     #[test]
     fn destination_binding_keeps_provider_authority_across_root_and_graph_uris() {
@@ -685,7 +757,9 @@ mod tests {
                 .map(String::as_str),
             Some("http://127.0.0.1:12345/devstoreaccount1")
         );
-        assert!(root.adapter(None).is_ok());
+        let adapter = storage_handle_for_binding(&root, None).unwrap().adapter();
+        assert_eq!(adapter.binding().unwrap().identity(), root.identity());
+        assert!(adapter.io_scope().is_none());
         assert!(root.for_uri("az://other/cluster").is_err());
     }
 
@@ -712,6 +786,23 @@ mod tests {
         );
         std::fs::remove_file(&alias).unwrap();
         std::fs::create_dir(&alias).unwrap();
+        let scope = StorageIoScope::new();
+        let adapter = storage_handle_for_binding(&bound, Some(scope.clone()))
+            .unwrap()
+            .adapter();
+        let captured = adapter
+            .binding()
+            .expect("the handle retains the frozen root");
+        assert_eq!(captured.uri(), bound.uri());
+        assert_eq!(captured.requested_uri(), bound.requested_uri());
+        scope.fence();
+        assert!(adapter.io_scope().unwrap().is_fenced());
+        assert!(
+            storage_for_uri(bound.requested_uri())
+                .unwrap()
+                .binding()
+                .is_none()
+        );
         assert_eq!(
             bound.for_uri(bound.requested_uri()).unwrap().uri(),
             bound.uri()

@@ -32,7 +32,9 @@ use futures::{Stream, StreamExt, TryStreamExt};
 use tokio::sync::mpsc;
 use tracing::Instrument;
 
+use super::expand_stream::SourceWindows;
 use super::memory::WorkMemory;
+use super::pair_buffer::PairBuffer;
 use crate::instrumentation::{with_query_io_probes, with_query_memory_probes};
 
 /// The `polls` counter: one per `poll_next` of any stream the operator handed
@@ -219,9 +221,13 @@ pub(super) enum Flow {
 /// before the streamed input executes, with no sender, where the sides the
 /// node collects are drained and a scan's runtime filter is filled; the
 /// shape then pulls the input and hands each batch to `batch` with the
-/// sender, and calls `finish` once after the last. The operator never holds
-/// the input stream, so its first output cannot wait for the input's end;
-/// only what `finish` flushes may.
+/// sender, and calls `finish` once after the last, with none. The operator
+/// never holds the input stream and sends only from `batch`, where any call
+/// may be the last, so a row it keeps back is a row it loses: it cannot hold
+/// its input to the end. What leaves after the input has ended is what the
+/// shape itself flushes, each bounded by its own threshold: the last short
+/// window of [`Streamed::windows`], handed to `batch` like any other, and
+/// the kept rows of [`Streamed::pairs`].
 pub(super) trait Streamed: Send + 'static {
     /// `false` ends the stream with no output; the input never executes.
     fn open<'a>(&'a mut self, _memory: &'a Arc<WorkMemory>) -> BoxFuture<'a, DfResult<bool>> {
@@ -235,11 +241,21 @@ pub(super) trait Streamed: Send + 'static {
         sender: &'a BatchSender,
     ) -> BoxFuture<'a, DfResult<Flow>>;
 
-    fn finish<'a>(
-        &'a mut self,
-        _memory: &'a Arc<WorkMemory>,
-        _sender: &'a BatchSender,
-    ) -> BoxFuture<'a, DfResult<()>> {
+    /// The cutter of exact source windows the shape drives for this body:
+    /// `batch` then receives its windows, the last short one included.
+    fn windows(&mut self) -> Option<&mut SourceWindows> {
+        None
+    }
+
+    /// The pair buffer whose kept rows the shape sends once the input has
+    /// ended, fewer than the size at which the buffer sends by itself.
+    fn pairs(&mut self) -> Option<&mut PairBuffer> {
+        None
+    }
+
+    /// Runs once after the last batch, with no sender: it releases what
+    /// `open` took, or fails the stream.
+    fn finish<'a>(&'a mut self, _memory: &'a Arc<WorkMemory>) -> BoxFuture<'a, DfResult<()>> {
         Box::pin(async { Ok(()) })
     }
 }
@@ -347,13 +363,41 @@ impl Streaming {
                         return Ok(());
                     }
                     let mut input = input()?;
-                    while let Some(batch) = input.next().await {
-                        if let Flow::Stop = body.batch(batch?, &memory, &sender).await? {
-                            break;
+                    'input: while let Some(batch) = input.next().await {
+                        let batch = batch?;
+                        if body.windows().is_none() {
+                            if let Flow::Stop = body.batch(batch, &memory, &sender).await? {
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(windows) = body.windows() {
+                            windows.feed(batch)?;
+                        }
+                        loop {
+                            let window = match body.windows() {
+                                Some(windows) => windows.next_full()?,
+                                None => None,
+                            };
+                            let Some(window) = window else { break };
+                            let flow = body.batch(window.batch.clone(), &memory, &sender).await?;
+                            if let Flow::Stop = flow {
+                                break 'input;
+                            }
                         }
                     }
                     drop(input);
-                    body.finish(&memory, &sender).await
+                    let last = match body.windows() {
+                        Some(windows) => windows.flush()?,
+                        None => None,
+                    };
+                    if let Some(window) = last {
+                        body.batch(window.batch.clone(), &memory, &sender).await?;
+                    }
+                    if let Some(pairs) = body.pairs() {
+                        pairs.finish(&sender).await?;
+                    }
+                    body.finish(&memory).await
                 },
             ),
         )
@@ -1086,11 +1130,12 @@ mod tests {
     }
 
     /// An echo of each input batch, stopping after `stop_after` batches and
-    /// flushing one marker batch from `finish`.
+    /// counting its `finish`, which has no sender to flush through.
     struct Echo {
         opened: Option<tokio::sync::oneshot::Receiver<()>>,
         stop_after: Option<usize>,
         seen: usize,
+        finished: Arc<AtomicUsize>,
     }
 
     impl Streamed for Echo {
@@ -1120,12 +1165,11 @@ mod tests {
             })
         }
 
-        fn finish<'a>(
-            &'a mut self,
-            memory: &'a Arc<WorkMemory>,
-            sender: &'a BatchSender,
-        ) -> BoxFuture<'a, DfResult<()>> {
-            Box::pin(async move { sender.send(batch(9), Arc::clone(memory)).await })
+        fn finish<'a>(&'a mut self, _: &'a Arc<WorkMemory>) -> BoxFuture<'a, DfResult<()>> {
+            Box::pin(async move {
+                self.finished.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
         }
     }
 
@@ -1154,6 +1198,7 @@ mod tests {
                     }))
                 }
             };
+            let finished = Arc::new(AtomicUsize::new(0));
             let mut stream = Streaming::new(schema()).produce(
                 memory,
                 &metrics,
@@ -1162,6 +1207,7 @@ mod tests {
                     opened: Some(opened),
                     stop_after: None,
                     seen: 0,
+                    finished: Arc::clone(&finished),
                 },
             );
             settled().await;
@@ -1183,8 +1229,11 @@ mod tests {
             assert!(futures::poll!(stream.next()).is_pending());
             release.send(()).unwrap();
             assert_eq!(next(&mut stream).await, Some(batch(2)));
-            assert_eq!(next(&mut stream).await, Some(batch(9)));
-            assert!(next(&mut stream).await.is_none());
+            assert!(
+                next(&mut stream).await.is_none(),
+                "nothing leaves after the input's end: `finish` has no sender"
+            );
+            assert_eq!(finished.load(Ordering::SeqCst), 1);
             drop(stream);
             drop(context);
             released(&probes).await;
@@ -1203,6 +1252,7 @@ mod tests {
             let memory = work(context.task_ctx(), "stop test", &metrics).unwrap();
             let pulled_past_first = Arc::new(AtomicUsize::new(0));
             let flag = Arc::clone(&pulled_past_first);
+            let finished = Arc::new(AtomicUsize::new(0));
             let mut stream = Streaming::new(schema()).produce(
                 memory,
                 &metrics,
@@ -1211,11 +1261,12 @@ mod tests {
                     opened: None,
                     stop_after: Some(1),
                     seen: 0,
+                    finished: Arc::clone(&finished),
                 },
             );
             assert_eq!(next(&mut stream).await, Some(batch(1)));
-            assert_eq!(next(&mut stream).await, Some(batch(9)));
             assert!(next(&mut stream).await.is_none());
+            assert_eq!(finished.load(Ordering::SeqCst), 1);
             assert_eq!(pulled_past_first.load(Ordering::SeqCst), 0);
             drop(stream);
             drop(context);

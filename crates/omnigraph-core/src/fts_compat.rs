@@ -1,4 +1,4 @@
-//! Artifact-scoped full-text analyzer compatibility (RFC 0043).
+//! Artifact-scoped full-text analyzer compatibility (ADR 0043).
 //!
 //! Lance's immutable index UUID and file inventory are the storage identity;
 //! neither the table's writer version nor the posting format proves which
@@ -17,10 +17,10 @@ use sha2::{Digest, Sha256};
 use crate::error::{OmniError, Result};
 
 pub const CERTIFICATE_FILE: &str = "omnigraph_fts_compat.json";
-// This names analyzer semantics, not the running Lance release. The audited
-// Lance 13 default analyzer remains compatible with certificates written on 11.
-pub const ANALYZER_GENERATION: &str = "lance11.0.0-frostem1.20260821.3-v1";
-const FORMAT_VERSION: u32 = 1;
+// Lance 15 uses a new English stop-word list. A certificate from the previous
+// generation cannot establish that postings contain terms the new analyzer keeps.
+pub const ANALYZER_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
+const FORMAT_VERSION: u32 = omnigraph_formats::catalog::fts_compat::V1;
 pub const MAX_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4096;
 
@@ -49,6 +49,28 @@ impl CacheKey for VerifiedCertificateKey {
     }
 }
 
+fn encode_payload(index: &IndexMetadata, files: &[&IndexFile]) -> Result<Vec<u8>> {
+    let certificate = Certificate {
+        format_version: omnigraph_formats::catalog::fts_compat::FORMAT
+            .select(omnigraph_formats::Purpose("build"), FORMAT_VERSION)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?
+            .number(),
+        index_uuid: index.uuid.to_string(),
+        analyzer_generation: ANALYZER_GENERATION.to_owned(),
+        artifact_digest: artifact_digest(index, files)?,
+    };
+    let payload = serde_json::to_vec(&certificate).map_err(|error| {
+        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
+    })?;
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return Err(rebuild_required(
+            index,
+            "new certificate exceeds its size bound",
+        ));
+    }
+    Ok(payload)
+}
+
 /// Certify a newly completed, unpublished FTS segment the engine's builder
 /// wrote from source rows: all of them, or none (an untrained declaration).
 ///
@@ -64,21 +86,7 @@ pub async fn write_certificate(dataset: &Dataset, index: &mut IndexMetadata) -> 
             "certificate requires a fresh local index artifact",
         ));
     }
-    let certificate = Certificate {
-        format_version: FORMAT_VERSION,
-        index_uuid: index.uuid.to_string(),
-        analyzer_generation: ANALYZER_GENERATION.to_owned(),
-        artifact_digest: artifact_digest(index, &files)?,
-    };
-    let payload = serde_json::to_vec(&certificate).map_err(|error| {
-        OmniError::manifest_internal(format!("encode FTS certificate: {error}"))
-    })?;
-    if payload.len() > MAX_PAYLOAD_BYTES {
-        return Err(rebuild_required(
-            index,
-            "new certificate exceeds its size bound",
-        ));
-    }
+    let payload = encode_payload(index, &files)?;
     let path = certificate_path(dataset, index)?;
     let store = dataset
         .object_store(None)
@@ -101,6 +109,7 @@ pub async fn write_certificate(dataset: &Dataset, index: &mut IndexMetadata) -> 
         .push(IndexFile {
             path: CERTIFICATE_FILE.to_owned(),
             size_bytes: written.size as u64,
+            file_metadata_size_bytes: None,
         });
     Ok(())
 }
@@ -208,10 +217,10 @@ fn verification_key(
 }
 
 pub fn certificate_path(dataset: &Dataset, index: &IndexMetadata) -> Result<Path> {
-    // Mirror Lance 13 Dataset::indice_files_dir (private): an additional base
+    // Dataset's private table_view delegates to TableView::indice_files_dir. A base
     // is either a dataset root or already its index directory. URI parsing,
     // credentials, wrappers, and cross-store resolution remain Lance-owned.
-    // https://github.com/lance-format/lance/blob/v13.0.0/rust/lance/src/dataset.rs#L2569
+    // https://github.com/lance-format/lance/blob/v15.0.0/rust/lance-table-runtime/src/base.rs#L246
     let indices_dir = match index.base_id {
         None => dataset.indices_dir(),
         Some(base_id) => {
@@ -242,14 +251,21 @@ fn certificate_read_error(index: &IndexMetadata, error: lance::Error) -> OmniErr
 }
 
 fn verify_payload(index: &IndexMetadata, payload: &str, digest: &str) -> Result<()> {
-    let certificate: Certificate = serde_json::from_str(payload)
-        .map_err(|_| rebuild_required(index, "analyzer certificate payload is malformed"))?;
-    if certificate.format_version != FORMAT_VERSION {
-        return Err(rebuild_required(
-            index,
-            "analyzer certificate format is unsupported",
-        ));
+    #[derive(Deserialize)]
+    struct CertificateVersion {
+        format_version: u32,
     }
+    let malformed = |_| rebuild_required(index, "analyzer certificate payload is malformed");
+    let version: CertificateVersion = serde_json::from_str(payload).map_err(malformed)?;
+    omnigraph_formats::catalog::fts_compat::FORMAT
+        .admit(omnigraph_formats::Purpose("verify"), version.format_version)
+        .map_err(|error| {
+            rebuild_required(
+                index,
+                &format!("analyzer certificate format is unsupported: {error}"),
+            )
+        })?;
+    let certificate: Certificate = serde_json::from_str(payload).map_err(malformed)?;
     if certificate.index_uuid != index.uuid.to_string() {
         return Err(rebuild_required(
             index,
@@ -334,13 +350,13 @@ mod tests {
     #[test]
     fn analyzer_generation_requires_the_audited_resolved_dependency_set() {
         // An audited, behavior-compatible dependency change may keep this
-        // generation. Updating this association requires the RFC 0043 audit;
+        // generation. Updating this association requires the ADR 0043 audit;
         // neither a manifest edit nor a lockfile refresh grants that approval.
-        const AUDITED_GENERATION: &str = "lance11.0.0-frostem1.20260821.3-v1";
+        const AUDITED_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
         const AUDITED_VERSIONS: &[(&str, &str)] = &[
-            ("lance", "13.0.0"),
-            ("lance-index", "13.0.0"),
-            ("lance-tokenizer", "13.0.0"),
+            ("lance", "15.0.0"),
+            ("lance-index", "15.0.0"),
+            ("lance-tokenizer", "15.0.0"),
             ("frostem", "1.20260821.3"),
             ("stop-words", "0.10.0"),
             ("unicode-normalization", "0.1.25"),
@@ -391,14 +407,18 @@ mod tests {
             index_version: 2,
             created_at: None,
             base_id: None,
+            clustering_id: None,
+            metadata: Default::default(),
             files: Some(vec![
                 IndexFile {
                     path: "part_0_tokens.lance".into(),
                     size_bytes: 256,
+                    file_metadata_size_bytes: None,
                 },
                 IndexFile {
                     path: "metadata.lance".into(),
                     size_bytes: 128,
+                    file_metadata_size_bytes: None,
                 },
             ]),
         };
@@ -451,6 +471,7 @@ mod tests {
         changed.files.as_mut().unwrap().push(IndexFile {
             path: CERTIFICATE_FILE.into(),
             size_bytes: 512,
+            file_metadata_size_bytes: None,
         });
         assert_eq!(digest(&changed), expected);
 
@@ -470,14 +491,21 @@ mod tests {
     fn certificate_requires_exact_uuid_generation_artifact_and_known_format() {
         let index = index();
         let digest = digest(&index);
-        let valid = serde_json::to_value(Certificate {
-            format_version: FORMAT_VERSION,
-            index_uuid: index.uuid.to_string(),
-            analyzer_generation: ANALYZER_GENERATION.into(),
-            artifact_digest: digest.clone(),
-        })
-        .unwrap();
-        verify_payload(&index, &valid.to_string(), &digest).unwrap();
+        let emitted = encode_payload(&index, &inventory(&index).unwrap()).unwrap();
+        let original = crate::specimen::specimen(
+            omnigraph_formats::catalog::fts_compat::FORMAT.id,
+            FORMAT_VERSION,
+            "certificate.json",
+            &emitted,
+            crate::specimen::Description {
+                input: "Index body_fts with UUID 11111111-1111-4111-8111-111111111111, part_0_tokens.lance (256 bytes) and metadata.lance (128 bytes).",
+                expected: "The current analyzer accepts precisely this index UUID and artifact digest.",
+                varying: "none",
+            },
+        );
+        assert_eq!(emitted, original);
+        verify_payload(&index, std::str::from_utf8(&original).unwrap(), &digest).unwrap();
+        let valid: serde_json::Value = serde_json::from_slice(&original).unwrap();
         for (key, value) in [
             ("format_version", serde_json::json!(2)),
             ("index_uuid", serde_json::json!("another UUID")),
@@ -495,7 +523,19 @@ mod tests {
                 "accepted changed {key}"
             );
         }
-        for malformed in ["{", "null", "{}"] {
+        for future in [
+            r#"{"format_version":9,"index_uuid":[]}"#,
+            r#"{"new":true,"format_version":9}"#,
+        ] {
+            let error = verify_payload(&index, future, &digest).unwrap_err();
+            assert!(error.to_string().contains("graph.fts_compat"), "{error}");
+        }
+        for malformed in [
+            "{",
+            "null",
+            "{}",
+            r#"{"format_version":9,"format_version":1}"#,
+        ] {
             assert!(matches!(
                 verify_payload(&index, malformed, &digest),
                 Err(OmniError::FullTextIndexRebuildRequired { .. })
@@ -512,10 +552,12 @@ mod tests {
             Some(vec![IndexFile {
                 path: CERTIFICATE_FILE.into(),
                 size_bytes: 512,
+                file_metadata_size_bytes: None,
             }]),
             Some(vec![IndexFile {
                 path: "metadata.lance".into(),
                 size_bytes: 0,
+                file_metadata_size_bytes: None,
             }]),
             Some(vec![original.files.as_ref().unwrap()[0].clone(); 2]),
         ] {

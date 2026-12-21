@@ -10,12 +10,14 @@ mod extract;
 mod handlers;
 mod http_contract;
 mod http_operations;
+mod index_coverage;
 mod ingress;
 mod recorded_operations;
 pub use recorded_operations::OperationSettings;
 mod mcp;
 pub mod operations;
 mod redacted_cause;
+pub mod seams;
 mod settings;
 pub mod telemetry;
 use extract::{ApiJson, ApiPath, ApiQuery};
@@ -23,8 +25,8 @@ use handlers::*;
 use settings::*;
 pub use settings::{
     ServerRuntimeState, classify_server_runtime_state, load_server_settings,
-    load_server_settings_with_bootstrap_handoff, load_server_settings_with_data_token_trust,
-    load_server_settings_with_identity_trust,
+    load_server_settings_over_base, load_server_settings_with_bootstrap_handoff,
+    load_server_settings_with_data_token_trust, load_server_settings_with_identity_trust,
 };
 pub mod auth;
 pub mod data_tokens;
@@ -39,7 +41,7 @@ pub mod workload;
 
 pub use graph_id::GraphId;
 pub use identity::{AuthSource, AuthenticatedActor, GraphKey, ResolvedActor, Scope, TenantId};
-pub use mcp::McpSettings;
+pub use mcp::{McpSettings, ReadBudget};
 pub use registry::{
     BlockedGraph, GraphEntry, GraphHandle, GraphRegistry, InsertError, LoadingGraph,
     RegistryLookup, RegistrySnapshot, StartupFailure,
@@ -47,7 +49,7 @@ pub use registry::{
 
 use crate::queries::{QueryRegistry, check, format_check_breakages};
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -56,11 +58,10 @@ use api::{
     BlobReadQuery, BlobSelectorOutput, BlobWriteOutput, BlobWriteQuery, BranchCreateOutput,
     BranchCreateRequest, BranchDeleteOutput, BranchListOutput, BranchMergeOutput,
     BranchMergeRequest, ChangeOutput, ChangeRequest, CommitListOutput, CommitListQuery, ErrorCode,
-    ErrorOutput, ExportRequest, GraphBatchLoadOutput, GraphBatchLoadQuery, GraphDiscoveryEntry,
-    GraphDiscoveryOutput, GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IngestOutput,
-    IngestRequest, InvokeStoredQueryOutput, InvokeStoredQueryRequest, QueriesCatalogOutput,
-    QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery,
-    graph_batch_load_receipt_output, ingest_receipt_output, snapshot_payload,
+    ErrorOutput, ExportRequest, GraphBatchLoadQuery, GraphDiscoveryEntry, GraphDiscoveryOutput,
+    GraphInfo, GraphListOutput, HealthOutput, IF_ACTOR_HEADER, IndexStatusQuery, IngestRequest,
+    InvokeStoredQueryOutput, InvokeStoredQueryRequest, LoadReportOutput, QueriesCatalogOutput,
+    QueryRequest, ReadOutput, ReadinessOutput, SchemaOutput, SnapshotQuery, snapshot_payload,
 };
 pub use auth::{AWS_SECRET_ENV, EnvOrFileTokenSource, TokenSource, resolve_token_source};
 use axum::body::{Body, Bytes};
@@ -125,6 +126,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         (name = "cluster", description = "Cluster deployment planning and execution"),
         (name = "commits", description = "Graph commit history and publication"),
         (name = "health", description = "Process health and readiness probes"),
+        (name = "indexes", description = "Read-only state of each declared index"),
         (name = "operations", description = "Recorded operations: optimize through the serving owner, looked up and cancelled by id"),
         (name = "management", description = "Server graph inventory and OAuth resource metadata"),
         (name = "mutations", description = "Graph mutations and data loading"),
@@ -144,6 +146,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_graphs_list,
         handlers::server_graphs_discovery,
         handlers::server_snapshot,
+        handlers::server_index_status,
         handlers::server_access,
         handlers::server_blob_get,
         handlers::server_blob_head,
@@ -158,7 +161,9 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_invoke_query_if_graph_commit,
         handlers::server_schema_get,
         handlers::server_load,
+        handlers::server_load_check,
         handlers::server_load_ndjson,
+        handlers::server_load_ndjson_check,
         handlers::server_branch_list,
         handlers::server_branch_create,
         handlers::server_branch_delete,
@@ -177,7 +182,7 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         recorded_operations::get_operation,
         recorded_operations::cancel_operation,
     ),
-    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput)),
+    components(schemas(api::EntityKind, api::CommitListing, api::ChangeBaselineRecord, api::ChangeErrorOutput, api::LoadOnError)),
     modifiers(&SecurityAddon),
 )]
 pub struct ApiDoc;
@@ -226,7 +231,7 @@ pub struct ServerConfig {
     /// routes.
     pub mode: ServerConfigMode,
     pub bind: String,
-    /// Operator opt-in for fully-unauthenticated dev mode (MR-723).
+    /// Operator opt-in for fully-unauthenticated dev mode.
     /// When no static tokens, signed-token trust, or policy are configured,
     /// `serve()` refuses to start unless this is true (set via
     /// `--unauthenticated` or `OMNIGRAPH_UNAUTHENTICATED=1`). The
@@ -245,13 +250,13 @@ pub struct ServerConfig {
     /// When true, any quarantined or failed graph aborts startup.
     pub require_all_graphs: bool,
     /// What `GET /readyz` and `GET /graphs` report about the revision this
-    /// process booted from (RFC 0049).
+    /// process booted from (ADR 0049).
     pub witness: BootWitness,
     /// The bound on graceful shutdown: readiness turns off at the signal,
     /// in-flight requests drain, and at this deadline the process exits 2
-    /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
+    /// (ADR 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
-    /// Root-wide v2 admission captured before the serving snapshot. It is
+    /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
     /// dropping settings never removes the persisted lock.
     pub cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
@@ -301,7 +306,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::fro
 pub const SHUTDOWN_GRACE_ENV: &str = "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS";
 
 /// The shutdown grace: the `--shutdown-grace-seconds` flag when given, else
-/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (RFC 0049). A
+/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (ADR 0049). A
 /// malformed environment value is an error only when the flag is absent.
 pub fn resolve_shutdown_grace(flag_seconds: Option<u64>) -> Result<std::time::Duration> {
     resolve_shutdown_grace_from(
@@ -330,7 +335,7 @@ fn resolve_shutdown_grace_from(
     }
 }
 
-/// The boot facts `GET /readyz` and `GET /graphs` report (RFC 0049), fixed
+/// The boot facts `GET /readyz` and `GET /graphs` report (ADR 0049), fixed
 /// for the life of the process.
 #[derive(Debug, Clone, Default)]
 pub struct BootWitness {
@@ -439,8 +444,7 @@ pub struct AppState {
     /// Middleware injects an admitted `serving::GraphRequest` or refuses a blocked
     /// graph before collecting its request body.
     routing: GraphRouting,
-    /// Per-actor admission control. Process-wide (not per-graph) —
-    /// see MR-668 decision Q6.
+    /// Per-actor admission control. Process-wide, not per graph.
     workload: Arc<workload::WorkloadController>,
     operations: operations::OperationRuntime,
     bearer_tokens: Arc<[(BearerTokenHash, Arc<str>)]>,
@@ -454,8 +458,10 @@ pub struct AppState {
     /// Bounded process-wide ownership for queued served-export bytes. The
     /// response body and detached producer jointly retain each reservation.
     export_transport: export_transport::ExportTransport,
-    /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
+    /// What `/readyz` and `/graphs` report about the boot (ADR 0049).
     witness: Arc<BootWitness>,
+    /// The index-coverage figure `/readyz` reports (a derived view).
+    index_coverage: Arc<index_coverage::IndexCoverageView>,
     /// Set at the shutdown signal; `/readyz` answers 503 from then on.
     draining: Arc<std::sync::atomic::AtomicBool>,
     /// Reported by `/readyz` so an orchestrator can check its own grace
@@ -522,8 +528,9 @@ pub struct ApiError {
     /// as the fork a load makes of a missing branch does, so a refusal of a
     /// later step follows that publication.
     compound: bool,
-    /// Set when the engine proved the failing step published nothing itself,
-    /// with no-effect or no-publication evidence, whatever its type.
+    /// Set when the failing step published nothing itself: the engine proved
+    /// it with no-effect or no-publication evidence, whatever the failure's
+    /// type, or the failure's type is a refusal (`OmniError::is_refusal`).
     unpublished: bool,
     /// The outcome is unknown only for storage requests whose uncertainty
     /// is scoped to their own keys: a publication in doubt, whose late
@@ -761,8 +768,8 @@ impl AppState {
         let uri = normalize_root_uri(&uri.into()).wrap_err("normalize graph URI")?;
         let admission = acquire_server_graph_admission(&uri).await?;
         let expected = expected_server_schema_contract(admission.as_ref(), &uri)?;
-        let db = Omnigraph::open(&uri).await?;
-        verify_server_schema_contract(&db, expected.as_ref())?;
+        let db = open_server_engine(&uri, admission.as_ref()).await?;
+        let db = claim_serving_main(db, admission.as_ref(), expected.as_ref()).await?;
         let mut state = Self::new_with_bearer_tokens(uri, db, bearer_tokens);
         state.cluster_admission = admission;
         Ok(state)
@@ -814,12 +821,13 @@ impl AppState {
             Some(path) => Some(PolicyEngine::load_graph(path, &graph_id)?),
             None => None,
         };
-        let db = Omnigraph::open(&uri).await?;
+        let db = open_server_engine(&uri, admission.as_ref()).await?;
         verify_server_schema_contract(&db, expected.as_ref())?;
 
         // Validate the registry against the live schema and resolve it to
         // an attachable handle (refuse boot on breakage).
         let registry = validate_and_attach(queries, &db.catalog(), &graph_id)?;
+        let db = claim_serving_main(db, admission.as_ref(), expected.as_ref()).await?;
 
         let mut state = Self::new_single_with_queries(
             uri,
@@ -837,7 +845,7 @@ impl AppState {
     /// wraps the bare engine + per-graph policy in a `GraphHandle` keyed
     /// by `default`, then builds a one-graph registry so the deployment
     /// serves the same `/graphs/{graph_id}/...` cluster routes as any
-    /// other. Per-graph policy enforcement on the engine (MR-722) is
+    /// other. Per-graph policy enforcement on the engine is
     /// re-applied via `Omnigraph::with_policy` so HTTP and engine layers
     /// can never diverge.
     fn build_single_mode(
@@ -848,7 +856,7 @@ impl AppState {
         workload: Arc<workload::WorkloadController>,
         queries: Option<Arc<QueryRegistry>>,
     ) -> Self {
-        // Engine-layer policy gate (MR-722). With a per-graph policy
+        // Engine-layer policy gate. With a per-graph policy
         // installed, every `_as` writer on `Omnigraph` calls into the
         // PolicyChecker. Handlers retain an HTTP-layer first gate so served
         // requests fail before their write bodies are interpreted; the engine
@@ -893,6 +901,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -929,11 +938,30 @@ impl AppState {
         workload: workload::WorkloadController,
         config_path: Option<PathBuf>,
     ) -> std::result::Result<Self, InsertError> {
+        validate_embedded_policy(server_policy.as_ref())?;
+        Self::new_multi_entries_admitted(
+            entries,
+            bearer_tokens,
+            server_policy,
+            workload,
+            config_path,
+            None,
+        )
+    }
+
+    fn new_multi_entries_admitted(
+        entries: Vec<GraphEntry>,
+        bearer_tokens: Vec<(String, String)>,
+        server_policy: Option<PolicyEngine>,
+        workload: workload::WorkloadController,
+        config_path: Option<PathBuf>,
+        cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
+    ) -> std::result::Result<Self, InsertError> {
         let bearer_tokens = hash_bearer_tokens(bearer_tokens);
         let registry = Arc::new(GraphRegistry::from_entries(entries)?);
         registry.initialize_server_policy(server_policy.map(Arc::new));
         Ok(Self {
-            cluster_admission: None,
+            cluster_admission,
             deployments: Arc::new(deployment::DeploymentRuntime::default()),
             recorded: Arc::new(recorded_operations::RecordedOperations::default()),
             routing: GraphRouting {
@@ -949,6 +977,7 @@ impl AppState {
             operations: operations::OperationRuntime::new(),
             export_transport: export_transport::ExportTransport::with_defaults(),
             witness: Arc::new(BootWitness::default()),
+            index_coverage: Arc::default(),
             draining: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             shutdown_grace: DEFAULT_SHUTDOWN_GRACE,
             process_defaults: Arc::new(ProcessDefaults::default()),
@@ -972,7 +1001,7 @@ impl AppState {
     }
 
     /// Attach the boot witness `/readyz` reports and the flag shutdown sets
-    /// (RFC 0049). `serve` calls this; a test may build its own.
+    /// (ADR 0049). `serve` calls this; a test may build its own.
     #[must_use]
     pub fn with_boot_witness(
         mut self,
@@ -1404,17 +1433,11 @@ impl ApiError {
     /// request's.
     pub(crate) fn status(&self) -> StatusCode {
         let code = self.answered_code(self.disposition());
-        let status = match self.details.as_deref() {
-            Some(ApiErrorDetails::BranchStartRefusal(refusal))
-                if code == ErrorCode::BranchStartRefusal =>
-            {
-                Some(refusal.reason.http_status())
-            }
-            _ => code.http_statuses().first().copied(),
-        };
         // A code no HTTP response carries belongs to MCP results, which never
         // become a response; reaching one here is a server failure.
-        status
+        code.http_statuses()
+            .first()
+            .copied()
             .and_then(|status| StatusCode::from_u16(status).ok())
             .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
     }
@@ -1545,8 +1568,7 @@ impl ApiError {
         Self::conflict(message).with_details(ApiErrorDetails::ChangeDiffRefusal(details))
     }
 
-    /// HTTP 409, or 410 Gone when the commit is no longer retained: `branch
-    /// create` cannot start a branch at the commit `from` named, and nothing
+    /// HTTP 409. `branch create` cannot start at the commit `from` named, and nothing
     /// was created. The `branch_start_refusal` detail carries the reason.
     fn branch_start_refusal(message: String, details: api::BranchStartRefusalOutput) -> Self {
         Self::new(ErrorCode::BranchStartRefusal, message)
@@ -1599,9 +1621,11 @@ impl ApiError {
     /// forks before its rows. Otherwise only the refusals a write meets before
     /// it starts (authentication, the contract, the actor assertion, policy,
     /// admission capacity, a request precondition), the typed refusals an
-    /// engine gives before its one publication, and a step the engine proved
-    /// published nothing took none; after an earlier step published, those
-    /// leave that step's effects alone.
+    /// engine gives before its one publication, whether or not they carry
+    /// details (a refused source or a malformed row answers a plain
+    /// `bad_request`), and a step the engine proved published nothing took
+    /// none; after an earlier step published, those leave that step's effects
+    /// alone.
     ///
     /// The action is what the failing step asks of its caller, unless its
     /// effects are unknown, which must be reconciled first.
@@ -1648,11 +1672,12 @@ impl ApiError {
         self.completion_uncertain
     }
 
-    /// Whether this error's unknown outcome leaves the process's own state
-    /// unproven, so the process must be contained: an uncertain completion
-    /// the engine does not scope to its storage keys.
+    /// A newer cluster admission displaces the entire serving process. An
+    /// uncertain completion also closes admission unless scoped to its keys.
     pub(crate) fn contains_process(&self) -> bool {
-        self.completion_uncertain && !self.scoped_unknown
+        (self.completion_uncertain && !self.scoped_unknown)
+            || matches!(self.details.as_deref(), Some(ApiErrorDetails::WriterFenced(fence))
+                if fence.current_admission.is_some())
     }
 
     fn from_omni(err: OmniError) -> Self {
@@ -1693,6 +1718,9 @@ impl ApiError {
     /// an internal error, which takes no completion evidence from it.
     fn translated(err: OmniError) -> Self {
         let (err, evidence) = err.into_completion_evidence();
+        // The engine's type of the failure says whether its step refused
+        // before it moved the graph, whatever status and details it maps to.
+        let refusal = err.is_refusal();
         let storage_outcome = err.is_manifest_publish_in_doubt()
             || matches!(&err, OmniError::Storage(_) | OmniError::Io(_));
         // Keep completion classification separate from HTTP status. Generic
@@ -1756,8 +1784,29 @@ impl ApiError {
                             held,
                             read,
                             current,
+                            admission: None,
+                            current_admission: None,
                         },
                     ),
+                    Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                        held,
+                        read,
+                        current,
+                        admission,
+                        current_admission,
+                    }) => Self::writer_fenced(
+                        err.message,
+                        api::WriterFencedOutput {
+                            held,
+                            read,
+                            current,
+                            admission,
+                            current_admission: Some(current_admission),
+                        },
+                    ),
+                    Some(ManifestConflictDetails::StagedObjectExpired(_)) => {
+                        Self::new(ErrorCode::StagedObjectExpired, err.message)
+                    }
                     _ => Self::conflict(err.message),
                 },
                 ManifestErrorKind::Internal => Self::internal(err.message),
@@ -1793,13 +1842,16 @@ impl ApiError {
                 limit,
                 actual,
             } => Self::resource_limit(
-                format!("resource limit exceeded for {resource}: actual {actual}, limit {limit}"),
+                OmniError::resource_limit(resource.clone(), limit, actual).to_string(),
                 api::ResourceLimitOutput {
                     resource,
                     limit,
                     actual,
                 },
             ),
+            error @ OmniError::SnapshotReleased { .. } => {
+                Self::new(ErrorCode::SnapshotReleased, error.to_string())
+            }
             // Change paths rewrite this into a typed feed gap before it can
             // escape; anywhere else a reclaimed pinned version is an internal
             // retention surprise, not a caller error.
@@ -1837,6 +1889,15 @@ impl ApiError {
             OmniError::BranchNotFound { branch } => {
                 Self::not_found(format!("branch '{branch}' not found"))
             }
+            error @ OmniError::BranchExists { .. } => {
+                Self::new(ErrorCode::BranchExists, error.to_string())
+            }
+            error @ OmniError::BranchDeleted { .. } => {
+                Self::new(ErrorCode::BranchDeleted, error.to_string())
+            }
+            error @ OmniError::BranchNotReady { .. } => {
+                Self::new(ErrorCode::BranchNotReady, error.to_string())
+            }
             error @ OmniError::ReadTargetNotFound { .. } => Self::not_found(error.to_string()),
             error @ OmniError::AmbiguousReadTarget { .. } => Self::bad_request(error.to_string()),
             error @ OmniError::BranchStartRefused { .. } => {
@@ -1848,47 +1909,25 @@ impl ApiError {
                 else {
                     unreachable!()
                 };
-                let (reason, type_name, branch) = match reason {
-                    BranchStartRefusal::NotRetained { table_key, .. } => {
-                        let Ok((_, type_name)) = api::entity_type_parts(&table_key) else {
-                            return Self::internal(
-                                "branch start refusal named invalid graph type metadata",
-                            );
-                        };
-                        (
-                            api::BranchStartRefusalReason::NotRetained,
-                            Some(type_name.to_string()),
-                            None,
-                        )
-                    }
+                let (reason, branch) = match reason {
                     BranchStartRefusal::SchemaChanged => {
-                        (api::BranchStartRefusalReason::SchemaChanged, None, None)
+                        (api::BranchStartRefusalReason::SchemaChanged, None)
                     }
-                    BranchStartRefusal::EarlierStorageFormat => (
-                        api::BranchStartRefusalReason::EarlierStorageFormat,
-                        None,
-                        None,
-                    ),
-                    BranchStartRefusal::BranchDeleted { branch } => (
-                        api::BranchStartRefusalReason::BranchDeleted,
-                        None,
-                        Some(branch),
-                    ),
+                    BranchStartRefusal::BranchDeleted { branch } => {
+                        (api::BranchStartRefusalReason::BranchDeleted, Some(branch))
+                    }
                     BranchStartRefusal::UnpublishedCommit => {
-                        (api::BranchStartRefusalReason::UnpublishedCommit, None, None)
+                        (api::BranchStartRefusalReason::UnpublishedCommit, None)
                     }
-                    BranchStartRefusal::UnattachedSnapshot => (
-                        api::BranchStartRefusalReason::UnattachedSnapshot,
-                        None,
-                        None,
-                    ),
+                    BranchStartRefusal::UnattachedSnapshot => {
+                        (api::BranchStartRefusalReason::UnattachedSnapshot, None)
+                    }
                 };
                 Self::branch_start_refusal(
                     message,
                     api::BranchStartRefusalOutput {
                         reason,
                         graph_commit_id,
-                        type_name,
                         branch,
                     },
                 )
@@ -1962,7 +2001,7 @@ impl ApiError {
                 Self::conflict(format!("retryable storage commit conflict: {message}"))
             }
             OmniError::Io(err) => Self::internal(format!("io: {err}")),
-            // Engine-layer policy enforcement (MR-722). Authentication
+            // Engine-layer policy enforcement. Authentication
             // middleware has already distinguished a missing/invalid bearer
             // (401); policy denials and evaluation failures surface as 403.
             // Most handlers also perform an HTTP-layer policy check. Clients
@@ -1986,6 +2025,7 @@ impl ApiError {
             OmniError::Completion { .. } => unreachable!("completion evidence was unwrapped"),
         };
         response.completion_uncertain |= uncertain;
+        response.unpublished = refusal;
         // The engine's evidence is the authority: a definite failure, before
         // any effect or after detached effects no manifest names, keeps the
         // process serving whatever status it maps to. Without evidence the
@@ -2003,7 +2043,7 @@ impl ApiError {
             }
             // The graph moved before this failure. A failing step that proved
             // it published nothing settled; without that proof, what it did is
-            // what its status says, as with no evidence.
+            // what its type and status say, as with no evidence.
             Some(omnigraph::error::CompletionEvidence::PartlyPublished { step_unpublished }) => {
                 response.compound = true;
                 if step_unpublished {
@@ -2356,18 +2396,37 @@ mod api_error_tests {
         assert!(!error.error.contains("edge:Knows"));
     }
 
+    async fn conflict_body(error: ApiError) -> serde_json::Value {
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_expired_staged_object_is_409_staged_object_expired_and_retryable() {
+        let body = conflict_body(
+            ApiError::from_omni(OmniError::staged_object_expired(
+                "data/x.lance",
+                None,
+                "2026-12-01T00:00:00+00:00",
+            ))
+            .after_owned_write(),
+        )
+        .await;
+        assert_eq!(body["code"], "staged_object_expired", "{body}");
+        assert_eq!(
+            body["disposition"],
+            serde_json::json!({"effects": "none", "action": "retry"}),
+            "{body}"
+        );
+    }
+
     #[tokio::test]
     async fn branch_claim_refusal_is_409_writer_fenced_with_its_epochs() {
-        async fn body_of(error: ApiError) -> serde_json::Value {
-            let response = error.into_response();
-            assert_eq!(response.status(), StatusCode::CONFLICT);
-            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-                .await
-                .unwrap();
-            serde_json::from_slice(&body).unwrap()
-        }
-
-        let publish = body_of(
+        let publish = conflict_body(
             ApiError::from_omni(OmniError::manifest_writer_fenced(
                 "feature",
                 Some(1),
@@ -2389,7 +2448,7 @@ mod api_error_tests {
             "{publish}"
         );
 
-        let claim = body_of(ApiError::from_omni(OmniError::manifest_writer_fenced(
+        let claim = conflict_body(ApiError::from_omni(OmniError::manifest_writer_fenced(
             "feature",
             None,
             Some(0),
@@ -2401,6 +2460,31 @@ mod api_error_tests {
             serde_json::json!({"read": 0, "current": 1}),
             "{claim}"
         );
+    }
+
+    #[tokio::test]
+    async fn proven_newer_cluster_admission_contains_all_graphs_issue_1528() {
+        use omnigraph::error::{ManifestConflictDetails, ManifestError, ManifestErrorKind};
+        let error = ApiError::from_omni(OmniError::Manifest(
+            ManifestError::new(ManifestErrorKind::Conflict, "superseded").with_details(
+                ManifestConflictDetails::WriterAdmissionSuperseded {
+                    held: Some(1),
+                    read: None,
+                    current: 2,
+                    admission: Some(10),
+                    current_admission: 11,
+                },
+            ),
+        ));
+        assert!(error.contains_process());
+        assert!(!error.completion_uncertain());
+        let body = conflict_body(error).await;
+        assert_eq!(body["code"], "writer_fenced");
+        assert_eq!(body["writer_fenced"]["current_admission"], 11);
+        assert_eq!(body["writer_fenced"]["admission"], 10);
+        let branch_only =
+            ApiError::from_omni(OmniError::manifest_writer_fenced("peer", Some(1), None, 2));
+        assert!(!branch_only.contains_process());
     }
 
     #[tokio::test]
@@ -2504,6 +2588,14 @@ mod api_error_tests {
         .await;
         assert_eq!(error.code, Some(ErrorCode::BranchStartRefusal));
         assert_eq!(error.disposition, none(DispositionAction::Fix));
+        let released = ApiError::from_omni(OmniError::SnapshotReleased {
+            graph_commit_id: "01JTESTROOT".into(),
+        });
+        assert_eq!(released.status(), StatusCode::GONE);
+        let error = output_of(released.after_owned_write()).await;
+        assert_eq!(error.code, Some(ErrorCode::SnapshotReleased));
+        assert_eq!(error.disposition, none(DispositionAction::Fix));
+
         let compound = |mut error: ApiError| {
             error.compound = true;
             error
@@ -2713,17 +2805,6 @@ mod api_error_tests {
                 assert_eq!(lines.len(), 1, "{message}: {logs}");
                 assert!(lines[0].contains(&format!("status={sent}")), "{logs}");
             };
-        // Tracing caches a log site's interest when the site is first hit, and
-        // a concurrent test reaching it under no subscriber caches it as never.
-        // Hit both sites first, so installing each capture below rebuilds it.
-        drop(failure());
-        let _ = OperationRuntime::default()
-            .submit((), async {
-                OwnedResult::from(Err::<(), _>(ApiError::internal("first")))
-            })
-            .unwrap()
-            .result()
-            .await;
 
         let read = test_log_capture::Capture::default();
         let logs = tracing::subscriber::set_default(read.subscriber("warn"));
@@ -3085,48 +3166,25 @@ mod api_error_tests {
     }
 
     #[tokio::test]
-    async fn branch_start_refusal_is_typed_409_or_410() {
-        for (reason, status, wire, type_name) in [
-            (
-                BranchStartRefusal::NotRetained {
-                    table_key: "node:Person".to_string(),
-                    published_dataset_version: 7,
-                },
-                StatusCode::GONE,
-                api::BranchStartRefusalReason::NotRetained,
-                Some("Person".to_string()),
-            ),
+    async fn branch_start_refusal_is_typed_409() {
+        for (reason, wire) in [
             (
                 BranchStartRefusal::SchemaChanged,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::SchemaChanged,
-                None,
-            ),
-            (
-                BranchStartRefusal::EarlierStorageFormat,
-                StatusCode::CONFLICT,
-                api::BranchStartRefusalReason::EarlierStorageFormat,
-                None,
             ),
             (
                 BranchStartRefusal::BranchDeleted {
                     branch: "gone".to_string(),
                 },
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::BranchDeleted,
-                None,
             ),
             (
                 BranchStartRefusal::UnpublishedCommit,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnpublishedCommit,
-                None,
             ),
             (
                 BranchStartRefusal::UnattachedSnapshot,
-                StatusCode::CONFLICT,
                 api::BranchStartRefusalReason::UnattachedSnapshot,
-                None,
             ),
         ] {
             let error = OmniError::branch_start_refused("01JTESTROOT", reason).before_effect();
@@ -3136,7 +3194,7 @@ mod api_error_tests {
             let response = ApiError::from_omni(error)
                 .after_owned_write()
                 .into_response();
-            assert_eq!(response.status(), status);
+            assert_eq!(response.status(), StatusCode::CONFLICT);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -3153,7 +3211,6 @@ mod api_error_tests {
             let refusal = error.branch_start_refusal.expect("structured refusal");
             assert_eq!(refusal.reason, wire);
             assert_eq!(refusal.graph_commit_id, "01JTESTROOT");
-            assert_eq!(refusal.type_name, type_name);
             assert_eq!(
                 refusal.branch.as_deref(),
                 (wire == api::BranchStartRefusalReason::BranchDeleted).then_some("gone")
@@ -3601,7 +3658,7 @@ mod external_blob_startup_tests {
                 policy: None,
             }),
             expected: None,
-            io_scope: None,
+            admission: None,
         };
         let error = match open_prepared_graph(prepared).await {
             Ok(_) => panic!("a missing root must not open"),
@@ -3736,6 +3793,26 @@ pub(crate) mod test_log_capture {
 
     use tracing_subscriber::EnvFilter;
 
+    /// The test binary's global subscriber, installed before any test runs:
+    /// it enables nothing and keeps every callsite's process-wide cached
+    /// interest dynamic, so each event asks its own thread's subscriber and a
+    /// capture never loses one to a callsite another thread cached as never
+    /// ([log capture](../../../docs/dev/testing.md#log-capture)).
+    #[ctor::ctor(unsafe)]
+    fn keep_callsite_interest_dynamic() {
+        use tracing::subscriber::{Interest, NoSubscriber};
+        use tracing_subscriber::filter::dynamic_filter_fn;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // No registry: a span closed outside its own subscriber's scope releases
+        // its parent through this one, which must ignore an id it never issued.
+        let keeper = NoSubscriber::new()
+            .with(dynamic_filter_fn(|_, _| false).with_callsite_filter(|_| Interest::sometimes()));
+        // Nothing else runs before `main`, so the global default is unset; a
+        // constructor must not panic, so a refusal is ignored, not unwrapped.
+        let _ = tracing::subscriber::set_global_default(keeper);
+    }
+
     #[derive(Clone, Default)]
     pub(crate) struct Capture(Arc<Mutex<Vec<u8>>>);
 
@@ -3793,6 +3870,25 @@ pub(crate) mod test_log_capture {
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
         }
+    }
+
+    /// A capture receives an event from a callsite that another thread, with
+    /// no subscriber, hit first. Run alone, without the global subscriber
+    /// above, that thread caches the callsite as never and the event is lost.
+    #[test]
+    fn a_capture_receives_a_callsite_another_thread_registered_first_issue_1560() {
+        fn emit() {
+            tracing::warn!("callsite first registered on another thread");
+        }
+        let capture = Capture::default();
+        let _logs = tracing::subscriber::set_default(capture.subscriber("warn"));
+        std::thread::spawn(emit).join().unwrap();
+        emit();
+        let logs = capture.output();
+        assert!(
+            logs.contains("callsite first registered on another thread"),
+            "{logs:?}"
+        );
     }
 }
 
@@ -3945,7 +4041,7 @@ mod log_filter_tests {
                         super::api::HTTP_API_CONTRACT,
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(r#"{"expect_mutation":false}"#))
                     .unwrap(),
             )
             .await
@@ -4022,6 +4118,16 @@ pub fn build_app(state: AppState) -> Router {
             resolve_graph_handle,
         ))
     });
+    let access = guarded(
+        &state,
+        http_operations::graph_access().into_router(),
+        |routes| {
+            routes.route_layer(middleware::from_fn_with_state(
+                state.clone(),
+                resolve_graph_access,
+            ))
+        },
+    );
 
     // Management endpoints (`GET /graphs`) live alongside the per-graph
     // router. They go through bearer auth but NOT through
@@ -4054,7 +4160,10 @@ pub fn build_app(state: AppState) -> Router {
     // `/graphs/{graph_id}/...`; there are no flat single-graph routes.
     let protected: Router<AppState> = Router::new()
         .nest(CATALOGUE_ROUTE_PREFIX, catalogue)
-        .nest(handlers::CLUSTER_PATH_PREFIX, per_graph_protected)
+        .nest(
+            handlers::CLUSTER_PATH_PREFIX,
+            per_graph_protected.merge(access),
+        )
         .merge(management)
         .merge(deployments);
 
@@ -4149,7 +4258,7 @@ async fn serve_config(
     oidc_identity_trust: Option<Arc<oidc_identity::OidcIdentityTrust>>,
     mcp: McpSettings,
 ) -> Result<()> {
-    // RFC 0049: the signal listener is installed before anything else, so
+    // ADR 0049: the signal listener is installed before anything else, so
     // the shutdown bound covers startup. On the signal it sets `draining`,
     // arms the watchdog thread, and releases the graceful shutdown.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4395,6 +4504,9 @@ pub(crate) fn load_catalogue_policy(source: Option<&PolicySource>) -> Result<Opt
 /// one graph opens. An empty configuration opens none; the cluster settings
 /// loader verifies its applied revision before calling this function.
 ///
+/// Caller-supplied policies cannot declare deployment invariants. Use
+/// `load_server_settings` and `serve` for an applied cluster policy.
+///
 /// The bound 4 is a rule-of-thumb for I/O-bound work. At N ≤ 10 this
 /// trades startup latency for a small amount of concurrent S3 / Lance
 /// open pressure.
@@ -4424,7 +4536,7 @@ async fn acquire_server_graph_admission(
         omnigraph_cluster::ClusterAdmissionPurpose::Serve,
     )
     .await
-    .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+    .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
 }
 
 fn expected_server_schema_contract(
@@ -4436,9 +4548,59 @@ fn expected_server_schema_contract(
             owner
                 .expected_serving_schema_contract(uri)
                 .cloned()
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))
+                .map_err(|diagnostic| ClusterRefusal(diagnostic).into())
         })
         .transpose()
+}
+
+async fn open_server_engine(
+    uri: &str,
+    admission: Option<&omnigraph_cluster::ClusterAdmission>,
+) -> Result<Omnigraph> {
+    let Some(owner) = admission else {
+        return Ok(Omnigraph::open(uri).await?);
+    };
+    let scope = owner.io_scope();
+    let db = if let Some(base) = owner.graph_base(uri) {
+        let storage = match scope {
+            Some(scope) => {
+                omnigraph::storage::storage_read_through_scoped(&base, uri, scope).await?
+            }
+            None => omnigraph::storage::storage_read_through(&base, uri).await?,
+        };
+        Omnigraph::open_with_storage(uri, storage).await?
+    } else if let Some(binding) = owner.storage_binding() {
+        // The claim must reach the same provider destination as the lease,
+        // including when graph opening happens later during online activation.
+        let graph = binding.for_uri(uri)?;
+        let storage = match scope {
+            Some(scope) => omnigraph::storage::storage_for_binding_scoped(&graph, scope)?,
+            None => omnigraph::storage::storage_for_binding(&graph)?,
+        };
+        Omnigraph::open_with_storage(uri, storage).await?
+    } else if let Some(scope) = scope {
+        Omnigraph::open_with_io_scope(uri, scope).await?
+    } else {
+        Omnigraph::open(uri).await?
+    };
+    Ok(db)
+}
+
+async fn claim_serving_main(
+    db: Omnigraph,
+    admission: Option<&omnigraph_cluster::ClusterAdmission>,
+    expected: Option<&omnigraph::db::SchemaContractDigest>,
+) -> Result<Omnigraph> {
+    let Some(owner) = admission else {
+        return Ok(db);
+    };
+    verify_server_schema_contract(&db, expected)?;
+    let db = owner.bind_graph(db).await.map_err(ClusterRefusal)?;
+    db.claim_branch_writer("main").await?;
+    // An earlier publication may have won the version before the claim. The
+    // achieved contract must still match the head the new owner will serve.
+    verify_server_schema_contract(&db, expected)?;
+    Ok(db)
 }
 
 fn verify_server_schema_contract(
@@ -4472,6 +4634,13 @@ async fn open_multi_graph_state_admitted(
     Ok(state)
 }
 
+fn validate_embedded_policy(policy: Option<&PolicyEngine>) -> std::result::Result<(), InsertError> {
+    if policy.is_some_and(|p| !p.invariants().is_empty()) {
+        return Err(InsertError::UnmanagedPolicyInvariants);
+    }
+    Ok(())
+}
+
 /// Capture every fixed binding before exposing the startup inventory. Policy
 /// files are never re-read by a later graph-open completion.
 async fn prepare_multi_graph_state(
@@ -4480,7 +4649,18 @@ async fn prepare_multi_graph_state(
     server_policy_source: Option<&PolicySource>,
     config_path: PathBuf,
     admission: Option<omnigraph_cluster::ClusterAdmission>,
-) -> Result<(AppState, Vec<PreparedGraphOpen>)> {
+) -> Result<(AppState, PendingStartup)> {
+    // Only the applied snapshot captured under a serving admission
+    // carries deployment constraints. Later lock discovery does not bind
+    // a caller-supplied policy to that cluster's deployment ledger.
+    let server_policy = match server_policy_source {
+        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
+        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
+        None => None,
+    };
+    if admission.is_none() || matches!(server_policy_source, Some(PolicySource::File(_))) {
+        validate_embedded_policy(server_policy.as_ref())?;
+    }
     let mut admission = match admission {
         Some(admission) => Some(admission),
         None => omnigraph_cluster::acquire_serving_admission(&config_path.to_string_lossy())
@@ -4507,26 +4687,13 @@ async fn prepare_multi_graph_state(
         }
     }
     if let Some(owner) = admission.as_ref() {
-        owner
-            .validate_serving()
-            .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+        owner.validate_serving().map_err(ClusterRefusal)?;
         for graph in &graphs {
             owner
-                .validate_graph_uri(&graph.uri)
-                .await
-                .map_err(|diagnostic| eyre!("[{}] {}", diagnostic.code, diagnostic.message))?;
+                .validate_serving_graph(&graph.graph_id, &graph.uri)
+                .map_err(ClusterRefusal)?;
         }
     }
-
-    // Initial server-level policy, replaced atomically by deployment activation.
-    // The placeholder graph_id `"server"` is the sentinel the Cedar
-    // resource-model refactor maps to the singleton
-    // `Omnigraph::Server::"root"` entity at evaluation time.
-    let server_policy = match server_policy_source {
-        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
-        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
-        None => None,
-    };
 
     // Validate the whole identity map before any graph is opened. A failed
     // graph still occupies its configured key and root; duplicate or malformed
@@ -4551,7 +4718,10 @@ async fn prepare_multi_graph_state(
     // Capture each expected contract without opening engines. Contract checks
     // belong to each graph's startup outcome, alongside open and policy errors.
     let mut entries = Vec::with_capacity(graphs.len());
-    let mut prepared = Vec::with_capacity(graphs.len());
+    let mut prepared = PendingStartup {
+        opens: Vec::with_capacity(graphs.len()),
+        first_failure: None,
+    };
     for cfg in graphs {
         let expected = expected_server_schema_contract(admission.as_ref(), &cfg.uri)?;
         let key = GraphKey::cluster(
@@ -4560,28 +4730,55 @@ async fn prepare_multi_graph_state(
         let uri = cfg.uri.clone();
         match prepare_single_graph(cfg, expected) {
             Ok(mut graph) => {
-                graph.io_scope = admission
-                    .as_ref()
-                    .and_then(omnigraph_cluster::ClusterAdmission::io_scope);
+                graph.admission = admission.clone();
                 entries.push(GraphEntry::Loading(Arc::clone(&graph.pending)));
-                prepared.push(graph);
+                prepared.opens.push(graph);
             }
-            Err(error) => entries.push(blocked_startup_graph(key, uri, error)),
+            Err(error) => entries.push(prepared.blocked(key, uri, error)),
         }
     }
     let workload = workload::WorkloadController::from_env();
-    let mut state =
-        AppState::new_multi_entries(entries, tokens, server_policy, workload, Some(config_path))
-            .map_err(|err| eyre!("multi-graph registry: {err}"))?;
-    state.cluster_admission = admission;
+    let state = AppState::new_multi_entries_admitted(
+        entries,
+        tokens,
+        server_policy,
+        workload,
+        Some(config_path),
+        admission,
+    )
+    .map_err(|err| eyre!("multi-graph registry: {err}"))?;
     Ok((state, prepared))
+}
+
+/// What a startup pass owes after preparation: the graph opens still to run,
+/// and the first graph that failed, which a refusal of the whole pass names.
+struct PendingStartup {
+    opens: Vec<PreparedGraphOpen>,
+    first_failure: Option<String>,
+}
+
+impl PendingStartup {
+    /// Block a graph that failed to prepare or open, keeping the first cause.
+    fn blocked(&mut self, key: GraphKey, uri: String, error: GraphOpenFailure) -> GraphEntry {
+        self.first_failure
+            .get_or_insert_with(|| format!("{}: {error:#}", key.graph_id));
+        blocked_startup_graph(key, uri, error)
+    }
+
+    /// The suffix a refusal of the whole pass carries, naming its first cause.
+    fn first_cause(&self) -> String {
+        self.first_failure
+            .as_deref()
+            .map(|failure| format!("; first failure: {failure}"))
+            .unwrap_or_default()
+    }
 }
 
 /// Exactly one owned startup pass. A stopped process drains already entered
 /// opens without starting replacements or installing a late serving handle.
 async fn finish_graph_startup(
     state: AppState,
-    graphs: Vec<PreparedGraphOpen>,
+    mut startup: PendingStartup,
     require_all_graphs: bool,
 ) -> Result<()> {
     use futures::StreamExt;
@@ -4595,7 +4792,7 @@ async fn finish_graph_startup(
         .count();
     let mut strict_results = Vec::new();
     let mut completion_failure = None;
-    let mut opens = futures::stream::iter(graphs)
+    let mut opens = futures::stream::iter(std::mem::take(&mut startup.opens))
         .map(|prepared| {
             let operations = state.operations.clone();
             async move {
@@ -4603,19 +4800,24 @@ async fn finish_graph_startup(
                     return None;
                 }
                 let pending = Arc::clone(&prepared.pending);
-                let result = match open_prepared_graph(prepared).await {
-                    Ok(opened) => GraphEntry::ready(opened.handle),
-                    Err(error) => {
-                        blocked_startup_graph(pending.key.clone(), pending.uri.clone(), error)
-                    }
-                };
-                Some((pending, result))
+                let opened = open_prepared_graph(prepared).await;
+                Some((pending, opened))
             }
         })
         .buffer_unordered(4);
     while let Some(result) = opens.next().await {
-        let Some((pending, result)) = result else {
+        let Some((pending, opened)) = result else {
             continue;
+        };
+        let result = match opened {
+            Ok(opened) => GraphEntry::ready(opened.handle),
+            Err(error) if error.admission_superseded() => {
+                state.operations.contain_startup();
+                completion_failure = Some(error.cause);
+                // Already entered opens must still drain under the startup owner.
+                continue;
+            }
+            Err(error) => startup.blocked(pending.key.clone(), pending.uri.clone(), error),
         };
         let blocked = matches!(result, GraphEntry::Blocked(_));
         failed += usize::from(blocked);
@@ -4642,16 +4844,18 @@ async fn finish_graph_startup(
     }
     if require_all_graphs && failed > 0 {
         bail!(
-            "strict multi-graph startup requires every graph to open ({} configured, {} failed)",
+            "strict multi-graph startup requires every graph to open ({} configured, {} failed){}",
             configured_graphs,
-            failed
+            failed,
+            startup.first_cause()
         );
     }
     if failed == configured_graphs && configured_graphs > 0 {
         bail!(
-            "no healthy graphs opened from multi-graph startup config ({} configured, {} failed)",
+            "no healthy graphs opened from multi-graph startup config ({} configured, {} failed){}",
             configured_graphs,
-            failed
+            failed,
+            startup.first_cause()
         );
     }
     if require_all_graphs {
@@ -4665,7 +4869,8 @@ async fn finish_graph_startup(
 }
 
 fn blocked_startup_graph(key: GraphKey, uri: String, error: GraphOpenFailure) -> GraphEntry {
-    warn!(graph_id = %key.graph_id, error = %error, "graph blocked during startup");
+    // The whole cause chain, at WARN so the default `info` filter shows it.
+    warn!(graph_id = %key.graph_id, error = %format_args!("{error:#}"), "graph blocked during startup");
     GraphEntry::Blocked(Arc::new(BlockedGraph {
         key,
         uri,
@@ -4681,6 +4886,34 @@ struct GraphOpenFailure {
     policy: Option<Arc<PolicyEngine>>,
     cause: color_eyre::Report,
 }
+
+impl GraphOpenFailure {
+    /// Whether this open met a successor: its claim on the graph, or its lock
+    /// or stamp on the cluster. A successor stamps the ledger before it claims
+    /// a graph, so the stamp is what a delayed open sees first.
+    fn admission_superseded(&self) -> bool {
+        self.cause
+            .downcast_ref::<OmniError>()
+            .is_some_and(OmniError::is_writer_admission_superseded)
+            || self
+                .cause
+                .downcast_ref::<ClusterRefusal>()
+                .is_some_and(|refusal| operations::displaced(&refusal.0))
+    }
+}
+
+/// A cluster refusal carried as an error, so its code reaches the caller that
+/// classifies it. It reads as the refusal always has: `[code] message`.
+#[derive(Debug)]
+struct ClusterRefusal(omnigraph_cluster::Diagnostic);
+
+impl std::fmt::Display for ClusterRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.0.code, self.0.message)
+    }
+}
+
+impl std::error::Error for ClusterRefusal {}
 
 impl std::fmt::Debug for GraphOpenFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -4701,7 +4934,7 @@ struct PreparedGraphOpen {
     cfg: GraphStartupConfig,
     pending: Arc<LoadingGraph>,
     expected: Option<omnigraph::db::SchemaContractDigest>,
-    io_scope: Option<omnigraph::storage::StorageIoScope>,
+    admission: Option<omnigraph_cluster::ClusterAdmission>,
 }
 
 #[cfg(test)]
@@ -4780,7 +5013,7 @@ fn prepare_single_graph(
             policy,
         }),
         expected,
-        io_scope: None,
+        admission: None,
     })
 }
 
@@ -4791,7 +5024,7 @@ async fn open_prepared_graph(
         cfg,
         pending,
         expected,
-        io_scope,
+        admission,
     } = prepared;
     let graph_id = &pending.key.graph_id;
     let uri = pending.uri.clone();
@@ -4801,10 +5034,7 @@ async fn open_prepared_graph(
         policy: policy.clone(),
         cause,
     };
-    let opened = match io_scope {
-        Some(scope) => Omnigraph::open_with_io_scope(&uri, scope).await,
-        None => Omnigraph::open(&uri).await,
-    };
+    let opened = open_server_engine(&uri, admission.as_ref()).await;
     let db = opened.map_err(|err| {
         failure(
             StartupFailure::OpenFailed,
@@ -4835,6 +5065,9 @@ async fn open_prepared_graph(
     };
     let queries = validate_and_attach(cfg.queries, &db.catalog(), graph_id.as_str())
         .map_err(|cause| failure(StartupFailure::InvalidStoredQueries, cause))?;
+    let db = claim_serving_main(db, admission.as_ref(), expected.as_ref())
+        .await
+        .map_err(|cause| failure(StartupFailure::OpenFailed, cause))?;
     let db = match &policy {
         Some(policy) => {
             let checker = Arc::clone(policy) as Arc<dyn omnigraph_policy::PolicyChecker>;
@@ -4893,7 +5126,7 @@ async fn shutdown_signal() {
     info!("shutdown signal received");
 }
 
-/// One absolute deadline on graceful shutdown (RFC 0049): in-flight work
+/// One absolute deadline on graceful shutdown (ADR 0049): in-flight work
 /// may finish until `grace` after the signal; then the process exits 2
 /// without claiming success. A zero grace is an immediate cutoff. The
 /// watchdog is an operating-system thread, not a task: a blocked executor,

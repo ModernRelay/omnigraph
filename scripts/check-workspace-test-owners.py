@@ -84,17 +84,17 @@ def check(cases: list[Case], passed: list[str], has: list[str], lacks: list[str]
 def self_test() -> None:
     report = """<?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="test-workspace" tests="4" failures="1" errors="0">
-  <testsuite name="omnigraph-cli::crossversion_upgrade" tests="3" failures="1" errors="0">
-    <testcase name="journey_ok" classname="omnigraph-cli::crossversion_upgrade">
+  <testsuite name="omnigraph-cli::integration" tests="3" failures="1" errors="0">
+    <testcase name="journey_ok" classname="omnigraph-cli::integration">
       <system-out>stdout line</system-out>
-      <system-err>v0.9 refusal and export/import rebuild completed
+      <system-err>journey completed
 </system-err>
     </testcase>
-    <testcase name="journey_skipped" classname="omnigraph-cli::crossversion_upgrade">
-      <system-err>skipping v0.9 upgrade e2e: OMNIGRAPH_V09_BIN is unset
+    <testcase name="journey_skipped" classname="omnigraph-cli::integration">
+      <system-err>skipping: fixture is not provisioned
 </system-err>
     </testcase>
-    <testcase name="journey_red" classname="omnigraph-cli::crossversion_upgrade">
+    <testcase name="journey_red" classname="omnigraph-cli::integration">
       <failure message="assertion failed" type="test failure">panicked</failure>
     </testcase>
   </testsuite>
@@ -111,12 +111,12 @@ def self_test() -> None:
     assert check(
         cases,
         ["journey_ok"],
-        ["journey_ok=v0.9 refusal and export/import rebuild completed", "journey_ok=stdout line"],
-        ["journey_ok=skipping v0.9 upgrade e2e:"],
+        ["journey_ok=journey completed", "journey_ok=stdout line"],
+        ["journey_ok=skipping: fixture"],
     ) == []
     assert check(cases, ["absent_owner"], [], []) == ["::error::required owner did not run: absent_owner"]
     assert check(cases, ["journey_red"], [], []) == [
-        "::error::required owner did not pass: journey_red (omnigraph-cli::crossversion_upgrade failed)"
+        "::error::required owner did not pass: journey_red (omnigraph-cli::integration failed)"
     ]
     assert check(cases, ["ignored_owner"], [], []) == [
         "::error::required owner did not pass: ignored_owner (omnigraph-server::remote skipped)"
@@ -124,17 +124,17 @@ def self_test() -> None:
     assert check(cases, [], ["journey_ok=never printed"], []) == [
         "::error::journey_ok did not report 'never printed'"
     ]
-    assert check(cases, [], [], ["journey_skipped=skipping v0.9 upgrade e2e:"]) == [
-        "::error::journey_skipped skipped its real work: 'skipping v0.9 upgrade e2e:'"
+    assert check(cases, [], [], ["journey_skipped=skipping: fixture"]) == [
+        "::error::journey_skipped skipped its real work: 'skipping: fixture'"
     ]
     assert check(cases, [], ["journey_red=panicked"], []) == [
-        "::error::required owner did not pass: journey_red (omnigraph-cli::crossversion_upgrade failed)",
+        "::error::required owner did not pass: journey_red (omnigraph-cli::integration failed)",
         "::error::journey_red did not report 'panicked'",
     ]
-    assert check(cases, [], [], ["absent_owner=skipping v0.9 upgrade e2e:"]) == [
+    assert check(cases, [], [], ["absent_owner=skipping: fixture"]) == [
         "::error::required owner did not run: absent_owner"
     ]
-    assert check(cases, [], [], ["ignored_owner=skipping v0.9 upgrade e2e:"]) == [
+    assert check(cases, [], [], ["ignored_owner=skipping: fixture"]) == [
         "::error::required owner did not pass: ignored_owner (omnigraph-server::remote skipped)"
     ]
     try:

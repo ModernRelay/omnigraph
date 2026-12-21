@@ -4,12 +4,12 @@ use std::io::{BufReader, BufWriter};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::gqt_case::BoundGqt as ValidatedCase;
+use crate::gqt_case::BoundGqt;
 use crate::gqt_protocol::{
     ChildFrameV2, ParentFrameV2, WORKER_PROTOCOL_VERSION, WorkerRequestV2, WorkerStageV1,
     digest_worker_executable, read_frame, validate_protocol_version, write_frame,
 };
-use crate::gqt_runner::execute_gqt_rep_signaled;
+use crate::gqt_runner::{BUDGET_EXCEEDED, execute_gqt_rep_signaled};
 use crate::runner::{MeasurementSignals, RunnerError, RunnerResult};
 
 /// Run exactly one repetition over the private stdin/stdout worker protocol.
@@ -168,10 +168,29 @@ async fn execute_request(
             )
             .await
         }
+        crate::gqt_protocol::RepetitionInputV2::Clone { input } => {
+            crate::gqt_runner::execute_clone_rep_signaled(
+                request.repetition,
+                &validated,
+                input,
+                &request.worker_scratch_root,
+                signals,
+            )
+            .await
+        }
+        crate::gqt_protocol::RepetitionInputV2::OwnedServer { input } => {
+            crate::gqt_runner::execute_owned_server_rep_signaled(
+                request.repetition,
+                &validated,
+                input,
+                signals,
+            )
+            .await
+        }
     }
 }
 
-fn validate_worker_case(request: &WorkerRequestV2) -> RunnerResult<ValidatedCase> {
+fn validate_worker_case(request: &WorkerRequestV2) -> RunnerResult<BoundGqt> {
     request
         .execution
         .validate(&request.case)
@@ -391,7 +410,7 @@ fn stage_for_error(error: &RunnerError) -> Option<WorkerStageV1> {
     if error.code.starts_with("gqt_") {
         return Some(if error.code == "gqt_verification_failed" {
             WorkerStageV1::Verify
-        } else if error.code == "gqt_measure_failed" {
+        } else if error.code == "gqt_measure_failed" || error.code == BUDGET_EXCEEDED {
             WorkerStageV1::Measure
         } else {
             WorkerStageV1::Prepare
@@ -444,4 +463,30 @@ fn send_failure(
             settled_sample,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_budget_stop_is_the_measure_stage() {
+        let stage = |code: &str| stage_for_error(&RunnerError::new(code, "x"));
+        assert!(matches!(
+            stage(BUDGET_EXCEEDED),
+            Some(WorkerStageV1::Measure)
+        ));
+        assert!(matches!(
+            stage("gqt_measure_failed"),
+            Some(WorkerStageV1::Measure)
+        ));
+        assert!(matches!(
+            stage("gqt_verification_failed"),
+            Some(WorkerStageV1::Verify)
+        ));
+        assert!(matches!(
+            stage("gqt_prepare_failed"),
+            Some(WorkerStageV1::Prepare)
+        ));
+    }
 }

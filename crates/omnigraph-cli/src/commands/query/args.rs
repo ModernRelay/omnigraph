@@ -92,8 +92,9 @@ pub(crate) struct MutateArgs {
     #[arg(long)]
     pub(crate) branch: Option<String>,
     /// Compare-and-swap: run only while the branch head still equals this commit id
-    /// (from `omnigraph query --json` or `omnigraph commit list`). A lost race exits
-    /// 4 against a server, 1 embedded; --json prints `precondition_failure`.
+    /// (from `omnigraph query --json` or `omnigraph commit list`). In both embedded
+    /// and served modes, a verified mismatch exits 4 only if the command had no
+    /// earlier effects. `--json` prints `precondition_failure`.
     #[arg(long = "if-commit", value_name = "COMMIT_ID")]
     pub(crate) if_commit: Option<String>,
     /// Session setting for this invocation (repeatable): `name=value` in
@@ -111,7 +112,13 @@ pub(crate) struct AliasArgs {
     pub(crate) name: String,
     #[command(flatten)]
     pub(crate) params: ParamsArgs,
-    #[arg(long, conflicts_with = "json")]
+    // An alias invokes a stored query on a server, which answers JSON, so
+    // `arrow` is not offered.
+    #[arg(
+        long,
+        conflicts_with = "json",
+        value_parser = crate::read_format::rendered_format_parser()
+    )]
     pub(crate) format: Option<ReadOutputFormat>,
     #[arg(long, conflicts_with = "format")]
     pub(crate) json: bool,

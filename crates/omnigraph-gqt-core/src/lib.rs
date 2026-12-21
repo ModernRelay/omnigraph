@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow_array::{ArrayRef, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 use futures::FutureExt as _;
-use omnigraph::db::{MergeOutcome, Omnigraph, ReadTarget, SnapshotId};
+use omnigraph::db::{
+    MergeOutcome, Omnigraph, OptimizeReport, OptimizeRequest, ReadTarget, SnapshotId,
+};
 use omnigraph::instrumentation::{QueryIoProbes, capture_query_io_probes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::{MutationReceipt, Session};
@@ -33,17 +35,24 @@ use omnigraph_compiler::{
 use omnigraph_planner::{BoundPlan, PhysicalNode};
 use serde_json::Value;
 
+mod bench;
+mod capability;
 pub mod concurrent;
 pub mod diagnostic;
 mod generate;
 mod host;
+mod process;
 pub mod runner_config;
 mod served;
 mod yaml;
-pub use concurrent::{ConcurrentStep, SessionExpect, SessionKind, SessionOp};
+pub use bench::{BenchSection, MAX_DURATION_SECONDS, MAX_WARMUP_SECONDS, Sweep};
+pub use capability::{Capability, NEED_TABLE, Need, SERVER_OFFERS, admit_capabilities};
+pub use concurrent::{
+    ConcurrentStep, Dealt, MergeOp, Pass, SessionExpect, SessionKind, SessionOp, Worker,
+};
 pub use diagnostic::{CaseError, CaseErrorCode, CaseErrors};
 use diagnostic::{nearest, suggestion};
-pub use generate::{Generated, GeneratedParams, Seed};
+pub use generate::{BRANCH_MARKER, Branches, Generated, GeneratedParams, Seed};
 
 /// A step's `--- params`: a literal JSON body under the loop's substitution
 /// rule, or a generated recipe, which takes no substitution.
@@ -52,8 +61,14 @@ pub enum ParamsInput {
     Literal(String),
     Generated(GeneratedParams),
 }
-pub use host::{ExecutionHost, PlainHost};
+pub use host::{
+    ExecutionHost, Observer, PlainHost, SCRIPTED_HOST_WORKERS, admit_ungated_case, admit_workers,
+    admit_workers_within, run_block_once,
+};
 use omnigraph::storage::StorageAdapter;
+pub use process::{
+    PROCESS_STATS_RECORD, ProcessTarget, admit_process_workload, execute_measured_process,
+};
 pub use runner_config::{
     CORPUS_TIMEOUT_MS, Execution, RunnerConfig, SeamDirective, corpus_admission, parse_runner,
     parse_seam,
@@ -61,8 +76,12 @@ pub use runner_config::{
 
 /// The case format's version: one number, bumped whenever `grammar_text()`
 /// changes, pinned by the grammar golden under `tests/grammar/`.
-pub const GQT_FORMAT_VERSION: u32 = 1;
-pub use served::{ServerTarget, admit_served, execute_steps_served};
+pub const GQT_FORMAT_VERSION: u32 = 2;
+pub use served::{
+    SeededTable, ServedSession, ServerTarget, admit_served, admit_served_workload,
+    execute_measured_served, execute_steps_served, provision_served, server_ready,
+    server_source_commit,
+};
 
 mod load_plan;
 mod plan;
@@ -81,6 +100,8 @@ pub struct Case {
     input_text: String,
     pub runner: RunnerConfig,
     pub seams: BTreeMap<usize, Vec<SeamDirective>>,
+    /// `--- expect requests` sections, by the ordinal of the step each bounds.
+    pub requests: BTreeMap<usize, RequestExpect>,
     pub source_lines: BTreeMap<usize, usize>,
     pub fixture: Option<Fixture>,
     /// The harness-only traversal setting; any header requests index preparation.
@@ -104,12 +125,174 @@ pub struct Case {
     /// case, set by [`Case::materialize_csv_fixtures`]: one embedded-only
     /// `file://` base over the materialized sections.
     pub external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
+    /// The `--- bench` section: the run of the case's measured block.
+    pub bench: Option<BenchSection>,
+    /// The value this parse bound the section's swept name to.
+    swept: Option<u64>,
+}
+
+/// The key under which the request ledger reports a step's request total,
+/// beside its `<class>.<verb>` counts.
+pub const TOTAL_REQUESTS: &str = "total";
+
+/// How a line of `--- expect requests` compares the step's count to its number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestBound {
+    /// `<=`: the step may make that many requests or fewer.
+    AtMost,
+    /// `=`: the step makes that many requests, no more and no fewer.
+    Exactly,
+}
+
+/// What a line of `--- expect requests` counts: every request of the step,
+/// one class as the ledger spells it, or every class under a prefix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestPattern {
+    Total,
+    Class(String),
+    Prefix(String),
+}
+
+impl RequestPattern {
+    /// `total`, a class of lowercase letters, digits, `_` and `.`, or such a
+    /// prefix ending in `*`; anything else is no pattern.
+    fn parse(text: &str) -> Option<Self> {
+        let shape = !text.is_empty()
+            && text.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '*')
+            })
+            && text.find('*').is_none_or(|at| at == text.len() - 1);
+        shape.then(|| match text.strip_suffix('*') {
+            Some(prefix) => Self::Prefix(prefix.to_string()),
+            None if text == TOTAL_REQUESTS => Self::Total,
+            None => Self::Class(text.to_string()),
+        })
+    }
+
+    /// The step's count under the pattern; a class the ledger never spelled counts 0.
+    fn count(&self, counts: &BTreeMap<String, u64>) -> u64 {
+        match self {
+            Self::Total => counts.get(TOTAL_REQUESTS).copied().unwrap_or(0),
+            Self::Class(class) => counts.get(class).copied().unwrap_or(0),
+            Self::Prefix(prefix) => counts
+                .iter()
+                .filter(|(class, _)| *class != TOTAL_REQUESTS && class.starts_with(prefix))
+                .map(|(_, count)| *count)
+                .sum(),
+        }
+    }
+}
+
+impl std::fmt::Display for RequestPattern {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Total => f.write_str(TOTAL_REQUESTS),
+            Self::Class(class) => f.write_str(class),
+            Self::Prefix(prefix) => write!(f, "{prefix}*"),
+        }
+    }
+}
+
+/// One line of `--- expect requests`: the pattern, the comparison, the number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestLine {
+    pub pattern: RequestPattern,
+    pub bound: RequestBound,
+    pub number: u64,
+}
+
+/// What an `--- expect requests` section holds one step's store requests to,
+/// one [`RequestLine`] per pattern.
+#[derive(Debug, Clone)]
+pub struct RequestExpect {
+    pub lines: Vec<RequestLine>,
+}
+
+impl RequestExpect {
+    /// The lines `counts` breaks, `<pattern>: <count> above <n>` for `<=` and
+    /// `<pattern>: <count>, not <n>` for `=`; `counts` holds the step's
+    /// classes and [`TOTAL_REQUESTS`].
+    pub fn broken(&self, counts: &BTreeMap<String, u64>) -> Vec<String> {
+        self.lines
+            .iter()
+            .filter_map(|line| {
+                let count = line.pattern.count(counts);
+                let (pattern, number) = (&line.pattern, line.number);
+                match line.bound {
+                    RequestBound::AtMost => {
+                        (count > number).then(|| format!("{pattern}: {count} above {number}"))
+                    }
+                    RequestBound::Exactly => {
+                        (count != number).then(|| format!("{pattern}: {count}, not {number}"))
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// The body of `--- expect requests`: one `<pattern> <= <N>` or
+/// `<pattern> = <N>` line per pattern.
+fn parse_requests_body(body: &[(usize, &str)]) -> Result<RequestExpect, CaseError> {
+    let mut lines: Vec<RequestLine> = Vec::new();
+    for (index, line) in body {
+        let text = line.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let split = text
+            .split_once("<=")
+            .map(|(pattern, number)| (pattern, RequestBound::AtMost, number))
+            .or_else(|| {
+                text.split_once('=')
+                    .map(|(pattern, number)| (pattern, RequestBound::Exactly, number))
+            });
+        let parsed = split.and_then(|(pattern, bound, number)| {
+            let pattern = RequestPattern::parse(pattern.trim())?;
+            let number = parse_plain_count(number.trim())? as u64;
+            Some(RequestLine {
+                pattern,
+                bound,
+                number,
+            })
+        });
+        let Some(parsed) = parsed else {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!(
+                    "`--- expect requests` lines are `<class> <= <N>` or `<class> = <N>`, got `{text}`"
+                ),
+            )
+            .fix("write `total`, `<realm>_<kind>.<verb>` or `<prefix>*`, then `<= <N>` for at most or `= <N>` for exactly, one per line")
+            .at_line(index + 1));
+        };
+        if lines
+            .iter()
+            .any(|earlier| earlier.pattern == parsed.pattern)
+        {
+            return Err(CaseError::new(
+                CaseErrorCode::BodyShape,
+                format!("`{}` appears twice", parsed.pattern),
+            )
+            .at_line(index + 1));
+        }
+        lines.push(parsed);
+    }
+    if lines.is_empty() {
+        return Err(CaseError::new(
+            CaseErrorCode::BodyShape,
+            "`--- expect requests` expects nothing; give at least one `<class> <= <N>` or `<class> = <N>` line",
+        ));
+    }
+    Ok(RequestExpect { lines })
 }
 
 #[derive(Debug)]
 pub struct Fixture {
     pub schema: String,
     pub seed: Seed,
+    /// The `--- branches` section after the seed, when the case declares one.
+    pub branches: Option<Branches>,
 }
 
 impl Case {
@@ -144,14 +327,45 @@ impl Case {
         self.items.iter().any(|i| matches!(i, Item::Loop { .. }))
     }
 
+    /// The block a measuring host loops for the `--- bench` section's
+    /// duration; every other host runs it as any free-running block.
+    pub fn measured_block(&self) -> Option<&ConcurrentStep> {
+        self.items.iter().find_map(|item| match item {
+            Item::Step(Step::Concurrent(block)) if block.measured => Some(block),
+            _ => None,
+        })
+    }
+
+    /// The name the `--- bench` section sweeps and the value it reads as in
+    /// this parse: the one [`parse_case_at`] was given, else the first.
+    pub fn swept(&self) -> Option<(&str, u64)> {
+        let sweep = self.bench.as_ref()?.sweep.as_ref()?;
+        Some((sweep.name.as_str(), self.swept?))
+    }
+
     /// Whether the case needs the DST runner: a seam directive or a
-    /// concurrent block, neither of which the direct engine can host.
+    /// concurrent block with an `order:` line, neither of which the direct
+    /// engine can host. A free-running block runs on every host.
     pub fn needs_dst(&self) -> bool {
         !self.seams.is_empty()
-            || self
-                .items
-                .iter()
-                .any(|i| matches!(i, Item::Step(Step::Concurrent(_))))
+            || self.items.iter().any(
+                |i| matches!(i, Item::Step(Step::Concurrent(block)) if !block.is_free_running()),
+            )
+    }
+
+    /// How many passes the plain host runs the case in: one per session
+    /// order of its largest free-running block, one with no block.
+    pub fn plain_passes(&self) -> usize {
+        self.items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Step(Step::Concurrent(block)) if block.is_free_running() => {
+                    Some(concurrent::passes(block.sessions.len()))
+                }
+                _ => None,
+            })
+            .max()
+            .unwrap_or(1)
     }
 }
 
@@ -167,6 +381,7 @@ pub fn step_kind(step: &Step) -> &'static str {
         Step::Show(_) => "show",
         Step::BranchRead(_) => "branch read",
         Step::Restart { .. } => "restart",
+        Step::Optimize { .. } => "optimize",
         Step::Concurrent(_) => "concurrent",
     }
 }
@@ -191,7 +406,14 @@ pub enum Step {
     Settings(SettingsStep),
     Show(ShowStep),
     BranchRead(BranchReadStep),
-    Restart { ordinal: usize },
+    Restart {
+        ordinal: usize,
+    },
+    /// `--- optimize`: the engine's optimize run on `main`, the door the CLI
+    /// verb and the server's recorded operation reach; no body, no expect.
+    Optimize {
+        ordinal: usize,
+    },
     Concurrent(ConcurrentStep),
 }
 
@@ -206,7 +428,7 @@ impl Step {
             Self::Settings(s) => s.ordinal,
             Self::Show(s) => s.ordinal,
             Self::BranchRead(s) => s.ordinal,
-            Self::Restart { ordinal } => *ordinal,
+            Self::Restart { ordinal } | Self::Optimize { ordinal } => *ordinal,
             Self::Concurrent(s) => s.ordinal,
         }
     }
@@ -224,6 +446,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_) => None,
         }
     }
@@ -239,6 +462,7 @@ impl Step {
             | Step::Control(_)
             | Step::Settings(_)
             | Step::Restart { .. }
+            | Step::Optimize { .. }
             | Step::Concurrent(_) => None,
         }
     }
@@ -278,9 +502,6 @@ pub struct QueryStep {
     /// The `--- expect plan` section, checked against the engine's explain
     /// document before the rows.
     plan: Option<PlanExpect>,
-    /// `--- expect same as v1`: the rows must also equal the reference
-    /// engine's rows for the same query, compared as `expect` compares.
-    same_as_v1: bool,
 }
 
 #[derive(Debug)]
@@ -423,7 +644,7 @@ pub struct ShowStep {
 }
 
 /// A `--- query` step holding a branch control read (`branch diff`,
-/// `branch merge-base`, `branch merge … dry run`, RFC 0030 §8). Its rows are
+/// `branch merge-base`, `branch merge … dry run`, ADR 0030). Its rows are
 /// the statement's answer, compared as JSON; a side spelled `"${name}"`, and
 /// a `"${name}"` in an expected row, stand for the commit `--- bind commit
 /// $name` captured. Its shape is the statement's own, so the step carries no
@@ -431,6 +652,8 @@ pub struct ShowStep {
 #[derive(Debug)]
 pub struct BranchReadStep {
     ordinal: usize,
+    /// The section's `set` and `reset` lines, scoped to this one read.
+    prefix: Vec<SettingStmt>,
     read: BranchRead,
     /// The statement text, for the served path, which sends it with its
     /// bound names replaced.
@@ -498,6 +721,7 @@ fn substitute_bound(text: &str, bindings: &Bindings) -> String {
 /// may appear in the expected rows.
 fn complete_branch_read_step(
     ordinal: usize,
+    prefix: Vec<SettingStmt>,
     read: BranchRead,
     source: String,
     mode: &ExpectHeader,
@@ -546,6 +770,7 @@ fn complete_branch_read_step(
     };
     Ok(BranchReadStep {
         ordinal,
+        prefix,
         read,
         source,
         expect,
@@ -595,6 +820,9 @@ enum QueryExpect {
     Error {
         needle: String,
     },
+    /// The read must succeed; its rows are not compared. Never parsed: the
+    /// form [`Case::relax_data_expectations`] gives a `Rows` expect.
+    Succeeds,
 }
 
 #[derive(Debug)]
@@ -1176,7 +1404,7 @@ const EXPECT_MODE_WORDS: [&str; 9] = [
     "outcome:",
     "shape",
     "plan",
-    "same as v1",
+    "requests",
 ];
 
 fn parse_expect_header(rest: &str) -> Result<ExpectHeader, CaseError> {
@@ -1354,6 +1582,23 @@ fn yaml_body(body: &[(usize, &str)]) -> String {
     text
 }
 
+/// A recipe body written as a session statement's continuation lines, which
+/// are indented so they open no session, with that common indentation gone.
+fn dedent(text: &str) -> String {
+    let indent = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| line.len() - line.trim_start().len())
+        .min()
+        .unwrap_or(0);
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        out.push_str(line.get(indent..).unwrap_or(""));
+        out.push('\n');
+    }
+    out
+}
+
 fn refuse_comment_lines(body: &[(usize, &str)], section: &str) -> Result<(), CaseError> {
     for (idx, line) in body {
         if line.trim_start().starts_with('#') {
@@ -1426,56 +1671,33 @@ fn validate_subst_tokens(
 /// Walks one expression for the index decision and the string-`nearest`
 /// refusal. Exhaustive over `Expr` so a newly added construct is a compile
 /// error, never a silent skip.
-fn walk_expr(
-    expr: &Expr,
-    params: &[Param],
-    needs_indices: &mut bool,
-    reject_edge_type: bool,
-) -> Result<(), String> {
+fn walk_expr(expr: &Expr, params: &[Param], needs_indices: &mut bool) -> Result<(), String> {
     match expr {
-        Expr::PropAccess { property, .. }
-            if reject_edge_type && property == omnigraph_compiler::traversal::EDGE_TYPE_META =>
-        {
-            return Err(
-                "expect same as v1: the reference engine does not support edge @type access".into(),
-            );
-        }
         Expr::Now
         | Expr::PropAccess { .. }
         | Expr::Variable(_)
         | Expr::Literal(_)
         | Expr::AliasRef(_) => {}
-        Expr::Aggregate {
-            func,
-            distinct,
-            arg,
-        } => {
-            if reject_edge_type && *distinct {
-                return Err(format!(
-                    "expect same as v1: the reference engine does not support `{func}(distinct …)`"
-                ));
-            }
-            walk_expr(arg, params, needs_indices, reject_edge_type)?
-        }
+        Expr::Aggregate { arg, .. } => walk_expr(arg, params, needs_indices)?,
         Expr::Binary { left, op: _, right }
         | Expr::In {
             needle: left,
             list: right,
         } => {
-            walk_expr(left, params, needs_indices, reject_edge_type)?;
-            walk_expr(right, params, needs_indices, reject_edge_type)?;
+            walk_expr(left, params, needs_indices)?;
+            walk_expr(right, params, needs_indices)?;
         }
         Expr::Not(inner)
         | Expr::IsNull {
             expr: inner,
             negated: _,
-        } => walk_expr(inner, params, needs_indices, reject_edge_type)?,
+        } => walk_expr(inner, params, needs_indices)?,
         Expr::Search { field, query }
         | Expr::MatchText { field, query }
         | Expr::Bm25 { field, query } => {
             *needs_indices = true;
-            walk_expr(field, params, needs_indices, reject_edge_type)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(field, params, needs_indices)?;
+            walk_expr(query, params, needs_indices)?;
         }
         Expr::Fuzzy {
             field,
@@ -1483,10 +1705,10 @@ fn walk_expr(
             max_edits,
         } => {
             *needs_indices = true;
-            walk_expr(field, params, needs_indices, reject_edge_type)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(field, params, needs_indices)?;
+            walk_expr(query, params, needs_indices)?;
             if let Some(max_edits) = max_edits {
-                walk_expr(max_edits, params, needs_indices, reject_edge_type)?;
+                walk_expr(max_edits, params, needs_indices)?;
             }
         }
         Expr::Nearest {
@@ -1496,7 +1718,7 @@ fn walk_expr(
         } => {
             *needs_indices = true;
             refuse_string_nearest(query, params)?;
-            walk_expr(query, params, needs_indices, reject_edge_type)?;
+            walk_expr(query, params, needs_indices)?;
         }
         Expr::Rrf {
             primary,
@@ -1504,10 +1726,10 @@ fn walk_expr(
             k,
         } => {
             *needs_indices = true;
-            walk_expr(primary, params, needs_indices, reject_edge_type)?;
-            walk_expr(secondary, params, needs_indices, reject_edge_type)?;
+            walk_expr(primary, params, needs_indices)?;
+            walk_expr(secondary, params, needs_indices)?;
             if let Some(k) = k {
-                walk_expr(k, params, needs_indices, reject_edge_type)?;
+                walk_expr(k, params, needs_indices)?;
             }
         }
     }
@@ -1539,23 +1761,22 @@ fn walk_clauses(
     clauses: &[Clause],
     params: &[Param],
     needs_indices: &mut bool,
-    reject_edge_type: bool,
 ) -> Result<(), String> {
     for clause in clauses {
         match clause {
             Clause::Binding(binding) => {
                 for property in &binding.prop_matches {
-                    walk_expr(&property.value, params, needs_indices, reject_edge_type)?;
+                    walk_expr(&property.value, params, needs_indices)?;
                 }
             }
             Clause::Traversal(_) => {}
-            Clause::Filter(f) => walk_expr(f, params, needs_indices, reject_edge_type)?,
+            Clause::Filter(f) => walk_expr(f, params, needs_indices)?,
             Clause::Subquery(subquery) => {
-                walk_clauses(&subquery.clauses, params, needs_indices, reject_edge_type)?;
+                walk_clauses(&subquery.clauses, params, needs_indices)?;
                 if let Some(arg) = &subquery.arg {
-                    walk_expr(arg, params, needs_indices, reject_edge_type)?;
+                    walk_expr(arg, params, needs_indices)?;
                 }
-                walk_expr(&subquery.right, params, needs_indices, reject_edge_type)?;
+                walk_expr(&subquery.right, params, needs_indices)?;
             }
         }
     }
@@ -1611,40 +1832,12 @@ fn ordered_refusal(decl: &QueryDecl) -> Option<String> {
 }
 
 fn inspect_decl(decl: &QueryDecl, needs_indices: &mut bool) -> Result<(), String> {
-    inspect_decl_with_policy(decl, needs_indices, false)
-}
-
-fn inspect_decl_with_policy(
-    decl: &QueryDecl,
-    needs_indices: &mut bool,
-    reject_edge_type: bool,
-) -> Result<(), String> {
-    if reject_edge_type && decl.distinct {
-        return Err(
-            "expect same as v1: the reference engine does not support `return distinct`".into(),
-        );
-    }
-    walk_clauses(
-        &decl.match_clause,
-        &decl.params,
-        needs_indices,
-        reject_edge_type,
-    )?;
+    walk_clauses(&decl.match_clause, &decl.params, needs_indices)?;
     for projection in &decl.return_clause {
-        walk_expr(
-            &projection.expr,
-            &decl.params,
-            needs_indices,
-            reject_edge_type,
-        )?;
+        walk_expr(&projection.expr, &decl.params, needs_indices)?;
     }
     for ordering in &decl.order_clause {
-        walk_expr(
-            &ordering.expr,
-            &decl.params,
-            needs_indices,
-            reject_edge_type,
-        )?;
+        walk_expr(&ordering.expr, &decl.params, needs_indices)?;
     }
     Ok(())
 }
@@ -1710,6 +1903,7 @@ enum Pending {
     },
     BranchRead {
         ordinal: usize,
+        prefix: Vec<SettingStmt>,
         read: BranchRead,
         source: String,
     },
@@ -2035,38 +2229,6 @@ fn complete_control_step(
     })
 }
 
-/// The expect word that adds the reference-engine comparison to a query
-/// step's rows expect.
-const SAME_AS_V1: &str = "same as v1";
-
-/// Why a `--- expect same as v1` section has no step to attach to; a mutate
-/// step, pending or just completed, gets its own refusal.
-fn same_as_v1_misplaced(
-    pending: Option<&Pending>,
-    items: &[Item],
-    open_loop: Option<&(String, Vec<String>, Vec<Step>)>,
-) -> CaseError {
-    let last = match open_loop {
-        Some((_, _, steps)) => steps.last(),
-        None => match items.last() {
-            Some(Item::Step(step)) => Some(step),
-            Some(Item::Loop { .. }) | None => None,
-        },
-    };
-    let on_mutate = matches!(pending, Some(Pending::Decl(step)) if step.is_mutation)
-        || (pending.is_none() && matches!(last, Some(Step::Mutate(_))));
-    if on_mutate {
-        return mode_for_step(
-            "`--- expect same as v1` is refused on a mutate step; the reference engine only reads, and a mutation returns no rows to compare",
-        );
-    }
-    CaseError::new(
-        CaseErrorCode::ExpectWithoutStep,
-        "`--- expect same as v1` must directly follow a query step's `--- expect shape` or `--- expect plan`; it adds the reference-engine comparison to the step's own rows expect",
-    )
-    .fix("move `--- expect same as v1` directly under the query step's `--- expect shape` or `--- expect plan`")
-}
-
 /// The step a declaration section becomes under `mode`, or why the mode is
 /// refused for it.
 fn complete_decl_step(
@@ -2103,7 +2265,6 @@ fn complete_decl_step(
                 expects_expand: step.expects_expand,
                 expect: rows_expect(ordered, section, loop_var)?,
                 plan: None,
-                same_as_v1: false,
             }))
         }
         (ExpectHeader::Error(needle), is_mutation) => {
@@ -2136,7 +2297,6 @@ fn complete_decl_step(
                     expects_expand: step.expects_expand,
                     expect: QueryExpect::Error { needle },
                     plan: None,
-                    same_as_v1: false,
                 })
             })
         }
@@ -2181,10 +2341,12 @@ fn complete_decl_step(
 }
 
 /// The section kinds a header may name, for a near miss.
-const SECTION_KINDS: [&str; 16] = [
+const SECTION_KINDS: [&str; 19] = [
     "runner",
+    "bench",
     "schema",
     "seed",
+    "branches",
     "csv",
     "load",
     "query",
@@ -2194,14 +2356,19 @@ const SECTION_KINDS: [&str; 16] = [
     "expect",
     "bind",
     "restart",
+    "optimize",
     "loop",
     "foreach",
     "endloop",
     "seam",
 ];
 
-/// The optional `--- schema` + `--- seed` pair at the head of the step
-/// sections, and the sections after it; the schema's refusal and the
+fn is_branches_section(name: &str) -> bool {
+    name == "branches" || name.starts_with("branches ")
+}
+
+/// The optional `--- schema` + `--- seed` pair, the optional `--- branches`
+/// after them, and the sections after those; the schema's refusal and the
 /// seed's report together, neither hiding the other.
 fn parse_fixture<'a>(
     sections: &'a [Section<'a>],
@@ -2244,8 +2411,51 @@ fn parse_fixture<'a>(
                     return Err(errors);
                 }
             };
+            let (branches, rest) = match sections.get(2) {
+                Some(section) if is_branches_section(&section.name) => {
+                    for (idx, line) in &section.body {
+                        if line.split("${").skip(1).any(|after| {
+                            !after.starts_with(&BRANCH_MARKER["${".len()..])
+                        }) {
+                            errors.push(
+                                CaseError::new(
+                                    CaseErrorCode::SubstitutionPlacement,
+                                    "a branches recipe admits `${branch}` and no other `${` marker",
+                                )
+                                .fix("write `${branch}` for the branch's name, or drop the marker")
+                                .at_line(idx + 1),
+                            );
+                        }
+                    }
+                    if !errors.is_empty() {
+                        return Err(errors);
+                    }
+                    let arguments = section.name["branches".len()..].trim();
+                    if arguments.contains("${") {
+                        (None, &sections[3..])
+                    } else {
+                        match Branches::parse(arguments, &yaml_body(&section.body))
+                            .map_err(|error| error.line_or(section.header_line + 1))
+                        {
+                            Ok(branches) => (Some(branches), &sections[3..]),
+                            Err(error) => {
+                                errors.push(error);
+                                return Err(errors);
+                            }
+                        }
+                    }
+                }
+                _ => (None, &sections[2..]),
+            };
             if errors.is_empty() {
-                Ok((Some(Fixture { schema, seed }), &sections[2..]))
+                Ok((
+                    Some(Fixture {
+                        schema,
+                        seed,
+                        branches,
+                    }),
+                    rest,
+                ))
             } else {
                 Err(errors)
             }
@@ -2256,6 +2466,13 @@ fn parse_fixture<'a>(
                 "schema and seed are optional together; `--- schema` must precede `--- seed`",
             )
             .fix("write `--- schema` before `--- seed`, or drop both"),
+        ]),
+        Some(name) if is_branches_section(name) => Err(vec![
+            CaseError::new(
+                CaseErrorCode::SectionOrder,
+                "`--- branches` follows `--- schema` and `--- seed`; it declares branches over the seed",
+            )
+            .fix("write `--- schema` and `--- seed` before `--- branches`, or drop it"),
         ]),
         _ => Ok((None, sections)),
     }
@@ -2299,7 +2516,7 @@ fn unbound(name: &str) -> CaseError {
 fn missing_shape(step: &Step) -> CaseError {
     let line = match step.read_expect() {
         Some(QueryExpect::Rows { span, .. }) => span.start_line,
-        Some(QueryExpect::Error { .. }) | None => 0,
+        Some(QueryExpect::Error { .. } | QueryExpect::Succeeds) | None => 0,
     };
     CaseError::new(
         CaseErrorCode::MissingShape,
@@ -2327,7 +2544,6 @@ struct StepCursor {
     pending: Option<Pending>,
     awaiting_shape: Option<Step>,
     awaiting_plan: Option<Step>,
-    awaiting_same_as_v1: Option<Step>,
     awaiting_load_plan: bool,
     awaiting_seam_step: bool,
     skip_continuations: bool,
@@ -2503,10 +2719,33 @@ pub fn grammar_text() -> String {
     for code in CaseErrorCode::ALL {
         out.push_str(&format!("  {}: {}\n", code.name(), code.rule()));
     }
+    out.push_str(&capability::grammar_lines());
     out
 }
 
 pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
+    parse_case_at(stem, text, None)
+}
+
+/// [`parse_case`] with the name the case's `--- bench` section sweeps bound
+/// to `swept`, one of the sweep's values; `None` binds the first, which is
+/// what a host with a scripted clock runs.
+pub fn parse_case_at(stem: &str, text: &str, swept: Option<u64>) -> Result<Case, CaseErrors> {
+    let bound = if text.contains('\r') {
+        None
+    } else {
+        bench::bind(text, swept).map_err(CaseErrors::one)?
+    };
+    let Some((bound, value)) = bound else {
+        return parse_text(stem, text);
+    };
+    let mut case = parse_text(stem, &bound)?;
+    case.input_text = text.into();
+    case.swept = Some(value);
+    Ok(case)
+}
+
+fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     if text.contains('\r') {
         return Err(CaseErrors::one(
             CaseError::new(
@@ -2575,6 +2814,20 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             (None, &sections[..])
         }
     };
+    let (bench_header, sections) = match sections.first() {
+        Some(first) if first.name == "bench" => (Some(first), &sections[1..]),
+        _ => (None, sections),
+    };
+    let bench = match bench_header.map(|section| bench::parse(&yaml_body(&section.body))) {
+        Some(Ok(bench)) => Some(bench),
+        Some(Err(error)) => {
+            let line = bench_header.map_or(1, |section| section.header_line + 1);
+            errors.push(error.located(line, &lines));
+            None
+        }
+        None => None,
+    };
+    let fixture_sections = sections;
     let (fixture, sections) = match parse_fixture(sections) {
         Ok(parts) => parts,
         Err(fixture_errors) => {
@@ -2587,7 +2840,10 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             let fixture_sections = sections
                 .iter()
                 .take_while(|s| {
-                    s.name == "schema" || s.name == "seed" || s.name.starts_with("seed ")
+                    s.name == "schema"
+                        || s.name == "seed"
+                        || s.name.starts_with("seed ")
+                        || is_branches_section(&s.name)
                 })
                 .count();
             (None, &sections[fixture_sections..])
@@ -2600,10 +2856,21 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     let mut cursor = StepCursor::default();
     let mut ordinal = 0usize;
     let mut seams = BTreeMap::new();
+    let mut requests = BTreeMap::new();
+    let mut loop_closed_at: Option<usize> = None;
     let mut source_lines = BTreeMap::new();
     let mut csv_sections: BTreeMap<String, String> = BTreeMap::new();
     let mut substitutable_lines: HashSet<usize> = HashSet::new();
+    if let Some(section) = fixture_sections
+        .iter()
+        .take(3)
+        .find(|s| is_branches_section(&s.name))
+    {
+        substitutable_lines.extend(section.body.iter().map(|(i, _)| *i));
+    }
     let mut bound_names: HashSet<String> = HashSet::new();
+    let mut block_refused = false;
+    let mut bench_misplaced = false;
 
     for section in sections {
         let (kind, rest) = match section.name.split_once([' ', '\t']) {
@@ -2624,18 +2891,9 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             }
             if expect_word != "plan" {
                 cursor.awaiting_load_plan = false;
-            }
-            if let Some(step) = cursor
-                .awaiting_plan
-                .take_if(|_| !matches!(expect_word, "plan" | SAME_AS_V1))
-            {
-                push_step(&mut items, &mut loops, step);
-            }
-            if let Some(step) = cursor
-                .awaiting_same_as_v1
-                .take_if(|_| expect_word != SAME_AS_V1)
-            {
-                push_step(&mut items, &mut loops, step);
+                if let Some(step) = cursor.awaiting_plan.take() {
+                    push_step(&mut items, &mut loops, step);
+                }
             }
             if cursor.awaiting_seam_step && !matches!(kind, "mutate" | "load" | "seam") {
                 cursor.awaiting_seam_step = false;
@@ -2649,7 +2907,10 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             errors.push(error.located(section.header_line + 1, &lines));
         }
         let outcome: Result<(), CaseError> = (|| {
-            if matches!(kind, "query" | "mutate" | "load" | "restart" | "concurrent") {
+            if matches!(
+                kind,
+                "query" | "mutate" | "load" | "restart" | "optimize" | "concurrent"
+            ) {
                 source_lines.insert(ordinal + 1, section.header_line + 1);
                 cursor.awaiting_seam_step = false;
             }
@@ -2690,11 +2951,18 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     )
                     .fix("write `--- seam` with `at:`, `occurrence:`, `scope:` and `action:` lines"));
                 }
-                "runner" | "schema" | "seed" => {
+                "bench" => {
+                    return Err(CaseError::new(
+                        CaseErrorCode::SectionOrder,
+                        "`--- bench` is out of position; it directly follows `--- runner`, once",
+                    )
+                    .fix("move the `--- bench` section directly under the `--- runner` section"));
+                }
+                "runner" | "schema" | "seed" | "branches" => {
                     return Err(CaseError::new(
                         CaseErrorCode::SectionOrder,
                         format!(
-                            "`--- {kind}` is out of position; schema then seed lead the file, once each"
+                            "`--- {kind}` is out of position; schema, seed, then branches lead the file, once each"
                         ),
                     )
                     .fix(format!(
@@ -2739,13 +3007,10 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     }
                     let (seed, mode, branch) = generate::parse_arguments(rest, true)?;
                     let generated = Generated::parse(seed, &yaml_body(&section.body))?;
-                    if generated.call_count() == 0 {
-                        return Err(CaseError::new(
-                            CaseErrorCode::BatchBound,
-                            "a generated load requires at least one nonempty batch; empty recipes are admitted only as seeds",
-                        )
-                        .fix("give a table `rows:` and `commits:` of at least 1, or make the recipe a `--- seed` section"));
-                    }
+                    generate::require_batches(
+                        &generated,
+                        "give a table `rows:` and `commits:` of at least 1, or make the recipe a `--- seed` section",
+                    )?;
                     ordinal += 1;
                     cursor.pending = Some(Pending::Load {
                         ordinal,
@@ -2913,6 +3178,7 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                                     }
                                     Pending::BranchRead {
                                         ordinal,
+                                        prefix: file.settings,
                                         read,
                                         source: source.clone(),
                                     }
@@ -3061,12 +3327,20 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                 }
                 "concurrent" => {
                     let line = section.header_line + 1;
-                    if !rest.is_empty() {
-                        return Err(CaseError::new(
-                            CaseErrorCode::StepKind,
-                            "`--- concurrent` takes no arguments",
-                        ));
-                    }
+                    let (scripted, measured) = match rest.trim() {
+                        "" => (false, false),
+                        "scripted" => (true, false),
+                        "measured" => (false, true),
+                        other => {
+                            return Err(CaseError::new(
+                                CaseErrorCode::StepKind,
+                                format!(
+                                    "`--- concurrent` is the free-running block, `--- concurrent measured` the free-running block a bench times and `--- concurrent scripted` the block with an `order:` line, got `--- concurrent {other}`"
+                                ),
+                            )
+                            .fix("write `--- concurrent`, `--- concurrent measured` or `--- concurrent scripted`"));
+                        }
+                    };
                     if loops.open.is_some() {
                         return Err(CaseError::new(
                             CaseErrorCode::LoopStructure,
@@ -3079,82 +3353,24 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     if cursor.pending.is_some() {
                         return Err(missing_previous_expect());
                     }
-                    let (lines, order) = concurrent::parse_block(&section.body).map_err(|e| {
+                    let parsed = if measured {
+                        concurrent::parse_measured_block(&section.body)
+                    } else {
+                        concurrent::parse_block(&section.body, scripted)
+                    };
+                    let (lines, order) = parsed.map_err(|e| {
                         CaseError::from(e)
                             .code(CaseErrorCode::BodyShape)
                             .line_or(line)
                     })?;
-                    let mut sessions = Vec::with_capacity(lines.len());
-                    for session in lines {
-                        let file = parse_query(&session.text).map_err(|e| {
-                            CaseError::new(
-                                CaseErrorCode::QueryParse,
-                                format!("session `{}` does not parse: {e}", session.label),
-                            )
-                            .fix("rewrite the session's statement so it parses; the message names where the grammar stopped")
-                            .at_line(session.line)
-                        })?;
-                        if !file.settings.is_empty() {
-                            return Err(CaseError::new(
-                                CaseErrorCode::StepKind,
-                                format!(
-                                    "session `{}` carries `set` or `reset` lines; a block session is one statement",
-                                    session.label
-                                ),
-                            )
-                            .at_line(session.line));
-                        }
-                        let FileBody::Queries(decls) = file.body else {
-                            return Err(CaseError::new(
-                                CaseErrorCode::StepKind,
-                                format!(
-                                    "session `{}` must be a query or mutation declaration; show, branch and explain statements are not admitted in a block",
-                                    session.label
-                                ),
-                            )
-                            .at_line(session.line));
-                        };
-                        let [decl] = decls.as_slice() else {
-                            return Err(CaseError::new(
-                                CaseErrorCode::StepKind,
-                                format!(
-                                    "session `{}` holds exactly one declaration, got {}",
-                                    session.label,
-                                    decls.len()
-                                ),
-                            )
-                            .at_line(session.line));
-                        };
-                        if !decl.params.is_empty() {
-                            return Err(CaseError::new(
-                                CaseErrorCode::StepKind,
-                                format!(
-                                    "session `{}` declares parameters; a block session takes none",
-                                    session.label
-                                ),
-                            )
-                            .at_line(session.line));
-                        }
-                        inspect_decl(decl, &mut needs_indices)?;
-                        let kind = if decl.mutations.is_empty() {
-                            SessionKind::Query
-                        } else {
-                            SessionKind::Mutation
-                        };
-                        sessions.push(SessionOp {
-                            label: session.label,
-                            branch: session.branch,
-                            source: session.text,
-                            name: decl.name.clone(),
-                            kind,
-                            expect: SessionExpect::Ok,
-                        });
-                    }
+                    substitutable_lines.extend(section.body.iter().map(|(i, _)| *i));
+                    let sessions = concurrent::build_sessions(lines, &mut needs_indices)?;
                     ordinal += 1;
                     cursor.pending = Some(Pending::Concurrent(ConcurrentStep {
                         ordinal,
                         sessions,
                         order,
+                        measured,
                     }));
                 }
                 "params" => {
@@ -3244,18 +3460,60 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                             .fix("write `--- expect` with no mode word, then one `<label>: ok` or `<label>: error: <needle>` line per session"));
                         }
                         refuse_comment_lines(&section.body, "expect")?;
-                        let labels: Vec<&str> =
-                            step.sessions.iter().map(|s| s.label.as_str()).collect();
-                        let expects = concurrent::parse_expect_body(&section.body, &labels)
+                        let mut groups: Vec<&str> = Vec::new();
+                        for op in &step.sessions {
+                            if !groups.contains(&op.group.as_str()) {
+                                groups.push(op.group.as_str());
+                            }
+                        }
+                        let expects = concurrent::parse_expect_body(&section.body, &groups)
                             .map_err(|e| {
                                 CaseError::from(e)
                                     .code(CaseErrorCode::BodyShape)
                                     .line_or(line)
                             })?;
-                        for (op, expect) in step.sessions.iter_mut().zip(expects) {
-                            op.expect = expect;
+                        let expects: Vec<(String, SessionExpect)> = groups
+                            .iter()
+                            .map(|g| (*g).to_string())
+                            .zip(expects)
+                            .collect();
+                        for op in step.sessions.iter_mut() {
+                            if let Some((_, expect)) = expects.iter().find(|(g, _)| *g == op.group)
+                            {
+                                op.expect = expect.clone();
+                            }
                         }
                         push_step(&mut items, &mut loops, Step::Concurrent(step));
+                        return Ok(());
+                    }
+                    if rest.trim() == "requests" {
+                        if cursor.pending.is_some() {
+                            return Err(missing_previous_expect());
+                        }
+                        if ordinal == 0 || loops.open.is_some() || loop_closed_at == Some(ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectWithoutStep,
+                                "`--- expect requests` bounds the step before it, after that step's own expect, outside any loop",
+                            )
+                            .fix("write it under the `--- expect` of a step outside a loop"));
+                        }
+                        if matches!(items.last(), Some(Item::Step(Step::Concurrent(block))) if block.ordinal == ordinal)
+                        {
+                            return Err(CaseError::new(
+                                CaseErrorCode::ExpectModeForStep,
+                                "a concurrent block takes no `--- expect requests`; its sessions' requests are in the block's detail",
+                            )
+                            .fix("bound a single step; a block's requests are read from its measured detail"));
+                        }
+                        if requests.contains_key(&ordinal) {
+                            return Err(CaseError::new(
+                                CaseErrorCode::SectionOrder,
+                                "one `--- expect requests` per step",
+                            ));
+                        }
+                        let expect = parse_requests_body(&section.body)
+                            .map_err(|e| e.line_or(section.header_line + 1))?;
+                        requests.insert(ordinal, expect);
                         return Ok(());
                     }
                     if rest.trim() == "shape" {
@@ -3337,28 +3595,6 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                             ));
                         };
                         query.plan = Some(PlanExpect { lines });
-                        cursor.awaiting_same_as_v1 = Some(step);
-                        return Ok(());
-                    }
-                    if rest.trim() == SAME_AS_V1 {
-                        refuse_nonempty_body(&section.body, "an `expect same as v1` section")?;
-                        let Some(mut step) = cursor
-                            .awaiting_plan
-                            .take()
-                            .or_else(|| cursor.awaiting_same_as_v1.take())
-                        else {
-                            return Err(same_as_v1_misplaced(
-                                cursor.pending.as_ref(),
-                                &items,
-                                loops.open.as_ref(),
-                            ));
-                        };
-                        let Step::Query(query) = &mut step else {
-                            return Err(mode_for_step(
-                                "`--- expect same as v1` is supported only on a query declaration step",
-                            ));
-                        };
-                        query.same_as_v1 = true;
                         push_step(&mut items, &mut loops, step);
                         return Ok(());
                     }
@@ -3408,10 +3644,12 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         }
                         Some(Pending::BranchRead {
                             ordinal,
+                            prefix,
                             read,
                             source,
                         }) => Step::BranchRead(complete_branch_read_step(
                             ordinal,
+                            prefix,
                             read,
                             source,
                             &mode,
@@ -3507,6 +3745,21 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     ordinal += 1;
                     push_step(&mut items, &mut loops, Step::Restart { ordinal });
                 }
+                "optimize" => {
+                    if !rest.is_empty() {
+                        return Err(CaseError::new(
+                            CaseErrorCode::BodyShape,
+                            "`--- optimize` takes no arguments",
+                        )
+                        .fix("write `--- optimize` bare"));
+                    }
+                    if cursor.pending.is_some() {
+                        return Err(missing_previous_expect());
+                    }
+                    refuse_nonempty_body(&section.body, "`--- optimize`")?;
+                    ordinal += 1;
+                    push_step(&mut items, &mut loops, Step::Optimize { ordinal });
+                }
                 "loop" | "foreach" => {
                     if cursor.pending.is_some() {
                         return Err(missing_previous_expect());
@@ -3560,6 +3813,7 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         .fix("write at least one `--- query` or `--- mutate` step between the loop header and `--- endloop`"));
                     }
                     loops.refused_inside = false;
+                    loop_closed_at = Some(ordinal);
                     items.push(Item::Loop { var, values, steps });
                 }
                 _ => {
@@ -3573,6 +3827,8 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             Ok(())
         })();
         if let Err(error) = outcome {
+            block_refused |= kind == "concurrent";
+            bench_misplaced |= kind == "bench";
             errors.push(error.located(section.header_line + 1, &lines));
             substitutable_lines.extend(section.body.iter().map(|(i, _)| *i));
             cursor.abandon();
@@ -3603,11 +3859,7 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     if let Err(error) = settle_shape(&mut items, &mut loops, cursor.awaiting_shape.take()) {
         errors.push(error.located(last_line, &lines));
     }
-    if let Some(step) = cursor
-        .awaiting_plan
-        .take()
-        .or_else(|| cursor.awaiting_same_as_v1.take())
-    {
+    if let Some(step) = cursor.awaiting_plan.take() {
         push_step(&mut items, &mut loops, step);
     }
     if loops.open.is_some() {
@@ -3620,7 +3872,44 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
             .located(loops.header_line, &lines),
         );
     }
-    for (idx, line) in lines.iter().enumerate() {
+    let measured: Vec<usize> = items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Step(Step::Concurrent(block)) if block.measured => Some(block.ordinal),
+            _ => None,
+        })
+        .collect();
+    let block_line = |ordinal: &usize| source_lines.get(ordinal).copied().unwrap_or(last_line);
+    if let Some(second) = measured.get(1) {
+        errors.push(
+            CaseError::new(
+                CaseErrorCode::SectionOrder,
+                "a case holds one `--- concurrent measured` block: one `--- bench` section describes one run",
+            )
+            .fix("keep `measured` on the block the bench times and write the other as `--- concurrent`")
+            .located(block_line(second), &lines),
+        );
+    }
+    match (bench_header, measured.first()) {
+        (Some(section), None) if !block_refused => errors.push(
+            CaseError::new(
+                CaseErrorCode::SectionOrder,
+                "`--- bench` describes the run of a `--- concurrent measured` block and the case holds none",
+            )
+            .fix("mark the block the bench times `--- concurrent measured`, or drop the `--- bench` section")
+            .located(section.header_line + 1, &lines),
+        ),
+        (None, Some(block)) if !bench_misplaced => errors.push(
+            CaseError::new(
+                CaseErrorCode::SectionOrder,
+                "`--- concurrent measured` needs a `--- bench` section, which says how long a measuring host runs it",
+            )
+            .fix("write `--- bench` with `duration_seconds:` directly under `--- runner`")
+            .located(block_line(block), &lines),
+        ),
+        _ => {}
+    }
+    for (idx, line) in lines.iter().enumerate().skip(header_lines.len()) {
         if line.contains("${") && !substitutable_lines.contains(&idx) {
             errors.push(
                 CaseError::new(
@@ -3643,6 +3932,7 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         input_text: text.into(),
         runner,
         seams,
+        requests,
         source_lines,
         fixture,
         traversal: header.traversal,
@@ -3653,6 +3943,8 @@ pub fn parse_case(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         needs_indices,
         csv_sections,
         external_blob_policy: None,
+        bench,
+        swept: None,
     };
     Ok(case)
 }
@@ -3728,6 +4020,81 @@ impl Case {
         );
         Ok(())
     }
+
+    /// Every `load csv` source spelled as a URI, in step order; a `--- csv`
+    /// section's name once [`Case::materialize_csv_fixtures`] rewrote it.
+    pub fn load_sources(&self) -> Vec<&str> {
+        self.items
+            .iter()
+            .flat_map(|item| match item {
+                Item::Step(step) => std::slice::from_ref(step).iter(),
+                Item::Loop { steps, .. } => steps.iter(),
+            })
+            .filter_map(|step| match step {
+                Step::Control(ControlStep {
+                    write: ControlWrite::Load { stmt, .. },
+                    ..
+                }) if stmt.source.contains("://") => Some(stmt.source.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The external Blob policy a build of this case's own sources needs: the
+    /// `--- csv` base [`Case::materialize_csv_fixtures`] recorded, plus one
+    /// embedded-only base per directory a `load csv` step reads by URI, a
+    /// `file://` directory in its canonical spelling (so one directory under
+    /// two spellings is one base). A base inside another is dropped, since a
+    /// policy refuses two that overlap. `None` when the case has neither a
+    /// `--- csv` section nor a URI source. For a builder that trusts the case's sources, such as a
+    /// benchmark fixture build, which installs it on the first handle and sets
+    /// it as [`Case::external_blob_policy`] so a `--- restart` reopens with
+    /// it; the GQT runner installs only the `--- csv` base, so a case still
+    /// pins what a graph without a policy refuses.
+    pub fn source_policy(&self) -> Result<Option<omnigraph::ExternalBlobPolicy>, String> {
+        let mut bases = self
+            .external_blob_policy
+            .as_ref()
+            .map_or_else(Vec::new, |policy| policy.bases().to_vec());
+        for source in self.load_sources() {
+            let directory = source_directory(source)?;
+            let base = omnigraph::ExternalBlobBase::new(
+                &directory,
+                omnigraph::ExternalBlobExecutionScope::EmbeddedOnly,
+            )
+            .map_err(|error| format!("`load csv \"{source}\"`: {error}"))?;
+            bases.push(base);
+        }
+        if bases.is_empty() {
+            return Ok(None);
+        }
+        bases.sort_by(|left, right| left.uri().cmp(right.uri()));
+        bases.dedup_by(|later, kept| later.uri().starts_with(kept.uri()));
+        omnigraph::ExternalBlobPolicy::allow(bases)
+            .map(Some)
+            .map_err(|error| format!("source policy: {error}"))
+    }
+}
+
+/// The directory a `load csv` URI source reads from, as a base URI ending in
+/// `/`: cut after the last `/` past the authority (a query holding `/` cuts
+/// there); a `file://` directory canonical, so two spellings are one base and a missing one is refused.
+fn source_directory(source: &str) -> Result<String, String> {
+    let authority_end = source
+        .find("://")
+        .map(|at| at + "://".len())
+        .ok_or_else(|| format!("`load csv \"{source}\"`: not a URI"))?;
+    let path_cut = source[authority_end..]
+        .rfind('/')
+        .map(|at| authority_end + at + 1)
+        .ok_or_else(|| format!("`load csv \"{source}\"`: the URI has no path"))?;
+    let directory = &source[..path_cut];
+    if !directory.starts_with("file://") {
+        return Ok(directory.to_string());
+    }
+    let local = omnigraph::storage::LocalRoot::parse(directory)
+        .map_err(|error| format!("`load csv \"{source}\"`: {error}"))?;
+    Ok(format!("{}/", local.to_file_uri().trim_end_matches('/')))
 }
 
 fn normalize_number(n: &serde_json::Number) -> String {
@@ -4194,11 +4561,13 @@ fn check_planned_results(bound: &BoundPlan, result: &QueryResult) -> Result<(), 
 struct Inspection {
     plan: BoundPlan,
     explain: Value,
+    /// The run's profile rows, printed beside the explain document.
+    profile: Result<Vec<Value>, String>,
     report: Result<report::Report, String>,
 }
 
 async fn run_query_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     mode: Option<&'static str>,
     step: &QueryStep,
@@ -4229,46 +4598,66 @@ async fn run_query_step(
         Err(e) => {
             return match &step.expect {
                 QueryExpect::Error { needle } if e.contains(needle) => {
-                    host.record("parameter_error", || serde_json::json!({"message": e}));
+                    observer.record("parameter_error", || serde_json::json!({"message": e}));
                     Ok(())
                 }
                 QueryExpect::Error { needle } => {
                     Err(fail(format!("error does not contain \"{needle}\": {e}")))
                 }
-                QueryExpect::Rows { .. } => Err(fail(e)),
+                QueryExpect::Rows { .. } | QueryExpect::Succeeds => Err(fail(e)),
             };
         }
     };
     let (outcome, counts, inspection) = if inspected {
-        let door = session.query_inspected(target.clone(), &step.source, &step.name, &params);
-        let (outcome, counts) = under_traversal(mode, operation(host, step.ordinal, door)).await;
+        let door = session.query_inspected(target, &step.source, &step.name, &params);
+        let (outcome, counts) =
+            under_traversal(mode, operation(observer, step.ordinal, door)).await;
         let outcome = outcome.map_err(&fail)?;
         match outcome {
             Ok(run) => {
                 let explain = run.explain.to_value();
-                let report = report::read_report(&run.report).and_then(|report| {
-                    let profile = run
-                        .profile()
-                        .map_err(|error| format!("profile failed: {error}"))?;
-                    report.validate_ann(&explain, &profile)?;
+                let profile = run
+                    .profile()
+                    .map_err(|error| format!("profile failed: {error}"));
+                let rows = profile
+                    .as_ref()
+                    .map_err(String::clone)
+                    .and_then(report::profile_rows);
+                let report = report::read_report(&run.report).and_then(|mut report| {
+                    report.validate_ann(&explain, profile.as_ref().map_err(String::clone)?)?;
+                    plan::validate_decisions(&explain, &report)?;
+                    report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });
                 let inspection = Inspection {
                     plan: run.plan,
                     explain,
+                    profile: rows,
                     report,
                 };
+                observer.document(step.ordinal, || {
+                    serde_json::json!({
+                        "step": step.ordinal,
+                        "query": step.name,
+                        "explain": &inspection.explain,
+                        "profile": match &inspection.profile {
+                            Ok(rows) => Value::Array(rows.clone()),
+                            Err(error) => serde_json::json!({"error": error}),
+                        },
+                    })
+                });
                 (Ok(run.result), counts, Some(inspection))
             }
             Err(error) => (Err(error), counts, None),
         }
     } else {
-        let query = session.query(target.clone(), &step.source, &step.name, &params);
-        let (outcome, counts) = under_traversal(mode, operation(host, step.ordinal, query)).await;
+        let query = session.query(target, &step.source, &step.name, &params);
+        let (outcome, counts) =
+            under_traversal(mode, operation(observer, step.ordinal, query)).await;
         let outcome = outcome.map_err(&fail)?;
         (outcome, counts, None)
     };
-    host.observe_query(
+    observer.observe_query(
         &outcome,
         matches!(step.expect, QueryExpect::Rows { ordered: true, .. }),
     );
@@ -4294,15 +4683,26 @@ async fn run_query_step(
             if let (
                 Some(plan),
                 Some(Inspection {
-                    explain, report, ..
+                    explain,
+                    profile,
+                    report,
+                    ..
                 }),
             ) = (&step.plan, &inspection)
             {
                 validate_plan_columns(&plan.lines, &session.catalog()).map_err(&fail)?;
                 let report = report.as_ref().ok();
                 if let Some(mismatch) = plan_mismatch(&plan.lines, explain, report) {
+                    let profile = match profile {
+                        Ok(rows) => rows
+                            .iter()
+                            .map(Value::to_string)
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                        Err(error) => error.clone(),
+                    };
                     return Err(fail(format!(
-                        "{mismatch}\nexplain document:\n{}",
+                        "{mismatch}\nprofile:\n{profile}\nexplain document:\n{}",
                         serde_json::to_string_pretty(explain).unwrap_or_default()
                     )));
                 }
@@ -4336,55 +4736,23 @@ async fn run_query_step(
             if let Some(drift) = drift {
                 return Err(fail(drift));
             }
-            check_rows(host, &label, &result, *ordered, body_raw, *span, binding)?;
-            if step.same_as_v1 && !host.active() {
-                check_same_as_v1(host, session, step, target, &params, &result, *ordered)
-                    .await
-                    .map_err(&fail)?;
-            }
-            Ok(())
+            check_rows(
+                observer, &label, &result, *ordered, body_raw, *span, binding,
+            )
         }
         QueryExpect::Error { needle } => {
-            check_error_expect(host, needle, outcome, "the query succeeded").map_err(fail)
+            check_error_expect(observer, needle, outcome, "the query succeeded").map_err(fail)
         }
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("query failed: {e}"))),
     }
-}
-
-/// `--- expect same as v1`: the step's query again on a copy of the case
-/// session whose reads run on the reference engine; any v1 error, a gate
-/// refusal included, or a row difference fails the step.
-async fn check_same_as_v1(
-    host: &impl ExecutionHost,
-    session: &Session,
-    step: &QueryStep,
-    target: ReadTarget,
-    params: &omnigraph_compiler::ParamMap,
-    v2: &QueryResult,
-    ordered: bool,
-) -> Result<(), String> {
-    inspect_decl_with_policy(&step.decl, &mut false, true)?;
-    let v1 = host
-        .reference_query(session, step, target, params)
-        .await
-        .map_err(|e| format!("expect same as v1: v2 returned rows, v1 failed: {e}"))?;
-    let rows = |result: &QueryResult, engine: &str| match result.to_rust_json() {
-        Ok(Value::Array(rows)) => Ok(rows),
-        Ok(_) => Err(format!(
-            "expect same as v1: {engine} returned a non-array row set"
-        )),
-        Err(e) => Err(format!(
-            "expect same as v1: {engine} rows failed to render as JSON: {e}"
-        )),
-    };
-    compare_rows(&rows(&v1, "v1")?, &rows(v2, "v2")?, ordered).map_err(|(message, _)| {
-        format!("expect same as v1: the engines disagree (expected = v1, actual = v2): {message}")
-    })
 }
 
 /// Compares the executed rows with the expect body; a mismatch carries the
 /// actual rows as the bless target.
 fn check_rows(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     label: &str,
     result: &QueryResult,
     ordered: bool,
@@ -4403,14 +4771,14 @@ fn check_rows(
     let Value::Array(actual) = rows else {
         return Err(fail("engine returned a non-array row set".into()));
     };
-    check_rows_json(host, label, &actual, ordered, body_raw, span, binding)
+    check_rows_json(observer, label, &actual, ordered, body_raw, span, binding)
 }
 
 /// `check_rows` on rows already rendered as JSON objects: the in-process
 /// path renders them from the `QueryResult`, the served path reads them off
 /// the wire, and both judge the expect body here.
 fn check_rows_json(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     label: &str,
     actual: &[Value],
     ordered: bool,
@@ -4423,7 +4791,7 @@ fn check_rows_json(
         message,
         bless_lines: None,
     };
-    host.observe(|| {
+    observer.observe(|| {
         let mut rows = actual.iter().map(Value::to_string).collect::<Vec<_>>();
         if !ordered {
             rows.sort();
@@ -4441,7 +4809,7 @@ fn check_rows_json(
 /// Holds an `error: <needle>` expect against the step's outcome: the step
 /// must fail, and the rendered error must contain the needle.
 fn check_error_expect<T, E: std::fmt::Display>(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     needle: &str,
     outcome: Result<T, E>,
     succeeded: &str,
@@ -4452,7 +4820,7 @@ fn check_error_expect<T, E: std::fmt::Display>(
         )),
         Err(e) => {
             let msg = e.to_string();
-            host.observe(|| format!("error: {msg}"));
+            observer.observe(|| format!("error: {msg}"));
             if msg.contains(needle) {
                 Ok(())
             } else {
@@ -4476,7 +4844,7 @@ fn list_result(mut names: Vec<String>) -> Result<QueryResult, String> {
 }
 
 async fn run_load_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     step: &LoadStep,
     binding: Option<(&str, &str)>,
@@ -4485,22 +4853,22 @@ async fn run_load_step(
     let fail = |message: String| StepFail::new(label.clone(), message);
     let outcome = if let Some(batch) = step.generated.single_batch().map_err(&fail)? {
         operation(
-            host,
+            observer,
             step.ordinal,
             session.load(&step.branch, &batch, step.mode),
         )
         .await
         .map_err(&fail)?
-        .inspect_err(|error| host.observe_fault(error))
+        .inspect_err(|error| observer.observe_fault(error))
         .map(|_| ())
         .map_err(|error| error.to_string())
     } else {
         operation(
-            host,
+            observer,
             step.ordinal,
             step.generated
                 .load_observed(session, &step.branch, step.mode, |error| {
-                    host.observe_fault(error)
+                    observer.observe_fault(error)
                 }),
         )
         .await
@@ -4509,13 +4877,13 @@ async fn run_load_step(
     match &step.expect {
         WriteExpect::Ok => outcome.map_err(fail),
         WriteExpect::Error { needle } => {
-            check_error_expect(host, needle, outcome, "load succeeded").map_err(fail)
+            check_error_expect(observer, needle, outcome, "load succeeded").map_err(fail)
         }
     }
 }
 
 async fn run_list_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     step: &ListStep,
     binding: Option<(&str, &str)>,
@@ -4526,7 +4894,7 @@ async fn run_list_step(
         message,
         bless_lines: None,
     };
-    let outcome = match operation(host, step.ordinal, session.branch_list())
+    let outcome = match operation(observer, step.ordinal, session.branch_list())
         .await
         .map_err(&fail)?
     {
@@ -4534,7 +4902,7 @@ async fn run_list_step(
         Err(error) => Err(error),
     };
     check_synthetic_expect(
-        host,
+        observer,
         session,
         &label,
         &step.expect,
@@ -4544,11 +4912,11 @@ async fn run_list_step(
     )
 }
 
-/// Runs a branch control read through `Session::branch_read`, its bound
-/// operands replaced, and holds its rows (rendered as the read door renders
-/// them) or its error against the expect.
+/// Runs a branch control read through `Session::branch_read` under the step's
+/// prefix, its bound operands replaced, and holds its rows (rendered as the
+/// read door renders them) or its error against the expect.
 async fn run_branch_read_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     step: &BranchReadStep,
     binding: Option<(&str, &str)>,
@@ -4562,7 +4930,8 @@ async fn run_branch_read_step(
         bless_lines: None,
     };
     let read = resolve_branch_read(&step.read, bindings).map_err(&fail)?;
-    let outcome = operation(host, step.ordinal, session.branch_read(&read))
+    let scoped = scoped_session(session, &step.prefix).map_err(&fail)?;
+    let outcome = operation(observer, step.ordinal, scoped.branch_read(&read))
         .await
         .map_err(&fail)?;
     match &step.expect {
@@ -4578,7 +4947,7 @@ async fn run_branch_read_step(
             let rows: Vec<Value> = serde_json::from_str(output.rows.get())
                 .map_err(|e| fail(format!("`{statement}` rows are not a JSON array: {e}")))?;
             check_rows_json(
-                host,
+                observer,
                 &label,
                 &rows,
                 *ordered,
@@ -4587,10 +4956,16 @@ async fn run_branch_read_step(
                 binding,
             )
         }
-        QueryExpect::Error { needle } => {
-            check_error_expect(host, needle, outcome, &format!("`{statement}` succeeded"))
-                .map_err(fail)
-        }
+        QueryExpect::Error { needle } => check_error_expect(
+            observer,
+            needle,
+            outcome,
+            &format!("`{statement}` succeeded"),
+        )
+        .map_err(fail),
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("`{statement}` failed: {e}"))),
     }
 }
 
@@ -4598,7 +4973,7 @@ async fn run_branch_read_step(
 /// list`, `show`): the result's own schema is the inferred one, so the
 /// shape check has no compiler to disagree with.
 fn check_synthetic_expect<E: std::fmt::Display>(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     label: &str,
     expect: &QueryExpect,
@@ -4611,7 +4986,7 @@ fn check_synthetic_expect<E: std::fmt::Display>(
         message,
         bless_lines: None,
     };
-    host.observe_query(
+    observer.observe_query(
         &outcome,
         matches!(expect, QueryExpect::Rows { ordered: true, .. }),
     );
@@ -4636,12 +5011,18 @@ fn check_synthetic_expect<E: std::fmt::Display>(
                     bless_lines,
                 });
             }
-            check_rows(host, label, &result, *ordered, body_raw, *span, binding)
+            check_rows(observer, label, &result, *ordered, body_raw, *span, binding)
         }
-        QueryExpect::Error { needle } => {
-            check_error_expect(host, needle, outcome, &format!("`{statement}` succeeded"))
-                .map_err(fail)
-        }
+        QueryExpect::Error { needle } => check_error_expect(
+            observer,
+            needle,
+            outcome,
+            &format!("`{statement}` succeeded"),
+        )
+        .map_err(fail),
+        QueryExpect::Succeeds => outcome
+            .map(drop)
+            .map_err(|e| fail(format!("`{statement}` failed: {e}"))),
     }
 }
 
@@ -4677,7 +5058,7 @@ fn scoped_session(session: &Session, prefix: &[SettingStmt]) -> Result<Session, 
 }
 
 fn run_show_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     step: &ShowStep,
     binding: Option<(&str, &str)>,
@@ -4686,13 +5067,21 @@ fn run_show_step(
     let label = step_label(step.ordinal, &name, binding);
     let outcome =
         scoped_session(session, &step.prefix).and_then(|scoped| show_result(&scoped.show(step.id)));
-    check_synthetic_expect(host, session, &label, &step.expect, outcome, &name, binding)
+    check_synthetic_expect(
+        observer,
+        session,
+        &label,
+        &step.expect,
+        outcome,
+        &name,
+        binding,
+    )
 }
 
 /// Applies a settings step to the case session: every statement in order,
 /// for the steps that follow.
 fn run_settings_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &mut Session,
     step: &SettingsStep,
     binding: Option<(&str, &str)>,
@@ -4705,12 +5094,12 @@ fn run_settings_step(
             bless_lines: None,
         })?;
     }
-    host.observe(|| format!("actual settings: {:?}", session.settings()));
+    observer.observe(|| format!("actual settings: {:?}", session.settings()));
     Ok(())
 }
 
 fn check_write_expect<T, E: std::fmt::Display>(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     name: &str,
     expect: &WriteExpect,
     outcome: Result<T, E>,
@@ -4720,7 +5109,7 @@ fn check_write_expect<T, E: std::fmt::Display>(
             .map(|_| ())
             .map_err(|e| format!("`{name}` failed: {e}")),
         WriteExpect::Error { needle } => {
-            check_error_expect(host, needle, outcome, &format!("`{name}` succeeded"))
+            check_error_expect(observer, needle, outcome, &format!("`{name}` succeeded"))
         }
     }
 }
@@ -4729,7 +5118,7 @@ fn check_write_expect<T, E: std::fmt::Display>(
 /// plus the section's prefix); a `branch delete` reclaims the branch's forks
 /// in a background task the step joins before the next step runs.
 async fn run_control_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     step: &ControlStep,
     binding: Option<(&str, &str)>,
@@ -4757,14 +5146,14 @@ async fn run_control_step(
                 None => ReadTarget::branch(MAIN_BRANCH),
             };
             let outcome = operation(
-                host,
+                observer,
                 step.ordinal,
                 db.branch_create_from_as(start, branch, None),
             )
             .await
             .map_err(&fail)?;
-            host.observe(|| format!("actual control: {outcome:?}"));
-            check_write_expect(host, name, expect, outcome)
+            observer.observe(|| format!("actual control: {outcome:?}"));
+            check_write_expect(observer, name, expect, outcome)
                 .map(|()| None)
                 .map_err(fail)
         }
@@ -4772,11 +5161,11 @@ async fn run_control_step(
             name: branch,
             expect,
         } => {
-            let outcome = operation(host, step.ordinal, db.branch_delete_as(branch, None))
+            let outcome = operation(observer, step.ordinal, db.branch_delete_as(branch, None))
                 .await
                 .map_err(&fail)?;
-            host.observe(|| format!("actual control: {outcome:?}"));
-            check_write_expect(host, name, expect, outcome)
+            observer.observe(|| format!("actual control: {outcome:?}"));
+            check_write_expect(observer, name, expect, outcome)
                 .map(|()| None)
                 .map_err(fail)
         }
@@ -4785,15 +5174,15 @@ async fn run_control_step(
             expect,
         } => {
             let id = resolve_operand(graph_commit_id, bindings).map_err(&fail)?;
-            let outcome = operation(host, step.ordinal, db.publish_commit_as(&id, None))
+            let outcome = operation(observer, step.ordinal, db.publish_commit_as(&id, None))
                 .await
                 .map_err(&fail)?;
-            host.observe(|| format!("actual control: {outcome:?}"));
+            observer.observe(|| format!("actual control: {outcome:?}"));
             let published = outcome
                 .as_ref()
                 .ok()
                 .map(|commit| commit.graph_commit_id.clone());
-            check_write_expect(host, name, expect, outcome)
+            check_write_expect(observer, name, expect, outcome)
                 .map(|()| published)
                 .map_err(fail)
         }
@@ -4802,11 +5191,11 @@ async fn run_control_step(
             expect,
         } => {
             let id = resolve_operand(graph_commit_id, bindings).map_err(&fail)?;
-            let outcome = operation(host, step.ordinal, db.drop_commit_as(&id, None))
+            let outcome = operation(observer, step.ordinal, db.drop_commit_as(&id, None))
                 .await
                 .map_err(&fail)?;
-            host.observe(|| format!("actual control: {outcome:?}"));
-            check_write_expect(host, name, expect, outcome)
+            observer.observe(|| format!("actual control: {outcome:?}"));
+            check_write_expect(observer, name, expect, outcome)
                 .map(|()| None)
                 .map_err(fail)
         }
@@ -4819,14 +5208,14 @@ async fn run_control_step(
             let target = branch.as_deref().unwrap_or(MAIN_BRANCH);
             let request = omnigraph::loader::CsvLoadRequest::from_statement(stmt);
             let outcome = operation(
-                host,
+                observer,
                 step.ordinal,
                 db.load_csv_as_with_receipt(target, &request, None),
             )
             .await
             .map_err(&fail)?
-            .inspect_err(|error| host.observe_fault(error));
-            host.observe(|| {
+            .inspect_err(|error| observer.observe_fault(error));
+            observer.observe(|| {
                 format!(
                     "actual control: {:?}",
                     outcome.as_ref().map(|receipt| &receipt.result)
@@ -4842,14 +5231,14 @@ async fn run_control_step(
                     receipt.executed.clone(),
                 )
             });
-            check_write_expect(host, name, expect, outcome).map_err(&fail)?;
+            check_write_expect(observer, name, expect, outcome).map_err(&fail)?;
             if let Some(expect) = plan {
                 let Some((Some(accepted), executed)) = executed else {
                     return Err(fail(
                         "`--- expect plan` on a load whose receipt carries no plan".to_string(),
                     ));
                 };
-                host.observe(|| {
+                observer.observe(|| {
                     let facts: Vec<String> = load_plan::plan_facts(&accepted, &executed)
                         .iter()
                         .map(load_plan::LoadFact::spell)
@@ -4871,16 +5260,16 @@ async fn run_control_step(
         } => {
             let target = into.as_deref().unwrap_or(MAIN_BRANCH);
             let outcome = operation(
-                host,
+                observer,
                 step.ordinal,
                 db.branch_merge_as_with_options(source, target, None, *as_commit),
             )
             .await
             .map_err(&fail)?
-            .inspect_err(|error| host.observe_fault(error));
+            .inspect_err(|error| observer.observe_fault(error));
             let commit = outcome.as_ref().ok().and_then(|result| {
                 result.commit.as_ref().map(|commit| {
-                    host.record("commit", || commit_evidence(commit.published));
+                    observer.record("commit", || commit_evidence(commit.published));
                     commit.graph_commit_id.clone()
                 })
             });
@@ -4890,11 +5279,11 @@ async fn run_control_step(
                 .map(|result| result.plans.iter().map(|plan| plan.to_value()).collect())
                 .unwrap_or_default();
             let outcome = outcome.map(|result| result.outcome);
-            host.observe(|| format!("actual merge: {outcome:?}"));
+            observer.observe(|| format!("actual merge: {outcome:?}"));
             match expect {
                 MergeExpect::Write(expect) => {
-                    host.observe(|| format!("actual control: {outcome:?}"));
-                    check_write_expect(host, name, expect, outcome).map_err(&fail)?;
+                    observer.observe(|| format!("actual control: {outcome:?}"));
+                    check_write_expect(observer, name, expect, outcome).map_err(&fail)?;
                 }
                 MergeExpect::Outcome(want) => match outcome {
                     Ok(got) if got == *want => {}
@@ -4909,7 +5298,7 @@ async fn run_control_step(
                 },
             }
             if let Some(expect) = plan {
-                check_write_plans(host, expect, &plans, "merge").map_err(fail)?;
+                check_write_plans(observer, expect, &plans, "merge").map_err(fail)?;
             }
             Ok(commit)
         }
@@ -4920,7 +5309,7 @@ async fn run_control_step(
 /// planner documents its receipt carries: a fact holds when any validated
 /// table's document holds it.
 fn check_write_plans(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     expect: &LoadPlanExpect,
     documents: &[Value],
     what: &str,
@@ -4930,7 +5319,7 @@ fn check_write_plans(
             "`--- expect plan` on a {what} whose receipt carries no plan: the write validated no table"
         ));
     }
-    host.observe(|| {
+    observer.observe(|| {
         let facts: Vec<String> = load_plan::write_plan_facts(documents);
         format!("actual {what} plans: {facts:?}")
     });
@@ -4941,7 +5330,7 @@ fn check_write_plans(
 }
 
 async fn run_mutate_step(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     mode: Option<&'static str>,
     step: &MutateStep,
@@ -4965,7 +5354,7 @@ async fn run_mutate_step(
         Err(e) => {
             return match &step.expect {
                 MutateExpect::Error { needle } if e.contains(needle) => {
-                    host.record("parameter_error", || serde_json::json!({"message": e}));
+                    observer.record("parameter_error", || serde_json::json!({"message": e}));
                     Ok(None)
                 }
                 MutateExpect::Error { needle } => {
@@ -4978,7 +5367,7 @@ async fn run_mutate_step(
     let (outcome, counts) = under_traversal(
         mode,
         operation(
-            host,
+            observer,
             step.ordinal,
             session.mutate_as_with_optional_branch_receipt(
                 step.branch_spelled.then_some(step.branch.as_str()),
@@ -4993,8 +5382,8 @@ async fn run_mutate_step(
     .await;
     let outcome = outcome
         .map_err(&fail)?
-        .inspect_err(|error| host.observe_fault(error));
-    host.record("mutation_result", || match &outcome {
+        .inspect_err(|error| observer.observe_fault(error));
+    observer.record("mutation_result", || match &outcome {
         Ok(receipt) => {
             serde_json::json!({"nodes": receipt.result.affected_nodes, "edges": receipt.result.affected_edges})
         }
@@ -5005,9 +5394,9 @@ async fn run_mutate_step(
         ..
     }) = &outcome
     {
-        host.record("commit", || commit_evidence(commit.published));
+        observer.record("commit", || commit_evidence(commit.published));
     }
-    host.observe(|| match &outcome {
+    observer.observe(|| match &outcome {
         Ok(receipt) => format!(
             "actual affected: nodes={} edges={}",
             receipt.result.affected_nodes, receipt.result.affected_edges
@@ -5031,14 +5420,14 @@ async fn run_mutate_step(
             receipt
         }
         MutateExpect::Error { needle } => {
-            return check_error_expect(host, needle, outcome, "the mutation succeeded")
+            return check_error_expect(observer, needle, outcome, "the mutation succeeded")
                 .map(|()| None)
                 .map_err(fail);
         }
     };
     if let Some(expect) = &step.plan {
         let plans: Vec<Value> = receipt.plans.iter().map(|plan| plan.to_value()).collect();
-        check_write_plans(host, expect, &plans, "mutation").map_err(fail)?;
+        check_write_plans(observer, expect, &plans, "mutation").map_err(fail)?;
     }
     Ok(receipt
         .commit
@@ -5046,24 +5435,89 @@ async fn run_mutate_step(
         .map(|commit| commit.graph_commit_id.clone()))
 }
 
-/// One session of a block: the statement on its branch through the case
-/// session under the case's traversal pin, compared with the session's expect.
+/// What one run of a session's statement reported: its authority conflicts,
+/// the times its write was prepared again after `ReadSetChanged`, inside the
+/// engine (the pre-effect reprepares behind an acknowledged write) or by the
+/// host once the engine's budget was spent. A measurement, never an oracle:
+/// no evidence row compares it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SessionReport {
+    pub conflicts: u32,
+}
+
+/// One run of a session's statement on `session`; `seq` is the ordinal of
+/// this run on the worker, 0 under a scripted clock. The statement runs under
+/// a probe that counts the engine's reprepares; a statement the engine still
+/// answers with `ReadSetChanged` is run again by the host, up to
+/// [`concurrent::MAX_HOST_RETRIES`] times, each counted too; the session's
+/// expect holds against the final outcome. One rule on every host, so
+/// `authority_conflicts` means the same in the DST evidence row and in a
+/// measuring host's record.
 pub async fn run_session(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     session: &Session,
     op: &SessionOp,
-) -> Result<(), String> {
-    let params = build_params(None, &[], None, &Bindings::new())?;
+    seq: u64,
+) -> Result<SessionReport, String> {
+    let reprepares = Arc::new(AtomicU64::new(0));
+    let mut host_retries = 0u32;
+    loop {
+        let probes = QueryIoProbes {
+            mutation_reprepares: Arc::clone(&reprepares),
+            ..capture_query_io_probes().unwrap_or_default()
+        };
+        let outcome =
+            with_query_io_probes(probes, attempt_session(observer, session, op, seq)).await?;
+        if let Err(error) = &outcome
+            && error.is_read_set_changed()
+            && host_retries < concurrent::MAX_HOST_RETRIES
+        {
+            host_retries += 1;
+            observer.observe(|| {
+                format!(
+                    "session `{}` runs again after authority conflict {}: {error}",
+                    op.label, host_retries
+                )
+            });
+            continue;
+        }
+        let report = SessionReport {
+            conflicts: u32::try_from(reprepares.load(Ordering::Relaxed))
+                .unwrap_or(u32::MAX)
+                .saturating_add(host_retries),
+        };
+        let what = op.kind.name();
+        return match &op.expect {
+            SessionExpect::Ok => outcome
+                .map(|()| report)
+                .map_err(|e| format!("{what} failed: {e}")),
+            SessionExpect::Error { needle } => {
+                check_error_expect(observer, needle, outcome, &format!("the {what} succeeded"))
+                    .map(|()| report)
+            }
+        };
+    }
+}
+
+/// One attempt of a session's statement: `Err` is the harness's own refusal
+/// (a traversal pin violated, a recipe exhausted), `Ok` the engine's answer.
+async fn attempt_session(
+    observer: &impl Observer,
+    session: &Session,
+    op: &SessionOp,
+    seq: u64,
+) -> Result<Result<(), omnigraph::error::OmniError>, String> {
     let mode = pinned_mode(session);
-    match op.kind {
+    match &op.kind {
         SessionKind::Mutation => {
+            let params = build_params(None, &[], None, &Bindings::new())?;
             let (outcome, counts) = under_traversal(
                 mode,
                 session.mutate(&op.branch, &op.source, &op.name, &params),
             )
             .await;
-            let outcome = outcome.inspect_err(|error| host.observe_fault(error));
-            host.record(
+            let outcome = outcome.inspect_err(|error| observer.observe_fault(error));
+            observer.record(
                 "mutation_result",
                 || match &outcome {
                     Ok(result) => {
@@ -5072,7 +5526,7 @@ pub async fn run_session(
                     Err(error) => serde_json::json!({"error": error.to_string()}),
                 },
             );
-            host.observe(|| match &outcome {
+            observer.observe(|| match &outcome {
                 Ok(result) => format!(
                     "session `{}` actual affected: nodes={} edges={}",
                     op.label, result.affected_nodes, result.affected_edges
@@ -5082,16 +5536,10 @@ pub async fn run_session(
             if let Some(violation) = check_pin(mode, &counts, false) {
                 return Err(violation);
             }
-            match &op.expect {
-                SessionExpect::Ok => outcome
-                    .map(|_| ())
-                    .map_err(|e| format!("mutation failed: {e}")),
-                SessionExpect::Error { needle } => {
-                    check_error_expect(host, needle, outcome, "the mutation succeeded")
-                }
-            }
+            Ok(outcome.map(|_| ()))
         }
         SessionKind::Query => {
+            let params = build_params(None, &[], None, &Bindings::new())?;
             let query = session.query(
                 ReadTarget::branch(&op.branch),
                 &op.source,
@@ -5099,20 +5547,286 @@ pub async fn run_session(
                 &params,
             );
             let (outcome, counts) = under_traversal(mode, query).await;
-            host.observe_query(&outcome, false);
+            observer.observe_query(&outcome, false);
             if let Some(violation) = check_pin(mode, &counts, false) {
                 return Err(violation);
             }
-            match &op.expect {
-                SessionExpect::Ok => outcome
-                    .map(|_| ())
-                    .map_err(|e| format!("query failed: {e}")),
-                SessionExpect::Error { needle } => {
-                    check_error_expect(host, needle, outcome, "the query succeeded")
-                }
+            Ok(outcome.map(|_| ()))
+        }
+        SessionKind::Load(recipe) => {
+            let index = op.dealt_index(seq);
+            let text = recipe.generated.dealt_row(index)?;
+            let outcome = session
+                .load(&op.branch, &text, recipe.mode)
+                .await
+                .inspect_err(|error| observer.observe_fault(error));
+            observer.observe(|| match &outcome {
+                Ok(_) => format!(
+                    "session `{}` loaded dealt row {index} on {}",
+                    op.label, op.branch
+                ),
+                Err(error) => format!("session `{}` actual load error: {error}", op.label),
+            });
+            Ok(outcome.map(|_| ()))
+        }
+        SessionKind::Merge(merge) => {
+            let target = merge.into.as_deref().unwrap_or(MAIN_BRANCH);
+            let outcome = session
+                .branch_merge_as_with_options(&merge.source, target, None, merge.as_commit)
+                .await
+                .inspect_err(|error| observer.observe_fault(error));
+            if let Ok(result) = &outcome
+                && let Some(commit) = &result.commit
+            {
+                observer.record("commit", || commit_evidence(commit.published));
             }
+            observer.observe(|| {
+                format!(
+                    "session `{}` actual merge: {:?}",
+                    op.label,
+                    outcome.as_ref().map(|result| result.outcome)
+                )
+            });
+            Ok(outcome.map(|_| ()))
         }
     }
+}
+
+/// One read of a branch, answered as JSON rows: the door a block's readback
+/// asks through. A session answers it in process and a served session over
+/// HTTP, so the readback is the same check on every route a block runs on.
+pub trait ReadDoor: Sync {
+    /// The rows query `name` of `source` returns on `branch`; `Err` is the
+    /// read's own failure as text.
+    fn rows<'a>(
+        &'a self,
+        branch: &'a str,
+        source: &'a str,
+        name: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<Value>, String>>;
+}
+
+impl ReadDoor for Session {
+    fn rows<'a>(
+        &'a self,
+        branch: &'a str,
+        source: &'a str,
+        name: &'a str,
+    ) -> futures::future::BoxFuture<'a, Result<Vec<Value>, String>> {
+        async move {
+            let params = build_params(None, &[], None, &Bindings::new())?;
+            let result = self
+                .query(ReadTarget::branch(branch), source, name, &params)
+                .await
+                .map_err(|e| e.to_string())?;
+            match result
+                .to_rust_json()
+                .map_err(|e| format!("engine rows failed to render as JSON: {e}"))?
+            {
+                Value::Array(rows) => Ok(rows),
+                _ => Err("engine returned a non-array row set".into()),
+            }
+        }
+        .boxed()
+    }
+}
+
+/// After a block, every row a `load generate:` session dealt is read back by
+/// its key through `door`, `runs` runs per worker, and compared column
+/// by column with the row the recipe generated; a missing row or a changed
+/// column fails the block. The check needs no line in the file: a dealt row
+/// is a row the host knows, so the host asks for it. A session whose expect
+/// is an `error:` loaded nothing the file claims, so it is not read back.
+pub async fn readback_dealt_rows(
+    observer: &impl Observer,
+    door: &impl ReadDoor,
+    step: &ConcurrentStep,
+    runs: u64,
+) -> Result<(), String> {
+    for op in &step.sessions {
+        let SessionKind::Load(recipe) = &op.kind else {
+            continue;
+        };
+        if matches!(op.expect, SessionExpect::Error { .. }) {
+            continue;
+        }
+        for seq in 0..runs {
+            readback_row(observer, door, op, recipe, seq).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The row session `op` dealt on its run `seq`, read by its key and compared
+/// column by column with the row the recipe generated.
+async fn readback_row(
+    observer: &impl Observer,
+    door: &impl ReadDoor,
+    op: &SessionOp,
+    recipe: &Dealt,
+    seq: u64,
+) -> Result<(), String> {
+    let index = op.dealt_index(seq);
+    let (table, column, value) = recipe.generated.dealt_key(index)?;
+    let literal = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+    let dealt: Value = serde_json::from_str(&recipe.generated.dealt_row(index)?)
+        .map_err(|e| format!("dealt row {index} is not JSON: {e}"))?;
+    let Some(Value::Object(data)) = dealt.get("data") else {
+        return Err(format!("dealt row {index} carries no `data` object"));
+    };
+    let projection: Vec<String> = data.keys().map(|name| format!("$r.{name}")).collect();
+    let expected = Value::Object(
+        data.iter()
+            .map(|(name, value)| (format!("r.{name}"), value.clone()))
+            .collect(),
+    );
+    let source = format!(
+        "query readback() {{ match {{ $r: {table} {{ {column}: {literal} }} }} return {{ {} }} }}",
+        projection.join(", ")
+    );
+    let actual = door
+        .rows(&op.branch, &source, "readback")
+        .await
+        .map_err(|e| {
+            format!(
+                "readback of the row session `{}` dealt on {}: {e}",
+                op.label, op.branch
+            )
+        })?;
+    if actual.len() != 1 {
+        return Err(format!(
+            "session `{}` acknowledged dealt row {index} ({column} = {literal}) on {} and the readback found {} rows",
+            op.label,
+            op.branch,
+            actual.len()
+        ));
+    }
+    compare_rows(&[expected], &actual, false).map_err(|(message, _)| {
+        format!(
+            "session `{}` acknowledged dealt row {index} ({column} = {literal}) on {} and the readback differs: {message}",
+            op.label, op.branch
+        )
+    })?;
+    observer.observe(|| {
+        format!(
+            "readback: row {index} of session `{}` ({column} = {literal}) is on {} as dealt",
+            op.label, op.branch
+        )
+    });
+    Ok(())
+}
+
+/// How many dealt rows of one session the readback after a measured block
+/// compares column by column; every acknowledged key is looked for.
+pub const READBACK_COMPARED_PER_SESSION: u64 = 8;
+
+/// What the readback after a measured block read: the acknowledged dealt
+/// rows it found by key, and how many of those it compared in full.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Readback {
+    pub rows: u64,
+    pub compared: u64,
+}
+
+/// The readback after a block whose sessions ran many times: `acked[i]` is
+/// how many runs session `i` of the block was acknowledged for. Every dealt
+/// key of those runs must be in one scan of its recipe's key column, and
+/// [`READBACK_COMPARED_PER_SESSION`] rows spread over each session's runs are
+/// compared column by column, as [`readback_dealt_rows`] compares them all.
+pub async fn readback_acked_rows(
+    observer: &impl Observer,
+    door: &impl ReadDoor,
+    step: &ConcurrentStep,
+    acked: &[u64],
+) -> Result<Readback, String> {
+    let mut scans: HashMap<(String, String, String), HashSet<String>> = HashMap::new();
+    let mut readback = Readback::default();
+    for (op, &runs) in step.sessions.iter().zip(acked) {
+        let SessionKind::Load(recipe) = &op.kind else {
+            continue;
+        };
+        if runs == 0 || matches!(op.expect, SessionExpect::Error { .. }) {
+            continue;
+        }
+        let (table, column, _) = recipe.generated.dealt_key(op.dealt_index(0))?;
+        let scan = (op.branch.clone(), table.clone(), column.clone());
+        if !scans.contains_key(&scan) {
+            let source = format!(
+                "query readback_keys() {{ match {{ $r: {table} }} return {{ $r.{column} }} }}"
+            );
+            let rows = door
+                .rows(&op.branch, &source, "readback_keys")
+                .await
+                .map_err(|e| format!("readback of the keys of {table} on {}: {e}", op.branch))?;
+            let name = format!("r.{column}");
+            let keys = rows
+                .iter()
+                .filter_map(|row| row.get(&name))
+                .map(|key| serde_json::to_string(key).map_err(|e| e.to_string()))
+                .collect::<Result<HashSet<String>, String>>()?;
+            scans.insert(scan.clone(), keys);
+        }
+        let keys = &scans[&scan];
+        for seq in 0..runs {
+            let index = op.dealt_index(seq);
+            let (_, _, value) = recipe.generated.dealt_key(index)?;
+            let literal = serde_json::to_string(&value).map_err(|e| e.to_string())?;
+            if !keys.contains(&literal) {
+                return Err(format!(
+                    "session `{}` acknowledged dealt row {index} ({column} = {literal}) on {} and the readback found no such row",
+                    op.label, op.branch
+                ));
+            }
+        }
+        readback.rows += runs;
+        let stride = runs.div_ceil(READBACK_COMPARED_PER_SESSION).max(1);
+        let mut seq = 0;
+        while seq < runs {
+            readback_row(observer, door, op, recipe, seq).await?;
+            readback.compared += 1;
+            seq += stride;
+        }
+    }
+    Ok(readback)
+}
+
+/// A free-running block under a scripted clock with no gate: every session
+/// runs its statement once, in the session order `order` (a permutation of
+/// the block's sessions), on the case session. One pass is the same
+/// statements as sequential steps; the plain host runs the case once per
+/// order ([`concurrent::passes`]), so the block's expects and every step
+/// after it must hold whoever goes first. The interleaving search inside a
+/// statement stays the DST runner's.
+pub async fn run_free_running_block(
+    observer: &impl Observer,
+    session: &Session,
+    step: &ConcurrentStep,
+    order: &[usize],
+) -> Result<(), StepFail> {
+    let label = format!("step {} (concurrent)", step.ordinal);
+    let fail = |message: String| StepFail::new(label.clone(), message);
+    observer.observe(|| {
+        let names: Vec<&str> = order
+            .iter()
+            .map(|&i| step.sessions[i].label.as_str())
+            .collect();
+        format!("free-running block: session order {names:?}")
+    });
+    let mut conflicts = 0u32;
+    for &index in order {
+        let op = &step.sessions[index];
+        let report = run_session(observer, session, op, 0)
+            .await
+            .map_err(|message| fail(format!("session `{}`: {message}", op.label)))?;
+        conflicts += report.conflicts;
+    }
+    observer.record(
+        "concurrent_block",
+        || serde_json::json!({"free_running": true, "order": order, "authority_conflicts": conflicts}),
+    );
+    readback_dealt_rows(observer, session, step, 1)
+        .await
+        .map_err(fail)
 }
 
 /// The case session: the definition's defaults over the fresh handle, the
@@ -5131,19 +5845,93 @@ pub fn case_session(db: Omnigraph, case: &Case, engine: Engine) -> Result<Sessio
     Ok(Session::from_defaults(Arc::new(db), settings))
 }
 
-pub async fn seed_case(session: &Session, seed: &Seed, needs_indices: bool) -> Result<(), String> {
-    seed.load(session).await?;
+/// The fixture on a fresh store: the seed, the indices a traversal pin
+/// needs on `main`, then the declared branches, forked from that indexed
+/// head; none of it is a step.
+pub async fn seed_case(
+    session: &Session,
+    fixture: &Fixture,
+    needs_indices: bool,
+) -> Result<(), String> {
+    fixture.seed.load(session).await?;
     if needs_indices {
         session
             .ensure_indices_as(None)
             .await
             .map_err(|e| format!("ensure_indices failed: {e}"))?;
     }
+    if let Some(branches) = &fixture.branches {
+        branches.load(session).await?;
+    }
     Ok(())
 }
 
+/// The fixture's structure on a fresh store without its seed: the indices a
+/// traversal pin needs, then the declared branches forked from the empty
+/// head, each with its recipe rows as [`Branches::load`] writes them. For a
+/// run that proves a workload executes on a graph without its seed.
+pub async fn branch_case(
+    session: &Session,
+    fixture: &Fixture,
+    needs_indices: bool,
+) -> Result<(), String> {
+    if needs_indices {
+        session
+            .ensure_indices_as(None)
+            .await
+            .map_err(|e| format!("ensure_indices failed: {e}"))?;
+    }
+    if let Some(branches) = &fixture.branches {
+        branches.load(session).await?;
+    }
+    Ok(())
+}
+
+/// `--- optimize` in process: the CLI verb's call, `optimize_as` on `main`
+/// with the default request, under the operation hooks; a failed run fails
+/// the step, the report is the step's `optimize` record.
+async fn run_optimize_step(
+    observer: &impl Observer,
+    session: &Session,
+    ordinal: usize,
+    binding: Option<(&str, &str)>,
+) -> Result<(), StepFail> {
+    let label = step_label(ordinal, "optimize", binding);
+    let outcome = operation(
+        observer,
+        ordinal,
+        session.db().optimize_as(None, OptimizeRequest::default()),
+    )
+    .await
+    .map_err(|message| StepFail::new(label.clone(), message))?;
+    match outcome {
+        Ok(report) => {
+            observer.record("optimize", || optimize_evidence(&report));
+            Ok(())
+        }
+        Err(error) => {
+            observer.observe_fault(&error);
+            Err(StepFail::new(label, format!("optimize failed: {error}")))
+        }
+    }
+}
+
+/// What an optimize run did, as the step's evidence: the commit it
+/// published, each table's outcome and the adjacency artifact's refresh.
+fn optimize_evidence(report: &OptimizeReport) -> Value {
+    serde_json::json!({
+        "graph_commit_id": report.graph_commit_id,
+        "datasets": report
+            .datasets
+            .iter()
+            .map(|table| serde_json::json!({"type_key": table.type_key, "outcome": table.outcome.as_str()}))
+            .collect::<Vec<_>>(),
+        "artifact": report.artifact.as_str(),
+    })
+}
+
 /// Executes the parsed steps and returns the current session, including any restart replacement.
-pub fn execute_steps<'a, H: ExecutionHost>(
+pub fn execute_steps<'a, H: ExecutionHost, O: Observer>(
     case: &'a Case,
     path: &'a Path,
     bless: bool,
@@ -5151,8 +5939,9 @@ pub fn execute_steps<'a, H: ExecutionHost>(
     uri: &'a str,
     storage: Option<Arc<dyn StorageAdapter>>,
     host: &'a H,
+    observer: &'a O,
 ) -> futures::future::BoxFuture<'a, Result<Session, String>> {
-    let steps = execute_steps_inner(case, path, bless, session, uri, storage, host);
+    let steps = execute_steps_inner(case, path, bless, session, uri, storage, host, observer);
     let steps = match case.csv_slice_bytes {
         Some(bytes) => omnigraph::instrumentation::with_csv_slice_bytes(bytes, steps).boxed(),
         None => steps.boxed(),
@@ -5163,7 +5952,7 @@ pub fn execute_steps<'a, H: ExecutionHost>(
     }
 }
 
-async fn execute_steps_inner<H: ExecutionHost>(
+async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
     case: &Case,
     path: &Path,
     bless: bool,
@@ -5171,6 +5960,7 @@ async fn execute_steps_inner<H: ExecutionHost>(
     uri: &str,
     storage: Option<Arc<dyn StorageAdapter>>,
     host: &H,
+    observer: &O,
 ) -> Result<Session, String> {
     host.admit_case(case)?;
     if case.writer_held {
@@ -5183,7 +5973,7 @@ async fn execute_steps_inner<H: ExecutionHost>(
     let mut first_fail: Option<StepFail> = None;
     let mut generation = 0usize;
     let mut bindings = Bindings::new();
-    host.observe(|| {
+    observer.observe(|| {
         if case.fixture.is_some() {
             "lifetime: initialized generation 0".into()
         } else {
@@ -5203,31 +5993,38 @@ async fn execute_steps_inner<H: ExecutionHost>(
             let binding = var.zip(value);
             for step in &steps {
                 let ordinal = step.ordinal();
-                host.begin_operation(||
+                observer.begin_operation(||
                     serde_json::json!({"ordinal": ordinal, "source_line": case.source_lines.get(&ordinal), "loop_binding": binding, "generation": generation}),
                 );
-                host.observe(|| {
+                observer.observe(|| {
                     format!(
                         "operation: ordinal={ordinal} line={:?} binding={binding:?} generation={generation} expected={step:?}",
                         case.source_lines.get(&ordinal)
                     )
                 });
-                host.record("expectation", || expectation_evidence(step));
+                observer.record("expectation", || expectation_evidence(step));
                 let seams = case.seams.get(&ordinal).map_or(&[][..], Vec::as_slice);
                 let armed = host.arm_seams(seams, step)?;
-                let lifetime_before = host.lifetime_counts();
-                host.measure_step_begin(
+                let lifetime_before = observer.lifetime_counts();
+                observer.measure_step_begin(
                     ordinal as u64,
                     case.source_lines.get(&ordinal).map(|line| *line as u64),
                     step_kind(step),
                 );
                 let outcome = match step {
                     Step::Query(q) => {
-                        run_query_step(host, &session, pinned_mode(&session), q, binding, &bindings)
-                            .await
+                        run_query_step(
+                            observer,
+                            &session,
+                            pinned_mode(&session),
+                            q,
+                            binding,
+                            &bindings,
+                        )
+                        .await
                     }
                     Step::Mutate(m) => run_mutate_step(
-                        host,
+                        observer,
                         &session,
                         pinned_mode(&session),
                         m,
@@ -5243,8 +6040,8 @@ async fn execute_steps_inner<H: ExecutionHost>(
                             &step_label(ordinal, "mutate", binding),
                         )
                     }),
-                    Step::Load(step) => run_load_step(host, &session, step, binding).await,
-                    Step::Control(c) => run_control_step(host, &session, c, binding, &bindings)
+                    Step::Load(step) => run_load_step(observer, &session, step, binding).await,
+                    Step::Control(c) => run_control_step(observer, &session, c, binding, &bindings)
                         .await
                         .and_then(|commit| {
                             record_binding(
@@ -5254,20 +6051,23 @@ async fn execute_steps_inner<H: ExecutionHost>(
                                 &step_label(ordinal, c.name, binding),
                             )
                         }),
-                    Step::List(l) => run_list_step(host, &session, l, binding).await,
-                    Step::Settings(s) => run_settings_step(host, &mut session, s, binding),
-                    Step::Show(s) => run_show_step(host, &session, s, binding),
+                    Step::List(l) => run_list_step(observer, &session, l, binding).await,
+                    Step::Settings(s) => run_settings_step(observer, &mut session, s, binding),
+                    Step::Show(s) => run_show_step(observer, &session, s, binding),
                     Step::BranchRead(r) => {
-                        run_branch_read_step(host, &session, r, binding, &bindings).await
+                        run_branch_read_step(observer, &session, r, binding, &bindings).await
                     }
-                    Step::Concurrent(c) => host.concurrent_step(&session, case, c).await,
+                    Step::Concurrent(c) => host.concurrent_step(observer, &session, case, c).await,
+                    Step::Optimize { ordinal } => {
+                        run_optimize_step(observer, &session, *ordinal, binding).await
+                    }
                     Step::Restart { ordinal } => {
                         generation += 1;
-                        host.observe(|| format!("lifetime: reopen generation {generation}"));
+                        observer.observe(|| format!("lifetime: reopen generation {generation}"));
                         let detached = session.detach();
-                        host.operation_started(*ordinal)?;
+                        observer.operation_started(*ordinal)?;
                         let reopened = host.reopen(uri, storage.clone()).await;
-                        host.operation_finished(*ordinal)?;
+                        observer.operation_finished(*ordinal)?;
                         let reopened = reopened.and_then(|db| match &case.external_blob_policy {
                             Some(policy) => db.with_external_blob_policy(policy.clone()),
                             None => Ok(db),
@@ -5275,9 +6075,9 @@ async fn execute_steps_inner<H: ExecutionHost>(
                         session = match reopened {
                             Ok(db) => detached.attach(Arc::new(db)),
                             Err(error) => {
-                                host.observe_fault(&error);
-                                let lifetime_after = host.lifetime_counts();
-                                host.record(
+                                observer.observe_fault(&error);
+                                let lifetime_after = observer.lifetime_counts();
+                                observer.record(
                                     "engine_lifetime",
                                     || serde_json::json!({"before": lifetime_before, "after": lifetime_after}),
                                 );
@@ -5294,11 +6094,11 @@ async fn execute_steps_inner<H: ExecutionHost>(
                                     message: format!("reopen failed: {error}"),
                                     bless_lines: None,
                                 };
-                                host.record(
+                                observer.record(
                                     "assertion",
                                     || serde_json::json!({"status": "failed", "code": "assertion_failed", "message": fail.message}),
                                 );
-                                host.observe(|| {
+                                observer.observe(|| {
                                     format!(
                                         "operation result: Err({:?})",
                                         (&fail.label, &fail.message)
@@ -5311,9 +6111,41 @@ async fn execute_steps_inner<H: ExecutionHost>(
                     }
                 };
                 let seam_result = host.finish_seams(armed);
-                host.measure_step_end(ordinal as u64);
-                let lifetime_after = host.lifetime_counts();
-                host.record(
+                observer.measure_step_end(ordinal as u64);
+                let outcome = match (outcome, case.requests.get(&ordinal)) {
+                    (Ok(()), Some(expect)) => {
+                        let label = step_label(ordinal, "requests", binding);
+                        match observer.step_requests(ordinal as u64) {
+                            None => Err(StepFail {
+                                label,
+                                message: "unsupported_environment: `--- expect requests` needs the DST runner's request ledger".to_string(),
+                                bless_lines: None,
+                            }),
+                            Some(counts) => {
+                                let broken = expect.broken(&counts);
+                                match broken.is_empty() {
+                                    true => Ok(()),
+                                    false => Err(StepFail {
+                                        label,
+                                        message: format!(
+                                            "requests outside the expectation: {}; the step made {}",
+                                            broken.join(", "),
+                                            counts
+                                                .iter()
+                                                .map(|(class, count)| format!("{class} {count}"))
+                                                .collect::<Vec<_>>()
+                                                .join(", ")
+                                        ),
+                                        bless_lines: None,
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                    (outcome, _) => outcome,
+                };
+                let lifetime_after = observer.lifetime_counts();
+                observer.record(
                     "engine_lifetime",
                     || serde_json::json!({"before": lifetime_before, "after": lifetime_after}),
                 );
@@ -5325,7 +6157,7 @@ async fn execute_steps_inner<H: ExecutionHost>(
                         ));
                     }
                 }
-                host.record(
+                observer.record(
                     "assertion",
                     || match &outcome {
                         Ok(()) => serde_json::json!({"status": "passed"}),
@@ -5334,7 +6166,7 @@ async fn execute_steps_inner<H: ExecutionHost>(
                         }
                     },
                 );
-                host.observe(|| {
+                observer.observe(|| {
                     format!(
                         "operation result: {:?}",
                         outcome.as_ref().map_err(|f| (&f.label, &f.message))
@@ -5346,12 +6178,12 @@ async fn execute_steps_inner<H: ExecutionHost>(
                         outcome.as_ref().map_err(|f| (&f.label, &f.message))
                     ));
                 }
-                if host.observe_snapshot() {
+                if observer.observe_snapshot() {
                     let snapshot = session
                         .resolve_snapshot("main")
                         .await
                         .map_err(|e| format!("observe main snapshot: {e}"))?;
-                    host.observe(|| format!("main snapshot: {snapshot}"));
+                    observer.observe(|| format!("main snapshot: {snapshot}"));
                 }
                 if let Err(fail) = outcome {
                     first_fail = Some(fail);
@@ -5425,6 +6257,7 @@ fn expectation_evidence(step: &Step) -> Value {
         Step::Show(s) => read_expect_evidence(&s.expect),
         Step::BranchRead(r) => read_expect_evidence(&r.expect),
         Step::Restart { .. } => serde_json::json!({"kind": "restart", "storage": "preserved"}),
+        Step::Optimize { .. } => serde_json::json!({"kind": "optimize", "branch": MAIN_BRANCH}),
         Step::Concurrent(c) => serde_json::json!({
             "kind": "concurrent",
             "sessions": c.sessions.iter().map(|s| serde_json::json!({"label": s.label, "branch": s.branch, "kind": s.kind.name(), "expect": format!("{:?}", s.expect)})).collect::<Vec<_>>(),
@@ -5444,6 +6277,7 @@ fn read_expect_evidence(expect: &QueryExpect) -> Value {
             serde_json::json!({"kind": "rows", "ordered": ordered, "rows_jsonl": body_raw, "shape": format!("{:?}", shape.lines)})
         }
         QueryExpect::Error { needle } => serde_json::json!({"kind": "error", "contains": needle}),
+        QueryExpect::Succeeds => serde_json::json!({"kind": "succeeds"}),
     }
 }
 
@@ -5479,6 +6313,85 @@ fn bless_rewrite(
         .map_err(|e| format!("bless: cannot write case: {e}"))
 }
 
+impl Case {
+    /// Keep only what holds on any data: a read expect of rows becomes "the
+    /// read succeeds", an `affected:` count and a merge `outcome:` become
+    /// `ok`, and the plan, shape and expand checks are
+    /// dropped; an `error:` expect stays. For a run that proves a workload
+    /// parses, compiles, plans and executes on an empty graph.
+    pub fn relax_data_expectations(&mut self) {
+        let steps = self.items.iter_mut().flat_map(|item| match item {
+            Item::Step(step) => std::slice::from_mut(step).iter_mut(),
+            Item::Loop { steps, .. } => steps.iter_mut(),
+        });
+        for step in steps {
+            match step {
+                Step::Query(query) => {
+                    relax_read_expect(&mut query.expect);
+                    query.plan = None;
+                    query.expects_expand = false;
+                }
+                Step::Mutate(mutate) => {
+                    if matches!(mutate.expect, MutateExpect::Affected { .. }) {
+                        mutate.expect = MutateExpect::Ok;
+                    }
+                    mutate.plan = None;
+                }
+                Step::List(list) => relax_read_expect(&mut list.expect),
+                Step::Show(show) => relax_read_expect(&mut show.expect),
+                Step::BranchRead(read) => relax_read_expect(&mut read.expect),
+                Step::Control(control) => match &mut control.write {
+                    ControlWrite::Merge { expect, plan, .. } => {
+                        if matches!(expect, MergeExpect::Outcome(_)) {
+                            *expect = MergeExpect::Write(WriteExpect::Ok);
+                        }
+                        *plan = None;
+                    }
+                    ControlWrite::Load { plan, .. } => *plan = None,
+                    ControlWrite::Create { .. }
+                    | ControlWrite::Delete { .. }
+                    | ControlWrite::Publish { .. }
+                    | ControlWrite::Drop { .. } => {}
+                },
+                Step::Load(_)
+                | Step::Settings(_)
+                | Step::Restart { .. }
+                | Step::Optimize { .. }
+                | Step::Concurrent(_) => {}
+            }
+        }
+    }
+
+    /// Remove every `load csv` step and every generated `--- load` step, so a
+    /// fixture builds its schema, branches and writes without its data; a
+    /// loop left with no step goes with them.
+    pub fn drop_loads(&mut self) {
+        let is_load = |step: &Step| {
+            matches!(
+                step,
+                Step::Load(_)
+                    | Step::Control(ControlStep {
+                        write: ControlWrite::Load { .. },
+                        ..
+                    })
+            )
+        };
+        self.items.retain_mut(|item| match item {
+            Item::Step(step) => !is_load(step),
+            Item::Loop { steps, .. } => {
+                steps.retain(|step| !is_load(step));
+                !steps.is_empty()
+            }
+        });
+    }
+}
+
+fn relax_read_expect(expect: &mut QueryExpect) {
+    if matches!(expect, QueryExpect::Rows { .. }) {
+        *expect = QueryExpect::Succeeds;
+    }
+}
+
 impl Step {
     pub fn kind(&self) -> &'static str {
         step_kind(self)
@@ -5507,13 +6420,13 @@ impl StepFail {
 }
 
 async fn operation<F: Future>(
-    host: &impl ExecutionHost,
+    observer: &impl Observer,
     ordinal: usize,
     future: F,
 ) -> Result<F::Output, String> {
-    host.operation_started(ordinal)?;
+    observer.operation_started(ordinal)?;
     let result = future.await;
-    host.operation_finished(ordinal)?;
+    observer.operation_finished(ordinal)?;
     Ok(result)
 }
 
@@ -5532,6 +6445,7 @@ pub enum StepKind {
     Show,
     BranchRead,
     Restart,
+    Optimize,
     Concurrent,
 }
 
@@ -5608,6 +6522,7 @@ impl Step {
             | Self::Show(_)
             | Self::BranchRead(_)
             | Self::Restart { .. }
+            | Self::Optimize { .. }
             | Self::Concurrent(_) => false,
         }
     }
@@ -5645,6 +6560,7 @@ impl Step {
             Self::Show(_) => StepKind::Show,
             Self::BranchRead(_) => StepKind::BranchRead,
             Self::Restart { .. } => StepKind::Restart,
+            Self::Optimize { .. } => StepKind::Optimize,
             Self::Concurrent(_) => StepKind::Concurrent,
         }
     }

@@ -26,6 +26,54 @@ fn saved(origin: &str, seconds: i64) -> Session {
     }
 }
 
+#[test]
+fn format_specimen_saved_session_and_index() {
+    // An expired session remains readable without making a provider request.
+    let origin = "https://control.example";
+    let mut session = saved(origin, 0);
+    session.expires_at = "2025-01-01T00:00:00Z".into();
+    session.refresh_expires_at = "2025-01-01T01:00:00Z".into();
+    session.access_token = crate::managed::auth::tests::jwt_at(
+        timestamp(&session.expires_at).unwrap().unix_timestamp(),
+        "user_one",
+    );
+    let written = MemoryStore::default();
+    save(&written, &session).unwrap();
+    let restored = MemoryStore::default();
+    let reference = key(&session).unwrap();
+    for (name, id, expected) in [
+        (
+            reference.as_str(),
+            "cli.session",
+            "Restore principal_one and its expired fake tokens",
+        ),
+        (
+            origin,
+            "cli.session_index",
+            "Resolve org_test to the saved session key",
+        ),
+    ] {
+        let value = written.get(name).unwrap().unwrap();
+        let bytes = crate::local_record::sample(
+            id,
+            2,
+            value.as_bytes(),
+            "Save a fake org_test session to an empty memory store",
+            expected,
+            "none",
+        );
+        restored
+            .put(name, std::str::from_utf8(&bytes).unwrap())
+            .unwrap();
+    }
+    let loaded = load_selected(&restored, origin, Some("org_test"))
+        .unwrap()
+        .unwrap();
+    assert!(loaded.identity == session.identity);
+    assert_eq!(loaded.access_token, session.access_token);
+    assert_eq!(loaded.refresh_token, session.refresh_token);
+}
+
 #[tokio::test]
 async fn refresh_rotates_one_keychain_record_after_resource_verifies_same_identity() {
     for (transient, verification_failure) in [
@@ -140,6 +188,30 @@ async fn retry_backoff_refuses_ambiguous_headers_and_attempts_outside_the_budget
             .collect::<Vec<_>>();
         assert!(!retry_pause(attempt, &headers, Instant::now() + budget, REFRESH_ATTEMPT).await);
     }
+}
+
+#[tokio::test]
+async fn verification_transport_failure_identifies_the_session_read() {
+    let reply = || IntentReply {
+        status: 200,
+        headers: vec![("Content-Length".into(), "1024".into())],
+        body: b"{".to_vec(),
+    };
+    let api = IntentApiFixture::new(vec![reply(), reply(), reply()]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let failure = verify_session_response(&Api::new(api.origin.clone(), None).unwrap())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "identity_verification_unavailable");
+        assert!(
+            failure.body["detail"]
+                .as_str()
+                .unwrap()
+                .contains("verify the session")
+        );
+        api.assert_complete();
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -441,7 +513,7 @@ async fn renewed_credential_write_failure_propagates_and_keeps_pending_without_r
         assert_eq!(store.writes.borrow()[&key(&pending).unwrap()], 2);
         pending.access_token = jwt(-1, "user_one");
         pending.expires_at = OffsetDateTime::from_unix_timestamp(
-            claims(&pending.access_token, &pending.config, true)
+            claims(&pending.access_token, &pending.config, true, Source::Saved)
                 .unwrap()
                 .exp,
         )
@@ -729,7 +801,8 @@ async fn two_profiles_for_the_same_human_keep_independent_refresh_custody() {
             .scope(Some(second.clone()), async {
                 assert!(load(&store, origin).unwrap().is_none());
                 let reused = serde_json::from_value(tokens(120, "user_one")).unwrap();
-                assert!(check_device_session(&store, origin, &config(), &reused).is_err());
+                let initial = device_claims(&config(), &reused, OffsetDateTime::now_utc()).unwrap();
+                assert!(check_device_session(&store, origin, &config(), &initial).is_err());
                 let mut session = saved(origin, 120);
                 session.identity.session_id = "session_two".into();
                 session.identity.principal_id = principal.into();

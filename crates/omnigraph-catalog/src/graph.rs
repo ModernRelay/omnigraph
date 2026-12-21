@@ -22,7 +22,6 @@ use super::state::{
     read_manifest_state, read_manifest_state_and_rows,
 };
 use super::{TableIdentity, TableRegistration, table_path_for_identity};
-use crate::history::ExtentCache;
 use crate::record::{compact_to_storage, manifest_storage_schema};
 use crate::seams::{decide_seam, fail};
 
@@ -173,6 +172,7 @@ pub(crate) async fn init_manifest_graph(
         buffer: Default::default(),
         registry: Default::default(),
         writer_epoch: None,
+        branch_rows: Default::default(),
     };
     // The internal-schema stamp rides the Create write's schema metadata, so
     // the stamp is atomic with manifest birth: no crash window can leave
@@ -301,6 +301,8 @@ pub(crate) struct OpenedManifest {
     pub(crate) branch_identifier: lance::dataset::refs::BranchIdentifier,
     /// The native ref the branch resolved to, `None` on main.
     pub(crate) native_branch: Option<String>,
+    /// The main the branch resolved through, `None` on main.
+    pub(crate) main: Option<Dataset>,
 }
 
 /// Reads back the state the `__manifest` Create commit landed. The
@@ -315,6 +317,7 @@ pub(crate) async fn load_initial_manifest_state(dataset: Dataset) -> Result<Open
         rows,
         branch_identifier: lance::dataset::refs::BranchIdentifier::main(),
         native_branch: None,
+        main: None,
     })
 }
 
@@ -323,12 +326,19 @@ pub(crate) async fn open_manifest_graph(
     branch: Option<&str>,
     control_session: &Arc<lance::session::Session>,
 ) -> Result<OpenedManifest> {
-    let (dataset, branch_identifier, native_branch) = open_manifest_branch_with_identifier(
+    let opened = open_manifest_branch_with_identifier(
         root_uri.trim_end_matches('/'),
         branch,
         control_session,
     )
     .await?;
+    crate::layout::refuse_tombstoned(&opened, branch)?;
+    let crate::layout::OpenedBranch {
+        dataset,
+        branch_identifier,
+        native_branch,
+        main,
+    } = opened;
     let (known_state, rows) = read_manifest_state_and_rows(&dataset).await?;
     Ok(OpenedManifest {
         dataset,
@@ -336,43 +346,21 @@ pub(crate) async fn open_manifest_graph(
         rows,
         branch_identifier,
         native_branch,
+        main,
     })
-}
-
-/// What one `__manifest` version is read from: its own rows, or the record
-/// the legacy history of an upgraded root holds for it.
-pub(crate) enum VersionState {
-    Rows(ManifestState),
-    Legacy(crate::legacy::LegacyAt),
 }
 
 pub(crate) async fn snapshot_state_at(
     root_uri: &str,
     branch: Option<&str>,
     version: u64,
-    history: &ExtentCache,
     control_session: &Arc<lance::session::Session>,
-) -> Result<(Dataset, VersionState)> {
+) -> Result<(Dataset, ManifestState)> {
     let root = root_uri.trim_end_matches('/');
     let dataset =
         open_manifest_dataset_at_with_session(root, branch, version, control_session).await?;
-    let state = version_state(root, &dataset, history, control_session).await?;
+    let state = read_manifest_state(&dataset).await?;
     Ok((dataset, state))
-}
-
-/// What the checked-out `__manifest` version `dataset` is read from.
-pub(crate) async fn version_state(
-    root: &str,
-    dataset: &Dataset,
-    history: &ExtentCache,
-    control_session: &Arc<lance::session::Session>,
-) -> Result<VersionState> {
-    Ok(
-        match crate::legacy::at_version(root, control_session, history, dataset).await? {
-            None => VersionState::Rows(read_manifest_state(dataset).await?),
-            Some(at) => VersionState::Legacy(at),
-        },
-    )
 }
 
 async fn build_initial_entries(

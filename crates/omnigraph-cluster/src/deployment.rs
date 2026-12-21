@@ -9,6 +9,8 @@ use omnigraph::db::{
     GraphCreateReconciliation, PreparedGraphCreate, PreparedSchemaApply, PreparedSchemaSettlement,
     SchemaApplySettlement,
 };
+use omnigraph_formats::cluster::deployment_authorization;
+use omnigraph_formats::engine::schema_identity;
 
 mod execution;
 pub use execution::*;
@@ -27,9 +29,9 @@ pub(crate) const MAX_RESOURCES: usize = 4096;
 pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 4096;
 pub(crate) const GRAPH_COMPLETION_RESERVE_BYTES: usize = 8192;
 
-/// Exact v2 first-initialization base, shared by planning and execution.
+/// Exact first-initialization base, shared by planning and execution.
 pub(crate) fn pristine_bootstrap_state(state: &ClusterState) -> bool {
-    state.version == 2
+    state.version == ledger::STAMPED
         && state.state_revision == 1
         && state.next_sequence == Some(1)
         && state.outstanding.is_none()
@@ -103,6 +105,8 @@ pub struct AchievedDeploymentBase {
     pub result_revision: u64,
     pub resource_digests: BTreeMap<String, String>,
     pub schema_contracts: BTreeMap<String, omnigraph::db::SchemaContractDigest>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub graph_roots: BTreeMap<String, String>,
     pub capture_cas: String,
 }
 
@@ -119,7 +123,7 @@ pub(crate) struct DeploymentAuthorization {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(remote = "Self", deny_unknown_fields)]
 pub struct CapturedDeployment {
     pub(crate) version: u32,
     pub(crate) canonical_root: String,
@@ -128,6 +132,13 @@ pub struct CapturedDeployment {
     pub(crate) resources: BTreeMap<String, StateResource>,
     pub(crate) sources: BTreeMap<String, String>,
 }
+
+gate::issued_json!(
+    CapturedDeployment,
+    omnigraph_formats::cluster::deployment_bundle::FORMAT,
+    "deploy",
+    "capture"
+);
 
 /// Frozen, bounded source input. The server never opens caller-supplied paths.
 impl CapturedDeployment {
@@ -349,7 +360,10 @@ impl DeploymentId {
 }
 
 pub(crate) fn refusal(code: &str, message: impl Into<String>) -> Diagnostic {
-    let mut message = message.into();
+    Diagnostic::error(code, CLUSTER_STATE_FILE, bounded_message(message.into()))
+}
+
+pub(crate) fn bounded_message(mut message: String) -> String {
     const SUFFIX: &str = " [truncated]";
     if message.len() > MAX_DIAGNOSTIC_BYTES {
         let mut end = MAX_DIAGNOSTIC_BYTES - SUFFIX.len();
@@ -359,7 +373,7 @@ pub(crate) fn refusal(code: &str, message: impl Into<String>) -> Diagnostic {
         message.truncate(end);
         message.push_str(SUFFIX);
     }
-    Diagnostic::error(code, CLUSTER_STATE_FILE, message)
+    message
 }
 
 fn encoded_size(value: &impl Serialize) -> Result<usize, Diagnostic> {
@@ -409,9 +423,60 @@ fn valid_digests(digests: &BTreeMap<String, String>) -> bool {
             .all(|(address, digest)| valid_address(address) && authorization::valid_digest(digest))
 }
 
+/// The name of an exact root an outstanding create or delete records, when
+/// the root is an incarnation of `graph` under some cluster's `graphs/`.
+fn exact_root_name<'a>(graph: &str, root: &'a str) -> Option<&'a str> {
+    let (_, name) = root.rsplit_once("/graphs/")?;
+    (root.len() <= 4096
+        && (Path::new(root).is_absolute()
+            || omnigraph_storage::storage_kind_for_uri(root)
+                .is_ok_and(|kind| kind.is_object_store()))
+        && crate::graph_id::managed_graph_id(name) == Some(graph))
+    .then_some(name)
+}
+
+fn valid_graph_creation(state: &ClusterState, graph: &str, entry: &GraphDeployment) -> bool {
+    let settled = match &entry.state {
+        GraphDeploymentState::Settled { result } => Some(result.as_ref()),
+        _ => None,
+    };
+    let Some(create) = &entry.create else {
+        return !matches!(settled, Some(GraphDeploymentResult::Created { .. }));
+    };
+    create.validate().is_ok()
+        && exact_root_name(graph, create.root()).is_some()
+        && !state.applied_revision.graph_roots.contains_key(graph)
+        && entry.intent.is_none()
+        && entry.delete.is_none()
+        && entry.settlement.is_none()
+        && entry.observed_manifest_version == 0
+        && match settled {
+            Some(GraphDeploymentResult::Created {
+                graph_manifest_version,
+                contract,
+            }) => *graph_manifest_version != 0 && create.desired_contract() == contract,
+            None
+            | Some(GraphDeploymentResult::NotAttempted | GraphDeploymentResult::Refused { .. }) => {
+                true
+            }
+            _ => false,
+        }
+}
+
+fn valid_graph_roots(
+    roots: &BTreeMap<String, String>,
+    contracts: &BTreeMap<String, omnigraph::db::SchemaContractDigest>,
+) -> bool {
+    roots.keys().eq(contracts.keys())
+        && roots
+            .iter()
+            .all(|(graph, name)| crate::graph_id::managed_graph_id(name) == Some(graph.as_str()))
+}
+
 fn valid_base(base: &AchievedDeploymentBase) -> bool {
     valid_digests(&base.resource_digests)
         && valid_contracts(&base.schema_contracts, &base.resource_digests)
+        && valid_graph_roots(&base.graph_roots, &base.schema_contracts)
         && base
             .capture_cas
             .strip_prefix("sha256:")
@@ -444,7 +509,12 @@ fn valid_contract(contract: &omnigraph::db::SchemaContractDigest) -> bool {
             .schema_identity_domain
             .parse::<Ulid>()
             .is_ok_and(|id| id.to_string() == contract.schema_identity_domain)
-        && contract.schema_identity_version == 2
+        && schema_identity::FORMAT
+            .admit(
+                omnigraph_formats::Purpose("validate"),
+                contract.schema_identity_version,
+            )
+            .is_ok()
 }
 
 fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
@@ -500,7 +570,10 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_profile.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied policy bindings"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied policy bindings. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::EmbeddingProvider(_) => {
@@ -512,12 +585,18 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_provider.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied provider binding"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied provider binding. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::Unknown => unreachable!("address was validated"),
         }
     }
+    // One bundle per scope, never both kinds in one: the rule every reader
+    // selects a bundle by, so every reader rejects a ledger that breaks it.
+    crate::policy_binding::PolicyBindings::of(resources)?;
     let mut diagnostics = Vec::new();
     if !validate_state_graph_resource_digests(state, &mut diagnostics) {
         return Err(diagnostics.remove(0));
@@ -526,25 +605,36 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
 }
 
 pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
-    if state.version == 1 {
-        if state.ledger_id.is_some()
-            || state.next_sequence.is_some()
-            || state.outstanding.is_some()
-            || state.deployment_results.is_some()
-            || state.applied_revision.result_revision.is_some()
-            || state.applied_revision.schema_contracts.is_some()
-        {
-            return Err(refusal(
-                "invalid_state_version",
-                "v1 ledger carries v2 authority",
-            ));
-        }
-        return Ok(());
-    }
-    if state.version != 2 {
+    if state.version != ledger::STAMPED {
         return Err(refusal(
             "unsupported_state_version",
-            "only operational ledger v2 is supported; v1 must be explicitly migrated",
+            "unsupported cluster ledger version",
+        ));
+    }
+    if !state
+        .admission_stamp
+        .as_ref()
+        .is_some_and(crate::types::AdmissionStamp::is_valid)
+    {
+        return Err(refusal(
+            "invalid_state_version",
+            "missing or invalid ledger admission stamp",
+        ));
+    }
+    if state.state_revision == 0 {
+        return Err(refusal(
+            "invalid_state",
+            "state_revision must be positive. Restore the cluster ledger from a trusted copy.",
+        ));
+    }
+    if state
+        .observations
+        .values()
+        .any(|entry| entry.get("manifest_version").is_some())
+    {
+        return Err(refusal(
+            "invalid_state",
+            "expected graph_manifest_version in cluster observation",
         ));
     }
     let ledger_id = state
@@ -568,7 +658,16 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
     {
         return Err(refusal(
             "invalid_state",
-            "invalid v2 ledger identity or bounds",
+            "invalid deployment ledger identity or bounds",
+        ));
+    }
+    if !valid_graph_roots(
+        &state.applied_revision.graph_roots,
+        state.applied_revision.schema_contracts.as_ref().unwrap(),
+    ) {
+        return Err(refusal(
+            "invalid_state",
+            "applied graph roots do not match the exact graph inventory",
         ));
     }
     let next = state.next_sequence.unwrap();
@@ -666,11 +765,13 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
     }
     if let Some(pending) = &state.outstanding {
         let id = DeploymentId::parse(&pending.id)?;
+        deployment_authorization::FORMAT
+            .admit(gate::AUTHORIZE, pending.authorization.version)
+            .map_err(|error| refusal("invalid_state", error.to_string()))?;
         if id.ledger != ledger_id
             || id.sequence.checked_add(1) != Some(next)
             || seen.contains(&id.sequence)
             || pending.authorization.ledger_id != ledger_id
-            || pending.authorization.version != 2
             || pending.authorization.input_digest != pending.input_digest
             || !authorization::valid_digest(&pending.input_digest)
             || pending.graphs.len() > MAX_RESOURCES
@@ -681,6 +782,7 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
             || pending.authorization.base.result_revision
                 != state.applied_revision.result_revision.unwrap()
             || pending.authorization.base.resource_digests != state_resource_digests(state)
+            || pending.authorization.base.graph_roots != state.applied_revision.graph_roots
             || Some(&pending.authorization.base.schema_contracts)
                 != state.applied_revision.schema_contracts.as_ref()
             || !valid_digests(&pending.authorization.policy_digests)
@@ -706,16 +808,11 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
                             .applied_revision
                             .resources
                             .contains_key(&graph_address(graph)))
-                    || entry
-                        .create
-                        .as_ref()
-                        .is_some_and(|create| create.validate().is_err())
-                    || (entry.create.is_some()
-                        && (entry.intent.is_some() || entry.delete.is_some() || entry.observed_manifest_version != 0))
+                    || !valid_graph_creation(state, graph, entry)
                     || (entry.create.is_none() && entry.delete.is_none() && entry.observed_manifest_version == 0)
                     || entry.delete.as_ref().is_some_and(|delete| {
                         !valid_contract(&delete.contract)
-                            || delete.root.len() > 4096 || !delete.root.ends_with(&format!("/graphs/{graph}.omni"))
+                            || exact_root_name(graph, &delete.root).is_none_or(|name| state.applied_revision.graph_roots.get(graph).map(String::as_str) != Some(name))
                             || pending.authorization.base.schema_contracts.get(graph) != Some(&delete.contract)
                             || entry.intent.is_some()
                             || entry.settlement.is_some()

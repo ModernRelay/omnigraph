@@ -22,6 +22,7 @@ use lance::Dataset;
 use lance::dataset::TakeBuilder;
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_table::format::Fragment;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 use omnigraph_planner::SideId;
 
 use super::chunk::{Chunk, prefixed};
@@ -275,7 +276,6 @@ fn compact_owned(batch: &RecordBatch) -> Result<RecordBatch> {
 /// hydration call, so every output chunk retains at most the hard ceiling.
 pub struct HydrateByAddress {
     prefix: &'static str,
-    id_col: &'static str,
     dataset: Option<Dataset>,
     columns: Schema,
     hydrator: ChunkHydrator,
@@ -302,7 +302,6 @@ impl HydrateByAddress {
         fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, true));
         Ok(Self {
             prefix: side_name(side),
-            id_col: side_ctx.columns.id,
             dataset: side_ctx.dataset.clone(),
             columns: Schema::new(fields),
             hydrator: ChunkHydrator::new(
@@ -311,7 +310,7 @@ impl HydrateByAddress {
                     table: side_ctx.table.clone(),
                     role: side_ctx.role,
                 },
-                side_ctx.columns.id,
+                SYSTEM_COLUMNS_V3.id,
                 ctx.hydration_target_bytes,
                 scope,
                 recorder,
@@ -379,7 +378,7 @@ impl Operator for HydrateByAddress {
         let chunk = chunk.compact()?;
         let batch = chunk.batch;
         let rows = batch.num_rows();
-        let ids = super::chunk::strings(&batch, &prefixed(self.prefix, self.id_col))?;
+        let ids = super::chunk::strings(&batch, &prefixed(self.prefix, SYSTEM_COLUMNS_V3.id))?;
         let addresses =
             super::chunk::addresses(&batch, &prefixed(self.prefix, lance_core::ROW_ADDR))?;
         let present: Vec<u32> = (0..rows)
@@ -397,7 +396,7 @@ impl Operator for HydrateByAddress {
             UInt64Array::from_iter_values(present.iter().map(|row| addresses.value(*row as usize)));
         let keys = RecordBatch::try_new(
             Arc::new(Schema::new(vec![
-                Field::new(self.id_col, DataType::Utf8, false),
+                Field::new(SYSTEM_COLUMNS_V3.id, DataType::Utf8, false),
                 Field::new(lance_core::ROW_ADDR, DataType::UInt64, false),
             ])),
             vec![Arc::new(key_ids), Arc::new(key_addresses)],
@@ -430,7 +429,6 @@ impl Operator for HydrateByAddress {
     }
 }
 
-/// The hydrated rows in key order as one batch.
 fn take_in_order(chunk: &HydratedChunk) -> Result<RecordBatch> {
     if chunk.batches.len() == 1 {
         let indices: UInt32Array = chunk.order.iter().map(|(_, row)| *row as u32).collect();
@@ -450,16 +448,4 @@ fn take_in_order(chunk: &HydratedChunk) -> Result<RecordBatch> {
         .map(|(batch, row)| (offsets[*batch] + row) as u32)
         .collect();
     Ok(take_record_batch(&all, &indices)?)
-}
-
-/// The hydrated schema a side declares: its columns plus the address pair.
-pub fn hydrated_columns(schema: &Schema) -> Schema {
-    let mut fields: Vec<Field> = schema
-        .fields()
-        .iter()
-        .map(|field| field.as_ref().clone())
-        .collect();
-    fields.push(Field::new(lance_core::ROW_ID, DataType::UInt64, true));
-    fields.push(Field::new(lance_core::ROW_ADDR, DataType::UInt64, true));
-    Schema::new(fields)
 }

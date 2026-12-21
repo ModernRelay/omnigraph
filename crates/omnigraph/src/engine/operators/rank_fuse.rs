@@ -1,7 +1,7 @@
 //! `RankFuseExec` drains and ranks both arms by score, fused identity, and
 //! downstream row keys. `fuse_arms` sums reciprocal ranks per entity and
 //! emits every arm row with that sum in the fused score column; the `Sort`
-//! above orders and cuts (RFC 0047 §Total order).
+//! above orders and cuts (ADR 0047 §Total order).
 
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use std::fmt;
@@ -147,6 +147,8 @@ fn ranked(
 }
 
 impl ExecutionPlan for RankFuseExec {
+    no_physical_expressions!();
+
     fn name(&self) -> &str {
         "RankFuseExec"
     }

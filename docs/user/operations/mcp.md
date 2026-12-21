@@ -38,10 +38,10 @@ later unauthenticated request.
 ### Upgrade tool schemas
 
 After upgrading the server, reconnect clients and refresh cached tool schemas
-with `tools/list`. The `access` tool now returns `actor_id` instead of `actor`;
-clients with fixed response types must update those types before reconnecting.
-Its output matches the [HTTP access report](policy.md#learn-your-access).
-`queries` now lists stored mutations too, marked `mutation: true`, and
+with `tools/list`. The `schema` tool returns `schema_source`, `system_columns` and
+`catalogue_source`. Since 0.14 `access` returns `actor_id` in place of `actor`, matching the
+[HTTP access report](policy.md#learn-your-access). Update fixed response types before reconnecting.
+Since 0.15 `queries` lists stored mutations too, marked `mutation: true`, and
 `mutate` no longer requires `query`.
 
 MCP does not use the `Omnigraph-Http-Api` header, so an old MCP client is not
@@ -60,8 +60,8 @@ WWW-Authenticate: Bearer resource_metadata="https://graphs.example.com/.well-kno
 
 When a bearer credential was presented and refused (bad signature, expired,
 wrong audience or organization), the challenge also carries
-`error="invalid_token"`, which tells a client to refresh or sign in again.
-Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
+`error="invalid_token"`, which tells a client to refresh or sign in again. A request with no `Authorization` header, several, another
+scheme or an empty `Bearer` counts as having no credential, so its challenge does not carry that error. Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
 
 Two refusals of a valid token carry no challenge, because signing in again
 issues a token for the same person and cannot help:
@@ -176,6 +176,7 @@ including JSON-RPC tool errors, never expose a reflected resource credential.
 | Flag | Environment | Default | Effect |
 |---|---|---|---|
 | `--mcp-allowed-host <host[:port]>`, repeatable | `OMNIGRAPH_MCP_ALLOWED_HOSTS=a,b` | none | Adds allowed `Host` values |
+| `--mcp-setup-url <url>` | `OMNIGRAPH_MCP_SETUP_URL` | none | An `https` page (no userinfo, query or fragment; sent percent-encoded) returned as `setup` only with a successful, empty `graphs` list or `omnigraph://graphs` read, never with a refusal; the instructions tell the client to offer it. It is public operator guidance, not graph data. HTTP discovery is unchanged |
 
 Settings are read once at boot. `/mcp` lists every tool below, and each call
 runs under the same policy action as its HTTP route, so a caller can do over
@@ -184,8 +185,8 @@ may do, narrow the policy for the agent's credential.
 
 The removed `--mcp-allow-adhoc` and `--mcp-allow-writes` flags make
 `omnigraph-server` refuse to start; leftover `OMNIGRAPH_MCP_ALLOW_*` variables
-are ignored, so such a deployment lists every tool. A token with no applied
-policy still only reads: `query` answers, and a write tool returns 403.
+are ignored, so such a deployment lists every tool. Without an applied policy,
+reads and writes are denied by default. `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1` permits static-token reads.
 
 ## Tools
 
@@ -210,13 +211,9 @@ policy still only reads: `query` answers, and a write tool returns 403.
 | `changes_poll` | `graph`, optional `branch`, `cursor`, `start`, `kind`, `type`, `op`, `page_token`, `limit` | `GET /graphs/{graph_id}/changes` | `read` |
 | `blobs_stat` | `graph`, `entity`, `type`, `id`, `property`, optional `branch`, `snapshot` | `HEAD /graphs/{graph_id}/blob` | `read` |
 
-`graph_list` is a server-scoped action, and a server without an applied cluster
-policy denies every server-scoped action. So with a static or other non-identity
-token, `graphs` returns 403 until the cluster policy permits `graph_list`; the
-other tools still work with a graph id the user supplies.
-
-The server's `initialize` instructions tell a model to call `graphs`, then
-`schema`, then `query` with a stored read's `name` or its own GQ source.
+Without a cluster policy granting the server-scoped `graph_list` action, a non-identity token gets 403 from `graphs`.
+The user can still supply a graph id for other tools. The `initialize` instructions guide the model from
+`graphs` to `schema`, then to `query` with a stored read's `name` or its own GQ source.
 
 - `queries` lists every stored query with its typed parameters (`name`,
   `kind`, `nullable`, plus `item_kind` for lists and `vector_dim` for
@@ -241,7 +238,7 @@ The server's `initialize` instructions tell a model to call `graphs`, then
   `explain load csv …` requires `change` on its target branch before probing
   source metadata; it reads no payload byte and publishes nothing. It accepts
   `branch`, while refusing `snapshot`, `name` and `params`.
-  The tool refuses `insert`, `update`, `delete` and branch writes with the route's 400.
+  The tool refuses mutations and branch writes with HTTP 400.
 
 ### Write tools
 
@@ -249,7 +246,7 @@ The server's `initialize` instructions tell a model to call `graphs`, then
 |---|---|---|---|
 | `mutate` | `graph`, `query`, optional `name`, `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/mutate`, or `/mutate/if-graph-commit` with `if_graph_commit` | `change`; a branch statement takes its branch action |
 | `mutate`, stored | `graph`, `name`, optional `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/queries/{query_name}`, or `/queries/{query_name}/if-graph-commit` with `if_graph_commit` | `invoke_query`, then `change` |
-| `load` | `graph`, `mode`, `data`, optional `branch`, `from` | `POST /graphs/{graph_id}/load` | `change`, plus `branch_create` when `from` creates the branch |
+| `load` | `graph`, `mode`, `data`, optional `branch`, `from`, [`check`](../mutations/load-check-and-report.md#check-a-load-without-writing) | `POST /graphs/{graph_id}/load` handler | `change`, plus `branch_create` when `from` would create the branch |
 | `blobs_clear` | `graph`, `entity`, `type`, `id`, `property`, optional `branch`, `if_match` | `DELETE /graphs/{graph_id}/blob` | `change` |
 | `branches_create` | `graph`, `name`, optional `from`, `from_commit` | `POST /graphs/{graph_id}/branches` | `branch_create` |
 | `branches_delete` | `graph`, `name` | `DELETE /graphs/{graph_id}/branches/{branch_name}` | `branch_delete` |
@@ -284,7 +281,8 @@ Write tools follow one contract:
   below the MCP TypeScript SDK's default 60 second request timeout; a client with
   a shorter timeout loses the answer.
 - **Size.** The whole call, including `load` data, fits in the 64 KiB request.
-  Use `POST /load/ndjson` for larger loads.
+  For larger batches, use `POST /load/ndjson` to write or
+  `POST /load/ndjson/check` to validate.
 
 Schema changes and cluster deployments are not MCP tools; operators run them with
 `omnigraph cluster plan` and `apply`. Byte streams are not tools either: Blob
@@ -326,7 +324,9 @@ unknown or hidden graph, 503 for a graph that is not available. The MCP layer's
 own refusals use the same body: `unauthorized` without a verified credential,
 `too_many_requests` beyond the concurrent limit, and `cancelled`,
 `deadline_exceeded` or `result_too_large`, which only MCP sends and which carry
-no `status`. A write that may have happened, one whose call was cancelled or
+no `status`. A read over the [read budget](#limits) sends nothing: its
+`result_too_large` names the budget, and filters, a lower `limit` or fewer
+returned properties narrow it. A write that may have happened, one whose call was cancelled or
 passed its wait included, answers `outcome_unknown` with `effects: unknown`.
 
 ## Limits
@@ -334,7 +334,8 @@ passed its wait included, answers `outcome_unknown` with `effects: unknown`.
 | Limit | Value |
 |---|---|
 | Request body | 64 KiB |
-| Complete tool result, including the text copy | 1 MiB |
+| Successful read, tool or graph resource, including the text copy | 96 KiB, the fixed read budget. A tool result carries its data twice, so its text copy stays under 49,152 characters, below the 50,000 after which [Claude Code moves a result to a file](https://code.claude.com/docs/en/mcp#mcp-output-limits-and-warnings); a resource carries one copy. No token count is promised |
+| Any other result: a write's result or a refusal | 1 MiB |
 | Wait for one read | 30 seconds |
 | Wait for one write | 30 seconds; the write continues past it |
 | Concurrent tool executions | 16 |
