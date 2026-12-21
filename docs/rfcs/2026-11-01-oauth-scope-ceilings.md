@@ -45,13 +45,13 @@ policy decision and reported by `GET /graphs/{graph_id}/access`, but it never
 reaches Cedar and never narrows anything.
 
 So every client a person connects acts with that person's full applied
-permissions. The MCP surface (RFC 0003) makes this concrete: `/mcp`
+permissions. The MCP surface (ADR 0003) makes this concrete: `/mcp`
 authenticates through the same bearer path, every tool is listed, and each
 tool runs under the policy action of the HTTP route it projects; the
 `--mcp-allow-writes` and `--mcp-allow-adhoc` settings that once hid tools
 were removed on 2026-10-29. A person who connects an agent to read a graph
 also lets it change, merge, publish and drop commits wherever that person
-can, and no server setting keeps the agent narrower. RFC 0003 names the
+can, and no server setting keeps the agent narrower. ADR 0003 names the
 intended remedy: "An operator
 who wants an agent narrower than a person grants the agent's credential
 less." Today there is no way to grant a credential less than its actor.
@@ -423,7 +423,7 @@ WWW-Authenticate: Bearer error="insufficient_scope", scope="omnigraph:graph.writ
 as RFC 6750 §3.1 specifies for this error. The `challenge` middleware sets
 `WWW-Authenticate` only on a 401 and stays that way; the `insufficient_scope`
 error carries its own header, built from the same protected-resource metadata
-URL the 401 challenge names. RFC 0003 currently says a 403 carries no
+URL the 401 challenge names. ADR 0003 currently says a 403 carries no
 challenge; this RFC amends that for `insufficient_scope` only. `forbidden`
 and `not_admitted` keep no challenge, so a client still cannot be driven to
 re-authenticate for a permission its user lacks.
@@ -532,7 +532,7 @@ the cluster crate, which is the only other place it lives.
 second step described above, and `AppliedPolicies::check_cluster` and
 `check_graph` apply the ceiling that `IdentityAuthorization` carries. Those
 are the only two places; no handler, MCP tool, resource or route checks a
-scope on its own. This preserves RFC 0003's invariant that the MCP layer adds
+scope on its own. This preserves ADR 0003's invariant that the MCP layer adds
 no authorization path. The branch test for `graph.write.unprotected` is one
 predicate on `PolicyEngine`, the condition its Cedar `unprotected` rules
 already evaluate: given a `PolicyRequest`, the slot the action is judged by
@@ -620,7 +620,7 @@ touched.
 - **A configurable scope-to-action mapping.** Rejected for the same reason:
   the vocabulary is part of the server's contract, like the action names.
 - **Filter in the MCP layer only** (hide write tools from scoped clients).
-  Misses HTTP, and makes MCP "a second authorization system", which RFC 0003
+  Misses HTTP, and makes MCP "a second authorization system", which ADR 0003
   rules out. Tool visibility can follow the ceiling later as a convenience; it
   is never the check.
 - **Per-tool or per-route allow lists.** Unstable as tools change; policy
@@ -735,7 +735,7 @@ touched.
 - [Identity credentials and applied policy authorization](../adr/2026-09-09-identity-credentials-and-applied-policy.md):
   this RFC adds the optional ceiling that RFC called useful and left out;
   admission, actor identity and the refusal of `act` are unchanged.
-- [MCP server surface](0003-mcp-server-surface.md): the check sits in the
+- [MCP server surface](../adr/0003-mcp-server-surface.md): the check sits in the
   one shared `authorize`, and since every tool is listed and runs under its
   HTTP action the ceiling reaches MCP without a second path; the 403
   challenge rule is amended for `insufficient_scope` only.
@@ -744,7 +744,7 @@ touched.
   describes `/access` (its field list predates `actor_id` and `client_id`)
   and observes that "an OIDC server can scope a token per client". This RFC
   is the server side of that observation.
-- RFC 0055 still refers to the RFC 0053 action ceiling, which no longer
+- ADR 0055 still refers to the ADR 0053 action ceiling, which no longer
   exists; it is unrelated to this one and is not corrected here.
 - #978 (delegated, branch-scoped credentials; `graph.write.unprotected`
   gives OAuth clients the protected-branch half of that ask without a
