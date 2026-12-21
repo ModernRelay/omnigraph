@@ -640,3 +640,30 @@ fn require_converted_finite(out: &ArrayRef, from: ScalarType, to: ScalarType) ->
         Err(not_converted(from, to))
     }
 }
+
+// Strict loads reject null elements, but a stored Arrow list can contain them.
+#[test]
+fn size_counts_null_elements_in_stored_lists() {
+    use arrow_array::{ListArray, types::Int32Type};
+    use omnigraph_compiler::types::PropType;
+
+    let lists = ListArray::from_iter_primitive::<Int32Type, _, _>([
+        Some(vec![Some(1), None]),
+        Some(vec![]),
+        None,
+    ]);
+    let sizes = call(
+        ScalarFunc::Size,
+        &[Arc::new(lists)],
+        &[&ExprType::from_prop(&PropType::list_of(
+            ScalarType::I32,
+            true,
+        ))],
+        &ExprType::from_prop(&PropType::scalar(ScalarType::I64, true)),
+    )
+    .unwrap();
+    assert_eq!(
+        sizes.as_any().downcast_ref::<Int64Array>().unwrap(),
+        &Int64Array::from(vec![Some(2), Some(0), None])
+    );
+}
