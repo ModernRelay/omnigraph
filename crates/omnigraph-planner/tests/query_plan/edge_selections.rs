@@ -528,7 +528,7 @@ fn estimate_records_carry_the_rule_its_inputs_and_the_kind() {
         },
     );
     let op = ir(
-        vec![scan("a"), expand("a", "b", vec![])],
+        vec![scan("a"), expand("a", "b")],
         vec![prop("b", "slug")],
         vec![],
     );

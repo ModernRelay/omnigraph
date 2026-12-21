@@ -93,7 +93,7 @@ query pushed_mutation() {
 
 --- query
 query negated_column_comparison() {
-    match { $p: Person  not { $p.age < $p.score } }
+    match { $p: Person, not coalesce($p.age < $p.score, false) }
     return { $p.slug }
 }
 
