@@ -253,6 +253,11 @@ jobs:
           python3 scripts/check-change-classes.py --self-test
           python3 scripts/check-change-classes.py
 
+      - name: Check the compiler error matcher and the failed-test annotations
+        run: |
+          python3 scripts/check-rustc-error-matcher.py
+          python3 scripts/report-test-failures.py --self-test
+
   cargo_deny:
     name: Dependency Guard (cargo deny)
     # `deny.toml` is the allowlist for dependency sources, licenses, advisories
@@ -717,6 +722,7 @@ jobs:
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
       - name: Run workspace and failpoint tests once
+        id: workspace_tests
         run: |
           set -euo pipefail
           # A pull request and a merge-queue entry are gates: stop at the
@@ -774,6 +780,13 @@ jobs:
             owners+=(--passed "$test_name")
           done
           python3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml "${owners[@]}"
+
+      # When the test step fails, each failed test of nextest's report becomes
+      # an error annotation on the job, named on the run page and in the
+      # checks API. The doctest call above is outside that report.
+      - name: Name the failed tests on the job
+        if: failure() && steps.workspace_tests.outcome == 'failure'
+        run: python3 scripts/report-test-failures.py target/nextest/ci/junit.xml
 
       # Reuse the workspace test binaries for the HTTP comparison. The Lean
       # toolchain stays out of Cargo builds and the Rust cache.
