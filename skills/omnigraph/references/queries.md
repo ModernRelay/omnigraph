@@ -486,7 +486,9 @@ counts against `query_memory_bytes`. `return distinct { … }` keeps one row per
 before `order`/`limit` (with aggregates: `T56`). A comparison in `return`
 needs an alias (`T43`): `$p.age > 30 as $adult`, or over aggregates
 `count($f) > 0 as $any`. Beside aggregates, an item that reads no aggregate
-(`$p.age > 30 as $adult` included) is a group key.
+(`$p.age > 30 as $adult` included) is a group key. If `T9` names an
+ungrouped property beside an aggregate, return that property as a key or
+aggregate it. Returning the node alone does not group by its properties.
 Return-clause integer `sum` accumulates exactly in 128 bits and rounds the total
 once to `F64`; integer `avg` divides that exact total once. A float `sum` is the
 exact sum rounded once to `F64`, and float `avg` that sum divided once by the

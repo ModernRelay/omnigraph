@@ -215,13 +215,13 @@ counts rows, `count(distinct $p)` distinct nodes (or edges) and `count(distinct 
 distinct non-null values, so a node reached by several paths counts once.
 `sum`, `avg`, `min` and `max` require a property (`T8`) and refuse `distinct` (`T57`).
 
-A comparison or Boolean expression requires an alias (`T43`), such as `$p.age > 30 as $adult`;
-its result is `Bool`, or `Bool?` with a nullable operand, and `is null` is always `Bool`. In an aggregated return an item over
-aggregates, literals, `now()` and parameters is evaluated per group after
-aggregation: `count($p) > 0 as $any` is `Bool?` because `count` is `I64?`. An
-item that reads no aggregate, a property or a Boolean such as
-`$p.age > 30 as $adult`, is a group key; one that combines an aggregate with a
-column no return item groups by is refused (`T9`).
+A comparison or Boolean expression needs an alias (`T43`), as in `$p.age > 30 as $adult`.
+It returns `Bool` or, with a nullable operand, `Bool?`. An `is null` test always returns `Bool`.
+Expressions over aggregates, literals, `now()` and parameters run once per group.
+For example, `count($p) > 0 as $any` is `Bool?` because `count` is `I64?`.
+Each item without an aggregate, including `$p.age > 30 as $adult`, is a group key.
+In `$p.age + count($f) as $total`, return `$p.age` separately as a key or aggregate it
+(`T9`). Returning `$p` alone groups by the node and leaves its properties unavailable.
 
 `return distinct { $p.name }` keeps one row per complete projected tuple.
 Repeated traversal matches and equal values on different entities collapse;

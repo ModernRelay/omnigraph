@@ -584,42 +584,55 @@ impl IRExpr {
     /// The columns of the current row the expression reads, in first-read
     /// order: a reference or value column, or the column a property reads.
     pub fn columns(&self, out: &mut Vec<String>) {
-        let mut add = |name: &String| {
+        for (name, _) in self.column_reads() {
             if !out.contains(name) {
                 out.push(name.clone());
-            }
-        };
-        let mut pending = vec![self];
-        while let Some(expr) = pending.pop() {
-            match expr {
-                Self::Variable(name, _) | Self::AliasRef(name, _) => add(name),
-                Self::PropAccess { variable, .. } => add(variable),
-                Self::Nearest {
-                    variable, query, ..
-                } => {
-                    add(variable);
-                    pending.push(query);
-                }
-                Self::Param(_, _) | Self::Literal(_, _) => {}
-                Self::Aggregate { arg, fraction, .. } => {
-                    pending.extend(fraction.as_deref());
-                    pending.push(arg);
-                }
-                Self::Not(arg, _)
-                | Self::IsNull { expr: arg, .. }
-                | Self::Neg { expr: arg, .. }
-                | Self::Cast { expr: arg, .. } => pending.push(arg),
-                Self::Binary { left, right, .. } => pending.extend([right.as_ref(), left.as_ref()]),
-                Self::Call { args, .. } => pending.extend(args.iter().rev()),
             }
         }
     }
 
+    /// Keep each read's property until the caller decides whether two reads
+    /// of the same binding are interchangeable.
+    pub(crate) fn column_reads(&self) -> impl Iterator<Item = (&String, Option<&str>)> {
+        let mut pending = vec![self];
+        std::iter::from_fn(move || {
+            while let Some(expr) = pending.pop() {
+                match expr {
+                    Self::Variable(name, _) | Self::AliasRef(name, _) => return Some((name, None)),
+                    Self::PropAccess {
+                        variable, property, ..
+                    } => return Some((variable, Some(property.as_str()))),
+                    Self::Nearest {
+                        variable,
+                        property,
+                        query,
+                        ..
+                    } => {
+                        pending.push(query);
+                        return Some((variable, Some(property.as_str())));
+                    }
+                    Self::Param(_, _) | Self::Literal(_, _) => {}
+                    Self::Aggregate { arg, fraction, .. } => {
+                        pending.extend(fraction.as_deref());
+                        pending.push(arg);
+                    }
+                    Self::Not(arg, _)
+                    | Self::IsNull { expr: arg, .. }
+                    | Self::Neg { expr: arg, .. }
+                    | Self::Cast { expr: arg, .. } => pending.push(arg),
+                    Self::Binary { left, right, .. } => {
+                        pending.extend([right.as_ref(), left.as_ref()])
+                    }
+                    Self::Call { args, .. } => pending.extend(args.iter().rev()),
+                }
+            }
+            None
+        })
+    }
+
     /// Whether the expression reads no column of the row.
     pub fn columns_empty(&self) -> bool {
-        let mut cols = Vec::new();
-        self.columns(&mut cols);
-        cols.is_empty()
+        self.column_reads().next().is_none()
     }
 
     /// Whether the expression is a bare read of the current row: a column or
