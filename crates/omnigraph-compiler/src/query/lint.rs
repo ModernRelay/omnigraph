@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::Serialize;
 
 use crate::catalog::Catalog;
-use crate::ir::core::{CoreDecl, MutationTarget, Sink};
+use crate::ir::core::{CoreDecl, MutationTarget, Sink, Term};
+use crate::query::check::check_query_decl;
 use crate::query::codes::Q004;
-use crate::query::descriptor::{QueryOperationDescriptor, describe_query_operation};
+use crate::query::descriptor::{QueryOperationDescriptor, describe_core_operation};
 use crate::query::diagnostic::{Applicability, QueryDiagnostic, QueryDiagnosticKind, Suggestion};
 use crate::query::file::QueryDecl;
 use crate::query::parser::parse_query_diagnostic;
@@ -13,6 +14,7 @@ use crate::query::parser::parse_query_diagnostic;
 const L201_CODE: &str = "L201";
 const L219_CODE: &str = "L219";
 const L220_CODE: &str = "L220";
+const L221_CODE: &str = "L221";
 const HARDCODED_MUTATION_WARNING: &str =
     "mutation declares no params; hardcoded mutations are easy to miss";
 
@@ -151,14 +153,19 @@ pub fn lint_query_file(
         Ok(queries) => {
             let queries_processed = queries.len();
             let mut results = Vec::with_capacity(queries_processed);
+            let mut findings = Vec::new();
             let mut coverage = BTreeMap::<String, UpdateCoverage>::new();
 
             for query in &queries {
                 let kind = query_kind(query);
                 let warnings = per_query_warnings(query);
-                match describe_query_operation(catalog, query) {
+                match check_query_decl(catalog, query).and_then(|core| {
+                    let operation = describe_core_operation(catalog, &core)?;
+                    collect_update_coverage(&core, &mut coverage);
+                    findings.extend(lint_null_order(&core));
+                    Ok(operation)
+                }) {
                     Ok(operation) => {
-                        collect_update_coverage(catalog, query, &mut coverage);
                         results.push(QueryLintQueryResult {
                             name: query.name.clone(),
                             kind,
@@ -186,7 +193,7 @@ pub fn lint_query_file(
                 }
             }
 
-            let mut findings = lint_update_coverage(catalog, &coverage);
+            findings.extend(lint_update_coverage(catalog, &coverage));
             findings.extend(lint_canonical_forms(query_source));
             findings.extend(lint_declarations(query_source));
             findings.sort_by(findings_cmp);
@@ -295,12 +302,38 @@ fn per_query_warnings(query: &QueryDecl) -> Vec<String> {
     vec![HARDCODED_MUTATION_WARNING.to_string()]
 }
 
-fn collect_update_coverage(
-    catalog: &Catalog,
-    query: &QueryDecl,
-    coverage: &mut BTreeMap<String, UpdateCoverage>,
-) {
-    let Ok(CoreDecl::Write(write)) = crate::query::check::check_query_decl(catalog, query) else {
+/// Inspect checked keys after equivalent null tests have been folded into
+/// explicit placement. A nested cut can change the outer result too.
+fn lint_null_order(core: &CoreDecl) -> Option<QueryLintFinding> {
+    let implicit = |term: &Term| {
+        term.any_node(|node| match node {
+            Term::Order { keys, .. } => keys
+                .iter()
+                .any(|key| key.nulls_first.is_none() && key.expr.ty().nullable()),
+            _ => false,
+        })
+    };
+    let found = match core {
+        CoreDecl::Read(read) => implicit(&read.term),
+        CoreDecl::Write(write) => write.groups.iter().any(|group| implicit(&group.input)),
+    };
+    found.then(|| QueryLintFinding {
+        severity: QueryLintSeverity::Info,
+        code: L221_CODE.into(),
+        message: format!(
+            "`{}` orders a nullable key without explicit null placement. GQ 3 puts nulls last ascending and first descending. To keep GQ 2 order, use `nulls first` ascending or `nulls last` descending.",
+            core.name()
+        ),
+        query_names: vec![core.name().to_string()],
+        fix: None,
+        suggestion: None,
+        type_name: None,
+        property: None,
+    })
+}
+
+fn collect_update_coverage(core: &CoreDecl, coverage: &mut BTreeMap<String, UpdateCoverage>) {
+    let CoreDecl::Write(write) = core else {
         return;
     };
     for sink in write.groups.iter().flat_map(|group| &group.sinks) {
@@ -311,7 +344,7 @@ fn collect_update_coverage(
         } = sink
         {
             let entry = coverage.entry(type_name.clone()).or_default();
-            entry.query_names.insert(query.name.clone());
+            entry.query_names.insert(core.name().to_string());
             for (property, _) in assignments {
                 entry.assigned_properties.insert(property.clone());
             }

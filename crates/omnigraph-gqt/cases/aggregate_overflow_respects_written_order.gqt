@@ -1,0 +1,81 @@
+# issue: none
+# notes: read:10 applies to a reduction's own overflow even when each
+# notes: argument is finite. Only an earlier test can guard it.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Company {
+    slug: String @key
+}
+node Person {
+    handle: String @key
+    score: F64
+    delta: F64
+}
+edge WorksAt: Person -> Company
+
+--- seed
+{"type":"Company","data":{"slug":"acme"}}
+{"type":"Company","data":{"slug":"bolt"}}
+{"type":"Person","data":{"handle":"a","score":1.5e308,"delta":-1.7e308}}
+{"type":"Person","data":{"handle":"b","score":1.5e308,"delta":1.7e308}}
+{"edge":"WorksAt","from":"a","to":"acme"}
+{"edge":"WorksAt","from":"b","to":"acme"}
+
+--- query
+query before_filter() {
+    match { $c: Company, let $s = sum($p.score) { $p: Person, $p worksAt $c }, $c.slug = "bolt" }
+    return { $c.slug, $s }
+}
+--- expect error: E3
+
+--- query
+query in_filter() {
+    match { $c: Company, stddev($p.delta) { $p: Person, $p worksAt $c } > 0, $c.slug = "bolt" }
+    return { $c.slug }
+}
+--- expect error: E3
+
+--- query
+query after_filter() {
+    match {
+        $c: Company, $c.slug = "bolt",
+        let $s = sum($p.score) { $p: Person, $p worksAt $c },
+        let $sd = stddev($p.delta) { $p: Person, $p worksAt $c }
+    }
+    return { $c.slug, $s, $sd }
+}
+--- expect unordered
+{"c.slug":"bolt"}
+--- expect shape
+c.slug: String
+s: F64?
+sd: F64?
+
+--- query
+query guarded() {
+    match { $c: Company, $c.slug = "acme" or sum($p.score) { $p: Person, $p worksAt $c } > 0 }
+    return { $c.slug }
+}
+--- expect unordered
+{"c.slug":"acme"}
+--- expect shape
+c.slug: String
+
+--- query
+query correlated() {
+    match {
+        $c: Company,
+        from { match { $p: Person, $p worksAt $c } return { sum($p.score) as $s } },
+        $c.slug = "bolt"
+    }
+    return { $c.slug, $s }
+}
+--- expect error: E3

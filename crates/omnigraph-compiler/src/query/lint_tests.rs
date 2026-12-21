@@ -919,3 +919,38 @@ fn l219_warns_only_for_a_row_added_after_b() {
         |name| name == "history"
     ));
 }
+
+#[test]
+fn l221_reports_only_implicit_null_placement_on_nullable_keys() {
+    let catalog = catalog("node Doc { slug: String @key\n n: I64? }");
+    for (order, expected) in [
+        ("$d.n", true),
+        ("$d.n desc, $d.slug", true),
+        ("$d.n nulls last", false),
+        ("$d.n desc nulls first", false),
+        ("$d.n is null desc, $d.n", false),
+        ("$d.slug", false),
+    ] {
+        let source = format!(
+            "query q() {{ match {{ $d: Doc }} return {{ $d.slug }} order {{ {order} }} limit 1 }}"
+        );
+        let output = lint_query_file(
+            &catalog,
+            &source,
+            "queries.gq",
+            QueryLintSchemaSource::file("schema.pg"),
+        );
+        assert_eq!(output.errors, 0, "{output:?}");
+        let findings: Vec<_> = output
+            .findings
+            .iter()
+            .filter(|f| f.code == "L221")
+            .collect();
+        assert_eq!(findings.len(), usize::from(expected), "{order}: {output:?}");
+        for finding in findings {
+            assert_eq!(finding.severity, QueryLintSeverity::Info);
+            assert_eq!(finding.query_names, ["q"]);
+            assert!(finding.fix.is_none() && finding.suggestion.is_none());
+        }
+    }
+}

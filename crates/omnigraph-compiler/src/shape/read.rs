@@ -582,6 +582,13 @@ struct Ranking {
 }
 
 impl Ranking {
+    /// Only a nearest window over its own binding can use a ranked scan.
+    /// A derived read supplies rows whose identities and payloads must survive.
+    fn scans_target(&self, facts: &Facts) -> bool {
+        matches!(self.key, IRExpr::Nearest { .. })
+            && facts.bindings.iter().any(|b| b.variable == self.column)
+    }
+
     /// The names the ranking binds for the elements after it: the ranked
     /// node column and the score's name.
     fn bound_names(&self) -> [String; 2] {
@@ -594,8 +601,7 @@ struct Split<'t> {
     /// The pattern the ranking ranks (the whole body when it draws none).
     population: &'t Term,
     ranking: Option<Ranking>,
-    /// The ranking's own node (`ApproxTopK`, a `bm25` `Score`); `None` for a
-    /// fusion, whose population is the type.
+    /// The ranking node, including the arms of a fusion.
     node: Option<&'t Term>,
     /// The elements and tests after the ranking, over an empty leaf.
     after: Option<Term>,
@@ -1006,10 +1012,11 @@ impl Facts {
             types,
             needs_ties: _,
             outer_names: _,
-            lets: _,
+            lets,
             checks,
             barriers,
         } = other;
+        self.lets.extend(lets);
         self.nullable_outer.extend(nullable_outer);
         if !optionals.is_empty() || !unions.is_empty() || !optional_names.is_empty() {
             return Err(ShapeError::Internal(
@@ -1737,20 +1744,25 @@ impl<'a> Shaper<'a> {
             needs_ties: !order_keys.is_empty() || limit.is_some() || limit_param.is_some(),
             ..Facts::default()
         };
-        // A population with its own aggregate, `distinct`, `order` or
-        // `limit` is a read of its own, drawn as one: its rows are the read's
-        // rows, which the ranking ranks as a step over them.
-        let drawn = ranked_node
-            .filter(|_| ranking.is_some())
-            .map(ranked_input)
-            .and_then(read_parts)
-            .filter(|(input, ..)| groups_or_cuts(input));
-        match drawn {
-            _ if fused => {}
-            Some((input, items, bindings)) => {
-                self.inline_read(input, items, bindings, &mut facts)?
+        // Resolve the projected columns and place their producers from the
+        // same facts. Shaping the population twice mints different bindings
+        // for the values used by the ranking and its consumers.
+        if !fused {
+            // A standalone nearest population is the whole pattern. Even
+            // its optional steps can stay in scope: no later element can
+            // be placed ahead of them. Keep the scan for reference exports.
+            if after.is_none()
+                && ranking
+                    .as_ref()
+                    .is_some_and(|r| matches!(r.key, IRExpr::Nearest { .. }))
+                && let Some((input, items, bindings)) = read_parts(body)
+                && !groups_or_cuts(input)
+                && items.iter().all(|(_, expr)| is_reference(expr))
+            {
+                facts = self.project_pattern(input, items, bindings, facts.needs_ties)?;
+            } else {
+                self.facts(body, &mut facts)?;
             }
-            None => self.facts(body, &mut facts)?,
         }
         let mut after_facts = Facts {
             outer_names: facts.names().into_iter().collect(),
@@ -1868,9 +1880,7 @@ impl<'a> Shaper<'a> {
         // `Rank` step, which records it.
         let windowed = ranking.as_ref().is_some_and(|ranking| {
             after.is_some()
-                || drawn.is_some()
-                || ranking.fused
-                || ranking.exact.is_some()
+                || !ranking.scans_target(&facts)
                 || ranking.recall.is_some()
                 || limit_param.is_some()
                 || !self.ranked_scan_runs(ranking, order_keys, limit, grouped)
@@ -1985,7 +1995,7 @@ impl<'a> Shaper<'a> {
                     pipeline.push(self.fuse_step(fuse)?);
                     bound.insert(ranking.column.clone());
                 }
-                _ => self.ranking_steps(ranked_node, body, ranking, &mut pipeline, &mut bound)?,
+                _ => self.ranking_steps(&facts, ranking, &mut pipeline, &mut bound)?,
             }
             // The later elements and tests read the score by its name.
             let mut score = HashMap::new();
@@ -2240,7 +2250,7 @@ impl<'a> Shaper<'a> {
                 k,
                 recall,
             } => Ok((
-                self.population(input)?,
+                input,
                 Some(Ranking {
                     key: IRExpr::Nearest {
                         variable: column.clone(),
@@ -2270,7 +2280,7 @@ impl<'a> Shaper<'a> {
                 input,
                 out,
             } => Ok((
-                self.population(input)?,
+                input,
                 Some(Ranking {
                     key: IRExpr::PropAccess {
                         variable: column.clone(),
@@ -2306,7 +2316,7 @@ impl<'a> Shaper<'a> {
                 query: ScoreQuery::Vector(query),
                 out,
             } => Ok((
-                self.population(input)?,
+                input,
                 Some(Ranking {
                     key: IRExpr::PropAccess {
                         variable: column.clone(),
@@ -2352,47 +2362,22 @@ impl<'a> Shaper<'a> {
         }
     }
 
-    /// The steps of one ranking drawn as a pattern step: its population
-    /// (`population`, the pattern under its node `node`) placed as its
-    /// inline read states it, the ranked binding scanned first under a
-    /// `nearest` and the names it binds without returning renamed apart,
-    /// then its `Rank` step (a `nearest` window) or `Score` step (an exact
-    /// score). A ranking standing alone and a fusion arm take the same
-    /// steps.
+    /// Place the population, then score its rows or cut a nearest window.
     fn ranking_steps(
         &self,
-        node: Option<&Term>,
-        population: &Term,
+        facts: &Facts,
         ranking: &Ranking,
         pipeline: &mut Vec<PatternStep>,
         bound: &mut HashSet<String>,
     ) -> Result<(), ShapeError> {
-        let mut facts = Facts::default();
-        match node.map(ranked_input).and_then(read_parts) {
-            Some((input, items, bindings)) => {
-                self.inline_read(input, items, bindings, &mut facts)?
-            }
-            None => self.facts(population, &mut facts)?,
-        }
-        let lets = std::mem::take(&mut facts.lets);
-        facts.resolve(&lets);
-        // A `nearest` window searches its binding's scan where the
-        // population binds the ranked node as a binding of its own. A
-        // population drawn as a read of its own (one holding an `optional`
-        // or a `union`) yields the node as a column of its rows: the window
-        // ranks those rows by their exact distance, whatever the shape.
-        let over_rows = match (&ranking.exact, &ranking.key) {
-            (None, IRExpr::Nearest { .. }) => {
-                !facts.bindings.iter().any(|b| b.variable == ranking.column)
-            }
-            _ => false,
+        let scan = ranking.scans_target(facts);
+        let ranked = if scan {
+            std::slice::from_ref(&ranking.column)
+        } else {
+            &[]
         };
-        let ranked: Vec<String> = match ranking.exact {
-            None if !over_rows => vec![ranking.column.clone()],
-            _ => Vec::new(),
-        };
-        self.place(&facts, &ranked, pipeline, bound, &HashSet::new())?;
-        let type_name = |facts: &Facts| {
+        self.place(facts, ranked, pipeline, bound, &HashSet::new())?;
+        let type_name = || {
             facts.types.get(&ranking.column).cloned().ok_or_else(|| {
                 ShapeError::Internal(format!(
                     "an exact score ranks `{}`, which its population binds as no node",
@@ -2406,10 +2391,10 @@ impl<'a> Shaper<'a> {
                 property,
                 query,
                 ..
-            } if over_rows => {
+            } if !scan => {
                 pipeline.push(PatternStep::Score {
                     binding: variable.clone(),
-                    type_name: type_name(&facts)?,
+                    type_name: type_name()?,
                     property: property.clone(),
                     kind: ScoreKind::Distance,
                     query: query.as_ref().clone(),
@@ -2425,7 +2410,7 @@ impl<'a> Shaper<'a> {
         pipeline.push(match &ranking.exact {
             Some((property, kind, query)) => PatternStep::Score {
                 binding: ranking.column.clone(),
-                type_name: type_name(&facts)?,
+                type_name: type_name()?,
                 property: property.clone(),
                 kind: *kind,
                 query: query.clone(),
@@ -2493,13 +2478,11 @@ impl<'a> Shaper<'a> {
                         ArmRank::Fused
                     }
                     (population, Some(ranking)) => {
-                        self.ranking_steps(
-                            Some(arm),
-                            population,
-                            &ranking,
-                            &mut steps,
-                            &mut bound,
-                        )?;
+                        let mut facts = Facts::default();
+                        self.facts(population, &mut facts)?;
+                        let lets = std::mem::take(&mut facts.lets);
+                        facts.resolve(&lets);
+                        self.ranking_steps(&facts, &ranking, &mut steps, &mut bound)?;
                         match ranking.exact {
                             None => ArmRank::Nearest,
                             Some((_, ScoreKind::Distance, _)) => ArmRank::Distance,
@@ -2612,16 +2595,6 @@ impl<'a> Shaper<'a> {
             *outer_var = Some(outer.to_string());
         }
         Ok(FuseArm { steps, rank })
-    }
-
-    /// The pattern of a ranking's population: an inline read returning the
-    /// variables its pattern binds.
-    fn population<'t>(&self, input: &'t Term) -> Result<&'t Term, ShapeError> {
-        let mut term = input;
-        while let Term::Project { input, .. } = term {
-            term = input;
-        }
-        Ok(term)
     }
 
     /// The facts of `term` into `facts`.
@@ -3292,9 +3265,19 @@ impl<'a> Shaper<'a> {
         {
             return self.correlate_read(input, items, bindings, facts);
         }
+        facts.append(self.project_pattern(input, items, bindings, facts.needs_ties)?)
+    }
+
+    fn project_pattern(
+        &self,
+        input: &Term,
+        items: &[Item],
+        bindings: &[Item],
+        needs_ties: bool,
+    ) -> Result<Facts, ShapeError> {
         let outer: HashSet<String> = env_columns(input).into_iter().collect();
         let mut inner = Facts {
-            needs_ties: facts.needs_ties,
+            needs_ties,
             ..Facts::default()
         };
         self.facts(input, &mut inner)?;
@@ -3351,17 +3334,16 @@ impl<'a> Shaper<'a> {
         // The inner `return` computes its values on every inner row, before
         // any outer test: a value that can fail is evaluated there, by
         // the check its `Project` states among the inner facts.
-        facts.append(inner)?;
-        facts.lets.extend(aliases);
+        inner.lets.extend(aliases);
         for (column, mut value) in values {
             rename_expr(&mut value, &rename);
             bind_params(&mut value, bindings);
             // A value that is not already a column is computed once, as a
             // `let` of the enclosing scope, so a read of it never copies it.
-            let value = self.let_column(facts, &column, value);
-            facts.lets.insert(column, value);
+            let value = self.let_column(&mut inner, &column, value);
+            inner.lets.insert(column, value);
         }
-        Ok(())
+        Ok(inner)
     }
 
     /// `value` as the column of a `let` named `name` written at the facts'

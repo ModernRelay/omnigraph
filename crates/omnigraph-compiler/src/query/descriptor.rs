@@ -81,7 +81,10 @@ pub fn describe_query_operation(
     describe_core_operation(catalog, &core)
 }
 
-fn describe_core_operation(catalog: &Catalog, core: &CoreDecl) -> Result<QueryOperationDescriptor> {
+pub(super) fn describe_core_operation(
+    catalog: &Catalog,
+    core: &CoreDecl,
+) -> Result<QueryOperationDescriptor> {
     let mut reads = BTreeSet::new();
     let mut writes = BTreeSet::new();
     let result = match core {

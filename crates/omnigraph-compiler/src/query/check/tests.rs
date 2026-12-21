@@ -1003,6 +1003,7 @@ fn a_step_counts_the_nodes_it_adds() {
             value: falsity,
         },
         Step::Optional {
+            count: "Guard1".into(),
             inner: leaf,
             new_cols: Vec::new(),
             env: Vec::new(),
