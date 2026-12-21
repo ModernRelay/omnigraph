@@ -18,6 +18,7 @@
 //! actor — and both together pin the action × scope shape to match the
 //! HTTP-layer authorize_request convention so engine and HTTP fire the
 //! same Cedar decision.
+#![recursion_limit = "512"]
 
 mod helpers;
 
