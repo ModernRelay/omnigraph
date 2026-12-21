@@ -202,8 +202,6 @@ jobs:
           RUSTFLAGS: ""
         run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core -p omnigraph-bench --locked --timings --test runner_dispatch -- --nocapture
 
-      # The benchmark units include the fixture parity test, which reads a
-      # corpus case, so it must run when a cases-only diff skips `Test Workspace`.
       - name: Test GQT, GQT core and benchmark units
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'ordinary'
         env:

@@ -1876,18 +1876,16 @@ pub fn run_both(
 }
 
 pub fn parity_accepts_actor(args: &[&str]) -> bool {
-    matches!(
-        args.first().copied(),
-        Some("mutate" | "load" | "rebuild-full-text-indexes")
-    ) || matches!(
-        (args.first().copied(), args.get(1).copied()),
-        (Some("branch"), Some("create" | "delete" | "merge"))
-            | (Some("blob"), Some("put" | "clear"))
-            | (Some("index"), Some("build" | "rebuild"))
-            | (Some("commit"), Some("publish" | "drop"))
-            | (Some("schema"), Some("apply"))
-            | (Some("cluster"), Some("plan" | "apply"))
-    )
+    matches!(args.first().copied(), Some("mutate" | "load"))
+        || matches!(
+            (args.first().copied(), args.get(1).copied()),
+            (Some("branch"), Some("create" | "delete" | "merge"))
+                | (Some("blob"), Some("put" | "clear"))
+                | (Some("index"), Some("build" | "rebuild"))
+                | (Some("commit"), Some("publish" | "drop"))
+                | (Some("schema"), Some("apply"))
+                | (Some("cluster"), Some("plan" | "apply"))
+        )
 }
 
 /// Parse, scrub, and pretty-print for diffable assertion messages.

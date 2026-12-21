@@ -630,7 +630,10 @@ multiplied per hop by the edge type's average fanout and capped at the
 larger of its edge count and its destination count and at the input's rows
 times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
-an upper bound),
+an upper bound; one `Estimator` per plan makes each number once and keeps it
+as an `EstimateRecord`, the rule, its inputs and the kind of the number,
+which `derive_properties` prints on the physical node as
+`properties.estimate`),
 the manifest-resident edge and endpoint node counts the engine serves through
 `PlanSource::expand_statistics`, pinned endpoint index coverage, the effective hop count and whether an
 earlier `Expand` or `AntiJoin` of the same plan realized the CSR. The
@@ -1882,12 +1885,9 @@ containers, simultaneous conversion copies, predicate/validation state or
 native scan buffers. Overwrite's bulk input retains its separate checks and is
 not subject to keyed aggregate row limits. See [writes.md](writes.md#keyed-writes).
 
-`load_graph_batch_as` is the strict graph-level NDJSON boundary. Each nonblank
-line is one logical node or edge envelope; duplicate members, physical fields,
-unknown properties, invalid values, and noncanonical supplied node IDs are
-rejected before effects. The older loader-compatible `load_as` parser and
-deprecated `ingest*` SDK shims share the transaction machinery but are not a
-second durability path. See [ingestion.md](ingestion.md).
+`load_graph_batch_as` reads one JSON object per nonblank line. `load_as`
+reads a stream of objects that can span lines. Both use the same record
+validator and batch builder for all modes. See [ingestion](ingestion.md).
 
 ## Validation
 

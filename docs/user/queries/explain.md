@@ -223,6 +223,12 @@ search that widens its scan after a short answer lowers it again. An
 (a `nearest` whose query is a string), the tree is left out and one `plan`
 row `datafusion` reads `unavailable: …` with the reason.
 
+## Row estimates
+
+Every physical row's `properties` carries `estimate`, the node's
+[row estimate](cost-decisions.md#row-estimates), the number every cost decision
+below it read; `properties.rows` is that number, known above the scans too.
+
 ## Profile
 
 The run's `profile` describes each plan node in the explain row schema
@@ -236,6 +242,7 @@ and its operator's JSON report in `detail`:
 | `operator` | the operator's name (`ScanExec`, `HashJoinExec`, `SortExec`, …) |
 | `status` | `executed` (a stream of the operator was polled) or `skipped` (in the tree, never polled) |
 | `attempts` | one entry per pass: `rung` (0 the first pass, then the overfetch rung taken), `ran`, `actual_rows` (the operator's output rows) and `drained` (whether `actual_rows` is complete, defined in [execution.md](../../dev/execution.md#v2-plan-lowering-one-node-one-operator)) |
+| `estimate` | the node's [row estimate](#row-estimates) as the plan's `properties` hold it (`rows`, `kind`, `rule`, `inputs`), beside the `actual_rows` of its attempts; `null` on a node that carries none. Nothing is computed: the quotient and the first departing node are the reader's |
 
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
@@ -251,22 +258,13 @@ declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 `corpus`) or `probes` (a `nearest` scan's `attempts`, each with its
 `maximum_nprobes`, `flat` and `rows`), each with the node's `id` and the
 overfetch `rung`. Explain itself runs nothing and carries no `profile` row; the
-profile is returned beside the rows by the run that produced them
-(`Session::query_inspected`, the v2 inspection door, through
-`Executed::profile`). The row schema is `explain_version` 9 (version 9
-replaced the two-arm `RankFuse` node with `Fuse` and added `TargetCut`,
-`Score`, `Let`, `Union`, `OptionalJoin` and `Correlate`, and removed
-`TextSearch`; version 8 added the
-`DeltaSource` node a staged write's plan starts from): `pipelines`
-entries (on every planner document since version 7, on diff and merge
-documents only before it) carry a pipeline `id` and `depends_on`, with
-`source`, `operators` and `sink` as objects whose `id` joins the
-`physical_plan` node ids; an operator's emission is set by the shape wrapper
-the engine builds its stream through, the one the planner's cut names, so the
-printed pipelines are the executed ones. Saved physical
-plans use a `bound_plan_version: 19` envelope whose `body` contains `plan` and
-`values`. Unversioned plans and other versions are refused with a regeneration
-instruction, including plans without traversal nodes.
+profile comes from the same run as the rows (`Session::query_inspected`, `Executed::profile`).
+The row schema is `explain_version` 9. It replaces `RankFuse` with `Fuse`, removes `TextSearch`,
+and adds `TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin` and `Correlate`.
+Each entry in `pipelines` has an `id` and `depends_on`. Its `source`, `operators` and `sink`
+refer to `physical_plan` nodes by `id`. The pipelines describe what the engine executes.
+Saved plans use a `bound_plan_version: 20` envelope. Its `body` holds `plan` and `values`,
+including the plan’s row estimates. Regenerate unversioned plans and plans from any other version.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 

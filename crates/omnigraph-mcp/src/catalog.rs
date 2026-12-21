@@ -738,13 +738,14 @@ pub(super) fn schema_output_schema() -> Value {
         "type": "object",
         "properties": {
             "schema_source": {"type": "string"},
+            "catalogue_source": {"type": "string"},
             "system_columns": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "src": {"type": "string"}, "dst": {"type": "string"}},
                 "required": ["id", "src", "dst"],
             },
         },
-        "required": ["schema_source"],
+        "required": ["schema_source", "system_columns", "catalogue_source"],
     })
 }
 

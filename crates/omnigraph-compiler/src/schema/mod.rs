@@ -5,7 +5,7 @@ pub mod parser;
 pub mod vector;
 
 /// Every property name starting with `_` is reserved for system columns
-/// (RFC 0040). Enforce this at schema admission and IR validation.
+/// (ADR 0040). Enforce this at schema admission and IR validation.
 pub fn is_reserved_system_column_name(name: &str) -> bool {
     name.starts_with('_')
 }

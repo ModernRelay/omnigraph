@@ -55,11 +55,7 @@ all under `GQ Logic Tests`, whose `dst-clippy` job compiles the crate so
 `crates/omnigraph-seams/tests/failpoint_names_guard.rs`, which counts a case's
 `at:` name as arming a seam: `Test Workspace` runs it on engine input and
 `GQT (ordinary)` runs it on `run_gqt`, so a cases-only PR that drops the last
-case arming a seam turns the guard red where the PR can see it. The fixture
-parity test in `crates/omnigraph-bench/src/branch_merge.rs` also reads
-`generated_branch_merge_dataset.gqt` from the corpus. `GQT (ordinary)` runs
-it with the other benchmark unit tests on `run_gqt`, including cases-only
-changes, while `Test Workspace` covers it on engine input. No crate reads a deployment
+case arming a seam turns the guard red where the PR can see it. No crate reads a deployment
 file. `scripts/check-change-classes.py` keeps the
 literal-spelling half of this true: it replays the classifier over fixture
 diffs and fails when a string literal in a Rust or TOML file under `crates/`
@@ -140,15 +136,11 @@ required context aggregating five qualification jobs. `GQT (ordinary)` checks
 unavailable-DST refusal and the unit tests of `omnigraph-gqt`,
 `omnigraph-gqt-core` and `omnigraph-bench` under an empty `RUSTFLAGS`, then
 runs the seam guard (`crates/omnigraph-seams/tests/failpoint_names_guard.rs`)
-in the same flagless shape. Both of its engine invocations select those same
-three packages, so they resolve one feature graph and the engine builds once:
-each crate alone resolves a different graph (`omnigraph-gqt` enables the
-engine's `test-util` and depends on `omnigraph-dst`), and three selections
-cost three engine builds, about 20 minutes each warm. The guard is a source
-walk whose crate declares no workspace crate (its dev-dependencies are
-`yaml_serde`, `syn`, `tempfile` and `toml`), so it adds no second engine
-build. The benchmark units include the fixture parity test against the
-generated branch-merge corpus case.
+in the same flagless shape. Both engine invocations select the same three
+packages so Cargo resolves one feature graph and builds the engine once.
+The seam guard scans source files. Its crate has no workspace dependencies,
+so the guard needs no extra engine build. The benchmark units check
+the D50 publication recipe against the benchmark fixture.
 The dispatch owner also checks external-store admission and persistence.
 Automatic corpus runs supply no `--store`, so schema-less query files are
 refused there; schema-and-seed datasets with zero steps are admitted.

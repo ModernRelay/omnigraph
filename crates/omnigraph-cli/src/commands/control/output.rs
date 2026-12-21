@@ -38,6 +38,7 @@ pub(crate) struct QueriesParam {
 
 #[derive(serde::Serialize)]
 pub(crate) struct QueriesListItem {
+    pub(crate) graph_id: String,
     pub(crate) name: String,
     pub(crate) mcp_expose: bool,
     pub(crate) tool_name: Option<String>,
@@ -53,13 +54,20 @@ pub(crate) struct QueriesListItem {
 }
 
 #[derive(serde::Serialize)]
+pub(crate) struct UnavailableEntry {
+    pub(crate) graph_id: String,
+    #[serde(flatten)]
+    pub(crate) query: omnigraph_api_types::UnavailableQueryOutput,
+}
+
+#[derive(serde::Serialize)]
 pub(crate) struct QueriesListOutput {
     pub(crate) queries: Vec<QueriesListItem>,
     /// Stored queries whose source this binary refuses to parse, each with
     /// its refusal, as a served graph's catalog lists them; `queries
     /// validate` type-checks the others too.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) unavailable: Vec<omnigraph_api_types::UnavailableQueryOutput>,
+    pub(crate) unavailable: Vec<UnavailableEntry>,
 }
 
 pub(super) fn write_policy_explain(
@@ -153,6 +161,7 @@ pub(super) fn write_queries_list(
             let mcp = q
                 .mcp_expose
                 .then(|| q.tool_name.as_deref().unwrap_or(&q.name));
+            write!(stdout, "[{}] ", q.graph_id)?;
             write_query_entry(
                 QueryEntry {
                     mutation: q.mutation,
@@ -169,7 +178,11 @@ pub(super) fn write_queries_list(
     if !json {
         // A query whose source this binary refuses: its name and refusal.
         for q in &output.unavailable {
-            writeln!(stdout, "unavailable {}: {}", q.name, q.error)?;
+            writeln!(
+                stdout,
+                "[{}] unavailable {}: {}",
+                q.graph_id, q.query.name, q.query.error
+            )?;
         }
     }
     Ok(())
@@ -332,6 +345,7 @@ mod tests {
     fn stored_query_list_preserves_annotations_and_json_fields() {
         let output = QueriesListOutput {
             queries: vec![QueriesListItem {
+                graph_id: "knowledge".into(),
                 name: "people".into(),
                 mcp_expose: true,
                 tool_name: None,
@@ -353,11 +367,15 @@ mod tests {
                     },
                 ],
             }],
-            unavailable: vec![omnigraph_api_types::UnavailableQueryOutput {
-                name: "legacy".into(),
-                error: "error[Q009] at line 1, column 1: `mutation` is not a declaration keyword"
-                    .into(),
-                diagnostic: None,
+            unavailable: vec![UnavailableEntry {
+                graph_id: "knowledge".into(),
+                query: omnigraph_api_types::UnavailableQueryOutput {
+                    name: "legacy".into(),
+                    error:
+                        "error[Q009] at line 1, column 1: `mutation` is not a declaration keyword"
+                            .into(),
+                    diagnostic: None,
+                },
             }],
         };
         let mut human = Vec::new();
@@ -365,11 +383,11 @@ mod tests {
         assert_eq!(
             String::from_utf8(human).unwrap(),
             concat!(
-                "read  people($name: String?, $limit: I32 = 10) [mcp: people]\n",
+                "[knowledge] read  people($name: String?, $limit: I32 = 10) [mcp: people]\n",
                 "    description: Find people\n",
                 "                 by name\n",
                 "    instruction: \n",
-                "unavailable legacy: error[Q009] at line 1, column 1: `mutation` is not a declaration keyword\n",
+                "[knowledge] unavailable legacy: error[Q009] at line 1, column 1: `mutation` is not a declaration keyword\n",
             )
         );
         let mut encoded = Vec::new();
@@ -377,11 +395,11 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
             json!({
-                "queries": [{"name":"people", "mcp_expose":true, "tool_name":null,
+                "queries": [{"graph_id":"knowledge", "name":"people", "mcp_expose":true, "tool_name":null,
                     "mutation":false, "description":"Find people\nby name", "instruction":"",
                     "params":[{"name":"name", "type":"String", "nullable":true},
                         {"name":"limit", "type":"I32", "nullable":false, "default":10}]}],
-                "unavailable": [{"name":"legacy",
+                "unavailable": [{"graph_id":"knowledge", "name":"legacy",
                     "error":"error[Q009] at line 1, column 1: `mutation` is not a declaration keyword"}]
             })
         );
@@ -461,7 +479,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(human).unwrap(),
             concat!(
-                "read  people($name: string?, $tags: [string], $near: vector(3), ",
+                "[knowledge] read  people($name: string?, $tags: [string], $near: vector(3), ",
                 "$since: datetime)\n",
                 "    description: Find people\n",
                 "                 by name\n",

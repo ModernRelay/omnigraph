@@ -417,7 +417,9 @@ impl Executed {
     /// search decision (`node` `gate` or `probes`), measured nearest attempt
     /// (`node` `ann_metrics`), operator pass that spilled (`node` `spill`)
     /// and cost decision made again from the rows the run counted (`node`
-    /// `decision`, [`DecisionAgain`]).
+    /// `decision`, [`DecisionAgain`]). A node row also carries `estimate`,
+    /// the planner's row estimate of the node as the plan's properties hold
+    /// it, beside the `actual_rows` of its attempts; nothing is computed.
     /// The third public surface beside rows and explain.
     pub fn profile(&self) -> Result<omnigraph_compiler::result::QueryResult> {
         let mut rows = ExplainRows::default();
@@ -427,12 +429,18 @@ impl Executed {
                 .plan
                 .node(row.id)
                 .map_or("tombstone", |node| node.name());
-            let detail = serde_json::to_value(row).map_err(|error| {
+            let mut detail = serde_json::to_value(row).map_err(|error| {
                 OmniError::manifest_internal(format!(
                     "profile row {} cannot serialize: {error}",
                     row.id
                 ))
             })?;
+            let estimate = self
+                .plan
+                .plan
+                .properties(row.id)
+                .and_then(|properties| properties.estimate.as_ref());
+            detail["estimate"] = serde_json::json!(estimate);
             rows.push(PROFILE_TREE, None, node, detail.to_string());
         }
         for decision in &self.report.search {

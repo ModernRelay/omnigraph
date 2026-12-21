@@ -85,12 +85,7 @@ async fn catalogue_scope_serves_reads_and_refuses_everything_else() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let schema: SchemaOutput = serde_json::from_value(body).unwrap();
     assert!(schema.schema_source.is_empty());
-    assert!(
-        schema
-            .catalogue_source
-            .as_deref()
-            .is_some_and(|text| text.contains("node @Operator"))
-    );
+    assert!(schema.catalogue_source.contains("node @Operator"));
 
     let mut with_branch = operators_request();
     with_branch.branch = Some("main".to_string());

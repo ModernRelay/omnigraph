@@ -436,7 +436,12 @@ async fn profile_rows_carry_the_report_in_the_explain_row_schema() {
     }
     for (index, row) in rows.iter().enumerate() {
         assert_eq!(tree.value(index), "profile");
-        let detail: Value = serde_json::from_str(detail.value(index)).unwrap();
+        let mut detail: Value = serde_json::from_str(detail.value(index)).unwrap();
+        let estimate = detail.as_object_mut().unwrap().remove("estimate");
+        assert!(
+            estimate.is_some(),
+            "row {index} carries the plan's estimate beside the report"
+        );
         assert_eq!(&detail, row, "row {index}");
         let id = detail["id"].as_u64().unwrap() as usize;
         assert_eq!(

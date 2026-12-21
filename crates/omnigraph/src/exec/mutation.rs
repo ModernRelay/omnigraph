@@ -1595,64 +1595,14 @@ fn unattached_base_id(
     }
 }
 
-/// Open a sub-table dataset for read or staged write within the current
-/// mutation query, capturing pre-write metadata in `staging` on first touch.
-/// The captured table version is the physical staging baseline. The publisher's
-/// logical CAS fence is the enclosing `WriteTxn` authority: native branch
-/// identity, exact optional graph head, and accepted schema identity.
-///
-/// On first touch, resolves the table from the transaction's pinned base.
-/// Strict read-modify-write operations open that exact version and retain the
-/// early HEAD-vs-pin drift guard; Insert/Merge may skip the physical open and
-/// carry only a reclaimable stage plan. Neither path substitutes for the final
-/// branch-wide token check under the effect gates.
-///
-/// On subsequent touches *within the same query*, Lance HEAD has not moved
-/// since first touch — inserts, updates AND deletes all stage their work and
-/// defer every HEAD advance to the end-of-query commit, so no op inline-commits
-/// between touches. A fresh `open_for_mutation_on_branch` therefore still
-/// matches the manifest pinned version; we go through it again and `ensure_path`
-/// is a no-op (idempotent on the captured `expected_version`). This holds for a
-/// delete cascade or multiple delete statements hitting the same table: each
-/// touch records another predicate (`record_delete`), and `stage_all` combines
-/// them into one staged delete — there is no post-inline-commit reopen to
-/// special-case anymore.
 pub(super) async fn open_table_for_mutation(
     db: &Omnigraph,
     staging: &mut MutationStaging,
-    branch: Option<&str>,
     table_key: &str,
-    op_kind: crate::db::MutationOpKind,
-    txn: Option<&crate::db::WriteTxn>,
-) -> Result<(Option<SnapshotHandle>, String, Option<String>)> {
+    txn: &crate::db::WriteTxn,
+) -> Result<SnapshotHandle> {
     record_mutation_table_open();
-    // `open_for_mutation_on_branch` returns the expected version even when it
-    // skips the open (collapse #1, the non-strict insert/merge path): the version
-    // is the pinned base's, identical to the opened handle's `.version()`. Use it
-    // directly for `ensure_path` so the no-open path retains its exact physical
-    // staging baseline; the branch-wide WriteTxn is the publisher CAS fence.
-    let opened = db
-        .open_for_mutation_on_branch(branch, table_key, op_kind, txn)
-        .await?;
-    // Pin the open-skip contract (collapse #1): a missing handle is legal ONLY on
-    // the non-strict `txn` path. A future change that returns `None` elsewhere
-    // (e.g. a new strict arm) trips this in debug builds rather than silently
-    // handing a `None` to a `require_handle` consumer.
-    debug_assert!(
-        opened.handle.is_some() || (txn.is_some() && !op_kind.strict_pre_stage_version_check()),
-        "open_for_mutation_on_branch returned no handle outside the non-strict txn open-skip path",
-    );
-    staging.ensure_path(
-        table_key,
-        opened.identity,
-        opened.full_path.clone(),
-        opened.table_branch.clone(),
-        opened.pinned_native_ref.clone(),
-        opened.entry.clone(),
-        opened.expected_version,
-        op_kind,
-    )?;
-    Ok((opened.handle, opened.full_path, opened.table_branch))
+    staging.open_table(db, txn, table_key).await
 }
 
 /// The rows earlier delete statements of this query already scheduled on
@@ -2238,7 +2188,7 @@ impl Omnigraph {
         // `pending`; deletes push predicates into `delete_predicates`. At the
         // boundary, `stage_all` prepares one exact transaction per touched table
         // and `commit_all` commits each as a detached version of its pinned
-        // base (RFC 0067). The publisher then makes the complete result
+        // base (ADR 0067). The publisher then makes the complete result
         // graph-visible in one manifest CAS. Branch is threaded explicitly — no
         // coordinator swap.
         let mut staging = MutationStaging::new(write_budget);
@@ -2288,14 +2238,7 @@ impl Omnigraph {
         let resolved_params = bind_params(&ir.params, &supplied, now)?;
 
         let exec_result = self
-            .execute_named_mutation(
-                &ir,
-                &resolved_params,
-                requested.as_deref(),
-                &mut staging,
-                &txn,
-                reader,
-            )
+            .execute_named_mutation(&ir, &resolved_params, &mut staging, &txn, reader)
             .await;
 
         match exec_result {
@@ -2381,7 +2324,7 @@ impl Omnigraph {
         // failure here is definite (`Unpublished`), whatever its cause, and a
         // server must not treat it as an outcome it cannot establish.
         let (staged, early) = futures::join!(
-            staging.stage_all_with_concurrency(self, requested, stage_write_concurrency),
+            staging.stage_all_with_concurrency(self, stage_write_concurrency),
             self.early_revalidation(txn),
         );
         let staged = staged.map_err(OmniError::unpublished)?;
@@ -2437,7 +2380,7 @@ impl Omnigraph {
         // reclaimable garbage. See
         // `tests/failpoints.rs::finalize_publisher_residual_does_not_drift_untouched_tables`.
         fail(&MUTATION_POST_FINALIZE_PRE_PUBLISHER).map_err(OmniError::unpublished)?;
-        // RFC 0067: every effect is a detached commit of its pinned base, so a
+        // ADR 0067: every effect is a detached commit of its pinned base, so a
         // publish failure leaves the graph unchanged; the error is returned as
         // is (a moved head is `ReadSetChanged`). The publisher alone decides
         // between a definite loss and an outcome it could not read back.
@@ -2489,7 +2432,6 @@ impl Omnigraph {
         &self,
         ir: &super::write_plan::WritePlan,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
         reader: &SelectionReader<'_>,
@@ -2567,7 +2509,7 @@ impl Omnigraph {
                         MutationTarget::Node { type_name }
                             if writes_per_node_type.get(type_name.as_str()) == Some(&1)
                     ) && rows.len() == 1;
-                    self.execute_insert(*mode, target, rows, branch, staging, txn, sole_node_write)
+                    self.execute_insert(*mode, target, rows, staging, txn, sole_node_write)
                         .await?
                 }
                 WriteOp::Update {
@@ -2591,7 +2533,6 @@ impl Omnigraph {
                                 assignments,
                                 UpdateSelection::Predicate(predicate),
                                 params,
-                                branch,
                                 staging,
                                 txn,
                                 sole_write,
@@ -2617,7 +2558,6 @@ impl Omnigraph {
                                 assignments,
                                 UpdateSelection::Entities(&entities),
                                 params,
-                                branch,
                                 staging,
                                 txn,
                                 sole_write,
@@ -2629,7 +2569,7 @@ impl Omnigraph {
                 }
                 WriteOp::Delete { target, selection } => match selection {
                     Selection::Predicate(predicate) => {
-                        self.execute_delete(target, predicate, params, branch, staging, txn)
+                        self.execute_delete(target, predicate, params, staging, txn)
                             .await?
                     }
                     Selection::Rows(rows) => {
@@ -2654,7 +2594,7 @@ impl Omnigraph {
                         for chunk in entities.ids.chunks(PROBE_CHUNK_KEYS) {
                             let predicate = id_membership(chunk, txn.catalog.system_columns.id);
                             let one = self
-                                .execute_delete(target, &predicate, params, branch, staging, txn)
+                                .execute_delete(target, &predicate, params, staging, txn)
                                 .await?;
                             result.affected_nodes += one.affected_nodes;
                             result.affected_edges += one.affected_edges;
@@ -2694,7 +2634,6 @@ impl Omnigraph {
         insert_mode: InsertMode,
         target: &MutationTarget,
         rows: Vec<HashMap<String, Literal>>,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
         sole_node_write: bool,
@@ -2708,13 +2647,9 @@ impl Omnigraph {
         // The type checker refuses `upsert` and `replace` on a type with no
         // key, so a keyless statement is an `insert` and only creates.
         let keyed_mode = has_key.then_some(insert_mode);
-        let (insert_kind, mode) = match keyed_mode {
-            Some(InsertMode::Upsert | InsertMode::Replace) => {
-                (crate::db::MutationOpKind::Merge, PendingMode::Upsert)
-            }
-            Some(InsertMode::Insert) | None => {
-                (crate::db::MutationOpKind::Insert, PendingMode::StrictInsert)
-            }
+        let mode = match keyed_mode {
+            Some(InsertMode::Upsert | InsertMode::Replace) => PendingMode::Upsert,
+            Some(InsertMode::Insert) | None => PendingMode::StrictInsert,
         };
         let system_columns = catalog.system_columns;
         let mut staged = 0usize;
@@ -2745,15 +2680,8 @@ impl Omnigraph {
                 .then(|| insert_omitted_cells(&schema, &resolved, system_columns))
                 .filter(|omitted| !omitted.is_empty());
             if staged == 0 {
-                let (_handle, _full_path, _table_branch) = open_table_for_mutation(
-                    self,
-                    staging,
-                    branch,
-                    &table_key,
-                    insert_kind,
-                    Some(txn),
-                )
-                .await?;
+                record_mutation_table_open();
+                staging.register_table(self, txn, &table_key)?;
             }
             // A single node can patch its supplied columns on a hit. A miss
             // creates a complete row, without a second lookup for omissions.
@@ -2988,7 +2916,6 @@ impl Omnigraph {
         assignments: &[Assignment],
         selection: UpdateSelection<'_>,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
         sole_write: bool,
@@ -3087,18 +3014,7 @@ impl Omnigraph {
                 ));
             }
         };
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Update,
-            Some(txn),
-        )
-        .await?;
-        // Update is a STRICT op, so collapse #1 never skips its open — the
-        // handle is always `Some` (and it's needed for the committed scan below).
-        let ds = handle.expect("strict Update op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
         // As for a delete: a `<key> = v` conjunct also selects the derived
         // `id = v`, so with an id BTREE the match scan narrows through the
         // index instead of reading the key column of every fragment.
@@ -3318,17 +3234,16 @@ impl Omnigraph {
         target: &MutationTarget,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
         match target {
             MutationTarget::Node { type_name } => {
-                self.execute_delete_node(type_name, predicate, params, branch, staging, txn)
+                self.execute_delete_node(type_name, predicate, params, staging, txn)
                     .await
             }
             MutationTarget::Edge { type_name } => {
-                self.execute_delete_edge(type_name, predicate, params, branch, staging, txn)
+                self.execute_delete_edge(type_name, predicate, params, staging, txn)
                     .await
             }
         }
@@ -3339,7 +3254,6 @@ impl Omnigraph {
         type_name: &str,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
@@ -3351,17 +3265,7 @@ impl Omnigraph {
         let pred_expr = mutation_predicate_expr(predicate, params, &node_type.arrow_schema)?;
 
         let table_key = format!("node:{}", type_name);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Delete,
-            Some(txn),
-        )
-        .await?;
-        // Delete is a STRICT op, so collapse #1 never skips its open.
-        let ds = handle.expect("strict Delete op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
 
         // A `<key> = v` conjunct on a single String key also selects the
         // derived `id = v`, so with an id BTREE the scan narrows through
@@ -3397,13 +3301,6 @@ impl Omnigraph {
 
         let affected_nodes = deleted_ids.len();
 
-        // Record the node delete as a staged predicate. D₂ keeps inserts and
-        // deletes from coexisting in one query, so this table carries no
-        // pending write batches; `stage_all` turns the predicate into one
-        // `stage_delete` (a deletion-vector transaction) that advances Lance
-        // HEAD only at the unified end-of-query commit — no inline residual.
-        // `open_table_for_mutation` above already captured the table's
-        // path/version/op-kind via `ensure_path`.
         fail(&MUTATION_DELETE_NODE_PRE_PRIMARY_DELETE)?;
         staging.record_delete(&table_key, pred_expr.clone());
         staging.record_deleted_row_addrs(&table_key, ds.version(), deleted_addrs)?;
@@ -3438,17 +3335,7 @@ impl Omnigraph {
             };
 
             let edge_table_key = format!("edge:{}", edge_name);
-            let (edge_handle, _edge_full_path, _edge_table_branch) = open_table_for_mutation(
-                self,
-                staging,
-                branch,
-                &edge_table_key,
-                crate::db::MutationOpKind::Delete,
-                Some(txn),
-            )
-            .await?;
-            // Delete is a STRICT op, so collapse #1 never skips its open.
-            let edge_ds = edge_handle.expect("strict Delete op always opens its dataset");
+            let edge_ds = open_table_for_mutation(self, staging, &edge_table_key, txn).await?;
 
             // `affected_edges` counts the committed edges the cascade removes;
             // the staged delete removes them at end-of-query. Exact under D₂
@@ -3551,7 +3438,6 @@ impl Omnigraph {
         type_name: &str,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
@@ -3563,17 +3449,7 @@ impl Omnigraph {
         let pred_expr = mutation_predicate_expr(predicate, params, &edge_type.arrow_schema)?;
 
         let table_key = format!("edge:{}", type_name);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Delete,
-            Some(txn),
-        )
-        .await?;
-        // Delete is a STRICT op, so collapse #1 never skips its open.
-        let ds = handle.expect("strict Delete op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
 
         // Count matching committed edges now (the staged delete won't remove
         // them until end-of-query). Exact under D₂; exclude edges a prior delete

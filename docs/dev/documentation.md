@@ -9,7 +9,8 @@ place, at the narrowest audience that needs it.
 |---|---|---|
 | `docs/user/` | Supported behavior, concepts, workflows, configuration, limits, and operator action | Code structure, recovery protocols, test evidence, design history |
 | `docs/dev/` | Current architecture, invariants, support boundaries, and how to change/test the system | Roadmaps, stale implementation plans, release history |
-| `docs/rfcs/` | Proposals, decisions, rationale, alternatives, evidence, and disposition | The current user manual or a second implementation reference |
+| `docs/rfcs/` | Open proposals: design, rationale, alternatives, evidence, and review outcomes | Decided RFCs, the current user manual, or a second implementation reference |
+| `docs/adr/` | Decided designs: one page per decision, never edited | Current behavior, plans, or evidence |
 | `changelog.d/` | Permanent notes written with each user-visible change | Current user instructions |
 | `docs/releases/` | Published release history and generated version snapshots | Evergreen instructions |
 | Code and tests | Exact types, fields, constants, and executable assertions | Long-form product guidance |
@@ -28,7 +29,8 @@ reading the implementation.
 - Explain public consequences of atomicity, recovery, and indexing without
   naming internal tables, structs, sidecars, or protocol generations.
 - Document supported behavior only. Put planned work in an issue or draft RFC.
-- Do not link to an RFC. State the behavior, or link to the page that does.
+- Do not link to an RFC or an ADR. State the behavior, or link to the page that
+  does.
 - State limits when they change what a user must do; omit internal tuning and
   implementation evidence.
 - Give a concept one owner. Other pages use a sentence and a link rather than a
@@ -57,9 +59,9 @@ true, and where should a change be made and tested?
 
 - Describe stable components and flows, not mutable source line numbers.
 - Link to code for exact serialized shapes and constants.
-- Link to an RFC only for why a design was chosen and what was rejected, once per
-  topic. Never use one as the reference for current behavior: an archived RFC does
-  not follow the code.
+- Link to an ADR, or an open RFC, only for why a design was chosen and what was
+  rejected, once per topic. Never use one as the reference for current behavior:
+  an ADR does not follow the code.
 - Keep benchmarks and migration evidence with the release or RFC that used
   them; do not grow an evergreen ledger.
 - Remove a plan after it lands. Transfer only the durable outcome into current
@@ -73,9 +75,10 @@ Every project RFC lives directly under `docs/rfcs/` and follows the metadata,
 filename, lifecycle, and template in [the RFC guide](../rfcs/README.md). There
 is one namespace and one lifecycle for public and maintainer-authored RFCs.
 
-When an RFC is built or dropped, cut it to one or two pages and
-[archive it](../rfcs/README.md#archive). An archived page records a past decision
-and is never edited. Keep day-to-day instructions in user or developer docs.
+When an RFC is built or dropped, an
+[architecture decision record](../adr/README.md) of one or two pages replaces it.
+An ADR records a past decision and is never edited. Keep day-to-day instructions
+in user or developer docs.
 
 ## Documentation tools
 

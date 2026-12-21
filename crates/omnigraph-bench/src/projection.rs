@@ -46,10 +46,9 @@ use crate::archive::{
 };
 use crate::counting::LogicalCallCounts;
 use crate::gqt_record::{
-    CloneEvidence, EmbeddedEvidence, GqtEvidence, GqtRunRecordV1, ServedSutIdentityV1,
-    ServedSutKind,
+    AnyRunRecordV1, CloneEvidence, EmbeddedEvidence, GqtEvidence, GqtRunRecordV1,
+    ServedSutIdentityV1, ServedSutKind,
 };
-use crate::record::RunRecordV1;
 
 /// Version of the projection layout, schema, manifest, and pointer contract.
 pub const PROJECTION_FORMAT_VERSION: u32 = 1;
@@ -64,7 +63,7 @@ const GRAPH_DIRECTORY: &str = "graph";
 const MANIFEST_FILE: &str = "manifest-v1.json";
 const MAX_POINTER_BYTES: u64 = 16 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const PROJECTION_TRANSFORM_VERSION: u32 = 5;
+const PROJECTION_TRANSFORM_VERSION: u32 = 6;
 const MAX_PROJECTED_RECORDS: usize = 100_000;
 const MAX_BATCH_ROWS: usize = 2_048;
 const MAX_BATCH_BYTES: usize = 24 * 1024 * 1024;
@@ -100,6 +99,7 @@ static CURRENT_STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 // canonical row digest semantics change. Schema and named-query bytes are
 // hashed alongside it so a generation cannot silently survive either change.
 const PROJECTION_TRANSFORM_CONTRACT: &str = concat!(
+    "sources=gqt,concurrent-gqt;",
     "point=canonical-json(PointRow),ordered-by=point_id;",
     "run=canonical-json(RunRow),ordered-by=invocation_id;",
     "acquisition=status,claim-eligible=complete-and-effective-codegen-proved,nullable-terminal;",
@@ -1497,7 +1497,7 @@ fn validate_inventory(records: ArchiveRecordIter) -> Result<ValidatedInventory, 
             "record digest index",
         )?;
 
-        let point = point_row(record)?;
+        let point = point_row(record.record())?;
         validate_projected_row_size(&point, "BenchmarkPoint")?;
         match points.get(&point.point_id) {
             Some(previous) if previous != &point => {
@@ -1567,64 +1567,7 @@ fn validate_inventory(records: ArchiveRecordIter) -> Result<ValidatedInventory, 
     })
 }
 
-trait ProjectionRecord {
-    fn point_row(&self) -> Result<PointRow, ProjectionError>;
-    fn run_row(
-        &self,
-        receipt: &crate::archive::ArchiveReceiptV1,
-    ) -> Result<RunRow, ProjectionError>;
-}
-impl ProjectionRecord for RunRecordV1 {
-    fn point_row(&self) -> Result<PointRow, ProjectionError> {
-        legacy_point_row(self)
-    }
-    fn run_row(&self, r: &crate::archive::ArchiveReceiptV1) -> Result<RunRow, ProjectionError> {
-        legacy_run_row(self, r)
-    }
-}
-impl ProjectionRecord for crate::gqt_record::AnyRunRecordV1 {
-    fn point_row(&self) -> Result<PointRow, ProjectionError> {
-        match self {
-            Self::Legacy(r) => legacy_point_row(r),
-            Self::Gqt(r) => gqt_point_row(r),
-            Self::Concurrent(r) => gqt_point_row(&r.record),
-        }
-    }
-    fn run_row(
-        &self,
-        receipt: &crate::archive::ArchiveReceiptV1,
-    ) -> Result<RunRow, ProjectionError> {
-        match self {
-            Self::Legacy(r) => legacy_run_row(r, receipt),
-            Self::Gqt(r) => gqt_run_row(r, receipt),
-            Self::Concurrent(r) => Ok(RunRow {
-                claim_eligible: r.claim_eligible(),
-                ..gqt_run_row(&r.record, receipt)?
-            }),
-        }
-    }
-}
-fn point_row<R: ProjectionRecord>(record: &R) -> Result<PointRow, ProjectionError> {
-    record.point_row()
-}
-fn run_row<R: ProjectionRecord>(
-    record: &R,
-    receipt: &crate::archive::ArchiveReceiptV1,
-) -> Result<RunRow, ProjectionError> {
-    record.run_row(receipt)
-}
-pub(crate) fn any_point_row(
-    record: &crate::gqt_record::AnyRunRecordV1,
-) -> Result<PointRow, ProjectionError> {
-    point_row(record)
-}
-pub(crate) fn any_run_row(
-    record: &crate::gqt_record::AnyRunRecordV1,
-    receipt: &crate::archive::ArchiveReceiptV1,
-) -> Result<RunRow, ProjectionError> {
-    run_row(record, receipt)
-}
-fn legacy_point_row(record: &RunRecordV1) -> Result<PointRow, ProjectionError> {
+pub(crate) fn point_row(record: &GqtRunRecordV1) -> Result<PointRow, ProjectionError> {
     require_sha256(&record.run.point_id, "point id")?;
     let run_spec_json = canonical_json(&record.run.run_spec, "run spec")?;
     Ok(PointRow {
@@ -1636,133 +1579,17 @@ fn legacy_point_row(record: &RunRecordV1) -> Result<PointRow, ProjectionError> {
     })
 }
 
-fn legacy_run_row(
-    record: &RunRecordV1,
-    receipt: &crate::archive::ArchiveReceiptV1,
+pub(crate) fn run_row(
+    record: &AnyRunRecordV1,
+    receipt: &ArchiveReceiptV1,
 ) -> Result<RunRow, ProjectionError> {
-    let machine = &record.machine;
-    let wall = &record.measurements.wall_clock;
-    let calls = logical_call_summaries(record)?;
-    Ok(RunRow {
-        invocation_id: record.invocation().invocation_id.clone(),
-        record_sha256: receipt.record_sha256.clone(),
-        archive_object: receipt.object_relative_path.clone(),
-        archive_pointer: receipt.pointer_relative_path.clone(),
-        session_id: record.invocation.session_id.clone(),
-        invoked_at_unix_ms: record.invocation.invoked_at_unix_ms,
-        case_id: record.run.case_id.clone(),
-        case_digest: record.run.case_digest.clone(),
-        sut_evidence: SutEvidence::WorkerObserved,
-        package_version: record.sut.package_version.clone(),
-        source_commit: record.sut.source_commit.clone(),
-        source_tree_dirty: record.sut.source_tree_dirty,
-        build_profile: record.sut.build.profile.clone(),
-        build_opt_level: record.sut.build.cargo_opt_level.clone(),
-        debug_assertions: record.sut.build.debug_assertions,
-        target_triple: Some(record.sut.build.target_triple.clone()),
-        rustc_version: Some(record.sut.build.rustc_version.clone()),
-        build_declared_release_lto: Some(record.sut.build.declared_release_lto.clone()),
-        build_declared_release_codegen_units: Some(record.sut.build.declared_release_codegen_units),
-        build_declared_release_strip: Some(record.sut.build.declared_release_strip),
-        build_cargo_encoded_rustflags_present: Some(
-            record.sut.build.cargo_encoded_rustflags_present,
-        ),
-        build_release_profile_environment_overrides_supported: Some(
-            record
-                .sut
-                .build
-                .release_profile_environment_overrides_supported,
-        ),
-        build_effective_codegen_options_proved: record.sut.build.effective_codegen_options_proved,
-        worker_executable_sha256: Some(record.sut.build.worker_executable_sha256.clone()),
-        sut_fingerprint: typed_json_sha256(&record.sut, "system under test")?,
-        sut_json: canonical_json(&record.sut, "system under test")?,
-        client_build_json: None,
-        client_machine_json: None,
-        machine_fingerprint: Some(typed_json_sha256(machine, "machine identity")?),
-        machine_format_version: Some(machine.format_version),
-        machine_os_name: Some(machine.os_name.clone()),
-        machine_os_version: Some(machine.os_version.clone()),
-        machine_kernel_version: Some(machine.kernel_version.clone()),
-        machine_architecture: Some(machine.architecture.clone()),
-        machine_cpu_model: Some(machine.cpu_model.clone()),
-        machine_logical_cores: Some(machine.logical_cores),
-        machine_physical_cores: Some(machine.physical_cores),
-        machine_total_memory_bytes: Some(machine.total_memory_bytes),
-        machine_resource_control_json: Some(canonical_json(
-            &machine.resource_control,
-            "machine resource control",
-        )?),
-        machine_scheduling_json: Some(canonical_json(&machine.scheduling, "machine scheduling")?),
-        machine_resource_limits_json: Some(canonical_json(
-            &machine.resource_limits,
-            "machine resource limits",
-        )?),
-        machine_label: Some(machine.machine_label.clone()),
-        backend_evidence: SutEvidence::WorkerObserved,
-        backend_fingerprint: typed_json_sha256(&record.backend, "backend evidence")?,
-        backend_json: canonical_json(&record.backend, "backend evidence")?,
-        fixture_manifest_sha256: Some(record.fixture.manifest_sha256.clone()),
-        fixture_logical_sha256: record
-            .fixture
-            .manifest
-            .logical
-            .logical_content_sha256
-            .clone(),
-        fixture_physical_sha256: Some(record.fixture.manifest.physical.tree_sha256.clone()),
-        acquisition_status: json_string(&record.acquisition.status, "acquisition status")?,
-        claim_eligible: record.claim_eligible(),
-        terminal_failed_repetition: record
-            .acquisition
-            .terminal
-            .as_ref()
-            .map(|terminal| terminal.failed_repetition),
-        terminal_stage: record
-            .acquisition
-            .terminal
-            .as_ref()
-            .map(|terminal| terminal.stage.as_str().to_string()),
-        terminal_code: record
-            .acquisition
-            .terminal
-            .as_ref()
-            .map(|terminal| terminal.code.clone()),
-        requested_repetitions: record.acquisition.requested_repetitions,
-        observed_repetitions: record.acquisition.observed_repetitions,
-        min_us: wall.min_us,
-        p50_us: wall.p50_us,
-        max_us: wall.max_us,
-        p95_us: wall.p95_us,
-        p95_supported: wall.p95_supported,
-        wall_evidence: json_string(&wall.evidence, "wall evidence")?,
-        floor_multiplier_millis: record.measurements.claim_policy.floor_multiplier_millis,
-        lance_data_plane_logical_calls_min: Some(calls.lance_data_plane.min),
-        lance_data_plane_logical_calls_p50: Some(calls.lance_data_plane.p50),
-        lance_data_plane_logical_calls_max: Some(calls.lance_data_plane.max),
-        control_plane_logical_calls_min: calls.control_plane.as_ref().map(|c| c.min),
-        control_plane_logical_calls_p50: calls.control_plane.as_ref().map(|c| c.p50),
-        control_plane_logical_calls_max: calls.control_plane.as_ref().map(|c| c.max),
-        logical_counts_presence_json: canonical_json(
-            &record.measurements.layer_presence.logical.counts,
-            "logical counts presence",
-        )?,
-        physical_counts_presence_json: canonical_json(
-            &record.measurements.layer_presence.physical.counts,
-            "physical counts presence",
-        )?,
-    })
-}
-
-fn gqt_point_row(record: &GqtRunRecordV1) -> Result<PointRow, ProjectionError> {
-    require_sha256(&record.run.point_id, "point id")?;
-    let run_spec_json = canonical_json(&record.run.run_spec, "run spec")?;
-    Ok(PointRow {
-        point_id: record.run.point_id.clone(),
-        point_name: record.run.point_name.clone(),
-        point_identity_version: record.run.point_identity_version,
-        scenario: json_string(&record.run.run_spec.scenario, "scenario")?,
-        run_spec_json,
-    })
+    match record {
+        AnyRunRecordV1::Gqt(run) => gqt_run_row(run, receipt),
+        AnyRunRecordV1::Concurrent(block) => Ok(RunRow {
+            claim_eligible: block.claim_eligible(),
+            ..gqt_run_row(&block.record, receipt)?
+        }),
+    }
 }
 
 fn gqt_run_row(
@@ -1798,7 +1625,7 @@ fn clone_gqt_run_row(
     let harness = &sut.harness;
     let wall = &record.measurements.wall_clock;
     let calls = counted
-        .then(|| gqt_logical_call_summaries(record))
+        .then(|| logical_call_summaries(record))
         .transpose()?;
     let control = calls
         .as_ref()
@@ -1921,7 +1748,7 @@ fn embedded_gqt_run_row(
         fixture,
     } = evidence;
     let wall = &record.measurements.wall_clock;
-    let calls = gqt_logical_call_summaries(record)?;
+    let calls = logical_call_summaries(record)?;
     if calls.control_plane.is_none() {
         return Err(ProjectionError::new(
             "projection_gqt_counts_missing",
@@ -3345,40 +3172,8 @@ struct LogicalCallSummaries {
 /// Control `write_text` and `delete` are mutation subcategories and are not
 /// added again. Each plane stores its minimum, maximum, and nearest-rank p50:
 /// after sorting `n` repetition totals, p50 is index `ceil(0.5 * n) - 1`.
-fn logical_call_summaries(record: &RunRecordV1) -> Result<LogicalCallSummaries, ProjectionError> {
-    let mut lance_data_plane = Vec::with_capacity(record.measurements.raw_samples.len());
-    let mut control_plane = Vec::with_capacity(record.measurements.raw_samples.len());
-    for sample in &record.measurements.raw_samples {
-        let manifest = sum_call_counts(sample.logical_store_calls.manifest)?;
-        let table = sum_call_counts(sample.logical_store_calls.table)?;
-        lance_data_plane.push(manifest.checked_add(table).ok_or_else(|| {
-            ProjectionError::new(
-                "projection_logical_call_overflow",
-                None,
-                "per-repetition Lance data-plane logical call total does not fit u64",
-            )
-        })?);
-        let control = &sample.control_store_calls;
-        control_plane.push(sum_u64_values(
-            [
-                control.read_text,
-                control.read_text_if_exists,
-                control.read_text_versioned,
-                control.exists,
-                control.list_dir,
-                control.mutation_calls,
-            ],
-            "per-repetition control-plane logical call total",
-        )?);
-    }
-    Ok(LogicalCallSummaries {
-        lance_data_plane: summarize_nearest_rank(lance_data_plane, "Lance data-plane")?,
-        control_plane: Some(summarize_nearest_rank(control_plane, "control-plane")?),
-    })
-}
-
-fn gqt_logical_call_summaries(
-    record: &crate::gqt_record::GqtRunRecordV1,
+fn logical_call_summaries(
+    record: &GqtRunRecordV1,
 ) -> Result<LogicalCallSummaries, ProjectionError> {
     let mut lance_data_plane = Vec::with_capacity(record.measurements.raw_samples.len());
     let mut control_plane = Vec::with_capacity(record.measurements.raw_samples.len());
@@ -4435,7 +4230,7 @@ mod tests {
             newly_published: true,
         };
         let point = point_row(&record).unwrap();
-        let run = run_row(&record, &receipt).unwrap();
+        let run = run_row(&record.into(), &receipt).unwrap();
         assert_eq!(run.acquisition_status, "complete");
         assert!(
             !run.claim_eligible,
@@ -4487,7 +4282,7 @@ mod tests {
     fn censored_acquisition_projects_terminal_state_and_denies_claims() {
         let mut record = crate::record::tests::valid_record_fixture();
         record.acquisition.status = crate::record::AcquisitionStatusV1::Censored;
-        record.acquisition.observed_repetitions = 1;
+        record.acquisition.requested_repetitions = 2;
         record.acquisition.terminal = Some(
             crate::record::AcquisitionTerminalV1::new(
                 1,
@@ -4496,12 +4291,7 @@ mod tests {
             )
             .unwrap(),
         );
-        record.measurements.raw_samples.truncate(1);
-        let elapsed = record.measurements.raw_samples[0].elapsed_us;
-        record.measurements.wall_clock.min_us = elapsed;
-        record.measurements.wall_clock.p50_us = elapsed;
-        record.measurements.wall_clock.max_us = elapsed;
-        crate::record::validate_run_record(&record).unwrap();
+        crate::gqt_record::validate(&record).unwrap();
 
         let receipt = crate::archive::ArchiveReceiptV1 {
             archive_format_version: ARCHIVE_FORMAT_VERSION,
@@ -4511,7 +4301,7 @@ mod tests {
             pointer_relative_path: "invocations/01/pointer.json".to_string(),
             newly_published: true,
         };
-        let row = run_row(&record, &receipt).unwrap();
+        let row = run_row(&record.into(), &receipt).unwrap();
         assert_eq!(row.acquisition_status, "censored");
         assert!(!row.claim_eligible);
         assert_eq!(row.terminal_failed_repetition, Some(1));
@@ -4521,7 +4311,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_concurrent_record_never_projects_as_claim_eligible() {
-        use crate::gqt_record::{AnyRunRecordV1, ConcurrentRunRecordV1, GqtSutIdentityV1};
+        use crate::gqt_record::{ConcurrentRunRecordV1, GqtSutIdentityV1};
 
         let mut inner = crate::gqt_tests::authority_fixture().await;
         let GqtSutIdentityV1::Embedded(sut) = &mut inner.sut else {
@@ -4562,7 +4352,7 @@ mod tests {
             point_id: "a".repeat(64),
             point_name: "point".to_string(),
             point_identity_version: 1,
-            scenario: "branch-merge-v1".to_string(),
+            scenario: "gqt-v1".to_string(),
             run_spec_json: "x".repeat(MAX_PROJECTED_ROW_BYTES),
         };
         let error = validate_projected_row_size(&oversized, "BenchmarkPoint").unwrap_err();
@@ -4940,15 +4730,13 @@ mod tests {
         assert_eq!(build.transform_version, PROJECTION_TRANSFORM_VERSION);
         assert_eq!(build.transform_sha256, transform_sha256());
         require_sha256(&build.projected_rows_sha256, "build row digest").unwrap();
-        let manifest: ProjectionManifestV1 = read_canonical_json(
-            &projection
-                .join(GENERATIONS_DIRECTORY)
-                .join(&build.generation_id)
-                .join(MANIFEST_FILE),
-            MAX_MANIFEST_BYTES,
-            "test_manifest_invalid",
-        )
-        .unwrap();
+        let manifest_path = projection
+            .join(GENERATIONS_DIRECTORY)
+            .join(&build.generation_id)
+            .join(MANIFEST_FILE);
+        let mut manifest: ProjectionManifestV1 =
+            read_canonical_json(&manifest_path, MAX_MANIFEST_BYTES, "test_manifest_invalid")
+                .unwrap();
         assert_eq!(manifest.transform_version, PROJECTION_TRANSFORM_VERSION);
         assert_eq!(manifest.transform_sha256, transform_sha256());
         assert_eq!(
@@ -4977,19 +4765,44 @@ mod tests {
             record.invocation().invocation_id
         );
         assert_eq!(runs.rows[0]["record_sha256"], receipt.record_sha256);
+        let machine = record.machine.as_ref().unwrap();
         assert_eq!(
             runs.rows[0]["machine_resource_control_json"],
-            serde_json::to_string(&record.machine.resource_control).unwrap()
+            serde_json::to_string(&machine.resource_control).unwrap()
         );
         assert_eq!(
             runs.rows[0]["machine_scheduling_json"],
-            serde_json::to_string(&record.machine.scheduling).unwrap()
+            serde_json::to_string(&machine.scheduling).unwrap()
         );
         assert_eq!(
             runs.rows[0]["machine_resource_limits_json"],
-            serde_json::to_string(&record.machine.resource_limits).unwrap()
+            serde_json::to_string(&machine.resource_limits).unwrap()
         );
         assert!(runs.next_cursor.is_none());
+
+        // Transform 5 could contain rows from retired scenarios. Even a
+        // pointer that authenticates its manifest cannot authorize reuse.
+        manifest.transform_version = 5;
+        let older = serde_json::to_vec(&manifest).unwrap();
+        fs::write(&manifest_path, &older).unwrap();
+        let pointer = serde_json::to_vec(&CurrentPointerV1 {
+            format_version: PROJECTION_FORMAT_VERSION,
+            generation_id: build.generation_id.clone(),
+            manifest_sha256: sha256_hex(&older),
+        })
+        .unwrap();
+        fs::write(projection.join(CURRENT_FILE), &pointer).unwrap();
+        let cursor = ProjectionCursorV1::Points {
+            generation_id: build.generation_id,
+            after_point_id: record.run.point_id,
+        };
+        for after in [None, Some(cursor)] {
+            let error = list_points_page(&projection, 1, after).await.unwrap_err();
+            assert_eq!(error.code, "projection_transform_mismatch");
+        }
+        let error = rebuild_projection(&archive, &projection).await.unwrap_err();
+        assert_eq!(error.code, "projection_transform_mismatch");
+        assert_eq!(fs::read(projection.join(CURRENT_FILE)).unwrap(), pointer);
     }
 
     #[tokio::test]
@@ -5029,7 +4842,7 @@ mod tests {
             point_id: point_id.clone(),
             point_name: "point".to_string(),
             point_identity_version: 1,
-            scenario: "branch-merge-v1".to_string(),
+            scenario: "gqt-v1".to_string(),
             run_spec_json: "{}".to_string(),
         };
         let point_line = serialize_graph_row(&NodeEnvelope {
@@ -5043,7 +4856,7 @@ mod tests {
             point_id: second_point_id.clone(),
             point_name: "point-two".to_string(),
             point_identity_version: 1,
-            scenario: "branch-merge-v1".to_string(),
+            scenario: "gqt-v1".to_string(),
             run_spec_json: "{}".to_string(),
         };
         let second_point_line = serialize_graph_row(&NodeEnvelope {
@@ -5314,20 +5127,34 @@ mod tests {
     #[test]
     fn logical_call_summaries_are_per_repetition_and_keep_planes_separate() {
         let mut record = crate::record::tests::valid_record_fixture();
-        let second = &mut record.measurements.raw_samples[1];
-        second.logical_store_calls.manifest = LogicalCallCounts {
-            get: 20,
-            ..Default::default()
-        };
-        second.logical_store_calls.table = LogicalCallCounts {
-            put: 10,
-            ..Default::default()
-        };
-        second.control_store_calls.read_text = 4;
-        second.control_store_calls.mutation_calls = 3;
-        // These are subcategories of mutation_calls and must not be added.
-        second.control_store_calls.write_text = 100;
-        second.control_store_calls.delete = 100;
+        let samples = &mut record.measurements.raw_samples;
+        let mut second = samples[0].clone();
+        second.repetition = 2;
+        samples.push(second);
+        for (sample, (gets, puts, reads, mutations)) in
+            samples.iter_mut().zip([(4, 2, 1, 1), (20, 10, 4, 3)])
+        {
+            let logical = sample.logical_store_calls.as_mut().unwrap();
+            logical.manifest = LogicalCallCounts {
+                get: gets,
+                ..Default::default()
+            };
+            logical.table = LogicalCallCounts {
+                put: puts,
+                ..Default::default()
+            };
+            sample.control_store_calls = Some(crate::runner::ControlCallObservation {
+                read_text: reads,
+                read_text_if_exists: 0,
+                read_text_versioned: 0,
+                exists: 0,
+                list_dir: 0,
+                mutation_calls: mutations,
+                // These are subcategories of mutation_calls and must not be added.
+                write_text: 1,
+                delete: mutations - 1,
+            });
+        }
 
         let summary = logical_call_summaries(&record).unwrap();
         assert_eq!(
@@ -5346,6 +5173,11 @@ mod tests {
                 max: 7,
             })
         );
+
+        record.measurements.raw_samples[1].control_store_calls = None;
+        let partial = logical_call_summaries(&record).unwrap();
+        assert_eq!(partial.lance_data_plane, summary.lance_data_plane);
+        assert_eq!(partial.control_plane, None);
     }
 
     #[test]

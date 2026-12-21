@@ -17,7 +17,7 @@ use clap::{Parser, Subcommand};
 pub(crate) use crate::commands::history::{BranchCommand, ChangesCommand, CommitCommand};
 use crate::commands::history::{DiffArgs, SnapshotArgs};
 pub(crate) use crate::commands::maintenance::IndexCommand;
-use crate::commands::maintenance::{CleanupArgs, OptimizeArgs, RebuildFullTextIndexesArgs};
+use crate::commands::maintenance::{CleanupArgs, OptimizeArgs};
 use crate::commands::query::{AliasArgs, CatalogueArgs, MutateArgs, QueryArgs};
 pub(crate) use crate::commands::schema::SchemaCommand;
 use crate::commands::schema::{InitArgs, LintArgs};
@@ -181,9 +181,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: IndexCommand,
     },
-    /// Deprecated spelling of `index rebuild --kind full-text`
-    #[command(hide = true)]
-    RebuildFullTextIndexes(RebuildFullTextIndexesArgs),
     /// Remove old Lance versions from every backing dataset of the graph (destructive)
     Cleanup(CleanupArgs),
     /// Validate queries against a schema (offline) or repo (repo-backed).

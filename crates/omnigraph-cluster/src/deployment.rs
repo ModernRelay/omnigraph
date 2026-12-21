@@ -573,7 +573,10 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_profile.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied policy bindings"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied policy bindings. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::EmbeddingProvider(_) => {
@@ -585,7 +588,10 @@ fn validate_projection(state: &ClusterState) -> Result<(), Diagnostic> {
                     || resource.embedding_provider.is_some()
                     || resource.external_blob_policy.is_some()
                 {
-                    return Err(refusal("invalid_state", "invalid applied provider binding"));
+                    return Err(refusal(
+                        "invalid_state",
+                        "invalid applied provider binding. Restore the cluster ledger from a trusted copy.",
+                    ));
                 }
             }
             ResourceKind::Unknown => unreachable!("address was validated"),
@@ -616,6 +622,12 @@ pub(crate) fn validate_state(state: &ClusterState) -> Result<(), Diagnostic> {
         return Err(refusal(
             "invalid_state_version",
             "missing or invalid ledger admission stamp",
+        ));
+    }
+    if state.state_revision == 0 {
+        return Err(refusal(
+            "invalid_state",
+            "state_revision must be positive. Restore the cluster ledger from a trusted copy.",
         ));
     }
     if state

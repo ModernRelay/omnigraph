@@ -1,4 +1,4 @@
-//! The checks every accepted plan passes (RFC 0047, "Checks have explicit
+//! The checks every accepted plan passes (ADR 0047, "Checks have explicit
 //! boundaries"): binding and traversal identity, the eligibility predicates
 //! (every required conjunct placed, every placed conjunct required),
 //! correlated blocks, search identity, the
@@ -1996,7 +1996,7 @@ impl Requirements {
     }
 }
 
-/// The adaptive search policies the plan declares (RFC 0047, "Execution and
+/// The adaptive search policies the plan declares (ADR 0047, "Execution and
 /// replay use the same acceptance path"): every `nearest` scan's probe
 /// ladder terminates and keeps its correctness fallbacks, and every
 /// pre-pass draws its eligible set from required first hops and feeds its

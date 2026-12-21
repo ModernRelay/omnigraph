@@ -184,7 +184,7 @@ async fn s3_public_load_uses_hidden_run_and_publishes() {
     .unwrap();
     assert_eq!(loaded[0]["p.name"], "Loaded-Over-S3");
 
-    // RFC-033's only server-safe source scheme is S3. Exercise it against the
+    // ADR 0033's only server-safe source scheme is S3. Exercise it against the
     // configured backend rather than inferring remote behavior from file://:
     // two URI spellings for one object share one metadata probe and one payload
     // read, and keyed load owns the resulting bytes after the source disappears.
@@ -462,7 +462,7 @@ impl Fixture for S3Fixture {
 }
 
 /// The durable-form rows of the storage contract (the graph shallow clone
-/// RFC, The storage contract), run over a bucket prefix as base and another
+/// ADR), run over a bucket prefix as base and another
 /// as clone root; the bodies are the storage crate's own.
 macro_rules! s3_contract_rows {
     ($($name:ident),* $(,)?) => {

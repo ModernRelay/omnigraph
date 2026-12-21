@@ -38,9 +38,9 @@ later unauthenticated request.
 ### Upgrade tool schemas
 
 After upgrading the server, reconnect clients and refresh cached tool schemas
-with `tools/list`. Since 0.14 the `access` tool returns `actor_id` instead of
-`actor`; clients with fixed response types must update those types before
-reconnecting. Its output matches the [HTTP access report](policy.md#learn-your-access).
+with `tools/list`. The `schema` tool returns `schema_source`, `system_columns` and
+`catalogue_source`. Since 0.14 `access` returns `actor_id` in place of `actor`, matching the
+[HTTP access report](policy.md#learn-your-access). Update fixed response types before reconnecting.
 Since 0.15 `queries` lists stored mutations too, marked `mutation: true`, and
 `mutate` no longer requires `query`.
 

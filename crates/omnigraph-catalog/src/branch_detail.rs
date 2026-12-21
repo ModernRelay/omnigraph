@@ -114,7 +114,7 @@ pub struct GraphBranchDetail {
     pub from_lifetime_id: Option<String>,
     /// The head record of the branch's latest `__manifest` version: its newest
     /// commit, or the commit it was created at while it has written none.
-    /// `None` while the branch has no tree to read: not ready (RFC "Branch
+    /// `None` while the branch has no tree to read: not ready (ADR "Branch
     /// existence in the catalog" §Readers), or its retirement pending.
     pub head: Option<GraphLineageRow>,
     /// Whether the branch's current lifetime wrote `head`; `None` with it.

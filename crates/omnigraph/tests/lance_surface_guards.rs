@@ -126,9 +126,9 @@ impl Drop for NativeBlockingGate {
     }
 }
 
-/// Negative qualification guard: cancelling the future and dropping its writer
-/// is not an I/O-settlement receipt. Lance 13's queued native persist still
-/// publishes the final file. See the server runtime RFC's full-B gate.
+/// A queued native write can publish the final file even after cancellation
+/// drops the writer. The engine needs separate evidence that native I/O
+/// has finished (ADR "Engine settlement and resource bounds").
 #[test]
 fn dropped_local_writer_can_persist_after_its_owner_returns() {
     use lance_io::object_store::ObjectStore;
@@ -729,7 +729,7 @@ fn compiler_rejects_five_surveyed_lance_virtual_system_columns() {
     }
 }
 
-/// Guard: a rename-only `Operation::Project` (the RFC 0040 system-column
+/// Guard: a rename-only `Operation::Project` (the ADR 0040 system-column
 /// upgrade's per-table effect) keeps every fragment file, field id, the
 /// unenforced primary-key marker, and the index on the renamed field.
 #[tokio::test]
@@ -1636,7 +1636,7 @@ async fn append_guard_row(dataset: &mut Dataset, id: &str, value: i32) {
         .unwrap();
 }
 
-/// RFC-024 Gate A candidate built exclusively from public Lance surfaces.
+/// Physical identity from public Lance surfaces (ADR 0024).
 ///
 /// `BranchIdentifier` distinguishes named-ref lifetimes, the current
 /// transaction UUID distinguishes main-dataset replacement where main's
@@ -2136,12 +2136,10 @@ async fn create_branch_commits_its_tree_on_a_default_session() {
     );
 }
 
-// --- Guard 2b: RFC-024 public physical-ref incarnation surfaces -----------
+// --- Guard 2b: Public physical-ref incarnation surfaces -----------
 //
-// RFC-024 may activate durable table heads only if a public, backend-portable
-// token rejects delete/recreate ABA at an unchanged URI/ref name and numeric
-// version. Pin all three candidate components at compile time, then exercise
-// them against real local and object-store datasets below.
+// A replacement can reuse the same URI, ref name and version. Pin the
+// three witnesses that distinguish it on local and object-store datasets.
 
 #[allow(
     dead_code,
@@ -2643,12 +2641,9 @@ async fn _compile_uncommitted_merge_insert_field_shape() -> lance::Result<()> {
 
 // --- Guard 9: force_delete_branch semantics --------------------------------
 //
-// The branch-delete reconciler (`db/omnigraph/optimize.rs::reconcile_orphaned_branches`)
-// and the eager best-effort reclaim in `cleanup_deleted_branch_tables` call
-// `force_delete_branch` to drop orphaned branch refs. The single-authority
-// design relies on six facts pinned here:
-//   1. plain `delete_branch` errors on a missing ref (so the design uses the
-//      force variant instead);
+// These are substrate properties. Omnigraph does not exercise this raw
+// operation during table cleanup, even for a missing or unregistered ref.
+//   1. plain `delete_branch` errors on a missing ref;
 //   2. `force_delete_branch` removes an existing (forked) branch — the orphan
 //      case, where a `tree/{branch}/` exists;
 //   3. `force_delete_branch` on a *fully-absent* branch (no tree dir) is
@@ -2737,8 +2732,7 @@ async fn force_delete_branch_semantics() {
     // (1) Plain delete of a never-created branch errors (RefNotFound).
     assert!(
         ds.delete_branch("nope").await.is_err(),
-        "Dataset::delete_branch on a missing ref should error; if this is now \
-         Ok, the reconciler could drop the force variant."
+        "Dataset::delete_branch on a missing ref should error"
     );
 
     // (2) force_delete_branch removes an existing (forked) branch.
@@ -2752,7 +2746,7 @@ async fn force_delete_branch_semantics() {
     ds.tags()
         .create(branch_delete_tag, ("feature", feature_version))
         .await
-        .expect("the RFC-025 deterministic internal spelling must be a valid Lance tag");
+        .expect("the deterministic internal spelling must be a valid Lance tag");
     let error = ds
         .force_delete_branch("feature")
         .await
@@ -2846,11 +2840,9 @@ async fn force_delete_branch_semantics() {
     assert_eq!(rfc_detached_only_values(&child).await, child_rows);
 }
 
-// --- Guard 9b: RFC-025 tag targets and sparse cleanup protection -----------
+// --- Guard 9b: Exact tag targets and sparse cleanup protection -----------
 //
-// This is deliberately a substrate-only activation gate: it writes no
-// OmniGraph checkpoint rows and changes no graph format. It pins the Lance
-// facts RFC-025 would consume:
+// These Lance properties were tested for the design recorded in ADR 0025.
 //   * the proposed deterministic `ogcp_v1_...` spellings are valid tag names;
 //   * exact main and named-branch targets remain distinct even at overlapping
 //     numeric versions;
@@ -2903,11 +2895,11 @@ async fn native_tags_pin_exact_main_and_named_branch_versions_through_cleanup() 
     main.tags()
         .create(MAIN_TAG, (None::<&str>, Some(main_v1)))
         .await
-        .expect("RFC-025's deterministic manifest-tag spelling must be accepted");
+        .expect("the deterministic manifest-tag spelling must be accepted");
     main.tags()
         .create(TABLE_TAG, ("checkpoint-feature", feature_v2))
         .await
-        .expect("RFC-025's deterministic table-tag spelling must be accepted");
+        .expect("the deterministic table-tag spelling must be accepted");
 
     let main_contents = main.tags().get(MAIN_TAG).await.unwrap();
     assert_eq!(main_contents.branch, None);
@@ -6646,7 +6638,7 @@ async fn camelcase_index_equality_routes_to_scalar_index() {
 // This guard turns red if a future Lance bump regresses the upstream fix.
 // It also pins that the merge-update keeps the updated row's stable row id:
 // a Blob write reads that id back from its own detached commit to form the
-// ETag a later read at the published snapshot returns (RFC 0033 §4.3).
+// ETag a later read at the published snapshot returns (ADR 0033).
 #[tokio::test]
 async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
     use futures::TryStreamExt;
@@ -6761,8 +6753,8 @@ async fn filtered_scan_tolerates_merge_update_row_id_overlap() {
 // registered external bases before writing. Its writer permits references
 // already carried from target columns, but a source supplying an outside URI
 // still refuses. The engine reads supplied references and stores managed bytes,
-// or refuses them under a denying policy (RFC 0033 §4.3). When this goes red,
-// reconsider the supplied-reference restriction (RFC 0033, Phase 4).
+// or refuses them under a denying policy (ADR 0033). When this goes red,
+// reconsider the supplied-reference restriction.
 #[tokio::test]
 async fn merge_insert_refuses_an_external_blob_outside_the_dataset_bases() {
     let dir = tempfile::tempdir().unwrap();
@@ -7578,9 +7570,9 @@ async fn branch_ref_read_survives_concurrent_metadata_rewrite() {
     );
 }
 
-// ── RFC 0067: detached table commits ──
+// ── ADR 0067: detached table commits ──
 //
-// These fences pin the four Lance behaviours RFC 0067 depends on: a stale
+// These fences pin the four Lance behaviours ADR 0067 depends on: a stale
 // linear commit rebases over a moved HEAD even at zero retries (why the
 // design stages detached); a detached commit from a pinned base ignores the
 // HEAD, never moves it, chains, and needs a retry budget; replaying a
@@ -7720,7 +7712,7 @@ fn rfc0067_linear(ds: Dataset) -> CommitBuilder<'static> {
         .with_skip_auto_cleanup(true)
 }
 
-/// RFC 0067: a linear commit staged from a pinned base is not
+/// ADR 0067: a linear commit staged from a pinned base is not
 /// private. With the table's HEAD one ahead of the pin and zero retries,
 /// Lance rebases the commit onto the moved HEAD and carries the foreign rows
 /// along. This is the behaviour the recovery sidecar exists to undo.
@@ -7744,7 +7736,7 @@ async fn rfc_0067_stale_linear_commit_rebases_over_a_moved_head_at_zero_retries(
     );
 }
 
-/// RFC 0067: a detached commit from a pinned base ignores a moved
+/// ADR 0067: a detached commit from a pinned base ignores a moved
 /// HEAD, never moves it, is absent from the linear listing, is readable by
 /// id, chains from another detached version, and refuses a zero retry
 /// budget (the commit loop never runs).
@@ -7903,7 +7895,7 @@ async fn rfc_0067_create_index_keeps_every_fragment_of_its_read_version() {
 }
 
 /// The Lance rules a write carried over a row-preserving publication relies
-/// on (RFC 2026-11-10-writes-carried-over-row-preserving-publications,
+/// on (ADR 2026-11-10-writes-carried-over-row-preserving-publications,
 /// `table_store::rebase_staged_write`): `TransactionRebase` carries an append
 /// staged on a version over a compaction `Rewrite` of that version unchanged,
 /// and the append committed detached on the compacted version keeps the
@@ -8105,7 +8097,7 @@ async fn transaction_rebase_carries_keyed_inserts_and_overwrites_over_a_rewrite_
     );
 }
 
-/// RFC 0067: replaying the transaction recorded in a detached
+/// ADR 0067: replaying the transaction recorded in a detached
 /// manifest linearly at its base lands an identical twin: same uuid, same
 /// fragment ids, same rows, and the linear row stamps the change feed and
 /// merge windows rely on. A chained detached commit promotes onto the twin
@@ -8204,7 +8196,7 @@ async fn rfc_0067_replaying_a_detached_transaction_promotes_an_identical_twin() 
     assert_eq!(d2_fragments, twin2_fragments);
 }
 
-/// RFC 0067: two promoters racing on one pin both replay the same
+/// ADR 0067: two promoters racing on one pin both replay the same
 /// transaction at the same base, and the second is refused only when Lance's
 /// conflict rules see the twin. A keyed upsert, a delete, an index creation,
 /// a rewrite and a rename-only projection conflict with their twins; a bare
@@ -8518,7 +8510,7 @@ async fn rfc_0067_replay_over_its_own_twin_is_refused_only_for_self_conflicting_
     );
     assert_eq!(rfc0067_ids(&head).await, vec!["o1"]);
     let head = rfc0067_head(uri).await;
-    // Rename-only Project: refused (the RFC 0040 system-column upgrade's
+    // Rename-only Project: refused (the ADR 0040 system-column upgrade's
     // per-table effect), so it may stage detached like the others.
     let mut renamed = head.schema().clone();
     renamed
@@ -8565,7 +8557,7 @@ fn rfc_detached_only_batch(ids: &[&str], values: &[i32]) -> RecordBatch {
 }
 
 /// A detached commit of `transaction` on `base`: the only commit shape a
-/// table takes under the detached-only RFC.
+/// table takes under the detached-only tables ADR.
 async fn rfc_detached_only_commit(base: Dataset, transaction: Transaction) -> Dataset {
     CommitBuilder::new(Arc::new(base))
         .with_detached(true)
@@ -8652,9 +8644,9 @@ async fn rfc_detached_only_row_ids(ds: &Dataset) -> Vec<(String, u64)> {
     out
 }
 
-/// Detached-only RFC §Garbage collection, probe 1: a detached commit never
-/// runs Lance's auto-cleanup hook, whatever `lance.auto_cleanup.*` says; the
-/// hook lives on the linear commit path only (`record_successful_commit`).
+/// A detached commit never runs Lance's auto-cleanup hook, whatever
+/// `lance.auto_cleanup.*` says; the hook lives on the linear commit path only
+/// (`record_successful_commit`).
 #[tokio::test]
 async fn rfc_detached_only_detached_commit_never_triggers_auto_cleanup() {
     let dir = tempfile::tempdir().unwrap();
@@ -8766,9 +8758,8 @@ async fn stock_cleanup_retains_detached_versions_and_their_aged_files() {
     }
 }
 
-/// Detached-only RFC §Garbage collection, probe 2: a detached manifest lists
-/// every fragment of its version by its own file, so marking a version's
-/// files needs no walk of the chain behind it.
+/// A detached manifest lists every fragment of its version by its own file, so
+/// marking a version's files needs no walk of the chain behind it.
 #[tokio::test]
 async fn rfc_detached_only_detached_manifest_lists_every_fragment_of_its_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -8805,8 +8796,8 @@ async fn rfc_detached_only_detached_manifest_lists_every_fragment_of_its_version
     );
 }
 
-/// Detached-only RFC §Content writers, probe 3: two writers on one dataset
-/// take detached ids with no coordination and never collide; each id opens.
+/// Two writers on one dataset take detached ids with no coordination and never
+/// collide; each id opens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rfc_detached_only_detached_ids_do_not_collide_across_writers() {
     let dir = tempfile::tempdir().unwrap();
@@ -8848,9 +8839,9 @@ async fn rfc_detached_only_detached_ids_do_not_collide_across_writers() {
     }
 }
 
-/// Detached-only RFC §Content writers, probe 4: compaction is planned on a
-/// detached version and its `Rewrite` stages detached from it, the shape
-/// `TableStore::stage_compaction` takes once nothing is linear.
+/// Compaction is planned on a detached version and its `Rewrite` stages detached
+/// from it, the shape `TableStore::stage_compaction` takes once nothing is
+/// linear.
 #[tokio::test]
 async fn rfc_detached_only_rewrite_is_planned_on_and_staged_from_a_detached_version() {
     use lance::dataset::optimize::plan_compaction;
@@ -8930,9 +8921,8 @@ async fn rfc_detached_only_rewrite_is_planned_on_and_staged_from_a_detached_vers
     );
 }
 
-/// Detached-only RFC §Garbage collection, probe 5: transaction properties
-/// set on a staged transaction survive on its detached manifest and read
-/// back cold, by id and through `list_detached_manifests`.
+/// Transaction properties set on a staged transaction survive on its detached
+/// manifest and read back cold, by id and through `list_detached_manifests`.
 #[tokio::test]
 async fn rfc_detached_only_transaction_properties_are_readable_from_a_detached_manifest() {
     let dir = tempfile::tempdir().unwrap();
@@ -8979,9 +8969,9 @@ async fn rfc_detached_only_transaction_properties_are_readable_from_a_detached_m
     );
 }
 
-/// Detached-only RFC §Branches, probe 6: two detached chains from one base
-/// carry equal fragment and row ids, and one `Session` scans and merges
-/// each correctly with nothing of the other chain consumed.
+/// Two detached chains from one base carry equal fragment and row ids, and one
+/// `Session` scans and merges each correctly with nothing of the other chain
+/// consumed.
 #[tokio::test]
 async fn rfc_detached_only_two_chains_with_equal_ids_scan_and_merge_in_one_session() {
     let dir = tempfile::tempdir().unwrap();
@@ -9043,8 +9033,8 @@ async fn rfc_detached_only_two_chains_with_equal_ids_scan_and_merge_in_one_sessi
     );
 }
 
-/// Detached-only RFC §Resolution, probe 7: a dataset whose only linear
-/// manifest is `v1` opens cold by a detached id and chains on from it.
+/// A dataset whose only linear manifest is `v1` opens cold by a detached id and
+/// chains on from it.
 #[tokio::test]
 async fn rfc_detached_only_dataset_whose_only_linear_manifest_is_v1_opens_by_detached_id() {
     let dir = tempfile::tempdir().unwrap();
@@ -9072,9 +9062,9 @@ async fn rfc_detached_only_dataset_whose_only_linear_manifest_is_v1_opens_by_det
     assert_eq!(rfc0067_ids(&d3).await, vec!["a1", "a2", "c1", "d1", "e1"]);
 }
 
-/// Detached-only RFC Unresolved question 2, probe 8: Lance accepts a
-/// detached id as a branch source, but the branch has no head: the shallow
-/// clone keeps the source's version number (`Manifest::shallow_clone`).
+/// Lance accepts a detached id as a branch source, but the branch has no head:
+/// the shallow clone keeps the source's version number
+/// (`Manifest::shallow_clone`).
 #[tokio::test]
 async fn rfc_detached_only_lance_branch_from_a_detached_version_has_no_head() {
     let dir = tempfile::tempdir().unwrap();

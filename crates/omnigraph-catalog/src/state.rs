@@ -41,7 +41,7 @@ pub struct DatasetEntry {
     pub entity_count: u64,
     pub version_metadata: TableVersionMetadata,
     /// The `__manifest` version whose publish wrote this registration: the
-    /// clock the projection orders registrations by (RFC 0062).
+    /// clock the projection orders registrations by (ADR 0062).
     pub manifest_version: u64,
 }
 
@@ -65,9 +65,7 @@ impl DatasetEntry {
             && self.dataset_path == other.dataset_path
             && self.published_dataset_version == other.published_dataset_version
             && self.native_dataset_branch == other.native_dataset_branch
-            && self
-                .version_metadata
-                .same_read_witness(&other.version_metadata)
+            && self.version_metadata == other.version_metadata
     }
 }
 
@@ -87,7 +85,7 @@ pub struct ManifestState {
     pub writer_epoch: u64,
     /// The branch rows of this SAME manifest version's config map: the live
     /// branch set when the version is main's, a tree's tombstone otherwise
-    /// (RFC "Branch existence in the catalog"); decoded once per version and
+    /// (ADR "Branch existence in the catalog"); decoded once per version and
     /// shared by every state and snapshot of it.
     pub branch_rows: Arc<BranchRows>,
 }
@@ -1726,17 +1724,6 @@ pub(crate) async fn read_manifest_entries(
             Ok(dataset_entry(registration, &pin))
         })
         .collect()
-}
-
-pub(crate) async fn read_manifest_table_registrations(
-    dataset: &Dataset,
-) -> Result<Vec<TableRegistration>> {
-    Ok(read_manifest_rows_projected(dataset)
-        .await?
-        .tables
-        .into_iter()
-        .map(|table| table.registration)
-        .collect())
 }
 
 pub(crate) fn string_column<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {

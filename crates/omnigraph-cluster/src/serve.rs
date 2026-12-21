@@ -44,7 +44,7 @@ pub struct ServingBlockedGraph {
     pub root: PathBuf,
 }
 
-/// Everything a server needs to boot from the cluster catalog (RFC 0005).
+/// Everything a server needs to boot from the cluster catalog (ADR 0005).
 #[derive(Debug, Clone)]
 pub struct ServingSnapshot {
     pub graphs: Vec<ServingGraph>,
@@ -52,7 +52,7 @@ pub struct ServingSnapshot {
     pub policies: Vec<ServingPolicy>,
     pub diagnostics: Vec<Diagnostic>,
     /// The applied revision's `config_digest`: what a server booted from
-    /// reports as its `booted_serving_digest` (RFC 0049).
+    /// reports as its `booted_serving_digest` (ADR 0049).
     pub config_digest: Option<String>,
     /// The ledger revision and CAS this snapshot was read from.
     pub state_revision: u64,
@@ -106,7 +106,7 @@ impl RootBoundServingSnapshot {
         &self.canonical_root
     }
 
-    /// Discard the root binding and return the legacy snapshot projection.
+    /// Discard the root binding and return the serving snapshot.
     pub fn into_snapshot(self) -> ServingSnapshot {
         self.snapshot
     }
@@ -171,7 +171,7 @@ pub async fn admit_serving_snapshot(
 }
 
 /// [`admit_serving_snapshot`] for the storage root `cluster` read through the
-/// applied cluster root `base` (the graph shallow clone RFC): the lock and
+/// applied cluster root `base` (ADR "Graph shallow clone"): the lock and
 /// the admission stamps land under `cluster`, the serving input is the base's
 /// applied revision, and the base is never written. `cluster` is a storage
 /// root's URI: a clone root holds no declaration, so a config directory is
@@ -808,7 +808,7 @@ async fn read_snapshot_impl(
             diagnostics.push(Diagnostic::error(
                 "embedding_provider_profile_missing",
                 address.clone(),
-                "no applied embedding provider profile recorded; re-run `cluster apply` to backfill",
+                "no applied embedding provider profile recorded. Restore the cluster ledger from a trusted copy.",
             ));
             continue;
         };
@@ -859,7 +859,7 @@ async fn read_snapshot_impl(
                                         "embedding_provider_missing",
                                         address.clone(),
                                         format!(
-                                            "graph references `{provider_address}`, but no applied embedding provider profile is available; re-run `cluster apply`"
+                                            "graph references `{provider_address}`, but no applied embedding provider profile is available. Restore the cluster ledger from a trusted copy."
                                         ),
                                     ));
                                     None
@@ -963,8 +963,7 @@ async fn read_snapshot_impl(
                 CLUSTER_STATE_FILE,
                 "all applied graphs are quarantined by startup safety checks; resolve the graph-specific diagnostics, then retry",
             ));
-        } else if boot_state_revision == 0
-            || boot_state_cas.is_none()
+        } else if boot_state_cas.is_none()
             || !boot_config_digest.as_deref().is_some_and(|digest| {
                 digest.len() == 64
                     && digest
@@ -975,7 +974,7 @@ async fn read_snapshot_impl(
             diagnostics.push(Diagnostic::error(
                 "cluster_empty",
                 CLUSTER_STATE_FILE,
-                "an empty cluster requires an applied configuration digest, a positive state revision and an observed ledger CAS; run `cluster apply` before serving",
+                "an empty cluster requires an applied configuration digest and an observed ledger CAS. Run `cluster apply` before serving",
             ));
         } else if let Err(diagnostic) = backend.canonical_root() {
             // Empty serving still needs an actual storage root. Unlike a

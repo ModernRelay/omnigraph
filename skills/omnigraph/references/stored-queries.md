@@ -17,7 +17,7 @@ graphs:
     queries: queries/            # discover every `query <name>` in queries/*.gq
 ```
 
-`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map; an unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name fails `cluster validate` (`T83` within one file, `duplicate_query_name` across files). A relative `queries` path must stay inside the config
+`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map; an unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name within a graph fails `cluster validate` (`T83` within one file, `duplicate_query_name` across files). A relative `queries` path must stay inside the config
 directory: a `..` segment fails with `config_path_escape`, and a symbolic link
 on the path (or a symlinked discovered `.gq` file) fails with
 `config_path_symlink`. `cluster apply` publishes them to the content-addressed catalog, and the `--target` server type-checks and serves every applied query. Every applied query is listed.
@@ -58,7 +58,11 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
   validate the bundle, and apply the rewritten registry in the
   same step as the binary switch.
 - Both commands take a local cluster root `--target LOCAL_PATH`; `--graph` narrows the
-  operation to one declared graph. `queries list` also takes a server or managed target,
+  operation to one declared graph. An unknown graph fails. A graph with no queries
+  returns an empty list. Local listings prefix signatures with `[graph_id]`,
+  including with `--graph`. In JSON, use `graph_id` and `name` together because
+  multiple graphs can use the same name.
+- `queries list` also takes a server or managed target,
   where `--graph` or the target's `default_graph` selects the graph and `--json`
   prints the route's body: its parameters carry `kind` (`string`, `int`, `list`
   with `item_kind`, `vector` with `vector_dim`, ...) rather than the root
@@ -75,8 +79,11 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
 | `GET /graphs/{graph_id}/queries` | `read` | Typed tool catalog of the served queries. Graph-wide (branch-independent; `read` authorized against `main`). |
 | `POST /graphs/{graph_id}/queries/{query_name}` | `invoke_query` (+ `change` for a stored mutation) | Invoke a named query. The server supplies the `.gq` source. A stored mutation cannot target a `snapshot` (`400`); a param type error is a structured `400` naming the param. |
 
-The JSON body accepts `params`, `expect_mutation` and either `branch`
-(default `main`, also the write target) or `snapshot` (reads only).
+Send a JSON body with `expect_mutation` even for parameterless calls.
+Use `false` for a read or `true` for a mutation, including conditional writes.
+Missing or mismatched intent returns `400` before execution. The CLI and MCP
+set this field from the verb. Optional inputs are `params` and either
+`branch` (default `main`, also the write target) or `snapshot` (reads only).
 Unknown fields, URL parameters and undeclared names inside `params`
 return `400`. Omit a nullable parameter to bind null.
 Branch/snapshot access stays enforced by the inner `read`/`change`

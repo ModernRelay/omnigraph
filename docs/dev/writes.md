@@ -103,18 +103,12 @@ before any effect, a version above the captured head, a schema contract
 other than the accepted one, an unsupported or released version, a
 version whose head row is another commit, and any pinned table version that
 no longer opens (cleanup reclaimed it) or misses an object its manifest
-references. The collector's sweep deletes a version's files before its
-manifest, so a manifest that opens proves nothing after an interrupted run:
-every object of every pin the captured head does not also hold (the head's
-pins are roots, whose files the collector never deletes) is probed, as the
-collector oracle probes retained roots. The probe runs under the exclusive
-schema permit every write waits on, so it opens the pins and probes their
-objects with bounded concurrency and stops at the first missing object; it
-still sends one request per object of those pins. The probe stands in for a
-property the collector does not yet give every reader: a manifest that is
-present names only objects that are present. A sweep that deleted a version's
-manifest before its files would give it, and the probe would then reduce to
-opening each pin. Collection keeps the new branch's base version, and with
+references. Cleanup removes all selected manifests of one table location
+before deleting their files. This keeps a stopped sweep from damaging any
+version that still opens. A branch start also checks for independently
+missing objects. It probes every object of each pin the captured head does
+not hold. The probe runs under the exclusive schema permit with bounded
+concurrency and stops at the first missing object. Collection keeps the new branch's base version, and with
 it the commit's pins, while the branch lives.
 An unpublished commit and an unattached snapshot are detached `__manifest`
 versions that no branch history holds, and are refused.
@@ -126,7 +120,7 @@ reloads and refuses before writing a tree. Once the row lands, the engine
 installs the native ref and writes a shallow clone at the registered fork
 point (`install_branch_ref`, `create_branch_tree`). It checks `main` again
 in case a delete overtook creation. Cleanup owns trees with no live row
-(RFC 2026-11-19, "Branch existence in the catalog").
+([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)).
 
 For a captured main source at a canonical attached V2 manifest, the clone
 handler reuses the known location, size and ETag while the clone call is
@@ -173,7 +167,7 @@ Finalization acquires the root-shared gate order:
 
 1. the schema gate — ordinary writers take a shared permit. Contract
    changes, branch creation and writer claims take an exclusive permit
-   (see [RFC 2026-09-18-shared-schema-gate](../rfcs/2026-09-18-shared-schema-gate.md)).
+   (see [ADR 2026-09-18-shared-schema-gate](../adr/2026-09-18-shared-schema-gate.md)).
 2. target branch;
 3. `(table_key, branch)` queue entries in sorted order: the touched tables for
    a mutation, load or index build, the whole catalog for merge, optimize and
@@ -308,8 +302,7 @@ Detached candidate versions (an unpublished commit or an unattached snapshot
 before publication) carry the row and assert nothing. Other writes outside
 the publisher also carry no epoch assertion. These include `optimize`'s
 configuration commit.
-Branch control is three publications (RFC 2026-11-19,
-"Branch existence in the catalog"): the branch row a create publishes on
+Branch control is three publications ([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)): the branch row a create publishes on
 `main` and the retired row a delete publishes there assert `main`'s epoch, so
 `branch create` and `branch delete` are refused `writer_fenced` beside a
 process that claimed `main`; the tombstone a delete publishes on the branch's
@@ -327,17 +320,17 @@ physical-effect proofs:
 | Mutation / Load | One exact staged keyed, overwrite, or delete transaction per touched table | One graph commit |
 | SchemaApply | Existing-table metadata-only schema evolution (a detached `Project` for renamed and dropped columns, then a detached `Merge` adding nullable columns over the unchanged fragments; no data file written, no row read); original added-type Create or qualified reuse/detached replacement; complete table delta and replacement schema-contract row | One main-branch graph commit |
 | BranchMerge | Per table. A table the target left at the merge base: a pointer switch, the target's registration taking the source's pin. A table both sides changed: a chain of detached chunk commits on the target's pin (the bounded ordered diff), published as one pin per table (`exec/merge.rs`) | One target-branch graph commit |
-| EnsureIndices / full-text rebuild | One detached `CreateIndex` batch per productive table, published as a pin like a mutation's effect (RFC 0067); ordinary ensure leaves untrainable vector work pending, explicit FTS rebuild replaces postings from rows | One graph publication when work lands |
-| Optimize | One detached compaction `Rewrite` per productive table (Lance's plan plus every fragment still holding a dropped column), chained with a detached whole rebuild of each index whose coverage lags and a detached build of each declared-but-unbuilt index, published as pins (RFC 0067) | One main-branch graph commit with an exact CAS on the pins the batch was planned from |
-| Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([RFC](../rfcs/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
-| Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
+| EnsureIndices / full-text rebuild | One detached `CreateIndex` batch per productive table, published as a pin like a mutation's effect (ADR 0067); ordinary ensure leaves untrainable vector work pending, explicit FTS rebuild replaces postings from rows | One graph publication when work lands |
+| Optimize | One detached compaction `Rewrite` per productive table (Lance's plan plus every fragment still holding a dropped column), chained with a detached whole rebuild of each index whose coverage lags and a detached build of each declared-but-unbuilt index, published as pins (ADR 0067) | One main-branch graph commit with an exact CAS on the pins the batch was planned from |
+| Mutation or BranchMerge `as commit` | The writer's own physical adapter, unchanged | One unpublished commit ([ADR](../adr/2026-10-10-unpublished-graph-commits.md)): the complete result rows written as a detached version `D` of the target's `__manifest` with the recipe of their publication in the transaction property `omnigraph.unpublished_graph_commit`, addressed by the reserved root tag `unpublished_<id>` created put-if-absent at `D` under the same `ExactGraphHead` authority; the branch head is unchanged, a merge keeps its merge-input tags, and `commit publish "<id>"` later replays the recipe through this same door under the captured authority, required to allocate the same id |
+| Mutation `as unattached branch [on <id>]` | The writer's own physical adapter over the base's table pins: a root stages against the recorded target's live head, a child against its base snapshot's detached pins (`WriteTxn.unattached_base`, `revalidate_unattached_base`) | One unattached snapshot ([ADR](../adr/2026-10-11-unattached-graph-branches.md)): the complete result rows written as a detached version `D` of the recorded target's `__manifest` with the version 2 candidate property (`UnattachedCommitProperty`: id, root, parent, no row clock), addressed by the reserved tag `unattached_<root>_<C>` created put-if-absent at `D` and acknowledged only after the root authority is revalidated (`stage_unattached` + `confirm_unattached`); the branch head is unchanged, a child's `parent_commit_id` is its base, `commit publish` answers `unattached_cannot_publish` (409), `commit drop` cascades descendants-first, and every tag of a root expires with the captured target authority; never published |
 
 Branch creation and deletion publish control facts through the catalog
 publisher. The `branch` row on `main` determines whether a branch exists
-(RFC 2026-11-19, "Branch existence in the catalog"). Deletion publishes
+([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)). Deletion publishes
 a tombstone on the branch when it has a head, then retires the row on
 `main`. Each lifetime has a unique native name `{logical}.{ULID}`
-(see [RFC 0042](../rfcs/0042-incarnation-suffixed-branch-refs.md)).
+(see [ADR 0042](../adr/0042-incarnation-suffixed-branch-refs.md)).
 This name identifies both the row and the physical tree. A recreated
 branch gets a fresh path. Cleanup reclaims unreachable trees and staging.
 
@@ -475,7 +468,7 @@ conflict so the next run re-plans. A failure before publication leaves
 unpublished staging the collector reclaims once it is dead.
 
 A mutation, load or Blob write prepared before such a publication is carried
-over it ([RFC](../rfcs/2026-11-10-writes-carried-over-row-preserving-publications.md)).
+over it ([ADR](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md)).
 Under its gates, when the head moved, `revalidate_write_txn_carrying` checks
 that the schema contract, the table set and every registration's identity,
 location, native ref and row count are unchanged, and that every moved pin
@@ -736,10 +729,9 @@ A verified occupied candidate or exact fence receipt proves `NotPublished`;
 missing evidence remains `Unknown`. A stale no-op certificate is `NoOpRefused`.
 Settlement never replays the original schema, authorizes adopting a foreign
 contract into the achieved projection, or proves accepted native I/O has stopped. Prior-owner quiescence, current policy,
-exclusive admission and protected evidence remain caller obligations. These
-engine boundaries do not enable online server activation; the deployment
-protocol remains in the
-[server runtime RFC](../rfcs/2026-09-29-server-runtime-and-online-deployment.md).
+exclusive admission and protected evidence remain caller obligations. The
+server's deployment protocol, which builds on these boundaries, is recorded in
+[ADR: Server runtime and online deployment](../adr/2026-09-29-server-runtime-and-online-deployment.md).
 
 Branch merge follows it too, table by table. A table unchanged on the
 target since the merge base normally takes the source's pin without a
@@ -1155,8 +1147,8 @@ A new writer must:
 - prove bounds and crash windows at the owning layer.
 
 Design rationale and rejected alternatives live in
-[RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
-[RFC 0067](../rfcs/0067-detached-table-commits.md),
-[RFC 0022](../rfcs/0022-unified-write-path.md),
-[RFC 0023](../rfcs/0023-key-conflict-fencing.md), and
-[RFC 0028](../rfcs/0028-stable-schema-identity.md).
+[ADR: Detached-only tables](../adr/2026-09-21-detached-only-tables.md),
+[ADR 0067](../adr/0067-detached-table-commits.md),
+[ADR 0022](../adr/0022-unified-write-path.md),
+[ADR 0023](../adr/0023-key-conflict-fencing.md), and
+[ADR 0028](../adr/0028-stable-schema-identity.md).

@@ -387,7 +387,7 @@ impl DestinationIds<'_> {
 
 /// The slice being built (`ordinals` into the input batch, `dst` dense) and
 /// the dedup stamps: a destination stamped with the current source's
-/// generation was already emitted for it (first occurrence wins, v1's order).
+/// generation was already emitted for it (first occurrence wins).
 struct Walk {
     ordinals: Vec<u32>,
     dst: Vec<u32>,

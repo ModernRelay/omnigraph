@@ -2,7 +2,7 @@
 //! `helpers::cost` harness.
 //!
 //! A per-commit page has two derivation paths. When the commit's effect on a
-//! table is a proven row-set-preserving shape (RFC-030 §4.2), it is derived in
+//! table is a proven row-set-preserving shape (ADR 0030), it is derived in
 //! from the adjacent transaction's touched fragments: new child fragments and
 //! only the parent fragments that transaction updated or removed are streamed
 //! in id order. No secondary index is required, so absent and stale-index states

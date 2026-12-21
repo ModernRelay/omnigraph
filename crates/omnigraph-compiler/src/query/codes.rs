@@ -1,4 +1,4 @@
-//! The catalog of query compile diagnostic codes (RFC 0047). A code is
+//! The catalog of query compile diagnostic codes (ADR 0047). A code is
 //! stable once published: its meaning is frozen, its message text may
 //! improve. `Q…` codes are the parser's, `T…` codes the typechecker's, `P…`
 //! codes the planner's, `E…` codes a row refused while the query ran; the

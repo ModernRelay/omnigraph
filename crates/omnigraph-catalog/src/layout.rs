@@ -26,7 +26,7 @@ pub(crate) fn tree_has_no_head(error: &lance::Error) -> bool {
     tree_never_written(error) || matches!(error, lance::Error::DatasetNotFound { .. })
 }
 
-/// A failed read of the tree a live row names (RFC "Branch existence in the
+/// A failed read of the tree a live row names (ADR "Branch existence in the
 /// catalog" §Readers): no version under its `_versions/` is the not-ready
 /// verdict, a row whose create wrote no tree; the rest is the read's own.
 pub(crate) fn branch_tree_error(error: lance::Error, branch: &str) -> OmniError {
@@ -316,7 +316,7 @@ impl OpenedBranch {
     }
 }
 
-/// RFC "Branch existence in the catalog" §Readers: a chain whose head carries
+/// ADR "Branch existence in the catalog" §Readers: a chain whose head carries
 /// a tombstone refuses a reader's open and refresh with `branch_deleted`; the
 /// delete's own open and the collector's inventory read the row and go on.
 pub(crate) fn refuse_tombstoned(opened: &OpenedBranch, branch: Option<&str>) -> Result<()> {

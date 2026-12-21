@@ -248,8 +248,7 @@ pub(super) async fn drain_one(
 
 /// A produced batch under the schema the operator declared: columns matched
 /// by name, types exact, nothing missing or extra. A zero-row batch carries
-/// no data, so it is re-declared without a check (v1 shapes an empty
-/// hydration and an empty scan differently).
+/// no data, so it is re-declared without a check.
 pub(super) fn conform(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));

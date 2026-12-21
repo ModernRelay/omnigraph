@@ -1,9 +1,11 @@
 //! Applied cluster queries, policy tooling, and graph registry access.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use color_eyre::eyre::{Result, bail};
-use omnigraph_server::queries::{QueryRegistry, check};
+use omnigraph_cluster::{ServingGraph, ServingQuery};
+use omnigraph_server::queries::{QueryRegistry, RegistrySpec, check};
 use omnigraph_server::{PolicyEngine, PolicyRequest, PolicyTestConfig};
 
 use crate::app::Completion;
@@ -359,24 +361,37 @@ impl<'p> PolicyBundles<'p> {
     }
 }
 
-/// Build a `QueryRegistry` from a cluster serving snapshot's stored queries,
-/// optionally scoped to one graph. The `ServingQuery.source` is the
-/// digest-verified `.gq` content, so no file I/O or omnigraph.yaml is involved.
-fn registry_from_serving_queries(
-    queries: &[omnigraph_cluster::ServingQuery],
+/// A registry keys queries by name within one graph. Select the applied graphs
+/// first so a graph with no queries remains distinct from an unknown graph.
+fn query_specs_by_graph<'a>(
+    graphs: &'a [ServingGraph],
+    queries: Vec<ServingQuery>,
     graph: Option<&str>,
-) -> std::result::Result<QueryRegistry, Vec<omnigraph_server::queries::LoadError>> {
-    let specs: Vec<omnigraph_server::queries::RegistrySpec> = queries
+    cluster: &str,
+) -> Result<impl Iterator<Item = (&'a ServingGraph, Vec<RegistrySpec>)>> {
+    let mut selected: BTreeMap<_, _> = graphs
         .iter()
-        .filter(|q| graph.is_none_or(|g| q.graph_id == g))
-        .map(|q| omnigraph_server::queries::RegistrySpec {
-            name: q.name.clone(),
-            source: q.source.clone(),
+        .filter(|g| graph.is_none_or(|id| g.graph_id == id))
+        .map(|g| (g.graph_id.as_str(), (g, Vec::new())))
+        .collect();
+    if let Some(id) = graph
+        && selected.is_empty()
+    {
+        let cluster = omnigraph::storage::redacted_storage_uri(cluster);
+        bail!("graph `{id}` is not applied in cluster `{cluster}`");
+    }
+    for query in queries {
+        let Some((_, specs)) = selected.get_mut(query.graph_id.as_str()) else {
+            continue;
+        };
+        specs.push(RegistrySpec {
+            name: query.name,
+            source: query.source,
             expose: false,
             tool_name: None,
-        })
-        .collect();
-    QueryRegistry::from_specs_per_query(specs)
+        });
+    }
+    Ok(selected.into_values())
 }
 
 /// The registry's queries that fail to parse, each a breakage with its
@@ -421,30 +436,19 @@ pub(crate) async fn execute_queries_validate(
 ) -> Result<Completion> {
     let snapshot = read_serving_snapshot_or_report(binding).await?;
 
-    let cluster = binding.uri();
-    // Type-check per graph: each graph's stored queries against its own schema
-    // (read from the graph's applied storage root). A `--graph` filter scopes to
-    // exactly one graph; an unknown id is a loud error.
     let mut breakages = Vec::new();
     let mut warnings = Vec::new();
     let mut total = 0usize;
-    let mut matched_any = false;
-    for serving_graph in &snapshot.graphs {
-        if graph.is_some_and(|g| g != serving_graph.graph_id) {
-            continue;
-        }
-        matched_any = true;
-        // Per query: a query that fails to parse is a breakage beside the
-        // type refusals of the others, so one pass reports every query the
-        // upgrade must rewrite.
-        let registry =
-            match registry_from_serving_queries(&snapshot.queries, Some(&serving_graph.graph_id)) {
-                Ok(registry) => registry,
-                Err(errors) => {
-                    breakages.extend(registry_load_issues(errors));
-                    continue;
-                }
-            };
+    for (serving_graph, specs) in
+        query_specs_by_graph(&snapshot.graphs, snapshot.queries, graph, binding.uri())?
+    {
+        let registry = match QueryRegistry::from_specs_per_query(specs) {
+            Ok(registry) => registry,
+            Err(errors) => {
+                breakages.extend(registry_load_issues(errors));
+                continue;
+            }
+        };
         total += registry.unavailable().count();
         breakages.extend(unavailable_issues(&registry));
         let graph_binding = binding.for_uri(&serving_graph.root.to_string_lossy())?;
@@ -474,12 +478,6 @@ pub(crate) async fn execute_queries_validate(
             });
         }
     }
-    if let Some(graph_id) = graph {
-        if !matched_any {
-            bail!("graph `{graph_id}` is not applied in cluster `{cluster}`");
-        }
-    }
-
     let has_breakages = !breakages.is_empty();
     let output = QueriesValidateOutput {
         ok: !has_breakages,
@@ -505,25 +503,30 @@ pub(crate) async fn execute_queries_list(
     stdout: &mut dyn Write,
 ) -> Result<()> {
     let snapshot = read_serving_snapshot_or_report(binding).await?;
-    let registry = registry_from_serving_queries(&snapshot.queries, graph).map_err(|errors| {
-        color_eyre::eyre::eyre!(
-            "stored-query registry failed to load:\n  {}",
-            errors
-                .iter()
-                .map(|e| e.to_string())
-                .collect::<Vec<_>>()
-                .join("\n  ")
-        )
-    })?;
+    let mut queries = Vec::new();
+    let mut unavailable = Vec::new();
+    for (serving_graph, specs) in
+        query_specs_by_graph(&snapshot.graphs, snapshot.queries, graph, binding.uri())?
+    {
+        let graph_id = &serving_graph.graph_id;
+        let registry = QueryRegistry::from_specs_per_query(specs).map_err(|errors| {
+            color_eyre::eyre::eyre!(
+                "stored-query registry for graph `{graph_id}` failed to load:\n  {}",
+                errors
+                    .iter()
+                    .map(|e| e.to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            )
+        })?;
 
-    let output = QueriesListOutput {
-        unavailable: registry
-            .unavailable()
-            .map(omnigraph_server::api::unavailable_query_output)
-            .collect(),
-        queries: registry
-            .iter()
-            .map(|q| QueriesListItem {
+        unavailable.extend(registry.unavailable().map(|q| output::UnavailableEntry {
+            graph_id: graph_id.clone(),
+            query: omnigraph_server::api::unavailable_query_output(q),
+        }));
+        queries.extend(registry.iter().map(|q| {
+            QueriesListItem {
+                graph_id: graph_id.clone(),
                 name: q.name.clone(),
                 mcp_expose: q.expose,
                 tool_name: q.tool_name.clone(),
@@ -541,11 +544,18 @@ pub(crate) async fn execute_queries_list(
                         default: p.default.as_ref().map(omnigraph_api_types::literal_json),
                     })
                     .collect(),
-            })
-            .collect(),
-    };
+            }
+        }));
+    }
 
-    output::write_queries_list(&output, json, stdout)?;
+    output::write_queries_list(
+        &QueriesListOutput {
+            queries,
+            unavailable,
+        },
+        json,
+        stdout,
+    )?;
     Ok(())
 }
 
@@ -555,14 +565,22 @@ mod tests {
 
     #[test]
     fn stored_query_parse_failures_keep_diagnostics_in_validation_output() {
-        let queries = vec![omnigraph_cluster::ServingQuery {
+        let graph = |id: &str| ServingGraph {
+            graph_id: id.to_string(),
+            root: Default::default(),
+            embedding: None,
+            external_blob_policy: omnigraph::ExternalBlobPolicy::Deny,
+        };
+        let graphs = [graph("g"), graph("other")];
+        let queries = vec![ServingQuery {
             graph_id: "g".to_string(),
             name: "broken".to_string(),
             source: "query broken { match { $p: Person } return { $p.name } }".to_string(),
         }];
-        // A query that fails to parse is held unavailable with its
-        // refusal, which validation reports as a breakage.
-        let registry = registry_from_serving_queries(&queries, Some("g")).unwrap();
+        let mut registries = query_specs_by_graph(&graphs, queries, None, "cluster")
+            .unwrap()
+            .map(|(_, specs)| QueryRegistry::from_specs_per_query(specs));
+        let registry = registries.next().unwrap().unwrap();
         assert!(registry.lookup("broken").is_none());
         let output = QueriesValidateOutput {
             ok: false,
@@ -578,11 +596,7 @@ mod tests {
             error["diagnostic"]["suggestion"]["edits"][0]["replacement"],
             "()"
         );
-        assert!(
-            registry_from_serving_queries(&queries, Some("other"))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(registries.next().unwrap().unwrap().is_empty());
     }
 
     #[tokio::test]

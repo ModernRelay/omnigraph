@@ -215,7 +215,17 @@ impl Graph {
             return ("401 Unauthorized", json!({"error": "unknown bearer token"}));
         };
         match (request.method.as_str(), path) {
-            ("GET", "/graphs/bench/schema") => ("200 OK", json!({"schema_source": SCHEMA})),
+            ("GET", "/graphs/bench/schema") => {
+                let names = omnigraph_compiler::SYSTEM_COLUMNS_V3;
+                (
+                    "200 OK",
+                    json!({
+                        "schema_source": SCHEMA,
+                        "system_columns": {"id": names.id, "src": names.src, "dst": names.dst},
+                        "catalogue_source": omnigraph_compiler::catalogue_declarations(),
+                    }),
+                )
+            }
             ("GET", "/graphs/bench/snapshot") => {
                 let dataset = |kind: &str, name: &String, rows: u64| {
                     json!({
@@ -253,12 +263,13 @@ impl Graph {
                     &self.rows,
                     request.body["query"].as_str().unwrap_or_default(),
                 ) {
-                    Ok(rows) => (
+                    Ok((columns, rows)) => (
                         "200 OK",
                         json!({
                             "query_name": request.body["name"],
                             "target": {"branch": request.body["branch"], "snapshot": null},
                             "row_count": rows.len(),
+                            "columns": columns,
                             "rows": rows,
                         }),
                     ),
@@ -331,7 +342,10 @@ impl Graph {
 /// The rows of `match { $v: Table[, $v.column = literal] } return { ... }`,
 /// the one shape the provisioning count, the readback and these workloads
 /// ask: `count($v) as n`, or `$v.column` projections named `v.column`.
-fn select(rows: &BTreeMap<String, Vec<Value>>, source: &str) -> Result<Vec<Value>, String> {
+fn select(
+    rows: &BTreeMap<String, Vec<Value>>,
+    source: &str,
+) -> Result<(Vec<String>, Vec<Value>), String> {
     let shape = || format!("the stand-in does not answer `{source}`");
     let (_, rest) = source.split_once("match {").ok_or_else(shape)?;
     let (pattern, returned) = rest.split_once("return {").ok_or_else(shape)?;
@@ -365,23 +379,29 @@ fn select(rows: &BTreeMap<String, Vec<Value>>, source: &str) -> Result<Vec<Value
         .collect();
     let returned = returned.trim_end_matches(|c: char| c == '}' || c.is_whitespace());
     if returned.trim().starts_with("count(") {
-        return Ok(vec![json!({"n": matched.len()})]);
+        return Ok((vec!["n".to_string()], vec![json!({"n": matched.len()})]));
     }
     let reference = format!("${variable}.");
     let columns = returned
         .split(',')
         .map(|projected| projected.trim().strip_prefix(&reference).ok_or_else(shape))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(matched
+    let names: Vec<_> = columns
+        .iter()
+        .map(|column| format!("{variable}.{column}"))
+        .collect();
+    let rows = matched
         .into_iter()
         .map(|row| {
-            columns
+            names
                 .iter()
-                .map(|column| (format!("{variable}.{column}"), row[*column].clone()))
+                .cloned()
+                .zip(columns.iter().map(|column| row[*column].clone()))
                 .collect::<serde_json::Map<_, _>>()
                 .into()
         })
-        .collect())
+        .collect();
+    Ok((names, rows))
 }
 
 /// The stand-in listening on a loopback port: one thread per connection, each
@@ -666,56 +686,13 @@ async fn a_clone_repetition_drives_the_seeded_server_and_reads_back_over_http() 
     );
 }
 
-/// A `rebuild` point still plans and its records still validate, but the
-/// worker runs no repetition of it: the level is the past records' alone.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_rebuild_point_plans_for_its_records_and_runs_no_repetition() {
-    let plan = server_point(SERVED_WORKLOAD, Some(ResetMode::Rebuild)).unwrap();
-    assert_eq!(plan.definition.protocol.reset, ResetMode::Rebuild);
-    let tokens = tokens(3);
-    let bound = plan
-        .bind(
-            &"c".repeat(64),
-            crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
-        )
-        .unwrap();
-    let input = OwnedServerInput {
-        target: ServerTarget {
-            url: "http://127.0.0.1:1".into(),
-            graph: OWNED_SERVER_GRAPH.into(),
-            token: Some(tokens[STEPS].clone()),
-        },
-        session_tokens: tokens[1..].to_vec(),
-        server_sha256: "d".repeat(64),
-    };
-    let refusal = RepetitionInputV2::OwnedServer {
-        input: Box::new(input.clone()),
-    }
-    .validate(&bound)
-    .unwrap_err();
-    assert!(refusal.contains("disagrees"), "{refusal}");
-    let mut signals = Signals::default();
-    let refusal = execute_owned_server_rep_signaled(1, &bound, &input, &mut signals)
-        .await
-        .unwrap_err()
-        .message;
-    assert!(refusal.contains("reset: clone"), "{refusal}");
-    let refusal = validate_run_options(
-        &plan,
-        &RunOptions {
-            store: Some("/tmp/bench-store".into()),
-            server_product: Some(ServerProduct::Beside),
-            ..RunOptions::default()
-        },
-    )
-    .unwrap_err()
-    .message;
-    assert!(refusal.contains("no run plans it"), "{refusal}");
-    assert_ne!(
-        plan.planned_sha256,
-        clone_point().planned_sha256,
-        "the rebuild point and the clone point of one scenario are two points"
-    );
+#[test]
+fn a_server_case_rejects_the_retired_rebuild_reset() {
+    let source = yaml_serde::to_string(&clone_point().definition).unwrap();
+    let retired = source.replace("reset: clone", "reset: rebuild");
+    let diagnostics = crate::case::parse_case(&retired).into_result().unwrap_err();
+    assert_eq!(diagnostics[0].code, "invalid_case_yaml");
+    assert!(diagnostics[0].message.contains("rebuild"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1177,7 +1154,7 @@ fn a_clone_server_point_runs_with_a_local_store_and_a_server_binary_and_nothing_
 
 /// The record a run of the clone point publishes around `sample`: the
 /// product's build with its server binary, the base it bound with its frozen
-/// cluster root, and the server's peak, on the legacy fixture's machine.
+/// cluster root and the server's peak memory use.
 async fn owned_server_record(
     bound: BoundGqt,
     input: &OwnedServerInput,
@@ -1207,9 +1184,7 @@ async fn owned_server_record(
         .bind(&summary.logical_content_sha256, &summary.algorithm)
         .unwrap();
     (sample.peak_rss_bytes, sample.client_peak_rss_bytes) = (Some(1 << 20), Some(1 << 20));
-    let legacy = crate::record::tests::valid_record_fixture();
-    let mut invocation = legacy.invocation;
-    invocation.invocation_id.replace_range(25..26, "F");
+    let invocation = crate::record::tests::invocation(b'F');
     let elapsed = sample.elapsed_us;
     let observed = sample.concurrent.clone().unwrap();
     ConcurrentRunRecordV1 {
@@ -1240,10 +1215,10 @@ async fn owned_server_record(
                 source_commit: None,
                 requested_commit: None,
                 server_executable_sha256: Some(input.server_sha256.clone()),
-                harness: legacy.sut,
+                harness: crate::record::tests::sut(),
             })),
-            machine: Some(legacy.machine),
-            backend: Some(legacy.backend),
+            machine: Some(crate::record::tests::machine()),
+            backend: Some(crate::record::tests::backend()),
             fixture: None,
             dataset_cache_hit: Some(false),
             base: Some(BaseEvidenceV1 {
@@ -1289,7 +1264,9 @@ async fn owned_server_record(
                 },
                 raw_samples: vec![sample],
                 layer_presence: layer_presence(Target::Server),
-                claim_policy: legacy.measurements.claim_policy,
+                claim_policy: crate::record::ClaimPolicyV1 {
+                    floor_multiplier_millis: crate::record::DEFAULT_FLOOR_MULTIPLIER_MILLIS,
+                },
             },
         },
     }
@@ -1359,18 +1336,15 @@ async fn an_owned_server_record_round_trips_projects_and_refuses_what_it_does_no
         let refusal = validate_concurrent(&changed).unwrap_err().message;
         assert!(refusal.contains(needle), "{name}: {refusal}");
     }
-    let mut older = record.clone();
-    older.record.run.run_spec.protocol.reset = ResetMode::Rebuild;
-    older.record.base.as_mut().unwrap().cluster = None;
-    rehash_record(&mut older.record);
-    validate_concurrent(&older).unwrap_or_else(|error| {
-        panic!("a record of the older rebuild level, with no frozen cluster root, still validates: {error}")
-    });
-    let older_text = String::from_utf8(canonical_bytes(&older).unwrap()).unwrap();
-    assert!(
-        !older_text.contains("\"cluster\""),
-        "a record of the older level keeps its bytes, with no cluster key: {older_text}"
-    );
+    let mut retired = serde_json::to_value(&record).unwrap();
+    retired["record"]["run"]["run_spec"]["protocol"]["reset"] = json!("rebuild");
+    retired["record"]["base"]
+        .as_object_mut()
+        .unwrap()
+        .remove("cluster");
+    let refusal = serde_json::from_value::<ConcurrentRunRecordV1>(retired).unwrap_err();
+    assert!(refusal.to_string().contains("rebuild"), "{refusal}");
+
     let mut rekeyed = record.clone();
     rekeyed
         .record
@@ -1425,8 +1399,8 @@ mod process {
     use crate::gqt_server_process::{
         LISTEN_ADDR_PREFIX, ServerDeadlines, ServerProcess, apply_cluster, write_cluster_config,
     };
+    use crate::gqt_supervisor::test_support::worker_script;
     use crate::store::{FixtureStore, ServerRoot};
-    use crate::supervisor::tests::worker_script;
 
     /// A stand-in for the server binary: it records how it was started, prints
     /// the address in `STAND_IN_ADDRESS` as a server prints its own, and

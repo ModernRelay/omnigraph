@@ -155,7 +155,7 @@ fn saved_plan_version_refuses_both_legacy_and_future_readers() {
     assert!(encoded["body"]["plan"].is_object());
     assert_eq!(round_trip(&bound), bound);
 
-    for version in [1, 2, 3, 4, 5, 6, 7] {
+    for version in 1..BOUND_PLAN_VERSION {
         let mut older = encoded.clone();
         older["bound_plan_version"] = serde_json::json!(version);
         assert!(

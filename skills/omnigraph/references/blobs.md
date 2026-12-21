@@ -155,9 +155,8 @@ null cell. An admitted write finishes even if the client disconnects.
 
 ## Lifecycle
 
-A reader stays pinned to the snapshot selected when it opens. Explicit
-`cleanup` (including table versions only a deleted branch kept) can reclaim
-bytes needed by a long read, so quiesce such readers first; branch deletion and
+A managed reader keeps its captured bytes through cleanup in the same
+process. Stop readers in other processes before cleanup. Branch deletion and
 schema drops alone defer reclamation to `cleanup`. Blob-aware compaction is
 supported.
 

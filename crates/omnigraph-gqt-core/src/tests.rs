@@ -1453,8 +1453,10 @@ fn refuses_affected_expect_missing_a_count() {
 
 #[test]
 fn refuses_unknown_expect_mode() {
-    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- expect sorted\n");
-    assert!(refusal("x", &text).contains("unknown expect mode"));
+    for (prior, mode) in [("", "sorted"), (EXPECT, "same as v1")] {
+        let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{prior}--- expect {mode}\n");
+        assert!(refusal("x", &text).contains(&format!("unknown expect mode `{mode}`")));
+    }
 }
 
 #[test]
@@ -2103,6 +2105,7 @@ mod result_contract {
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: vec![],
+                estimate: None,
             },
         );
         plan.set_root(root);
@@ -4626,4 +4629,36 @@ fn a_route_admits_the_needs_it_offers() {
     for capability in Capability::ALL {
         assert!(!capability.name().is_empty());
     }
+}
+
+/// A plan section needs the plan capability on every step that takes one, a
+/// mutation and a `branch merge` as a query and a load, so a route that
+/// offers no plan refuses the case.
+#[test]
+fn a_plan_claim_on_a_write_needs_the_plan_capability_issue_1726() {
+    const PLAN: &str = "--- expect plan\nload write: overwrite fragments\n";
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}{PLAN}{CREATE}--- mutate\nbranch merge b0\n{EXPECT_OK}{PLAN}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    assert_eq!(
+        case.needs()
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [(Some(1), Capability::Plan), (Some(3), Capability::Plan)]
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect plan on a mutation: plan), step 3 (expect plan on a branch merge: plan); it offers nothing"
+        ),
+        "{served}"
+    );
+    let process = admit_process_workload(&case, 0).unwrap_err();
+    assert!(
+        process
+            .contains("step 1 (expect plan on a mutation), step 3 (expect plan on a branch merge)"),
+        "{process}"
+    );
 }

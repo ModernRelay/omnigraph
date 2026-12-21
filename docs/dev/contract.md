@@ -371,7 +371,7 @@ and where a wait is long today is in `D7` and `D8`.
 | Pair | One side is refused when |
 |---|---|
 | `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
-| `read+reclaim` | The read names a commit that `cleanup` removes `G5` |
+| `read+reclaim` | Cleanup has already reclaimed the version the read needs. An admitted read keeps its captured data through completion, including later ranges and batches from the same reader |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The write lands after its branch was deleted |
 | `write+maintain` | A write lands on the branch before an `index build` finishes: the build is refused |
@@ -538,10 +538,15 @@ Full rules: [queries](../user/queries/index.md),
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
-5. `write:5` A `load` has a mode, named as the keyed writes are. `insert`
+5. `write:5` Every load names a mode. JSON loads refuse duplicate members,
+   unknown fields and values of the wrong type, even on nullable properties.
+   A supplied id on a keyed type must match its complete derived id exactly.
+   Edge endpoints use those same ids. Missing CSV columns omit properties.
+   A present empty cell supplies null. `insert`
    refuses an id that exists. A load rejects duplicate declared keys.
    `upsert` requires a declared key and preserves omitted properties on a
    match. A `replace` load writes whole rows by id, even on an unkeyed type.
+   For an unkeyed edge with a repeated explicit id, it keeps the last row.
    `overwrite` makes each type in the batch exactly the batch's rows and
    leaves other types unchanged.
    The old names `append` and `merge` are refused, with `insert` and
@@ -685,6 +690,11 @@ Full rules: [schema](../user/schema/index.md).
 1. `reclaim:1` `cleanup` removes commits outside the keep rule (`--keep`,
    `--older-than`). It keeps every live head, each still-retained merge base selected by the captured heads, and every unexpired proposal or snapshot. On a fresh v20 graph, cleanup records its decision on `main` before deleting. A fork or merge that needs a released snapshot refuses even if its files still exist. A change-feed cursor retains nothing: a
    consumer behind the keep rule is refused and installs a new baseline.
+   Cleanup leaves independent native table branches and their borrowed files
+   intact. Neither a branch name nor its absence from the catalog grants
+   permission to delete it. An interrupted cleanup leaves each affected table
+   version readable or reports it as reclaimed. Files left without a version
+   may remain until a later cleanup after their seven-day retention window.
 2. `reclaim:2` `cleanup` asks for consent in the CLI only.
 3. `reclaim:3` Removing a graph from a cluster deployment deletes its whole
    root.
@@ -746,9 +756,9 @@ statement. "See" names the invariant or the design that bears on it.
 | Gap | Where | Today | See |
 |---|---|---|---|
 | `G1` | `E4` | On a local filesystem an acknowledged commit survives a crash of the process, not necessarily a power loss. On an object store it is stored for good at success | Invariants deny-list: no acknowledgement before durable visibility |
-| `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md), accepted, in progress |
+| `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [Graph access and cross-process writes](../adr/2026-10-16-graph-access-serving-and-cross-process-writes.md), accepted, in progress |
 | `G3` | `E7`, `maintain.changes`, `read:4` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7; [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft: `bm25` exact under every index state |
-| `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [RFC 0029](../rfcs/0029-azure-blob-storage.md), accepted, in progress |
+| `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [ADR 0029](../adr/0029-azure-blob-storage.md), accepted, in progress |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
 | `G6` | `write.changes` | A write that selects nothing publishes nothing, but a write that changes no value still publishes a commit, and so does a load with no rows. After GQ 3 only a repeated `upsert`, `replace` or load row, or an `update` assigning a Blob, does: proving one unchanged costs reads on every run. A `skip` load that rejected every record publishes none (`write:8`) | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
@@ -757,7 +767,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G10` | `read:8` | The feed is polled. It filters by kind, type and operation, with no condition over the changed entities | No design yet |
 | `G11` | `branch:3` | A branch listing shows head, origin and times, not owner, task or changed entities | No design yet |
 | `G12` | `read:9` | Types and properties carry descriptions, and nothing searches them | No design yet |
-| `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../rfcs/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
+| `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | [Graph access and cross-process writes](../adr/2026-10-16-graph-access-serving-and-cross-process-writes.md) |
 | `G14` | `read:1`, `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), accepted with this page's statements; implemented by [#1316](https://github.com/ModernRelay/omnigraph/pull/1316), draft |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 | `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |

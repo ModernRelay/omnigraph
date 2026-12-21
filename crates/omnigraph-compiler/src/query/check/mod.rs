@@ -5939,7 +5939,12 @@ impl Ctx<'_> {
             .catalog
             .node_types
             .get(endpoint)
-            .and_then(|n| n.key_property().and_then(|k| n.properties.get(k)).cloned())
+            .and_then(|n| {
+                n.key.as_deref().and_then(|key| match key {
+                    [k] => n.properties.get(k).cloned(),
+                    _ => None,
+                })
+            })
             .unwrap_or_else(|| PropType::scalar(ScalarType::String, false));
         if let Expr::Variable(v) = value
             && let Some(ty) = sc.col(v)

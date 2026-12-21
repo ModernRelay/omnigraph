@@ -97,15 +97,6 @@ pub(crate) struct OptimizeArgs {
 }
 
 #[derive(Debug, Args)]
-pub(crate) struct RebuildFullTextIndexesArgs {
-    /// Branch to rebuild; other branches and historical snapshots are unchanged
-    #[arg(long, default_value = "main")]
-    pub(crate) branch: String,
-    #[arg(long)]
-    pub(crate) json: bool,
-}
-
-#[derive(Debug, Args)]
 pub(crate) struct CleanupArgs {
     /// Number of recent graph commits to keep on every live branch. Either
     /// `--keep` or `--older-than` (or both) must be set.

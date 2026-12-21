@@ -4,7 +4,8 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use omnigraph::Session;
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::Omnigraph;
+use omnigraph::db::ReadTarget;
 use omnigraph::error::OmniError;
 use omnigraph::storage::StorageAdapter;
 use omnigraph_compiler::ir::core::CoreRead;
@@ -62,8 +63,7 @@ pub fn admit_ungated_case(
                 .into(),
         );
     }
-    admit_workers_within(case, host, bound)?;
-    Ok(())
+    admit_workers_within(case, host, bound)
 }
 
 /// The half of a run that changes what a step does: the store a restart

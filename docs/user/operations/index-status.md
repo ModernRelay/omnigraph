@@ -15,6 +15,10 @@ property has one row for each index kind its declaration builds: a plain
 full-text index, an enum or `Bool` is a BITMAP, a list a LABEL_LIST, and a
 vector property a vector index for its declared distance.
 
+A new branch report reads the current branch head, even if another handle
+has advanced it and run cleanup. The report uses the schema and table versions
+from that same snapshot. A load receipt still reports the load's own commit.
+
 ## The states
 
 | State | Meaning | Cost to a read | Remedy |

@@ -1898,7 +1898,7 @@ fn local_cli_actor_flag_records_explicit_actor() {
     assert_eq!(result["actor_id"], "act-bruno");
 }
 
-/// "Applied means serving" (RFC-005): converge a cluster with the
+/// "Applied means serving" (ADR 0005): converge a cluster with the
 /// CLI, boot the real omnigraph-server binary with --cluster, and serve the
 /// applied stored query over HTTP with zero omnigraph.yaml involvement.
 #[test]
@@ -1974,7 +1974,7 @@ graphs:
             "{}/graphs/knowledge/queries/find_person",
             server.base_url
         ))
-        .json(&serde_json::json!({"params": {"name": "Ada"}}))
+        .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
         .send()
         .unwrap();
     assert!(response.status().is_success(), "{:?}", response.status());
@@ -2189,7 +2189,7 @@ fn invoke_query(
 ) -> (u16, serde_json::Value) {
     let response = client
         .post(format!("{base_url}/graphs/{graph}/queries/{query}"))
-        .json(&serde_json::json!({ "params": params }))
+        .json(&serde_json::json!({ "expect_mutation": false, "params": params }))
         .send()
         .unwrap();
     let status = response.status().as_u16();
@@ -2496,7 +2496,7 @@ policies:
                 server.base_url
             ))
             .bearer_auth(token)
-            .json(&serde_json::json!({"params": {"name": "Ada"}}))
+            .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
             .send()
             .unwrap()
     };
