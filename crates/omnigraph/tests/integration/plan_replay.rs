@@ -1666,6 +1666,23 @@ query closest($q: Vector(4)) {
     order { $distance }
     limit 2
 }
+query closest_projected($q: Vector(4)) {
+    match {
+        let $pop = { match { $d: Doc } return { $d, $d.slug as $label } },
+        from nearest($pop, $d.embedding, $q, k: 2) as $distance
+    }
+    return { $label, $distance as $first, $distance as $again }
+    order { $distance }
+}
+query sorted_distances($q: Vector(4)) {
+    match {
+        let $pop = { match { $d: Doc } return { $d, $d.slug as $label } },
+        from distance($pop, $d.embedding, $q) as $distance
+    }
+    return { $label, $distance as $first, $distance as $again }
+    order { $distance }
+    limit 2
+}
 query distinct_scores($a: String) {
     match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.text, $a) as $score }
     return distinct { $d.slug, $score as $relevance }
@@ -1718,6 +1735,13 @@ query unranked() {
             &closest,
             ranking(SearchFunction::Nearest, &["_distance"]),
         ),
+        (
+            RANKED,
+            "closest_projected",
+            &closest,
+            ranking(SearchFunction::Nearest, &["first", "again"]),
+        ),
+        (RANKED, "sorted_distances", &closest, None),
         (
             DOC_QUERIES,
             "fused",
