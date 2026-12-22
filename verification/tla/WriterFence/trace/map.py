@@ -414,6 +414,13 @@ def observations(lines):
             if not write["applied"]:
                 lost.add(sender)
                 emit({})  # it lost its version: the claim loads again
+        if (not write["applied"] and key.endswith("/__cluster/lock.json") and write["method"] == "create"
+                and starting is not None):
+            # A start first tries to create the lock, which exists: the create loses, and the
+            # process is idle again and takes the lock over (Acquire, then Answer on a lost
+            # create). Nothing the store shows tells a lost create from none, so this observation
+            # does not force the model to take the step; it marks where the step fits.
+            emit({"pc": of(starting, "idle"), "alive": of(starting, True)})
         if not write["applied"]:
             continue  # a request the store answered and did not apply changes no state
         if key.endswith("/__cluster/lock.json"):

@@ -326,38 +326,23 @@ def mutants(model, args):
     return 1 if failed else 0
 
 
-def trigger_paths(workflow):
-    """-> {trigger: the entries of its `paths:` list} for the triggers of a workflow that have one.
-    An entry is a list item of the block under `paths:`, quoted either way or not at all; a
-    commented line is not one. An entry that begins with `!` is an exclusion and is returned as
-    written, for the caller to refuse."""
-    found = {}
-    for trigger, body in re.findall(r"^  (\w+):\n((?:(?:    .*)?\n)+)", workflow, re.M):
-        block = re.search(r"^    paths:\n((?:(?:      .*)?\n)+)", body, re.M)
-        if block:
-            items = re.findall(r"^      -[ \t]+(.*?)[ \t]*$", block.group(1), re.M)
-            found[trigger] = {re.sub(r"""^(["']?)(.*?)\1(?:[ \t]+#.*)?$""", r"\2", item) for item in items}
-    return found
-
-
 def lint(model, args):
-    triggers = trigger_paths(open(WORKFLOW).read())
-    found = []
+    # One reader of the workflow's `paths:` lists, check.py's: it reads a list strictly and
+    # reports an exclusion, a `paths-ignore` and every line it cannot read.
+    import check
+    triggers, found = check.workflow_paths(open(WORKFLOW).read())
+    triggers = dict(triggers)
     files = model.source.get("files", [])
     if not files:
         found.append(f"{model.name}/trace/SOURCE names no `files:`")
     for trigger in ("pull_request", "push"):
         if trigger not in triggers:
             found.append(f"tla.yml: no `{trigger}` trigger with a `paths:` list")
-        # A later `!path` takes a path back out, so no entry may be an exclusion.
-        for entry in sorted(triggers.get(trigger, ())):
-            if entry.startswith("!"):
-                found.append(f"tla.yml: `{trigger}` excludes `{entry}`; a `paths:` list here holds no exclusion")
     for path in files:
         if not os.path.exists(os.path.join(ROOT, path)):
             found.append(f"{model.name}/trace/SOURCE: {path} does not exist")
         for trigger, paths in triggers.items():
-            if trigger in ("pull_request", "push") and path not in paths:
+            if path not in paths:
                 found.append(f"{model.name}/trace/SOURCE: {path} is not a `paths:` entry of `{trigger}` in tla.yml")
     for line in found:
         print("FAIL", line)

@@ -33,7 +33,8 @@
 (* Shutdown and deployment cancels (reason only, no request) are left out, *)
 (* and so are the terminal state a deleted graph gives an unresolved       *)
 (* record (unsettled), a terminal write the store refuses, and the pending *)
-(* ending saved for it.                                                    *)
+(* ending saved for it.  A hook write the store refuses is modelled        *)
+(* (RunHookRefused).                                                       *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -49,9 +50,10 @@ VARIABLES
   note,       \* the terminal record's reason says a cancel arrived (S:1289-1305, pre only)
   flag,       \* the live run's OptimizeCancellation flag and cancel_reason (S:215, S:289-314)
   runPc,      \* where the run task is
-  runSaw,     \* what the engine's last cancel check saw (optimize.rs:1179-1183)
+  runSaw,     \* what the engine's last cancel check saw (optimize.rs:1077-1078)
   ending,     \* the ending the run decided (S:1134-1169); "late" is succeeded with a cancel
-              \* that arrived after the engine's last check (RunCancellation::ArrivedLate)
+              \* that arrived after the engine's last check (RunCancellation::ArrivedLate,
+              \* optimize.rs:1179-1183); "silent" writes nothing (Ending::Silent)
   cPc,        \* each canceler: "idle" | "done"
   answered,   \* cancelers answered 202
   crashes     \* successor takeovers so far
@@ -72,7 +74,7 @@ Init ==
 
 \* --- the run (S:run, 1015) ----------------------------------------------
 
-\* The engine's last cancel check reads the flag (optimize.rs:1179-1183).  It comes before the
+\* The engine's last cancel check reads the flag (optimize.rs:1077-1078).  It comes before the
 \* publication: a cancel it sees discards the run's updates, so no hook follows.
 RunEngine ==
   /\ runPc = "pre"
@@ -90,6 +92,15 @@ RunHook ==
        THEN /\ rec' = "publishing" /\ runPc' = "hooked"
        ELSE /\ rec' = rec /\ runPc' = "gone"
   /\ UNCHANGED <<recCancel, note, flag, runSaw, ending, cPc, answered, crashes>>
+
+\* The store refuses the hook's write of `publishing`, or answers unclearly (publishing_in_doubt):
+\* the run ends with Ending::Silent.  It is still live until then, so a cancel is answered
+\* against it; its last hold of the gate writes nothing and clears the live entry.  The record
+\* is left `running` with no run, an orphan, until something reads it (Interrupt).
+RunHookRefused ==
+  /\ runPc = "checked" /\ ~runSaw /\ rec = "running"
+  /\ ending' = "silent" /\ runPc' = "decided"
+  /\ UNCHANGED <<rec, recCancel, note, flag, runSaw, cPc, answered, crashes>>
 
 \* The run decides its ending, with no gate held (S:1122-1169, :1301-1309):
 \* a seen cancel gives cancelled; any other report succeeded; an error failed.  The report is
@@ -110,15 +121,16 @@ RunDecideFail ==
   /\ UNCHANGED <<rec, recCancel, note, flag, runSaw, cPc, answered, crashes>>
 
 \* The terminal write: lock_operations (S:1198), update (S:1207) -> finish (C:736-751).
-\* A record the run no longer holds active (a successor interrupted it) is not written.
+\* A record the run no longer holds active (a successor interrupted it) is not written, and a
+\* silent ending writes nothing and leaves the run gone.
 RunWrite ==
   /\ runPc = "decided"
-  /\ IF rec \in {"running", "publishing"}
+  /\ IF rec \in {"running", "publishing"} /\ ending # "silent"
        THEN /\ rec' = IF ending = "late" THEN "succeeded" ELSE ending
             /\ recCancel' = IF Gate = "postNoCopy" THEN FALSE ELSE recCancel   \* C:746-748
             /\ note' = (Gate = "pre" /\ ending = "late")                      \* ArrivedLate prose, pre only
        ELSE /\ UNCHANGED <<rec, recCancel, note>>
-  /\ runPc' = "done"
+  /\ runPc' = IF ending = "silent" THEN "gone" ELSE "done"
   /\ UNCHANGED <<flag, runSaw, ending, cPc, answered, crashes>>
 
 \* --- the cancel route (S:cancel_operation 1460, find_authorized 1355) ----
@@ -168,7 +180,7 @@ Settle ==
 Done == /\ runPc = "done" /\ UNCHANGED vars
 
 Next ==
-  \/ RunHook \/ RunEngine \/ RunDecide \/ RunDecideFail \/ RunWrite
+  \/ RunHook \/ RunHookRefused \/ RunEngine \/ RunDecide \/ RunDecideFail \/ RunWrite
   \/ \E c \in Cancelers : Cancel(c)
   \/ Displace \/ Interrupt \/ Settle
 
@@ -188,7 +200,7 @@ TypeOK ==
   /\ rec \in Terminal \cup Active
   /\ recCancel \in BOOLEAN /\ note \in BOOLEAN /\ flag \in BOOLEAN
   /\ runPc \in {"pre", "checked", "hooked", "decided", "done", "gone"}
-  /\ ending \in {"none", "cancelled", "succeeded", "late", "failed"}
+  /\ ending \in {"none", "cancelled", "succeeded", "late", "failed", "silent"}
   /\ answered \subseteq Cancelers
   /\ crashes \in 0..MaxCrash
 
@@ -204,7 +216,8 @@ AnsweredIsRecorded == answered # {} => recCancel
 \* contract: E5.  Liveness: no record stays held by a run for ever.  It ends, or a successor
 \* leaves it unresolved for settlement, which nothing here promises to finish.  Fairness: the
 \* run's steps and Interrupt are weakly fair; Displace and Settle are not.  Assumed: the run's
-\* terminal write is not refused by the store, and something reads the record after a displaced
-\* run (the code interrupts an orphan on the next access, not by itself).
+\* terminal write is not refused by the store, and something reads the record after a run that
+\* was displaced or that ended silently because the store refused its hook write (the code
+\* interrupts an orphan on the next access, not by itself).
 RunEnds == <> (rec \in Terminal \cup {"unresolved"})
 =============================================================================
