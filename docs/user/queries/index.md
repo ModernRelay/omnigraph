@@ -45,20 +45,16 @@ second declaration is `T83`, naming both: rename or delete the later one.
 
 ## Match patterns
 
-A read is `match { ... }`, then `return`, `order` and `limit`. `match` holds
-the elements, separated by commas and joined by `and`: bindings, triples,
-`optional { ... }`, `let` and `from`, which produce rows, and tests, any
-Boolean expression, which remove the rows on which they are not true. The
-elements run in written order. There is no `where`: one is refused (`Q025`),
-and its fix moves the expression into the list as the last element. A triple
-is written source first (`T82`). Elements that share no variable are a
-product, refused (`T81`) unless all but one are single bindings pinned to a
-row by their `@key` or `@id`. A binding's property braces,
-`$p: Person { handle: $h, age: 30 }`, mean exactly the binding and one
-equality test per item, `$p: Person, $p.handle = $h, $p.age = 30`, in any
-element list; each value is any expression, typed and refused as the test's. For the elements, edges, hops, products and inner scopes, with their
-refusals and fixes, see [Traversal and match patterns](traversal.md). `from`
-draws a ranking's rows in, and `let` names a relation; see [Search](../search/index.md).
+A read starts with `match { ... }`, followed by `return`, `order` and `limit`.
+Separate elements with commas. Bindings, triples, `optional`, `let` and `from`
+produce rows. Boolean tests keep only rows where they are true. Elements
+run in written order. Move a `where` test to the end of the list (`Q025`).
+Write triples source first (`T82`). Disconnected patterns form a product
+(`T81`). Pin all but one component to a single binding by `@key` or `@id`.
+Property braces such as `$p: Person { handle: $h, age: 30 }` expand to
+`$p: Person, $p.handle = $h, $p.age = 30` in any element list. Each value
+is checked as an equality operand. See [Traversal and match patterns](traversal.md)
+and [Search](../search/index.md) for bindings, named relations and rankings.
 
 A scalar-only `match` starts with one empty row. For a Boolean parameter,
 `match { $enabled }` keeps that row when true. When false, a read returns

@@ -351,6 +351,11 @@ fn resolve_query(
         made_up: _,
         work: _,
     } = ir;
+    if return_exprs.is_empty() {
+        return Err(PlanError::Internal(
+            "a GQ read must return at least one column".into(),
+        ));
+    }
     if let (Some(param), None) = (limit_param, limit) {
         return Err(PlanError::Internal(format!(
             "`limit ${param}` reached the planner without its bound count"
