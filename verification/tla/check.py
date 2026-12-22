@@ -9,7 +9,7 @@ to expect and how to run it:
     \\* expect: 13 Progress          this action or temporal property fails
     \\* run: simulate num=N seed=S depth=D   random simulation, not enumeration
     \\* ci: skip <why>               left out unless --full is given
-    \\* ci: manual <why>             left out unless --manual is given (no CI runner holds it)
+    \\* ci: manual <why>             left out unless --manual is given (too large or too slow for both checkers in CI)
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
     \\* only-fails: Name <why>       this property is planted to fail and passes nowhere
     \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
