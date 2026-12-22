@@ -37,11 +37,15 @@ pub(crate) use omnigraph_core::dst_ids;
 pub use omnigraph_core::fts_analysis::measured as fts_measured_analysis;
 /// The format of the full-text index certificate this engine writes.
 pub use omnigraph_core::fts_compat::CERTIFICATE_FORMAT_VERSION as FTS_CERTIFICATE_FORMAT_VERSION;
+#[cfg(feature = "dst")]
+pub mod catalog_format;
 pub mod embedding;
 pub(crate) mod engine;
 pub mod error;
 pub(crate) mod exec;
 pub mod graph_index;
+#[cfg(feature = "dst")]
+pub mod graph_log;
 #[cfg(test)]
 pub(crate) use omnigraph_core::handle_cache;
 pub mod instrumentation;

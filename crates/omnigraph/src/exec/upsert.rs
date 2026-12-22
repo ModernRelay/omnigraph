@@ -103,8 +103,8 @@ pub(crate) async fn fill_rows(
                 &handle,
                 &[],
                 None,
-                Some(id_in_list_expr(&wanted, id)),
-                Some(id),
+                crate::storage_layer::PendingFilter::Predicate(id_in_list_expr(&wanted, id)),
+                id,
                 projection,
                 budget,
             )

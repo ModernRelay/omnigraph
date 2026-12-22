@@ -877,6 +877,19 @@ overwrite chunk holds before a Lance writer takes it, Lance's file target
 fragments before its last record is judged and pins what a late refusal leaves
 behind. An in-process pin: a server target refuses it.
 
+The optional `# catalog: chain` or `# catalog: log` header states the catalog
+implementation the case's expectations hold under: `chain` for a case whose
+expectations name `__manifest` versions (a scripted `put` or `head` of
+`__manifest/_versions/`), `log` for one that names log entries. It is a
+requirement and selects nothing: which implementation a run uses is the
+runner's second-publisher input alone. A run on the other implementation plans
+the case's executions, runs none of them, prints a `GQT not run:` line and
+passes, and its report lists each execution under `not_run` as `unselected`.
+A case with no header runs under both. A served run installs no second
+publisher, so a case that requires `log` never runs through a server; a case
+run in process is on the first implementation, so one that requires `log`
+prints the same line there and is not run.
+
 The optional `# writer: held` header makes the case's process the writer of
 `main`: the runner claims the branch's writer epoch through
 `Omnigraph::claim_branch_writer` once the fixture has loaded and before the
@@ -1568,30 +1581,45 @@ unset, empty, or `0` leaves it disabled. Other values, including non-UTF-8
 values, produce an `invalid_case` report before execution or rewriting.
 Replay ignores this variable and refuses saved blessing invocations.
 
-`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
-worker installs on the engine's publisher seam before it opens a graph: `off`,
-empty or unset for none, so every coordinator holds the `__manifest` publisher
-alone; `forwarder` for a publisher in front of it that hands every call on, so
-the store is written exactly as under `off`. It is an input of the runner and
-not a setting: a case cannot `set` it.
+`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the catalog implementation the graphs a
+direct or DST worker creates are born on: `off`, empty or unset for the
+binary's own stamp, the `__manifest` chain; `graph_log` for the graph log,
+which the worker selects by configuring the process's catalog format as the
+log before it opens a graph, so every publication of a graph it creates is one entry under
+`__log/entries/` below the graph root, committed through the first writer's
+loop in place of a `__manifest` version, and every read of the catalog is the
+log reader's. The log's writes and reads go through the engine's own store, so
+a case's request counts and its `--- expect requests` rows are the log's under
+`graph_log` and the chain's under `off`; a case whose counts differ between the
+two names the implementation it counts (`# catalog:`, above) and is not run
+under the other. It is an input of the runner and not a setting: a case cannot
+`set` it or choose it.
 
 Invocation reports freeze a value other than `off` in the worker input, and
 replay uses the recorded value; an input without the field means `off`, so the
-input digest of an `off` run is unchanged. Under `forwarder` each worker report
-carries one `second_publisher` evidence row with the value and the count of
-graph publications made through the forwarder, and a case whose inline seed
-loaded rows fails with `environment_changed` when that count is zero. Under
-`forwarder` a worker also installs a forwarding reader on the engine's reader
-seam, the one place the coordinator's reads of catalog rows get their reader,
-so every such read and every freshness probe is counted; a case whose rows all
-come from the publisher's acknowledged image reads no row through it, so the
-count is evidence and not a verdict, and it rides the report's measurements,
-outside the replay comparison, since how many scans the coordinators of a
-free-running block make follows their interleaving. A served
-case is refused: its executions reach the engine through a server's routes,
-and no count is defined for them. So is a case run in process. Any other
-value, non-UTF-8 values included, produces an `invalid_case` report before
-workers start, including on replay.
+input digest of an `off` run is unchanged. Under `graph_log` a worker also
+installs a forwarding reader on the engine's reader seam, the one place the
+coordinator's reads of catalog rows get their reader, so every such read and
+every freshness probe is counted; a case whose rows all come from the
+publisher's acknowledged image reads no row through it, so the count is
+evidence and not a verdict, and it rides the report's measurements, outside
+the replay comparison, since how many scans the coordinators of a free-running
+block make follows their interleaving. Each worker report carries one
+`second_publisher` evidence row with the value, the count of log entries the
+worker's publications appended and saw acknowledged (the genesis entry of
+every graph it created among them; an entry whose acknowledgement was lost and
+not read back is not counted) and the number of failures, then one
+`second_publisher_finding`
+row per failure with its code and its detail. The one failure: a case whose
+inline seed loaded rows and appended no entry, `environment_changed`, so the
+job cannot pass with the variable unread. It names the result of a case that
+was otherwise green; a case that already failed for another reason keeps that
+result, and the failure stays in its evidence. A served case is refused: its
+executions reach the engine through a server's routes, and no count is defined
+for them. So is a case run in process, and so is a run with `--store`, since
+the value fixes the format graphs are born under and a root a person supplies
+was born already. Any other value, non-UTF-8 values included, produces an
+`invalid_case` report before workers start, including on replay.
 
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine
 environment. A subset selection cannot bless a multi-environment case. It rewrites a failing row or shape expectation and still returns

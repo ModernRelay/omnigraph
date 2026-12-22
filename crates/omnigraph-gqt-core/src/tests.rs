@@ -3080,6 +3080,29 @@ fn writer_header_takes_held_once_and_only_on_the_cases_own_store() {
     assert!(reason.contains("duplicate `# writer:` header"), "{reason}");
 }
 
+#[test]
+fn catalog_header_takes_chain_or_log_once() {
+    let required = |value: &str| {
+        let text = format!("{HDR}# catalog: {value}\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+        parse_case("x", &text).unwrap().catalog()
+    };
+    let plain = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    assert_eq!(parse_case("x", &plain).unwrap().catalog(), None);
+    for requirement in [CatalogRequirement::Chain, CatalogRequirement::Log] {
+        assert_eq!(required(requirement.spelling()), Some(requirement));
+    }
+
+    let text = format!("{HDR}# catalog: wal\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let reason = refusal("x", &text);
+    assert!(
+        reason.contains("`# catalog:` takes `chain` or `log`"),
+        "{reason}"
+    );
+    let twice = format!("{HDR}# catalog: chain\n# catalog: log\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let reason = refusal("x", &twice);
+    assert!(reason.contains("duplicate `# catalog:` header"), "{reason}");
+}
+
 /// The `# writer: held` pin makes the case's process the writer of `main`:
 /// the runner's claim is one `__manifest` version that moves no head, and a
 /// claim after the case answers that epoch and writes nothing.

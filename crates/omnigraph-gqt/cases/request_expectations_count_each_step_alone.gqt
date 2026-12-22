@@ -1,4 +1,5 @@
 # issue: none
+# catalog: chain
 # notes: Two steps each carry a request expectation and each is counted under its own label: the first
 # notes: insert's fourteen requests do not join the second's fourteen, so each step's exact total holds
 # notes: and the first step's one data file put is exact. A count carried from one step into the next

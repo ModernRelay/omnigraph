@@ -4077,10 +4077,14 @@ async fn obsolete_stamps_and_upgrade_metadata_are_refused_by_open_read_and_publi
         );
         refused(
             "retained tag",
-            crate::retention::PinnedGraphManifest::from_dataset(uri, dataset.clone())
-                .await
-                .err()
-                .expect("pin must refuse"),
+            crate::retention::PinnedGraphManifest::from_dataset(
+                uri,
+                dataset.clone(),
+                &crate::reader_seam::reader(uri, &dataset.session()),
+            )
+            .await
+            .err()
+            .expect("pin must refuse"),
         );
         refused(
             "publish",
@@ -14409,7 +14413,7 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     let main = open_manifest_dataset(uri, None).await.unwrap();
     let publisher = publisher_in(uri, None, &Arc::default());
     let initial = CleanupRelease::read(&main).await.unwrap();
-    let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
+    let head = ReleaseSnapshot::from_dataset(uri, &main).await.unwrap();
     let roots = ReleaseRoots {
         floors: [head.clone().into_floor()].into(),
         ..Default::default()
@@ -14497,7 +14501,10 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         completed.encode().unwrap()
     );
     assert_ne!(reloaded.config()[RELEASE_KEY], latest.config()[RELEASE_KEY]);
-    assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
+    assert_eq!(
+        ReleaseSnapshot::from_dataset(uri, &latest).await.unwrap(),
+        head
+    );
     assert_eq!(data_files(&latest), data_files(&main));
     assert_eq!(
         crate::BranchRows::decode(latest.manifest())
@@ -14514,7 +14521,9 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     );
     let next = publish_a_commit(&publisher, None).await.unwrap();
     assert_ne!(
-        ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
+        ReleaseSnapshot::from_dataset(uri, &next.dataset)
+            .await
+            .unwrap(),
         head
     );
     assert_eq!(

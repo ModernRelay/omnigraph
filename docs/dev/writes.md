@@ -346,7 +346,9 @@ values for every match, so it runs once if the first statement matched
 anything, including a row whose values already agreed with the update.
 
 Every other group with a selection runs it as a read against the write's
-snapshot. The read returns the identity of each `update` or `delete`
+snapshot. Selection and validation share the table handles keyed by that
+attempt's exact pins. A retry takes its pins from the new attempt.
+The read returns the identity of each `update` or `delete`
 variable and the value of each assignment that reads the row. Each statement
 then selects those identities. An unkeyed insert keeps every row. A keyed
 insert coalesces identical assignments to the same key and refuses
@@ -357,7 +359,12 @@ scans grows with the selection.
 An `update` charges one row per distinct selected identity alongside the
 table's pending rows. A total above `KEYED_WRITE_MAX_ROWS` (8,192) fails
 before the update opens its target or builds its membership predicate.
-The selection itself has already run. When its identity count equals the
+The selection itself has already run. The update evaluates and charges
+the matching pending rows first. It asks Lance only for selected identities
+that have no pending version. If none remain, it can skip the committed
+scan entirely. This applies to ordinary rows and Blob descriptors alike.
+
+With no pending rows, when the selected identity count equals the
 pinned table's physical row count, the target scan asks Lance to read
 projected columns with the filter. Fetching them later could repeat a read
 for every remaining batch, down to a single row at the limit. Missing row

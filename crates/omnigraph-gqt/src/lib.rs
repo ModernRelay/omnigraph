@@ -43,26 +43,42 @@ pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
 /// installs this [`SecondPublisher`] before it opens a graph.
 pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
 
-/// What a worker installs on the engine's publisher seam and, with it, on the
-/// reader seam.
+/// Which catalog implementation the graphs a worker creates are born on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondPublisher {
-    /// Nothing: a coordinator holds the `__manifest` publisher alone.
+    /// Nothing: a graph is born at the binary's own stamp, on the `__manifest`
+    /// chain.
     Off,
-    /// The forwarder (`omnigraph::publisher_seam::Forwarder`) and the reader's
-    /// (`omnigraph::reader_seam::ReadForwarder`): each hands every call to
-    /// what it wraps, so the store is written and read as under `Off`.
-    Forwarder,
+    /// The graph log: the worker configures the process for the log, so every
+    /// graph it creates is born on it, every publication is one entry under
+    /// `__log/entries/` and every read of the catalog is the log reader's.
+    GraphLog,
 }
 
 impl SecondPublisher {
-    pub const ALL: [Self; 2] = [Self::Off, Self::Forwarder];
+    pub const ALL: [Self; 2] = [Self::Off, Self::GraphLog];
 
     pub const fn spelling(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Forwarder => "forwarder",
+            Self::GraphLog => "graph_log",
+        }
+    }
+
+    /// Whether the value configures the catalog format of the graphs the
+    /// worker creates: such a value never runs on a root a person supplies
+    /// through `--store`, which was born already.
+    pub const fn configures_the_catalog(self) -> bool {
+        matches!(self, Self::GraphLog)
+    }
+
+    /// The catalog a worker under this value publishes and reads through,
+    /// which a case's `# catalog:` requirement is held against.
+    pub const fn catalog(self) -> omnigraph_gqt_core::CatalogRequirement {
+        match self {
+            Self::Off => omnigraph_gqt_core::CatalogRequirement::Chain,
+            Self::GraphLog => omnigraph_gqt_core::CatalogRequirement::Log,
         }
     }
 
@@ -335,9 +351,21 @@ fn execute_case<'a>(
     path: &'a Path,
     bless: bool,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    match in_process_second_publisher() {
-        Ok(()) => execute_case_on_engine(case, path, bless, None, None),
-        Err(error) => futures::future::ready(Err(error)).boxed(),
+    if let Err(error) = in_process_second_publisher() {
+        return futures::future::ready(Err(error)).boxed();
+    }
+    let in_process = SecondPublisher::Off.catalog();
+    match case.catalog().filter(|required| *required != in_process) {
+        Some(required) => {
+            println!(
+                "GQT not run: {}: its `# catalog: {}` requirement is not met in process, where the catalog is the {}",
+                stem_of(path),
+                required.spelling(),
+                in_process.spelling()
+            );
+            futures::future::ready(Ok(())).boxed()
+        }
+        None => execute_case_on_engine(case, path, bless, None, None),
     }
 }
 
@@ -631,7 +659,7 @@ pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
         Ok(v) if v.is_empty() => Ok(SecondPublisher::Off),
         Ok(v) => SecondPublisher::from_spelling(&v).ok_or_else(|| {
             format!(
-                "invalid_case: {SECOND_PUBLISHER_ENV} takes off or forwarder (or empty/unset), got `{v}`"
+                "invalid_case: {SECOND_PUBLISHER_ENV} takes off or graph_log (or empty/unset), got `{v}`"
             )
         }),
     }
@@ -640,7 +668,12 @@ pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
 /// A case run in this process opens its engines under `off`: the switch is a
 /// worker's, installed before the worker opens a graph.
 fn in_process_second_publisher() -> Result<(), String> {
-    match second_publisher_from_env()? {
+    refuse_in_process(second_publisher_from_env()?)
+}
+
+/// The refusal of [`in_process_second_publisher`] for a value read already.
+fn refuse_in_process(value: SecondPublisher) -> Result<(), String> {
+    match value {
         SecondPublisher::Off => Ok(()),
         value => Err(format!(
             "invalid_case: {SECOND_PUBLISHER_ENV}={} reaches a worker alone; this case runs in process",

@@ -6,7 +6,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use omnigraph::error::OmniError;
-use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
 #[cfg(tokio_unstable)]
 pub(crate) use omnigraph_dst::atomic_lance_cpu;
@@ -1524,6 +1523,9 @@ fn save_summary(
         return Ok(());
     }
     println!("GQT report: {}", path.display());
+    if summary.attempts.is_empty() {
+        return Ok(());
+    }
     if summary.attempts.iter().any(external_attempt) {
         println!("GQT replay unavailable: external store or server contents are not frozen");
     } else {
@@ -1660,6 +1662,9 @@ fn run_invocation(
     let text: std::sync::Arc<str> = read_case_text(path)?.into();
     summary.case_digest = Some(digest(text.as_bytes()));
     let case = parse_case(&stem_of(path), &text).map_err(|errors| errors.to_string())?;
+    let other_catalog = case
+        .catalog()
+        .filter(|required| *required != second_publisher.catalog());
     summary.declared = Some(case.runner.environments.clone());
     for env in &case.runner.environments {
         if matches!(env.execution, Execution::ServerDst { .. }) {
@@ -1670,6 +1675,13 @@ fn run_invocation(
     if served && second_publisher != SecondPublisher::Off {
         return Err(format!(
             "invalid_case: {}={} covers no served case: a served execution reaches the engine through a server's routes, and no count is defined for it",
+            crate::SECOND_PUBLISHER_ENV,
+            second_publisher.spelling()
+        ));
+    }
+    if selection.store.is_some() && second_publisher.configures_the_catalog() {
+        return Err(format!(
+            "invalid_case: {}={} configures the catalog format of the graphs the worker creates and does not run on a root supplied through --store, which was born already",
             crate::SECOND_PUBLISHER_ENV,
             second_publisher.spelling()
         ));
@@ -1698,7 +1710,9 @@ fn run_invocation(
                     environment: env.clone(),
                     seed,
                     replay,
-                    selected: selects(env) && selected_seed.is_none_or(|s| seed == Some(s)),
+                    selected: other_catalog.is_none()
+                        && selects(env)
+                        && selected_seed.is_none_or(|s| seed == Some(s)),
                 });
             }
         }
@@ -1822,6 +1836,16 @@ fn run_invocation(
             || !matches!(selected_envs[0].execution, Execution::Engine { .. }))
     {
         return Err("invalid_case: bless requires exactly one direct engine environment".into());
+    }
+    if let Some(required) = other_catalog {
+        println!(
+            "GQT not run: {}: its `# catalog: {}` requirement is not met under {}={}",
+            stem_of(path),
+            required.spelling(),
+            crate::SECOND_PUBLISHER_ENV,
+            second_publisher.spelling()
+        );
+        return Ok(());
     }
     // The reference comparison is a property of the direct engine: a run
     // there names every step that opts out of it, and why.
@@ -2458,12 +2482,10 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     let csv_dir = tempfile::tempdir().map_err(|e| format!("worker_failed: tempdir: {e}"))?;
     case.materialize_csv_fixtures(csv_dir.path())
         .map_err(|e| format!("invalid_case: {e}"))?;
-    let forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
-        .then(|| std::sync::Arc::new(publisher_seam::Forwarder::default()));
-    let _installed = forwarder
-        .clone()
-        .map(|forwarder| publisher_seam::PUBLISHER.install(forwarder));
-    let read_forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
+    if input.second_publisher == Some(SecondPublisher::GraphLog) {
+        omnigraph::catalog_format::configure_default(omnigraph::catalog_format::CatalogFormat::Log);
+    }
+    let read_forwarder = (input.second_publisher == Some(SecondPublisher::GraphLog))
         .then(|| std::sync::Arc::new(omnigraph::reader_seam::ReadForwarder::default()));
     let _reads_installed = read_forwarder
         .clone()
@@ -2500,13 +2522,11 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         Some(seed) => dst_report(input, &case, seed, input_digest),
     }?;
     if let Some(value) = input.second_publisher {
-        let publications = forwarder
-            .as_ref()
-            .map_or(0, |forwarder| forwarder.publications());
+        let entries = omnigraph::graph_log::entries_appended();
         let reads = read_forwarder
             .as_ref()
             .map_or(0, |forwarder| forwarder.reads());
-        record_second_publisher(&mut report, &case, value, publications, reads);
+        record_second_publisher(&mut report, &case, value, entries, reads);
     }
     if !case.csv_sections.is_empty() {
         let dir = csv_dir
@@ -2527,34 +2547,60 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     Ok(report)
 }
 
-/// The worker's `second_publisher` evidence: its value and the graph
-/// publications made through the installed publisher. A case whose inline seed
-/// loaded rows and that counts none never ran through it, and fails.
+/// The worker's `second_publisher` evidence: one row with the value, the log
+/// entries its publications appended and the failure count, then one
+/// `second_publisher_finding` row per failure; the first names the result.
 fn record_second_publisher(
     report: &mut WorkerReport,
     case: &crate::Case,
     value: SecondPublisher,
-    publications: u64,
+    entries: u64,
     reads: u64,
 ) {
+    let seeded = matches!(
+        case.fixture.as_ref().map(|fixture| &fixture.seed),
+        Some(omnigraph_gqt_core::Seed::Inline(rows)) if !rows.trim().is_empty()
+    );
+    let mut failures: Vec<(&str, String)> = Vec::new();
+    if value != SecondPublisher::Off && seeded && entries == 0 {
+        failures.push((
+            "environment_changed",
+            format!(
+                "the seed loaded and no graph publication appended a log entry under {}={}",
+                crate::SECOND_PUBLISHER_ENV,
+                value.spelling()
+            ),
+        ));
+    }
     report.evidence.push(serde_json::json!({
         "kind": "second_publisher",
         "operation": null,
-        "value": {"value": value.spelling(), "publications": publications},
+        "value": {
+            "value": value.spelling(),
+            "entries": entries,
+            "findings": failures.len(),
+        },
     }));
     report.measurements.push(serde_json::json!({
         "kind": "second_publisher_reads",
         "reads": reads,
     }));
-    let seeded = matches!(
-        case.fixture.as_ref().map(|fixture| &fixture.seed),
-        Some(omnigraph_gqt_core::Seed::Inline(rows)) if !rows.trim().is_empty()
-    );
-    if value != SecondPublisher::Off && seeded && publications == 0 && report.result.is_ok() {
+    for (code, detail) in &failures {
+        report.evidence.push(serde_json::json!({
+            "kind": "second_publisher_finding",
+            "operation": null,
+            "value": {"code": code, "detail": detail},
+        }));
+    }
+    if report.result.is_err() {
+        return;
+    }
+    if let Some((code, detail)) = failures.first() {
         report.result = Err(format!(
-            "environment_changed: the seed loaded and no graph publication went through the second publisher under {}={}",
+            "{code}: {detail} (under {}={}, {} finding(s))",
             crate::SECOND_PUBLISHER_ENV,
-            value.spelling()
+            value.spelling(),
+            failures.len()
         ));
         report.code = result_code(&report.result).into();
     }
@@ -3432,7 +3478,7 @@ mod action_tests {
         let row = "{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n";
         assert!(seeded.contains(row));
         let empty_seed = seeded.replace(row, "");
-        for (text, publications, refused) in [
+        for (text, entries, refused) in [
             (seeded, 0, true),
             (seeded, 1, false),
             (empty_seed.as_str(), 0, false),
@@ -3450,21 +3496,20 @@ mod action_tests {
                 measurements: Vec::new(),
                 documents_failed: Vec::new(),
             };
-            record_second_publisher(
-                &mut report,
-                &case,
-                SecondPublisher::Forwarder,
-                publications,
-                0,
-            );
+            record_second_publisher(&mut report, &case, SecondPublisher::GraphLog, entries, 1);
             assert_eq!(
-                report.evidence,
-                [serde_json::json!({
+                report.evidence[0],
+                serde_json::json!({
                     "kind": "second_publisher",
                     "operation": null,
-                    "value": {"value": "forwarder", "publications": publications},
-                })]
+                    "value": {"value": "graph_log", "entries": entries, "findings": usize::from(refused)},
+                })
             );
+            assert_eq!(report.evidence.len(), 1 + usize::from(refused));
+            if refused {
+                assert_eq!(report.evidence[1]["kind"], "second_publisher_finding");
+                assert_eq!(report.evidence[1]["value"]["code"], "environment_changed");
+            }
             assert_eq!(
                 report
                     .result
@@ -3476,6 +3521,44 @@ mod action_tests {
             );
             assert_eq!(report.code, result_code(&report.result));
         }
+    }
+
+    #[test]
+    fn a_case_run_in_process_refuses_the_log() {
+        assert_eq!(
+            crate::refuse_in_process(crate::SecondPublisher::Off),
+            Ok(())
+        );
+        let refused = crate::refuse_in_process(crate::SecondPublisher::GraphLog).unwrap_err();
+        assert!(refused.contains("this case runs in process"), "{refused}");
+    }
+
+    #[test]
+    fn a_zero_entry_count_leaves_a_failed_result_as_it_was() {
+        use super::*;
+
+        let text = include_str!("../cases/dst_restart_preserves_rows.gqt");
+        let case = parse_case("second_publisher", text)
+            .map_err(String::from)
+            .unwrap();
+        let mut report = WorkerReport {
+            code: "assertion_failed".into(),
+            phase: "execution".into(),
+            input_digest: String::new(),
+            result: Err("step 2 (query): row mismatch".into()),
+            observations: Vec::new(),
+            evidence: Vec::new(),
+            measurements: Vec::new(),
+            documents_failed: Vec::new(),
+        };
+        record_second_publisher(&mut report, &case, SecondPublisher::GraphLog, 0, 1);
+        assert_eq!(
+            report.result,
+            Err("step 2 (query): row mismatch".to_string())
+        );
+        assert_eq!(report.code, "assertion_failed");
+        assert_eq!(report.evidence[0]["value"]["findings"], 1);
+        assert_eq!(report.evidence.len(), 2, "{:?}", report.evidence);
     }
 
     #[test]
@@ -3496,7 +3579,7 @@ mod action_tests {
             measurements: Vec::new(),
             documents_failed: Vec::new(),
         };
-        record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, 2, 0);
+        record_second_publisher(&mut report, &case, SecondPublisher::GraphLog, 2, 0);
         assert_eq!(
             report.result,
             Ok(()),

@@ -558,6 +558,7 @@ async fn judge_lifetime(
     root_uri: &str,
     main: &Dataset,
     property: &UnpublishedCommitProperty,
+    reader: &dyn crate::reader_seam::ManifestRowsReader,
 ) -> Result<UnpublishedLifetime> {
     let Some(target) = resolve_recorded_target(
         main,
@@ -571,7 +572,6 @@ async fn judge_lifetime(
             UnpublishedExpiry::IncarnationRetired,
         ));
     };
-    let reader = crate::reader_seam::reader_for(&target);
     let at = reader.opened_at(&target).await?;
     let rows = reader.rows_projected(&target, at).await?;
     let head = rows.head.graph_commit_id.clone();
@@ -693,7 +693,8 @@ impl ManifestCoordinator {
                 property.graph_commit_id
             )));
         }
-        let rows = crate::reader_seam::reader_for(&detached)
+        let reader = crate::reader_seam::reader(root_uri, &main.session());
+        let rows = reader
             .rows_projected(&detached, detached.version().version)
             .await?;
         property.validate(&rows.head, tag, tag.version)?;
@@ -702,7 +703,7 @@ impl ManifestCoordinator {
                 "unpublished commit '{expected_id}' buffers commits; a candidate buffers none"
             )));
         }
-        let lifetime = judge_lifetime(root_uri, main, &property).await?;
+        let lifetime = judge_lifetime(root_uri, main, &property, reader.as_ref()).await?;
         Ok(UnpublishedCommit {
             property,
             record: HistoryRecord {
@@ -816,17 +817,22 @@ impl ManifestCoordinator {
     /// The source records a merge candidate publishes as its merged parent,
     /// read from the held source version.
     async fn held_merge_records(&self, merge: &UnpublishedMergeInputs) -> Result<BranchRecords> {
-        let source = self
-            .dataset
-            .checkout_version(Ref::Version(
-                merge.source_native.clone(),
-                Some(merge.source_manifest_version),
-            ))
-            .await
-            .map_err(OmniError::storage)?;
-        let rows = crate::reader_seam::reader_for(&source)
-            .rows_projected(&source, merge.source_manifest_version)
+        let crate::reader_seam::Resolved {
+            dataset: source,
+            at,
+        } = self
+            .selection
+            .reader
+            .resolve_from(
+                &self.dataset,
+                Ref::Version(
+                    merge.source_native.clone(),
+                    Some(merge.source_manifest_version),
+                ),
+                merge.source_manifest_version,
+            )
             .await?;
+        let rows = self.selection.reader.rows_projected(&source, at).await?;
         if rows.head.graph_commit_id != merge.source_head_commit_id {
             return Err(OmniError::manifest_internal(format!(
                 "held source version {} of branch '{}' holds head '{}', not the captured '{}'",

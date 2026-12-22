@@ -124,7 +124,10 @@ impl CaseErrorCode {
                 "every line before the first section is a header `# <key>: <value>`"
             }
             CaseErrorCode::UnknownHeaderKey => {
-                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer"
+                static RULE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    format!("a header key is one of {}", crate::HEADER_KEYS.join(", "))
+                });
+                RULE.as_str()
             }
             CaseErrorCode::DuplicateHeader => "a header key appears at most once",
             CaseErrorCode::MissingIssue => {

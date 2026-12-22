@@ -8,29 +8,11 @@ use super::planned_scans::{PlannedScans, ScanPlanKey};
 use crate::instrumentation::record_node_scan_projection;
 use crate::table_store::{PlannedScan, ScanTuning, TableStore};
 use arrow_schema::SchemaRef;
-use datafusion::prelude::{Expr, col, lit as df_lit};
+use datafusion::prelude::{Expr, lit as df_lit};
 use datafusion::scalar::ScalarValue;
 use lance_core::ROW_ADDR;
 
-/// `id IN (ids)` as one structured DataFusion `Expr` — the scan-pushdown
-/// shape shared by `hydrate_nodes` and the nearest prefilter gate's push.
-/// The structured form routes the IN-list through the `id` BTREE scalar
-/// index (index-search → take) rather than evaluating a string filter via
-/// DataFusion `InListEval`, which is O(N×M) and was measured at 72× the
-/// indexed cost on a 100k-node hop.
-///
-/// Likely future mechanism: Lance 11 grew
-/// `Scanner::with_row_addr_prefilter(RowAddrMask)` — the caller hands the
-/// scanner a precomputed row-address set directly, composing with FTS and
-/// ANN, instead of an expression Lance must evaluate (BTREE probe per id,
-/// re-done every query). Worth revisiting if the id→row-addr probe or the
-/// gate's id-count cap (`GatePolicy::max_ids`, set where in-list
-/// evaluation starts losing) ever shows up as the bottleneck: a mask built
-/// from a cached id→addr mapping would lift both.
-pub(crate) fn id_in_list_expr(ids: &[String], id_col: &str) -> datafusion::prelude::Expr {
-    let id_list: Vec<Expr> = ids.iter().map(|id| df_lit(id.clone())).collect();
-    col(id_col).in_list(id_list, false)
-}
+pub(crate) use crate::storage_layer::id_in_list_expr;
 
 /// One node scan resolved before any Lance read: the dataset, the pushed
 /// filter (the literal filters and a gate's eligible set) and the columns it
