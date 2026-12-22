@@ -10,8 +10,13 @@
 //! opens "latest". For such a record the version is the commit: it crosses the
 //! publish seams, the entry over it crosses none, and a version left with no
 //! entry is owed one, appended by the session's next load or freshness probe
-//! of the branch. The branch's owner holds its tail, the rows and the anchor
-//! they stand on, so its next publication loads nothing.
+//! of the branch and before any other record of the session commits. A
+//! publication's rows name its number, so its entry is created at exactly
+//! that position: every record of a process commits under the log's one gate,
+//! which a version-first publication holds from the check of its number to
+//! its entry, and an entry that cannot take the position its version names is
+//! refused. The branch's owner holds its tail, the rows and the anchor they
+//! stand on, so its next publication loads nothing.
 
 use std::sync::{Arc, Mutex};
 
@@ -52,7 +57,7 @@ enum Create {
     Next,
     /// The entry over a `__manifest` version that landed: that version is
     /// the commit and crossed the publish seams, so this create crosses
-    /// none; the next position after a taken one.
+    /// none; at the number the version's rows name, else the next position.
     OverLanded,
 }
 
@@ -253,6 +258,23 @@ impl GraphLogCommit {
         })
     }
 
+    /// The entry at `entry`'s position after a create with no answer. A read
+    /// that fails leaves a commit in doubt, as the chain's read-back does.
+    async fn read_back(
+        store: &LogStore,
+        entry: &Entry,
+        commits: bool,
+        unanswered: &OmniError,
+    ) -> Result<Option<Entry>> {
+        store
+            .read(entry.position)
+            .await
+            .map_err(|readback_err| match commits {
+                true => publish_outcome_in_doubt(unanswered, &entry.head_commit_id, readback_err),
+                false => readback_err,
+            })
+    }
+
     /// Create `entry` at its position, recorded as this writer's newest folded
     /// over `full`; `false` when the position was taken. A lost acknowledgement
     /// is read back by the head commit and, for a claim, by `attempt`'s epoch row.
@@ -294,7 +316,7 @@ impl GraphLogCommit {
                         readback_err,
                     ));
                 }
-                match store.read(entry.position).await? {
+                match Self::read_back(store, entry, commits, &err).await? {
                     Some(back) if is_ours(&back) => {}
                     _ => return Err(err.with_completion_evidence(CompletionEvidence::Uncertain)),
                 }
@@ -308,7 +330,7 @@ impl GraphLogCommit {
                     readback_err,
                 ));
             }
-            match store.read(entry.position).await? {
+            match Self::read_back(store, entry, commits, &lost).await? {
                 Some(back) if is_ours(&back) => {}
                 _ => return Err(lost.with_completion_evidence(CompletionEvidence::Uncertain)),
             }
@@ -318,9 +340,9 @@ impl GraphLogCommit {
         Ok(true)
     }
 
-    /// The entry for `rows` standing on `dataset`'s version, at `position` or
-    /// the next, as `create` says; `pointer` writes no rows, `dataset`'s
-    /// version being the checkpoint holding them.
+    /// The entry for `rows` standing on `dataset`'s version: at `position`,
+    /// where a taken position ends it, else at the next free one; `pointer`
+    /// writes no rows, `dataset`'s version being the checkpoint holding them.
     async fn append_over(
         &self,
         dataset: &Dataset,
@@ -338,6 +360,7 @@ impl GraphLogCommit {
         self.refuse_moved_epoch(store, native.as_deref(), epoch)
             .await?;
         let branch_tail = store.known_tail(native.as_deref());
+        let named = position.is_some();
         let mut attempts = 0;
         loop {
             let position = match position {
@@ -389,7 +412,7 @@ impl GraphLogCommit {
                 self.hold(dataset, main);
                 return Ok(Some(position));
             }
-            if create == Create::Exact
+            if named
                 || attempts >= CONTROL_ATTEMPTS
                 || store.known_tail(native.as_deref()) != branch_tail
             {
@@ -411,16 +434,17 @@ impl GraphLogCommit {
 
     /// The entry over `landed`, a `__manifest` version written through the
     /// chain with `rows` (a checkpoint, a cold fragment, a contract, a branch
-    /// row, a genesis): the position it took.
+    /// row, a genesis): the position it took, `at` when the rows name one.
     pub(crate) async fn record_version(
         &self,
         landed: &Dataset,
         rows: &ManifestRows,
+        at: Option<u64>,
     ) -> Result<u64> {
         let pointer = self
             .stands_on(landed, self.learn_native(landed).as_deref())
             .await?;
-        self.append_first_or_next(landed, rows, pointer, Create::OverLanded)
+        self.append_first_or_next(landed, rows, pointer, Create::OverLanded, at)
             .await
     }
 
@@ -432,6 +456,7 @@ impl GraphLogCommit {
         rows: &ManifestRows,
         pointer: bool,
         create: Create,
+        at: Option<u64>,
     ) -> Result<u64> {
         let main = self
             .held
@@ -439,9 +464,9 @@ impl GraphLogCommit {
             .expect("log held lock poisoned")
             .as_ref()
             .and_then(|held| held.main.clone());
-        self.append_over(landed, main.as_ref(), rows, None, None, create, pointer)
+        self.append_over(landed, main.as_ref(), rows, at, None, create, pointer)
             .await?
-            .ok_or_else(|| Self::lost(None))
+            .ok_or_else(|| Self::lost(at))
     }
 
     /// Note that `native`'s anchor may hold a version with no entry over it
@@ -550,14 +575,52 @@ impl GraphLogCommit {
         })
     }
 
+    /// The position `named` when the entry there records `rows`'s head commit
+    /// for this branch; a refusal by name when another entry holds it.
+    async fn settled_at(
+        &self,
+        store: &LogStore,
+        landed: &Dataset,
+        rows: &ManifestRows,
+        named: u64,
+    ) -> Result<u64> {
+        let native = landed.manifest().branch.as_deref();
+        match store.entry_at(named).await? {
+            Some(back)
+                if back.head_commit_id == rows.head.graph_commit_id
+                    && back.native_branch.as_deref() == native =>
+            {
+                Ok(named)
+            }
+            _ => Err(OmniError::manifest_internal(format!(
+                "log position {named}, which `__manifest` version {} of {} names for commit '{}', \
+                 holds another entry: the version cannot be recorded in the log",
+                landed.version().version,
+                native.unwrap_or("main"),
+                rows.head.graph_commit_id
+            ))),
+        }
+    }
+
     /// The chain's open of the bound branch, adopted: the log's own tail over
-    /// it, its position the number the publication is checked against.
-    async fn adopt(&self, opened: LoadedPublishState) -> Result<LoadedPublishState> {
+    /// it, its position the number the publication is checked against. A
+    /// caller that holds the log's gate says so with `gated`.
+    async fn adopt(&self, opened: LoadedPublishState, gated: bool) -> Result<LoadedPublishState> {
         let native = self.learn_native(&opened.dataset);
         let store = self.store().await?;
-        let Some(entry) = store.tail_entry(native.as_deref()).await? else {
+        let Some(mut entry) = store.tail_entry(native.as_deref()).await? else {
             return Ok(opened);
         };
+        let gate = match opened.dataset.version().version > entry.base_version && !gated {
+            true => Some(store.gate().await),
+            false => None,
+        };
+        if gate.is_some() {
+            match store.tail_entry(native.as_deref()).await? {
+                Some(newest) => entry = newest,
+                None => return Ok(opened),
+            }
+        }
         if opened.dataset.version().version > entry.base_version {
             let checkpoint = drained_through(&opened.dataset) == Some(entry.position);
             let mut rows = match checkpoint {
@@ -565,24 +628,43 @@ impl GraphLogCommit {
                 false => rows_over_landed(entry.rows()?, opened.rows),
             };
             rows.branch_rows = Arc::new(crate::BranchRows::decode(opened.dataset.manifest())?);
-            let number = self
-                .append_over(
-                    &opened.dataset,
-                    opened.main.as_ref(),
-                    &rows,
-                    None,
-                    None,
-                    Create::OverLanded,
-                    checkpoint,
-                )
-                .await
-                .and_then(|taken| taken.ok_or_else(|| Self::lost(None)))
-                .map_err(|err| {
-                    OmniError::manifest_row_level_cas_contention(format!(
-                        "the log entry owed over `__manifest` version {} was not appended: {err}",
-                        opened.dataset.version().version
-                    ))
-                })?;
+            let owed = |err: OmniError| {
+                OmniError::manifest_row_level_cas_contention(format!(
+                    "the log entry owed over `__manifest` version {} was not appended: {err}",
+                    opened.dataset.version().version
+                ))
+            };
+            let named = (rows.head.graph_commit_id != entry.head_commit_id)
+                .then_some(rows.head.graph_manifest_version);
+            let next = store.allocate_position(0).await?;
+            let number = match named {
+                Some(named) if named < next => {
+                    self.settled_at(store, &opened.dataset, &rows, named)
+                        .await?
+                }
+                _ => match self
+                    .append_over(
+                        &opened.dataset,
+                        opened.main.as_ref(),
+                        &rows,
+                        named,
+                        None,
+                        Create::OverLanded,
+                        checkpoint,
+                    )
+                    .await
+                    .map_err(owed)?
+                {
+                    Some(number) => number,
+                    None => match named {
+                        Some(named) => {
+                            self.settled_at(store, &opened.dataset, &rows, named)
+                                .await?
+                        }
+                        None => return Err(owed(Self::lost(None))),
+                    },
+                },
+            };
             return Ok(LoadedPublishState {
                 dataset: opened.dataset,
                 rows,
@@ -628,6 +710,46 @@ impl GraphLogCommit {
 }
 
 impl GraphLogCommit {
+    /// Whether `number`, the position a publication's rows name, is still
+    /// the log's next: by this writer's counter, then by the store.
+    async fn number_is_free(store: &LogStore, dataset: &Dataset, number: u64) -> Result<bool> {
+        if store
+            .allocate_position(dataset.version().version + 1)
+            .await?
+            != number
+        {
+            return Ok(false);
+        }
+        let taken = store.read_raw(number).await?.is_some();
+        if taken {
+            store.reseed();
+        }
+        Ok(!taken)
+    }
+
+    /// Append the entries this session owes before a record takes a position,
+    /// so a version with no entry yet keeps the number its rows name.
+    async fn settle_owed_entries(&self, store: &LogStore) -> Result<()> {
+        for native in store.owed() {
+            store.clear_owed(native.as_deref());
+            let owing = Self::of_native_over(
+                &self.root_uri,
+                &self.session,
+                native.as_deref(),
+                Arc::clone(&self.store),
+            );
+            let settled = match owing.chain.open_publish_state().await {
+                Ok(opened) => owing.adopt(opened, true).await.map(drop),
+                Err(err) => Err(err),
+            };
+            if let Err(err) = settled {
+                store.owe(native.as_deref());
+                return Err(err.before_effect());
+            }
+        }
+        Ok(())
+    }
+
     /// A publication: its entry over the anchor, or a `__manifest` version
     /// first where it writes a cold fragment, a contract or a checkpoint.
     async fn publication(&self, publication: &Publication<'_>) -> Result<Committed> {
@@ -645,6 +767,10 @@ impl GraphLogCommit {
             .held_tail(native.as_deref())
             .is_some_and(|tail| tail.since + 1 >= SNAPSHOT_EVERY);
         if cold.is_some() || seen_contract || checkpoint_due {
+            if !Self::number_is_free(store, dataset, number).await? {
+                self.forget();
+                return Ok(Committed::Lost);
+            }
             let metadata: Vec<(String, String)> = store
                 .known_tail(native.as_deref())
                 .map(|tail| {
@@ -668,7 +794,7 @@ impl GraphLogCommit {
                     return Err(err);
                 }
             };
-            return match self.record_version(&landed, next).await {
+            return match self.record_version(&landed, next, Some(number)).await {
                 Ok(number) => Ok(Committed::at(landed, number)),
                 Err(err) => {
                     self.owe(store, native.as_deref());
@@ -817,7 +943,7 @@ impl GraphLogCommit {
             .await?;
         let number = self
             .of_new_branch(native)
-            .append_first_or_next(source, &rows, pointer, Create::Next)
+            .append_first_or_next(source, &rows, pointer, Create::Next, None)
             .await?;
         Ok(Committed::at(source.clone(), number))
     }
@@ -830,7 +956,7 @@ impl CommitPoint for GraphLogCommit {
             return Ok(held);
         }
         let opened = self.chain.open_publish_state().await?;
-        let adopted = self.adopt(opened).await?;
+        let adopted = self.adopt(opened, false).await?;
         self.store()
             .await?
             .clear_owed(self.native().flatten().as_deref());
@@ -842,6 +968,9 @@ impl CommitPoint for GraphLogCommit {
     }
 
     async fn commit(&self, record: Record<'_>) -> Result<Committed> {
+        let store = self.store().await?;
+        let _gate = store.gate().await;
+        self.settle_owed_entries(store).await?;
         match record {
             Record::Publication(publication) => self.publication(publication).await,
             Record::Claim {
@@ -1251,6 +1380,7 @@ mod tests {
             .unwrap();
         let mut rows = state::read_manifest_rows(&anchor).await.unwrap();
         rows.head.graph_commit_id = "orphan".to_string();
+        rows.head.graph_manifest_version = 4;
         let (landed, _) = crate::commit::overwrite_with_metadata(
             anchor,
             &rows,
@@ -1445,5 +1575,164 @@ mod tests {
                 "same session {same_session}: the publication beside the row is main's head"
             );
         }
+    }
+
+    /// A version of main with no entry over it, as a publication leaves it
+    /// when its entry's create fails: main's folded rows under the new head
+    /// `commit`, stamped with the log's next position, which is returned.
+    async fn version_without_its_entry(uri: &str, store: &LogStore, commit: &str) -> u64 {
+        let anchor = crate::layout::open_manifest_dataset(uri, None)
+            .await
+            .unwrap();
+        let tail = store.tail_entry(None).await.unwrap().unwrap();
+        let number = store
+            .allocate_position(anchor.version().version + 1)
+            .await
+            .unwrap();
+        let mut rows = tail.rows().unwrap();
+        rows.branch_rows = Arc::new(crate::BranchRows::decode(anchor.manifest()).unwrap());
+        rows.head.graph_commit_id = commit.to_string();
+        rows.head.graph_manifest_version = number;
+        crate::commit::overwrite_with_metadata(
+            anchor,
+            &rows,
+            None,
+            &[(
+                crate::migrations::DRAINED_THROUGH_KEY.to_string(),
+                tail.position.to_string(),
+            )],
+        )
+        .await
+        .unwrap();
+        number
+    }
+
+    /// A new graph under the log at `uri`.
+    async fn log_graph(uri: &str) {
+        crate::catalog_format::configure(uri, crate::catalog_format::CatalogFormat::Log);
+        ManifestCoordinator::init(uri, &any_catalog())
+            .await
+            .unwrap();
+    }
+
+    /// A graph under the log with one publication on main and a branch `fix`.
+    async fn graph_with_a_branch(uri: &str) -> ManifestCoordinator {
+        log_graph(uri).await;
+        publish_many(uri, 1).await;
+        let mut main = ManifestCoordinator::open(uri).await.unwrap();
+        main.create_branch("fix", None).await.unwrap();
+        main
+    }
+
+    fn on_fix(graph_commit_id: &str) -> LineageIntent {
+        LineageIntent {
+            branch: Some("fix".to_string()),
+            ..intent(graph_commit_id)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_entry_owed_to_one_branch_is_appended_before_another_branch_s_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let main = graph_with_a_branch(uri).await;
+        let session = main.control_session();
+        let store = LogStore::open(uri, &session, &LOG_PREFIX).await.unwrap();
+        let number = version_without_its_entry(uri, &store, "owed").await;
+        store.owe(None);
+
+        let fix = ManifestCoordinator::open_at_branch_with_session(uri, "fix", &session)
+            .await
+            .unwrap();
+        let beside = fix
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&on_fix("beside")))
+            .await
+            .unwrap();
+        assert_eq!(
+            beside.number,
+            number + 1,
+            "the owed entry took the position its rows name, the other branch's record the next"
+        );
+        assert_eq!(
+            head_of(
+                &ManifestCoordinator::snapshot_at(uri, None, number)
+                    .await
+                    .unwrap()
+            )
+            .as_deref(),
+            Some("owed"),
+            "main's commit is read at the number its rows carry"
+        );
+    }
+
+    /// After a restart nothing remembers the owed entry, and another branch's
+    /// record takes the position before main is loaded.
+    #[tokio::test]
+    async fn a_version_whose_position_another_branch_took_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let main = graph_with_a_branch(uri).await;
+        let store = LogStore::open(uri, &main.control_session(), &LOG_PREFIX)
+            .await
+            .unwrap();
+        let number = version_without_its_entry(uri, &store, "unrecorded").await;
+
+        let beside = ManifestCoordinator::open_at_branch(uri, "fix")
+            .await
+            .unwrap()
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&on_fix("beside")))
+            .await
+            .unwrap();
+        assert_eq!(beside.number, number);
+        let refused = ManifestCoordinator::open(uri)
+            .await
+            .unwrap()
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&intent("after")))
+            .await
+            .expect_err("the version's entry cannot take a position another branch's entry holds");
+        assert!(
+            refused.to_string().contains("holds another entry"),
+            "{refused}"
+        );
+    }
+
+    /// A create the directory refuses, over a position whose object cannot be
+    /// decoded: neither the put nor its read-back says whether it landed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_unanswered_create_whose_read_back_fails_answers_in_doubt() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        log_graph(uri).await;
+        let coordinator = ManifestCoordinator::open(uri).await.unwrap();
+        let publisher = coordinator.publisher();
+        let first = publisher
+            .publish(&[], &HashMap::new(), Some(&intent("p1")))
+            .await
+            .unwrap();
+        let entries = dir.path().join("__log/entries");
+        let next = entries.join(format!("{:020}", first.number + 1));
+        std::fs::write(next, b"not an entry").unwrap();
+        std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let refuses_creates = std::fs::write(entries.join("probe"), b"").is_err();
+        let answer = match refuses_creates {
+            true => Some(
+                publisher
+                    .publish(&[], &HashMap::new(), Some(&intent("p2")))
+                    .await,
+            ),
+            false => None,
+        };
+        std::fs::set_permissions(&entries, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let Some(answer) = answer else {
+            return;
+        };
+        let err = answer.expect_err("the directory refused the entry's create");
+        assert!(err.to_string().contains("outcome is in doubt"), "{err}");
     }
 }

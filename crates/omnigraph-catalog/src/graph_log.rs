@@ -48,7 +48,7 @@ pub(crate) async fn genesis(
     rows: &state::ManifestRows,
 ) -> Result<()> {
     let commit = publisher::GraphLogCommit::of_native(root_uri, session, None);
-    Box::pin(commit.record_version(anchor, rows))
+    Box::pin(commit.record_version(anchor, rows, None))
         .await
         .map(|_| ())
 }

@@ -6339,7 +6339,7 @@ const SECOND_MODULES: &[ModuleSites] = &[
             ("catalog_format.rs", 1),
             ("lib.rs", 1),
             ("omnigraph-catalog/graph.rs", 2),
-            ("omnigraph-catalog/graph_log/publisher.rs", 14),
+            ("omnigraph-catalog/graph_log/publisher.rs", 16),
             ("omnigraph-catalog/lib.rs", 2),
             ("omnigraph-catalog/reader_seam.rs", 2),
             ("omnigraph-catalog/state.rs", 2),

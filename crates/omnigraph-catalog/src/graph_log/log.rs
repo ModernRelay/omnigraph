@@ -423,6 +423,12 @@ fn states() -> &'static Mutex<BTreeMap<String, LogState>> {
     STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+/// One gate per log in the process, whichever session opened the store.
+fn gates() -> &'static Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>> {
+    static GATES: OnceLock<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    GATES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 fn state_key(root_uri: &str, session: &Arc<lance::session::Session>, prefix: &[&str]) -> String {
     format!(
         "{:x}:{}:{}",
@@ -551,6 +557,20 @@ impl LogStore {
             };
         }
         f(state)
+    }
+
+    /// The gate a record of this log commits under: held from the check of
+    /// its number to its entry, so no other record of the process takes it.
+    pub(crate) async fn gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        let gate = {
+            let mut gates = gates().lock().expect("log gates lock poisoned");
+            Arc::clone(
+                gates
+                    .entry(format!("{}:{}", self.prefix, self.root_uri))
+                    .or_default(),
+            )
+        };
+        gate.lock_owned().await
     }
 
     /// Create the entry at its position; `false` when the position is taken.
@@ -796,6 +816,17 @@ impl LogStore {
     pub(crate) fn owes(&self, native_branch: Option<&str>) -> bool {
         let key = branch_key(native_branch);
         self.with_state(|state| state.owed.contains(&key))
+    }
+
+    /// The branches this writer may owe an entry, `None` for main.
+    pub(crate) fn owed(&self) -> Vec<Option<String>> {
+        self.with_state(|state| {
+            state
+                .owed
+                .iter()
+                .map(|key| (key != "main").then(|| key.clone()))
+                .collect()
+        })
     }
 
     /// The branch was loaded from the store, so its entries are complete.
