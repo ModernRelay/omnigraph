@@ -85,7 +85,7 @@ use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, skip};
 use crate::storage_layer::{
     BLOB_READ_IO_BUFFER_BYTES, FullTextColumn, IndexBuildSpec, KEYED_WRITE_MAX_BYTES,
-    KEYED_WRITE_MAX_ROWS, KeyedWriteSemantics, PendingScanBudget, ProvenInsertChunk,
+    KEYED_WRITE_MAX_ROWS, KeyedWriteSemantics, PendingFilter, PendingScanBudget, ProvenInsertChunk,
 };
 
 pub(crate) use crate::error::is_scratch_exhaustion;
@@ -2855,11 +2855,11 @@ impl TableStore {
         &self,
         carried: &LanceSchema,
         batch: &RecordBatch,
-        key_column: Option<&str>,
+        key_column: &str,
         table_key: &str,
     ) -> Option<OmniError> {
         let ids = batch
-            .column_by_name(key_column?)?
+            .column_by_name(key_column)?
             .as_any()
             .downcast_ref::<StringArray>()?;
         for field in carried.fields_pre_order().filter(|field| field.is_blob()) {
@@ -6310,14 +6310,8 @@ impl TableStore {
     ///
     /// `committed_ds` is the version the mutation captured when it first touched the
     /// table. Without `pending_schema`, the first pending batch's schema is used.
-    /// `key_column` decides how the two sides meet:
-    ///
-    /// - `None`: every matching row of both. Correct only when they cannot share a key,
-    ///   as with generated ids.
-    /// - `Some(col)`: a committed row whose `col` value appears in any pending batch is
-    ///   left out, even when that pending row does not match `filter`. Otherwise
-    ///   `where age > 30` could match a row that an earlier `set age = 20` already
-    ///   moved out of range.
+    /// A pending row shadows its committed version by `key_column` even when
+    /// the pending value no longer satisfies the predicate.
     ///
     /// The committed side is streamed, so the budget is enforced as batches arrive.
     pub async fn scan_with_pending(
@@ -6326,61 +6320,61 @@ impl TableStore {
         pending_batches: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
         projection: Option<&[&str]>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
         // Without the key in the projection the committed side cannot be shadowed, and
         // the result would silently be a union.
-        if let (Some(key_col), Some(cols)) = (key_column, projection) {
-            if !cols.contains(&key_col) {
-                return Err(OmniError::manifest_internal(format!(
-                    "scan_with_pending: key_column '{}' must appear in projection \
+        if let Some(cols) = projection
+            && !cols.contains(&key_column)
+        {
+            return Err(OmniError::manifest_internal(format!(
+                "scan_with_pending: key_column '{}' must appear in projection \
                      when merge-shadow semantics are requested (got projection = {:?})",
-                    key_col, cols
-                )));
-            }
+                key_column, cols
+            )));
         }
 
         // `MutationStaging` already bounds the pending side, so it is evaluated and
         // charged first. Committed rows are shadowed before they are charged.
-        let pending_keys = match key_column {
-            Some(key_col) => collect_string_column_values(pending_batches, key_col)?,
-            None => std::collections::HashSet::new(),
-        };
+        let pending_keys = collect_string_column_values(pending_batches, key_column)?;
         let pending = if pending_batches.is_empty() {
             Vec::new()
         } else {
-            scan_pending_batches(pending_batches, pending_schema, projection, filter.clone())
-                .await?
+            scan_pending_batches(
+                pending_batches,
+                pending_schema,
+                projection,
+                filter.expression(key_column),
+            )
+            .await?
         };
         let mut account = PendingScanAccount::new(budget)?;
         let pending = account.retain_all(pending)?;
+        let Some((filter, selected)) = filter.committed(key_column, &pending_keys) else {
+            return Ok(pending);
+        };
 
         // An identity equality on the merge key alone reaches Lance; the rest
         // is rechecked on the row it returns, when the projection holds it.
-        let (filter, recheck) = match (filter, key_column) {
-            (Some(filter), Some(id_column)) => match split_identity_probe(&filter, id_column) {
-                Some((probe, recheck))
-                    if projection.is_none_or(|columns| {
-                        recheck
-                            .column_refs()
-                            .iter()
-                            .all(|column| columns.contains(&column.name.as_str()))
-                    }) =>
-                {
-                    (Some(probe), Some(recheck))
-                }
-                _ => (Some(filter), None),
-            },
-            (filter, _) => (filter, None),
+        let (filter, recheck) = match split_identity_probe(&filter, key_column) {
+            Some((probe, recheck))
+                if projection.is_none_or(|columns| {
+                    recheck
+                        .column_refs()
+                        .iter()
+                        .all(|column| columns.contains(&column.name.as_str()))
+                }) =>
+            {
+                (probe, Some(recheck))
+            }
+            _ => (filter, None),
         };
         let mut stream =
             Self::scan_stream_with(committed_ds, projection, None, None, false, |scanner| {
-                if let Some(filter) = filter {
-                    scanner.filter_expr(filter);
-                }
-                account.configure_scan(committed_ds, scanner);
+                scanner.filter_expr(filter);
+                account.configure_scan(committed_ds, scanner, selected);
                 Ok(())
             })
             .await?;
@@ -6391,10 +6385,8 @@ impl TableStore {
                 Some(recheck) => recheck_batch(batch, recheck)?,
                 None => batch,
             };
-            let batch = if let Some(key_col) = key_column
-                && !pending_keys.is_empty()
-            {
-                filter_out_rows_where_string_in(vec![batch], key_col, &pending_keys)?
+            let batch = if !pending_keys.is_empty() {
+                filter_out_rows_where_string_in(vec![batch], key_column, &pending_keys)?
                     .into_iter()
                     .next()
                     .expect("one committed input batch produces one shadow-filtered batch")
@@ -6428,8 +6420,8 @@ impl TableStore {
         committed_ds: &Dataset,
         pending_batches: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
@@ -6450,7 +6442,7 @@ impl TableStore {
             }
             PendingProjection::Upsert { supplied, .. } => supplied
                 .iter()
-                .filter(|(name, mask)| Some(*name) != key_column && mask.true_count() == mask.len())
+                .filter(|(name, mask)| *name != key_column && mask.true_count() == mask.len())
                 .map(|(name, _)| *name)
                 .collect(),
         };
@@ -6511,14 +6503,17 @@ impl TableStore {
             .filter(|field| !field.is_blob())
             .map(|field| field.name.as_str())
             .collect::<Vec<_>>();
-        let pending_keys = match key_column {
-            Some(key_col) => collect_string_column_values(pending_batches, key_col)?,
-            None => std::collections::HashSet::new(),
-        };
+        let pending_keys = collect_string_column_values(pending_batches, key_column)?;
         let pending = if pending_batches.is_empty() {
             Vec::new()
         } else {
-            scan_pending_batches(pending_batches, pending_schema, None, filter.clone()).await?
+            scan_pending_batches(
+                pending_batches,
+                pending_schema,
+                None,
+                filter.expression(key_column),
+            )
+            .await?
         };
         let pending = match &pending_projection {
             None => pending,
@@ -6541,6 +6536,9 @@ impl TableStore {
         };
         let mut account = PendingScanAccount::new(budget)?;
         let pending = account.retain_all(pending)?;
+        let Some((filter, selected)) = filter.committed(key_column, &pending_keys) else {
+            return Ok(pending);
+        };
         let carried_without_blobs: Option<SchemaRef> =
             (!carried.fields.iter().any(|field| field.is_blob()))
                 .then(|| Arc::new((&carried).into()));
@@ -6552,10 +6550,8 @@ impl TableStore {
             None,
             true,
             |scanner| {
-                if let Some(filter) = filter {
-                    scanner.filter_expr(filter);
-                }
-                account.configure_scan(committed_ds, scanner);
+                scanner.filter_expr(filter);
+                account.configure_scan(committed_ds, scanner, selected);
                 Ok(())
             },
         )
@@ -6565,10 +6561,8 @@ impl TableStore {
         while let Some(batch) = matched.try_next().await.map_err(OmniError::storage)? {
             // Shadow before charging rows and before any Blob read. A pending row owns
             // its id even when it no longer matches this predicate.
-            let batch = if let Some(key_col) = key_column
-                && !pending_keys.is_empty()
-            {
-                filter_out_rows_where_string_in(vec![batch], key_col, &pending_keys)?
+            let batch = if !pending_keys.is_empty() {
+                filter_out_rows_where_string_in(vec![batch], key_column, &pending_keys)?
                     .into_iter()
                     .next()
                     .expect("one committed input batch produces one shadow-filtered batch")
@@ -6696,7 +6690,7 @@ impl TableStore {
         &self,
         ds: &Dataset,
         request: &UpdateMatchRequest,
-        filter: Expr,
+        filter: PendingFilter<'_>,
         budget: PendingScanBudget,
     ) -> Result<UpdateMatches> {
         let schema = ds.schema();
@@ -6726,8 +6720,8 @@ impl TableStore {
                         ds,
                         &[],
                         None,
-                        Some(filter),
-                        Some(&request.id_column),
+                        filter,
+                        &request.id_column,
                         PendingProjection::ReplaceBlobs(&[]),
                         budget,
                     )
@@ -6826,9 +6820,13 @@ impl TableStore {
         let mut account = PendingScanAccount::new(budget)?;
         let mut matched =
             Self::scan_stream_with(ds, Some(&projection), None, None, true, |scanner| {
-                scanner.filter_expr(filter);
+                let selected = match &filter {
+                    PendingFilter::Ids(ids) => Some(ids.len()),
+                    PendingFilter::Predicate(_) => None,
+                };
+                scanner.filter_expr(filter.expression(&request.id_column));
                 scanner.with_row_address();
-                account.configure_scan(ds, scanner);
+                account.configure_scan(ds, scanner, selected);
                 Ok(())
             })
             .await?;
@@ -7535,7 +7533,6 @@ fn value_bytes(batch: &RecordBatch) -> u64 {
 /// budget.
 #[derive(Clone)]
 struct PendingScanAccount {
-    selected_rows: Option<usize>,
     table_key: String,
     rows: u64,
     bytes: u64,
@@ -7546,7 +7543,6 @@ struct PendingScanAccount {
 impl PendingScanAccount {
     fn new(budget: PendingScanBudget) -> Result<Self> {
         let mut account = Self {
-            selected_rows: budget.selected_rows,
             table_key: budget.table_key,
             rows: 0,
             bytes: 0,
@@ -7659,12 +7655,12 @@ impl PendingScanAccount {
         Ok(self.write_budget.bytes() - actual)
     }
 
-    fn configure_scan(&self, ds: &Dataset, scan: &mut ScanTuning<'_>) {
+    fn configure_scan(&self, ds: &Dataset, scan: &mut ScanTuning<'_>, selected: Option<usize>) {
         // Lance assumes a selective filter and fetches strings after filtering.
         // When the selected identities cover the table that can mean a second
         // read per batch, even one per row as the remaining allowance shrinks.
         // Keep the filter and shadow checks in either plan.
-        if let Some(selected) = self.selected_rows
+        if let Some(selected) = selected
             && ds.fragments().iter().try_fold(selected, |left, fragment| {
                 left.checked_sub(fragment.physical_rows?)
             }) == Some(0)
@@ -7695,12 +7691,12 @@ impl PendingScanAccount {
 fn mask_replaced_blobs(
     carried: &LanceSchema,
     descriptors: RecordBatch,
-    id: Option<&str>,
+    id: &str,
     rows: &std::collections::HashMap<&str, usize>,
     supplied: &[(&str, &arrow_array::BooleanArray)],
 ) -> Result<RecordBatch> {
-    let keys = id
-        .and_then(|name| descriptors.column_by_name(name))
+    let keys = descriptors
+        .column_by_name(id)
         .and_then(|c| c.as_any().downcast_ref::<StringArray>())
         .ok_or_else(|| OmniError::manifest_internal("upsert descriptor scan missing id"))?;
     let input = keys
@@ -7905,14 +7901,12 @@ fn filter_out_rows_where_string_in(
     Ok(out)
 }
 
-/// The pending side of `scan_with_pending`: `filter`, the same expression Lance
-/// evaluates on the committed side, then `projection`. `pending_batches` must not be
-/// empty.
+/// Apply the original selection before projecting the staged rows.
 async fn scan_pending_batches(
     pending_batches: &[RecordBatch],
     pending_schema: Option<SchemaRef>,
     projection: Option<&[&str]>,
-    filter: Option<Expr>,
+    filter: Expr,
 ) -> Result<Vec<RecordBatch>> {
     let schema = pending_schema.unwrap_or_else(|| pending_batches[0].schema());
     let ctx = datafusion::execution::context::SessionContext::new();
@@ -7925,9 +7919,7 @@ async fn scan_pending_batches(
         .table("pending")
         .await
         .map_err(OmniError::datafusion_internal)?;
-    if let Some(filter) = filter {
-        df = df.filter(filter).map_err(OmniError::datafusion_internal)?;
-    }
+    df = df.filter(filter).map_err(OmniError::datafusion_internal)?;
     if let Some(columns) = projection {
         df = df
             .select_columns(columns)

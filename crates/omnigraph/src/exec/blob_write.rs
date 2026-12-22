@@ -282,8 +282,10 @@ impl Omnigraph {
                 &base,
                 &[],
                 None,
-                Some(col(id_column).eq(lit(cell.id.clone()))),
-                Some(id_column),
+                crate::storage_layer::PendingFilter::Predicate(
+                    col(id_column).eq(lit(cell.id.clone())),
+                ),
+                id_column,
                 crate::storage_layer::PendingProjection::ReplaceBlobs(&[cell.property.as_str()]),
                 budget,
             )

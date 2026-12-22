@@ -185,9 +185,6 @@ pub(crate) enum PendingProjection<'a> {
 /// read-modify-write path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingScanBudget {
-    /// Distinct identities selected from the pinned table, when known.
-    /// A scan planning hint only. Actual batches still pay the full charge.
-    pub(crate) selected_rows: Option<usize>,
     pub(crate) table_key: String,
     pub(crate) initial: PendingUsage,
     pub(crate) write_budget: WriteBudget,
@@ -201,9 +198,51 @@ impl PendingScanBudget {
     ) -> Self {
         Self {
             table_key: table_key.into(),
-            selected_rows: None,
             initial,
             write_budget,
+        }
+    }
+}
+
+/// A group selects distinct identities at its starting snapshot. Keep those
+/// identities available until the scan knows which rows are already staged.
+pub(crate) enum PendingFilter<'a> {
+    Predicate(Expr),
+    Ids(&'a [String]),
+}
+
+/// A structured IN list lets Lance probe the identity index.
+pub(crate) fn id_in_list_expr<'a>(ids: impl IntoIterator<Item = &'a String>, key: &str) -> Expr {
+    use datafusion::prelude::{col, lit};
+    col(key).in_list(ids.into_iter().map(|id| lit(id.clone())).collect(), false)
+}
+
+impl PendingFilter<'_> {
+    pub(crate) fn expression(&self, key: &str) -> Expr {
+        match self {
+            Self::Predicate(expr) => expr.clone(),
+            Self::Ids(ids) => id_in_list_expr(*ids, key),
+        }
+    }
+
+    /// Staged rows own their identities even if their values stopped matching.
+    /// Keep the full predicate on the staged side and charge those matches first.
+    pub(crate) fn committed(
+        self,
+        key: &str,
+        staged: &std::collections::HashSet<String>,
+    ) -> Option<(Expr, Option<usize>)> {
+        match self {
+            Self::Predicate(expr) => Some((expr, None)),
+            Self::Ids(ids) => {
+                let mut remaining = ids
+                    .iter()
+                    .filter(|id| !staged.contains(id.as_str()))
+                    .peekable();
+                remaining.peek()?;
+                let selected = staged.is_empty().then_some(ids.len());
+                Some((id_in_list_expr(remaining, key), selected))
+            }
         }
     }
 }
@@ -638,8 +677,8 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         pending: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
         projection: Option<&[&str]>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>>;
 
@@ -651,8 +690,8 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         snapshot: &SnapshotHandle,
         pending: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>>;
@@ -664,7 +703,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         &self,
         snapshot: &SnapshotHandle,
         request: &UpdateMatchRequest,
-        filter: Expr,
+        filter: PendingFilter<'_>,
         budget: PendingScanBudget,
     ) -> Result<UpdateMatches>;
 
@@ -1200,8 +1239,8 @@ impl TableStorage for TableStore {
         pending: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
         projection: Option<&[&str]>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
         TableStore::scan_with_pending(
@@ -1222,8 +1261,8 @@ impl TableStorage for TableStore {
         snapshot: &SnapshotHandle,
         pending: &[RecordBatch],
         pending_schema: Option<SchemaRef>,
-        filter: Option<Expr>,
-        key_column: Option<&str>,
+        filter: PendingFilter<'_>,
+        key_column: &str,
         projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
@@ -1244,7 +1283,7 @@ impl TableStorage for TableStore {
         &self,
         snapshot: &SnapshotHandle,
         request: &UpdateMatchRequest,
-        filter: Expr,
+        filter: PendingFilter<'_>,
         budget: PendingScanBudget,
     ) -> Result<UpdateMatches> {
         TableStore::scan_update_matches(self, snapshot.dataset(), request, filter, budget).await

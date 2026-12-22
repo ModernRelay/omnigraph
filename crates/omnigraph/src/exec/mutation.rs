@@ -10,7 +10,9 @@ use crate::instrumentation::record_mutation_table_open;
 use crate::loader::append_blob_value;
 use crate::seams::{decide_seam, fail};
 use crate::session::Session;
-use crate::storage_layer::{DeletedIdBudget, PendingScanBudget, SnapshotHandle, WriteBudget};
+use crate::storage_layer::{
+    DeletedIdBudget, PendingFilter, PendingScanBudget, SnapshotHandle, WriteBudget,
+};
 use crate::validate::PROBE_CHUNK_KEYS;
 use datafusion::prelude::Expr;
 use futures::TryStreamExt;
@@ -943,6 +945,18 @@ pub(crate) struct SelectionReader<'a> {
     pub(crate) settings: &'a SessionSettings,
 }
 
+/// Share the handles keyed by the attempt's exact table pins with
+/// `open_pinned_for_write`. Resolving a branch here could observe a later head.
+fn mutation_read_view(db: &Omnigraph, txn: &crate::db::WriteTxn) -> crate::db::Snapshot {
+    let mut base = txn.base.clone();
+    base.set_read_caches(crate::db::manifest::SnapshotReadCaches {
+        session: db.read_caches().session.clone(),
+        handles: db.read_caches().handles.clone(),
+        table_wrapper: None,
+    });
+    base
+}
+
 /// The rows of selection read `read`, run on first use against the
 /// snapshot and catalog the write captured (invariant 3: one accepted view
 /// per attempt) and kept for the group's later statements, so a group's
@@ -968,10 +982,11 @@ async fn selection_rows<'s>(
         })?;
         let mut read_params = params.clone();
         read_params.remove(NOW_PARAM_NAME);
+        let base = mutation_read_view(reader.handle, txn);
         let graph_index = if query.ir.pipeline.iter().any(traverses) {
             crate::engine::GraphIndexHandle::cached(
                 Arc::clone(reader.handle),
-                txn.base.clone(),
+                base.clone(),
                 crate::engine::referenced_edge_types(&query.ir.pipeline, &txn.catalog),
                 txn.catalog.system_columns,
             )
@@ -982,7 +997,7 @@ async fn selection_rows<'s>(
             query,
             &read_params,
             &now,
-            &txn.base,
+            &base,
             graph_index,
             &txn.catalog,
             &crate::engine::EmbeddingResolver::new(
@@ -2008,19 +2023,7 @@ impl Omnigraph {
             return Ok(Vec::new());
         }
         tables.sort_by(|a, b| judgment_rank(&a.table).cmp(&judgment_rank(&b.table)));
-        // The base pins exact table versions, which this write's own opens
-        // (`open_pinned_for_write`) already read through the shared session
-        // and the held-handle cache keyed by that pin; validation reads the
-        // same versions through them too, instead of a zero-capacity
-        // statement session, on which each validation's open of a table
-        // rereads its manifest and every index lookup rereads the manifest's
-        // index section.
-        let mut base = txn.base.clone();
-        base.set_read_caches(crate::db::manifest::SnapshotReadCaches {
-            session: self.read_caches().session.clone(),
-            handles: self.read_caches().handles.clone(),
-            table_wrapper: None,
-        });
+        let base = mutation_read_view(self, txn);
         let write_budget = staging.write_budget();
         let batches: Vec<Vec<RecordBatch>> = tables
             .iter()
@@ -2703,7 +2706,10 @@ impl Omnigraph {
                 let matches = Box::pin(self.storage().scan_update_matches(
                     &pinned,
                     &plan.request,
-                    id_in_list_expr(std::slice::from_ref(&id), system_columns.id),
+                    PendingFilter::Predicate(id_in_list_expr(
+                        std::slice::from_ref(&id),
+                        system_columns.id,
+                    )),
                     budget,
                 ))
                 .await?;
@@ -2945,11 +2951,11 @@ impl Omnigraph {
         }
 
         let schema = node_type.arrow_schema.clone();
-        let own_pred_expr = match selection {
+        let mut filter = match selection {
             UpdateSelection::Predicate(predicate) => {
-                Some(mutation_predicate_expr(predicate, params, &schema)?)
+                PendingFilter::Predicate(mutation_predicate_expr(predicate, params, &schema)?)
             }
-            UpdateSelection::Entities(_) => None,
+            UpdateSelection::Entities(entities) => PendingFilter::Ids(&entities.ids),
         };
         // Resolved before the table is opened, so a null on a non-nullable
         // property is refused even when the predicate matches no row.
@@ -2993,41 +2999,24 @@ impl Omnigraph {
         };
 
         let table_key = node_type.table_key.clone();
-        let mut scan_budget = PendingScanBudget::new(
+        let scan_budget = PendingScanBudget::new(
             &table_key,
             staging.pending_resource_usage(&table_key)?,
             staging.write_budget(),
         );
-        let membership;
-        let (predicate, pred_expr) = match (selection, own_pred_expr) {
-            (UpdateSelection::Predicate(predicate), Some(pred_expr)) => (predicate, pred_expr),
-            (UpdateSelection::Entities(entities), _) => {
-                // Every selected entity is a row of the pinned snapshot, so
-                // the update stages at least one row per id, and one table
-                // stages at most `KEYED_WRITE_MAX_ROWS`: a larger selection
-                // is refused here, before the predicate of its ids is built
-                // or scanned, as its staging would refuse it afterwards. So
-                // the predicate carries at most that many ids.
-                staging.admit_keyed_rows(&table_key, entities.ids.len())?;
-                scan_budget.selected_rows = Some(entities.ids.len());
-                membership = id_membership(&entities.ids, catalog.system_columns.id);
-                let pred_expr = mutation_predicate_expr(&membership, params, &schema)?;
-                (&membership, pred_expr)
-            }
-            (UpdateSelection::Predicate(_), None) => {
-                return Err(OmniError::manifest_internal(
-                    "an update's own predicate was not converted",
-                ));
-            }
-        };
+        if let PendingFilter::Ids(ids) = &filter {
+            // Bound the membership predicate before opening the table.
+            staging.admit_keyed_rows(&table_key, ids.len())?;
+            crate::instrumentation::record_selection_membership(ids.len());
+        }
         let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
-        // As for a delete: a `<key> = v` conjunct also selects the derived
-        // `id = v`, so with an id BTREE the match scan narrows through the
-        // index instead of reading the key column of every fragment.
-        let pred_expr = match key_id_conjunct(self, &ds, type_name, predicate, params, txn).await? {
-            Some(id_conjunct) => pred_expr.and(id_conjunct),
-            None => pred_expr,
-        };
+        let id_column = catalog.system_columns.id;
+        // A key equality can use the identity index as well.
+        if let UpdateSelection::Predicate(predicate) = selection
+            && let Some(id) = key_id_conjunct(self, &ds, type_name, predicate, params, txn).await?
+        {
+            filter = PendingFilter::Predicate(filter.expression(id_column).and(id));
+        }
 
         // The plan reads the assigned columns and the widest value each one
         // takes, a per-row value at its widest.
@@ -3035,7 +3024,6 @@ impl Omnigraph {
             Some(values) => values.widest(&schema, &resolved, node_type.blob_properties)?,
             None => resolved.clone(),
         };
-        let id_column = catalog.system_columns.id;
         if let Some(plan) = sole_write
             .then(|| column_patch_plan(&node_type, &schema, &planned, id_column, only_write))
             .transpose()?
@@ -3051,7 +3039,7 @@ impl Omnigraph {
             let matches = Box::pin(self.storage().scan_update_matches(
                 &ds,
                 &plan.request,
-                pred_expr,
+                filter,
                 scan_budget,
             ))
             .await?;
@@ -3144,24 +3132,10 @@ impl Omnigraph {
             return Ok(self.updated(target, &table_key, affected_count).await);
         }
 
-        // Scan committed via Lance + apply the same predicate to pending
-        // batches via DataFusion `MemTable` (read-your-writes for prior ops in
-        // this query). The pending side may include rows from earlier
-        // `insert` / `update` ops on the same table.
+        // Statements share the initial selection, but unassigned properties
+        // must come from the latest version staged by this write.
         let pending_batches = staging.pending_batches(&table_key);
         let pending_schema = staging.pending_schema(&table_key);
-        // Use merge semantics on the union: a committed row whose `id`
-        // also appears in pending has been logically updated by an
-        // earlier op in this query and is shadowed from the scan,
-        // otherwise the predicate runs against stale committed values
-        // and a chained `update where <pred>` can match a row whose
-        // pending value no longer satisfies <pred>.
-        // A blob-v2 scan normally yields physical descriptor structs, which
-        // cannot be fed back to the full-schema merge writer. Select matched
-        // committed row ids without projecting blobs, then take and rebuild
-        // only those payloads into the logical blob schema before unioning
-        // pending rows. This keeps correctness independent of whether an id
-        // index happens to steer Lance onto its legacy partial-column plan.
         let batches = if blob_props.is_empty() {
             self.storage()
                 .scan_with_pending(
@@ -3169,8 +3143,8 @@ impl Omnigraph {
                     pending_batches,
                     pending_schema,
                     None,
-                    Some(pred_expr),
-                    Some(catalog.system_columns.id),
+                    filter,
+                    id_column,
                     scan_budget,
                 )
                 .await?
@@ -3180,8 +3154,8 @@ impl Omnigraph {
                     &ds,
                     pending_batches,
                     pending_schema,
-                    Some(pred_expr),
-                    Some(catalog.system_columns.id),
+                    filter,
+                    id_column,
                     crate::storage_layer::PendingProjection::ReplaceBlobs(&assigned_blobs),
                     scan_budget,
                 )

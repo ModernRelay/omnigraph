@@ -15,7 +15,7 @@ use crate::error::{OmniError, StorageFailureKind};
 use crate::instrumentation::{MergeWriteProbes, with_merge_write_probes};
 use crate::storage_layer::{
     IndexBuildSpec, KEYED_WRITE_MAX_BYTES, KEYED_WRITE_MAX_ROWS, KeyedWriteSemantics,
-    PendingScanBudget, PendingUsage, ProvenInsertChunk, SnapshotHandle, WriteBudget,
+    PendingFilter, PendingScanBudget, PendingUsage, ProvenInsertChunk, SnapshotHandle, WriteBudget,
 };
 use crate::table_store::{StagedWrite, TableStore};
 use arrow_array::{Array, Int32Array, RecordBatch, StringArray, StructArray, UInt64Array};
@@ -2245,8 +2245,8 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             std::slice::from_ref(&pending),
             None,
             Some(&["note"]),
-            None,
-            Some(SYSTEM_COLUMNS_V3.id),
+            PendingFilter::Predicate(lit(true)),
+            SYSTEM_COLUMNS_V3.id,
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage::default(),
@@ -2271,8 +2271,8 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             std::slice::from_ref(&pending),
             None,
             Some(&[SYSTEM_COLUMNS_V3.id, "note"]),
-            None,
-            Some(SYSTEM_COLUMNS_V3.id),
+            PendingFilter::Predicate(lit(true)),
+            SYSTEM_COLUMNS_V3.id,
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage {
@@ -2299,8 +2299,8 @@ async fn scan_with_pending_rejects_key_column_missing_from_projection() {
             std::slice::from_ref(&pending),
             None,
             Some(&[SYSTEM_COLUMNS_V3.id, "note"]),
-            None,
-            Some(SYSTEM_COLUMNS_V3.id),
+            PendingFilter::Predicate(lit(true)),
+            SYSTEM_COLUMNS_V3.id,
             PendingScanBudget::new(
                 "test:people",
                 PendingUsage {

@@ -3327,12 +3327,30 @@ query assign_twice() {
                 ),
                 "{refused:?}"
             );
+
+            // contract: write:1. One selected row keeps its original value in
+            // the first update. Only that row still needs the stored version.
+            const PARTIAL: &str = r#"
+query partial() {
+    match { $i: Item, $i.n = 2 }
+    update $i set { n: if($i.slug = "item-0000", 2, 3) }
+    update $i set { n: 4 }
+}
+"#;
+            omnigraph_dst::cost::set_label("SelectedUpdatePartial");
+            let result = db.mutate("main", PARTIAL, "partial", &params).await;
+            omnigraph_dst::cost::set_label("_selected_update_verify");
+            assert_eq!(result.unwrap().affected_nodes, 8192);
         }
     }
     labeled_cost_rows_of(
         format!("shared-memory://dst-selected-update-{replay}"),
         &SelectedUpdate,
-        &["SelectedUpdate4096", "SelectedUpdate4097"],
+        &[
+            "SelectedUpdate4096",
+            "SelectedUpdate4097",
+            "SelectedUpdatePartial",
+        ],
     )
 }
 
