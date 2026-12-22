@@ -247,14 +247,17 @@ IsPublish(r) == r.what[1] = "publish"
 
 \* The answer to r, given to the process that still waits for it.  A stamp that lost the ledger
 \* ends the startup (Stamp above); a claim that lost its version loads again with the epoch it
-\* first read.
+\* first read.  A lock replacement that lost ends the startup (Takeover above).  A lock create
+\* that lost does not: the same startup reads the lock that won and may take it over
+\* (state_lock.rs, the create conflict enters take_over), so the process is idle again.
 Answer(p, r, ok) ==
   /\ wait' = Upd(wait, p, {})
-  /\ pc' = Upd(pc, p, CASE r.what[1] = "lock"  -> IF ok THEN "locked" ELSE pc[p]
+  /\ pc' = Upd(pc, p, CASE r.what[1] = "lock"  -> IF ok THEN "locked" ELSE IF r.op = "create" THEN "idle" ELSE pc[p]
                         [] r.what[1] = "stamp" -> IF ok THEN "stamped" ELSE pc[p]
                         [] r.what[1] = "claim" -> IF ok THEN "claimed" ELSE "bound"
                         [] OTHER -> pc[p])
-  /\ alive' = IF r.what[1] \in {"lock", "stamp"} /\ ~ok THEN Upd(alive, p, FALSE) ELSE alive
+  /\ alive' = IF ~ok /\ (r.what[1] = "stamp" \/ (r.what[1] = "lock" /\ r.op # "create"))
+                 THEN Upd(alive, p, FALSE) ELSE alive
   /\ adm' = IF r.what[1] = "stamp" /\ ok THEN Upd(adm, p, r.val.gen) ELSE adm
   /\ held' = IF r.what[1] = "claim" /\ ok THEN Upd(held, p, r.val.ep) ELSE held
   /\ first' = IF r.what[1] = "claim" /\ ok THEN Upd(first, p, {}) ELSE first
@@ -319,9 +322,10 @@ Next ==
   \/ \E r \in net : Land(r)
 
 \* Every step but Crash, GiveUp and the publish steps is weakly fair, and a request its sender
-\* waits for lands.  A takeover is enabled at any time here, so fairness of TakeoverRead/Takeover
-\* stands for "silence is eventually observed by a live successor".
-Answered(p) == \E r \in wait[p] : Land(r)
+\* waits for lands.  A request whose sender stopped (crashed or fenced) is one nobody waits for:
+\* nothing promises that it lands (ObjectStore.tla).  A takeover is enabled at any time here, so
+\* fairness of TakeoverRead/Takeover stands for "silence is eventually observed by a live successor".
+Answered(p) == alive[p] /\ \E r \in wait[p] : Land(r)
 Fair(p) == Fenced(p) \/ Restart(p) \/ Acquire(p) \/ TakeoverRead(p) \/ Takeover(p) \/ Stamp(p) \/ StampReadBack(p)
            \/ Bind(p) \/ ClaimRead(p) \/ ClaimPut(p) \/ Answered(p)
 Spec == Init /\ [][Next]_vars /\ \A p \in Procs : WF_vars(Fair(p))

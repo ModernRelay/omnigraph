@@ -60,8 +60,9 @@ out.
    one path per line. Each is a `paths:` entry of both triggers of
    [`tla.yml`](../../.github/workflows/tla.yml), so a change to that code
    runs the models. `check.sh` refuses a path that is missing there, is
-   commented out there, or no longer exists, and refuses a `!` exclusion in
-   those lists. A red run after such a change means the model and the code
+   commented out there, or no longer exists. It reads those lists strictly:
+   every entry is written `- "path"`, and a `!` exclusion, a `paths-ignore`
+   or an entry written another way is refused. A red run after such a change means the model and the code
    must be compared again; change the model in the same pull request when
    the protocol changes.
 5. **Two tiers, sized to the runner.** A pull request runs every
@@ -80,7 +81,8 @@ out.
    runs every configuration but the manual ones with everystate and with
    TLC, the reference checker, and fails on any difference ([Two
    checkers](#two-checkers)). `check.sh --full --manual --checker tlc` then
-   runs every configuration with TLC alone, which adds the manual ones.
+   runs them with TLC alone, which adds the manual ones. TLC leaves out a
+   configuration marked `tlc: skip`; one is, and its row below says why.
 
 ## Run
 
@@ -167,19 +169,19 @@ Measured on the models of this directory, with the nightly job's four cores
 - `RecordGate` and `WriterFence`: every configuration that both checkers
   enumerate and that passes has the same
   number of distinct states and of generated states: `RecordGate_post` and
-  `RecordGate_post_live` (273), `WriterFence_live` (1,549,640),
-  `WriterFence_live_late` (1,639,808) and `WriterFence_main` (1,847,350).
-  Every failing configuration fails in both checkers with the same property,
-  the two `unfair` ones included. `WriterFence_sim` passes in both.
+  `RecordGate_post_live` (303), `WriterFence_live` (372,752),
+  `WriterFence_live_late` (866,672) and `WriterFence_main` (1,803,794).
+  Every failing configuration that TLC runs (all but one) fails in both
+  checkers with the same property, the two `unfair` ones included.
+  `WriterFence_sim` passes in both.
   `WriterFence_sim_noClaim` fails `NoInterleave` with everystate; TLC's
   20,000 walks with the same seed do not reach the failure, so it is marked
   `tlc: skip`, and `noClaim` plants the same failure by enumeration in both. The counts of a
   failing run differ, as stated above. **No difference between the checkers
-  was found on these two models.**
-- On these two models `check.sh --full --checker both` takes 13 minutes on four cores.
-  TLC takes up to 4.8 GB (`WriterFence_live`, 193 s); everystate up to
-  9.7 GB (`WriterFence_live`, 77 s). The pull-request tier (everystate alone)
-  takes about 5 minutes.
+  was found in the 19 of 20 configurations of these two models that both run.**
+- On these two models `check.sh --full --checker both` takes about 7 minutes
+  on four cores. TLC takes up to 4.1 GB (`WriterFence_live_late`, 85 s);
+  everystate up to 4.9 GB (`WriterFence_live_late`, 47 s).
 - Two configurations are marked `ci: manual`,
   `GraphLog_tomb_lossy_digest_3commits` and `GraphLog_tomb_4writers`: the
   nightly job checks them with TLC (`--full --manual --checker tlc`).
@@ -297,21 +299,22 @@ removes up to five sixths.
 
 `WriterFence`: each configuration's `CONSTANTS` line is the authority for
 its bounds. Most have two processes, one crash, one restart and one sender
-that stops waiting; `live`, `live_late`, `unfair` and the two `sim` ones
-differ, as their rows say.
+that stops waiting; `live`, `live_late`, `unfair`, the two `leaseOnly` ones
+and the two `sim` ones differ, as their rows say.
 
 | Configuration | Expect | What it shows |
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
 | `live` | pass | three processes, four restarts, no sender that stops waiting: some process is the epoch holder again, unless every process has stopped and no restart is left (`Progress`). Not a contract promise, and it does not show that a publish ends |
 | `live_late` | pass | two processes, four restarts and one sender that stops waiting: `Progress` again |
-| `sim` | pass | three processes, two restarts, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB. Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
-| `noClaim` / `sim_noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
+| `sim` | pass | three processes, two restarts, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB (both measured before a lost lock create stopped ending the startup, and not measured again). Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
+| `noClaim` | `NoInterleave` fails | the world before #1528: no epoch claim, so a deposed writer keeps publishing (A, B, A) |
+| `sim_noClaim` | `NoInterleave` fails | the same variant at the bounds of `sim` (three processes, two restarts), found by random walks. everystate only: TLC's walks do not reach it |
 | `noEpoch` | `StalePublishRefused` fails | publish without `assert_writer_epoch`: a deposed writer's publish lands after its successor's claim, before the successor has published |
 | `noEpoch_monotone` | `EpochMonotone` fails | the same variant, seen in the history alone: it needs the successor to publish first, so its trace is longer |
 | `noStamp` | `RowsMonotone` fails | a claim that ignores the admission stamp lets a deposed owner lower the row's admission |
 | `leaseOnly` | `UniqueVersions` fails | fencing by the lease alone (blind puts): heartbeat is not a fence. No sender stops waiting here, so the two publishes on one version come from two processes |
-| `leaseOnly_holder` | `SingleEpochHolder` fails | the same variant: two processes claim one epoch |
+| `leaseOnly_holder` | `SingleEpochHolder` fails | the same variant and bounds (no sender stops waiting): two processes claim one epoch |
 | `unheard` | `NothingLandsUnheard` fails | not a promise: shows the model reaches a write that takes effect after its sender crashed or stopped waiting |
 | `unfair` | `Progress` fails | the bounds of `live` with no fairness: nothing is promised to happen |
 
@@ -376,7 +379,10 @@ release, branches other than `main`, table-data writes, and every delete:
 gives a store error no step of its own: a refused or failed request is one
 that never lands and whose sender stops waiting or stops
 ([`ObjectStore.tla`](ObjectStore.tla)), so the code's path for a definite
-error is covered only as far as it does no more than its in-doubt path. With
+error is covered only as far as it does no more than its in-doubt path. A
+read that fails is covered only by a crash: under fairness the read-back of
+a stamp in doubt succeeds, so the code's `cluster_stamp_outcome_unknown`
+ending after a failed read is not in the `Progress` runs. With
 no delete, a `__manifest` version name is never free again, which is why a
 late create cannot land there. A model that adds `cleanup` of `__manifest`
 versions must check that again.
@@ -466,8 +472,11 @@ leaves out: the actor string and its bound, eviction of old terminal
 records, shutdown and deployment cancels (reason only, no request), the
 settlement-branch walk, the `unsettled` ending a deleted graph gives an
 unresolved record, a terminal write the store refuses and the pending ending
-saved for it. `RunEnds` assumes that write is not refused and that something
-reads the record after a displaced run. It promises no settlement: an unresolved publication
+saved for it. A hook write the store refuses is modelled: the run ends
+silently and leaves the record `running` with no run. `RunEnds` assumes the
+terminal write is not refused and that something reads the record after a
+run that was displaced or ended silently; the code interrupts such a record
+on the next access, not by itself. It promises no settlement: an unresolved publication
 may stay in doubt, so `RunEnds` stops at `unresolved`.
 
 `WriterFence` was last compared with the code at `c77b3876`. `RecordGate`

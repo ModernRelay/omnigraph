@@ -9,7 +9,7 @@ to expect and how to run it:
     \\* expect: 13 Progress          this action or temporal property fails
     \\* run: simulate num=N seed=S depth=D   random simulation, not enumeration
     \\* ci: skip <why>               left out unless --full is given
-    \\* ci: manual <why>             left out unless --manual is given (too large or too slow for both checkers in CI)
+    \\* ci: manual <why>             left out unless --manual is given (no CI runner holds it)
     \\* unplanted: TypeOK <why>      this property needs no failing configuration
     \\* only-fails: Name <why>       this property is planted to fail and passes nowhere
     \\* tlc: skip <why>             TLC does not check this configuration (--checker tlc, both)
@@ -26,9 +26,9 @@ Rules checked besides the expected results:
    listed `only-fails` with the reason, so dropping the one positive check of
    a property is refused.
 2. Mirrors. Every path in `<Model>/MIRRORS` exists and is an entry of the
-   `paths:` list of both triggers in .github/workflows/tla.yml (a line that
-   is commented out is not one, and a `!` exclusion is refused), so a change
-   to mirrored code runs the models.
+   `paths:` list of both triggers in .github/workflows/tla.yml, so a change
+   to mirrored code runs the models. The lists are read strictly: an entry
+   is `- "path"`, and a `!` exclusion or any other form is refused.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
 4. One reduction. A configuration has a VIEW or a SYMMETRY, not both: the two
    checkers count different numbers of distinct states with both (README.md).
@@ -88,50 +88,60 @@ TLC_SHA256 = "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
 TLC_JAVA_OPTS = "-XX:+UseParallelGC -Xmx10g"
 
 
-def blank_comments(text, line_comments):
-    """The text with every `(* *)` comment blanked (they nest), and every `\\*` comment too when
-    `line_comments`; lines are kept. Read as the checkers read it, left to right: a `(*` inside
-    a `\\*` comment or a string opens nothing, and neither does a `\\*` inside a block."""
-    out, at, depth = [], 0, 0
+STRING = r'"(?:[^"\\\n]|\\.)*"'  # a string: `\\"` does not end it, and it does not span lines
+
+
+def scan(text):
+    """A module or a configuration read once, left to right, as TLA+ reads it. Returns two texts
+    of the same shape (every line and column kept): the code, with each comment blanked, and the
+    notes, which hold the `\\*` comments and nothing else. A `(* *)` comment nests, and a `\\*`
+    inside one is part of it; a comment mark inside a string is text, and so is `(*` inside a
+    `\\*` comment."""
+    code, notes, at, depth, mode = [], [], 0, 0, "code"
     while at < len(text):
-        two = text[at:at + 2]
-        if depth:
+        char, two = text[at], text[at:at + 2]
+        if char == "\n":
+            mode = "block" if depth else "code"
+            code.append(char), notes.append(char)
+            at += 1
+        elif mode == "block":
             depth += (two == "(*") - (two == "*)")
-            step = 2 if two in ("(*", "*)") else 1
-            out.append(re.sub(r"[^\n]", " ", text[at:at + step]))
+            width = 2 if two in ("(*", "*)") else 1
+            mode = "block" if depth else "code"
+            code.append(" " * width), notes.append(" " * width)
+            at += width
+        elif mode == "line":
+            code.append(" "), notes.append(char)
+            at += 1
+        elif mode == "string":
+            width = 2 if char == "\\" and text[at + 1:at + 2] not in ("", "\n") else 1
+            mode = "code" if char == '"' else "string"
+            code.append(text[at:at + width]), notes.append(" " * width)
+            at += width
         elif two == "(*":
-            depth, step = 1, 2
-            out.append("  ")
+            mode, depth = "block", 1
+            code.append("  "), notes.append("  ")
+            at += 2
         elif two == "\\*":
-            step = (text.find("\n", at) if "\n" in text[at:] else len(text)) - at
-            out.append(" " * step if line_comments else text[at:at + step])
-        elif text[at] == '"':
-            end = text.find('"', at + 1)
-            line = text.find("\n", at)
-            # A string ends on its line; an unclosed quote is left for the checker to refuse.
-            step = end + 1 - at if end != -1 and (line == -1 or end < line) else 1
-            out.append(text[at:at + step])
+            mode = "line"
+            code.append("  "), notes.append(two)
+            at += 2
         else:
-            step = 1
-            out.append(text[at])
-        at += step
-    return "".join(out)
+            mode = "string" if char == '"' else "code"
+            code.append(char), notes.append(" ")
+            at += 1
+    return "".join(code), "".join(notes)
 
 
 def strip_comments(text):
     """A module or a configuration without its `(* *)` and `\\*` comments."""
-    return blank_comments(text, True)
-
-
-def blank_blocks(text):
-    """The text with every `(* *)` comment blanked, lines and `\\*` comments kept."""
-    return blank_comments(text, False)
+    return scan(text)[0]
 
 
 def sections(text):
     """A configuration as its sections, [(keyword, [token, ...]), ...], with comments left out."""
     found = []
-    for token in re.findall(r'(?:"[^"]*"|\S)+', strip_comments(text)):  # a quoted string is one token
+    for token in re.findall(rf'(?:{STRING}|\S)+', strip_comments(text)):  # a quoted string is one token
         if token in KEYWORDS:
             found.append((token, []))
         elif found:
@@ -145,7 +155,8 @@ class Config:
     def __init__(self, model, path):
         self.model, self.path, self.name = model, path, os.path.basename(path)[: -len(".cfg")]
         text = open(path).read()
-        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|only-fails|tlc):\s*(.*)$", text, re.M)
+        # Read from the `\\*` comments alone: an annotation inside a `(* *)` comment is switched off.
+        notes = re.findall(r"^\\\*\s*(expect|run|ci|unplanted|only-fails|tlc):\s*(.*)$", scan(text)[1], re.M)
         self.expect, self.failure, self.simulate, self.skip, self.unplanted = None, None, None, False, set()
         self.tlc_skip, self.unreasoned, self.only_fails = None, [], set()
         for key, value in notes:
@@ -258,8 +269,10 @@ class Config:
             result["kind"] = "liveness"  # TLC does not say which: the caller asks property by property
         else:
             result["kind"] = "unreadable"
-        if code not in (0, 12, 13):
-            result["kind"] = "unreadable"  # killed or crashed: what it printed so far is not a result
+        # The exit code and the output say the same thing, or the run is not a result: a run that
+        # was killed or crashed, or one that prints a violation and exits 0.
+        if result["kind"] not in {0: ("ok",), 12: ("invariant",), 13: ("action-property", "liveness")}.get(code, ()):
+            result["kind"] = "unreadable"
         return code, result
 
     def tlc_liveness_failures(self, jar):
@@ -362,20 +375,57 @@ def compare(config, es, tlc):
     return found
 
 
+def workflow_paths(workflow, name="tla.yml"):
+    """The `paths:` list of each trigger of a workflow, [(trigger, {path, ...}), ...], and what is
+    wrong with them. A list is read strictly, because YAML has many ways to write one and a reader
+    that misses an entry misses an exclusion: every line of it is `- "path"` (a `#` comment may
+    follow), a comment or blank; anything else is refused, and so is a `!` exclusion, which can
+    cancel a path listed before it, and a `paths-ignore`."""
+    triggers, found, lines, at = [], [], workflow.split("\n"), 0
+    indent = lambda line: len(line) - len(line.lstrip(" "))
+    inert = lambda line: not line.strip() or line.lstrip().startswith("#")
+    while at < len(lines):
+        trigger = re.fullmatch(r"  (pull_request|push):[ \t]*(?:#.*)?", lines[at])
+        at += 1
+        if not trigger:
+            continue
+        entries, listed = set(), False
+        while at < len(lines) and (inert(lines[at]) or indent(lines[at]) > 2):
+            line = lines[at]
+            at += 1
+            if re.match(r"    paths-ignore\b", line):
+                found.append(f"{name}: `{trigger.group(1)}` has a `paths-ignore`; it can leave a mirrored path out")
+            if not re.fullmatch(r"    paths:[ \t]*(?:#.*)?", line):
+                if re.match(r"    paths\b", line):
+                    found.append(f"{name}: `{trigger.group(1)}`: `{line.strip()}` is not a `paths:` line "
+                                 "followed by one entry a line")
+                continue
+            listed = True
+            while at < len(lines) and (inert(lines[at]) or indent(lines[at]) > 4):
+                line = lines[at]
+                at += 1
+                entry = re.fullmatch(r'      - "([^"\n]+)"[ \t]*(?:#.*)?', line)
+                if inert(line):
+                    continue
+                if not entry:
+                    found.append(f"{name}: `{trigger.group(1)}` paths: `{line.strip()}` is not `- \"path\"`")
+                elif entry.group(1).startswith("!"):
+                    found.append(f"{name}: `{trigger.group(1)}` has the exclusion `{entry.group(1)}` in its "
+                                 "paths; it can cancel a mirrored path")
+                else:
+                    entries.add(entry.group(1))
+        if listed:
+            triggers.append((trigger.group(1), entries))
+    return triggers, found
+
+
 def mirror_problems(model, directory):
     listing = os.path.join(directory, "MIRRORS")
     if not os.path.exists(listing):
         return [f"{model}: no MIRRORS file (the files this model describes, one path per line)"]
-    workflow = open(WORKFLOW).read()
-    triggers = []
-    for trigger, body in re.findall(r"^  (pull_request|push):\n((?:    .*\n)+)", workflow, re.M):
-        listed = re.search(r"^    paths:\n((?:      .*\n)+)", body, re.M)
-        # A line that is the entry and nothing else: a commented-out path is not one.
-        entries = re.findall(r'^      - "([^"\n]+)"[ \t]*(?:#.*)?$', listed.group(1), re.M) if listed else []
-        if any(entry.startswith("!") for entry in entries):
-            return [f"tla.yml: `{trigger}` has a `!` exclusion in its paths; a later one can cancel a mirrored path"]
-        triggers.append((trigger, set(entries)))
-    found = []
+    triggers, found = workflow_paths(open(WORKFLOW).read())
+    if found:
+        return found
     for line in open(listing):
         path = line.split("#")[0].strip()
         if not path:
@@ -393,7 +443,8 @@ def mirror_problems(model, directory):
 def contract_addresses():
     """Every address docs/dev/contract.md defines (its "Addresses and marks"), and the pattern
     that finds one in a citation."""
-    text = open(os.path.join(ROOT, CONTRACT)).read()
+    # A row inside an HTML comment is not on the page.
+    text = re.sub(r"<!--.*?-->", "", open(os.path.join(ROOT, CONTRACT)).read(), flags=re.S)
     kinds = re.findall(r"^\| \*\*(\w+)\*\* \|", text, re.M)  # the rows of the rules per kind
     columns = [cell.split()[0] for cell in re.search(r"^\| \| (sees .*) \|$", text, re.M).group(1).split("|")]
     section = lambda title: text.split(f"\n## {title}\n")[1].split("\n## ")[0]
@@ -414,17 +465,19 @@ def contract_addresses():
 def citation(text, pattern):
     """What follows `contract:` in a comment, up to the end of its first sentence: the addresses
     it lists, or "none", and what is wrong with it."""
-    listed, _, rest = text.partition(". ")
+    listed, rest = (re.split(r"\.\s", text, maxsplit=1) + [""])[:2]
     listed = listed.strip().rstrip(".")
     if re.match(r"none\b", listed):
         wrong = None if listed == "none" and rest.strip() else "`contract: none.` is followed by the reason"
         return "none", wrong
-    addresses = pattern.findall(listed)
-    left = re.sub(r"[\s,()]", "", pattern.sub("", listed))
-    if left or not addresses:
-        return addresses, (f"`contract: {listed}` is a list of contract addresses and nothing else "
-                           f"(`E4, write:3 (G2).` then the prose); `{left or listed}` is not one")
-    return addresses, None
+    # The list: addresses separated by `, `, each one optionally followed by its marks in brackets.
+    one = f"(?:{pattern.pattern})"
+    item = rf"{one}(?: \({one}(?:, {one})*\))?"
+    if not re.fullmatch(rf"{item}(?:, {item})*", listed):
+        return pattern.findall(listed), (
+            f"`contract: {listed}` is a list of contract addresses and nothing else "
+            f"(`E4, write:3 (G2).` then the prose)")
+    return pattern.findall(listed), None
 
 
 def citation_problems():
@@ -437,9 +490,10 @@ def citation_problems():
             path = os.path.join(directory, name)
             if not name.endswith(".tla") or os.path.islink(path):
                 continue
-            for number, line in enumerate(open(path), 1):
+            text = open(path).read()
+            for number, (line, note) in enumerate(zip(text.split("\n"), scan(text)[1].split("\n")), 1):
                 where = f"{os.path.relpath(path, HERE)}:{number}"
-                listed = re.search(r"\\\*\s*contract:\s*(.*)", line)
+                listed = re.search(r"\\\*\s*contract:\s*(.*)", note)
                 if listed and (wrong := citation(listed.group(1), pattern)[1]):
                     found.append(f"{where}: {wrong}")
                 cited = re.search(r"\bcontract\b(.*)", line)
@@ -453,29 +507,31 @@ def promises(model, directory, configs):
     """Rule 4, first half: every checked property cites a contract statement, or `none`.
     Returns the problems and, for each property, what its comment cites."""
     _, pattern = contract_addresses()
-    # Block comments are blanked: a definition that is commented out cites nothing.
-    lines = blank_blocks(open(os.path.join(directory, model + ".tla")).read()).split("\n")
+    # The code and the `\\*` comments apart: a definition that is commented out cites nothing, and
+    # neither does a citation inside a `(* *)` comment.
+    lines, notes = (part.split("\n") for part in scan(open(os.path.join(directory, model + ".tla")).read()))
     found, cites = [], {}
     for name in sorted({name for config in configs for name in config.properties}):
         at = next((i for i, line in enumerate(lines) if re.match(rf"{re.escape(name)}\s*==", line)), None)
         if at is None:
             found.append(f"{model}: {name} is checked and {model}.tla does not define it")
             continue
-        # One comment may stand above a run of one-line definitions (a table of probes). Only a
-        # one-line definition shares it: a definition that continues on the next line has its own.
-        # One line: the next line that is neither blank nor a comment starts a definition or is a
-        # separator, so nothing continues this one.
+        # One comment may stand above a run of one-line definitions (a table of probes). A
+        # definition is one line when its LETs close on it and the next line of code starts a
+        # definition or is a separator: only inside an open LET can `Name ==` continue one.
         def one_line(i):
             if not re.match(r"\w+(\(.*\))?\s*==.*\S", lines[i]):
                 return False
-            rest = [line for line in lines[i + 1:] if line.strip() and not line.startswith("\\*")]
+            if len(re.findall(r"\bLET\b", lines[i])) != len(re.findall(r"\bIN\b", lines[i])):
+                return False
+            rest = [line for line in lines[i + 1:] if line.strip()]
             return not rest or bool(re.match(r"\w+(\(.*\))?\s*==|[-=]{4}", rest[0]))
         while one_line(at) and at > 0 and one_line(at - 1):
             at -= 1
         comment = []
-        while at > 0 and lines[at - 1].startswith("\\*"):
+        while at > 0 and notes[at - 1].startswith("\\*"):
             at -= 1
-            comment.insert(0, lines[at])
+            comment.insert(0, notes[at])
         cited = [re.search(r"\\\*\s*contract:\s*(.*)", line) for line in comment]
         cited = [citation(match.group(1), pattern)[0] for match in cited if match]
         if not any(cited):
@@ -488,12 +544,16 @@ def promises(model, directory, configs):
 def coverage(models):
     """The contract statements the models cite: statement, the properties that cite it, and the
     configurations whose named failure is that property."""
-    rows = {}
+    rows, failed = {}, False
     for model in models:
         directory = os.path.join(HERE, model)
         configs = [Config(model, os.path.join(directory, name))
                    for name in sorted(os.listdir(directory)) if name.endswith(".cfg")]
-        for name, addresses in promises(model, directory, configs)[1].items():
+        problems, cites = promises(model, directory, configs)
+        for problem in problems:  # a property with no citation would drop out of the table unseen
+            print("FAIL", problem)
+        failed = failed or bool(problems)
+        for name, addresses in cites.items():
             planted = sorted(config.name[len(model) + 1:] for config in configs
                              if config.expect and config.failure == name)
             for address in addresses:
@@ -502,7 +562,7 @@ def coverage(models):
     for address in sorted(rows, key=order):
         for at, row in enumerate(rows[address]):
             print(f"{address if at == 0 else '':<22} {row}")
-    return 0
+    return int(failed)
 
 
 def main(argv):
@@ -599,8 +659,10 @@ def main(argv):
                     print("  " + problem.replace("\n", "\n  "))
                 failed = True
         if listing:
-            continue
-        if not passed:
+            # No run: every failing configuration counts as planted, so what is left is the rules
+            # that the text alone decides.
+            planted = {config.failure for config in configs if config.expect and not config.problems()}
+        elif not passed:
             print(f"FAIL {model}: no passing configuration ran in this tier, so nothing was checked to hold")
             failed = True
         # Rule 1, reversed: a planted property passes somewhere, or is listed `only-fails`.
