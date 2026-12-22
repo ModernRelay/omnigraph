@@ -464,10 +464,10 @@ pub enum PublicationFaultMode {
     /// Deliver the complete request to the test and leave the caller awaiting its reply.
     Hold(tokio::sync::mpsc::Sender<HeldPut>),
     /// Fail at once with an error the caller cannot tell from a request that applied, and
-    /// deliver the first request hit to the test: `LandsLate` with the landing in the test's
-    /// hands. A later hit (the caller issuing the same request again) fails the same way and
-    /// its request never lands.
-    Abandon(tokio::sync::mpsc::Sender<HeldPut>),
+    /// deliver every request hit to the test with the bytes it carried: `LandsLate` with the
+    /// landing in the test's hands. The caller may issue its request again; the test sees
+    /// each issue and decides which lands.
+    Abandon(tokio::sync::mpsc::Sender<(HeldPut, Vec<u8>)>),
     /// Hold the request back until the test releases it, then send it and answer the
     /// caller, which waited: other requests reach the store in between.
     Pause(tokio::sync::mpsc::Sender<PausedPut>),
@@ -603,19 +603,39 @@ pub async fn hold_manifest_create<T>(call: impl Future<Output = T>) -> Result<He
 /// request.
 ///
 /// # Panics
-/// When a request was handed back and the fault did not hit every issue of it,
-/// or its key is no `__manifest` version.
+/// When a request was handed back and the fault did not hit every issue of
+/// it, when its key is no `__manifest` version, or when an issue differs from
+/// the first in its key or its bytes: a request issued again is the same
+/// conditional request, and one aimed elsewhere could land beside the first.
 pub async fn abandon_manifest_create<T>(call: impl Future<Output = T>) -> (T, Option<HeldPut>) {
     let times = 1 + omnigraph::manifest_request_reissues();
-    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(times);
     let armed = ArmedManifestCreate::new(PublicationFaultMode::Abandon(sender), times);
     let answer = call.await;
-    let abandoned = receiver.try_recv().ok();
-    match &abandoned {
-        Some((key, _)) => armed.delivered(key, times),
-        None => assert_eq!(armed.0.hits(), 0, "a request was hit and not handed back"),
+    let mut issues = Vec::new();
+    while let Ok(issue) = receiver.try_recv() {
+        issues.push(issue);
     }
-    (answer, abandoned)
+    let mut issues = issues.into_iter();
+    let Some((first, body)) = issues.next() else {
+        assert_eq!(armed.0.hits(), 0, "a request was hit and not handed back");
+        return (answer, None);
+    };
+    armed.delivered(&first.0, times);
+    for (n, ((key, _), again)) in issues.enumerate() {
+        assert_eq!(
+            key,
+            first.0,
+            "issue {} of the abandoned manifest create targets another key than the first",
+            n + 2
+        );
+        assert!(
+            again == body,
+            "issue {} of the abandoned manifest create on {key} carries other bytes than the first",
+            n + 2
+        );
+    }
+    (answer, Some(first))
 }
 
 /// The next conditional create of a `__manifest` version is held back while
@@ -787,11 +807,19 @@ impl object_store::ObjectStore for FaultInjectingOsStore {
                 PublicationFaultMode::Abandon(sender) => {
                     let inner = Arc::clone(&self.inner);
                     let path = location.clone();
-                    // The channel holds one: the first request. One issued again is dropped.
-                    let _ = sender.try_send((
-                        location.clone(),
-                        Box::pin(async move { inner.put_opts(&path, payload, opts).await }),
-                    ));
+                    let body: Vec<u8> = payload
+                        .iter()
+                        .flat_map(|chunk| chunk.iter().copied())
+                        .collect();
+                    sender
+                        .try_send((
+                            (
+                                location.clone(),
+                                Box::pin(async move { inner.put_opts(&path, payload, opts).await }),
+                            ),
+                            body,
+                        ))
+                        .expect("the test receives every issue of the request");
                     Err(publication_error("publication request abandoned"))
                 }
                 PublicationFaultMode::Pause(sender) => {

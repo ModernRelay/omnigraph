@@ -20,8 +20,9 @@ supports it has a directory `<Model>/trace/` with:
 
 Usage: trace.py check   <Model> [--seeds N] [--first-seed S] [--raw DIR] [--keep DIR]
                                  --keep takes a directory that does not exist yet or is empty
-                                 --raw with --seeds requires exactly that fleet in DIR; without
-                                 --seeds it requires the recordings SOURCE names without a seed
+                                 --raw with --seeds requires exactly that fleet in DIR (0: the
+                                 recordings SOURCE names without a seed, and no other); without
+                                 --seeds it requires those and checks whatever seeds are there
        trace.py selftest <Model> [--seeds N] ...      hand-mutated recordings must be rejected
        trace.py mutants  <Model> [--seeds N] ...      a changed code must be rejected (needs a clean tree)
        trace.py lint     <Model>                      SOURCE `files:` are triggers of tla.yml
@@ -179,14 +180,25 @@ def report(model, results, show=True):
     return unexpected
 
 
+def seeds_to_record(model, args):
+    """How many seeded runs a recording run takes: `--seeds`, or SOURCE's default when it is not
+    given. Zero is not "not given": a run of no seed is refused, not replaced by the default."""
+    if args.seeds is None:
+        return int(model.source["seeds"][0])
+    if args.seeds == 0:
+        sys.exit("--seeds 0 records no seeded run; with --raw it names the fleet that has none")
+    return args.seeds
+
+
 def obtain(model, args):
     """-> the directory of recordings to check, whether the caller owns it, and whether the
     recording run itself failed."""
     if args.raw:
         directory = os.path.abspath(args.raw)
         have = {os.path.basename(path) for path in recordings(directory)}
-        if args.seeds:
-            # The caller says which fleet this is: exactly that one.
+        if args.seeds is not None:
+            # The caller says which fleet this is: exactly that one (`--seeds 0`: the recordings
+            # SOURCE names without a seed, and no other).
             expected = expected_recordings(model, args.seeds, args.first_seed)
             if have != expected:
                 sys.exit(f"{model.name}: {args.raw} is not the fleet of {args.seeds} seeds from {args.first_seed}: "
@@ -205,7 +217,7 @@ def obtain(model, args):
         os.makedirs(directory, exist_ok=True)
     else:
         directory = tempfile.mkdtemp(prefix=f"{model.name}-trace-")
-    seconds, failed = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
+    seconds, failed = record(model, directory, seeds_to_record(model, args), args.first_seed)
     print(f"recorded {len(recordings(directory))} runs of the code in {seconds:.0f}s")
     return directory, not args.keep, failed
 
@@ -234,7 +246,8 @@ def selftest(model, args):
         print("the recordings themselves do not all give the expected verdict, or their recorder failed: run `check`")
         return 1
     failed = False
-    for name, mutate, allowed_by in model.map.MUTATIONS:
+    for name, mutate, allowed_by, *other in model.map.MUTATIONS:
+        expected = other[0] if other else "rejected"
         tried = accepted = 0
         for seed, (verdict, _, _, path) in results.items():
             if verdict != "conforms":
@@ -252,7 +265,7 @@ def selftest(model, args):
                 other, _, _ = conform(model, changed, variant=allowed_by)
                 accepted += other == "conforms"
                 also = f"; under variant {allowed_by}: {other}"
-            good = verdict == "rejected"
+            good = verdict == expected
             print(f"{'ok  ' if good else 'FAIL'} {name} on {seed}: {verdict} {seconds:.1f}s{also}")
             failed |= not good
             if tried >= 2:
@@ -291,7 +304,7 @@ def mutants(model, args):
             directory = tempfile.mkdtemp(prefix=f"{model.name}-{name}-")
             title = open(patch).readline().strip("# \n")
             print(f"mutant {name}: {title}")
-            seconds, refused = record(model, directory, args.seeds or int(model.source["seeds"][0]), args.first_seed)
+            seconds, refused = record(model, directory, seeds_to_record(model, args), args.first_seed)
             print(f"  recorded in {seconds:.0f}s" + ("; the recorder's own assertions refuse the change too" if refused else ""))
             results = validate(model, directory, jobs=args.jobs)
         finally:
@@ -351,6 +364,13 @@ def lint(model, args):
     return 1 if found else 0
 
 
+def count(text):
+    number = int(text)
+    if number < 0:
+        raise argparse.ArgumentTypeError("a count is not negative")
+    return number
+
+
 def main(argv):
     sys.stdout.reconfigure(line_buffering=True)  # a run that is killed still shows how far it got
     # A mutant is applied to the working tree: a stop must still take it back out.
@@ -358,7 +378,7 @@ def main(argv):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["check", "selftest", "mutants", "lint"])
     parser.add_argument("model")
-    parser.add_argument("--seeds", type=int, help="how many seeded runs of the code (SOURCE gives the default)")
+    parser.add_argument("--seeds", type=count, help="how many seeded runs of the code (SOURCE gives the default)")
     parser.add_argument("--first-seed", type=int, default=0)
     parser.add_argument("--raw", help="check the recordings in this directory instead of recording")
     parser.add_argument("--keep", help="record into this directory and keep it")

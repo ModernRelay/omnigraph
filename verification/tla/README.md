@@ -122,7 +122,8 @@ one for each seed and one for each directed universe. A run that writes none
 (a test filter that matches nothing, a build without `--cfg tokio_unstable`,
 which an empty `RUSTFLAGS` causes) or leaves one out fails, and so does a
 check of an empty directory. `--raw DIR --seeds N` requires exactly that
-fleet in `DIR`; `--raw DIR` alone requires the directed recordings and checks
+fleet in `DIR` (`--seeds 0`: the directed recordings and no other; without
+`--raw`, `--seeds 0` is refused); `--raw DIR` alone requires the directed recordings and checks
 whatever seeds are there. A directory name is taken literally (`run[1]` is
 not a pattern). The recorder writes every recording before it judges any, and
 a directed move whose process is not up is refused and skipped, so the
@@ -159,18 +160,21 @@ What the validation of `WriterFence` observes, and what it does not:
 | That a publish call landed what it says: one publish when it reports success, none when it reports a failure | the count of landed publishes of its process when the call ends. The typed completion evidence of the error is not recorded: any error of a call that was not held counts as "nothing published" |
 | Whose request is in flight: the process that stopped waiting has one, every other process has none | the count of requests of each process sent and not landed, in every observation. A fenced process that is said to have sent one is rejected |
 | The request a sender stopped waiting for: its key is the version after the head, and the request that arrives later is that one: the bucket logged a create on that key, once, applied or refused as the note says, and a refusal is the bucket's `AlreadyExists` on that key | notes of the universe against the bucket's log |
+| The create of a claim that the store holds back: its key is the version after the head the claim read, and the create that reaches the bucket after the resume is that one | notes of the universe against the bucket's log. A claim paused on any other version is rejected, whatever becomes of the create |
 | Every change of the ledger's admission stamp: generation and lock id, from the stamp serving begins with | the bucket's log |
-| Every `__manifest` version of `main` that landed: its number, its writer epoch row, its admission row, its writer | the log gives the version and order; the rows are read from each version afterwards; the writer is the call running, or the held request that arrives |
-| Process steps: a lease held, the graph bound, a claim answered with its epoch, a sender that stopped waiting, a crash, a publish refused by the fence. A process that begins a call is alive | notes of the universe |
+| Every `__manifest` version of `main` that landed: its number, its writer epoch row, its admission row, its writer | the log gives the version and order; the rows are read from each version afterwards as the catalog reads them (the row's `object_id` is `writer_epoch` and its payload has no unknown field; the recorder follows the catalog's private type by hand), and a version whose row the catalog would refuse gets no row and is rejected; the writer is the call running, or the held request that arrives |
+| Process steps: a lease held, the graph bound, a claim answered with its epoch, a sender that stopped waiting, a crash. A process that begins a call is alive. A recording in which no process holds the lease is rejected | notes of the universe |
+| Which refusal a claim or a publish got, by the error's type and the numbers it carries, never its text | `WriterAdmissionSuperseded`: the head records a later admission than the caller's, or the recording is rejected. A publish's `WriterFenced`: it does not, and the caller does not hold the head's epoch. A claim's `WriterFenced` with the epoch read: the bucket refused a create of that claim, the epoch read is the one at the head when the claim began, and the head is at another; the observation names the epoch the model's claim first read, so a process that only lost the lease does not explain it. A superseded claim that sent nothing has read nothing |
+| Every name in a `_versions` directory of the catalog | a write under a name that is no version of `main` as the mapping reads one (Lance's first naming scheme, such as `1.manifest`; a native ref's) fails the recording, in the recorder and in the mapping: Lance reads it, so the head the model has would not be the head a reader finds |
 | A deposed owner that still holds its old epoch | each owner opens the cluster under its own name for the one bucket. The engine keys the epochs a process holds and the queue its writes wait in by the root's identity, which names the bucket, so each owner has its own of both, as a process of its own has. Storage keys do not carry the bucket name |
 | A claim that loses its version and loads again (`claim-retries`, `claim-retry-refused`) | a fault holds the claim's `__manifest` create back while the claim waits, and another owner's publication takes the version. When that publication carries the epoch the claim first read, the claim's second attempt succeeds. When it is another claim, the second load reads another epoch, the code refuses (`WriterFenced` with the epoch read) and the model's `ClaimRead` stops the process |
-| A claim whose answer is lost (`claim-in-doubt`) | a fault answers the claim's create, and each time the engine issues it again, with an error that says nothing, and keeps the first request in flight. The code returns the in-doubt error; the model's `GiveUp` stops the process with its request in flight. The request lands later and the successor claims above it |
+| A claim whose answer is lost (`claim-in-doubt`) | a fault answers the claim's create, and each time the engine issues it again, with an error that says nothing, and keeps the first request in flight. The test fails when an issue differs from the first in its key or its bytes. The code returns the in-doubt error; the model's `GiveUp` stops the process with its request in flight. The request lands later and the successor claims above it |
 | That a claim or a publish call has not read the head when it begins | a note at the start of the call |
 
 | Not observed | Why |
 |---|---|
-| Requests sent and not yet landed | the bucket answers a request when it receives it; only a held publish is sent earlier than it lands, and the validator finds the send |
-| Writes the store answered and did not apply | they change no state; they are among the unrecorded steps |
+| Requests sent and not yet landed, except the three a fault holds | the bucket answers a request when it receives it, so a send and its landing are one log entry and the validator finds the send. The exceptions are observed in flight, each as its sender's one request: a publish whose sender stopped waiting, a claim's create the store holds back while the claim waits, and a claim's create whose answer is lost |
+| Writes the store answered and did not apply, except a held or paused create | they change no state; they are among the unrecorded steps. The refusal of a held request and of a paused create is read from the bucket's log: the create on that key, once, not applied. The paused one is an observation (the request is no longer in flight) |
 | Beats, `superseded.json`, clean release, `force_unlock`, other ledger writes, other branches, table data | the model leaves them out (the header of `WriterFence.tla`). A ledger write that keeps the stamp (generation and lock id) is not an observation |
 | A stamp that loses the ledger | the model stops such a process; no universe has a fault on the ledger |
 | A lock write whose answer is lost, a stamp read back | no universe has a fault on the lock or the ledger yet: the bucket delivers every request of `lock.json` and the ledger to its sender |
@@ -199,8 +203,12 @@ said to have a request in flight, a publish lands and its call reports a
 failure, the starting `__manifest` version is written again, the ledger
 stamp changes its lock id at one generation, a serving interval holds
 nothing, a writer row is written on another native ref, a claim that lost
-its version and read another epoch claims above it, a process whose claim
-ended in doubt begins another call.
+its version and read another epoch claims above it (the recording is cut
+there, so only the first-read rule can reject it), a process whose claim
+ended in doubt begins another call, a paused claim is aimed at the head it
+read, a superseded claim is reported as a refused retry and the reverse, a
+version is written under a first-scheme name (`unmodelled`), a landed version
+has no readable writer row, a process starts and nothing else is recorded.
 `trace.py mutants` applies a change to the code, records, and requires `main`
 to reject at least one recording and the model's variant that describes the
 change (`noEpoch`, `noStamp`) to accept at least one of the rejected ones.

@@ -110,27 +110,52 @@ struct PausedClaim {
     _armed: PausedManifestCreate,
 }
 
-/// How a claim ended: `Ok`, or the first line of its error and the refusal its type names
-/// ([`claim_refusal`]).
-type ClaimEnd = Result<(), (String, &'static str)>;
+/// How a call ended: `Ok`, or the first line of its error and the refusal its type names
+/// ([`refusal`]).
+type Ended = Result<(), (String, &'static str)>;
 
-/// The refusal a claim's error is, by its type and never its text: `in_doubt` (the outcome
-/// could not be confirmed), `fenced_read` (an attempt after a lost version read another
-/// epoch than the claim's first), `superseded` (the manifest records a later admission),
-/// `fenced`, or `other`.
-fn claim_refusal(error: omnigraph::error::OmniError) -> &'static str {
+/// The refusal an error is, by its type and never its text, and the numbers that type
+/// carries. The kinds: `in_doubt` (the outcome could not be confirmed); `fenced_read` (a
+/// claim's attempt after a lost version read another epoch than its first:
+/// `WriterFenced` with the epoch read); `fenced` (`WriterFenced` with none: a publish whose
+/// process does not hold the branch's epoch); `superseded` (`WriterAdmissionSuperseded`: the
+/// manifest records a later admission); `other`. The two fences are different refusals of
+/// the code and different steps of the model, so one never stands for the other.
+fn refusal(error: omnigraph::error::OmniError) -> (&'static str, Value) {
     use omnigraph::error::{ManifestConflictDetails, OmniError};
     if error.is_manifest_publish_in_doubt() {
-        return "in_doubt";
+        return ("in_doubt", Value::Null);
     }
     match error.into_completion_evidence().0 {
         OmniError::Manifest(error) => match error.details {
-            Some(ManifestConflictDetails::WriterFenced { read: Some(_), .. }) => "fenced_read",
-            Some(ManifestConflictDetails::WriterFenced { .. }) => "fenced",
-            Some(ManifestConflictDetails::WriterAdmissionSuperseded { .. }) => "superseded",
-            _ => "other",
+            Some(ManifestConflictDetails::WriterFenced {
+                held,
+                read,
+                current,
+            }) => (
+                if read.is_some() {
+                    "fenced_read"
+                } else {
+                    "fenced"
+                },
+                json!({"held": held, "read": read, "current": current}),
+            ),
+            Some(ManifestConflictDetails::WriterAdmissionSuperseded {
+                held,
+                read,
+                current,
+                admission,
+                current_admission,
+            }) => (
+                "superseded",
+                json!({
+                    "held": held, "read": read, "current": current,
+                    "admission": admission, "current_admission": current_admission,
+                }),
+            ),
+            _ => ("other", Value::Null),
         },
-        _ => "other",
+        _ => ("other", Value::Null),
     }
 }
 
@@ -145,12 +170,12 @@ enum Move {
     },
     /// The claim succeeds.
     Claim(&'static str),
-    /// The claim is refused as fenced.
-    ClaimFenced(&'static str),
+    /// The claim is refused with this kind of refusal ([`refusal`]), exactly.
+    ClaimRefused(&'static str, &'static str),
     /// The publish succeeds.
     Publish(&'static str),
-    /// The publish is refused as fenced.
-    PublishFenced(&'static str),
+    /// The publish is refused with this kind of refusal ([`refusal`]), exactly.
+    PublishRefused(&'static str, &'static str),
     /// The publish's `__manifest` create is held and its sender stops waiting.
     PublishAndStopWaiting(&'static str),
     LoseLease(&'static str),
@@ -201,7 +226,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 LoseLease("A"),
                 Start { scoped: false },
                 Claim("B"),
-                PublishFenced("A"),
+                PublishRefused("A", "superseded"),
                 Publish("B"),
             ],
         ),
@@ -242,7 +267,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 LoseLease("A"),
                 Start { scoped: false },
                 Claim("B"),
-                ClaimFenced("A"),
+                ClaimRefused("A", "superseded"),
                 Publish("B"),
             ],
         ),
@@ -260,7 +285,7 @@ fn directed() -> Vec<(&'static str, Vec<Move>)> {
                 ClaimPause("B"),
                 Publish("A"),
                 ClaimResume,
-                PublishFenced("A"),
+                PublishRefused("A", "superseded"),
                 Publish("B"),
             ],
         ),
@@ -309,15 +334,6 @@ struct Universe {
     paused: Option<PausedClaim>,
     /// What the test refuses about this universe; judged after its recording is written.
     refused: Vec<String>,
-}
-
-/// How a call ended: `Ok`, or the first line of its error.
-type Outcome = Result<(), String>;
-
-/// Whether an error is the writer fence's refusal (`ManifestConflictDetails::WriterFenced` and
-/// `WriterAdmissionSuperseded` both open with these words).
-fn fenced(outcome: &Outcome) -> bool {
-    matches!(outcome, Err(error) if error.starts_with("writer fenced"))
 }
 
 impl Universe {
@@ -391,29 +407,39 @@ impl Universe {
         });
     }
 
-    async fn claim(&mut self, at: usize) -> Outcome {
+    async fn claim(&mut self, at: usize) -> Ended {
         let who = self.owners[at].name.clone();
         self.note(json!({"event": "claim_begin", "who": who}));
         let outcome = self.owners[at].session.claim_branch_writer("main").await;
         self.owners[at].claimed |= outcome.is_ok();
-        self.claim_ends(&who, outcome).map_err(|(error, _)| error)
+        self.claim_ends(&who, outcome)
     }
 
-    fn claim_ends(&self, who: &str, outcome: omnigraph::error::Result<u64>) -> ClaimEnd {
+    fn claim_ends(&self, who: &str, outcome: omnigraph::error::Result<u64>) -> Ended {
         match outcome {
             Ok(epoch) => {
                 self.note(json!({"event": "claim_end", "who": who, "ok": true, "epoch": epoch}));
                 Ok(())
             }
-            Err(error) => {
-                let text = first_line(&error.to_string());
-                let refusal = claim_refusal(error);
-                self.note(json!({
-                    "event": "claim_end", "who": who, "ok": false, "error": text, "refusal": refusal,
-                }));
-                Err((text, refusal))
-            }
+            Err(error) => Err(self.refused_end("claim_end", who, error)),
         }
+    }
+
+    /// Record a call that ended in an error: its first line, the kind of refusal and the
+    /// numbers the refusal carries.
+    fn refused_end(
+        &self,
+        event: &str,
+        who: &str,
+        error: omnigraph::error::OmniError,
+    ) -> (String, &'static str) {
+        let text = first_line(&error.to_string());
+        let (kind, detail) = refusal(error);
+        self.note(json!({
+            "event": event, "who": who, "ok": false, "error": text,
+            "refusal": kind, "detail": detail,
+        }));
+        (text, kind)
     }
 
     /// Start a claim and hold its `__manifest` create back while it waits. `true` when the
@@ -444,7 +470,7 @@ impl Universe {
 
     /// Let the paused create through and wait for the claim: how it ended, or `None` when
     /// no claim is paused. The process is back in [`Self::owners`], last.
-    async fn claim_resume(&mut self) -> Option<ClaimEnd> {
+    async fn claim_resume(&mut self) -> Option<Ended> {
         let PausedClaim {
             who,
             release,
@@ -462,7 +488,7 @@ impl Universe {
 
     /// A claim whose `__manifest` create is answered with an error that says nothing, with
     /// the request left in flight: how the claim ended, and whether a request was left.
-    async fn claim_answer_lost(&mut self, at: usize) -> (ClaimEnd, bool) {
+    async fn claim_answer_lost(&mut self, at: usize) -> (Ended, bool) {
         let who = self.owners[at].name.clone();
         self.note(json!({"event": "claim_begin", "who": who}));
         let (outcome, abandoned) =
@@ -482,11 +508,14 @@ impl Universe {
         (ended, left)
     }
 
-    fn publish_ends(&self, who: &str, outcome: &Outcome) {
-        self.note(match outcome {
-            Ok(()) => json!({"event": "publish_end", "who": who, "ok": true}),
-            Err(error) => json!({"event": "publish_end", "who": who, "ok": false, "error": error}),
-        });
+    fn publish_ends<T>(&self, who: &str, outcome: omnigraph::error::Result<T>) -> Ended {
+        match outcome {
+            Ok(_) => {
+                self.note(json!({"event": "publish_end", "who": who, "ok": true}));
+                Ok(())
+            }
+            Err(error) => Err(self.refused_end("publish_end", who, error)),
+        }
     }
 
     fn insert_person(&mut self) -> omnigraph_compiler::ir::ParamMap {
@@ -495,7 +524,7 @@ impl Universe {
         mixed_params(&[("$name", name.as_str())], &[("$age", 1)])
     }
 
-    async fn publish(&mut self, at: usize) -> Outcome {
+    async fn publish(&mut self, at: usize) -> Ended {
         let who = self.owners[at].name.clone();
         let params = self.insert_person();
         self.note(json!({"event": "publish_begin", "who": who}));
@@ -505,17 +534,14 @@ impl Universe {
             "insert_person",
             &params,
         )
-        .await
-        .map(drop)
-        .map_err(|error| first_line(&error.to_string()));
-        self.publish_ends(&who, &outcome);
-        outcome
+        .await;
+        self.publish_ends(&who, outcome)
     }
 
     /// Send a publish and stop waiting for it once the bucket holds its request:
     /// the request lands later, or never. `Ok` when the request is held; a publish that
     /// ended without sending one (a fenced one sends none) gives how it ended.
-    async fn publish_and_stop_waiting(&mut self, at: usize) -> Result<(), Outcome> {
+    async fn publish_and_stop_waiting(&mut self, at: usize) -> Result<(), Ended> {
         let who = self.owners[at].name.clone();
         let params = self.insert_person();
         self.note(json!({"event": "publish_begin", "who": who}));
@@ -533,13 +559,7 @@ impl Universe {
                 self.held = Some(Held { who, key, put });
                 Ok(())
             }
-            Err(result) => {
-                let outcome = result
-                    .map(drop)
-                    .map_err(|error| first_line(&error.to_string()));
-                self.publish_ends(&who, &outcome);
-                Err(outcome)
-            }
+            Err(result) => Err(self.publish_ends(&who, result)),
         }
     }
 
@@ -610,12 +630,12 @@ impl Universe {
                 let outcome = self.claim(at).await;
                 self.expect(outcome.is_ok(), &format!("{who} claims"), &outcome);
             }
-            Move::ClaimFenced(who) => {
+            Move::ClaimRefused(who, kind) => {
                 let Some(at) = self.owner(who) else { return };
                 let outcome = self.claim(at).await;
                 self.expect(
-                    fenced(&outcome),
-                    &format!("{who}'s claim is fenced"),
+                    matches!(&outcome, Err((_, got)) if *got == kind),
+                    &format!("{who}'s claim is refused as `{kind}`"),
                     &outcome,
                 );
             }
@@ -624,12 +644,12 @@ impl Universe {
                 let outcome = self.publish(at).await;
                 self.expect(outcome.is_ok(), &format!("{who} publishes"), &outcome);
             }
-            Move::PublishFenced(who) => {
+            Move::PublishRefused(who, kind) => {
                 let Some(at) = self.owner(who) else { return };
                 let outcome = self.publish(at).await;
                 self.expect(
-                    fenced(&outcome),
-                    &format!("{who}'s publish is fenced"),
+                    matches!(&outcome, Err((_, got)) if *got == kind),
+                    &format!("{who}'s publish is refused as `{kind}`"),
                     &outcome,
                 );
             }
@@ -744,6 +764,13 @@ fn first_line(text: &str) -> String {
         .collect()
 }
 
+/// Whether a key is in a `_versions` directory of the catalog: main's, or a native ref's
+/// under `__manifest/tree/`. Every such key is a version of the catalog to Lance.
+fn names_a_manifest_version(key: &str) -> bool {
+    key.split_once("/__manifest/")
+        .is_some_and(|(_, rest)| rest.starts_with("_versions/") || rest.contains("/_versions/"))
+}
+
 /// The version a `__manifest/_versions/<n>.manifest` key names: Lance numbers
 /// the files downward from `u64::MAX`.
 fn main_manifest_version(key: &str) -> Option<u64> {
@@ -755,9 +782,60 @@ fn main_manifest_version(key: &str) -> Option<u64> {
     (number > u64::MAX / 2).then(|| u64::MAX - number)
 }
 
-/// The writer row stored at one version of main's `__manifest`: its epoch, its admission and
-/// the native ref it was written on (`None` on main). `(0, None, None)` when there is none.
-async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>, Option<String>) {
+/// A writer row as stored: its epoch, its admission and the native ref it was written on.
+type WriterRow = (u64, Option<u64>, Option<String>);
+
+/// Decode a `writer_epoch` row as the catalog does (`decode_metadata_payload` into
+/// `WriterEpochRow`, `crates/omnigraph-catalog/src/state.rs`): the row's `object_id` is
+/// exactly `writer_epoch`, and its `metadata` is a JSON object of `epoch` and `attempt_id`,
+/// optionally `admission` and `native`, and no other field. A row the catalog refuses is
+/// refused here, so a recording never reports a fence a reader of the graph cannot read.
+/// The catalog's type is private to its crate; this follows it by hand.
+fn decode_writer_row(object_id: &str, metadata: Option<&str>) -> Result<WriterRow, String> {
+    if object_id != "writer_epoch" {
+        return Err(format!(
+            "its object_id is '{object_id}', not 'writer_epoch'"
+        ));
+    }
+    let metadata = metadata.ok_or("it has no metadata")?;
+    let row: Value = serde_json::from_str(metadata).map_err(|error| error.to_string())?;
+    let fields = row.as_object().ok_or("its metadata is no JSON object")?;
+    if let Some(unknown) = fields
+        .keys()
+        .find(|field| !["epoch", "admission", "native", "attempt_id"].contains(&field.as_str()))
+    {
+        return Err(format!("its metadata has the unknown field '{unknown}'"));
+    }
+    let optional = |field: &str| fields.get(field).filter(|value| !value.is_null());
+    let epoch = fields
+        .get("epoch")
+        .and_then(Value::as_u64)
+        .ok_or("its `epoch` is no unsigned integer")?;
+    if !fields.get("attempt_id").is_some_and(Value::is_string) {
+        return Err("its `attempt_id` is no string".to_string());
+    }
+    let admission = optional("admission")
+        .map(|value| {
+            value
+                .as_u64()
+                .ok_or("its `admission` is no unsigned integer")
+        })
+        .transpose()?;
+    let native = optional("native")
+        .map(|value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("its `native` is no string")
+        })
+        .transpose()?;
+    Ok((epoch, admission, native))
+}
+
+/// The writer row stored at one version of main's `__manifest`, read as the catalog reads
+/// it ([`decode_writer_row`]). `(0, None, None)` when the version has none; an error when
+/// it has a row the catalog refuses, or more than one.
+async fn writer_rows_at(graph_uri: &str, version: u64) -> Result<WriterRow, String> {
     let session = Arc::new(lance::session::Session::new(
         0,
         0,
@@ -782,7 +860,8 @@ async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>, Opt
     scan.with_fragments(vec![hot]);
     // No filter: a pushed-down filter reads the packed `record` column by take, which the
     // engine's own scan never does.
-    scan.project(&["object_type", "record"]).unwrap();
+    scan.project(&["object_id", "object_type", "record"])
+        .unwrap();
     let batches: Vec<_> = scan
         .try_into_stream()
         .await
@@ -794,6 +873,7 @@ async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>, Opt
     for batch in &batches {
         let kinds =
             arrow_array::cast::as_string_array(batch.column_by_name("object_type").unwrap());
+        let ids = arrow_array::cast::as_string_array(batch.column_by_name("object_id").unwrap());
         // The row's fields are the children of one packed struct column.
         let record = arrow_array::cast::as_struct_array(
             batch.column_by_name("record").expect("a record column"),
@@ -804,20 +884,16 @@ async fn writer_rows_at(graph_uri: &str, version: u64) -> (u64, Option<u64>, Opt
         rows.extend(
             (0..kinds.len())
                 .filter(|row| kinds.value(*row) == "writer_epoch")
-                .map(|row| metadata.value(row).to_string()),
+                .map(|row| {
+                    let metadata = (!metadata.is_null(row)).then(|| metadata.value(row));
+                    decode_writer_row(ids.value(row), metadata)
+                }),
         );
     }
-    match rows.as_slice() {
-        [] => (0, None, None),
-        [row] => {
-            let row: Value = serde_json::from_str(row).expect("the row is JSON");
-            (
-                row["epoch"].as_u64().unwrap(),
-                row["admission"].as_u64(),
-                row["native"].as_str().map(str::to_owned),
-            )
-        }
-        more => panic!("a version has at most one writer epoch row, found {more:?}"),
+    match rows.len() {
+        0 => Ok((0, None, None)),
+        1 => rows.remove(0),
+        more => Err(format!("it has {more} writer_epoch rows")),
     }
 }
 
@@ -882,11 +958,22 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
     let entries = log.entries();
     let mut lines = Vec::new();
     let mut versions = Vec::new();
+    let mut early_refused = Vec::new();
     for entry in &entries {
         match entry {
             Logged::Write(write) => {
-                if let Some(version) = main_manifest_version(&write.key).filter(|_| write.applied) {
-                    versions.push(version);
+                match main_manifest_version(&write.key) {
+                    Some(version) if write.applied => versions.push(version),
+                    Some(_) => {}
+                    // A name this recorder cannot read as a version of main's catalog (a V1
+                    // name, a native ref's): Lance reads it, so the recording cannot leave
+                    // it out.
+                    None if names_a_manifest_version(&write.key) => early_refused.push(format!(
+                        "a `{}` of {}, which names no version of main's `__manifest` this \
+                         recorder reads",
+                        write.method, write.key
+                    )),
+                    None => {}
                 }
                 let body = write
                     .body
@@ -902,10 +989,21 @@ async fn universe(name: &str, seed: u64, script: Vec<Move>) -> (Vec<String>, Vec
         }
     }
     let mut refused = std::mem::take(&mut universe.refused);
+    refused.append(&mut early_refused);
     let (mut last_epoch, mut last_admission) = (0, 0);
     for version in versions {
         let (stored_epoch, stored_admission, native) =
-            writer_rows_at(&universe.graph_uri, version).await;
+            match writer_rows_at(&universe.graph_uri, version).await {
+                Ok(row) => row,
+                Err(why) => {
+                    // No row is recorded for the version, so the validator refuses the
+                    // recording as well.
+                    refused.push(format!(
+                        "version {version}: the catalog refuses its writer row: {why}"
+                    ));
+                    continue;
+                }
+            };
         // What main reads: a row written on another native ref gives main epoch 0 and no
         // admission (`WriterEpochRow::resolved`, `assert_writer_epoch`), so a row that kept
         // its numbers and changed its ref has dropped the fence.

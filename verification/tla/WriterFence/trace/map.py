@@ -94,6 +94,13 @@ def _version(key):
     return 2**64 - 1 - int(number)
 
 
+def _names_a_manifest_version(key):
+    """Whether a key is in a `_versions` directory of the catalog: main's, or a native ref's under
+    `__manifest/tree/`. Every such key is a version of the catalog to Lance."""
+    _, sep, rest = key.partition("/__manifest/")
+    return bool(sep) and (rest.startswith("_versions/") or "/_versions/" in rest)
+
+
 def _proc(who):
     return "p" + str("ABCDEFGH".index(who) + 1)
 
@@ -107,14 +114,30 @@ def observations(lines):
     if any("rows" not in line for line in lines[end + 1:]):
         raise Contradiction("a step is recorded after `serving_ends`")
     before, window = lines[:cut], lines[cut + 1:end]
-    if not any(line.get("note", {}).get("event") == "start" for line in window):
-        raise Contradiction("no process starts between `serving_begins` and `serving_ends`: nothing was recorded")
+    # What a fresh run of the recorder asserts of itself, asked of a recording from anywhere: a
+    # process took the lease. One that only starts does nothing the model would have to allow.
+    if "lease_held" not in events[cut + 1:end]:
+        raise Contradiction("no process holds the lease between `serving_begins` and `serving_ends`: "
+                            "nothing was recorded")
+    # A write under a name of the catalog's versions that is no version of main as this mapping
+    # reads one (a V1 name such as `1.manifest`, a native ref's): Lance reads it, so the model's
+    # head is not what a reader of the graph sees. It fails the recording wherever it is.
+    for line in lines:
+        key = line.get("write", {}).get("key", "")
+        if _names_a_manifest_version(key) and _version(key) is None:
+            raise Unmodelled(f"a `{line['write']['method']}` of {key}, which names no version of main's "
+                             "`__manifest` the mapping reads")
     # The writer row main reads at a version: a row written on another native ref than main's
     # (`native` not null) gives main epoch 0 and no admission (WriterEpochRow::resolved).
     rows = {line["rows"]["version"]: line["rows"] if line["rows"].get("native") is None
             else dict(line["rows"], epoch=0, admission=None)
             for line in lines if "rows" in line}
     writes = [line["write"] for line in before if "write" in line and line["write"]["applied"]]
+
+    def row_of(version):
+        if version not in rows:
+            raise Contradiction(f"`__manifest` version {version} landed and the recording has no writer row of it")
+        return rows[version]
 
     # What serving begins from.
     stamps = [json.loads(w["body"])["admission_stamp"] for w in writes if w["key"].endswith("/__cluster/state.json")]
@@ -123,8 +146,8 @@ def observations(lines):
     # generation is a change of the stamp.
     stamp0 = next((stamp["lock_id"] for stamp in reversed(stamps) if stamp["generation"] == ledger0), None)
     head0 = max((v for v in (_version(w["key"]) for w in writes) if v), default=1)
-    if (rows[head0]["epoch"], rows[head0]["admission"]) != (0, None):
-        raise Unmodelled(f"serving begins at a head with writer rows {rows[head0]}: "
+    if (row_of(head0)["epoch"], row_of(head0)["admission"]) != (0, None):
+        raise Unmodelled(f"serving begins at a head with writer rows {row_of(head0)}: "
                          "the model starts at epoch 0 with no admission")
 
     names = [_proc(line["note"]["who"]) for line in window if line.get("note", {}).get("event") == "start"]
@@ -187,6 +210,9 @@ def observations(lines):
     released = set()  # the processes whose paused create the store has let through
     arrived = None    # the held request that is arriving: None until the bucket logs it, then whether it applied
     landed = set()    # the `__manifest` versions (relative) written since serving began
+    adm = {}          # process -> the admission generation it holds (relative)
+    first_read = {}   # who -> the epoch at the head when its claim began: what its first load reads
+    lost = set()      # the processes whose running claim had a create the bucket refused
     lock_version, generation, stamped_by = 1, ledger0, stamp0
     late, crashes, top = 0, 1, 1  # p0 is gone
 
@@ -209,6 +235,7 @@ def observations(lines):
                     raise Contradiction(f"{who} reports admission generation {note['generation']} under its lock id; "
                                         f"the ledger's stamp is generation {generation} by {stamped_by}")
                 known[_proc(who)] = {"pc": "stamped", "held": 0}
+                adm[_proc(who)] = note["generation"] - ledger0
                 emit({"adm": of(_proc(who), note["generation"] - ledger0), "pc": of(_proc(who), "stamped")})
             elif event == "bound":
                 calling.discard(_proc(who))
@@ -219,6 +246,9 @@ def observations(lines):
                 busy, call = who, event[: -len("_begin")]
                 before_call = store["oPubs"][_proc(who)]
                 calling.add(_proc(who))
+                if call == "claim":
+                    first_read[who] = store["oHead"]["ep"]
+                    lost.discard(who)
                 # A process that begins a call is alive.
                 if event == "publish_begin":
                     emit({"pc": of(_proc(who), "claimed"), "ppc": of(_proc(who), "idle"),
@@ -229,7 +259,14 @@ def observations(lines):
                     emit({"alive": of(_proc(who), True)})
             elif event == "claim_paused":
                 # ClaimPut: the claim's create is sent and the store holds it back. Other
-                # processes' calls run until the resume.
+                # processes' calls run until the resume. The model's claim request names the
+                # version after the head its call read, and no other process ran since the call
+                # began: a create aimed at any other version is not the request the model sends,
+                # whatever becomes of it.
+                target = _version(note["key"])
+                if target != head0 + top:
+                    raise Contradiction(f"{who}'s claim is paused on a create of {note['key']} (version {target}); "
+                                        f"the head its call read is version {head0 + top - 1}")
                 paused[who] = note["key"]
                 store["oFlight"][_proc(who)] = 1
                 emit({})
@@ -241,6 +278,11 @@ def observations(lines):
             elif event in ("publish_end", "claim_end"):
                 busy, call = None, None
                 calling.discard(_proc(who))
+                refusal = None if note["ok"] else note.get("refusal")
+                detail = note.get("detail") or {}
+                head = store["oHead"]
+                if event == "claim_end" and (who in paused or who in released):
+                    raise Contradiction(f"{who}'s claim ends and its paused create never reached the bucket")
                 if event == "claim_end" and note["ok"]:
                     claimed.add(_proc(who))
                     known[_proc(who)] = {"pc": "claimed", "held": note["epoch"]}
@@ -255,18 +297,54 @@ def observations(lines):
                     # tells its waiting sender otherwise, so the landed publishes of this process are
                     # as many as before the call: one that landed all the same has no run.
                     state = {"oPubs": dict(store["oPubs"], **{_proc(who): before_call})}
-                    if note["error"].startswith("writer fenced"):
-                        # PubCheck fences the publish and releases the holder.
+                    if refusal in ("fenced", "superseded"):
+                        # PubCheck fences the publish and releases the holder. The two refusals
+                        # are its two conditions, in the code's order: the manifest records a
+                        # later admission than the publisher's; else the publisher does not hold
+                        # the epoch there.
+                        later = head["ad"] > adm[_proc(who)]
+                        if refusal == "superseded" and not later:
+                            raise Contradiction(f"{who}'s publish is refused as superseded; the head records "
+                                                f"admission {head['ad']}, not above its own {adm[_proc(who)]}")
+                        if refusal == "fenced" and (later or known[_proc(who)]["held"] == head["ep"]):
+                            raise Contradiction(f"{who}'s publish is refused as fenced; the head is at epoch {head['ep']} "
+                                                f"and admission {head['ad']}, and it holds epoch {known[_proc(who)]['held']} "
+                                                f"under admission {adm[_proc(who)]}")
                         known[_proc(who)]["held"] = 0
                         state["held"] = of(_proc(who), 0)
+                    elif refusal == "fenced_read":
+                        raise Unmodelled(f"{who}'s publish is refused with a claim's refusal (`fenced_read`)")
                     emit(state)
-                elif event == "claim_end" and note.get("refusal") == "fenced_read":
+                elif refusal == "fenced_read":
                     # The claim lost its version and its next load read another epoch than its
-                    # first: ClaimRead stops the process.
+                    # first: ClaimRead stops the process, with the epoch it first read kept. The
+                    # code says which epochs; the bucket says a create of this claim was refused.
+                    # Without both, a process that lost the lease could be said to have stopped
+                    # for that reason (the model's Fenced) and the refusal would be unchecked.
+                    if who not in lost:
+                        raise Contradiction(f"{who}'s claim is refused as a retry that read another epoch; "
+                                            "the bucket refused no create of that claim")
+                    if (detail.get("read"), detail.get("current")) != (first_read[who], head["ep"]) \
+                            or first_read[who] == head["ep"]:
+                        raise Contradiction(f"{who}'s claim is refused for reading epoch {detail.get('current')} after "
+                                            f"{detail.get('read')}; its first load read {first_read[who]} and the head "
+                                            f"is at {head['ep']}")
                     dead.add(_proc(who))
-                    emit({"alive": of(_proc(who), False)})
+                    emit({"alive": of(_proc(who), False), "first": of(_proc(who), [first_read[who]])})
+                elif refusal == "superseded":
+                    # The manifest records a later admission than the claimer's: ClaimRead is not
+                    # enabled and the process stays bound. A claim that sent nothing has read
+                    # nothing.
+                    if not head["ad"] > adm[_proc(who)]:
+                        raise Contradiction(f"{who}'s claim is refused as superseded; the head records admission "
+                                            f"{head['ad']}, not above its own {adm[_proc(who)]}")
+                    emit({} if who in lost else {"first": of(_proc(who), [])})
+                elif refusal == "fenced":
+                    raise Unmodelled(f"{who}'s claim is refused as fenced with no epoch read: a claim's fence names one")
                 else:
-                    emit({})  # a refused claim: the process is between calls again, the store as it was
+                    # `in_doubt` (the process stopped when its sender stopped waiting) or a refusal
+                    # the model has no step for: the process is between calls, the store as it was.
+                    emit({})
             elif event == "held_request_arrives":
                 if waiting != (who, note["key"]):
                     raise Contradiction(f"the held request of {who} on {note['key']} arrives; "
@@ -334,6 +412,7 @@ def observations(lines):
             del paused[sender]
             store["oFlight"][_proc(sender)] = 0
             if not write["applied"]:
+                lost.add(sender)
                 emit({})  # it lost its version: the claim loads again
         if not write["applied"]:
             continue  # a request the store answered and did not apply changes no state
@@ -369,7 +448,7 @@ def observations(lines):
             emit({})
         elif version is not None:
             landed.add(version)
-            row = rows[version]
+            row = row_of(version)
             writer = busy
             if writer is None:
                 raise Unmodelled(f"__manifest version {version} landed with no call running")
@@ -394,7 +473,8 @@ def observations(lines):
     return out, constants
 
 
-# Hand-mutated recordings: (name, change, the model variant that allows the result, if one does).
+# Hand-mutated recordings: (name, change, the model variant that allows the result if one does,
+# and optionally the verdict expected instead of `rejected`).
 # Each takes the lines of a recording that conforms and returns a changed copy, or None when the
 # recording has nothing to change. `main` must reject every result.
 
@@ -568,7 +648,7 @@ def _stale_sender_stops_waiting(lines):
     fenced process sends nothing; before requests in flight were observed, another process's
     unrecorded send explained it."""
     at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "publish_end"
-               and not line["note"]["ok"] and line["note"]["error"].startswith("writer fenced")), None)
+               and not line["note"]["ok"] and line["note"].get("refusal") in ("fenced", "superseded")), None)
     head = _manifest_write(lines[: at or 0]) if at else None
     if head is None:
         return None
@@ -638,7 +718,8 @@ def _row_of_another_ref(lines):
 
 def _retried_claim_claims_above(lines):
     """A claim that lost its version, and whose next load read another epoch than its first,
-    claims above the epoch it did not read first."""
+    claims above the epoch it did not read first. The recording ends there, so nothing after the
+    claim can be what the model rejects."""
     at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_end"
                and line["note"].get("refusal") == "fenced_read"), None)
     head = _manifest_write(lines[: at or 0]) if at else None
@@ -654,8 +735,84 @@ def _retried_claim_claims_above(lines):
     write = json.loads(json.dumps(lines[head]))
     write["write"]["key"] = f"{folder}/{int(file[: -len('.manifest')]) - 1}.manifest"
     lines[at]["note"] = {"event": "claim_end", "who": who, "ok": True, "epoch": epoch + 1}
-    return (lines[:at] + [write] + lines[at:]
-            + [{"rows": {"version": version + 1, "epoch": epoch + 1, "admission": generation, "native": None}}])
+    row = {"rows": {"version": version + 1, "epoch": epoch + 1, "admission": generation, "native": None}}
+    return _ends_after(lines[:at] + [write] + lines[at:] + [row], at + 1)
+
+
+def _paused_claim_elsewhere(lines):
+    """A claim's create that the store holds back, and later refuses, is aimed at the head its
+    call read and not at the version after it: the claim never contested the version it is said
+    to have lost."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_paused"), None)
+    if at is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    key = lines[at]["note"]["key"]
+    folder, _, file = key.rpartition("/")
+    occupied = f"{folder}/{int(file[: -len('.manifest')]) + 1}.manifest"  # one version earlier: the head
+    lines[at]["note"]["key"] = occupied
+    for line in lines[at:]:
+        write = line.get("write", {})
+        if write.get("key") == key and not write["applied"]:
+            write["key"] = occupied
+    return lines
+
+
+def _superseded_reported_as_retry(lines):
+    """A claim refused because the manifest records a later admission is reported as a retry that
+    read another epoch, which stops the process: the claim sent nothing, so it retried nothing."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_end"
+               and line["note"].get("refusal") == "superseded"), None)
+    if at is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    detail = lines[at]["note"]["detail"]
+    lines[at]["note"].update(refusal="fenced_read", detail={"held": None, "read": 0, "current": detail["current"]})
+    return lines
+
+
+def _retry_reported_as_superseded(lines):
+    """A claim refused on its retry is reported as refused for a later admission, which the head
+    does not record."""
+    at = next((i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "claim_end"
+               and line["note"].get("refusal") == "fenced_read"), None)
+    if at is None:
+        return None
+    lines = json.loads(json.dumps(lines))
+    lines[at]["note"]["refusal"] = "superseded"
+    return lines
+
+
+def _first_generation_manifest_name(lines):
+    """A `__manifest` version is written under a name of Lance's first naming scheme, which sorts
+    before every other: a reader of the latest version then refuses the graph."""
+    at = _manifest_write(lines)
+    if at is None:
+        return None
+    write = json.loads(json.dumps(lines[at]))
+    folder, _, _ = write["write"]["key"].rpartition("/")
+    write["write"].update(key=f"{folder}/1.manifest", method="put")
+    end = next(i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "serving_ends")
+    return lines[:end] + [write] + lines[end:]
+
+
+def _row_unreadable(lines):
+    """The recorder could not read a landed version's writer row as the catalog does, and
+    recorded none."""
+    at = _row(lines, lambda rows: rows["epoch"] >= 1)
+    if at is None:
+        return None
+    return lines[:at] + lines[at + 1:]
+
+
+def _only_starts(lines):
+    """A process starts, and the recording holds nothing else of the serving interval."""
+    cut = _serving(lines)
+    end = next(i for i, line in enumerate(lines) if line.get("note", {}).get("event") == "serving_ends")
+    start = next(line for line in lines[cut:end] if line.get("note", {}).get("event") == "start")
+    head = max(_version(line["write"]["key"]) or 0 for line in lines[:cut] if "write" in line)
+    return (lines[: cut + 1] + [start, lines[end]]
+            + [line for line in lines if "rows" in line and line["rows"]["version"] <= head])
 
 
 def _acts_after_claim_in_doubt(lines):
@@ -689,6 +846,12 @@ MUTATIONS = [
     ("nothing-served", _nothing_served, None),
     ("row-of-another-ref", _row_of_another_ref, None),
     ("retried-claim-claims-above", _retried_claim_claims_above, None),
+    ("paused-claim-elsewhere", _paused_claim_elsewhere, None),
+    ("superseded-reported-as-retry", _superseded_reported_as_retry, None),
+    ("retry-reported-as-superseded", _retry_reported_as_superseded, None),
+    ("first-generation-manifest-name", _first_generation_manifest_name, None, "unmodelled"),
+    ("row-unreadable", _row_unreadable, None),
+    ("only-starts", _only_starts, None),
     ("acts-after-claim-in-doubt", _acts_after_claim_in_doubt, None),
 ]
 
