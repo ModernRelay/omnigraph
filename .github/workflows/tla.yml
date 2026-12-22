@@ -5,8 +5,9 @@ name: TLA+ models
 # failures must keep failing: they show the checker still finds the bugs the
 # models were written for. A pull request runs the quick configurations with
 # everystate. The nightly run adds the ones marked `ci: skip` and checks each
-# with everystate and TLC (`check.sh --full --checker both`), then runs every
-# configuration, the `ci: manual` ones included, with TLC alone.
+# with everystate and TLC (`check.sh --full --checker both`), then runs them
+# and the `ci: manual` ones with TLC alone. TLC leaves out a configuration
+# marked `tlc: skip`.
 on:
   pull_request:
     paths:
@@ -94,7 +95,11 @@ jobs:
       # everystate must not give a false pass, so every configuration also runs
       # with TLC, and the two results are compared.
       # The checker is the pinned jar (check.py verifies its SHA256). The JVM
-      # that runs it is pinned to a major version only.
+      # that runs it is pinned to a major version only: setup-java resolves an
+      # exact Temurin build by a version string that changes with each patch,
+      # and this job runs only at night, so an exact pin could not be tested
+      # before it broke. A JVM bug that changed a result would show as a
+      # difference between the two checkers.
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
