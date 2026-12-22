@@ -810,7 +810,7 @@ fn a_case_that_requires_the_log_is_not_run_in_process() {
         "  - target: omnigraph-engine\n    storage: local-filesystem\n\n",
         "--- schema\nnode Person {\n    name: String @key\n}\n\n",
         "--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n\n",
-        "--- query\nquery q() { match { $p: Person } return { count($p) as n } }\n\n",
+        "--- query\nquery q() { match { $p: Person } return { count($p) as $n } }\n\n",
         "--- expect unordered\n{\"n\": 2}\n\n--- expect shape\nn: I64\n",
     );
     std::fs::write(&path, text).unwrap();
