@@ -340,12 +340,10 @@ impl TableVersionMetadata {
         })
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub fn manifest_path(&self) -> &str {
         &self.manifest_path
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub fn manifest_size(&self) -> Option<u64> {
         self.manifest_size
     }
@@ -354,7 +352,6 @@ impl TableVersionMetadata {
         self.e_tag.as_deref()
     }
 
-    #[cfg(any(test, feature = "test-util"))]
     pub fn naming_scheme(&self) -> Option<&str> {
         self.naming_scheme.as_deref()
     }

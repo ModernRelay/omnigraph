@@ -1865,10 +1865,48 @@ pub async fn open_pinned_dataset(
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<crate::metadata::OpenedPin> {
     let version = metadata.pinned_version(published)?;
-    let dataset = open_dataset(uri, VersionResolution::At(version), session, wrapper).await?;
+    let (first, hint_used) = crate::lance_clone::scope_pinned_version_location(
+        version,
+        metadata,
+        open_dataset(
+            uri,
+            VersionResolution::At(version),
+            session,
+            wrapper.clone(),
+        ),
+    )
+    .await;
+    // With an explicit manifest size and ETag, Lance skips HEAD and opens
+    // lazily; a deleted manifest or an ETag/precondition mismatch (for example,
+    // after a graph root is copied/relocated with pre-copy metadata) can fail
+    // with PreconditionFailed, Storage(Precondition | NotFound), or
+    // "failed to read manifest " instead of resolving the live location. Retry
+    // once without the hint so resolve_version_location opens the live
+    // manifest or preserves HistoricalVersionReclaimed.
+    let dataset = match first {
+        Ok(dataset) => dataset,
+        Err(error) if hint_used && should_retry_pinned_open_without_hint(&error) => {
+            open_dataset(uri, VersionResolution::At(version), session, wrapper).await?
+        }
+        Err(error) => return Err(error),
+    };
     let opened = crate::metadata::OpenedPin::read(dataset).await?;
     metadata.check_pin(version, opened.pin())?;
     Ok(opened)
+}
+
+fn should_retry_pinned_open_without_hint(error: &OmniError) -> bool {
+    match error {
+        OmniError::PreconditionFailed { .. } => true,
+        OmniError::Storage(failure) => {
+            matches!(
+                failure.kind,
+                crate::error::StorageFailureKind::Precondition
+                    | crate::error::StorageFailureKind::NotFound
+            ) || failure.message.contains("failed to read manifest ")
+        }
+        _ => false,
+    }
 }
 
 /// Open a dataset. Every engine open goes through this module, so each one is counted
