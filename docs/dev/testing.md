@@ -40,7 +40,7 @@ in [lance.md](lance.md).
 | A Lance behavior Omnigraph depends on | `lance_surface_guards.rs` and its fence | [Lance compatibility](#lance-compatibility) |
 | An HTTP route, authentication, MCP or OpenAPI | `crates/omnigraph-server/tests/`, by public route. Never test a server promise only through the engine facade | [Server and CLI ownership](test-ownership.md#server-and-cli-ownership) |
 | A CLI command, its output or its delivery | `crates/omnigraph-cli/tests/`, by plane | [Server and CLI ownership](test-ownership.md#server-and-cli-ownership) |
-| A storage stamp, an upgrade or a predecessor binary | CLI `integration/crossversion_upgrade.rs`, engine `db/upgrade/tests.rs` | [Predecessor binaries](#predecessor-binaries), [cross-version tests](test-ownership.md#cross-version-rebuild-and-storage-upgrade), [support matrix](versioning.md#storage-upgrade-support-matrix) |
+| An internal format or storage stamp | `omnigraph-formats` registry and source checks, plus the owning crate's reader and writer tests | [Versioning](versioning.md) |
 | A bound plan reproducing its run | `integration/engine_v2_plan_replay.rs`, `engine_v2_scrubbed_replay.rs` | [Plan replay](test-ownership.md#plan-replay) |
 | Whether the code does what a [TLA+ model](../../verification/tla/README.md) allows | Trace validation: a recording source in `omnigraph-dst` (`writer_fence_trace.rs`), the model's `trace/` directory (mapping and trace spec) and `verification/tla/trace.py`. A new protocol step or a changed store write extends the recording and the mapping, never a parallel fixture | [Trace validation](../../verification/tla/README.md#trace-validation) |
 | What an operation reads or writes in storage | The DST golden and the engine `integration/*_cost.rs` curve tests | [DST storage-cost golden](#dst-storage-cost-golden) |
@@ -59,6 +59,40 @@ Cloud suites skip unless their environment is set (`OMNIGRAPH_S3_TEST_BUCKET`,
 `OMNIGRAPH_AZURE_TEST_CONTAINER`, `OMNIGRAPH_GCS_TEST_BUCKET` and the documented
 credentials). A configured CI backend treats a skip as failure, and a local
 file pass does not qualify S3, Azure or Google Cloud Storage.
+
+## Internal format tests
+
+Each current version in the [registry](../../crates/omnigraph-formats/README.md)
+has a [writer specimen](../../crates/omnigraph-formats/specimens). Exercise the
+production writer in its owner's test. Compare its bytes with the sample,
+describe any variable values and verify the saved output through the reader.
+For a credential, use test data. Check refused versions with an incompatible
+body and verify that a refusal leaves stored state unchanged.
+
+To capture a new version, set `OMNIGRAPH_UPDATE_SPECIMENS=1` and
+`OMNIGRAPH_SPECIMEN_WRITER` for the focused owner test. Identify the writer
+by release tag, full commit ID or a key in [writers.toml](../../crates/omnigraph-formats/specimens/writers.toml).
+For a writer on a pull request, record its exact commit once under
+`pr-<number>`. After a squash, fetch that commit by ID from the upstream
+repository or fetch `refs/pull/<number>/head` and check out the recorded ID.
+The [capture helper](../../crates/omnigraph-formats/tests/specimen/mod.rs)
+creates a missing directory once. Supply the input, expected result and
+variable fields. Inspect the bytes and hashes, then repeat the test without
+either variable.
+
+The CLI's `released_catalog_v20_preserves_branch_exports_and_shared_history`
+opens a [fresh format 20 graph](../../crates/omnigraph-cli/tests/fixtures/catalog-v20/README.md)
+created by the released 0.18.1 binary. It checks both exports, commit
+parents, a retained snapshot and file contents after reads. Run it as part
+of the [Lance dependency checks](lance.md#dependency-bump-checklist).
+
+Run `cargo test --locked -p omnigraph-formats` to check all hashes, file
+membership and stored declarations. The [declaration inventory](../../crates/omnigraph-formats/tests/integration/declarations/inventory.txt)
+follows nested types, including optional fields absent from the samples.
+Review every affected format before refreshing it with
+`OMNIGRAPH_UPDATE_DECLARATIONS=1 cargo test --locked -p omnigraph-formats --test integration declarations::stored_declarations_match_inventory`.
+The graph and cluster tests also check actual stored paths. Classify new
+paths at their owners, including objects inside Lance datasets.
 
 ## Log capture
 
@@ -106,54 +140,10 @@ The guards pin only substrate behavior Omnigraph depends on. A red guard is a
 required design review, not a test to weaken. If an upstream limitation
 disappears, remove the workaround and replace its negative guard with the
 native behavior the caller now requires. Qualify a dependency bump in both
-debug and release profiles, starting from bytes the genuine predecessor wrote,
-and never enable an experimental capability to make qualification pass. The
+debug and release profiles. Keep experimental capabilities disabled. The
 full procedure is in
 [test ownership](test-ownership.md#lance-compatibility); the fences are in
 [Lance compatibility fences](lance-fences.md).
-
-## Predecessor binaries
-
-A cross-version test runs an older Omnigraph beside the current tree. Each
-older binary is one row of
-[`.github/predecessors.toml`](../../.github/predecessors.toml), named by what
-it is (`stamp-13`, `lance-11`, `release-0.11.0`): its source, either a release
-tag that `scripts/install.sh` installs against a pinned SHA256 or a commit
-built in its own checkout with a pinned toolchain; the binaries it provides;
-the version its `omnigraph --version` must report; and the condition under
-which it is retired. The file's header lists the fields.
-
-A test asks for a row with `support::predecessors::predecessor("<row>")`
-(`crates/omnigraph-cli/tests/support/predecessors.rs`). It reads the manifest
-that `OMNIGRAPH_PREDECESSORS` names, else `target/predecessors/manifest.json`,
-and applies one rule: a provisioned row is returned once its binaries exist
-and report the row's version; a row the manifest lacks prints
-`skipping: predecessor <row> is not provisioned` and returns `None`, or fails
-the test when the manifest was provisioned with `--require`.
-
-`scripts/predecessors.py provision` installs or builds rows into
-`target/predecessors/` and writes that manifest, naming every row stored
-there; a stored row is reused while its registry entry and version still
-match. To run every cross-version case locally, provision once:
-
-```bash
-python3 scripts/predecessors.py provision --all
-```
-
-Then run the cases as usual, for example
-`cargo dev-test --test integration crossversion_upgrade::`. Name rows instead
-of `--all` to provision fewer: a source row builds a debug CLI from scratch
-(about 25 minutes cold) in a temporary directory outside the repository, so
-only the predecessor's own Cargo configuration applies, and removes it
-afterwards.
-
-In CI a job names the rows it needs with the `./.github/actions/predecessors`
-action (`rows:`, and `require: true` where a skipped journey must fail), which
-caches them by what they are made from. A new predecessor is a row and a
-`rows:` entry, never a build step. `scripts/predecessors.py --self-test`, run
-by `Check Workflow Action Pins`, requires every row to be asked for by a test
-and every row a test or workflow names to exist: a row no test asks for is
-retired.
 
 ## Commands
 

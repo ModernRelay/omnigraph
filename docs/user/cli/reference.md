@@ -76,26 +76,23 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `schema show` | Read the accepted schema | direct or served |
 | `schema apply` | Apply a schema to a standalone graph | direct |
 | `schema plan` | Preview a schema migration | direct |
-| `schema upgrade-system-columns` | Respell a graph's system columns in place; needs a graph that normal open accepts and keeps its storage format | direct |
 | `lint` | Validate `.gq` source | local schema or direct graph |
-| `upgrade` | Convert a v8, v9 or v13 graph's storage to the format this binary serves, offline; `--check` writes nothing | direct standalone |
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging BTREE and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |
-| `index rebuild --kind full-text` | Replace full-text indexes on one branch; `rebuild-full-text-indexes` is its deprecated spelling | direct |
+| `index rebuild --kind full-text` | Replace full-text indexes on one branch | direct |
 | `cleanup` | Delete table versions that no retained graph commit pins, under an explicit retention policy ([Maintenance](../operations/maintenance.md#cleanup)) | direct |
 | `graphs list` | List graph metadata or minimal identity discovery | served |
-| `queries list` | List stored queries: a cluster root's registry (`--graph` narrows it to one graph), or one served graph's catalog, whose `--json` is the body of `GET /graphs/{id}/queries` | cluster or served |
+| `queries list` | [List stored queries](index.md#list-stored-queries) by graph at a cluster root or read one served graph's catalog | cluster or served |
 | `queries validate` | Type-check a cluster's applied query registry | cluster |
 | `cluster validate/plan/apply/...` | Operate self-hosted declarative state; [deployment/recovery flags](../clusters/index.md) | config, server, explicit root |
 | `cluster create/list/members/pull/push/delete/undo-delete/token/operation/history/cancel` | Operate a managed cluster | profile or managed target |
 | `policy validate/test/explain` | Validate or evaluate applied policy | cluster |
-| `embed` | Generate, clean, or refresh seed embeddings | local tooling |
+| `embed` | Generate, clean, or refresh [seed embeddings](../search/embeddings.md#offline-file-pipeline) | local tooling |
 | `login`, `logout` | Create a profile with `login --create-profile NAME` or manage an existing `omnigraph` profile session | managed profile |
 | `target list/inspect/add/refresh/remove` | Inspect/edit targets; managed add/refresh uses discovery | local or managed API |
 | `credentials set/status/remove/export` | Manage static custody or export access to a pipe; explicit profile or standalone target required | profile or server; managed target for export |
 | `config validate` | Validate the whole operator file offline | local |
 | `config rename-profile/rename-target/recover-rename` | Rename local bindings while preserving custody, or finish an interrupted rename ([syntax](targets.md#rename-registrations-and-profiles)) | local |
-| `config recover-operations --source DIR` | Preserve legacy folder lifecycle evidence; no operation submission | profile, local evidence |
 | `access` | Say who you are at a target and which actions its policy grants, graph-wide and on a branch ([access](targets.md#what-you-may-do-at-a-target)) | direct, server or managed |
 | `mcp` | Relay an agent's stdio MCP to the target's `/mcp` with its resource credential, bound to one graph; write tools need `--write` ([stdio agents](../operations/mcp.md#connect-a-stdio-agent)) | server or managed |
 | `studio` | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link that names the graph by its address, and print it; no request or credential; `--json` adds the target and graph ([Open Studio](studio.md)) | server or managed |
@@ -104,7 +101,27 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `organization members/invitations` | List members, set service roles, offboard and manage invitations; see [team access](managed-team.md) | profile |
 | `organization m2m-applications list/create/secret rotate/delete` | List, create and delete M2M applications; deliver and rotate their client secrets only to a file ([M2M applications](managed-m2m-applications.md)) | profile |
 | `skill export/show` | Export the agent skill built into this binary, or print one of its files ([matching skill](index.md#give-an-agent-the-matching-skill)) | local |
+| `formats` | List the [internal formats](#internal-formats) this binary reads and writes by operation. Use `--json` for scripts. | local |
 | `version` | Print the package version, HTTP contract and storage formats; `--json` includes `version`, `http_contract`, `protocols` (`studio: 2`, `target: 2`, `credential: 2`, `access: 2`) and `internal_schema` (`writes`, `serves`) ([Verify](../install.md#verify)) | local |
+
+## Internal formats
+
+Run `omnigraph formats` to check this binary's capabilities. It needs no
+target, operator configuration or credentials. It opens no graph and
+contacts no server.
+
+Rows are sorted by format and purpose. Each column lists the exact versions
+the operation can read or write. A dash means the set is empty. For example,
+`graph.catalog` creation writes version 20. Lock acquisition can read versions
+`1,2,3` but writes only `1,3`. Those versions represent different lock states.
+
+`omnigraph formats --json` returns an object with a `formats` array in the
+same order. Each entry has `format` and `purpose` strings and `reads` and
+`writes` arrays of integers. An empty set is `[]`.
+
+For a graph's actual storage stamp, read `internal_schema_version` from
+`omnigraph snapshot --target <graph> --json` with the build that wrote it.
+For incompatible data, follow the [rebuild guide](../operations/upgrade.md#rebuild).
 
 ## Query inputs and output
 
@@ -132,8 +149,10 @@ quote, or line break, so [`load csv`](../mutations/index.md#csv-loading)
 reads a null back as null and the string `null` as that string. `load csv`
 also reads `""` as null, because it has no spelling for an empty string, and
 it skips empty lines, so a null row of a one-column result is not loaded back.
-`--format json` prints the
-envelope pretty and the `rows` array compact. `--format toon` encodes that same
+
+The CLI rejects a result if `row_count` differs from the number of rows or a row
+contains a field outside `columns`. Rows may omit null fields. `--format json`
+indents the envelope and keeps the `rows` array compact. `--format toon` encodes the same
 document as [TOON](https://github.com/toon-format/spec) (specification 4.4,
 comma delimiter, two-space indent). `rows` declares its fields once when every
 row has the same keys. A null cell omits its key, so one null makes the rows
@@ -205,27 +224,8 @@ JSON output includes `precondition_failure` with `expected` and optional `actual
 
 ## Storage upgrade
 
-```bash
-omnigraph upgrade --target ./graph.omni --check --json
-omnigraph upgrade --target ./graph.omni --json
-omnigraph schema upgrade-system-columns --target ./graph.omni --check --json
-```
-
-`omnigraph upgrade --target ADDRESS` converts a standalone v8, v9 (release
-0.11.x) or v13 graph to v19 offline, preserving branches and commit history.
-For v14 through v18 it stamps each live branch below v19 in one metadata-only
-commit. When crossing v18, `main` records the branch catalog before the command
-keeps the native refs that address those branches. Stop every process using the graph and retain a
-verified whole-root backup first. `--check` writes nothing. In-place conversion targets 19. A freshly created v20 graph also accepts an explicit target of 20.
-
-`check_passed`, `already_current` (a fresh v20 graph, or a fully stamped v19 graph)
-and `completed` exit 0. `check_failed` exits 1 for `unsupported_source`
-(other formats below 14), `newer_than_binary` (above 20) or `unsupported_target`.
-`recovery_required` also exits 1. Follow `recovery.action` for a pending attempt
-or leftover recovery files. The report includes the formats, route, `work`
-counts, findings and recovery action. Upgrade requires a standalone graph
-address. See [storage upgrade](../operations/upgrade.md#storage-upgrade).
-`schema upgrade-system-columns` is a separate operation on a supported standalone graph: [system-column upgrade](../operations/upgrade.md#system-column-upgrade-legacy-spellings).
+This CLI opens graph storage v20 with schema IR v5. Cluster operations require
+ledger v5. For other formats, [export with the original build and rebuild](../operations/upgrade.md#rebuild).
 
 ## Load modes
 
@@ -301,8 +301,8 @@ Pass `--profile NAME` for account operations and `--target NAME` for resource
 operations, or set the corresponding independent default.
 `--config DIR` names source files only: managed push accepts it, while managed
 plan/apply read pushed source and refuse it. Managed operations never fall back
-to direct storage. Self-hosted `validate`, `observe`, `force-unlock`, and
-`upgrade-ledger` are unavailable for managed targets.
+to direct storage. Self-hosted `validate`, `observe` and `force-unlock` are
+unavailable for managed targets.
 
 Authentication uses only the selected owner-local provider. It never falls back
 to another profile, source or interactive login. Control-session renewal preserves

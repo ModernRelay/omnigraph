@@ -1,4 +1,4 @@
-//! Schema-lint code catalog (MR-694 v0).
+//! Schema-lint code catalog.
 //!
 //! Codes have the form `OG-XXX-NNN` where `XXX` is the family prefix from
 //! [`super::diagnostic::Family`]. Each code carries a default safety
@@ -8,10 +8,8 @@
 //!
 //! ## v0 catalog
 //!
-//! This PR (chassis v0) seeds the catalog with the codes attached to
-//! existing `UnsupportedChange` emissions in
-//! `catalog::schema_plan`. Subsequent PRs add codes for new migration
-//! variants (MR-695..702), the CD/VE/LK/NM families, and so on.
+//! The catalog holds the codes that `catalog::schema_plan` emits. A new migration
+//! variant adds its code here.
 
 use super::diagnostic::{Family, SafetyTier, Severity};
 

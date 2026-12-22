@@ -9,7 +9,7 @@ use omnigraph_core::graph_commit_id::{commit_id_answers, is_valid_graph_commit_i
 use crate::commit_graph::{GraphCommit, graph_commit_from_manifest_row};
 use crate::error::{OmniError, Result};
 use crate::instrumentation::{VersionResolution, open_dataset};
-use crate::state::{ManifestRows, read_manifest_rows_with_contract};
+use crate::state::ManifestRows;
 use crate::{GraphLineageRow, SchemaContractRow, manifest_uri};
 
 /// Publication evidence read from the commit's own immutable main manifest.
@@ -95,7 +95,9 @@ pub async fn read_schema_publication_candidate_with_session(
             "main schema publication lookup opened a named native branch",
         ));
     }
-    let (rows, contract) = read_manifest_rows_with_contract(&dataset).await?;
+    let (rows, contract) = crate::reader_seam::reader_for(&dataset)
+        .rows_with_contract(&dataset, version)
+        .await?;
     if rows.head.graph_branch.is_some() || rows.head.native_branch.is_some() {
         return Err(OmniError::manifest_internal(
             "schema publication evidence has no main contract/head binding",

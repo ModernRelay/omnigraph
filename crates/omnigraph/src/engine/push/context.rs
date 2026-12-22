@@ -9,7 +9,6 @@ use arrow_schema::SchemaRef;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use lance::Dataset;
-use omnigraph_compiler::SystemColumns;
 use omnigraph_planner::SideId;
 
 use super::error::{ExecError, Result};
@@ -35,8 +34,6 @@ pub struct SideContext {
     pub schema: SchemaRef,
     pub table: String,
     pub role: &'static str,
-    pub columns: SystemColumns,
-    pub is_edge: bool,
 }
 
 /// One row of one side's un-prefixed batch, for the Blob-aware comparison.

@@ -28,11 +28,8 @@ pub enum Capability {
     Settings,
     /// The executor's plan (`--- expect plan`).
     Plan,
-    /// The frozen reference engine (`--- expect same as v1`).
-    ReferenceEngine,
     /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
     Indices,
-    /// Inline `--- csv` fixtures.
     CsvFixtures,
     /// The engine knobs a header pins: `# traversal:`, `# csv_slice_bytes:`,
     /// `# overwrite_chunk_rows:`, `# writer:`.
@@ -42,7 +39,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 12] = [
         Self::Seeds,
         Self::RequestLedger,
         Self::Reopen,
@@ -51,7 +48,6 @@ impl Capability {
         Self::Blocks,
         Self::Settings,
         Self::Plan,
-        Self::ReferenceEngine,
         Self::Indices,
         Self::CsvFixtures,
         Self::EngineKnobs,
@@ -69,7 +65,6 @@ impl Capability {
             Self::Blocks => "free-running blocks",
             Self::Settings => "settings",
             Self::Plan => "plan",
-            Self::ReferenceEngine => "reference engine",
             Self::Indices => "indices",
             Self::CsvFixtures => "csv fixtures",
             Self::EngineKnobs => "engine knobs",
@@ -94,7 +89,6 @@ const ENGINE_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
-    Capability::ReferenceEngine,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -110,7 +104,6 @@ const DST_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
-    Capability::ReferenceEngine,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -191,7 +184,6 @@ pub const NEED_TABLE: &[(&str, Capability)] = &[
     ("--- concurrent (free-running)", Capability::Blocks),
     ("settings statements and prefixes", Capability::Settings),
     ("--- expect plan", Capability::Plan),
-    ("--- expect same as v1", Capability::ReferenceEngine),
     ("--- expect requests", Capability::RequestLedger),
     ("search, fuzzy, nearest, rrf", Capability::Indices),
     ("--- csv", Capability::CsvFixtures),
@@ -274,13 +266,6 @@ impl Case {
                 if query.plan.is_some() {
                     needs.push(Need::step(ordinal, "expect plan", Capability::Plan));
                 }
-                if query.same_as_v1 {
-                    needs.push(Need::step(
-                        ordinal,
-                        "expect same as v1",
-                        Capability::ReferenceEngine,
-                    ));
-                }
             }
             Step::Control(control) => {
                 if !control.prefix.is_empty() {
@@ -306,7 +291,19 @@ impl Case {
                         Capability::Plan,
                     ));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    needs.push(Need::step(
+                        ordinal,
+                        "expect plan on a branch merge",
+                        Capability::Plan,
+                    ));
+                }
             }
+            Step::Mutate(mutate) if mutate.plan.is_some() => needs.push(Need::step(
+                ordinal,
+                "expect plan on a mutation",
+                Capability::Plan,
+            )),
             Step::Show(show) if !show.prefix.is_empty() => needs.push(Need::step(
                 ordinal,
                 "show with a settings prefix",

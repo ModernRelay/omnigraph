@@ -26,7 +26,9 @@ pub enum SettingKind {
 }
 
 /// Who may set a setting: any caller (`request`), or only the process that
-/// hosts the engine (`process`).
+/// hosts the engine (`process`). A `request` setting must not change an answer,
+/// unless the plan records its value so that the run can be reproduced, as it
+/// does for `ann_nprobes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingScope {
     Request,

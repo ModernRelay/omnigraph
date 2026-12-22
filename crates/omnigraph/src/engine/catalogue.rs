@@ -49,7 +49,6 @@ pub(crate) fn table(name: &str) -> Option<&'static CatalogueTable> {
     CATALOGUE.tables.iter().find(|table| table.ty.name == name)
 }
 
-/// The catalogue table of the type key `node:@Operator`.
 pub(crate) fn table_of_key(type_key: &str) -> Option<&'static CatalogueTable> {
     table(type_key.strip_prefix("node:")?)
 }

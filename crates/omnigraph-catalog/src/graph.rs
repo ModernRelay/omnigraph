@@ -22,7 +22,6 @@ use super::state::{
     read_manifest_state, read_manifest_state_and_rows,
 };
 use super::{TableIdentity, TableRegistration, table_path_for_identity};
-use crate::history::ExtentCache;
 use crate::record::{compact_to_storage, manifest_storage_schema};
 use crate::seams::{decide_seam, fail};
 
@@ -340,7 +339,10 @@ pub(crate) async fn open_manifest_graph(
         native_branch,
         main,
     } = opened;
-    let (known_state, rows) = read_manifest_state_and_rows(&dataset).await?;
+    let reader = crate::reader_seam::reader_for(&dataset);
+    let at = reader.opened_at(&dataset).await?;
+    let rows = reader.rows_projected(&dataset, at).await?;
+    let known_state = rows.state(at, native_branch.as_deref())?;
     Ok(OpenedManifest {
         dataset,
         known_state,
@@ -351,40 +353,17 @@ pub(crate) async fn open_manifest_graph(
     })
 }
 
-/// What one `__manifest` version is read from: its own rows, or the record
-/// the legacy history of an upgraded root holds for it.
-pub(crate) enum VersionState {
-    Rows(ManifestState),
-    Legacy(crate::legacy::LegacyAt),
-}
-
 pub(crate) async fn snapshot_state_at(
     root_uri: &str,
     branch: Option<&str>,
     version: u64,
-    history: &ExtentCache,
     control_session: &Arc<lance::session::Session>,
-) -> Result<(Dataset, VersionState)> {
+) -> Result<(Dataset, ManifestState)> {
     let root = root_uri.trim_end_matches('/');
     let dataset =
         open_manifest_dataset_at_with_session(root, branch, version, control_session).await?;
-    let state = version_state(root, &dataset, history, control_session).await?;
+    let state = read_manifest_state(&dataset).await?;
     Ok((dataset, state))
-}
-
-/// What the checked-out `__manifest` version `dataset` is read from.
-pub(crate) async fn version_state(
-    root: &str,
-    dataset: &Dataset,
-    history: &ExtentCache,
-    control_session: &Arc<lance::session::Session>,
-) -> Result<VersionState> {
-    Ok(
-        match crate::legacy::at_version(root, control_session, history, dataset).await? {
-            None => VersionState::Rows(read_manifest_state(dataset).await?),
-            Some(at) => VersionState::Legacy(at),
-        },
-    )
 }
 
 async fn build_initial_entries(

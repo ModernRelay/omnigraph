@@ -139,8 +139,11 @@ edge Emits: Person -> Signal
 "#;
     let schema = parse_schema(input).unwrap();
     let catalog = build_catalog(&schema).unwrap();
-    assert_eq!(catalog.node_types["Signal"].key_property(), Some("slug"));
-    assert_eq!(catalog.node_types["Person"].key_property(), None);
+    assert_eq!(
+        catalog.node_types["Signal"].key,
+        Some(vec!["slug".to_owned()])
+    );
+    assert_eq!(catalog.node_types["Person"].key, None);
 }
 
 #[test]

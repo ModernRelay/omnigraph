@@ -89,9 +89,6 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
                 if query.plan.is_some() {
                     refused.push(format!("step {ordinal} (expect plan)"));
                 }
-                if query.same_as_v1 {
-                    refused.push(format!("step {ordinal} (expect same as v1)"));
-                }
             }
             Step::Control(control) => {
                 if !control.prefix.is_empty() {
@@ -110,6 +107,12 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
                 if let ControlWrite::Load { plan: Some(_), .. } = &control.write {
                     refused.push(format!("step {ordinal} (expect plan on a load)"));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    refused.push(format!("step {ordinal} (expect plan on a branch merge)"));
+                }
+            }
+            Step::Mutate(mutate) if mutate.plan.is_some() => {
+                refused.push(format!("step {ordinal} (expect plan on a mutation)"));
             }
             Step::Show(show) if !show.prefix.is_empty() => {
                 refused.push(format!("step {ordinal} (show with a settings prefix)"));

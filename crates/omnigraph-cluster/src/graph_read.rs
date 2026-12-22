@@ -6,6 +6,7 @@
 use omnigraph::db::{Omnigraph, SchemaContractDigest};
 
 use crate::admission::{admitted_graph_id, canonical_graph_uri};
+use crate::gate;
 use crate::store::ClusterStore;
 use crate::{CLUSTER_STATE_FILE, Diagnostic};
 
@@ -63,13 +64,14 @@ impl GraphReadAuthority {
         expected_state_cas: Option<&str>,
         store: ClusterStore,
     ) -> Result<Option<Self>, Diagnostic> {
-        let snapshot = store.read_state(&mut store.observations()).await?;
+        let snapshot = store
+            .read_state_for(&mut store.observations(), gate::GRAPH)
+            .await?;
         let state = snapshot.state.ok_or_else(revision_changed)?;
         let state_cas = snapshot.state_cas.ok_or_else(revision_changed)?;
         if expected_state_cas.is_some_and(|expected| expected != state_cas) {
             return Err(revision_changed());
         }
-        crate::admission::require_current_version(&state)?;
         if state.outstanding_deployment_id().is_some() {
             return Err(Diagnostic::error(
                 "cluster_deployment_outstanding",
@@ -108,7 +110,7 @@ impl GraphReadAuthority {
         }
         let current = self
             .store
-            .read_state(&mut self.store.observations())
+            .read_state_for(&mut self.store.observations(), gate::GRAPH)
             .await?;
         if current.state_cas.as_deref() != Some(self.state_cas.as_str()) {
             return Err(revision_changed());

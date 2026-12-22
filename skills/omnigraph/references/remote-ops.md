@@ -89,9 +89,9 @@ condition. Fetching a head id after the read does not close the race.
 Over HTTP, beside the `Omnigraph-Http-Api: 0.15` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
 `POST /graphs/{graph_id}/mutate/if-graph-commit` or
-`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that
-header; an older server answers `404`, so never fall back to the unconditional
-route.
+`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. For a stored mutation,
+include `"expect_mutation": true` in the JSON body. The plain routes reject the
+header. Never fall back to the unconditional route after a refusal.
 
 ## Typed failures and recovery
 
@@ -148,7 +148,7 @@ route.
   writes refuse until `branch delete` removes it; a new `branch create` then
   starts the name again.
 - `recovery_required` (HTTP `503` with `recovery_required.operation_id`):
-  when it identifies an already published schema apply or system-column upgrade,
+  when it identifies an already published schema apply,
   the table pins and accepted schema contract are durable together; only the
   process view may still need refresh. Reopen the graph read-write or restart
   its server rather than replaying the change. Follow the error message's

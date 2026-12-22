@@ -1,4 +1,4 @@
-//! The exact fragment and its checked derivation (RFC 0047, "Checked
+//! The exact fragment and its checked derivation (ADR 0047, "Checked
 //! rewrites for exact search"). Membership is a syntax-and-type check over
 //! the declaration's typed lowering: one binding of one node type,
 //! eligibility over Boolean, integer and String properties, literals and

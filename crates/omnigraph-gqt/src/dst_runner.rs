@@ -9,12 +9,15 @@ use omnigraph::error::OmniError;
 use omnigraph::publisher_seam;
 use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::Engine;
+#[cfg(tokio_unstable)]
+pub(crate) use omnigraph_dst::atomic_lance_cpu;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::runner_config::{Environment, Execution};
 use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case, stem_of};
 
+mod build_identity;
 pub(crate) mod seams;
 mod settings;
 mod slots;
@@ -57,8 +60,7 @@ struct Observations {
     lifecycle: Option<[std::sync::Arc<std::sync::atomic::AtomicU64>; 2]>,
 }
 
-/// Whether this task runs under the DST runner, whose replay evidence and
-/// seam crossings a second, unrecorded query would perturb.
+/// Whether the DST runner is recording this task.
 pub(crate) fn active() -> bool {
     #[cfg(tokio_unstable)]
     {
@@ -705,23 +707,6 @@ fn digest(bytes: &[u8]) -> String {
 /// session order, so dispatch and replay both grant the pass count's worth.
 fn case_budget(case: &omnigraph_gqt_core::Case) -> Duration {
     Duration::from_millis(case.runner.timeout_ms) * case.plain_passes() as u32
-}
-
-fn executable_digest(path: &Path) -> Result<String, String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| format!("environment_changed: open executable: {e}"))?;
-    let mut hash = Sha256::new();
-    let mut buffer = vec![0; 1024 * 1024];
-    loop {
-        let n = file
-            .read(&mut buffer)
-            .map_err(|e| format!("environment_changed: hash executable: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        hash.update(&buffer[..n]);
-    }
-    Ok(format!("{:x}", hash.finalize()))
 }
 
 fn read_bounded(path: &Path) -> Result<Vec<u8>, String> {
@@ -1831,7 +1816,7 @@ fn run_invocation(
     {
         return Err("invalid_case: bless requires exactly one direct engine environment".into());
     }
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     summary.executable_digest = Some(build.clone());
     let budget = case_budget(&case);
     let remaining = || {
@@ -2118,6 +2103,9 @@ fn dispatch(
     }
     if let Some(dir) = documents {
         cmd.env(WORKER_DOCUMENTS, dir);
+    }
+    if let Some(file) = build_identity::hashed_file(&input.executable_digest) {
+        cmd.env(build_identity::WORKER_EXECUTABLE, file);
     }
     input.effective_settings.configure(&mut cmd);
     for store in input.store.iter().chain(&input.base) {
@@ -2416,7 +2404,8 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     }
     let executable = std::env::current_exe()
         .map_err(|e| format!("environment_changed: locate executable: {e}"))?;
-    if executable_digest(&executable)? != input.executable_digest {
+    let hashed = std::env::var(build_identity::WORKER_EXECUTABLE).ok();
+    if !build_identity::is_build(&executable, &input.executable_digest, hashed.as_deref())? {
         return Err("environment_changed: worker executable digest differs".into());
     }
     let mut case = parse_case(&input.stem, &input.text)?;
@@ -2460,6 +2449,11 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     let _installed = forwarder
         .clone()
         .map(|forwarder| publisher_seam::PUBLISHER.install(forwarder));
+    let read_forwarder = (input.second_publisher == Some(SecondPublisher::Forwarder))
+        .then(|| std::sync::Arc::new(omnigraph::reader_seam::ReadForwarder::default()));
+    let _reads_installed = read_forwarder
+        .clone()
+        .map(|forwarder| omnigraph::reader_seam::READER.install(forwarder));
     let mut report = match input.seed {
         None => {
             let settings::TokioRuntime::MultiThread {
@@ -2496,7 +2490,10 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         let publications = forwarder
             .as_ref()
             .map_or(0, |forwarder| forwarder.publications());
-        record_second_publisher(&mut report, &case, value, publications);
+        let reads = read_forwarder
+            .as_ref()
+            .map_or(0, |forwarder| forwarder.reads());
+        record_second_publisher(&mut report, &case, value, publications, reads);
     }
     if !case.csv_sections.is_empty() {
         let dir = csv_dir
@@ -2525,11 +2522,16 @@ fn record_second_publisher(
     case: &crate::Case,
     value: SecondPublisher,
     publications: u64,
+    reads: u64,
 ) {
     report.evidence.push(serde_json::json!({
         "kind": "second_publisher",
         "operation": null,
         "value": {"value": value.spelling(), "publications": publications},
+    }));
+    report.measurements.push(serde_json::json!({
+        "kind": "second_publisher_reads",
+        "reads": reads,
     }));
     let seeded = matches!(
         case.fixture.as_ref().map(|fixture| &fixture.seed),
@@ -2876,7 +2878,7 @@ fn replay_attempts(
     }
     let plan_digest = digest(&json(&summary.planned)?);
     let started = Instant::now();
-    let build = executable_digest(executable)?;
+    let build = build_identity::digest_of(executable)?;
     let mut failures = Vec::new();
     let mut budget = None;
     for attempt in &summary.attempts {
@@ -3438,7 +3440,13 @@ mod action_tests {
                 measurements: Vec::new(),
                 documents_failed: Vec::new(),
             };
-            record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, publications);
+            record_second_publisher(
+                &mut report,
+                &case,
+                SecondPublisher::Forwarder,
+                publications,
+                0,
+            );
             assert_eq!(
                 report.evidence,
                 [serde_json::json!({
@@ -3458,6 +3466,39 @@ mod action_tests {
             );
             assert_eq!(report.code, result_code(&report.result));
         }
+    }
+
+    #[test]
+    fn a_case_that_read_nothing_through_the_second_reader_keeps_its_result() {
+        use super::*;
+
+        let text = include_str!("../cases/dst_restart_preserves_rows.gqt");
+        let case = parse_case("second_publisher", text)
+            .map_err(String::from)
+            .unwrap();
+        let mut report = WorkerReport {
+            code: result_code(&Ok(())).into(),
+            phase: "execution".into(),
+            input_digest: String::new(),
+            result: Ok(()),
+            observations: Vec::new(),
+            evidence: Vec::new(),
+            measurements: Vec::new(),
+            documents_failed: Vec::new(),
+        };
+        record_second_publisher(&mut report, &case, SecondPublisher::Forwarder, 2, 0);
+        assert_eq!(
+            report.result,
+            Ok(()),
+            "a zero read count is evidence, not a verdict"
+        );
+        assert_eq!(report.code, "passed");
+        assert_eq!(report.evidence.len(), 1);
+        assert_eq!(
+            report.measurements,
+            [serde_json::json!({"kind": "second_publisher_reads", "reads": 0})],
+            "the read count is a measurement, outside the replay comparison"
+        );
     }
 
     #[test]

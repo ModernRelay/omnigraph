@@ -198,8 +198,6 @@ jobs:
           RUSTFLAGS: ""
         run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core -p omnigraph-bench --locked --timings --test runner_dispatch -- --nocapture
 
-      # The benchmark units include the fixture parity test, which reads a
-      # corpus case, so it must run when a cases-only diff skips `Test Workspace`.
       - name: Test GQT, GQT core and benchmark units
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'ordinary'
         env:
@@ -224,7 +222,9 @@ jobs:
       # before it opens a graph (OMNIGRAPH_GQ_SECOND_PUBLISHER in
       # crates/omnigraph-gqt/README.md): the forwarder, which hands every call
       # to the first. A worker that seeded its case and counts no publication
-      # through it fails the case.
+      # through it fails the case. The worker installs a forwarding reader on
+      # the reader seam as well and reports the catalog reads and freshness
+      # probes through it.
       - name: Run the case corpus through a second publisher
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'second'
         env:

@@ -1,86 +1,52 @@
-//! Per-`(table_key, branch)` writer queues.
+//! The gates that make one operation wait for another inside this process.
 //!
-//! These queues are the engine's process-local, root-scoped write-serialization
-//! mechanism. The server normally holds one lockless `Arc<Omnigraph>`, but
-//! independently opened handles for the same canonical local root identity
-//! (or the same opaque object-store URI) share this manager too. Legacy
-//! writers serialize only on `(table_key, branch_ref)` so
-//! disjoint keys can proceed concurrently. RFC-022-enrolled mutation/load
-//! attempts additionally take a coarse branch effect gate because validation
-//! may depend on tables they do not write. This module owns both queue classes;
-//! callers in `MutationStaging::commit_all`, branch controls, `branch_merge`,
-//! `schema_apply`, `ensure_indices`, cleanup, and branch forking acquire the
-//! applicable guards before a table effect or destructive ref action.
-//! Serialization remains in-process only; cross-process writers on one graph
-//! remain one-winner-CAS at publish.
+//! Every handle on one graph root shares them. They are not what makes a write
+//! safe: a write becomes visible only through the manifest CAS (ADR 0067), which
+//! also decides between processes. The gates keep a second writer on one
+//! `(table_key, branch)` from doing work that would be thrown away, and keep ref
+//! deletion and fork creation away from live writers.
 //!
-//! ## Lock shapes: exclusive `tokio::sync::Mutex<()>` per key, one
-//! shared/exclusive schema gate
+//! ## Rules for callers
 //!
-//! Every writer stages detached from its table's pin and becomes visible
-//! only through the manifest CAS (RFC 0067), so the queue is not a
-//! correctness authority for table data. Its application-layer job is to
-//! keep same-process writers on one `(table_key, branch_ref)` from
-//! interleaving between revalidation and publication (the loser's detached
-//! versions would be wasted garbage) and to serialize destructive ref
-//! deletion and fork creation against live writers. Table and branch keys
-//! stay exclusive. The graph-global schema gate is the one
-//! shared/exclusive slot ([`SchemaGateSlot`]): a pass that only READS the
-//! accepted contract/catalog view takes a shared permit, and only a pass
-//! that can CHANGE which view is accepted (schema apply, the system-column
-//! upgrade, and the contract install/discard/reload passes) takes the
-//! exclusive side — the classification rule and its safety argument are
-//! RFC 2026-09-18-shared-schema-gate. Under the old protocol every writer
-//! took this gate exclusively because a mutation could advance a Lance
-//! HEAD before discovering an in-flight apply; detached staging abolished
-//! that failure, leaving the gate as pure serialization.
+//! - Take gates in one order: schema, branch, tables, read capture. Take several tables with
+//!   `acquire_many`, which sorts them. Another order can deadlock.
+//! - No gate is reentrant. Never take one twice on a call path.
+//! - Take no gate while a write prepares (below).
 //!
-//! ## Sorted-order acquisition
+//! ## The schema gate
 //!
-//! `acquire_many` accepts a slice of keys and acquires them in
-//! lexicographic order. Multi-table writers and control paths (mutation
-//! finalize, branch merge, schema apply, and maintenance) MUST go through
-//! `acquire_many` so all callers agree on acquisition order — this is
-//! how lock-order inversion deadlock is prevented.
+//! A pass that only reads the accepted schema takes the shared side. A pass that
+//! can change which view is accepted takes the exclusive side. Branch creation
+//! and writer claims also take the exclusive side. Branch creation checks
+//! overlapping names against the branch rows on `main`. The manifest CAS
+//! registers the branch before the engine installs its native ref and tree.
 //!
-//! ## Gates
+//! ## Read capture and cleanup
 //!
-//! Every place where one operation waits for another in this process is one
-//! of six gates, and this module is where they live: `table` (a
-//! [`QueueSlot`] per `(table_key, branch)`), `branch` (a slot per branch),
-//! `schema_shared` and `schema_exclusive` (the two sides of
-//! [`SchemaGateSlot`]), `export` (the export cut against destructive
-//! controls) and `coordinator_cas` (the handle's coordinator pointer swap,
-//! `Omnigraph::install_coordinator`). A gate acquisition crosses three
-//! decision seams, `gate.<name>.acquire` on entering the wait,
-//! `gate.<name>.hold` once the primitive is owned and `gate.<name>.release`
-//! when the guard drops, each outside any arbiter turn and each an
-//! observation site: the decision is read and passed, so an installed
-//! observer (GQT measure, the trace, a DST probe) sees every wait without the
-//! engine changing behavior. The `export` gate never waits: its two `try_*`
-//! acquisitions refuse instead, so it crosses `hold` and `release` only. A
-//! lost coordinator CAS round is a wait of the CAS kind: every round crosses
-//! `acquire`, the winning swap `hold`, and a refused install `refused`, the
-//! one `acquire` that ends with no hold. Not gates, and so outside this
-//! module: `Omnigraph::feed_cut_cache` and `Omnigraph::merge_authority_cache`,
-//! caches held across no round trip, and the operator-local locks under
-//! `engine/`, intra-query state. The `forbidden_apis` guard refuses a new
-//! blocking primitive elsewhere in `db/` and `exec/` without a sentinel
-//! saying why it is not a gate.
+//! Cleanup takes the exclusive side after the writer gates, before computing
+//! its roots, and holds it through the last delete. A reader takes the shared
+//! side before resolving a target and registers the captured image before
+//! releasing it. A feed page resolves new images as it goes, so it holds the
+//! shared side through that page. Neither path waits on a writer gate while
+//! holding this one. This coordinates handles in this process only.
+//!
+//! ## Seams
+//!
+//! The gates are `table`, `branch`, `schema_shared`, `schema_exclusive`, `read_capture`, `sweep`,
+//! `export` and `coordinator_cas` (`Omnigraph::install_coordinator`). Each
+//! acquisition crosses `gate.<name>.acquire`, `.hold` and `.release`, so an observer
+//! sees every wait. The decision is read and ignored. `export` refuses instead of
+//! waiting, so it has no `acquire`, and a refused coordinator install crosses
+//! `refused` in place of `hold`. The `forbidden_apis` guard refuses a new blocking
+//! primitive elsewhere in `db/` and `exec/` unless it is marked as no gate.
 //!
 //! ## Preparation takes no gate
 //!
-//! The gates are not reentrant, and a write sent back to prepare again holds
-//! its branch's writer gates from that preparation through its publication
-//! ([`crate::db::reprepare`]). So a writer gate taken while a write prepares
-//! would wait on the attempt's own gate forever. Each attempt of a mutation,
-//! a load or a Blob write therefore runs inside a preparation scope
-//! ([`preparing`]), which its commit point ends ([`end_preparation`]) just
-//! before it takes the gates. Every acquisition below refuses inside the
-//! scope with an internal error, so a path that breaks the rule fails loudly
-//! in the first test that reaches it, on a first attempt as on a gated one,
-//! instead of hanging. The scope is a task-local: a task that preparation
-//! spawns does not inherit it.
+//! A write that is sent back prepares again while it holds its branch's gates
+//! ([`crate::db::reprepare`]). A gate taken during preparation would then wait for
+//! itself forever. So an attempt runs inside [`preparing`] until
+//! [`end_preparation`], and every acquisition in between returns an error. The scope
+//! is a task-local: a task that preparation spawns does not inherit it.
 
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -96,20 +62,13 @@ use crate::error::{OmniError, Result};
 use crate::seams::{DecideSeam, decide_seam};
 
 tokio::task_local! {
-    /// Whether the current task is preparing an attempt of a write: set by
-    /// [`preparing`], cleared by [`end_preparation`] at the attempt's commit
-    /// point.
     static PREPARING: Cell<bool>;
 }
 
-/// Run `attempt`, one attempt of a write, as a preparation: until the
-/// attempt reaches its commit point ([`end_preparation`]), every writer-gate
-/// acquisition in this task refuses.
+/// Run `attempt` as a preparation, until it calls [`end_preparation`].
 ///
-/// The attempt is boxed before the scope wraps it. A write attempt is a large
-/// future, and debug builds copy a future by value through each wrapper on
-/// the stack; boxing it once keeps the writer's own future, and its stack
-/// depth, the size it was before the scope existed.
+/// The attempt is boxed because debug builds copy a large future by value through
+/// each wrapper on the stack.
 pub(crate) fn preparing<'a, F>(attempt: F) -> impl Future<Output = F::Output> + 'a
 where
     F: Future + 'a,
@@ -117,22 +76,18 @@ where
     PREPARING.scope(Cell::new(true), Box::pin(attempt))
 }
 
-/// The attempt reached its commit point: it takes the writer gates from here
-/// on. Returns whether it was preparing, that is whether the attempt ran
-/// inside [`preparing`] and had not ended its preparation already.
+/// End the preparation at the attempt's commit point. Returns whether one was
+/// running.
 pub(crate) fn end_preparation() -> bool {
     PREPARING
         .try_with(|preparing| preparing.replace(false))
         .unwrap_or(false)
 }
 
-/// Whether the current task is preparing an attempt of a write.
 pub(crate) fn is_preparing() -> bool {
     PREPARING.try_with(Cell::get).unwrap_or(false)
 }
 
-/// Refuse a writer-gate acquisition inside a preparation: the attempt may
-/// hold its branch's gates, and the gates are not reentrant.
 fn refuse_while_preparing(gate: &'static str) -> Result<()> {
     if is_preparing() {
         return Err(OmniError::manifest_internal(format!(
@@ -144,13 +99,12 @@ fn refuse_while_preparing(gate: &'static str) -> Result<()> {
     Ok(())
 }
 
-/// DST seam: one write-queue slot — the lock plus its RELEASE EPOCH.
-/// The epoch closes an arrival-order leak: without it the mutex RELEASE
-/// is an ungated event, so a contender's retry races the holder's guard
-/// drop and same-seed runs diverge. With the epoch, releases are
-/// TURN-ORDERED (see `QueueGuard`) and a contender re-attempts only
-/// after observing a release — ordered strictly after the unlock, never
-/// racing it.
+/// A lock and the count of its releases.
+///
+/// Under the DST scheduler an unlock has no fixed place among the turns, so a waiter
+/// could race it and two runs of one seed would differ. A waiter therefore tries
+/// again only after it has seen `releases` move, which happens inside the releasing
+/// turn.
 pub(crate) struct QueueSlot {
     lock: Arc<AsyncMutex<()>>,
     releases: std::sync::atomic::AtomicU64,
@@ -167,7 +121,6 @@ impl QueueSlot {
     }
 }
 
-/// The three seams one gate crosses (module doc §Gates).
 pub(crate) struct GateSeams {
     acquire: &'static DecideSeam,
     hold: &'static DecideSeam,
@@ -175,54 +128,58 @@ pub(crate) struct GateSeams {
 }
 
 decide_seam! {
-    /// A writer enters the wait for its `(table_key, branch)` slot.
     pub static GATE_TABLE_ACQUIRE = ("gate.table.acquire", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The `(table_key, branch)` slot is owned.
     pub static GATE_TABLE_HOLD = ("gate.table.hold", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The `(table_key, branch)` slot's guard drops.
     pub static GATE_TABLE_RELEASE = ("gate.table.release", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// A writer enters the wait for its branch's effect gate.
     pub static GATE_BRANCH_ACQUIRE = ("gate.branch.acquire", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The branch effect gate is owned.
     pub static GATE_BRANCH_HOLD = ("gate.branch.hold", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The branch effect gate's guard drops.
     pub static GATE_BRANCH_RELEASE = ("gate.branch.release", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// A reader of the accepted schema view enters the wait for the shared
-    /// side of the schema gate.
     pub static GATE_SCHEMA_SHARED_ACQUIRE = ("gate.schema_shared.acquire", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The shared schema permit is owned.
     pub static GATE_SCHEMA_SHARED_HOLD = ("gate.schema_shared.hold", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The shared schema permit drops.
     pub static GATE_SCHEMA_SHARED_RELEASE = ("gate.schema_shared.release", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// A pass that changes the accepted schema view enters the wait for the
-    /// exclusive side of the schema gate.
     pub static GATE_SCHEMA_EXCLUSIVE_ACQUIRE = ("gate.schema_exclusive.acquire", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The exclusive schema permit is owned.
     pub static GATE_SCHEMA_EXCLUSIVE_HOLD = ("gate.schema_exclusive.hold", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// The exclusive schema permit drops.
     pub static GATE_SCHEMA_EXCLUSIVE_RELEASE = ("gate.schema_exclusive.release", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_READ_CAPTURE_ACQUIRE = ("gate.read_capture.acquire", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_READ_CAPTURE_HOLD = ("gate.read_capture.hold", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_READ_CAPTURE_RELEASE = ("gate.read_capture.release", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_SWEEP_ACQUIRE = ("gate.sweep.acquire", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_SWEEP_HOLD = ("gate.sweep.hold", Unreachable, [Fail]);
+}
+decide_seam! {
+    pub static GATE_SWEEP_RELEASE = ("gate.sweep.release", Unreachable, [Fail]);
 }
 decide_seam! {
     /// An export cut or a destructive control owns its side of the export
@@ -230,9 +187,20 @@ decide_seam! {
     pub static GATE_EXPORT_HOLD = ("gate.export.hold", Unreachable, [Fail]);
 }
 decide_seam! {
-    /// An export cut or destructive control permit drops.
     pub static GATE_EXPORT_RELEASE = ("gate.export.release", Unreachable, [Fail]);
 }
+
+static READ_CAPTURE_GATE: GateSeams = GateSeams {
+    acquire: &GATE_READ_CAPTURE_ACQUIRE,
+    hold: &GATE_READ_CAPTURE_HOLD,
+    release: &GATE_READ_CAPTURE_RELEASE,
+};
+
+static SWEEP_GATE: GateSeams = GateSeams {
+    acquire: &GATE_SWEEP_ACQUIRE,
+    hold: &GATE_SWEEP_HOLD,
+    release: &GATE_SWEEP_RELEASE,
+};
 
 static TABLE_GATE: GateSeams = GateSeams {
     acquire: &GATE_TABLE_ACQUIRE,
@@ -258,11 +226,6 @@ static SCHEMA_EXCLUSIVE_GATE: GateSeams = GateSeams {
     release: &GATE_SCHEMA_EXCLUSIVE_RELEASE,
 };
 
-/// A held write-queue lock whose RELEASE is visible to the harness arbiter:
-/// dropping it takes a turn (when the gate hook is installed), unlocks
-/// INSIDE that turn, and bumps the slot's release epoch — so an unlock is a
-/// scheduled event with a deterministic position in the grant sequence,
-/// exactly like the acquisition attempts. Uninstalled: a plain unlock.
 pub(crate) struct QueueGuard {
     inner: Option<OwnedMutexGuard<()>>,
     slot: Arc<QueueSlot>,
@@ -271,9 +234,7 @@ pub(crate) struct QueueGuard {
 impl Drop for QueueGuard {
     fn drop(&mut self) {
         observed(self.slot.gate.release);
-        // Turn first (None when uninstalled/unarmed — plain path), unlock
-        // under it, bump the epoch last: a waiter that observes the bump
-        // sees a lock that is genuinely free.
+        // The count moves last: a waiter that sees it move finds the lock free.
         let _turn = crate::dst_gate::turn();
         drop(self.inner.take());
         self.slot
@@ -282,17 +243,9 @@ impl Drop for QueueGuard {
     }
 }
 
-/// Scheduled lock acquisition. Uninstalled (or hook declining): plain
-/// blocking `lock_owned`. Installed: the contender STAYS IN THE TURN LOOP
-/// the whole time — always visible and drawable at the arbiter (a
-/// turn-free wait was measured to reproduce the invisibility disease as
-/// systematic escapes) — but a granted turn ATTEMPTS the lock only when
-/// the slot's release epoch has advanced past the last failed attempt
-/// (epoch read UNDER the turn, so it is turn-ordered); otherwise the turn
-/// is a deterministic no-op. Attempts therefore never race the unlock
-/// (releases bump the epoch inside their own turns, see `QueueGuard`),
-/// and every event — attempt, no-op, release — has a seeded position in
-/// the grant sequence.
+/// Take the slot's lock. Under the DST scheduler the waiter stays in the turn loop,
+/// where the scheduler can see it, and a turn with no release since its last attempt
+/// does nothing.
 async fn scheduled_lock(slot: Arc<QueueSlot>) -> QueueGuard {
     observed(slot.gate.acquire);
     let inner = scheduled_lock_wait(&slot).await;
@@ -316,62 +269,29 @@ async fn scheduled_lock_wait(slot: &QueueSlot) -> OwnedMutexGuard<()> {
                         Err(_) => wait_epoch = Some(epoch_now),
                     }
                 }
-                // else: no release since the failed attempt — a no-op turn.
             }
         }
         tokio::task::yield_now().await;
     }
 }
 
-/// Queue key: `(table_key, branch_ref)`. `branch_ref = None` means main.
-///
-/// Branch is part of the key because the same Lance dataset can be
-/// pinned at different versions on different branches; concurrent
-/// writes to the same `table_key` on disjoint branches must NOT
-/// serialize at the queue.
+/// `(table_key, branch)`, `None` for main. Branches pin different versions of one
+/// table, so writes on different branches must not wait for each other.
 pub(crate) type TableQueueKey = (String, Option<String>);
 
-/// The graph-global schema gate: the one shared/exclusive slot.
+/// A shared/exclusive gate.
 ///
-/// It serializes every graph-global schema writer (schema apply and the
-/// system-column upgrade), every pass that installs, discards, or
-/// republishes the accepted schema-contract view, and every pass that
-/// changes the live branch-ref set without a CAS over it (branch create
-/// and create-from, whose namespace inventory precedes the native create)
-/// against each other — exclusively — while readers of the accepted view
-/// (ordinary writers, merges, maintenance, branch delete, read-view
-/// captures) share.
-///
-/// The gate is non-reentrant in BOTH modes on one task: an exclusive
-/// holder re-acquiring either side self-deadlocks exactly like the
-/// per-key mutexes, and a shared holder re-acquiring the shared side can
-/// park forever behind a queued writer (tokio's `RwLock` is
-/// write-preferring in plain mode). Callers therefore never take the gate
-/// twice on one call path; `refresh_coordinator_only` exists for exactly
-/// this reason.
-///
-/// Fairness is asymmetric by mode: PLAIN mode inherits tokio's
-/// write-preferring FIFO (once an exclusive acquisition is queued, later
-/// shared permits park behind it, so writers cannot starve a schema
-/// apply); INSTALLED (DST) mode never enters the native waiter queue —
-/// both sides use `try_*` inside the turn loop, so grant order and
-/// starvation-freedom are properties of the seed, asserted only by the
-/// plain-mode unit test.
-///
-/// The release epoch plays the same role as [`QueueSlot::releases`]: any
-/// permit drop (shared or exclusive) takes a turn, releases inside it,
-/// and bumps the epoch last, so contenders re-attempt only after a
-/// turn-ordered release and same-seed runs cannot diverge on the unlock.
+/// A task that takes the shared side twice can wait forever behind a queued exclusive
+/// waiter, because tokio's `RwLock` prefers writers. The same preference keeps writes
+/// from starving a schema apply. Under the DST scheduler the seed decides the order
+/// instead, so only the plain-mode unit test checks starvation.
 #[derive(Default)]
-pub(crate) struct SchemaGateSlot {
+pub(crate) struct SharedGateSlot {
     lock: Arc<AsyncRwLock<()>>,
     releases: std::sync::atomic::AtomicU64,
 }
 
-impl SchemaGateSlot {
-    /// The release protocol shared by both permits, the same as
-    /// `QueueGuard`'s: turn first, release inside it, bump the epoch last so
-    /// an observed bump implies a genuinely released slot.
+impl SharedGateSlot {
     fn release<G>(&self, guard: Option<G>, gate: &GateSeams) {
         observed(gate.release);
         let _turn = crate::dst_gate::turn();
@@ -381,43 +301,25 @@ impl SchemaGateSlot {
     }
 }
 
-/// A shared schema permit: proof that no contract-lifecycle pass is
-/// concurrently swapping the accepted schema/catalog view. Held by
-/// readers of that view for the duration of their gate-ordered work
-/// (writers: through manifest publish).
-#[must_use = "dropping the permit releases the shared schema gate"]
-pub(crate) struct SchemaSharedPermit {
-    inner: Option<OwnedRwLockReadGuard<()>>,
-    slot: Arc<SchemaGateSlot>,
+#[must_use = "dropping the permit releases the gate"]
+pub(crate) struct GatePermit<G> {
+    inner: Option<G>,
+    slot: Arc<SharedGateSlot>,
+    gate: &'static GateSeams,
 }
 
-/// An exclusive schema permit: sole ownership of the accepted-view
-/// transition. Held by schema apply, the system-column upgrade, the
-/// contract install/discard/reload passes, and branch create.
-#[must_use = "dropping the permit releases the exclusive schema gate"]
-pub(crate) struct SchemaExclusivePermit {
-    inner: Option<OwnedRwLockWriteGuard<()>>,
-    slot: Arc<SchemaGateSlot>,
-}
+type SharedPermit = GatePermit<OwnedRwLockReadGuard<()>>;
+type ExclusivePermit = GatePermit<OwnedRwLockWriteGuard<()>>;
 
-impl Drop for SchemaSharedPermit {
+impl<G> Drop for GatePermit<G> {
     fn drop(&mut self) {
-        self.slot.release(self.inner.take(), &SCHEMA_SHARED_GATE);
-    }
-}
-
-impl Drop for SchemaExclusivePermit {
-    fn drop(&mut self) {
-        self.slot.release(self.inner.take(), &SCHEMA_EXCLUSIVE_GATE);
+        self.slot.release(self.inner.take(), self.gate);
     }
 }
 
 decide_seam! {
-    /// An exclusive acquisition whose first attempt found the gate held, so
-    /// the caller is about to queue behind the holder; crossed once per
-    /// acquisition, outside any turn. An observation site: the acquire has
-    /// no outcome to give a fired effect, so a test arms `observe` or `hold`
-    /// here to see a queued writer instead of timing its absence.
+    /// An exclusive acquisition found the gate held and is about to queue. A test arms
+    /// `observe` or `hold` here to see a queued writer instead of timing its absence.
     pub static SCHEMA_GATE_EXCLUSIVE_QUEUED = ("write_queue.schema_gate_exclusive_queued", Unreachable, [Fail]);
 }
 
@@ -429,24 +331,27 @@ pub(crate) fn observed(seam: &'static DecideSeam) {
     let _ = seam;
 }
 
-/// One side of the schema gate on the [`scheduled_lock`] protocol: plain
-/// blocking acquire uninstalled; installed, try only when the release epoch
-/// moved, yielding every turn. `queued` is crossed once the first try fails.
-async fn scheduled_schema_permit<G>(
-    slot: &SchemaGateSlot,
-    gate: &GateSeams,
+/// [`scheduled_lock`] for one side of a shared/exclusive gate. `queued` is crossed once, when
+/// the first try fails.
+async fn scheduled_permit<G>(
+    slot: Arc<SharedGateSlot>,
+    gate: &'static GateSeams,
     acquire: impl AsyncFnOnce(Arc<AsyncRwLock<()>>) -> G,
     try_acquire: impl Fn(Arc<AsyncRwLock<()>>) -> Option<G>,
     queued: Option<&'static DecideSeam>,
-) -> G {
+) -> GatePermit<G> {
     observed(gate.acquire);
-    let permit = scheduled_schema_wait(slot, acquire, try_acquire, queued).await;
+    let inner = scheduled_wait(&slot, acquire, try_acquire, queued).await;
     observed(gate.hold);
-    permit
+    GatePermit {
+        inner: Some(inner),
+        slot,
+        gate,
+    }
 }
 
-async fn scheduled_schema_wait<G>(
-    slot: &SchemaGateSlot,
+async fn scheduled_wait<G>(
+    slot: &SharedGateSlot,
     acquire: impl AsyncFnOnce(Arc<AsyncRwLock<()>>) -> G,
     try_acquire: impl Fn(Arc<AsyncRwLock<()>>) -> Option<G>,
     mut queued: Option<&'static DecideSeam>,
@@ -471,7 +376,6 @@ async fn scheduled_schema_wait<G>(
                         None => wait_epoch = Some(epoch_now),
                     }
                 }
-                // else: no release since the failed attempt — a no-op turn.
             }
         }
         if wait_epoch.is_some()
@@ -483,60 +387,44 @@ async fn scheduled_schema_wait<G>(
     }
 }
 
-async fn scheduled_schema_shared(slot: Arc<SchemaGateSlot>) -> SchemaSharedPermit {
-    let guard = scheduled_schema_permit(
-        &slot,
-        &SCHEMA_SHARED_GATE,
+async fn scheduled_shared(slot: &Arc<SharedGateSlot>, gate: &'static GateSeams) -> SharedPermit {
+    scheduled_permit(
+        Arc::clone(slot),
+        gate,
         async |lock| lock.read_owned().await,
         |lock| lock.try_read_owned().ok(),
         None,
     )
-    .await;
-    SchemaSharedPermit {
-        inner: Some(guard),
-        slot,
-    }
+    .await
 }
 
-async fn scheduled_schema_exclusive(slot: Arc<SchemaGateSlot>) -> SchemaExclusivePermit {
-    let guard = scheduled_schema_permit(
-        &slot,
-        &SCHEMA_EXCLUSIVE_GATE,
+async fn scheduled_exclusive(
+    slot: &Arc<SharedGateSlot>,
+    gate: &'static GateSeams,
+    queued: Option<&'static DecideSeam>,
+) -> ExclusivePermit {
+    scheduled_permit(
+        Arc::clone(slot),
+        gate,
         async |lock| lock.write_owned().await,
         |lock| lock.try_write_owned().ok(),
-        Some(&SCHEMA_GATE_EXCLUSIVE_QUEUED),
+        queued,
     )
-    .await;
-    SchemaExclusivePermit {
-        inner: Some(guard),
-        slot,
-    }
+    .await
 }
 
-/// Ordered write-gate envelope for an RFC-022 effect writer: shared
-/// schema permit, then the branch gate, then the lex-sorted table gates,
-/// held from revalidation through manifest publish.
+/// The gates of one write, held from revalidation through publication.
 ///
-/// Field order is drop order — schema releases first, then branch, then
-/// tables — preserving the exact release sequence the former homogeneous
-/// guard Vec produced, so seeded DST grant sequences keep their event
-/// order at release.
+/// Fields drop in order: schema, branch, tables. Seeded DST runs depend on it.
 #[must_use = "dropping the gates releases the write envelope"]
 pub(crate) struct HeldWriteGates {
-    _schema: SchemaSharedPermit,
+    _schema: SharedPermit,
     _branch: QueueGuard,
     _tables: Vec<QueueGuard>,
 }
 
 impl HeldWriteGates {
-    /// Assemble the envelope from the gates in acquisition order: the
-    /// shared schema permit, then the branch gate, then the sorted table
-    /// gates.
-    pub(crate) fn new(
-        schema: SchemaSharedPermit,
-        branch: QueueGuard,
-        tables: Vec<QueueGuard>,
-    ) -> Self {
+    pub(crate) fn new(schema: SharedPermit, branch: QueueGuard, tables: Vec<QueueGuard>) -> Self {
         Self {
             _schema: schema,
             _branch: branch,
@@ -545,44 +433,37 @@ impl HeldWriteGates {
     }
 }
 
-/// The first two gates of a write's envelope, the shared schema permit and
-/// one branch's gate, taken before the write prepares. A write sent back to
-/// prepare again holds them from its next capture through its publication
-/// ([`crate::db::reprepare::PreEffectReprepares`]), so no publisher in the
-/// process can move the branch under that attempt; `commit_all` adds the
-/// table gates in the usual order.
+/// The schema and branch gates of a write that prepares again
+/// ([`crate::db::reprepare::PreEffectReprepares`]). It holds them through its
+/// publication, so no writer in this process can move the branch meanwhile.
 #[must_use = "dropping the gates releases the branch"]
 pub(crate) struct BranchWriteGates {
     branch_key: Option<String>,
-    schema: SchemaSharedPermit,
+    schema: SharedPermit,
     branch: QueueGuard,
 }
 
 impl BranchWriteGates {
-    /// The branch these gates hold, `None` for main.
+    /// `None` for main.
     pub(crate) fn branch_key(&self) -> Option<&str> {
         self.branch_key.as_deref()
     }
 
-    /// Complete the envelope with `tables`, taken after the branch gate.
     pub(crate) fn with_tables(self, tables: Vec<QueueGuard>) -> HeldWriteGates {
         HeldWriteGates::new(self.schema, self.branch, tables)
     }
 }
 
-/// Non-cloneable ownership of the sole immutable export cut for one graph.
-///
-/// The root registry stores weak references, so retaining the manager here is
-/// part of the exclusion contract: a cut can outlive the `Omnigraph` handle
-/// that captured it without a reopened handle creating an independent gate.
+/// The one export cut of a graph. It keeps the manager alive: the registry holds weak
+/// references only, so a reopened handle could otherwise get a second gate while the
+/// cut still runs.
 #[must_use = "dropping the permit releases the export cut"]
 pub(crate) struct ExportCutPermit {
     _manager: Arc<WriteQueueManager>,
     _permit: OwnedRwLockWriteGuard<()>,
 }
 
-/// Shared exclusion held by controls that can remove or reuse an export cut's
-/// exact path/version coordinates.
+/// Held by a control that can remove or reuse the path and version an export reads.
 #[must_use = "dropping the permit releases export destructive control"]
 pub(crate) struct ExportDestructivePermit {
     _manager: Arc<WriteQueueManager>,
@@ -601,35 +482,63 @@ impl Drop for ExportDestructivePermit {
     }
 }
 
-/// Per-`(table_key, branch)` writer queue manager.
-///
-/// Every `Omnigraph` handle for one canonical root identity shares the same
-/// manager via a process-global weak registry. This matters beyond HTTP's usual
-/// `Arc<Omnigraph>` shape: a separately-opened handle can apply a schema
-/// or delete refs, which must serialize with a live writer
-/// owned by the first handle. The registry deliberately keys only by the queue root
-/// identity; custom storage adapters for the same URI conservatively serialize
-/// too.
+/// Holds the admission gate until the snapshot registers its physical pins.
+pub(crate) struct ReadCapture {
+    _permit: SharedPermit,
+    manager: Arc<WriteQueueManager>,
+}
+
+/// Shared by a snapshot and its lazy readers. Keeps the manager alive
+/// after the last graph handle disappears.
+pub(crate) struct ReadPin(Arc<WriteQueueManager>);
+
+impl std::fmt::Debug for ReadPin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReadPin")
+    }
+}
+
+impl ReadCapture {
+    pub(crate) fn pin(&self, snapshot: &Arc<omnigraph_catalog::Snapshot>) -> Arc<ReadPin> {
+        let pin = Arc::new(ReadPin(Arc::clone(&self.manager)));
+        // Each Arc allocation has a unique address through the end of Drop.
+        // Store only its image here to avoid a cycle back to the manager.
+        self.manager
+            .readers
+            .lock()
+            .expect("reader registry poisoned")
+            .insert(Arc::as_ptr(&pin).addr(), Arc::clone(snapshot));
+        pin
+    }
+}
+
+impl Drop for ReadPin {
+    fn drop(&mut self) {
+        self.0
+            .readers
+            .lock()
+            .expect("reader registry poisoned")
+            .remove(&std::ptr::from_ref(self).addr());
+    }
+}
+
+/// The gates of one graph root. Every handle on the root shares one manager, because a
+/// second handle can apply a schema or delete refs beside a writer of the first. The
+/// registry looks at the root only, so handles with different storage adapters for one
+/// URI share it too.
 #[derive(Default)]
 pub(crate) struct WriteQueueManager {
-    /// Held only briefly per `acquire` call: clone out the per-key Arc,
-    /// release the std mutex, then await the per-key tokio Mutex.
+    /// Never locked across an await.
     queues: Mutex<HashMap<TableQueueKey, Arc<QueueSlot>>>,
-    /// Coarse per-branch effect gate used by RFC-022 writers.
-    ///
-    /// This is deliberately separate from `queues`: a branch is authority,
-    /// not a synthetic table key. Registered graph-visible effect writers
-    /// acquire this gate before any table queue and hold it through manifest
-    /// publication; explicit authority/physical exceptions follow their own
-    /// registered ordering contracts.
+    /// Separate from `queues`: a branch is not a table key.
     branch_queues: Mutex<HashMap<Option<String>, Arc<QueueSlot>>>,
-    /// One immutable export owns the write side through output. Cooperative
-    /// destructive controls share the read side, so they remain mutually
-    /// concurrent but cannot remove a path/version beneath a live cut.
+    /// An export holds the write side while it runs. Destructive controls share the read
+    /// side, so they exclude the export but not each other.
     export_gate: Arc<AsyncRwLock<()>>,
-    /// The graph-global shared/exclusive schema gate; see
-    /// [`SchemaGateSlot`].
-    schema_gate: Arc<SchemaGateSlot>,
+    schema_gate: Arc<SharedGateSlot>,
+    capture_gate: Arc<SharedGateSlot>,
+    // Physical roots only. They never extend a tag or change a durable release.
+    readers: Mutex<HashMap<usize, Arc<omnigraph_catalog::Snapshot>>>,
 }
 
 impl WriteQueueManager {
@@ -637,10 +546,8 @@ impl WriteQueueManager {
         Self::default()
     }
 
-    /// Return the process-wide queue manager for one canonical graph-root
-    /// identity.
-    /// Weak values avoid retaining every graph URI ever opened by a long-lived
-    /// multi-tenant process; lookup opportunistically removes dead entries.
+    /// The manager of one canonical root. Weak references, and dropping the dead ones
+    /// here, keep a long-lived process from retaining every root it opened.
     pub(crate) fn for_root(root_identity: &str) -> Arc<Self> {
         static REGISTRY: OnceLock<Mutex<HashMap<String, Weak<WriteQueueManager>>>> =
             OnceLock::new();
@@ -655,7 +562,6 @@ impl WriteQueueManager {
         manager
     }
 
-    /// Get-or-create the per-key queue and clone its Arc.
     fn slot(&self, key: &TableQueueKey) -> Arc<QueueSlot> {
         let mut map = self.queues.lock().expect("write queue map poisoned");
         if let Some(existing) = map.get(key) {
@@ -679,19 +585,12 @@ impl WriteQueueManager {
         fresh
     }
 
-    /// Acquire the coarse effect gate for one graph branch.
-    ///
-    /// RFC-022-enrolled callers MUST acquire this before any per-table queue.
-    /// It is an in-process contention optimization only; publisher OCC
-    /// remains the correctness authority.
     pub(crate) async fn acquire_branch(&self, branch: Option<&str>) -> Result<QueueGuard> {
         refuse_while_preparing("branch")?;
         let key = branch.map(str::to_string);
         Ok(scheduled_lock(self.branch_slot(&key)).await)
     }
 
-    /// Take the shared schema permit, then `branch`'s gate (`None` for
-    /// main), in the writer order.
     pub(crate) async fn acquire_branch_write_gates(
         &self,
         branch: Option<&str>,
@@ -705,26 +604,44 @@ impl WriteQueueManager {
         })
     }
 
-    /// Take the schema gate's shared side: proof that no
-    /// contract-lifecycle pass is concurrently swapping the accepted
-    /// schema/catalog view. Acquire BEFORE the branch gate and any table
-    /// queue; never re-acquire either side while holding a permit (the
-    /// gate is non-reentrant — see [`SchemaGateSlot`]).
-    pub(crate) async fn acquire_schema_shared(&self) -> Result<SchemaSharedPermit> {
+    pub(crate) async fn acquire_schema_shared(&self) -> Result<SharedPermit> {
         refuse_while_preparing("schema_shared")?;
-        Ok(scheduled_schema_shared(Arc::clone(&self.schema_gate)).await)
+        Ok(scheduled_shared(&self.schema_gate, &SCHEMA_SHARED_GATE).await)
     }
 
-    /// Take the schema gate's exclusive side: sole ownership of the
-    /// accepted-view transition. Shared holders drain first; new shared
-    /// permits queue behind this acquisition in plain mode. Same
-    /// non-reentrancy contract as [`Self::acquire_schema_shared`].
-    pub(crate) async fn acquire_schema_exclusive(&self) -> Result<SchemaExclusivePermit> {
+    pub(crate) async fn acquire_schema_exclusive(&self) -> Result<ExclusivePermit> {
         refuse_while_preparing("schema_exclusive")?;
-        Ok(scheduled_schema_exclusive(Arc::clone(&self.schema_gate)).await)
+        Ok(scheduled_exclusive(
+            &self.schema_gate,
+            &SCHEMA_EXCLUSIVE_GATE,
+            Some(&SCHEMA_GATE_EXCLUSIVE_QUEUED),
+        )
+        .await)
     }
 
-    /// Reserve the sole immutable export cut without waiting.
+    pub(crate) async fn capture_read(self: &Arc<Self>) -> Result<ReadCapture> {
+        refuse_while_preparing("read_capture")?;
+        Ok(ReadCapture {
+            _permit: scheduled_shared(&self.capture_gate, &READ_CAPTURE_GATE).await,
+            manager: Arc::clone(self),
+        })
+    }
+
+    pub(crate) async fn acquire_sweep(&self) -> Result<ExclusivePermit> {
+        refuse_while_preparing("sweep")?;
+        Ok(scheduled_exclusive(&self.capture_gate, &SWEEP_GATE, None).await)
+    }
+
+    pub(crate) fn active_reads(&self) -> Vec<Arc<omnigraph_catalog::Snapshot>> {
+        self.readers
+            .lock()
+            .expect("reader registry poisoned")
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// `None` while another export or a destructive control is active.
     pub(crate) fn try_acquire_export_cut(self: &Arc<Self>) -> Option<ExportCutPermit> {
         let permit = Arc::clone(&self.export_gate).try_write_owned().ok()?;
         observed(&GATE_EXPORT_HOLD);
@@ -734,10 +651,7 @@ impl WriteQueueManager {
         })
     }
 
-    /// Exclude a live export while destructive control is active.
-    ///
-    /// Destructive controls take the shared side so unrelated controls keep
-    /// their existing concurrency; they only serialize against an export cut.
+    /// `None` while an export is active.
     pub(crate) fn try_acquire_export_destructive(
         self: &Arc<Self>,
     ) -> Option<ExportDestructivePermit> {
@@ -749,12 +663,8 @@ impl WriteQueueManager {
         })
     }
 
-    /// Acquire several graph-branch control gates in one deterministic order.
-    ///
-    /// Native branch create-from reads a source ref and mutates a target ref, so
-    /// both incarnations must remain stable across its fresh revalidation and
-    /// visibility point. Sorting/deduping gives branch control the same
-    /// deadlock-free acquisition rule as [`Self::acquire_many`] gives tables.
+    /// Take several branch gates in sorted order. A create from another branch reads the
+    /// source and changes the target, so both must hold still.
     pub(crate) async fn acquire_branches(
         &self,
         branches: &[Option<String>],
@@ -773,23 +683,13 @@ impl WriteQueueManager {
         Ok(guards)
     }
 
-    /// Acquire exclusive access to the queue for one `(table_key, branch)`.
-    ///
-    /// Blocks until the lock is available. Drop the returned guard to
-    /// release; the lock outlives the `WriteQueueManager` borrow.
     pub(crate) async fn acquire(&self, key: &TableQueueKey) -> Result<QueueGuard> {
         refuse_while_preparing("table")?;
         Ok(scheduled_lock(self.slot(key)).await)
     }
 
-    /// Acquire exclusive access to many `(table_key, branch)` keys
-    /// atomically, in lex-sorted order. Used by multi-table writers
-    /// (mutation finalize, branch_merge, schema apply) so all callers
-    /// agree on acquisition order — prevents lock-order inversion.
-    ///
-    /// Empty input returns an empty Vec without touching the map.
-    /// Duplicates in `keys` are deduped before acquisition (the same
-    /// key acquired twice would deadlock against itself).
+    /// Take several table gates in sorted order. A repeated key would wait for itself, so
+    /// duplicates are dropped.
     pub(crate) async fn acquire_many(&self, keys: &[TableQueueKey]) -> Result<Vec<QueueGuard>> {
         refuse_while_preparing("table")?;
         if keys.is_empty() {
@@ -818,6 +718,18 @@ mod tests {
         (table.to_string(), branch.map(str::to_string))
     }
 
+    // Seam observers are process-wide. These current-thread runtimes run
+    // both the holder and the spawned contender on the test's own thread.
+    #[cfg(feature = "failpoints")]
+    fn gate_observer(events: Arc<Mutex<Vec<&'static str>>>, name: &'static str) -> impl Fn() {
+        let test_thread = std::thread::current().id();
+        move || {
+            if std::thread::current().id() == test_thread {
+                events.lock().unwrap().push(name);
+            }
+        }
+    }
+
     /// A table gate crosses `acquire`, `hold`, `release` in that order, the
     /// uncontended holder and the contender alike; the contender's `hold`
     /// follows the holder's `release`.
@@ -826,10 +738,7 @@ mod tests {
     async fn a_table_gate_crosses_acquire_hold_release_in_order() {
         let _scenario = crate::seams::FailScenario::setup();
         let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let note = |name: &'static str| {
-            let events = Arc::clone(&events);
-            move || events.lock().unwrap().push(name)
-        };
+        let note = |name| gate_observer(Arc::clone(&events), name);
         let _acquire = GATE_TABLE_ACQUIRE.observe(note("acquire"));
         let _hold = GATE_TABLE_HOLD.observe(note("hold"));
         let _release = GATE_TABLE_RELEASE.observe(note("release"));
@@ -865,7 +774,7 @@ mod tests {
         );
     }
 
-    /// The other gates cross the same way: branch and both schema sides
+    /// Branch, schema, read capture and sweep all cross
     /// `acquire, hold, release`; export, which refuses instead of waiting,
     /// `hold, release` for the cut and for a destructive control alike.
     #[cfg(feature = "failpoints")]
@@ -873,10 +782,7 @@ mod tests {
     async fn branch_schema_and_export_gates_cross_their_seams() {
         let _scenario = crate::seams::FailScenario::setup();
         let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
-        let note = |name: &'static str| {
-            let events = Arc::clone(&events);
-            move || events.lock().unwrap().push(name)
-        };
+        let note = |name| gate_observer(Arc::clone(&events), name);
         let _observers = [
             GATE_BRANCH_ACQUIRE.observe(note("branch.acquire")),
             GATE_BRANCH_HOLD.observe(note("branch.hold")),
@@ -887,6 +793,12 @@ mod tests {
             GATE_SCHEMA_EXCLUSIVE_ACQUIRE.observe(note("schema_exclusive.acquire")),
             GATE_SCHEMA_EXCLUSIVE_HOLD.observe(note("schema_exclusive.hold")),
             GATE_SCHEMA_EXCLUSIVE_RELEASE.observe(note("schema_exclusive.release")),
+            GATE_READ_CAPTURE_ACQUIRE.observe(note("read_capture.acquire")),
+            GATE_READ_CAPTURE_HOLD.observe(note("read_capture.hold")),
+            GATE_READ_CAPTURE_RELEASE.observe(note("read_capture.release")),
+            GATE_SWEEP_ACQUIRE.observe(note("sweep.acquire")),
+            GATE_SWEEP_HOLD.observe(note("sweep.hold")),
+            GATE_SWEEP_RELEASE.observe(note("sweep.release")),
             GATE_EXPORT_HOLD.observe(note("export.hold")),
             GATE_EXPORT_RELEASE.observe(note("export.release")),
         ];
@@ -895,6 +807,15 @@ mod tests {
         drop(qm.acquire_branch(Some("feature")).await.unwrap());
         drop(qm.acquire_schema_shared().await.unwrap());
         drop(qm.acquire_schema_exclusive().await.unwrap());
+        let capture = qm.capture_read().await.unwrap();
+        let mut sweep = std::pin::pin!(qm.acquire_sweep());
+        assert!(futures::poll!(&mut sweep).is_pending());
+        drop(capture);
+        let held = sweep.await.unwrap();
+        let mut read = std::pin::pin!(qm.capture_read());
+        assert!(futures::poll!(&mut read).is_pending());
+        drop(held);
+        drop(read.await.unwrap());
         drop(qm.try_acquire_export_cut().unwrap());
         drop(qm.try_acquire_export_destructive().unwrap());
         assert_eq!(
@@ -909,6 +830,15 @@ mod tests {
                 "schema_exclusive.acquire",
                 "schema_exclusive.hold",
                 "schema_exclusive.release",
+                "read_capture.acquire",
+                "read_capture.hold",
+                "sweep.acquire",
+                "read_capture.release",
+                "sweep.hold",
+                "read_capture.acquire",
+                "sweep.release",
+                "read_capture.hold",
+                "read_capture.release",
                 "export.hold",
                 "export.release",
                 "export.hold",
@@ -1260,7 +1190,7 @@ mod tests {
             }};
         }
 
-        let qm = WriteQueueManager::new();
+        let qm = Arc::new(WriteQueueManager::new());
         let table = key("node:Person", None);
         // The gates a gated attempt holds from its preparation through its
         // publication (`PreEffectReprepares::prepare_again`).
@@ -1270,6 +1200,8 @@ mod tests {
             refused!(qm.acquire_branch_write_gates(None));
             refused!(qm.acquire_schema_shared());
             refused!(qm.acquire_schema_exclusive());
+            refused!(qm.capture_read());
+            refused!(qm.acquire_sweep());
             refused!(qm.acquire_branch(None));
             refused!(qm.acquire_branches(&[None]));
             refused!(qm.acquire(&table));

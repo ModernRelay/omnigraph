@@ -48,12 +48,13 @@ impl NotFinishedRun {
     /// `worker_measurement_watchdog_exceeded` for a plan with no budget.
     /// Every other failure is `None` and stays a failure of the run.
     pub fn classify(run: &ResolvedRun, error: &RunnerError) -> Option<Self> {
-        let plan = run.case.gqt().ok();
-        let ceiling = |budget: Duration| plan.map_or(budget, |plan| plan.past_declared_run(budget));
+        let plan = &run.case;
         let (budget, enforced) = match error.code.as_str() {
             "operation_deadline_exceeded" | BUDGET_EXCEEDED => {
                 let declared = plan
-                    .and_then(|plan| plan.definition.protocol.deadline_seconds)
+                    .definition
+                    .protocol
+                    .deadline_seconds
                     .map(Duration::from_secs)
                     .or_else(|| {
                         error
@@ -63,11 +64,14 @@ impl NotFinishedRun {
                             .and_then(|child| child.declared_deadline_us)
                             .map(Duration::from_micros)
                     })?;
-                (NotFinishedBudget::DeclaredDeadline, ceiling(declared))
+                (
+                    NotFinishedBudget::DeclaredDeadline,
+                    plan.past_declared_run(declared),
+                )
             }
             "worker_measurement_watchdog_exceeded" => (
                 NotFinishedBudget::Watchdog,
-                ceiling(UNDECLARED_MEASUREMENT_WATCHDOG),
+                plan.past_declared_run(UNDECLARED_MEASUREMENT_WATCHDOG),
             ),
             _ => return None,
         };
@@ -91,7 +95,7 @@ impl NotFinishedRun {
                 .map_or(0, |numbered_from_one| numbered_from_one.saturating_sub(1)),
         };
         Some(Self {
-            case_id: run.case.id().to_owned(),
+            case_id: plan.definition.id.clone(),
             budget,
             budget_seconds: whole_seconds_up(enforced),
             requested_repetitions: run.repetitions,
@@ -145,8 +149,6 @@ mod tests {
 
     fn declared_deadline(run: &ResolvedRun) -> u64 {
         run.case
-            .gqt()
-            .unwrap()
             .definition
             .protocol
             .deadline_seconds

@@ -15,7 +15,6 @@ use omnigraph_cluster::{
     AuthorityKind, DeploymentCaller, DeploymentLookup, GraphDeploymentResult,
     IdentityAuthorization, apply_deployment, authorize_apply_plan, deployment_status,
     force_unlock_storage_root, plan_config_dir_authorized, reconcile_deployment,
-    upgrade_deployment_ledger,
 };
 
 #[path = "../src/test_support.rs"]
@@ -68,7 +67,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     assert!(planned.plan.ok, "{:?}", planned.plan.diagnostics);
     let expected = planned.authorization.unwrap();
 
-    // RFC 0067: an interrupted mutation arms no recovery — its detached
+    // ADR 0067: an interrupted mutation arms no recovery — its detached
     // staging is unreachable garbage — so it must NOT block planning. Only a
     // sidecar from a build that predates detached commits can occupy
     // `__recovery/`, and this build cannot interpret one; plant that.
@@ -91,7 +90,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     drop(writer);
     assert!(
         !graph.join("__recovery").exists(),
-        "an interrupted mutation leaves no recovery record (RFC 0067)"
+        "an interrupted mutation leaves no recovery record (ADR 0067)"
     );
     let unblocked = Box::pin(plan_config_dir_authorized(dir.path(), &caller)).await;
     assert!(
@@ -167,7 +166,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     assert_eq!(
         result.num_rows(),
         0,
-        "an unacknowledged write is never resurrected (RFC 0067)"
+        "an unacknowledged write is never resurrected (ADR 0067)"
     );
 }
 
@@ -221,19 +220,6 @@ async fn offline_recovery_reauthorizes_executor_and_preserves_original_and_fence
     let original = identity("principal:original");
     let recovery = identity("principal:recovery");
     let adopter = identity("principal:adopter");
-    let before_denied_conversion = file_bytes(dir.path());
-    let denied = Box::pin(upgrade_deployment_ledger(
-        root,
-        true,
-        &identity("principal:unpermitted"),
-    ))
-    .await
-    .unwrap_err();
-    assert_eq!(denied.code, "policy_denied");
-    assert!(
-        file_bytes(dir.path()) == before_denied_conversion,
-        "denied conversion must not change graph, ledger, catalog or admission bytes"
-    );
     let ledger_path = dir.path().join("__cluster/state.json");
     let original_state: serde_json::Value =
         serde_json::from_slice(&fs::read(&ledger_path).unwrap()).unwrap();

@@ -1,13 +1,13 @@
-//! Engine-layer policy enforcement (MR-722 chassis core, PR #2 + PR #3).
+//! Engine-layer policy enforcement.
 //!
 //! These tests exercise `Omnigraph::with_policy()` + every `_as` writer
 //! via the SDK directly — *no HTTP layer involved*. They're the proof
 //! that engine-layer enforcement works for embedded callers and CLI
 //! direct-engine writes, not just server requests.
 //!
-//! PR #2 wired `apply_schema_as`. PR #3 fans the same `enforce()` call
-//! out to the remaining six writers — `mutate_as`, `load_as`,
-//! `ingest_as`, `branch_create_as` / `branch_create_from_as`,
+//! The same `enforce()` call guards `apply_schema_as` and the other
+//! writers — `mutate_as`, `load_as`,
+//! `branch_create_as` / `branch_create_from_as`,
 //! `branch_delete_as`, `branch_merge_as`. The maintenance entry points —
 //! `optimize_as`, `ensure_indices_as` / `ensure_indices_on_as`,
 //! `rebuild_full_text_indices_on_as` (`maintain`) and `cleanup_as`
@@ -18,6 +18,7 @@
 //! actor — and both together pin the action × scope shape to match the
 //! HTTP-layer authorize_request convention so engine and HTTP fire the
 //! same Cedar decision.
+#![recursion_limit = "512"]
 
 mod helpers;
 
@@ -119,7 +120,7 @@ async fn init_with_policy_and_feature_branch(
 // — reuse it rather than redefining one here, so this test exercises the
 // same surface the engine integration tests do.
 
-/// One JSONL record for `load_as` / `ingest_as` exercises.
+/// One JSONL record for `load_as` exercises.
 const ONE_PERSON_JSONL: &str = r#"{"type": "Person", "data": {"name": "Eve"}}"#;
 
 /// Every directory and file under `root`, with file bytes: what a refused
@@ -321,7 +322,7 @@ async fn runtime_binding_views_share_engine_authority_and_keep_policy_immutable(
 
 #[tokio::test]
 async fn apply_schema_without_actor_when_policy_is_installed_denies() {
-    // MR-722 footgun guard: if a PolicyChecker is installed AND the
+    // Footgun guard: if a PolicyChecker is installed AND the
     // call site forgets to pass an actor, enforce() fails hard. Silent
     // bypass via "I forgot the actor" is exactly what the gate is
     // here to prevent.
@@ -350,7 +351,7 @@ async fn apply_schema_without_policy_still_works() {
     // Baseline: when no policy is installed (the embedded/dev default),
     // apply_schema and apply_schema_as both work regardless of whether
     // an actor is passed. The enforce() gate is a strict no-op in this
-    // shape — proves PR #2 doesn't regress the no-policy path.
+    // shape.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -361,9 +362,9 @@ async fn apply_schema_without_policy_still_works() {
         .expect("no policy → no enforcement → apply succeeds");
 }
 
-// ─── PR #3 writer fan-out ─────────────────────────────────────────────────
+// ─── Writer fan-out ───────────────────────────────────────────────────────
 //
-// One allow + one deny test per newly-wired writer. The allow case
+// One allow + one deny test per writer. The allow case
 // proves the enforce scope is correctly shaped (i.e. doesn't reject a
 // legit actor whose policy permit matches the engine-side scope). The
 // deny case proves the gate actually fires for an unauthorized actor.
@@ -573,41 +574,6 @@ async fn load_file_as_allows_when_policy_permits_actor() {
     )
     .await
     .expect("act-allowed should be able to load_file_as on main");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_denies_when_policy_rejects_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    let result = db
-        .ingest_as(
-            "main",
-            Some("main"),
-            ONE_PERSON_JSONL,
-            LoadMode::Replace,
-            Some("act-denied"),
-        )
-        .await;
-    assert_denied(result, "ingest_as");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_allows_when_policy_permits_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    db.ingest_as(
-        "main",
-        Some("main"),
-        ONE_PERSON_JSONL,
-        LoadMode::Replace,
-        Some("act-allowed"),
-    )
-    .await
-    .expect("act-allowed should be able to ingest on main");
 }
 
 #[tokio::test]
@@ -1208,8 +1174,6 @@ async fn maintenance_entry_points_enforce_maintain_on_their_branch_before_effect
     assert_eq!(main_after[0].actor_id.as_deref(), Some("act-maintainer"));
 }
 
-/// Cleanup requires `reclaim`, which no other grant implies, before any
-/// effect.
 #[tokio::test]
 async fn cleanup_as_enforces_reclaim_before_effects() {
     let dir = tempfile::tempdir().unwrap();
