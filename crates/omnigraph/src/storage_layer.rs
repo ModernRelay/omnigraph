@@ -185,6 +185,9 @@ pub(crate) enum PendingProjection<'a> {
 /// read-modify-write path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PendingScanBudget {
+    /// Distinct identities selected from the pinned table, when known.
+    /// A scan planning hint only. Actual batches still pay the full charge.
+    pub(crate) selected_rows: Option<usize>,
     pub(crate) table_key: String,
     pub(crate) initial: PendingUsage,
     pub(crate) write_budget: WriteBudget,
@@ -198,6 +201,7 @@ impl PendingScanBudget {
     ) -> Self {
         Self {
             table_key: table_key.into(),
+            selected_rows: None,
             initial,
             write_budget,
         }

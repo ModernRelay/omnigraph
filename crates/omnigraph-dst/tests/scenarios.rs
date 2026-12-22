@@ -3268,6 +3268,74 @@ query copy_all() {
     rows
 }
 
+/// The storage side of `update_scan_holds_pending_and_matched_rows.gqt`.
+/// At the row ceiling the last scan has a one-row batch allowance. One
+/// more selected row must fail before the second update reads its target.
+fn selected_update_cost_rows(replay: &str) -> String {
+    struct SelectedUpdate;
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for SelectedUpdate {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            const WRITE: &str = r#"
+query assign_twice() {
+    match { $i: Item, $i.n >= 0 }
+    update $i set { n: 1 }
+    update $i set { n: 2 }
+}
+"#;
+            omnigraph_dst::cost::set_label("_selected_update_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    "node Item {\n    slug: String @key\n    n: I64\n}\n",
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let rows = (0..4096)
+                .map(|i| format!(r#"{{"type":"Item","data":{{"slug":"item-{i:04}","n":0}}}}"#))
+                .collect::<Vec<_>>()
+                .join("\n");
+            db.load_jsonl(&rows, LoadMode::Insert).await.unwrap();
+            let params = omnigraph_compiler::ir::ParamMap::new();
+            omnigraph_dst::cost::set_label("SelectedUpdate4096");
+            let result = db.mutate("main", WRITE, "assign_twice", &params).await;
+            omnigraph_dst::cost::set_label("_selected_update_setup");
+            assert_eq!(result.unwrap().affected_nodes, 8192);
+            db.load_jsonl(
+                r#"{"type":"Item","data":{"slug":"extra","n":0}}"#,
+                LoadMode::Insert,
+            )
+            .await
+            .unwrap();
+            omnigraph_dst::cost::set_label("SelectedUpdate4097");
+            let refused = db.mutate("main", WRITE, "assign_twice", &params).await;
+            omnigraph_dst::cost::set_label("_selected_update_verify");
+            assert!(
+                matches!(
+                    refused,
+                    Err(omnigraph::error::OmniError::ResourceLimitExceeded {
+                        ref resource, limit: 8192, actual: 8194,
+                    }) if resource == "keyed entities for node:Item"
+                ),
+                "{refused:?}"
+            );
+        }
+    }
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-selected-update-{replay}"),
+        &SelectedUpdate,
+        &["SelectedUpdate4096", "SelectedUpdate4097"],
+    )
+}
+
 /// One-row keyed writes on an indexed table, measured on a reopened handle at
 /// two table sizes: 2 and 16 fragments of 8 people, the id BTREE covering
 /// all of them (one index page at both sizes, so a lookup reads the same
@@ -6119,6 +6187,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&warm_read_cost_rows("a"));
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
+    table.push_str(&selected_update_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
     table.push_str(&boolean_text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
@@ -6146,6 +6215,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&warm_read_cost_rows("b"));
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
+    table2.push_str(&selected_update_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
     table2.push_str(&boolean_text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));

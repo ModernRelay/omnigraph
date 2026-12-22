@@ -1,4 +1,4 @@
-# The differences between GQ 2 and GQ 3 GQT results the GQ 3 RFC sanctions.
+# Differences between GQ 2 and GQ 3 GQT results and their review status.
 # case<TAB>step<TAB>aspect<TAB>bullet<TAB>why; see scripts/cross-version.py.
 # A row whose bullet starts with `open:` is a difference no Compatibility bullet names, awaiting an RFC decision; the job prints it as a warning.
 bare_node_projection_object_fields.gqt	7	error	language.diagnostic	Both refuse `min` over a bare node name; GQ 3 refuses at the word, since a bare identifier is not a value (section 5), where GQ 2's type checker raised T8.
@@ -43,7 +43,7 @@ issue_640_search_score_projection.gqt	5	types	results.bm25-f64	The `bm25` score 
 issue_640_search_score_projection.gqt	6	error	language.diagnostic	Both refuse `nearest` in `return`; a ranking written as a call is T65 with the `from` fix (section 5), where GQ 2 raised T33.
 issue_640_search_score_projection.gqt	7	error	language.diagnostic	Both refuse `nearest` in `return`; a ranking written as a call is T65 with the `from` fix (section 5), where GQ 2 raised T33.
 issue_640_search_score_projection.gqt	8	error	language.diagnostic	Both refuse `nearest` under an aggregate; a ranking written as a call is T65 (section 5), where GQ 2 raised T32.
-issue_640_search_score_projection.gqt	10	error	open:full-text-call-as-a-value	GQ 2 refused a full-text call read as a value in `return` (T35); GQ 3 returns the row's Boolean.
+issue_640_search_score_projection.gqt	10	error	language.full-text-value	GQ 2 refused a full-text call read as a value in `return` (T35); GQ 3 returns the row's Boolean.
 issue_640_search_score_projection.gqt	11	error	language.diagnostic	Both refuse projecting an order alias in `return`; GQ 3 refuses the bare name at the word (section 5), where GQ 2 raised T36.
 issue_659_compiler_scopes.gqt	11	error	language.accepted-unbound-triple	A triple with neither end bound, refused by GQ 2 (T5), is accepted.
 issue_659_compiler_scopes.gqt	12	error	language.accepted-unbound-triple	A triple with neither end bound, refused by GQ 2 (T5), is accepted.
@@ -93,11 +93,11 @@ detached_abandoned_mixed_write_stays_invisible.gqt	2	requests	open:write-groups-
 detached_abandoned_mixed_write_stays_invisible.gqt	8	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 expression_type_errors.gqt	8	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 filtered_nearest_no_match_is_empty.gqt	1	requests	open:concurrent-index-searches-reread-a-page	An index search of this filter rereads a page that its concurrent sub-searches both missed in Lance's cache; GQ 2 read no such index for this text.
-issue_1277_composed_and_wide_predicates_keep_null_rows_out.gqt	6	error	open:write-groups-one-snapshot	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
+issue_1277_composed_and_wide_predicates_keep_null_rows_out.gqt	6	error	writes.selection	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
 issue_1278_keyed_writes.gqt	2	requests	open:write-groups-one-snapshot	The group selects the update target before checking the conflicting insert. The predecessor refused the insert before reading the update target. Both leave the graph unchanged.
 issue_1279_negative_literals_in_filters_inserts_and_updates.gqt	6	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_1279_negative_literals_in_filters_inserts_and_updates.gqt	9	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
-issue_1279_u64_literal_above_the_i64_range.gqt	8	error	open:checked-literal-outside-its-property	GQ 2 compares the U64 property with `-1` and keeps every row; GQ 3 refuses the literal outside the property's range (T3).
+issue_1279_u64_literal_above_the_i64_range.gqt	8	error	language.integer-range	GQ 2 compares the U64 property with `-1` and keeps every row; GQ 3 refuses the literal outside the property's range (T3).
 issue_1279_u64_literal_above_the_i64_range.gqt	13	error	language.diagnostic	Both refuse `-1` assigned to a U64 property and write nothing; GQ 3 refuses it at type check (T3, checked literals) where GQ 2 failed when the value was narrowed.
 issue_1303_update_admission_ignores_fragment_neighbours.gqt	9	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_1303_update_admission_ignores_fragment_neighbours.gqt	10	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
@@ -105,7 +105,7 @@ issue_566_order_key_binds_to_return_item.gqt	5	rows	results.null-order	`order { 
 issue_566_order_key_binds_to_return_item.gqt	6	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_640_search_score_projection.gqt	5	requests	open:index-probe-where-gq-2-scanned	The read probes a scalar index the GQ 2 plan did not read, whose two requests exceed what GQ 2's scan read on this one-fragment table.
 issue_640_search_score_projection.gqt	9	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
-issue_640_search_score_projection.gqt	10	requests	open:full-text-call-as-a-value	GQ 2 refused this read before reading; GQ 3 runs it, the exact lexical scan reading the text column.
+issue_640_search_score_projection.gqt	10	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 runs it, the exact lexical scan reading the text column.
 issue_659_compiler_scopes.gqt	11	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_659_compiler_scopes.gqt	12	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
 issue_659_compiler_scopes.gqt	13	requests	cost.accepted-refusal	GQ 2 refused this read before reading; GQ 3 accepts and runs it.
@@ -119,7 +119,7 @@ issue_788_search_led_aggregate_order_keys.gqt	3	requests	cost.exact-lexical-scan
 issue_788_search_led_aggregate_order_keys.gqt	4	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 issue_788_search_led_aggregate_order_keys.gqt	5	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 issue_925_multi_update_reads_latest_pending_version.gqt	1	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
-issue_925_multi_update_reads_latest_pending_version.gqt	3	error	open:write-groups-one-snapshot	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
+issue_925_multi_update_reads_latest_pending_version.gqt	3	error	writes.selection	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
 issue_925_multi_update_reads_latest_pending_version.gqt	5	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_925_multi_update_reads_latest_pending_version.gqt	7	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
 issue_925_multi_update_reads_latest_pending_version.gqt	9	requests	open:write-groups-one-snapshot	The step's write was respelled into a form the one-snapshot rule admits (one group, separate writes, or a selection over another type), which reads more objects than GQ 2's sequential text.
@@ -128,7 +128,7 @@ list_membership_over_indexed_columns_across_writes_and_restart.gqt	22	requests	o
 nearest_bm25_and_rrf_rank_the_search_fixture.gqt	3	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 nearest_bm25_and_rrf_rank_the_search_fixture.gqt	4	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 optimize_catches_up_the_edge_index_and_changes_no_answer.gqt	5	requests	cost.key-string-btree	The optimize after a write rebuilds the lagging BTREE of `Person.name`, which GQ 3 builds for a String `@key` and GQ 2 did not (it built full text, which optimize leaves): one more read of the node table's data and one more BTREE written, 38 store requests becoming 41.
-overlapping_delete_predicates_count_the_union.gqt	1	error	open:write-groups-one-snapshot	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
+overlapping_delete_predicates_count_the_union.gqt	1	error	writes.selection	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
 planner/anti_join_exists_on_a_ranked_binding.gqt	4	requests	open:fusion-arm-reads-its-population	The `nearest` and `bm25` arms each read the `Doc` population and run its `exists` block over `Section`, `Tag`, `Holds` and `Tagged`, where GQ 2's fusion read the eligible rows once (12 store requests became 20: eight more data-file reads and nine more repeated reads); the same population under one ranking costs less than GQ 2 (steps 2 and 3).
 planner/anti_join_correlated_filter_keeps_the_plan.gqt	1	requests	open:gq-2-load-warms-its-version	The count's index-fact probes read the table's one data file twice, as they did against the earlier merge base; GQ 2's seeding load now opens the version it wrote to check its indexes, so GQ 2's read finds it warm and reads the file once (3 store requests became 4).
 planner/access_path_hash_join.gqt	2	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
@@ -155,7 +155,7 @@ planner/nearest_pushes_every_grammar_filter_shape_into_the_scan.gqt	7	requests	o
 planner/ranked_access_on_the_scan.gqt	3	requests	open:concurrent-index-searches-reread-a-page	An index search of this filter rereads a page that its concurrent sub-searches both missed in Lance's cache; GQ 2 read no such index for this text.
 planner/ranked_access_on_the_scan.gqt	4	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 planner/row_estimates_in_the_explain_document.gqt	4	requests	open:index-probe-where-gq-2-scanned	The two-key `in` filter on `Doc.slug` probes the String key BTREE. On this one-fragment table, three index GETs replace one data GET from the GQ 2 sequential scan, raising requests from 6 to 8.
-projection_returns_a_bare_node_and_typed_literals.gqt	3	error	open:empty-list-without-context	GQ 2 returned `[] as empty` as a `[String]` column; nothing fixes the empty list's element type in a bare return item, so GQ 3 refuses it with T7.
+projection_returns_a_bare_node_and_typed_literals.gqt	3	error	language.untyped-empty-list	GQ 2 returned `[] as empty` as a `[String]` column; nothing fixes the empty list's element type in a bare return item, so GQ 3 refuses it with T7.
 rank_call_nested_in_a_boolean_projection.gqt	5	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 rank_call_nested_in_a_boolean_projection.gqt	6	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.
 rank_call_nested_in_a_boolean_projection.gqt	7	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.

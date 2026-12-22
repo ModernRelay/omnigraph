@@ -157,3 +157,12 @@ query empty_selection($title: String?) {
 {"title":null}
 
 --- expect error: cannot assign null to non-nullable property
+
+--- mutate
+query no_match_no_conflict() {
+    match { $d: Doc, $d.slug = "missing" }
+    insert Doc { slug: "a", title: "conflict" }
+    update $d set { title: "also wrong" }
+}
+
+--- expect affected: nodes=0 edges=0

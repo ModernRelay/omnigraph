@@ -621,7 +621,10 @@ that sanctions it (`BULLETS` in the script, each with the sentence it cites)
 and why; a row that excuses no difference fails too. A row citing an `open:`
 key (`OPEN` in the script) is a difference no Compatibility bullet names: it
 does not fail the job, which prints it as a warning, and the key leaves the
-list when the RFC decides it. A case both versions fail at the same step with
+list when the RFC decides it. The report counts these warnings under `open`
+separately from `sanctioned`. The `unsanctioned` list holds unlisted
+differences that fail the job. The report also records gaps in simulation
+coverage under `shared_failures`. A case both versions fail at the same step with
 the same message under the simulation is a warning, its later steps
 uncompared; any other run failure is an error.
 

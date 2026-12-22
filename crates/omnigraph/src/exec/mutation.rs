@@ -2993,6 +2993,11 @@ impl Omnigraph {
         };
 
         let table_key = node_type.table_key.clone();
+        let mut scan_budget = PendingScanBudget::new(
+            &table_key,
+            staging.pending_resource_usage(&table_key)?,
+            staging.write_budget(),
+        );
         let membership;
         let (predicate, pred_expr) = match (selection, own_pred_expr) {
             (UpdateSelection::Predicate(predicate), Some(pred_expr)) => (predicate, pred_expr),
@@ -3004,6 +3009,7 @@ impl Omnigraph {
                 // or scanned, as its staging would refuse it afterwards. So
                 // the predicate carries at most that many ids.
                 staging.admit_keyed_rows(&table_key, entities.ids.len())?;
+                scan_budget.selected_rows = Some(entities.ids.len());
                 membership = id_membership(&entities.ids, catalog.system_columns.id);
                 let pred_expr = mutation_predicate_expr(&membership, params, &schema)?;
                 (&membership, pred_expr)
@@ -3040,19 +3046,15 @@ impl Omnigraph {
                     "the sole update of '{table_key}' found pending rows"
                 )));
             }
-            let budget = PendingScanBudget::new(
-                &table_key,
-                staging.pending_resource_usage(&table_key)?,
-                staging.write_budget(),
-            );
             // Boxed: the scan's state would otherwise widen every mutation
             // future that holds an update.
-            let matches =
-                Box::pin(
-                    self.storage()
-                        .scan_update_matches(&ds, &plan.request, pred_expr, budget),
-                )
-                .await?;
+            let matches = Box::pin(self.storage().scan_update_matches(
+                &ds,
+                &plan.request,
+                pred_expr,
+                scan_budget,
+            ))
+            .await?;
             let affected_count = matches.batches.iter().map(RecordBatch::num_rows).sum();
             tracing::debug!(
                 table = %table_key,
@@ -3146,11 +3148,6 @@ impl Omnigraph {
         // batches via DataFusion `MemTable` (read-your-writes for prior ops in
         // this query). The pending side may include rows from earlier
         // `insert` / `update` ops on the same table.
-        let scan_budget = PendingScanBudget::new(
-            &table_key,
-            staging.pending_resource_usage(&table_key)?,
-            staging.write_budget(),
-        );
         let pending_batches = staging.pending_batches(&table_key);
         let pending_schema = staging.pending_schema(&table_key);
         // Use merge semantics on the union: a committed row whose `id`
