@@ -9,6 +9,7 @@ use ulid::Ulid;
 
 use crate::error::{OmniError, Result};
 use crate::history;
+use crate::reader_seam::ManifestRowsReader;
 use crate::state::{BlockRun, LineageRegistry, MergeEdge};
 
 /// What a graph commit is on the wire: a commit of a branch's lineage, a
@@ -182,9 +183,13 @@ impl HistoryCache {
             .remove(&block);
     }
 
-    /// The registry rows of the cold fragments of `dataset`'s version,
-    /// cached by data-file path while retained in this handle.
-    pub(crate) async fn cold_registry(&self, dataset: &Dataset) -> Result<LineageRegistry> {
+    /// The registry rows of the cold fragments of `dataset`'s version, read
+    /// through `reader`, cached by data-file path while retained in this handle.
+    pub(crate) async fn cold_registry(
+        &self,
+        dataset: &Dataset,
+        reader: &dyn ManifestRowsReader,
+    ) -> Result<LineageRegistry> {
         let fragments = crate::state::cold_fragments(dataset);
         let mut registry = LineageRegistry::default();
         let mut named = Vec::with_capacity(fragments.len());
@@ -206,7 +211,7 @@ impl HistoryCache {
                 Some(rows) => rows,
                 None => {
                     let rows = Arc::new(
-                        crate::reader_seam::reader_for(dataset)
+                        reader
                             .cold_registry(
                                 dataset,
                                 dataset.version().version,
@@ -345,9 +350,10 @@ pub struct CommitGraph {
     history: HistoryCache,
     /// The registry rows the `__manifest` version's hot fragment holds.
     registry: Arc<LineageRegistry>,
-    /// That version, for its cold registry fragments; `None` for a head
-    /// read from no `__manifest` version, which the walk serves by records.
-    manifest: Option<Dataset>,
+    /// That version and its graph's reader, for its cold registry fragments;
+    /// `None` for a head read from no `__manifest` version, which the walk
+    /// serves by records.
+    manifest: Option<(Dataset, Arc<dyn ManifestRowsReader>)>,
 }
 
 /// The commits one `__manifest` version holds: its head and, oldest first, the
@@ -573,10 +579,15 @@ impl CommitGraph {
 
     /// With the block registry of the `__manifest` version the head was read
     /// from: `registry` is its hot fragment's rows, `dataset` names its cold
-    /// fragments, read by a merge and never by an open.
-    pub fn with_registry(mut self, registry: Arc<LineageRegistry>, dataset: &Dataset) -> Self {
+    /// fragments, read through `reader` by a merge and never by an open.
+    pub fn with_registry(
+        mut self,
+        registry: Arc<LineageRegistry>,
+        dataset: &Dataset,
+        reader: &Arc<dyn ManifestRowsReader>,
+    ) -> Self {
         self.registry = registry;
-        self.manifest = Some(dataset.clone());
+        self.manifest = Some((dataset.clone(), Arc::clone(reader)));
         self
     }
 
@@ -584,8 +595,9 @@ impl CommitGraph {
     /// rows; a merge walks it and copies it into the target.
     pub async fn registry(&self) -> Result<LineageRegistry> {
         let mut registry = self.registry.as_ref().clone();
-        if let Some(dataset) = &self.manifest {
-            registry.merge(&self.history.cold_registry(dataset).await?);
+        if let Some((dataset, reader)) = &self.manifest {
+            let cold = self.history.cold_registry(dataset, reader.as_ref()).await?;
+            registry.merge(&cold);
         }
         Ok(registry)
     }
@@ -606,7 +618,7 @@ impl CommitGraph {
     #[cfg(any(test, feature = "test-util"))]
     async fn open_branch(root_uri: &str, branch: Option<&str>) -> Result<Self> {
         let session = crate::lance_access::control_session();
-        let (rows, dataset) =
+        let (rows, dataset, reader) =
             crate::ManifestCoordinator::read_rows_at(root_uri, branch, &session).await?;
         Ok(Self::from_head(
             root_uri,
@@ -615,7 +627,7 @@ impl CommitGraph {
             rows.buffer.commits(),
             HistoryCache::default(),
         )
-        .with_registry(Arc::new(rows.registry), &dataset))
+        .with_registry(Arc::new(rows.registry), &dataset, &reader))
     }
 
     pub fn head(&self) -> &GraphCommit {

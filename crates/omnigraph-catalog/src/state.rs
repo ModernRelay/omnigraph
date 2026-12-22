@@ -9,6 +9,7 @@ use lance_table::format::Fragment;
 use crate::branch_rows::BranchRows;
 use crate::error::{OmniError, Result};
 use crate::history::{self, Appended, HistoryRecord};
+use crate::reader_seam::{OnBranch, Resolved};
 use crate::record::expand_from_storage;
 /// The row schema's public path; it is defined in the private `record` module.
 pub use crate::record::manifest_schema;
@@ -1253,8 +1254,14 @@ async fn scan_rows_and_batches(
         .map_err(OmniError::storage)?;
     let mut rows = RowsDecoder::default();
     let mut batches = Vec::new();
+    #[cfg(any(test, feature = "dst"))]
+    let positioned =
+        crate::catalog_format::configured_for(dataset) == crate::catalog_format::CatalogFormat::Log;
+    #[cfg(not(any(test, feature = "dst")))]
+    let positioned = false;
+    let clock = (!positioned).then(|| dataset.version().version);
     while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-        rows.push(&batch, Some(dataset.version().version), with_content)?;
+        rows.push(&batch, clock, with_content)?;
         batches.push(batch);
     }
     let error = rows.content_error.take();
@@ -1293,7 +1300,7 @@ pub(crate) async fn read_cold_registry(
 
 /// The first reader of the catalog rows: the scans of this file over the
 /// Lance chain, behind the reader seam's trait so a read gets it through one
-/// chooser (`crate::reader_seam::reader_for`).
+/// chooser (`crate::reader_seam::reader`).
 pub(crate) struct ChainReader;
 
 #[async_trait::async_trait]
@@ -1352,6 +1359,10 @@ impl crate::reader_seam::ManifestRowsReader for ChainReader {
 
     async fn opened_at(&self, dataset: &Dataset) -> Result<u64> {
         Ok(dataset.version().version)
+    }
+
+    async fn locate(&self, _branch: OnBranch<'_>, _number: u64) -> Result<Option<Resolved>> {
+        Ok(None)
     }
 }
 
@@ -1718,10 +1729,10 @@ fn foreign_fields(object_type: &str, row: usize) -> OmniError {
     ))
 }
 
-/// The projected rows of `dataset` where it stands and the number they were
-/// read at, from the reader the reader seam's chooser hands out.
+/// The projected rows `dataset` itself holds where it stands and the number
+/// they were read at, from the chain's reader as the reader seam hands it out.
 async fn rows_where_opened(dataset: &Dataset) -> Result<(ManifestRows, u64)> {
-    let reader = crate::reader_seam::reader_for(dataset);
+    let reader = crate::reader_seam::chain();
     let at = reader.opened_at(dataset).await?;
     Ok((reader.rows_projected(dataset, at).await?, at))
 }
@@ -1958,6 +1969,23 @@ fn fold_schema_contract_batch(
         }
     }
     Ok(())
+}
+
+/// The schema contract of `rows` a reader other than the chain's answered at
+/// `number` over `dataset`, the anchor: the dataset's shape check and the
+/// contract row of the rows, as the chain's reader builds it for a scan.
+#[cfg(any(test, feature = "dst"))]
+pub(crate) fn contract_of_rows(
+    dataset: &Dataset,
+    rows: &ManifestRows,
+    number: u64,
+) -> Result<SchemaContractRow> {
+    require_schema_content(dataset)?;
+    finish_schema_contract_row(
+        rows.schema_contract.clone(),
+        rows.schema_contract_head.as_ref(),
+        number,
+    )
 }
 
 fn finish_schema_contract_row(

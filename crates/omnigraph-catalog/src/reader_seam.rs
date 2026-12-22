@@ -1,12 +1,15 @@
 //! The reader seam: the one place the coordinator's reads of catalog rows get
 //! their reader (the catalog writer RFC, §The publisher seam, with the read
-//! side its decision log adds). The chooser hands out the chain's reader,
-//! and a `dst` build may decorate it. The anchor stays Lance's: a read opens
-//! the `__manifest` dataset as today and asks the reader for the rows at a
-//! number, the dataset's version on the chain, so a second format answers
-//! from its own storage while branch identity, candidates and tags stay refs
-//! and versions of the anchor. Nothing is installed in a build without the
-//! `dst` feature, which has no installer.
+//! side its decision log adds). The chooser selects the reader once for an
+//! opened graph or at the top of a static read. In a `dst` build it selects by
+//! the format the process was told (`crate::catalog_format`), the chain's or
+//! the log's, and may decorate what it chose. The anchor stays Lance's: a read
+//! opens the `__manifest` dataset as today and asks the reader for the rows at
+//! a number, the dataset's version on the chain and the position on the log,
+//! so a second format answers from its own storage while branch identity,
+//! candidates and tags stay refs and versions of the anchor. A build without
+//! the `dst` feature has the chain's reader alone: no second format, nothing
+//! to select by and no installer.
 
 use std::sync::Arc;
 
@@ -15,7 +18,11 @@ use async_trait::async_trait;
 use lance::Dataset;
 use lance_table::format::Fragment;
 
-use crate::error::Result;
+#[cfg(any(test, feature = "dst"))]
+use crate::catalog_format::CatalogFormat;
+use crate::error::{OmniError, Result};
+#[cfg(any(test, feature = "dst"))]
+use crate::graph_log::{log::SharedLogStore, publisher::LOG_PREFIX, reader::LogReader};
 use crate::state::{
     ChainReader, LineageRegistry, ManifestRows, SchemaContractHead, SchemaContractRow,
 };
@@ -72,8 +79,41 @@ pub trait ManifestRowsReader: Send + Sync {
     ) -> Result<crate::ManifestIncarnation>;
 
     /// The number the opened `dataset` stands at, what a read of its head reads
-    /// at: its version on the chain, at no cost.
+    /// at: its version on the chain, at no cost; the branch's tail position
+    /// under the log, one listing and at most one get.
     async fn opened_at(&self, dataset: &Dataset) -> Result<u64>;
+
+    /// Where the commit `number` is read when this reader numbers commits
+    /// itself: the log's entry at the position over its anchor, on `branch`.
+    /// `None` on the chain and for a detached version.
+    async fn locate(&self, branch: OnBranch<'_>, number: u64) -> Result<Option<Resolved>>;
+}
+
+/// The branch a commit's number is resolved on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnBranch<'a> {
+    /// Whatever branch holds the number: the caller named none.
+    Any,
+    Main,
+    Named(&'a str),
+}
+
+impl<'a> OnBranch<'a> {
+    /// The logical branch a caller named, `None` or `main` for main.
+    pub fn of(branch: Option<&'a str>) -> Self {
+        match branch {
+            Some(name) if name != "main" => Self::Named(name),
+            _ => Self::Main,
+        }
+    }
+
+    /// The named branch, `None` for main and for any.
+    pub fn name(self) -> Option<&'a str> {
+        match self {
+            Self::Named(name) => Some(name),
+            Self::Any | Self::Main => None,
+        }
+    }
 }
 
 /// What the reader seam holds: a decorator over the reader a read is about to
@@ -95,11 +135,168 @@ pub static READER: omnigraph_seams::Seam<
     omnigraph_seams::Global::new(),
 );
 
-/// The reader every catalog read of the coordinator and its neighbours goes
-/// through: the chain's, decorated in a harness build. `dataset` is the
-/// `__manifest` dataset the read opened, which a second format's choice reads.
-pub(crate) fn reader_for(_dataset: &Dataset) -> Arc<dyn ManifestRowsReader> {
+/// What the one lookup for a graph selects: the reader of its catalog rows
+/// and, in a harness build told the log, the store its commit points share
+/// with that reader.
+#[derive(Clone)]
+pub(crate) struct Selection {
+    pub(crate) reader: Arc<dyn ManifestRowsReader>,
+    /// The log's store; `None` on the chain.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) log: Option<Arc<SharedLogStore>>,
+}
+
+#[cfg(any(test, feature = "dst"))]
+impl Selection {
+    /// The format the lookup read.
+    pub(crate) fn format(&self) -> CatalogFormat {
+        match self.log {
+            Some(_) => CatalogFormat::Log,
+            None => CatalogFormat::Chain,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "dst"))]
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Selection").field(&self.format()).finish()
+    }
+}
+
+#[cfg(not(any(test, feature = "dst")))]
+impl std::fmt::Debug for Selection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selection(Chain)")
+    }
+}
+
+/// The selection of the graph at `root_uri` for `session`: one lookup of the
+/// format this process is configured for (the catalog writer RFC, rule 1),
+/// the reader decorated.
+#[cfg(any(test, feature = "dst"))]
+pub(crate) fn select(root_uri: &str, session: &Arc<lance::session::Session>) -> Selection {
+    match crate::catalog_format::configured(root_uri) {
+        CatalogFormat::Chain => Selection {
+            reader: chain(),
+            log: None,
+        },
+        CatalogFormat::Log => {
+            let store = Arc::new(SharedLogStore::new(root_uri, session, &LOG_PREFIX));
+            let reader = LogReader::new(root_uri, session, Arc::clone(&store));
+            Selection {
+                reader: decorate(Arc::new(reader)),
+                log: Some(store),
+            }
+        }
+    }
+}
+
+/// Without the `dst` feature the chain is the one catalog: its reader, with
+/// no lookup.
+#[cfg(not(any(test, feature = "dst")))]
+#[inline(always)]
+pub(crate) fn select(_root_uri: &str, _session: &Arc<lance::session::Session>) -> Selection {
+    Selection { reader: chain() }
+}
+
+/// The reader [`select`] answers, for a static read that holds no opened graph.
+pub(crate) fn reader(
+    root_uri: &str,
+    session: &Arc<lance::session::Session>,
+) -> Arc<dyn ManifestRowsReader> {
+    select(root_uri, session).reader
+}
+
+/// The chain's reader, decorated in a harness build: what reads the rows a
+/// `__manifest` version itself holds, whatever format serves the graph.
+pub(crate) fn chain() -> Arc<dyn ManifestRowsReader> {
     decorate(Arc::new(ChainReader))
+}
+
+/// A number resolved: the `__manifest` dataset a read of it opens and the
+/// number to read at, which [`ManifestRowsReader`]'s reads take together.
+pub struct Resolved {
+    pub(crate) dataset: Dataset,
+    pub(crate) at: u64,
+}
+
+impl<'r> dyn ManifestRowsReader + 'r {
+    /// The dataset and number a commit's `number` on the logical `branch`
+    /// resolves to: the reader's own answer, else the version opened as today.
+    pub(crate) async fn resolve(
+        &self,
+        root_uri: &str,
+        branch: Option<&str>,
+        number: u64,
+        session: &Arc<lance::session::Session>,
+    ) -> Result<Resolved> {
+        self.resolve_with(branch, number, || {
+            crate::layout::open_manifest_dataset_at_with_session(root_uri, branch, number, session)
+        })
+        .await
+    }
+
+    /// [`Self::resolve`] for a caller that holds the branch's native ref name.
+    pub(crate) async fn resolve_native(
+        &self,
+        root_uri: &str,
+        native: Option<&str>,
+        number: u64,
+        session: &Arc<lance::session::Session>,
+    ) -> Result<Resolved> {
+        let logical = native.map(crate::branch_names::logical_branch_name);
+        self.resolve_with(logical, number, || {
+            crate::layout::open_manifest_dataset_native_at_with_session(
+                root_uri, native, number, session,
+            )
+        })
+        .await
+    }
+
+    /// [`Self::resolve`] with `chain`, the chain's own open of the version,
+    /// run where the reader has no answer of its own. `chain` is built where
+    /// it is awaited, so its future is never carried.
+    pub(crate) async fn resolve_with<Open, Chain>(
+        &self,
+        branch: Option<&str>,
+        number: u64,
+        chain: Open,
+    ) -> Result<Resolved>
+    where
+        Open: FnOnce() -> Chain,
+        Chain: Future<Output = Result<Dataset>>,
+    {
+        match self.locate(OnBranch::of(branch), number).await? {
+            Some(resolved) => Ok(resolved),
+            None => chain().await.map(|dataset| Resolved {
+                dataset,
+                at: number,
+            }),
+        }
+    }
+
+    /// [`Self::resolve`] for a caller that holds a `__manifest` dataset of the
+    /// graph and would check `reference` out of it: the reader's own answer,
+    /// whatever branch it belongs to, else that checkout.
+    pub(crate) async fn resolve_from(
+        &self,
+        dataset: &Dataset,
+        reference: impl Into<lance::dataset::refs::Ref>,
+        number: u64,
+    ) -> Result<Resolved> {
+        if let Some(resolved) = self.locate(OnBranch::Any, number).await? {
+            return Ok(resolved);
+        }
+        let dataset = dataset
+            .checkout_version(reference)
+            .await
+            .map_err(OmniError::storage)?;
+        Ok(Resolved {
+            dataset,
+            at: number,
+        })
+    }
 }
 
 #[cfg(feature = "dst")]
@@ -243,6 +440,14 @@ mod forwarder {
         async fn opened_at(&self, dataset: &Dataset) -> Result<u64> {
             self.inner.opened_at(dataset).await
         }
+
+        async fn locate(
+            &self,
+            branch: super::OnBranch<'_>,
+            number: u64,
+        ) -> Result<Option<super::Resolved>> {
+            self.inner.locate(branch, number).await
+        }
     }
 }
 
@@ -290,8 +495,8 @@ mod tests {
             )
             .await
             .unwrap();
+        let at = outcome.number;
         let dataset = outcome.dataset;
-        let at = dataset.version().version;
         let forwarder = ReadForwarder::default();
         let forwarded = forwarder.wrap(Arc::new(ChainReader));
         let chain = ChainReader;
@@ -336,7 +541,7 @@ mod tests {
             "every read and probe through the forwarder is counted, the opened number is not"
         );
         assert_eq!(
-            reader_for(&dataset)
+            reader(uri, &dataset.session())
                 .rows_projected(&dataset, at)
                 .await
                 .unwrap()

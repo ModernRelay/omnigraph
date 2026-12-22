@@ -77,15 +77,20 @@ pub async fn read_schema_publication_candidate_with_session(
             "schema publication lookup requires a positive version and distinct canonical commit IDs",
         ));
     }
-    let dataset = match open_dataset(
-        &manifest_uri(root_uri),
-        VersionResolution::At(version),
-        Some(session),
-        crate::instrumentation::manifest_wrapper(),
-    )
-    .await
-    {
-        Ok(dataset) => dataset,
+    let uri = manifest_uri(root_uri);
+    let reader = crate::reader_seam::reader(root_uri, session);
+    let resolved = reader
+        .resolve_with(None, version, || {
+            open_dataset(
+                &uri,
+                VersionResolution::At(version),
+                Some(session),
+                crate::instrumentation::manifest_wrapper(),
+            )
+        })
+        .await;
+    let crate::reader_seam::Resolved { dataset, at } = match resolved {
+        Ok(resolved) => resolved,
         Err(OmniError::HistoricalVersionReclaimed { .. }) => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -95,9 +100,7 @@ pub async fn read_schema_publication_candidate_with_session(
             "main schema publication lookup opened a named native branch",
         ));
     }
-    let (rows, contract) = crate::reader_seam::reader_for(&dataset)
-        .rows_with_contract(&dataset, version)
-        .await?;
+    let (rows, contract) = reader.rows_with_contract(&dataset, at).await?;
     if rows.head.graph_branch.is_some() || rows.head.native_branch.is_some() {
         return Err(OmniError::manifest_internal(
             "schema publication evidence has no main contract/head binding",

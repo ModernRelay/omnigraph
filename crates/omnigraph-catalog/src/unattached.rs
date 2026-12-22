@@ -33,6 +33,7 @@ use crate::migrations::guard_stamp;
 use crate::publisher::{
     GraphHeadExpectation, UnattachedIntent, UnattachedOutcome, UnattachedWriteBase,
 };
+use crate::reader_seam::ManifestRowsReader;
 use crate::retention::{ManifestTagInventory, list_native_tag_names, read_native_tag};
 use crate::seams::{decide_seam, fail};
 use crate::state::GraphLineageRow;
@@ -472,6 +473,7 @@ impl JudgedLifetimes {
         main: &Dataset,
         tags: &mut NativeTags<'_>,
         property: &UnattachedCommitProperty,
+        reader: &dyn ManifestRowsReader,
     ) -> Result<UnattachedLifetime> {
         let mut current = property.clone();
         let mut path = Vec::new();
@@ -495,7 +497,7 @@ impl JudgedLifetimes {
             }
             path.push(current.clone());
             if current.is_root() {
-                break self.judge_target(root_uri, main, &current).await?;
+                break self.judge_target(root_uri, main, &current, reader).await?;
             }
             let parent_tag =
                 unattached_tag_name(&current.root_commit_id, &current.parent_commit_id);
@@ -508,9 +510,14 @@ impl JudgedLifetimes {
             if let Some((parent, _)) = self.ancestors.get(&current.parent_commit_id) {
                 current = parent.clone();
             } else {
-                current = ManifestCoordinator::unattached_record_from_tag(main, &parent_tag, &tag)
-                    .await?
-                    .0;
+                current = ManifestCoordinator::unattached_record_from_tag(
+                    main,
+                    &parent_tag,
+                    &tag,
+                    reader,
+                )
+                .await?
+                .0;
             }
         };
         for ancestor in path {
@@ -527,6 +534,7 @@ impl JudgedLifetimes {
         root_uri: &str,
         main: &Dataset,
         property: &UnattachedCommitProperty,
+        reader: &dyn ManifestRowsReader,
     ) -> Result<UnattachedLifetime> {
         let key = (
             property.graph_branch.clone(),
@@ -536,7 +544,7 @@ impl JudgedLifetimes {
         if let Some(lifetime) = self.targets.get(&key) {
             return Ok(lifetime.clone());
         }
-        let lifetime = judge_unattached_lifetime(root_uri, main, property).await?;
+        let lifetime = judge_unattached_lifetime(root_uri, main, property, reader).await?;
         self.targets.insert(key, lifetime.clone());
         Ok(lifetime)
     }
@@ -568,6 +576,7 @@ async fn judge_unattached_lifetime(
     root_uri: &str,
     main: &Dataset,
     property: &UnattachedCommitProperty,
+    reader: &dyn ManifestRowsReader,
 ) -> Result<UnattachedLifetime> {
     let Some(target) = resolve_recorded_target(
         main,
@@ -581,7 +590,6 @@ async fn judge_unattached_lifetime(
             UnattachedExpiry::IncarnationRetired,
         ));
     };
-    let reader = crate::reader_seam::reader_for(&target);
     let at = reader.opened_at(&target).await?;
     let rows = reader.rows_projected(&target, at).await?;
     let head = rows.head.graph_commit_id.clone();
@@ -701,8 +709,12 @@ impl ManifestCoordinator {
         tag: &TagContents,
         judged: &mut JudgedLifetimes,
     ) -> Result<UnattachedCommit> {
-        let (property, record) = Self::unattached_record_from_tag(main, name, tag).await?;
-        let lifetime = judged.judge(root_uri, main, tags, &property).await?;
+        let reader = crate::reader_seam::reader(root_uri, &main.session());
+        let (property, record) =
+            Self::unattached_record_from_tag(main, name, tag, reader.as_ref()).await?;
+        let lifetime = judged
+            .judge(root_uri, main, tags, &property, reader.as_ref())
+            .await?;
         Ok(UnattachedCommit {
             property,
             record,
@@ -715,6 +727,7 @@ impl ManifestCoordinator {
         main: &Dataset,
         name: &str,
         tag: &TagContents,
+        reader: &dyn ManifestRowsReader,
     ) -> Result<(UnattachedCommitProperty, HistoryRecord)> {
         let (expected_root, expected_id) = unattached_tag_parts(name)?.ok_or_else(|| {
             OmniError::manifest_internal(format!("native tag '{name}' is not a candidate tag"))
@@ -754,7 +767,7 @@ impl ManifestCoordinator {
                 property.root_commit_id, property.graph_commit_id
             )));
         }
-        let rows = crate::reader_seam::reader_for(&detached)
+        let rows = reader
             .rows_projected(&detached, detached.version().version)
             .await?;
         property.validate(&rows.head, tag, tag.version)?;

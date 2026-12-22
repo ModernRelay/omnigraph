@@ -1048,8 +1048,30 @@ gateway_surfaces! {
         "main_publisher",
         "bound_to_admission",
     ],
+    "omnigraph-catalog/publisher.rs" => "ManifestBatchPublisher" => GatewayDisposition::Durable(WriteProtocol::Exact("branch start gateway: nothing on the chain; under a second catalog implementation the fork point's rows as the branch's first entry, appended by that implementation's commit point before the branch's ref exists; the branch head is unchanged and no graph commit is recorded")) => [
+        "branch_started",
+    ],
     "omnigraph-catalog/publisher.rs" => "GraphNamespacePublisher" => GatewayDisposition::ReadOrPure => [
         "new_with_session",
+        "with_commit_point",
+        "chain",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::ReadOrPure => [
+        "new",
+        "remember",
+        "cached_rows",
+        "rekey_image",
+        "open_publish_state",
+        "read_back_claim",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's one `__manifest` version CAS of an attempt, between the two seams of the lost-acknowledgement window; the chain's commit point calls it for a claim")) => [
+        "merge_rows",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment, a schema contract or a checkpoint, then appends its own entry over the version")) => [
+        "write_version",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's config-only `__manifest` version of a row intent, the loaded fragments named again, and, where the put returned no answer, the read-back of the version it attempted by the intent's entries; the chain's commit point calls it for a branch row, and a second catalog implementation's too, then appends its own entry over the version")) => [
+        "write_row",
     ],
 }
 
@@ -1175,7 +1197,9 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".commit_changes_with_intent_and_expected(", 1, WriteProtocol::Exact("publisher gateway")),
     ("db/graph_coordinator.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/lib.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
-    ("omnigraph-catalog/publisher_seam.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("publisher seam forwarder")),
+    ("omnigraph-catalog/publisher.rs", ".commit(", 4, WriteProtocol::Exact("the commit point of a catalog implementation, handed one record where the first writer would write the next `__manifest` version: a publication in `publish_attempts`, a claim in `put_claim`, a row intent in `put_row`, and a branch's start in `branch_started` before the ref exists; the chain's commit point writes through `ChainCommit`'s registered version writes and the graph log's through its own registered put, so each implementation's put is the durable call")),
+    ("omnigraph-catalog/graph_log/log.rs", ".put_opts(", 1, WriteProtocol::Composed("the log store: one create-only put of an entry at its position under the store's prefix, the graph's `__log/entries/`; the create is the one put-if-absent that arbitrates the position")),
+    ("omnigraph-catalog/graph_log/log.rs", ".put(", 1, WriteProtocol::Composed("the log store's hint: the position of every thirty-second entry, written after that entry outside the entries' prefix, best effort and never the authority, where a cold reader starts its one listing")),
     ("omnigraph-catalog/unpublished.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("publication of an unpublished commit: its recorded changes through the ordinary publisher under the captured authority, required to allocate the candidate's own id")),
     ("db/omnigraph/table_ops.rs", ".commit_updates_with_actor_with_expected(", 2, WriteProtocol::TestOnly),
     ("db/omnigraph.rs", ".write_text_if_absent(", 2, WriteProtocol::Composed("bootstrap init claim + owned local-root create-if-absent probe")),
@@ -1197,7 +1221,6 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
-    ("omnigraph-catalog/publisher_seam.rs", ".publish_rows(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
@@ -3571,7 +3594,9 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "lib.rs: omnigraph_core::dst_ids",
     "lib.rs: omnigraph_core::fts_analysis::measured as fts_measured_analysis",
     "lib.rs: omnigraph_core::fts_compat::CERTIFICATE_FORMAT_VERSION as FTS_CERTIFICATE_FORMAT_VERSION",
-    "publisher_seam.rs: omnigraph_catalog::publisher_seam::Forwarder",
+    "catalog_format.rs: omnigraph_catalog::catalog_format::CatalogFormat",
+    "catalog_format.rs: omnigraph_catalog::catalog_format::configure_default",
+    "graph_log.rs: omnigraph_catalog::graph_log::entries_appended",
     "publisher_seam.rs: omnigraph_catalog::publisher_seam::PUBLISHER",
     "reader_seam.rs: omnigraph_catalog::reader_seam::READER",
     "reader_seam.rs: omnigraph_catalog::reader_seam::ReadForwarder",
@@ -4286,8 +4311,9 @@ fn branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder() {
     );
 }
 
-/// Each manifest put settles the claim captured for that attempt. A late
-/// acknowledgement or a dropped future must leave a later claim's version alone.
+/// Each manifest put settles the claim captured for that attempt, once per
+/// answer of the commit point in `publish_attempts`; a late acknowledgement
+/// leaves a later claim alone; a claim's put is the chain commit point's.
 #[test]
 fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let src = engine_src_root();
@@ -4304,8 +4330,9 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
             count("settle"),
             count("settle_claim_version")
         ),
-        (2, 1, 4, 4),
-        "{publisher}: every manifest put and held-version settlement needs an owner below"
+        (1, 1, 3, 4),
+        "{publisher}: every manifest put and held-version settlement needs an owner below; the \
+         loop settles once, on the number the commit point's answer names"
     );
 
     let within = |function: &str, method: &str| {
@@ -4316,14 +4343,16 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     for (function, method, expected) in [
         ("publish_with_precondition", "captured_claim_order", 1),
         ("publish_with_precondition", "publish_attempts", 1),
-        ("publish_attempts", "merge_rows", 1),
-        ("publish_attempts", "settle", 2), // acknowledgement and confirming read-back
+        ("publish_attempts", "commit", 1),
+        ("publish_attempts", "settle", 1),
+        ("write_version", "merge_rows", 1),
         ("loaded", "settle", 1),
         ("drop", "settle", 1),
         ("settle", "settle_claim_version", 1),
-        ("put_claim", "merge_rows", 1),
+        ("put_claim", "commit", 1),
         ("put_claim", "settle_claim_version", 1),
-        ("put_row", "merge_config", 1),
+        ("put_row", "commit", 1),
+        ("write_row", "merge_config", 1),
         ("put_row", "settle_claim_version", 2), // withdrawal and landed return
     ] {
         assert_eq!(
@@ -4332,6 +4361,27 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
             "{function} owns {method}"
         );
     }
+
+    let chain = "omnigraph-catalog/chain_commit.rs";
+    let contents = std::fs::read_to_string(guarded_path(&src, chain))
+        .expect("read omnigraph-catalog/chain_commit.rs for the claim's put");
+    let ast = parse_rust_source(&contents, chain);
+    let calls = call_inventory(&ast).counts;
+    assert_eq!(
+        (
+            calls.get("merge_rows").copied().unwrap_or(0),
+            calls.get("read_back_claim").copied().unwrap_or(0),
+        ),
+        (1, 1),
+        "{chain}: the chain's claim is one `merge_rows` with its read-back, in `commit`"
+    );
+    let owners = function_blocks(&ast, "commit");
+    assert_eq!(owners.len(), 1, "{chain} defines one `commit`");
+    assert_eq!(
+        method_call_count(&owners[0], "merge_rows"),
+        1,
+        "`commit` owns the chain's claim put"
+    );
 }
 
 /// A branch delete retires the registration in one catalog function, between the
@@ -6283,10 +6333,23 @@ struct ModuleSites {
     sites: &'static [(&'static str, usize)],
 }
 
-/// The modules a second publisher or reader is built in or reached through:
-/// the publisher seam with its forwarder, the reader seam with its forwarding
-/// reader. The engine re-exports both for the harness to install.
+/// The modules a second catalog implementation is built in or reached through:
+/// the publisher seam, the format's module, the graph log (never named by a
+/// file of the first publisher) and the reader seam; the engine re-exports them.
 const SECOND_MODULES: &[ModuleSites] = &[
+    ModuleSites {
+        module: "catalog_format",
+        home: "omnigraph-catalog/catalog_format.rs",
+        sites: &[
+            ("catalog_format.rs", 1),
+            ("lib.rs", 1),
+            ("omnigraph-catalog/graph.rs", 2),
+            ("omnigraph-catalog/graph_log/publisher.rs", 16),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("omnigraph-catalog/reader_seam.rs", 2),
+            ("omnigraph-catalog/state.rs", 2),
+        ],
+    },
     ModuleSites {
         module: "publisher_seam",
         home: "omnigraph-catalog/publisher_seam.rs",
@@ -6297,6 +6360,17 @@ const SECOND_MODULES: &[ModuleSites] = &[
         ],
     },
     ModuleSites {
+        module: "graph_log",
+        home: "omnigraph-catalog/graph_log.rs",
+        sites: &[
+            ("graph_log.rs", 1),
+            ("lib.rs", 1),
+            ("omnigraph-catalog/graph.rs", 1),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("omnigraph-catalog/reader_seam.rs", 1),
+        ],
+    },
+    ModuleSites {
         module: "reader_seam",
         home: "omnigraph-catalog/reader_seam.rs",
         sites: &[
@@ -6304,11 +6378,13 @@ const SECOND_MODULES: &[ModuleSites] = &[
             ("omnigraph-catalog/branch_detail.rs", 3),
             ("omnigraph-catalog/cleanup_release.rs", 1),
             ("omnigraph-catalog/commit_graph.rs", 1),
-            ("omnigraph-catalog/graph.rs", 1),
-            ("omnigraph-catalog/lib.rs", 17),
-            ("omnigraph-catalog/retention.rs", 3),
-            ("omnigraph-catalog/schema_publication.rs", 1),
-            ("omnigraph-catalog/state.rs", 2),
+            ("omnigraph-catalog/graph.rs", 2),
+            ("omnigraph-catalog/graph_log/reader.rs", 1),
+            ("omnigraph-catalog/lib.rs", 20),
+            ("omnigraph-catalog/retention.rs", 4),
+            ("omnigraph-catalog/schema_publication.rs", 2),
+            ("omnigraph-catalog/state.rs", 3),
+            ("omnigraph-catalog/tests.rs", 1),
             ("omnigraph-catalog/unattached.rs", 2),
             ("omnigraph-catalog/unpublished.rs", 3),
             ("reader_seam.rs", 1),
@@ -6316,13 +6392,23 @@ const SECOND_MODULES: &[ModuleSites] = &[
     },
 ];
 
-/// Every second implementation of the publisher trait, by file and type.
-const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] =
-    &[("omnigraph-catalog/publisher_seam.rs", "ForwardingPublisher")];
+/// Every second implementation of the publisher trait, by file and type: none,
+/// since the graph log commits through the first writer's `CommitPoint`; the
+/// registry stays for the next implementation and for a harness forwarder.
+const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] = &[];
+
+/// Every implementation of the commit point the first writer's loop commits
+/// through, by file and type: the chain's own and the graph log's.
+const COMMIT_POINT_IMPLS: &[(&str, &str)] = &[
+    ("omnigraph-catalog/chain_commit.rs", "ChainCommit"),
+    ("omnigraph-catalog/graph_log/publisher.rs", "GraphLogCommit"),
+];
 
 /// Every second implementation of the reader trait, by file and type.
-const SECOND_READER_IMPLS: &[(&str, &str)] =
-    &[("omnigraph-catalog/reader_seam.rs", "ForwardingReader")];
+const SECOND_READER_IMPLS: &[(&str, &str)] = &[
+    ("omnigraph-catalog/graph_log/reader.rs", "LogReader"),
+    ("omnigraph-catalog/reader_seam.rs", "ForwardingReader"),
+];
 
 /// The row readers. Outside tests only the files of `ROW_READER_MENTIONS` name
 /// one; every other file reads a served version's rows through the reader
@@ -6339,11 +6425,13 @@ const ROW_READERS: &[&str] = &[
 const FIRST_READER_FILE: &str = "omnigraph-catalog/state.rs";
 
 /// How often each file that names a row reader does, tests aside: the first
-/// writer's two, whose reads are steps of a publication, and the first reader's
-/// (seven definitions, five `ChainReader` methods, one read built on another).
+/// writer's three, whose reads are steps of a publication, the log's store,
+/// which reads the checkpoint version a pointer names, and the first reader's.
 const ROW_READER_MENTIONS: &[(&str, usize)] = &[
+    ("omnigraph-catalog/chain_commit.rs", 2),
     ("omnigraph-catalog/commit.rs", 1),
-    ("omnigraph-catalog/publisher.rs", 7),
+    ("omnigraph-catalog/graph_log/log.rs", 1),
+    ("omnigraph-catalog/publisher.rs", 5),
     (FIRST_READER_FILE, 13),
 ];
 
@@ -6462,16 +6550,16 @@ fn a_catalog_read_outside_the_first_reader_passes_the_reader_seam() {
             .iter()
             .copied()
             .collect::<BTreeMap<_, _>>(),
-        "a read of catalog rows goes through `reader_seam::reader_for`: outside tests only the \
-         first reader's file and the first writer's two name a row reader, each as often as \
-         registered; found by file and reader:\n{readers:#?}"
+        "a read of catalog rows goes through `reader_seam::reader`: outside tests only the \
+         first reader's file, the first writer's three and the log's store name a row reader, \
+         each as often as registered; found by file and reader:\n{readers:#?}"
     );
     assert_eq!(
         scans.values().sum::<usize>(),
         SCAN_MENTIONS_IN_THE_FIRST_READER,
         "the first reader's file names a scan where it defines one and where a row reader or a \
          scan is built on one; a helper of that file that reads rows asks \
-         `reader_seam::reader_for`:\n{scans:#?}"
+         `reader_seam::chain`:\n{scans:#?}"
     );
 }
 
@@ -6503,9 +6591,10 @@ fn the_reader_rule_counts_a_name_in_code_and_not_in_text_or_tests() {
     );
 }
 
-/// The first publisher's files: `publisher.rs`, `commit.rs` and the modules
-/// only those two use.
+/// The first publisher's files: `publisher.rs`, `commit.rs`, the chain's
+/// commit point and the modules only those use.
 const FIRST_PUBLISHER_FILES: &[&str] = &[
+    "omnigraph-catalog/chain_commit.rs",
     "omnigraph-catalog/commit.rs",
     "omnigraph-catalog/publisher.rs",
 ];
@@ -6808,6 +6897,40 @@ fn a_manifest_handle_hands_the_engine_no_dataset() {
          {dataset:?}; the engine takes a number and a branch and asks the catalog for the \
          rows:\n{}",
         leaks.join("\n")
+    );
+}
+
+#[test]
+fn every_commit_point_names_every_method_of_the_commit_point_trait() {
+    let src = engine_src_root();
+    let mut found = BTreeSet::new();
+    for (relative, file) in labeled_scan_files(&src, false) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        for implementation in impl_blocks(&ast.items) {
+            if implementation
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| syn_path_ends_with(path, &["CommitPoint"]))
+                && let Some(owner) = type_final_ident(&implementation.self_ty)
+            {
+                found.insert((relative.clone(), owner.to_string()));
+            }
+        }
+    }
+    let registered = COMMIT_POINT_IMPLS
+        .iter()
+        .map(|(file, owner)| (file.to_string(), owner.to_string()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        found, registered,
+        "every implementation of `CommitPoint` is registered in `COMMIT_POINT_IMPLS`"
+    );
+    every_method_named(
+        "omnigraph-catalog/publisher.rs",
+        "CommitPoint",
+        COMMIT_POINT_IMPLS,
     );
 }
 

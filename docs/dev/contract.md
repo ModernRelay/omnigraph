@@ -900,6 +900,10 @@ A cost claim also names the activity it is for in [the work](workload.md).
 A test names the statement it holds in a comment, `// contract: merge:2`. A
 statement gets its `✓` from such a test, never by hand.
 
+A model property names its statement the same way,
+`\* contract: E4`. A model checks a design at small bounds, not the code, so
+it earns no `✓` and closes no gap.
+
 ## Sources
 
 For the terms on this page.

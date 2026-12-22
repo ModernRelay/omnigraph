@@ -147,13 +147,23 @@ refused there; schema-and-seed datasets with zero steps are admitted.
 `--measure` refuses a selection with no DST environment.
 `GQT (dst)` runs the whole package. `GQT (dst-clippy)` checks all package targets with Clippy.
 `GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
-time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
-worker installs a second publisher on the publisher seam before it opens a
-graph: the forwarder, which hands each call to the `__manifest` publisher. A
-worker whose seed loaded rows and that counts no publication through it fails
-its case, so the job cannot pass with the variable unread. The worker also
-installs a forwarding reader on the reader seam and reports the catalog reads
-and freshness probes through it as a measurement. It selects the packages `GQT (dst)` selects.
+time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`, so every direct and DST
+worker tells its process the graph log before it opens a graph: every
+publication of a graph the case creates is one log entry under
+`__log/entries/` below the graph root, committed through the first writer's
+loop in place of a `__manifest` version, and every read of the catalog is the
+log reader's, selected at the reader seam by the same setting; the same worker
+installs a forwarding reader on that seam, through which every such read and
+freshness probe passes and is counted. A worker whose seed loaded rows and
+that appended no entry fails its case, so the job cannot pass with the
+variable unread (the read count is a measurement outside the replay comparison
+and evidence alone: a case served from the publisher's acknowledged image
+reads nothing through the seam, and the scans of a free-running block follow
+its interleaving). The log writes and reads through the engine's own store, so
+a case's request counts under this cell are the log's, and a case whose counts
+hold under one implementation alone names it with `# catalog:` and runs only
+in that implementation's cell. It selects the packages `GQT (dst)` selects;
+its wall time on the forwarder it replaced was 8 min 58 s.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`:
 every corpus case that declares the `omnigraph-server` target runs again
 through an in-process server, its in-process verdict must be green and its
@@ -443,6 +453,18 @@ hosted runner, which any change to this job's scheduling is sized from. The
 hang fails as a named test instead of holding the job to its 60-minute limit,
 and a test still running after one minute is reported as `SLOW` in the log.
 
+When the test step fails, the step after it runs
+`scripts/report-test-failures.py` over the same report and prints one GitHub
+error annotation per failed test of the nextest run: the binary and the test
+as the title, the failure message and the end of the captured output as the
+text. A failed test is then named on the run page and in the checks API
+(`GET /repos/{owner}/{repo}/check-runs/{job id}/annotations`) without the log
+being opened. GitHub keeps ten error annotations a step, so past ten failures
+the tenth lists the names of the rest. The `cargo test --doc` call of the same
+step is outside nextest's report, so a failed doctest is not among them. The
+step does not run when the job failed before the tests, and it prints one
+plain line when nextest ended without a report.
+
 The `main` run also seeds the dependency cache that pull requests restore.
 Every `Swatinem/rust-cache` step in `ci.yml`, `gq-logic-tests.yml`, and
 `dst.yml` saves only from `main` (`save-if`): a save from any other ref, a
@@ -476,6 +498,16 @@ default `cc` linker otherwise; linking is the uncached part of each test
 binary. The release and publish workflows keep their apt install of
 `protobuf-compiler`, since they build a source commit that may predate the
 action; they install no mold and link with the default `cc` linker ([local builds](local-builds.md#linker)).
+
+The action's last step registers `rustc-error-matcher.json`, a GitHub problem
+matcher. In every job that calls the action, a compiler or clippy error then
+becomes an error annotation on the job with its file, line and message, ten a
+step at most; a warning makes none. `scripts/check-rustc-error-matcher.py`
+holds the matcher's two patterns to the pinned toolchain's lines, plain and
+colored (the cargo jobs build under `CARGO_TERM_COLOR: always`), and to the
+lines that must stay silent, the CLI's own `error[code]:` rendering of a
+refused query among them. It runs in `Check Workflow Action Pins` beside the
+self-test of `scripts/report-test-failures.py`.
 
 `rust-cache` restores an archive keyed on the toolchain, build environment,
 manifests and `Cargo.lock`, with prefix fallback when dependencies change.
@@ -594,6 +626,17 @@ over its JUnit report, so an enrolled test that was renamed, filtered out or
 red fails the run, then runs the property tests at nightly breadth
 (`PROPTEST_CASES=48`); it is not a required context.
 
+`tla.yml` model-checks the protocol models under `verification/tla`
+([README](../../verification/tla/README.md)). A pull request or a push to
+`main` that touches a model, the workflow, [the contract](contract.md) the
+models cite or a source file a model's `MIRRORS` lists runs the quick
+configurations; the nightly run (cron 04:45
+UTC + manual dispatch) runs them and the `ci: skip` ones with everystate and
+TLC and compares the two (`check.sh --full --checker both`), then runs them
+and the `ci: manual` ones with TLC alone
+(`check.sh --full --manual --checker tlc`). TLC leaves out a configuration
+marked `tlc: skip`, which states why. It is not a required context.
+
 ## Local pre-push checks
 
 Run the applicable commands before pushing. They report as checks on the pull
@@ -640,9 +683,12 @@ python3 scripts/check-pr-title.py --self-test
 python3 scripts/check-pr-title.py --title "<the title you will give the pull request>"
 python3 scripts/check-ci-cells.py --self-test   # after deleting or renaming a test a workflow requires by name
 python3 scripts/check-workspace-test-owners.py --self-test   # after editing the `Test Workspace` owner list or .config/nextest.toml
+python3 scripts/report-test-failures.py --self-test   # after editing the failed-test annotations
+python3 scripts/check-rustc-error-matcher.py   # after editing .github/actions/build-deps/rustc-error-matcher.json
 python3 scripts/check-release-vocabulary-gates.py
 python3 scripts/check-container-binary-contract.py
 python3 scripts/check-azure-admission-boundary.py
+verification/tla/check.sh --list   # after a tla.yml, MIRRORS, model or contract edit: mirrored paths and contract citations (needs no checker)
 python3 scripts/check-dependency-sources.py   # no path copy, [patch] table, or source replacement
 cargo deny --locked check   # from the repository root, after Cargo.lock is current; allowlist in deny.toml
 typos                       # from the repository root; a subdirectory run scans only that subtree; exemptions in .typos.toml

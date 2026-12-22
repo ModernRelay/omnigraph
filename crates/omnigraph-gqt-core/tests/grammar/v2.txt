@@ -1,12 +1,12 @@
 gqt format 2
-header keys: issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, layout
+header keys: issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, layout, catalog
 sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, expect, bind, restart, apply, optimize, loop, foreach, endloop, seam, reference
 expect modes: ok, unordered, ordered, error:, affected:, outcome:, shape, plan, requests
 corpus timeout_ms: at most 10000
 rules:
   line_endings: a case file is UTF-8 with `\n` line endings
   header_shape: every line before the first section is a header `# <key>: <value>`
-  unknown_header_key: a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer
+  unknown_header_key: a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, catalog
   duplicate_header: a header key appears at most once
   missing_issue: every case carries `# issue: <N>` or `# issue: none` as a header
   missing_red_on: a case whose `# issue:` names a number carries `# red_on:` naming where the red showed
