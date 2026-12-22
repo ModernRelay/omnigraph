@@ -116,7 +116,7 @@ pub(crate) async fn claim_for_load(
 
 /// The storage an embedded command opens its graph with: the captured
 /// binding's own, or, under `--base`, read-through storage over `base`
-/// (the graph shallow clone RFC), built from the two root URIs; an S3 pair
+/// (the graph shallow clone ADR), built from the two root URIs; an S3 pair
 /// takes its clients from the standard `AWS_*` environment, as the engine's
 /// `open_clone` does. A root that holds a clone's `__clone/created` marker
 /// is a clone, and opening it without its base is refused by name.

@@ -1,4 +1,4 @@
-//! Plan acceptance (RFC 0047, "Validation across planning stages"). The one
+//! Plan acceptance (ADR 0047, "Validation across planning stages"). The one
 //! door from a planned query to an executable one: [`accept_query`] plans a
 //! read and validates the plan against what the checked declaration
 //! requires, and only a successful check constructs an [`AcceptedPlan`],

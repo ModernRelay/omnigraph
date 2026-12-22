@@ -54,7 +54,7 @@ PY
 canonical=()
 while IFS= read -r line; do
   canonical+=("$line")
-done < <(find docs -type f -name '*.md' ! -path 'docs/releases/*' ! -path 'docs/internal/*' ! -path 'docs/rfcs/*' | sort)
+done < <(find docs -type f -name '*.md' ! -path 'docs/releases/*' ! -path 'docs/internal/*' ! -path 'docs/rfcs/*' ! -path 'docs/adr/*' | sort)
 if [[ -d docs/releases ]]; then
   canonical+=("docs/releases/")
 fi
@@ -62,6 +62,10 @@ fi
 # every per-RFC file. The dir must be linked from an audience index.
 if [[ -d docs/rfcs ]]; then
   canonical+=("docs/rfcs/")
+fi
+# ADRs likewise: the directory stands for every record.
+if [[ -d docs/adr ]]; then
+  canonical+=("docs/adr/")
 fi
 
 linked=()

@@ -4,7 +4,7 @@ use pest::Parser;
 use pest::error::InputLocation;
 use pest_derive::Parser;
 
-use crate::catalog::schema_ir::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3};
+use crate::catalog::schema_ir::{SYSTEM_COLUMNS_META, system_field_hint};
 use crate::error::{
     CompilerError, ParseDiagnostic, Result, SourceSpan, decode_string_literal, render_span,
 };
@@ -20,78 +20,7 @@ pub fn parse_schema(input: &str) -> Result<SchemaFile> {
     parse_schema_diagnostic(input).map_err(|e| CompilerError::Parse(e.to_string()))
 }
 
-/// Parse source being admitted for a graph of the given system column vintage.
-/// Property name rules are keyed on the target graph's vintage (RFC 0040): a
-/// legacy graph keeps its historical rules, so a legally persisted name such as
-/// `_row_id` can still be restated when its schema evolves.
-pub fn parse_schema_for_vintage(
-    input: &str,
-    system_columns: crate::catalog::schema_ir::SystemColumns,
-) -> Result<SchemaFile> {
-    let name_rules = if system_columns == crate::catalog::schema_ir::SYSTEM_COLUMNS_V3 {
-        PropertyNameRules::CurrentVintage
-    } else {
-        PropertyNameRules::LegacyVintage
-    };
-    parse_schema_diagnostic_with_modes(input, ConstraintValidationMode::Admission, name_rules)
-        .map_err(|e| CompilerError::Parse(e.to_string()))
-}
-
-/// Parse source that is already bound to a persisted accepted schema contract.
-///
-/// This compatibility seam preserves historical body-level `@unique(Blob)`
-/// and integer range bounds that overflowed I64 and were stored as Float. New
-/// schema admission must always use [`parse_schema`], which rejects those shapes.
-/// Property-level Blob annotations remain rejected in both modes. Historical
-/// upper-only range endpoint interpretation is accepted only by the caller's
-/// complete source-shape comparison with the already accepted schema IR.
-#[doc(hidden)]
-pub fn parse_persisted_schema_contract(input: &str) -> Result<SchemaFile> {
-    parse_schema_diagnostic_with_mode(input, ConstraintValidationMode::PersistedContract)
-        .map_err(|e| CompilerError::Parse(e.to_string()))
-}
-
 pub fn parse_schema_diagnostic(input: &str) -> std::result::Result<SchemaFile, ParseDiagnostic> {
-    parse_schema_diagnostic_with_mode(input, ConstraintValidationMode::Admission)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConstraintValidationMode {
-    Admission,
-    PersistedContract,
-}
-
-/// Which vintage's property-name rules apply to this source (RFC 0040).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PropertyNameRules {
-    /// New graphs and current-vintage evolution: the whole leading-underscore
-    /// namespace is reserved.
-    CurrentVintage,
-    /// Legacy-vintage evolution: the exact Lance virtual names are rejected,
-    /// and the legacy system column spellings collide with the physical
-    /// columns those tables still carry.
-    LegacyVintage,
-    /// Persisted sources read back from existing graphs: only the exact Lance
-    /// virtual names, which were never admissible.
-    PersistedContract,
-}
-
-fn parse_schema_diagnostic_with_mode(
-    input: &str,
-    constraint_mode: ConstraintValidationMode,
-) -> std::result::Result<SchemaFile, ParseDiagnostic> {
-    let name_rules = match constraint_mode {
-        ConstraintValidationMode::Admission => PropertyNameRules::CurrentVintage,
-        ConstraintValidationMode::PersistedContract => PropertyNameRules::PersistedContract,
-    };
-    parse_schema_diagnostic_with_modes(input, constraint_mode, name_rules)
-}
-
-fn parse_schema_diagnostic_with_modes(
-    input: &str,
-    constraint_mode: ConstraintValidationMode,
-    name_rules: PropertyNameRules,
-) -> std::result::Result<SchemaFile, ParseDiagnostic> {
     let pairs = SchemaParser::parse(Rule::schema_file, input).map_err(pest_error_to_diagnostic)?;
 
     let mut declarations = Vec::new();
@@ -99,10 +28,8 @@ fn parse_schema_diagnostic_with_modes(
         if pair.as_rule() == Rule::schema_file {
             for inner in pair.into_inner() {
                 if let Rule::schema_decl = inner.as_rule() {
-                    declarations.push(
-                        parse_schema_decl(inner, constraint_mode)
-                            .map_err(compiler_error_to_diagnostic)?,
-                    );
+                    declarations
+                        .push(parse_schema_decl(inner).map_err(compiler_error_to_diagnostic)?);
                 }
             }
         }
@@ -126,93 +53,34 @@ fn parse_schema_diagnostic_with_modes(
     }
 
     let schema = SchemaFile { declarations };
-    validate_property_names(&schema, name_rules).map_err(compiler_error_to_diagnostic)?;
+    validate_property_names(&schema).map_err(compiler_error_to_diagnostic)?;
     validate_schema_annotations(&schema).map_err(compiler_error_to_diagnostic)?;
-    validate_constraints(&schema, constraint_mode).map_err(compiler_error_to_diagnostic)?;
+    validate_constraints(&schema).map_err(compiler_error_to_diagnostic)?;
     Ok(schema)
 }
 
-/// Source is graph-agnostic, so both spelling generations pass here; IR
-/// resolution rejects the one the target graph does not own. A declared
-/// property wins so its own validation (blob rules) still runs.
-fn is_implicit_edge_column_ref(
-    col: &str,
-    is_edge: bool,
-    prop_names: &HashMap<&str, &PropDecl>,
-) -> bool {
-    is_edge
-        && !prop_names.contains_key(col)
-        && (col == SYSTEM_COLUMNS_LEGACY.src
-            || col == SYSTEM_COLUMNS_LEGACY.dst
-            || col == META_SRC
-            || col == META_DST)
-}
-
-/// Meta-field spellings (RFC 0040): the role-named form a constraint list uses
-/// on every vintage, which no user property can collide with.
 const META_SRC: &str = SYSTEM_COLUMNS_META.src;
 const META_DST: &str = SYSTEM_COLUMNS_META.dst;
 
-/// Rejects property names reserved for system columns. New schema admission
-/// reserves the whole leading-underscore namespace (RFC 0040); legacy-vintage
-/// evolution keeps its historical per-name rules (see [`PropertyNameRules`]).
-fn validate_property_names(schema: &SchemaFile, rules: PropertyNameRules) -> Result<()> {
-    let reject_lance_names = |name: &str| -> Result<()> {
-        if super::is_reserved_storage_system_column(name) {
-            return Err(CompilerError::Parse(format!(
-                "property name '{name}' is reserved for a virtual storage system \
-                 column; a graph created with a pre-RC Lance binary must be exported \
-                 with that binary, renamed, and rebuilt"
-            )));
-        }
-        Ok(())
-    };
-    let check = |properties: &[PropDecl], is_edge: bool| -> Result<()> {
-        for prop in properties {
-            let name = prop.name.as_str();
-            match rules {
-                PropertyNameRules::CurrentVintage => {
-                    if super::is_reserved_system_column_name(name) {
-                        return Err(CompilerError::Parse(format!(
-                            "property name '{name}' is reserved for system columns \
-                             (names starting with '_')"
-                        )));
-                    }
-                }
-                PropertyNameRules::LegacyVintage => {
-                    reject_lance_names(name)?;
-                    let legacy = SYSTEM_COLUMNS_LEGACY;
-                    let collides = name == legacy.id
-                        || (is_edge && (name == legacy.src || name == legacy.dst));
-                    if collides {
-                        return Err(CompilerError::Parse(format!(
-                            "property name '{name}' collides with this graph's physical \
-                             column of the same name; only graphs created with the system-columns feature \
-                             admit this property"
-                        )));
-                    }
-                    let current = SYSTEM_COLUMNS_V3;
-                    let claims_upgrade_target = name == current.id
-                        || (is_edge && (name == current.src || name == current.dst));
-                    if claims_upgrade_target {
-                        return Err(CompilerError::Parse(format!(
-                            "property name '{name}' is reserved for the system column \
-                             upgrade (RFC 0040)"
-                        )));
-                    }
-                }
-                PropertyNameRules::PersistedContract => {
-                    reject_lance_names(name)?;
-                }
-            }
-        }
-        Ok(())
-    };
+fn is_implicit_edge_column_ref(col: &str, is_edge: bool) -> bool {
+    is_edge && (col == META_SRC || col == META_DST)
+}
+
+/// Reserve the leading-underscore namespace for system columns (ADR 0040).
+fn validate_property_names(schema: &SchemaFile) -> Result<()> {
     for decl in &schema.declarations {
-        match decl {
-            SchemaDecl::Interface(interface) => check(&interface.properties, false)?,
-            SchemaDecl::Node(node) => check(&node.properties, false)?,
-            SchemaDecl::Edge(edge) => check(&edge.properties, true)?,
+        let properties = match decl {
+            SchemaDecl::Interface(interface) => &interface.properties,
+            SchemaDecl::Node(node) => &node.properties,
+            SchemaDecl::Edge(edge) => &edge.properties,
+        };
+        for prop in properties {
+            if super::is_reserved_system_column_name(&prop.name) {
+                return Err(CompilerError::Parse(format!(
+                    "property name '{}' is reserved for system columns (names starting with '_')",
+                    prop.name
+                )));
+            }
         }
     }
     Ok(())
@@ -230,15 +98,12 @@ fn compiler_error_to_diagnostic(err: CompilerError) -> ParseDiagnostic {
     ParseDiagnostic::new(err.to_string(), None)
 }
 
-fn parse_schema_decl(
-    pair: pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
-) -> Result<SchemaDecl> {
+fn parse_schema_decl(pair: pest::iterators::Pair<Rule>) -> Result<SchemaDecl> {
     let inner = pair.into_inner().next().unwrap();
     match inner.as_rule() {
         Rule::interface_decl => Ok(SchemaDecl::Interface(parse_interface_decl(inner)?)),
-        Rule::node_decl => Ok(SchemaDecl::Node(parse_node_decl(inner, mode)?)),
-        Rule::edge_decl => Ok(SchemaDecl::Edge(parse_edge_decl(inner, mode)?)),
+        Rule::node_decl => Ok(SchemaDecl::Node(parse_node_decl(inner)?)),
+        Rule::edge_decl => Ok(SchemaDecl::Edge(parse_edge_decl(inner)?)),
         _ => Err(CompilerError::Parse(format!(
             "unexpected rule: {:?}",
             inner.as_rule()
@@ -260,10 +125,7 @@ fn parse_interface_decl(pair: pest::iterators::Pair<Rule>) -> Result<InterfaceDe
     Ok(InterfaceDecl { name, properties })
 }
 
-fn parse_node_decl(
-    pair: pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
-) -> Result<NodeDecl> {
+fn parse_node_decl(pair: pest::iterators::Pair<Rule>) -> Result<NodeDecl> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
 
@@ -288,7 +150,7 @@ fn parse_node_decl(
                 properties.push(parse_prop_decl(item)?);
             }
             Rule::body_constraint => {
-                constraints.push(parse_body_constraint(item, mode)?);
+                constraints.push(parse_body_constraint(item)?);
             }
             _ => {}
         }
@@ -322,10 +184,7 @@ fn parse_node_decl(
     })
 }
 
-fn parse_edge_decl(
-    pair: pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
-) -> Result<EdgeDecl> {
+fn parse_edge_decl(pair: pest::iterators::Pair<Rule>) -> Result<EdgeDecl> {
     let mut inner = pair.into_inner();
     let name = inner.next().unwrap().as_str().to_string();
     let from_type = inner.next().unwrap().as_str().to_string();
@@ -343,7 +202,7 @@ fn parse_edge_decl(
             }
             Rule::annotation => annotations.push(parse_annotation(item)?),
             Rule::prop_decl => properties.push(parse_prop_decl(item)?),
-            Rule::body_constraint => constraints.push(parse_body_constraint(item, mode)?),
+            Rule::body_constraint => constraints.push(parse_body_constraint(item)?),
             _ => {}
         }
     }
@@ -390,10 +249,7 @@ fn parse_cardinality(pair: pest::iterators::Pair<Rule>) -> Result<Cardinality> {
     Ok(Cardinality { min, max })
 }
 
-fn parse_body_constraint(
-    pair: pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
-) -> Result<Constraint> {
+fn parse_body_constraint(pair: pest::iterators::Pair<Rule>) -> Result<Constraint> {
     let mut inner = pair.into_inner();
     let name_pair = inner.next().unwrap();
     let constraint_name = name_pair.as_str();
@@ -441,7 +297,7 @@ fn parse_body_constraint(
             }
             let property = extract_ident_from_constraint_arg(args[0].clone())?;
             // The second arg should be a range_bound
-            let (min, max) = extract_range_bounds(&args[1], mode)?;
+            let (min, max) = extract_range_bounds(&args[1])?;
             Ok(Constraint::Range { property, min, max })
         }
         "check" => {
@@ -507,7 +363,6 @@ fn extract_string_from_constraint_arg(pair: &pest::iterators::Pair<Rule>) -> Res
 
 fn extract_range_bounds(
     pair: &pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
 ) -> Result<(Option<ConstraintBound>, Option<ConstraintBound>)> {
     // Find the range_bound node inside the constraint_arg
     let range_pair = if pair.as_rule() == Rule::range_bound {
@@ -535,7 +390,7 @@ fn extract_range_bounds(
             .into_inner()
             .next()
             .ok_or_else(|| CompilerError::Parse("missing value in range bound".to_string()))?;
-        let bound = parse_constraint_bound(&value, mode)?;
+        let bound = parse_constraint_bound(&value)?;
         match role {
             Rule::range_min => min = Some(bound),
             Rule::range_max => max = Some(bound),
@@ -545,25 +400,19 @@ fn extract_range_bounds(
     Ok((min, max))
 }
 
-fn parse_constraint_bound(
-    pair: &pest::iterators::Pair<Rule>,
-    mode: ConstraintValidationMode,
-) -> Result<ConstraintBound> {
+fn parse_constraint_bound(pair: &pest::iterators::Pair<Rule>) -> Result<ConstraintBound> {
     let text = pair.as_str();
     if pair.as_rule() == Rule::signed_integer {
-        match text.parse::<i64>() {
-            Ok(value) => return Ok(ConstraintBound::Integer(value)),
-            Err(_) if mode == ConstraintValidationMode::Admission => {
-                return Err(CompilerError::Parse(format!(
+        return text
+            .parse::<i64>()
+            .map(ConstraintBound::Integer)
+            .map_err(|_| {
+                CompilerError::Parse(format!(
                     "integer range bound {text} is outside I64 ({}..{})",
                     i64::MIN,
                     i64::MAX,
-                )));
-            }
-            // Accepted contracts may already contain an overflowed integer as
-            // a Float. Keep that value when checking their persisted source.
-            Err(_) => {}
-        }
+                ))
+            });
     }
     text.parse::<f64>()
         .map(ConstraintBound::Float)
@@ -862,7 +711,6 @@ fn validate_schema_annotations(schema: &SchemaFile) -> Result<()> {
                     &format!("node {}", node.name),
                 )?;
 
-                // Validate property-level annotations
                 for prop in &node.properties {
                     validate_property_annotations(prop, &node.name, &node.properties, false)?;
                 }
@@ -1089,27 +937,15 @@ fn validate_property_annotations(
 
 // ─── Constraint Validation ───────────────────────────────────────────────────
 
-fn validate_constraints(schema: &SchemaFile, mode: ConstraintValidationMode) -> Result<()> {
+fn validate_constraints(schema: &SchemaFile) -> Result<()> {
     for decl in &schema.declarations {
         match decl {
             SchemaDecl::Interface(_) => {}
             SchemaDecl::Node(node) => {
-                validate_type_constraints(
-                    &node.constraints,
-                    &node.properties,
-                    &node.name,
-                    false,
-                    mode,
-                )?;
+                validate_type_constraints(&node.constraints, &node.properties, &node.name, false)?;
             }
             SchemaDecl::Edge(edge) => {
-                validate_type_constraints(
-                    &edge.constraints,
-                    &edge.properties,
-                    &edge.name,
-                    true,
-                    mode,
-                )?;
+                validate_type_constraints(&edge.constraints, &edge.properties, &edge.name, true)?;
             }
         }
     }
@@ -1121,7 +957,6 @@ fn validate_type_constraints(
     properties: &[PropDecl],
     type_name: &str,
     is_edge: bool,
-    mode: ConstraintValidationMode,
 ) -> Result<()> {
     let prop_names: HashMap<&str, &PropDecl> =
         properties.iter().map(|p| (p.name.as_str(), p)).collect();
@@ -1143,21 +978,12 @@ fn validate_type_constraints(
                     "constraint on {type_name} cannot reference '@id'; the identity is already the row key"
                 )));
             }
-            if !prop_names.contains_key(member.as_str()) {
-                let meta = if member == SYSTEM_COLUMNS_V3.id {
-                    Some(SYSTEM_COLUMNS_META.id)
-                } else if is_edge && member == SYSTEM_COLUMNS_V3.src {
-                    Some(META_SRC)
-                } else if is_edge && member == SYSTEM_COLUMNS_V3.dst {
-                    Some(META_DST)
-                } else {
-                    None
-                };
-                if let Some(meta) = meta {
-                    return Err(CompilerError::Parse(format!(
-                        "constraint on {type_name} references storage column '{member}'; the system field is '{meta}'"
-                    )));
-                }
+            if !prop_names.contains_key(member.as_str())
+                && let Some(meta) = system_field_hint(member, is_edge)
+            {
+                return Err(CompilerError::Parse(format!(
+                    "constraint on {type_name} references storage column '{member}'; the system field is '{meta}'"
+                )));
             }
         }
         match constraint {
@@ -1180,13 +1006,8 @@ fn validate_type_constraints(
                     }
                 }
                 if is_edge {
-                    for (meta, bare) in [
-                        (META_SRC, SYSTEM_COLUMNS_LEGACY.src),
-                        (META_DST, SYSTEM_COLUMNS_LEGACY.dst),
-                    ] {
-                        if !cols.iter().any(|col| {
-                            col == meta || (col == bare && !prop_names.contains_key(col.as_str()))
-                        }) {
+                    for meta in [META_SRC, META_DST] {
+                        if !cols.iter().any(|col| col == meta) {
                             return Err(CompilerError::Parse(format!(
                                 "@key on edge {} must include both endpoints (missing '{}')",
                                 type_name, meta
@@ -1195,7 +1016,7 @@ fn validate_type_constraints(
                     }
                 }
                 for col in cols {
-                    if is_edge && is_implicit_edge_column_ref(col, is_edge, &prop_names) {
+                    if is_implicit_edge_column_ref(col, is_edge) {
                         continue;
                     }
                     let prop = prop_names.get(col.as_str()).ok_or_else(|| {
@@ -1232,7 +1053,7 @@ fn validate_type_constraints(
             }
             Constraint::Unique(cols) => {
                 for col in cols {
-                    if is_implicit_edge_column_ref(col, is_edge, &prop_names) {
+                    if is_implicit_edge_column_ref(col, is_edge) {
                         continue;
                     }
                     let prop = prop_names.get(col.as_str()).ok_or_else(|| {
@@ -1241,22 +1062,7 @@ fn validate_type_constraints(
                             type_name, col
                         ))
                     })?;
-                    // The write path enforces uniqueness on scalar values only.
-                    // Earlier releases admitted these members in the body form, so
-                    // a persisted contract keeps them and its graph still opens.
-                    if mode != ConstraintValidationMode::Admission {
-                        continue;
-                    }
-                    let refused = if prop.prop_type.list {
-                        Some("list")
-                    } else if matches!(prop.prop_type.scalar, ScalarType::Vector(_)) {
-                        Some("vector")
-                    } else if matches!(prop.prop_type.scalar, ScalarType::Blob) {
-                        Some("blob")
-                    } else {
-                        None
-                    };
-                    if let Some(kind) = refused {
+                    if let Some(kind) = super::unsupported_unique_type(&prop.prop_type) {
                         return Err(CompilerError::Parse(format!(
                             "@unique is not supported on {} property {}.{}",
                             kind, type_name, col
@@ -1266,7 +1072,7 @@ fn validate_type_constraints(
             }
             Constraint::Index(cols) => {
                 for col in cols {
-                    if is_implicit_edge_column_ref(col, is_edge, &prop_names) {
+                    if is_implicit_edge_column_ref(col, is_edge) {
                         continue;
                     }
                     let prop = prop_names.get(col.as_str()).ok_or_else(|| {
@@ -1331,102 +1137,6 @@ fn validate_type_constraints(
     }
 
     Ok(())
-}
-
-/// Respell the bare endpoint references a legacy graph's edge constraints may
-/// carry (`@unique(src, dst)`) as the meta-fields every vintage accepts
-/// (`@unique(@src, @dst)`), byte-for-byte otherwise. A node's `src`/`dst` are
-/// user properties and stay; `@src` already spelled stays; bare `id` was never
-/// admissible in a constraint, so no `id` arm exists (RFC 0040 upgrade).
-pub fn respell_legacy_system_field_references(input: &str) -> Result<String> {
-    let pairs = SchemaParser::parse(Rule::schema_file, input)
-        .map_err(|error| CompilerError::Parse(pest_error_to_diagnostic(error).to_string()))?;
-    let mut insert_at = Vec::new();
-    for file in pairs {
-        for decl in file.into_inner() {
-            if decl.as_rule() != Rule::schema_decl {
-                continue;
-            }
-            for typed in decl.into_inner() {
-                let is_edge = match typed.as_rule() {
-                    Rule::node_decl => false,
-                    Rule::edge_decl => true,
-                    _ => continue,
-                };
-                for item in typed.into_inner() {
-                    if item.as_rule() != Rule::body_constraint {
-                        continue;
-                    }
-                    for part in item.into_inner() {
-                        if part.as_rule() != Rule::constraint_args {
-                            continue;
-                        }
-                        for arg in part.into_inner() {
-                            let Some(inner) = arg.into_inner().next() else {
-                                continue;
-                            };
-                            if inner.as_rule() != Rule::ident {
-                                continue;
-                            }
-                            let name = inner.as_str();
-                            let legacy = SYSTEM_COLUMNS_LEGACY;
-                            if is_edge && (name == legacy.src || name == legacy.dst) {
-                                insert_at.push(inner.as_span().start());
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    insert_at.sort_unstable();
-    let mut output = String::with_capacity(input.len() + insert_at.len());
-    let mut cursor = 0;
-    for offset in insert_at {
-        output.push_str(&input[cursor..offset]);
-        output.push('@');
-        cursor = offset;
-    }
-    output.push_str(&input[cursor..]);
-    Ok(output)
-}
-
-#[cfg(test)]
-mod respell_tests {
-    use super::respell_legacy_system_field_references;
-
-    #[test]
-    fn respells_edge_endpoints_only() {
-        let source = "node Person {\n    src: String\n    name: String\n    @unique(src)\n    @key(name)\n}\nedge Knows: Person -> Person {\n    // endpoints\n    @unique(src, dst)\n    @index(@src)\n    weight: I32\n}\n";
-        let respelled = respell_legacy_system_field_references(source).unwrap();
-        assert_eq!(
-            respelled,
-            "node Person {\n    src: String\n    name: String\n    @unique(src)\n    @key(name)\n}\nedge Knows: Person -> Person {\n    // endpoints\n    @unique(@src, @dst)\n    @index(@src)\n    weight: I32\n}\n"
-        );
-        assert_eq!(
-            respell_legacy_system_field_references(&respelled).unwrap(),
-            respelled,
-            "respelling is idempotent"
-        );
-        super::parse_schema_for_vintage(&respelled, crate::catalog::schema_ir::SYSTEM_COLUMNS_V3)
-            .expect("the respelled source is admissible on the current vintage");
-        super::parse_schema_for_vintage(source, crate::catalog::schema_ir::SYSTEM_COLUMNS_LEGACY)
-            .expect("the legacy source is admissible on the legacy vintage");
-    }
-
-    #[test]
-    fn leaves_sources_without_system_references_untouched() {
-        let source = "node Person {\n    name: String @key\n}\nedge Knows: Person -> Person\n";
-        assert_eq!(
-            respell_legacy_system_field_references(source).unwrap(),
-            source
-        );
-    }
-
-    #[test]
-    fn refuses_unparseable_source() {
-        assert!(respell_legacy_system_field_references("node {").is_err());
-    }
 }
 
 #[cfg(test)]

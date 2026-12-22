@@ -6,7 +6,7 @@
 - Inspect and copy state (snapshot, export)
 - Branches · commits · changes · graphs
 - Blob values (get, stat, put, clear)
-- Schema · offline storage upgrade · lint · embed · init
+- Schema · lint · embed · init
 - Load (bulk JSONL)
 - Query / mutate
 - Maintenance (optimize, index status, build and rebuild, cleanup)
@@ -40,16 +40,15 @@ prints the exact flags of the installed binary.
 | `blob` | `get` `stat` `put` `clear` | Read, inspect, replace or clear one Blob cell |
 | `commit` | `list` `show` `changes` `publish` `drop` | Read history; publish or drop an unpublished commit |
 | `changes` | `poll` `baseline` | Follow a branch's change feed |
-| `schema` | `show` `plan` `apply` `upgrade-system-columns` | Read, plan or apply a schema; respell legacy system columns |
+| `schema` | `show` `plan` `apply` | Read, plan or apply a schema |
 | `graphs` | `list` | List the graphs a multi-graph server serves |
 | `init` | — | Create a graph from a `.pg` schema |
-| `upgrade` | — | Convert a standalone graph's storage offline |
 | `optimize` | — | Compact data and reconcile declared indexes on `main` |
 | `index` | `status` `build` `rebuild` | Report each declared index's state (a read, also served); build a branch's missing or lagging indexes; replace its full-text indexes |
 | `cleanup` | — | Delete table versions no retained graph commit pins (destructive) |
 | `lint` | — | Validate `.gq` source against a schema or a graph |
 | `queries` | `validate` `list` | Check a cluster's stored queries; list a cluster's or a served graph's |
-| `cluster` | `validate` `plan` `apply` `status` `observe` `force-unlock` `upgrade-ledger` `create` `list` `members list` `pull` `push` `delete` `undo-delete` `token` `operation` `history` `cancel` | Deploy and inspect a cluster; the target kind selects the backend |
+| `cluster` | `validate` `plan` `apply` `status` `observe` `force-unlock` `create` `list` `members list` `pull` `push` `delete` `undo-delete` `token` `operation` `history` `cancel` | Deploy and inspect a cluster; the target kind selects the backend |
 | `organization` | `list` `members list` `members set` `members offboard` `invitations list` `invitations send` `invitations resend` `invitations revoke` `m2m-applications list` `m2m-applications create` `m2m-applications secret rotate` `m2m-applications delete` | List the organizations you belong to; manage the selected organization's members, invitations and M2M applications; requires a profile; `org` is an alias |
 | `policy` | `validate` `test` `explain` | Validate or evaluate a cluster's applied policy |
 | `embed` | — | Generate, clean or refresh seed embeddings |
@@ -57,11 +56,12 @@ prints the exact flags of the installed binary.
 | `logout` | — | Clear the selected platform session and report revocation |
 | `target` | `list` `inspect` `add` `refresh` `remove` | Manage resource bindings |
 | `credentials` | `set` `status` `remove` `export` | Explicit owner/profile custody and pipe-only access export |
-| `config` | `validate` `rename-profile` `rename-target` `recover-rename` `recover-operations` | Validate/edit operator bindings or preserve legacy operation evidence |
+| `config` | `validate` `rename-profile` `rename-target` `recover-rename` | Validate or edit operator bindings |
 | `access` | — | Say who you are at a target and which actions its policy grants, graph-wide and on a branch |
 | `mcp` | — | Relay an agent's stdio MCP to an existing server or managed target's `/mcp`, bound to one graph; read-only tools unless `--write` |
 | `studio` | — | Open Omnigraph Studio on a graph of a server or managed target through an `omnigraph-studio://graph` link, and print the link |
 | `skill` | `export` `show` | Export or print this skill as built into the CLI |
+| `formats` | — | List internal formats offline. `--json` returns `formats` rows with `format`, `purpose` and exact `reads` and `writes` arrays. Use `snapshot --json` for a graph’s own stamp. |
 | `version` | — | Print the CLI version, the HTTP contract it speaks and the storage formats it writes and serves; `--json` prints them as one object |
 
 ## Version-Matched Skill
@@ -147,7 +147,9 @@ omnigraph branch delete <branch-name> --target $REPO
 
 All support `--json`. `--from` and `--into` default to `main`. `branch create
 --from-commit <commit-id>` starts the branch at a published commit instead.
-`--delete-branch` removes the source only after a successful merge publication.
+`--delete-branch` removes the source only after a successful merge publication,
+and only if the source took no write since the merge read it. Otherwise the
+merge stands and the branch stays: merge again to take the write.
 `branch merge --dry-run` reports the outcome or conflicts and writes nothing;
 `--as-commit` leaves the merge unpublished until `commit publish`. Neither
 combines with `--delete-branch`.
@@ -212,26 +214,7 @@ Both commands require a direct target; server and managed targets refuse. Cluste
 graphs evolve through `cluster apply`. See `references/schema.md` for the full
 workflow.
 
-### Offline storage upgrade
-
-```bash
-omnigraph upgrade --target "$REPO" --check --json
-omnigraph upgrade --target "$REPO" --json
-omnigraph schema upgrade-system-columns --target "$REPO" --check --json
-```
-
-`omnigraph upgrade` converts a standalone v8, v9 or v13 graph in place to the storage format this binary writes, the first
-number `omnigraph version` reports, keeping branches, commit ids and commit
-history. A graph at an older format this binary serves is only stamped to it,
-with one metadata-only commit per live branch. `--to-format` accepts only the
-written format. `schema upgrade-system-columns` is a separate step on a graph
-this binary serves: it respells the legacy
-`id`/`src`/`dst` system columns and requires only `main` and no user property
-starting with `_`. Both are standalone, offline operations: stop every process
-using the graph and keep a verified whole-root backup; cluster-managed roots
-refuse. Read
-[converting a graph](migrations.md#convert-a-v8-v9-or-v13-graph) before
-executing.
+For incompatible graph storage, follow the [rebuild guide](migrations.md).
 
 ## Lint
 
@@ -324,9 +307,8 @@ valid-empty, and non-empty Blob values remain distinct. Existing full-text
 indexes are preserved and any uncovered tail is scanned; use the explicit
 rebuild command when full-text coverage or analyzer compatibility must change.
 `optimize` also persists the derived traversal adjacency used to speed up
-traversal startup; it does not collect unused forks (that is `cleanup`). It
-works on `main`; use `index build` for another branch. Writes running beside
-it are not refused by its publication: a write it overtook commits over the
+traversal startup. It works on `main`. Use `index build` for another branch.
+A concurrent write overtaken by optimization commits over the
 compaction, or prepares again once, holding writes off, when it changes a row
 the run moved. None returns `read_set_conflict` for it. Writes to `main` wait
 while it holds main's writer gates: `--max-gate-hold 30s` starts no table after
@@ -382,8 +364,7 @@ which builds missing declared indexes). The same state is reported by a load rec
 --json`, `POST /load`, `POST /load/ndjson`, a `load csv` statement's change output) as
 `indexes_not_current` (or `index_check_error` when the check itself failed), by `GET /readyz` as
 counts by state in `index_counts` (no names; a background probe at most about a minute old; alert
-on every count but `unsupported`), and by `upgrade --check` in its `indexes` section, one entry
-per branch.
+on every count but `unsupported`).
 
 ### `index rebuild` — explicit analyzer upgrade
 
@@ -424,9 +405,13 @@ merge bases and natively tagged snapshots are always retained. `--keep` alone
 reads only the commits it keeps and the merge bases, so an unreadable commit it
 drops does not stop it; `--older-than` reads every other commit's time and
 stops on one it cannot read. Without `--confirm`, cleanup only echoes the
-policy and exits 0; it lists no candidates. Cleanup also reclaims table forks
-and deleted branches' refs once nothing needs them. Branch
-deletion and `optimize` leave this reclamation to `cleanup`. On a cluster
+policy and exits 0 without listing candidates. Stop readers in other processes before cleanup.
+Embedded cleanup protects active reads on the same root in its process.
+An interrupted sweep can leave files until a later run finds them more than
+seven days old. Cleanup reclaims retired graph
+branches' refs and trees once nothing needs them. It preserves independent
+native table branches and the files they borrow. Branch deletion and
+`optimize` leave this reclamation to `cleanup`. On a cluster
 graph the applied policy judges the `--as` actor: `reclaim` for `cleanup`,
 `maintain` for `optimize` and `index`.
 On a graph with a claimed `main`, confirmed cleanup checks that this handle
@@ -434,7 +419,7 @@ still owns the claim before inventory and before the sweep, even when nothing ca
 For direct cleanup on a stopped cluster, pass `--confirm --claim` together and
 use an actor with both `branch_claim` and `reclaim`. If the claim succeeded and
 cleanup was denied, retry with both permissions and `--claim`. Keep writers
-stopped until cleanup finishes. On a fresh v20 graph, rerunning the same
+stopped until cleanup finishes. Rerunning the same
 cleanup after taking the writer claim finishes the pending release or resumes
 its sweep. A fork or merge that returns `snapshot_released` needs a retained
 snapshot.
@@ -443,16 +428,17 @@ snapshot.
 
 ```bash
 omnigraph queries validate --target .              # type-check every applied registry
+omnigraph queries list --target . --json           # identify each query by graph_id and name
 omnigraph queries list --target . --graph knowledge # list names and typed params
 omnigraph queries list --target prod --graph knowledge --json # a server's catalog
 ```
 
-`validate` operates on applied cluster state, not a graph URI, and checks every
-registry against its applied schema. `list` reads a direct cluster root, where
-`--graph` may select one graph, or one served graph, which a server or
-managed target selects with `--graph` or its `default_graph`; there `--json` prints the body of
-`GET /graphs/{graph_id}/queries`.
-Distinct from `lint`, which validates authoring source. See
+`validate` checks each registry against its applied schema. At a direct cluster
+root, `list` includes the graph ID with every query. Both commands accept
+`--graph` to select one applied graph and reject unknown IDs. On a server or
+managed target, `list` uses `--graph` or the target's `default_graph` and
+`--json` prints the body of `GET /graphs/{graph_id}/queries`.
+Use `lint` to validate authoring source. See
 [`stored-queries.md`](stored-queries.md).
 
 ## Operator Config & Credentials
@@ -503,9 +489,7 @@ configuration, which signing in again does not fix; `credential_invalid` means
 a session saved on this machine fails a check, which `logout` then `login`
 replaces.
 Managed target add uses `--profile NAME` or `defaults.profile`.
-`config recover-operations --source DIR --profile NAME [--json]`
-preserves matching legacy folder evidence; it neither converts config nor submits
-operations. See the [upgrade reference](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#upgrade-from-the-old-format).
+Reconcile old journals with the originating CLI before [switching homes](migrations.md#operator-configuration-rewrite).
 
 Rename commands preserve custody and update references/defaults:
 
@@ -572,7 +556,7 @@ identities use different targets. There is no `--auth` selector or last-used ide
 `--config DIR` supplies deployment source and never routes a command.
 
 Direct graph/root targets use local files, except an inline `s3://` cluster root
-for stopped-writer `cluster plan/apply/status/force-unlock/upgrade-ledger` and
+for stopped-writer `cluster plan/apply/status/force-unlock` and
 `optimize`/`index build`/`index rebuild`/`cleanup --graph`, an inline `s3://`
 graph for the direct reads and `init`/`schema apply`/`load`, both with region
 and endpoint captured from the environment

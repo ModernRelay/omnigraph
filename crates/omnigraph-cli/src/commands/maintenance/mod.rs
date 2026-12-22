@@ -14,7 +14,7 @@ pub(crate) mod args;
 mod served;
 pub(crate) use args::{
     CleanupArgs, IndexBuildArgs, IndexCommand, IndexRebuildArgs, IndexRebuildKind, IndexStatusArgs,
-    OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
+    OptimizeArgs,
 };
 
 /// Only the existing global arguments consumed by this command family.
@@ -25,15 +25,6 @@ pub(crate) struct MaintenanceScope<'a> {
     pub graph: Option<&'a str>,
     pub actor: Option<&'a str>,
     pub yes: bool,
-}
-
-pub(crate) async fn run_upgrade(
-    args: UpgradeArgs,
-    scope: MaintenanceScope<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<Completion> {
-    crate::upgrade::run(scope.target, args, stdout, stderr).await
 }
 
 pub(crate) async fn run_optimize(
@@ -158,86 +149,41 @@ pub(crate) async fn run_index(
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<Completion> {
-    match command {
+    let (branch, json, rebuild) = match command {
         IndexCommand::Status(args) => {
-            // Boxed: the status read keeps its client and report off the stack
-            // of the command dispatcher's future.
+            // Keep the status read's client and report off the dispatcher's stack.
             Box::pin(run_index_status(args, scope, stdout, stderr)).await?;
+            return Ok(Completion::success());
         }
-        IndexCommand::Build(IndexBuildArgs { branch, json }) => {
-            let uri = crate::scope::direct_graph_uri(scope.target, scope.graph).await?;
-            let binding = crate::scope::capture_storage_binding(scope.target)?.for_uri(&uri)?;
-            let actor = resolve_actor(scope.operator, scope.actor, stderr)?;
-            let db = crate::admission::open_writable(
-                &binding,
-                async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
-                None,
-                stderr,
-            )
-            .await?;
-            crate::admission::claim_for_write(&db, &branch, actor.as_deref()).await?;
-            let result = db.ensure_indices_on_as(&branch, actor.as_deref()).await?;
-            write_index_build(binding.uri(), &result, json, stdout)?;
+        IndexCommand::Build(IndexBuildArgs { branch, json }) => (branch, json, None),
+        IndexCommand::Rebuild(IndexRebuildArgs { kind, branch, json }) => {
+            (branch, json, Some(kind))
         }
-        IndexCommand::Rebuild(IndexRebuildArgs { kind, branch, json }) => match kind {
-            IndexRebuildKind::FullText => {
-                run_full_text_rebuild_on(&branch, json, scope, stdout, stderr).await?;
-            }
-        },
-    }
-    Ok(Completion::success())
-}
-
-/// The retired spelling of `index rebuild --kind full-text`, kept hidden for
-/// one release so existing runbooks keep working.
-pub(crate) async fn run_full_text_rebuild(
-    args: RebuildFullTextIndexesArgs,
-    scope: MaintenanceScope<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<Completion> {
-    let RebuildFullTextIndexesArgs { branch, json } = args;
-    writeln!(
-        stderr,
-        "warning: `rebuild-full-text-indexes` is deprecated and will be removed; use `omnigraph index rebuild --kind full-text`"
-    )?;
-    run_full_text_rebuild_on(&branch, json, scope, stdout, stderr).await?;
-    Ok(Completion::success())
-}
-
-async fn run_full_text_rebuild_on(
-    branch: &str,
-    json: bool,
-    scope: MaintenanceScope<'_>,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<()> {
+    };
     let uri = crate::scope::direct_graph_uri(scope.target, scope.graph).await?;
     let binding = crate::scope::capture_storage_binding(scope.target)?.for_uri(&uri)?;
     let actor = resolve_actor(scope.operator, scope.actor, stderr)?;
-    rebuild_full_text_indexes(&binding, branch, actor.as_deref(), json, stdout, stderr).await
-}
-
-/// Execute against the resolved target; the engine retains publication and actor authority.
-pub(crate) async fn rebuild_full_text_indexes(
-    binding: &omnigraph::storage::CapturedStorageBinding,
-    branch: &str,
-    actor: Option<&str>,
-    json: bool,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> Result<()> {
-    let uri = binding.uri();
     let db = crate::admission::open_writable(
-        binding,
-        async { Ok(omnigraph::storage::storage_for_binding(binding)?) },
+        &binding,
+        async { Ok(omnigraph::storage::storage_for_binding(&binding)?) },
         None,
         stderr,
     )
     .await?;
-    crate::admission::claim_for_write(&db, branch, actor).await?;
-    let result = db.rebuild_full_text_indices_on_as(branch, actor).await?;
-    write_full_text_rebuild(uri, &result, json, stdout, stderr)
+    crate::admission::claim_for_write(&db, &branch, actor.as_deref()).await?;
+    match rebuild {
+        None => {
+            let result = db.ensure_indices_on_as(&branch, actor.as_deref()).await?;
+            write_index_build(binding.uri(), &result, json, stdout)?;
+        }
+        Some(IndexRebuildKind::FullText) => {
+            let result = db
+                .rebuild_full_text_indices_on_as(&branch, actor.as_deref())
+                .await?;
+            write_full_text_rebuild(binding.uri(), &result, json, stdout, stderr)?;
+        }
+    }
+    Ok(Completion::success())
 }
 
 pub(crate) async fn run_cleanup(

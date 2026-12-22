@@ -44,10 +44,7 @@ use super::DatasetUpdate;
 use super::commit;
 use super::history;
 use super::metadata::parse_namespace_version_request;
-use super::migrations::{
-    guard_stamp, is_served_stamp, read_stamp, require_branch_rows, require_control_facts,
-    require_unpublished_commits,
-};
+use super::migrations::guard_stamp;
 use super::state::{
     BranchRecords, CommitBuffer, GraphLineageRow, HeldRecord, ManifestRows, ManifestState,
     ReplacedRow, ReplacedTable, TablePin, TableRow, TableState, WriterEpochRow, exact_head,
@@ -69,7 +66,7 @@ use crate::seams::{contention, decide_seam, fail};
 const PUBLISHER_RETRY_BUDGET: u32 = 5;
 
 /// The graph-lineage commit to record atomically with a manifest publish
-/// (RFC-013 Phase 7). One logical intent per publish: its nonce is minted once
+/// (RFC-013). One logical intent per publish: its nonce is minted once
 /// by the caller. The physical commit ID is allocated against each CAS attempt's
 /// captured head and returned by publication. [`PublishPrecondition::Any`] publishes re-resolve the parent
 /// per attempt. An exact-head publish instead rejects a retry once that authority
@@ -345,7 +342,7 @@ pub trait ManifestBatchPublisher: Send + Sync {
     async fn rekey_image(&self, _dataset: &Dataset) {}
 
     /// The publisher of main on `root_uri` a branch-bound coordinator writes
-    /// its control facts through (RFC "Branch existence in the catalog"
+    /// its control facts through (ADR "Branch existence in the catalog"
     /// §Readers), holding the writer epochs this publisher's process holds.
     fn main_publisher(
         &self,
@@ -495,7 +492,7 @@ impl PublishedRows {
             .saturating_add(location.e_tag.as_ref().map_or(0, String::capacity))
             .saturating_add(std::mem::size_of::<Self>());
         if bytes > PUBLISHED_ROWS_CACHE_BYTES
-            || !read_stamp(dataset).is_some_and(is_served_stamp)
+            || guard_stamp(dataset).is_err()
             || manifest
                 .schema
                 .fields_pre_order()
@@ -623,7 +620,7 @@ decide_seam! {
     /// publisher acknowledges it: the graph is already published and visible,
     /// only the caller's acknowledgement is at risk (the lost-ack window). A
     /// failure here models a dropped acknowledgement of a durable commit; the
-    /// publisher's ambiguity read-back must recognize it as success (RFC 0067).
+    /// publisher's ambiguity read-back must recognize it as success (ADR 0067).
     pub static PUBLISH_POST_MERGE_PRE_ACK = ("publish.post_merge_pre_ack", AnyWrite, [Fail]);
 }
 
@@ -756,7 +753,7 @@ impl GraphNamespacePublisher {
 
     /// Hold `batch`, the hot fragment's rows read from `dataset`, as the
     /// acknowledged image, so the next load of this image serves from it: one
-    /// hot-fragment read per foreign version (RFC "Branch existence in the catalog" §Readers).
+    /// hot-fragment read per foreign version (ADR "Branch existence in the catalog" §Readers).
     async fn remember(&self, dataset: &Dataset, batch: RecordBatch) {
         let cached = PublishedRows::new(dataset, batch).await;
         if cached.is_some() {
@@ -767,7 +764,7 @@ impl GraphNamespacePublisher {
         }
     }
 
-    /// RFC "Branch existence in the catalog" §Readers: an ordinary publication
+    /// ADR "Branch existence in the catalog" §Readers: an ordinary publication
     /// on a chain whose loaded head carries a tombstone is refused
     /// `branch_deleted`; a tombstone intent settles on it instead.
     fn refuse_tombstoned_chain(&self, branch_rows: &crate::BranchRows) -> Result<()> {
@@ -780,8 +777,8 @@ impl GraphNamespacePublisher {
     }
 
     /// A publish's writer epoch check on the bound branch with no
-    /// publication: `writer_fenced` when another process claimed it (RFC
-    /// "Branch existence in the catalog" §Delete step 1).
+    /// publication: `writer_fenced` when another process claimed it (ADR
+    /// "Branch existence in the catalog" §Delete).
     async fn refuse_if_fenced_inner(&self) -> Result<()> {
         let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
@@ -1321,9 +1318,8 @@ impl GraphNamespacePublisher {
     }
 
     /// Check authority against this attempt's own scan (graph head) and the
-    /// branch's lifetime (its row on `main` at or above the branch-row stamp,
-    /// its ref below it), so a CAS loser cannot re-parent on its next attempt.
-    async fn check_publish_precondition(
+    /// branch's lifetime on main so a CAS loser cannot re-parent on its next attempt.
+    fn check_publish_precondition(
         &self,
         dataset: &Dataset,
         main: Option<&Dataset>,
@@ -1378,7 +1374,7 @@ impl GraphNamespacePublisher {
             ))
         })?;
         let observed_identifier = match (dataset.manifest().branch.as_deref(), main) {
-            (Some(native), Some(main)) if crate::layout::has_branch_rows(main) => {
+            (Some(native), Some(main)) => {
                 crate::BranchRows::decode(main.manifest()).and_then(|rows| {
                     rows.branch(native)
                         .map(|row| row.identifier.clone())
@@ -1387,11 +1383,9 @@ impl GraphNamespacePublisher {
                         })
                 })
             }
-            (Some(native), _) => {
-                crate::branch_control::get_live_manifest_branch_contents(dataset, native)
-                    .await
-                    .map(|contents| contents.identifier)
-            }
+            (Some(_), None) => Err(OmniError::manifest_internal(
+                "named publisher has no main manifest",
+            )),
             (None, _) => Ok(lance::dataset::refs::BranchIdentifier::main()),
         };
         let actual_branch_identifier = match observed_identifier {
@@ -1466,7 +1460,7 @@ impl GraphNamespacePublisher {
         fail(&PUBLISH_PRE_MERGE).map_err(PublishAttemptFailure::BeforeAck)?;
         let (new_dataset, batch) = commit.await.map_err(PublishAttemptFailure::BeforeAck)?;
         // The commit is durable and the graph is published; a failure here
-        // models the acknowledgement being lost after that (RFC 0067), so
+        // models the acknowledgement being lost after that (ADR 0067), so
         // the publish loop's ambiguity arm reads the manifest back rather
         // than reporting failure.
         fail(&PUBLISH_POST_MERGE_PRE_ACK).map_err(PublishAttemptFailure::AfterAck)?;
@@ -1541,7 +1535,7 @@ pub fn map_lance_publish_error(err: LanceError) -> OmniError {
 /// commit is durable is genuinely unknown. Distinct from an opaque storage
 /// error so a caller does not blindly retry a possibly-durable write; kind
 /// Internal, so the server surfaces it as a server-side unknown rather than a
-/// definitive conflict (RFC 0067).
+/// definitive conflict (ADR 0067).
 fn publish_outcome_in_doubt(
     original: &OmniError,
     graph_commit_id: &str,
@@ -1916,14 +1910,9 @@ impl GraphNamespacePublisher {
             main,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&branch_rows)?;
-        let stamp = read_stamp(&dataset).ok_or_else(|| {
-            OmniError::manifest_internal("the loaded `__manifest` carries no stamp")
-        })?;
-        require_unpublished_commits(stamp)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition)?;
         let tables: TableRows = tables
             .into_iter()
             .map(|table| (table.registration.identity, table))
@@ -2090,8 +2079,7 @@ impl GraphNamespacePublisher {
                 EpochAssertion::Publish,
                 before_load,
             )?;
-            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)
-                .await?;
+            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)?;
 
             held.claim_order = loaded_claim;
 
@@ -2292,7 +2280,7 @@ impl GraphNamespacePublisher {
                     });
                 }
                 Err(failure) => {
-                    // Ambiguity resolution (RFC 0067). Before the store
+                    // Ambiguity resolution (ADR 0067). Before the store
                     // acknowledged the version, the error says what the
                     // manifest request established: a typed conflict and
                     // `Unpublished` evidence are definite, and an opaque
@@ -2473,12 +2461,6 @@ impl GraphNamespacePublisher {
             mut rows,
             main,
         } = self.load_publish_state().await?;
-        let stamp = guard_stamp(&dataset)?;
-        if self.admission.is_some() {
-            super::migrations::require_admission_claim(stamp)?;
-        } else {
-            require_control_facts(stamp)?;
-        }
         let native = dataset.manifest().branch.clone();
         let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
         let read = *claim.read.get_or_insert(current);
@@ -2488,8 +2470,7 @@ impl GraphNamespacePublisher {
             EpochAssertion::Claim { read },
             before_load,
         )?;
-        self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)?;
         let version = dataset.version().version;
         if verdict == EpochVerdict::AlreadyHeld {
             let known_state = rows.state(version, native.as_deref())?;
@@ -2680,7 +2661,7 @@ impl GraphNamespacePublisher {
     }
 }
 
-/// What a branch-row publication carries across its attempts (RFC "Branch
+/// What a branch-row publication carries across its attempts (ADR "Branch
 /// existence in the catalog" §The publication): the identity of its control
 /// fact, the entries it writes, built from the loaded version on every attempt
 /// so a create's row forks from the version it lands beside and its name
@@ -2694,6 +2675,9 @@ pub struct RowIntent {
     properties: Option<Arc<HashMap<String, String>>>,
     /// The native chain a tombstone ends, the lifetime its delete resolved.
     chain: Option<String>,
+    /// The head commit the chain must still have, for a delete that must drop no
+    /// later commit.
+    head: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2705,7 +2689,7 @@ enum RowKind {
 }
 
 /// What one attempt of a branch row's publication loaded from main, for the
-/// create's checks and its row (RFC "Branch existence in the catalog" §Create).
+/// create's checks and its row (ADR "Branch existence in the catalog" §Create).
 pub struct RowAttempt<'a> {
     /// The cleanup decision at the exact loaded main version.
     pub release: &'a crate::cleanup_release::CleanupRelease,
@@ -2745,6 +2729,7 @@ impl RowIntent {
             attempt_id,
             kind: RowKind::CleanupRelease,
             chain: None,
+            head: None,
             properties: Some(Arc::new(
                 [(crate::cleanup_release::BODY_KEY.to_owned(), body)].into(),
             )),
@@ -2794,6 +2779,7 @@ impl RowIntent {
                 Ok(vec![row_of(attempt)?.entry()])
             })),
             chain: None,
+            head: None,
         }
     }
 
@@ -2806,18 +2792,21 @@ impl RowIntent {
             properties: None,
             entries: RowEntries::Fixed(vec![retired_entry(native)]),
             chain: None,
+            head: None,
         }
     }
 
     /// The tombstone that ends the chain of `native`, the lifetime its delete
-    /// resolved: an attempt that loads another chain under the name is refused.
-    pub fn tombstone(native: &str, row: &TombstoneRow) -> Self {
+    /// resolved: an attempt that loads another chain under the name is refused, and
+    /// so is one that loads another head than `head`, when the delete names one.
+    pub fn tombstone(native: &str, head: Option<&str>, row: &TombstoneRow) -> Self {
         Self {
             attempt_id: row.attempt_id.clone(),
             kind: RowKind::Tombstone,
             properties: None,
             entries: RowEntries::Fixed(vec![row.entry()]),
             chain: Some(native.to_string()),
+            head: head.map(str::to_string),
         }
     }
 
@@ -2832,6 +2821,18 @@ impl RowIntent {
             ))
             .before_effect()),
             _ => Ok(()),
+        }
+    }
+
+    /// Refuse an attempt whose loaded head is not the one this intent requires.
+    fn refuse_moved_head(&self, loaded: &str) -> Result<()> {
+        match self.chain.as_deref() {
+            Some(chain) => crate::refuse_moved_head(
+                crate::branch_names::logical_branch_name(chain),
+                self.head.as_deref(),
+                Some(loaded),
+            ),
+            None => Ok(()),
         }
     }
 
@@ -2941,14 +2942,9 @@ impl GraphNamespacePublisher {
         self.holder_key()?;
         let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
         let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
-        let stamp = guard_stamp(&dataset)?;
-        if intent.kind == RowKind::CleanupRelease {
-            crate::cleanup_release::CleanupRelease::require_stamp(stamp)?;
-        } else if intent.chain.is_none() {
-            require_branch_rows(stamp)?;
-        }
         let native = dataset.manifest().branch.clone();
         intent.refuse_replaced_lifetime(native.as_deref())?;
+        intent.refuse_moved_head(&rows.head.graph_commit_id)?;
         self.assert_writer_epoch(
             rows.writer_epoch.as_ref(),
             native.as_deref(),
@@ -3150,7 +3146,6 @@ impl GraphNamespacePublisher {
         authority: &GraphHeadExpectation,
         base: &UnattachedWriteBase,
     ) -> Result<StagedUnattached> {
-        use super::migrations::require_unattached_branches;
         use super::unattached::{UNATTACHED_PROPERTY_VERSION, UnattachedCommitProperty};
         use lance::dataset::refs::Ref;
 
@@ -3160,14 +3155,9 @@ impl GraphNamespacePublisher {
             main,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&live.branch_rows)?;
-        let stamp = read_stamp(&dataset).ok_or_else(|| {
-            OmniError::manifest_internal("the loaded `__manifest` carries no stamp")
-        })?;
-        require_unattached_branches(stamp)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &live.head, &precondition)
-            .await?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &live.head, &precondition)?;
         let branch = intent.branch.as_deref().filter(|branch| *branch != "main");
         if branch != self.branch.as_deref() {
             return Err(OmniError::manifest_internal(format!(

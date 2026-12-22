@@ -1,5 +1,5 @@
 # issue: none
-# notes: Two seams on one mutation: contention while loading publish state is retried, and the lost acknowledgement after publication is recognized by the publisher's read-back, so the mutation succeeds with its detached pin (RFC 0067).
+# notes: Two seams on one mutation: contention while loading publish state is retried, and the lost acknowledgement after publication is recognized by the publisher's read-back, so the mutation succeeds with its detached pin (ADR 0067).
 # notes: The reopen reads the row through the pin's staged version; the next write on the table stages on that pin and both rows read back.
 
 --- runner

@@ -8,7 +8,6 @@ mod cli_data;
 mod cli_mcp;
 mod cli_queries;
 mod cli_schema_config;
-mod crossversion_upgrade;
 mod gqt_served_smoke;
 mod parity_matrix;
 #[path = "../support/mod.rs"]

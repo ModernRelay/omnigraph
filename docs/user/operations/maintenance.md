@@ -5,8 +5,7 @@ Omnigraph provides four maintenance commands that work on storage directly:
 - `optimize` compacts data and reconciles declared indexes on `main`.
 - `index build` brings one branch's declared indexes up to its rows.
 - `index rebuild --kind full-text` replaces full-text indexes on one branch.
-- `cleanup` permanently removes unretained table versions and unused table
-  forks left by branches created before storage format v11.
+- `cleanup` permanently removes unretained table versions and retired branches.
 
 Only `optimize` also runs through the HTTP server: a cluster server runs it as
 a [recorded operation](recorded-operations.md), and
@@ -49,8 +48,7 @@ vector index whose coverage lags behind appended rows, and builds missing
 declared indexes that are ready to build. It works on `main`. `index build`
 does only the index part, on any branch including `main`; compaction, the
 dropped-value rewrite and the traversal artifact stay with optimize. Optimize
-does not delete old versions or collect unused table forks. Use `cleanup` for
-storage reclamation.
+keeps old versions. Use `cleanup` for storage reclamation.
 
 Dropping a property removes it from the schema without rewriting its table (see
 [schema changes](../schema/index.md#schema-changes)), so its values stay in the
@@ -159,9 +157,7 @@ omnigraph index rebuild --kind full-text --target ./cluster-root \
   --graph knowledge --branch review --json
 ```
 
-`--kind` is required. The deprecated spelling `rebuild-full-text-indexes` still
-works for one release. Under a policy, the rebuild needs `maintain` on the
-selected branch.
+`--kind` is required. Under a policy, the rebuild needs `maintain` on the selected branch.
 
 The command fully replaces text-search indexes from current entities using the
 engine's default English analyzer, including already indexed entities. It builds
@@ -212,9 +208,7 @@ commit recorded can no longer be published against: its valid incarnation is abs
 after the staged manifests were listed, or the captured head moved past its
 publication without naming it. Missing or malformed ownership is kept.
 Cleanup validates its complete branch and tag capture after all table
-inventories; an overlapping change refuses the plan before deletion. Cleanup also removes table forks
-left by branches created before storage format v11 once nothing references
-them and the graph branch incarnation in their name is gone. Branch deletion
+inventories; an overlapping change refuses the plan before deletion. Branch deletion
 and later writes leave reclamation to this command. Without `--confirm`, the
 CLI echoes the policy and exits before opening the graph or enumerating candidates.
 
@@ -231,7 +225,7 @@ omnigraph cleanup --target ./cluster-root --graph knowledge --keep 10 --confirm 
 
 Cleanup checks the current claim before inventory and again before deletion. A displaced writer receives `writer_fenced` even on an empty sweep. If the claim succeeds and `reclaim` is denied, the claim persists. With `--json`, the refusal reports `effects: partial` and exits 2. Retry with both permissions and `--claim`. Keep other writers stopped until cleanup finishes because a later takeover can overlap deletes already in flight.
 
-On freshly initialized v20 graphs, cleanup records which snapshots it releases on `main`. After a crash, the successor can rerun cleanup with its claim. It inventories merge pins again after preparation and resumes deletion after completion. A fork or merge that needs a released snapshot returns `snapshot_released` (HTTP 410). Choose a retained snapshot.
+Cleanup records which snapshots it releases on `main`. After a crash, the successor can rerun cleanup with its claim. It inventories merge pins again after preparation and resumes deletion after completion. A fork or merge that needs a released snapshot returns `snapshot_released` (HTTP 410). Choose a retained snapshot.
 
 Each native manifest tag inventory (names and stored tag bytes), cleanup proposal, and completed decision has a separate 1 MiB limit. A preparation references its previous completed decision by version. Exceeding a limit stops cleanup before it authorizes deletion.
 
@@ -240,7 +234,7 @@ Supply at least one retention option.
 | Option | Meaning |
 |---|---|
 | `--keep N` | Retain the newest `N` graph commits of every live branch, and every table version they pin |
-| `--older-than DURATION` | Also retain every graph commit newer than the cutoff, on every live branch; and collect a pre-v11 table fork only once every data and branch-reference object of the fork is older than the cutoff |
+| `--older-than DURATION` | Also retain every graph commit newer than the cutoff, on every live branch |
 
 A graph commit survives when either option retains it. Cleanup always keeps every live head. A named branch also keeps its
 oldest commit, the copy of the parent's commit it was created from, while
@@ -254,38 +248,47 @@ tagged table snapshot retains that version, including a detached version or a
 version on main.
 `--keep` counts graph commits on that branch, never Lance versions of a dataset: `--keep 10` keeps the
 last ten graph commits of each live branch readable, with every table version one of them pins, whatever
-their age. A pre-v11 fork that no registration references is collected once the graph branch incarnation
-in its name is gone: immediately with `--keep` alone, and with `--older-than` only after every object of
-the fork is older than the cutoff. Native tags, readable graph snapshots and required native ancestors
-also protect forks. Choose a policy that matches your rollback and audit needs. Planning lists each live
+their age. Choose a policy that matches your rollback and audit needs. Planning lists each live
 branch's graph commits. `--keep` alone reads only the commits it retains and the merge bases, so an
 unreadable commit it drops no longer stops it; `--older-than` also reads the time of every commit not
 otherwise retained, up to 64 at once on object storage, and stops on one it cannot read.
 
-Before cleanup:
+Embedded cleanup protects reads already running in the same process, including
+reads through other handles on the same graph. A snapshot, dataset, scanner,
+batch stream or managed Blob reader can keep old data on disk. Drop the last
+copy and run cleanup again to reclaim it. A new read can wait for a sweep
+to finish. A change-feed page holds off cleanup for that page only.
+A reader's hold does not extend the lifetime of a proposal, make a dropped
+snapshot available by name again or allow a new fork from released history.
 
-1. stop long-lived Blob readers and readers of snapshots the policy removes;
-2. verify important branches and snapshots;
-3. make or verify a backup/export;
-4. review the retention policy against the snapshots and branches you still
-   need;
-5. review the exact retention command and confirmation target.
+Before cleanup
 
-An incomplete trace reports the cause in the table’s result row. On v20 it stops the whole sweep before deletion. Earlier formats skip the affected table. Fix the cause and rerun cleanup. Cleanup deletes a table version's unused
-files before the version itself. If a run stops between the two steps, the
-next run finds that version again, counts the files already gone as removed,
-and deletes the version. The run derives each branch's history
+1. Stop readers in other processes on this graph, including direct CLI reads.
+2. Verify important branches and snapshots.
+3. Make or verify a backup or export.
+4. Review the retention policy against the snapshots and branches you still need.
+5. Review the exact retention command and confirmation target.
+
+An incomplete trace stops the whole sweep before deletion. The affected
+table reports the cause. Other tables name a blocking table and its error.
+Fix the cause and rerun cleanup.
+
+For each table location, cleanup removes all selected version manifests
+before it deletes any of their files. If it stops between those steps,
+a read of a removed version reports that the version was reclaimed.
+Run cleanup again to finish. Unreferenced files left behind by the
+interruption become eligible for removal once the store reports they
+are more than seven days old.
+
+The run derives each branch's history
 and pins from one captured version, then validates that the live inventory,
 versions, incarnations and tags still match after all table inventories.
 A changed observation refuses the whole plan before deletion; rerun with the
 same policy. This includes a branch deleted after cleanup listed it: cleanup
 returns a retryable conflict, and a new run captures the current branches.
-Below storage format v18, retirement archives exact branch identity and
-ancestry inside its native tree, then removes the active ref; from v18 the
-branch stays a retired catalog entry. Cleanup removes unneeded retired trees
-and their archives (then, from v18, the entry), preserving trees needed by
-live descendants, merge bases or tags; from v18 a tag does not block deletion.
-On v20, cleanup leaves directories without a registered incarnation name in place because they may contain a live branch. Creation does not scan retired histories.
+A deleted branch stays a retired catalog entry. Cleanup removes the entry
+and tree when no live descendant, merge base, tag or active read needs the tree. A tag
+can keep the snapshot available after branch deletion. Cleanup leaves directories without a registered incarnation name in place because they may contain a live branch. Creation does not scan retired histories.
 
 Ordinary graph writes and branch merges may overlap cleanup. A merge protects
 its accepted source, target and base snapshots with durable native tags;
@@ -295,10 +298,14 @@ witness proves it can no longer publish. An unchanged or unresolvable target
 keeps them. Graph-branch creation/deletion and cleanup retain the existing
 single-writer-process control boundary.
 
-Legacy native snapshots can borrow another location's files. Cleanup retains
+Native snapshots can borrow another location's files. Cleanup retains
 those physical origins, including overlay and index files. An incomplete origin
-trace prevents physical-file deletion across the run. Unregistered native trees
-can retain extra origin files until a later cleanup after those trees vanish.
+trace prevents physical-file deletion across the run. Cleanup leaves native Lance branches on individual
+tables intact, even after their last tag expires or a graph branch with the
+same name is deleted. These trees can retain extra files until their owner
+removes them and cleanup runs again. A local path alias can lead to any
+table through a symlink. While a native branch uses such a base, cleanup
+can remove old version manifests but keeps payload files across the graph.
 
 Ordinary writes retain unpublished staging, because the branch head its commit recorded is still the
 branch's head. A write that publishes during the run either landed before
@@ -320,8 +327,7 @@ commit names, and dead staging), `unpublished_manifests` and
 `foreign_versions` (Lance versions above the table's last linear version, which
 the run never deletes) and `error`. A row skipped because a trace failed
 explains the failure and reports zero removals. `old_versions_removed` stays for one
-release beside `manifests_removed` and carries the same number. Nothing defers
-a table; from v18 a run that reclaims deleted branches adds a catalog row:
+release beside `manifests_removed` and carries the same number. A run that reclaims deleted branches adds a catalog row:
 `manifest_trees_removed` (retired trees removed), `branch_entries_removed`
 (retired entries removed), `branch_entries_deferred` (entries a concurrent
 catalog write left for the next run) and `ref_files_unlinked` (native refs removed after their

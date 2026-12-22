@@ -22,6 +22,10 @@ pub(crate) fn run_skill(command: SkillCommand, stdout: &mut dyn Write) -> Result
     }
 }
 
+pub(crate) fn run_formats(json: bool, stdout: &mut dyn Write) -> Result<()> {
+    output::write_formats(json, stdout)
+}
+
 pub(crate) fn run_version(json: bool, stdout: &mut dyn Write) -> Result<()> {
     output::write_version(json, stdout)
 }

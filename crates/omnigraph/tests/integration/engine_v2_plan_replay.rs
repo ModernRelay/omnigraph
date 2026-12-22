@@ -779,9 +779,9 @@ async fn a_hash_join_traversal_replays_with_its_switches() {
     );
 }
 
-/// Replay must correct assumed coverage even when the old plan chose indexed scans.
+/// A two-hop plan must carry the pinned facts used to choose its traversal.
 #[tokio::test]
-async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
+async fn two_hop_plan_refuses_missing_or_assumed_coverage_before_execution() {
     let dir = tempfile::tempdir().unwrap();
     let db = docs(&dir).await;
     let query = r#"query two_hops() {
@@ -800,16 +800,9 @@ async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
     let result = rows_of(&run.result);
     assert_eq!(result, vec![serde_json::json!({"b.slug":"d01"})]);
     let envelope = run.replay_envelope(query, "two_hops");
-    let mut plan = run.plan;
-    for id in plan.plan.post_order() {
-        if let Some(PhysicalNode::Expand { mode, policy, .. }) = plan.plan.node_mut(id) {
-            *mode = omnigraph_planner::ExpandMode::IndexedScan;
-            let omnigraph_planner::ExpandPolicy::Costed { inputs } = policy else {
-                panic!("automatic traversal must be costed")
-            };
-            inputs.coverage = omnigraph_planner::IndexCoverage::Indexed;
-        }
-    }
+    let replay = db.replay_bound_plan("main", &envelope).await.unwrap();
+    assert_eq!(rows_of(&replay.result), result);
+    let plan = run.plan;
     for legacy in [None, Some("legacy_assumed")] {
         let mut encoded = serde_json::to_value(&plan).unwrap();
         let mut changed = 0;
@@ -825,15 +818,15 @@ async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
             }
         });
         assert_eq!(changed, 1);
-        let replay = db
+        let error = db
             .replay_bound_plan("main", &with_plan(&envelope, encoded))
             .await
-            .unwrap();
-        assert_eq!(rows_of(&replay.result), result);
+            .err()
+            .expect("retired coverage must not run");
+        let message = error.to_string();
         assert!(
-            sides(&report_rows(&replay.report))
-                .iter()
-                .any(|side| side == "csr")
+            message.contains(legacy.unwrap_or("coverage_provenance")),
+            "{message}"
         );
     }
 }

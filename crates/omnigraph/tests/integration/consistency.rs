@@ -17,14 +17,11 @@ use omnigraph_compiler::query::ast::Literal;
 
 use crate::helpers::*;
 
-// ─── Snapshot data-level isolation ──────────────────────────────────────────
-
 #[tokio::test]
 async fn snapshot_returns_stale_data_after_write() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
-    // Snapshot BEFORE mutation
     let snap_before = snapshot_main(&db).await.unwrap();
 
     // Insert a new person
@@ -37,7 +34,6 @@ async fn snapshot_returns_stale_data_after_write() {
     .await
     .unwrap();
 
-    // Snapshot AFTER mutation
     let snap_after = snapshot_main(&db).await.unwrap();
 
     // Old snapshot should still see 4 persons
@@ -1084,14 +1080,12 @@ async fn load_replace_replaces_existing_and_inserts_new() {
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
-    // Load Alice(30) and Bob(25) via Overwrite
     let initial = r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}
 {"type": "Person", "data": {"name": "Bob", "age": 25}}"#;
     db.load_jsonl(initial, LoadMode::Overwrite).await.unwrap();
 
     assert_eq!(count_rows(&db, "node:Person").await, 2);
 
-    // Replace: Alice updated to age=31, Charlie is new
     let replace_data = r#"{"type": "Person", "data": {"name": "Alice", "age": 31}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
     db.load_jsonl(replace_data, LoadMode::Replace)
@@ -1316,7 +1310,7 @@ node Thing {
     }
 }
 
-/// Regression for MR-983: a node-level composite `@unique(a, b)` must be
+/// A node-level composite `@unique(a, b)` must be
 /// enforced as a true composite key, not degraded into independent
 /// single-field checks. Pre-fix, `unique_property_names_for_node` flattened
 /// every constraint group into one property list, so `@unique(source,
@@ -1338,7 +1332,7 @@ node ExternalID {
     let db = helpers::session(Omnigraph::init(uri, schema).await.unwrap());
 
     // Same `source`, different `external_id` → unique on the composite key.
-    // This is the exact repro from MR-983 and must be accepted.
+    // This must be accepted.
     let composite_ok = r#"{"type":"ExternalID","data":{"slug":"a","source":"whatsapp","external_id":"+E.164"}}
 {"type":"ExternalID","data":{"slug":"b","source":"whatsapp","external_id":"pn:12345"}}
 "#;
@@ -1510,8 +1504,6 @@ query company($name: String) {
     assert_eq!(result.num_rows(), 1);
 }
 
-// ─── Multi-writer refresh ───────────────────────────────────────────────────
-
 #[tokio::test]
 async fn explicit_target_query_sees_other_writer_commits_without_refresh() {
     let dir = tempfile::tempdir().unwrap();
@@ -1600,15 +1592,12 @@ async fn explicit_target_query_rebuilds_graph_index_after_external_edge_write() 
     assert!(values.contains(&"Diana"));
 }
 
-// ─── Null handling ──────────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn null_values_in_filter_and_projection() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = helpers::session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
-    // Load data: Alice has age, Bob has null age, Charlie has age
     let data = r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}
 {"type": "Person", "data": {"name": "Bob"}}
 {"type": "Person", "data": {"name": "Charlie", "age": 35}}"#;
@@ -1667,8 +1656,6 @@ query all_persons() {
     }
 }
 
-// ─── Graph index after node+edge insert ─────────────────────────────────────
-
 #[tokio::test]
 async fn traversal_works_after_node_then_edge_insert() {
     let dir = tempfile::tempdir().unwrap();
@@ -1722,8 +1709,6 @@ async fn traversal_works_after_node_then_edge_insert() {
         .unwrap();
     assert_eq!(names.value(0), "Alice");
 }
-
-// ─── Edge property insert ───────────────────────────────────────────────────
 
 #[tokio::test]
 async fn insert_edge_with_property() {
@@ -1816,8 +1801,6 @@ async fn delete_nonexistent_returns_zero_affected() {
     assert_eq!(count_rows(&db, "node:Person").await, 4);
 }
 
-// ─── Large batch load ───────────────────────────────────────────────────────
-
 #[tokio::test]
 async fn large_batch_load_and_query() {
     let dir = tempfile::tempdir().unwrap();
@@ -1844,7 +1827,6 @@ node Item {
 
     assert_eq!(count_rows(&db, "node:Item").await, 500);
 
-    // Query with filter — value > 490
     let queries = r#"
 query high_value() {
     match {
@@ -1870,8 +1852,6 @@ query high_value() {
     assert_eq!(values.value(0), 491);
     assert_eq!(values.value(8), 499);
 }
-
-// ─── Long-lived strict handle refreshes before preparation ───────────────
 
 #[tokio::test]
 async fn long_lived_handle_prepares_strict_mutation_from_current_head() {

@@ -1,4 +1,4 @@
-//! Managed control routing (RFC 0052) and offline data credentials (RFC 0053).
+//! Managed control routing (ADR 0052) and offline data credentials (ADR 0053).
 //! One resolved target supplies all managed authority for an invocation.
 
 use crate::cli::{Cli, ClusterCommand, ClusterMembersCommand, ClusterRunArgs, Command};
@@ -6,7 +6,6 @@ use reqwest::{Client, Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
-use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
 use url::Url;
@@ -20,14 +19,6 @@ mod lifecycle;
 mod members;
 mod organization;
 pub(crate) use auth::{OrganizationChoice, ProfileRegistration, VerifiedIdentity};
-
-pub(crate) fn import_custody(
-    source: &Path,
-    home: &Path,
-    binding: &Binding,
-) -> color_eyre::Result<()> {
-    lifecycle::pending::import(source, home, binding)
-}
 
 /// Managed transports must not render an endpoint's reflected credential.
 pub(crate) fn scrub_response_error(text: String, secret: &str) -> String {

@@ -332,6 +332,17 @@ fn assert_worker_second_publisher(dst: bool) {
                     evidence[0]["publications"].as_u64().unwrap() >= 2,
                     "the seed and the insert each publish: {evidence:?}"
                 );
+                let reads = attempt["outcome"]["Ok"]["measurements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["kind"] == "second_publisher_reads")
+                    .map(|row| row["reads"].as_u64().unwrap())
+                    .expect("the read count rides the measurements");
+                assert!(
+                    reads >= 1,
+                    "the open after the restart reads the catalog through the forwarding reader"
+                );
             } else {
                 assert!(
                     attempt["input"].get("second_publisher").is_none(),

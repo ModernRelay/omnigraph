@@ -207,6 +207,8 @@ mod tests {
                 vec!["organization", "--json", "members", "list"],
                 Some(MachineErrors::Json),
             ),
+            (vec!["formats"], None),
+            (vec!["formats", "--json"], Some(MachineErrors::Json)),
             (vec!["version"], None),
         ] {
             let parsed = parse_from(std::iter::once("omnigraph").chain(args)).unwrap();
