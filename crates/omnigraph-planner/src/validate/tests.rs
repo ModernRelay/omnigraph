@@ -402,6 +402,31 @@ fn stored_writer_specimens() {
 }
 
 #[test]
+fn scalar_input_survives_bound_plan_replay() {
+    let query = "query q($enabled: Bool) { match { $enabled } return { 42 as $n } }";
+    let fixture = Fixture::new(query, &[("enabled", Literal::Bool(true))]);
+    let plan = fixture.plan();
+    assert_eq!(
+        node_ids(&plan, |node| matches!(node, PhysicalNode::Unit {})).len(),
+        1
+    );
+    let accepted = fixture.accept(plan).unwrap().bind(ValueTable {
+        params: Arc::new(fixture.params.clone()),
+        ..ValueTable::default()
+    });
+    let envelope = ReplayEnvelope::new(
+        query,
+        "q",
+        accepted.bound().clone(),
+        accepted.evidence(),
+        catalog_digest(&fixture.catalog),
+    );
+    let decoded = decode_replay(&envelope.to_bytes(), ValidationLimits::DEFAULT).unwrap();
+    let replayed = accept_replay(decoded, &fixture.input()).unwrap();
+    assert_eq!(replayed.bound(), accepted.bound());
+}
+
+#[test]
 fn the_planned_plans_are_accepted() {
     let fixture = filtered();
     let accepted = fixture

@@ -354,6 +354,7 @@ pub enum NodeMirror {
         right: NodeId,
         bindings: Vec<String>,
     },
+    Unit {},
     OuterReference {
         outer_var: String,
     },
@@ -637,6 +638,7 @@ impl From<&PhysicalNode> for NodeMirror {
                 right: *right,
                 bindings: bindings.clone(),
             },
+            PhysicalNode::Unit {} => Self::Unit {},
             PhysicalNode::OuterReference { outer_var } => Self::OuterReference {
                 outer_var: outer_var.clone(),
             },
@@ -937,6 +939,7 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 right,
                 bindings,
             },
+            NodeMirror::Unit {} => Self::Unit {},
             NodeMirror::OuterReference { outer_var } => Self::OuterReference { outer_var },
             NodeMirror::Fuse {
                 arms,

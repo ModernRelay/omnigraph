@@ -223,6 +223,10 @@ impl Lower for Trace {
         }
     }
 
+    fn unit(&mut self, id: NodeId) -> Result<String, PlanError> {
+        self.call("unit", id, &[])
+    }
+
     fn outer_reference(&mut self, id: NodeId, _: &str) -> Result<String, PlanError> {
         self.call("outer_reference", id, &[])
     }

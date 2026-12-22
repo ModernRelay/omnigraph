@@ -60,6 +60,10 @@ element list; each value is any expression, typed and refused as the test's. For
 refusals and fixes, see [Traversal and match patterns](traversal.md). `from`
 draws a ranking's rows in, and `let` names a relation; see [Search](../search/index.md).
 
+A scalar-only `match` starts with one empty row. For a Boolean parameter,
+`match { $enabled }` keeps that row when true. When false, a read returns
+no matching rows and an insert in that group does nothing.
+
 ### Boolean expressions and nulls
 
 A test combines its operands with `and`, `or`, `not` and parentheses. `or` binds

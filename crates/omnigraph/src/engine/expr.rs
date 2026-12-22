@@ -63,6 +63,7 @@ impl ProjectionContext {
                 | PhysicalNode::OptionalJoin { .. }
                 | PhysicalNode::Correlate { .. }
                 | PhysicalNode::Union { .. }
+                | PhysicalNode::Unit {}
                 | PhysicalNode::OuterReference { .. }
                 | PhysicalNode::Fuse { .. }
                 | PhysicalNode::Projection { .. }

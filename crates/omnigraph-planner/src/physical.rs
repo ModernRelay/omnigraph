@@ -1104,6 +1104,10 @@ physical_nodes! {
         required: match input { Some(input) => vec![*input], None => vec![*inner] },
         cut: None,
         order: None;
+    /// One row with no columns.
+    Unit {} => "Unit" []
+        shape: PipelineShape::Streaming, sides: vec![],
+        required: vec![], cut: None, order: None;
     /// The enclosing rows, the leaf of a correlated `AntiJoin`,
     /// `OptionalJoin` or `Correlate` inner tree.
     OuterReference {
@@ -1733,6 +1737,7 @@ impl PhysicalPlan {
                     value["outer_var"] = json!(outer_var);
                     value
                 }
+                PhysicalNode::Unit {} => json!({"node": node.name()}),
                 PhysicalNode::OuterReference { outer_var } => json!({
                     "node": node.name(),
                     "outer_var": outer_var,
@@ -2326,6 +2331,7 @@ fn node_can_fail(node: &PhysicalNode) -> bool {
         | PhysicalNode::Expand { .. }
         | PhysicalNode::Union { .. }
         | PhysicalNode::OptionalJoin { .. }
+        | PhysicalNode::Unit {}
         | PhysicalNode::OuterReference { .. }
         | PhysicalNode::CsvSource { .. }
         | PhysicalNode::Validate { .. }

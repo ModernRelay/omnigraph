@@ -171,6 +171,7 @@ fn require_push_node(node: &PhysicalNode) -> Result<()> {
         | PhysicalNode::OptionalJoin { .. }
         | PhysicalNode::Correlate { .. }
         | PhysicalNode::Union { .. }
+        | PhysicalNode::Unit {}
         | PhysicalNode::OuterReference { .. }
         | PhysicalNode::Fuse { .. }
         | PhysicalNode::Projection { .. }

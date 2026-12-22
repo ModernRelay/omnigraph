@@ -777,6 +777,7 @@ pub(super) fn validate_plan_values(
                 | PhysicalNode::TargetCut { .. }
                 | PhysicalNode::Page { .. }
                 | PhysicalNode::Expand { .. }
+                | PhysicalNode::Unit {}
                 | PhysicalNode::OuterReference { .. }
                 | PhysicalNode::CsvSource { .. }
                 | PhysicalNode::DeltaSource { .. }

@@ -974,9 +974,9 @@ impl<'a> Estimator<'a> {
                     None => (bound, scan),
                 }
             }
-            LogicalNode::MetadataCount { .. } | LogicalNode::FragmentWrite { .. } => {
-                (1, EstimateRule::Constant { rows: 1 })
-            }
+            LogicalNode::Unit
+            | LogicalNode::MetadataCount { .. }
+            | LogicalNode::FragmentWrite { .. } => (1, EstimateRule::Constant { rows: 1 }),
             LogicalNode::Expand {
                 input,
                 edges,

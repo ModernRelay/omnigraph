@@ -77,6 +77,10 @@ The compiler typechecks parameter values against declared types.
 
 ### Match → Return → Order → Limit
 
+A scalar-only `match` starts with one empty row. For a Boolean parameter,
+`match { $enabled }` keeps that row when true. When false, a read returns
+no matching rows and an insert in that group does nothing.
+
 `match { … }` holds the elements: bindings
 `$x: Type`, triples `$a edge $b`, `optional { … }` (every row
 of the elements before it, with its matches or once with the names it
