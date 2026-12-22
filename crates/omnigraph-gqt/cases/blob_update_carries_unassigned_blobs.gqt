@@ -78,14 +78,15 @@ query assign_both($slug: String, $first: Blob?, $second: Blob?) {
 --- expect affected: nodes=1 edges=0
 
 --- mutate
-query insert_c($first: Blob?) {
-    replace Doc { slug: "c", first: $first, title: "gamma", rank: 3 }
+query insert_then_assign_second($first: Blob?, $second: Blob?) {
+    insert Doc { slug: "c", first: $first, title: "gamma", rank: 3 }
+    upsert Doc { slug: "c", second: $second }
 }
 
 --- params
-{"first": "base64:EBES"}
+{"first": "base64:EBES", "second": "base64:ExQV"}
 
---- expect affected: nodes=1 edges=0
+--- expect affected: nodes=2 edges=0
 
 --- mutate
 query retitle_then_assign_second($second: Blob?) {

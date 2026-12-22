@@ -250,20 +250,19 @@ expand $r Holds $i: mode indexed_scan ran indexed_scan
 
 
 --- mutate
-query change_covered_row_a() {
-    match { $x: Item, $x.slug = "a" }
-    update $x set { code: 10, day: date("2024-10-10"), word: "outside" }
+query change_covered_rows($outside: I32, $inside: I32) {
+    match { $x: Item, $x.slug in ["a", "b"] }
+    update $x set {
+        code: if($x.slug = "a", $outside, $inside),
+        day: if($x.slug = "a", date("2024-10-10"), date("2024-07-07")),
+        word: if($x.slug = "a", "outside", "theta")
+    }
 }
 
---- expect affected: nodes=1 edges=0
+--- params
+{"outside": 10, "inside": 7}
 
---- mutate
-query change_covered_row_b() {
-    match { $x: Item, $x.slug = "b" }
-    update $x set { code: 7, day: date("2024-07-07"), word: "theta" }
-}
-
---- expect affected: nodes=1 edges=0
+--- expect affected: nodes=2 edges=0
 
 --- query
 query updated_integer() {

@@ -2,6 +2,9 @@
 # notes: An assignment value and an inline binding match are constants, evaluated once per invocation
 # notes: after parameter binding under the three-valued rules: `$age > 30` gives opposite results with 20 and 40; with `$flag` null, `true or $flag` is true and `false and $flag` is false.
 
+# notes: Without a table the input is one empty row. A false guard must
+# notes: suppress even a conflicting insert before the key check.
+
 --- runner
 timeout_ms: 10000
 environments:
@@ -151,3 +154,69 @@ query inline_match_and_absorbs_null($flag: Bool?) {
 
 --- expect shape
 p.slug: String
+
+--- query
+query guarded_value($enabled: Bool) {
+    match { $enabled }
+    return { 42 as $n }
+}
+
+--- params
+{"enabled":true}
+
+--- expect unordered
+{"n":42}
+
+--- expect shape
+n: I64
+
+--- query
+query guarded_value($enabled: Bool) {
+    match { $enabled }
+    return { 42 as $n }
+}
+
+--- params
+{"enabled":false}
+
+--- expect unordered
+
+--- expect shape
+n: I64
+
+--- query
+query scalar_let($age: I64) {
+    match { let $adult = $age > 30 }
+    return { $adult }
+}
+
+--- params
+{"age":40}
+
+--- expect unordered
+{"adult":true}
+
+--- expect shape
+adult: Bool
+
+--- mutate
+query guarded_insert($enabled: Bool) {
+    match { $enabled }
+    insert Person { slug: "c", adult: true }
+}
+
+--- params
+{"enabled":true}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query guarded_insert($enabled: Bool) {
+    match { $enabled }
+    insert Person { slug: "c", adult: true }
+}
+
+--- params
+{"enabled":false}
+
+--- expect affected: nodes=0 edges=0

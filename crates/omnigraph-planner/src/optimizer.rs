@@ -351,6 +351,11 @@ fn resolve_query(
         made_up: _,
         work: _,
     } = ir;
+    if return_exprs.is_empty() {
+        return Err(PlanError::Internal(
+            "a GQ read must return at least one column".into(),
+        ));
+    }
     if let (Some(param), None) = (limit_param, limit) {
         return Err(PlanError::Internal(format!(
             "`limit ${param}` reached the planner without its bound count"
@@ -465,9 +470,9 @@ fn resolve_query(
     Ok(())
 }
 
-/// The pipeline folded into a tree over `seed`: the top-level pipeline starts
-/// from nothing and its first op is a scan; a `not { … }` inner pipeline
-/// starts from the `OuterReference`, so its first op may filter or expand.
+/// The shaper omits `Unit` from the pipeline. A scan supplies its own rows,
+/// and a correlated pipeline has its outer seed. Only a scalar pipeline
+/// needs to materialize the one empty row.
 fn resolve_pipeline(
     plan: &mut LogicalPlan,
     ops: &[PatternStep],
@@ -480,7 +485,13 @@ fn resolve_pipeline(
     if let Some(work) = source.query_work() {
         work.explore(1)?;
     }
-    let mut current: Option<LogicalId> = seed;
+    let mut current = seed.or_else(|| {
+        matches!(
+            ops.first(),
+            None | Some(PatternStep::Filter { .. } | PatternStep::Let { .. })
+        )
+        .then(|| plan.add(LogicalNode::Unit, Arc::new(Schema::empty())))
+    });
     for op in ops {
         if let Some(work) = source.query_work() {
             work.step()?;
@@ -923,7 +934,7 @@ fn resolve_pipeline(
         };
         current = Some(node);
     }
-    current.ok_or_else(|| PlanError::Internal("a GQ pipeline starts with a scan".to_string()))
+    current.ok_or_else(|| PlanError::Internal("a GQ pipeline produced no relation".to_string()))
 }
 
 /// A fusion arm's root, whose rows arrive in the arm's rank order: a
@@ -2656,6 +2667,7 @@ fn node_reads(node: &LogicalNode) -> Vec<ColumnRef> {
             max_hops: _,
             edge_binding: _,
         }
+        | LogicalNode::Unit
         | LogicalNode::OuterReference { outer_var: _ }
         | LogicalNode::OptionalJoin {
             input: _,
@@ -3771,6 +3783,7 @@ impl Lowering<'_> {
                     tiebreak: tiebreak.clone(),
                 }))
             }
+            LogicalNode::Unit => Ok(self.physical.add(PhysicalNode::Unit {})),
             LogicalNode::OuterReference { outer_var } => {
                 Ok(self.physical.add(PhysicalNode::OuterReference {
                     outer_var: outer_var.clone(),
@@ -5017,7 +5030,7 @@ fn derive_properties(
                     sources: Vec::new(),
                 }
             }
-            PhysicalNode::OuterReference { .. } => Properties {
+            PhysicalNode::Unit {} | PhysicalNode::OuterReference { .. } => Properties {
                 schema: Arc::new(Schema::empty()),
                 ordering: ordering.clone(),
                 rows: Estimate::Unknown,

@@ -1537,6 +1537,11 @@ impl Lower for Walk<'_, '_> {
         self.built(id, exec)
     }
 
+    fn unit(&mut self, id: NodeId) -> Lowers<Plan> {
+        use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+        self.built(id, PlaceholderRowExec::new(Arc::new(Schema::empty())))
+    }
+
     fn outer_reference(&mut self, id: NodeId, outer_var: &str) -> Lowers<Plan> {
         let scope = self.outers.last().ok_or_else(|| {
             OmniError::manifest_internal(

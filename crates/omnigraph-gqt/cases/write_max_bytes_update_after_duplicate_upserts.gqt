@@ -1,8 +1,10 @@
 # issue: none
 # notes: Writes of one key in one write keep only its latest pending version.
 # notes: Two keyed writes of "same" leave one pending row, the second, so the upsert that assigns the Blob keeps its note, and its 15,999-byte assignment fits write_max_bytes = 30000.
-# notes: The stored row has the second write's note and the assigned Blob: carrying the Blob is refused at 15998 and admitted at 15999, so it holds exactly 15,999 bytes. The update there shares the write with an upsert of another row, so it rewrites whole rows and carries the Blob rather than patching the note.
+# notes: The stored row has the second write's note and the assigned Blob: carrying the Blob is refused at 15998 and admitted at 15999, so it holds exactly 15,999 bytes.
 # notes: Distinct rows still add up: the same assignment to two new rows counts 31,998 and is refused as `decoded blob input bytes per operation`, and neither row is written.
+# notes: The false guard keeps a second statement on Doc in the write.
+# notes: That forces a whole-row rewrite carrying the Blob without adding a row.
 
 --- runner
 timeout_ms: 10000
@@ -53,7 +55,8 @@ set write_max_bytes = 15998;
 query carry_one_byte_short() {
     match { $d: Doc, $d.slug = "same" }
     update $d set { note: "carried" }
-    upsert Doc { slug: "spare", note: "none" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
 --- expect error: materialized blob payload bytes
@@ -63,10 +66,11 @@ set write_max_bytes = 15999;
 query carry_exact() {
     match { $d: Doc, $d.slug = "same" }
     update $d set { note: "carried" }
-    upsert Doc { slug: "spare", note: "none" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
---- expect affected: nodes=2 edges=0
+--- expect affected: nodes=1 edges=0
 
 --- mutate
 set write_max_bytes = 30000;
@@ -90,7 +94,6 @@ query docs_after_refusal() {
 
 --- expect unordered
 {"d.slug": "same", "d.note": "carried"}
-{"d.slug": "spare", "d.note": "none"}
 
 --- expect shape
 d.slug: String

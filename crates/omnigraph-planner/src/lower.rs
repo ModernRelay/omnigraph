@@ -317,6 +317,8 @@ pub trait Lower {
         inner: Self::Op,
     ) -> Result<Self::Op, Self::Error>;
 
+    fn unit(&mut self, id: NodeId) -> Result<Self::Op, Self::Error>;
+
     fn outer_reference(&mut self, id: NodeId, outer_var: &str) -> Result<Self::Op, Self::Error>;
 
     /// Called with every arm subtree lowered, in written order.
@@ -685,6 +687,7 @@ impl PhysicalPlan {
                 };
                 l.correlate(id, fields, outer, inner)
             }
+            PhysicalNode::Unit {} => l.unit(id),
             PhysicalNode::OuterReference { outer_var } => l.outer_reference(id, outer_var),
             PhysicalNode::Fuse {
                 arms,

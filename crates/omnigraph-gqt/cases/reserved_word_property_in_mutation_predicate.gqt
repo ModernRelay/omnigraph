@@ -1,8 +1,7 @@
 # issue: none
-# notes: A property named like a SQL prefix keyword (`interval`, `exists`, `trim`)
-# notes: reads fine but cannot be the column of a `delete` or `update` group's
-# notes: selection: the predicate reaches Lance as unquoted SQL text. The
-# notes: chained mutation sends each keyword to the pending-row scan as well.
+# notes: SQL prefix keywords are ordinary property names in write predicates.
+# notes: Only c survives the deletes. All four assignments target that same row,
+# notes: so one selection suffices without reading intermediate values.
 
 --- runner
 timeout_ms: 10000
@@ -42,36 +41,15 @@ query delete_by_exists() {
 --- expect affected: nodes=1 edges=0
 
 --- mutate
-query trim_to_exists() {
-    match { $x: Span, $x.trim = 3 }
+query chained_updates() {
+    match { $x: Span, $x.trim = 3 and $x.exists = 3 and $x.interval = 3 }
     update $x set { exists: 5 }
-}
-
---- expect affected: nodes=1 edges=0
-
---- mutate
-query exists_to_trim() {
-    match { $x: Span, $x.exists = 5 }
     update $x set { trim: 7 }
-}
-
---- expect affected: nodes=1 edges=0
-
---- mutate
-query trim_to_interval() {
-    match { $x: Span, $x.trim = 7 }
     update $x set { interval: 8 }
-}
-
---- expect affected: nodes=1 edges=0
-
---- mutate
-query interval_to_exists() {
-    match { $x: Span, $x.interval = 8 }
     update $x set { exists: 6 }
 }
 
---- expect affected: nodes=1 edges=0
+--- expect affected: nodes=4 edges=0
 
 --- query
 query survivors() {

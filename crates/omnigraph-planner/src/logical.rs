@@ -283,6 +283,7 @@ logical_kinds! {
     TableScan => "TableScan", Routable;
     TargetCut => "TargetCut", RefusedByName;
     Union => "Union", RefusedByName;
+    Unit => "Unit", RefusedByName;
     Validate => "Validate", RefusedByName;
 }
 
@@ -656,6 +657,8 @@ pub enum LogicalNode {
         right: LogicalId,
         bindings: Vec<String>,
     },
+    /// One row with no columns, the identity of a cross join.
+    Unit,
     /// The leaf of a `not { … }` inner tree: the enclosing pipeline's rows,
     /// correlated on `outer_var`. A node of its own, not the outer node, so
     /// the inner tree stays a tree and no pass folds its filter outward.
@@ -792,6 +795,7 @@ impl LogicalNode {
             Self::OptionalJoin { .. } => LogicalKind::OptionalJoin,
             Self::Correlate { .. } => LogicalKind::Correlate,
             Self::Union { .. } => LogicalKind::Union,
+            Self::Unit => LogicalKind::Unit,
             Self::OuterReference { .. } => LogicalKind::OuterReference,
             Self::Nearest { .. } => LogicalKind::Nearest,
             Self::Fuse { .. } => LogicalKind::Fuse,
@@ -831,6 +835,7 @@ impl LogicalNode {
             } => vec![*base, *source, *target],
             Self::TableScan { input, .. } => input.iter().copied().collect(),
             Self::MetadataCount { .. }
+            | Self::Unit
             | Self::OuterReference { .. }
             | Self::CsvSource { .. }
             | Self::DeltaSource { .. } => Vec::new(),
@@ -869,6 +874,7 @@ impl LogicalNode {
             } => vec![base, source, target],
             Self::TableScan { input, .. } => input.iter_mut().collect(),
             Self::MetadataCount { .. }
+            | Self::Unit
             | Self::OuterReference { .. }
             | Self::CsvSource { .. }
             | Self::DeltaSource { .. } => Vec::new(),
@@ -940,6 +946,7 @@ impl LogicalNode {
             | Self::Aggregate { .. }
             | Self::Union { .. }
             | Self::Fuse { .. }
+            | Self::Unit
             | Self::OuterReference { .. }
             | Self::MetadataCount { .. }
             | Self::Join { .. }
@@ -1276,6 +1283,7 @@ impl LogicalPlan {
                     value["reads"] = json!(rendered(reads));
                     value
                 }
+                LogicalNode::Unit => json!({"node":"Unit"}),
                 LogicalNode::OuterReference { outer_var } => json!({
                     "node": "OuterReference",
                     "outer_var": outer_var,

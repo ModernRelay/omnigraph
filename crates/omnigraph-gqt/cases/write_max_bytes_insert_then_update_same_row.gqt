@@ -2,6 +2,10 @@
 # notes: An update of a row whose Blob an earlier statement of the same write assigned holds two copies of it while its scan runs: the pending row, and the matched copy the update rewrites. Both count as `materialized blob payload bytes`.
 # notes: The 2,115-byte payload reaches 4,230 at write_max_bytes = 4093 and is refused before any write; the row keeps its note and no Blob.
 # notes: That is the scan's working set, not the retained image: each rewrite replaces the pending version, so at 4230 a third statement again holds two copies, not three, and is admitted.
+# notes: The insert_then_update_twice case starts from the seeded key because
+# notes: a match cannot select a key first inserted in that same write.
+# notes: Copying the Blob back to itself one byte below its size distinguishes
+# notes: rollback from admission even though a query cannot return a Blob.
 
 --- runner
 timeout_ms: 10000
@@ -49,8 +53,17 @@ d.slug: String
 d.note: String
 
 --- mutate
+set write_max_bytes = 2114;
+query copy_after_refusal() {
+    match { $d: Doc }
+    update $d set { content: $d.content }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
 set write_max_bytes = 4230;
-query assign_then_retitle_twice($payload: Blob) {
+query insert_then_update_twice($payload: Blob) {
     match { $x: Doc, $x.slug = "twice" }
     update $x set { content: $payload }
     update $x set { note: "u" }
@@ -74,3 +87,12 @@ query docs_after_admission() {
 --- expect shape
 d.slug: String
 d.note: String
+
+--- mutate
+set write_max_bytes = 2114;
+query copy_after_admission() {
+    match { $d: Doc }
+    update $d set { content: $d.content }
+}
+
+--- expect error: decoded blob input bytes per operation: actual 2115, limit 2114
