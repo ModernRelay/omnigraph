@@ -6357,8 +6357,6 @@ impl TableStore {
         let mut account = PendingScanAccount::new(budget)?;
         let pending = account.retain_all(pending)?;
 
-        let scan_rows = account.next_scan_rows();
-        let scan_bytes = account.next_scan_bytes();
         // An identity equality on the merge key alone reaches Lance; the rest
         // is rechecked on the row it returns, when the projection holds it.
         let (filter, recheck) = match (filter, key_column) {
@@ -6382,11 +6380,7 @@ impl TableStore {
                 if let Some(filter) = filter {
                     scanner.filter_expr(filter);
                 }
-                // Scanner batch sizes are approximate, and the accounting below
-                // enforces the limit. These keep the scan from decoding the whole match
-                // set before it can refuse.
-                scanner.batch_size(scan_rows);
-                scanner.batch_size_bytes(scan_bytes);
+                account.configure_scan(committed_ds, scanner);
                 Ok(())
             })
             .await?;
@@ -6551,8 +6545,6 @@ impl TableStore {
             (!carried.fields.iter().any(|field| field.is_blob()))
                 .then(|| Arc::new((&carried).into()));
 
-        let scan_rows = account.next_scan_rows();
-        let scan_bytes = account.next_scan_bytes();
         let mut matched = Self::scan_stream_with(
             committed_ds,
             Some(&non_blob_columns),
@@ -6563,8 +6555,7 @@ impl TableStore {
                 if let Some(filter) = filter {
                     scanner.filter_expr(filter);
                 }
-                scanner.batch_size(scan_rows);
-                scanner.batch_size_bytes(scan_bytes);
+                account.configure_scan(committed_ds, scanner);
                 Ok(())
             },
         )
@@ -6833,14 +6824,11 @@ impl TableStore {
         };
         let full: SchemaRef = Arc::new(schema.into());
         let mut account = PendingScanAccount::new(budget)?;
-        let scan_rows = account.next_scan_rows();
-        let scan_bytes = account.next_scan_bytes();
         let mut matched =
             Self::scan_stream_with(ds, Some(&projection), None, None, true, |scanner| {
                 scanner.filter_expr(filter);
                 scanner.with_row_address();
-                scanner.batch_size(scan_rows);
-                scanner.batch_size_bytes(scan_bytes);
+                account.configure_scan(ds, scanner);
                 Ok(())
             })
             .await?;
@@ -7547,6 +7535,7 @@ fn value_bytes(batch: &RecordBatch) -> u64 {
 /// budget.
 #[derive(Clone)]
 struct PendingScanAccount {
+    selected_rows: Option<usize>,
     table_key: String,
     rows: u64,
     bytes: u64,
@@ -7557,6 +7546,7 @@ struct PendingScanAccount {
 impl PendingScanAccount {
     fn new(budget: PendingScanBudget) -> Result<Self> {
         let mut account = Self {
+            selected_rows: budget.selected_rows,
             table_key: budget.table_key,
             rows: 0,
             bytes: 0,
@@ -7667,6 +7657,24 @@ impl PendingScanAccount {
             ));
         }
         Ok(self.write_budget.bytes() - actual)
+    }
+
+    fn configure_scan(&self, ds: &Dataset, scan: &mut ScanTuning<'_>) {
+        // Lance assumes a selective filter and fetches strings after filtering.
+        // When the selected identities cover the table that can mean a second
+        // read per batch, even one per row as the remaining allowance shrinks.
+        // Keep the filter and shadow checks in either plan.
+        if let Some(selected) = self.selected_rows
+            && ds.fragments().iter().try_fold(selected, |left, fragment| {
+                left.checked_sub(fragment.physical_rows?)
+            }) == Some(0)
+        {
+            scan.scanner
+                .materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
+        }
+        // Batch sizes are approximate. Retention enforces both limits.
+        scan.batch_size(self.next_scan_rows());
+        scan.batch_size_bytes(self.next_scan_bytes());
     }
 
     fn next_scan_rows(&self) -> usize {

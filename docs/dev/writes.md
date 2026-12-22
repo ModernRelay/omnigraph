@@ -352,10 +352,19 @@ then selects those identities. An unkeyed insert keeps every row. A keyed
 insert coalesces identical assignments to the same key and refuses
 conflicting values. A `delete` evaluates the identities 8,192 at a time
 (`PROBE_CHUNK_KEYS`), one membership predicate per chunk, so no predicate it
-scans grows with the selection. An `update` stages at least one row per
-identity, so one selecting more entities than one table stages (8,192,
-`KEYED_WRITE_MAX_ROWS`) is refused before its table opens, and its one
-predicate holds at most that many. An `insert` with no selection stages one
+scans grows with the selection.
+
+An `update` charges one row per distinct selected identity alongside the
+table's pending rows. A total above `KEYED_WRITE_MAX_ROWS` (8,192) fails
+before the update opens its target or builds its membership predicate.
+The selection itself has already run. When its identity count equals the
+pinned table's physical row count, the target scan asks Lance to read
+projected columns with the filter. Fetching them later could repeat a read
+for every remaining batch, down to a single row at the limit. Missing row
+counts and partial selections leave that choice to Lance. The membership
+predicate, pending row shadowing and byte limits apply in either case.
+
+An `insert` with no selection stages one
 row. An `insert` statement opens its table once, however many rows it stages,
 and admits each row to the staging, row and byte limits included, as it builds
 it. The selection read's pool and read-work budget outlive its run for as
