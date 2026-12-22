@@ -188,20 +188,21 @@ Measured on the models of this directory, with the nightly job's four cores
 - Every `GraphLog` configuration (41) gives the same result in both checkers, and
   each of the ten that pass and enumerate has the same number of distinct
   states: `tomb` 782,070, `tomb_stale` 3,707,574, `tomb_epoch2` 1,937,884,
-  `tomb_cold` 2,307,226, `tomb_refresh` {N_refresh}, `tomb_4writers`
+  `tomb_cold` 2,307,226, `tomb_refresh` 7,651,342, `tomb_4writers`
   16,967,202, and the four that have a `VIEW`, so that their generated counts
   differ, as above: `tomb_resend` 4,135,481, `tomb_lossy_digest` 4,463,809,
   `tomb_lossy_digest_takeover` 6,977,073 and `tomb_lossy_digest_3commits`
   24,142,823. Every failing configuration fails
   the same property in both. **The one difference between the checkers found
   is `SYMMETRY` with a `VIEW`.**
-- On `GraphLog`, `check.sh --full --checker both` takes 50 minutes on four
-  cores (everystate 20 minutes, TLC 30), and the nightly job's second step,
+- On `GraphLog`, `check.sh --full --checker both` takes 49 minutes on four
+  cores (everystate 19 minutes, TLC 30), and the nightly job's second step,
   `--full --manual --checker tlc`, takes 79 more (TLC again, 24 minutes for
   `GraphLog_tomb_lossy_digest_3commits` and 25 for `GraphLog_tomb_4writers`).
-  With the other two models the nightly job takes about 150 minutes; it stops
+  With the other two models the nightly job takes about 140 minutes; it stops
   at 180. TLC takes up to 10.6 GB and 1,518 s (`tomb_4writers`, manual; the
-  other manual configuration takes 7.1 GB and 1,427 s), and its slowest run of
+  other manual configuration takes 7.1 GB and 1,427 s; both as first measured,
+  and a second run gave the same states), and its slowest run of
   the full tier is `tomb_lossy_digest_takeover` (380 s, 4.6 GB).
 
 
@@ -214,8 +215,9 @@ versions of the model; no configuration here reproduces them. The sizes in the
 
 The sizes in this file are for everystate with four workers on four cores
 (`taskset -c 0-3`), the size of a CI runner. The `GraphLog` configurations of
-the pull-request tier take 481 s together and peak at 5.9 GB
-(`floor_refresh`). Four things decide them.
+the pull-request tier take 508 s together and peak at 9.6 GB
+(`floor_refresh`, a run that stops at its first violation with a wide level in
+memory). Four things decide them.
 
 1. **The number of workers.** everystate searches level by level and holds the
    new states of a level until it has merged them, so peak memory follows the
@@ -343,9 +345,9 @@ its first violation).
 | `reuse_lostAck` | `NoLostAck` fails | a late create lands in a collected position and is acknowledged; the fold of the store does not hold it | 11,161, under 1 s, 0.2 GB |
 | `reuse_cold` | `ColdFoldExact` fails | a cold reader that walks back while the collector deletes returns a history that never existed. The reader never gets the newest entry twice, so the failure is a race on an older entry | 678,575, 15 s, 2.8 GB |
 | `reuse_coldMonotone` | `ColdMonotone` fails | a later cold fold does not extend an earlier one | 1,161,084, 27 s, 3.3 GB |
-| `reuse_refresh` / `reuse_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 58,192, 1 s, 0.5 GB; 102,669, 2 s, 0.7 GB |
-| `reuse_refreshFresh` | `RefreshFresh` fails | a refresh completes without a commit that was acknowledged before it began (`read:2`): the commit landed late in a collected position, or the reader applied a late entry in its place | 103,011, 2 s, 0.7 GB |
-| `floor_refresh` | `RefreshPrefix` fails | the floor record does not save the refreshing reader: the late create still lands, and the reader lists it | 1,022,151, 23 s, 5.9 GB |
+| `reuse_refresh` / `reuse_regress` | `RefreshPrefix` / `RefreshNoRegress` fail | a refreshing reader applies a late entry out of order | 89,841, 1 s, 0.7 GB; 158,011, 2 s, 1.1 GB |
+| `reuse_refreshFresh` | `RefreshFresh` fails | a refresh completes without a commit that was acknowledged before it began (`read:2`): the commit landed late in a collected position, or the reader applied a late entry in its place | 158,363, 2 s, 1.1 GB |
+| `floor_refresh` | `RefreshPrefix` fails | the floor record does not save the refreshing reader: the late create still lands, and the reader lists it | 1,630,042, 39 s, 9.6 GB |
 | `reuse_epoch` | `UniqueEpochOwner` fails | a late claim lands in a collected position and is acknowledged: two writers are told they hold one epoch | 52,062, 1 s, 0.5 GB |
 | `reuse_fenced` | `FencedNoAck` fails | after a claim to a higher epoch has landed, an old writer's late commit lands in a collected position and is acknowledged | 52,979, 1 s, 0.5 GB |
 | `reuse_claimNoFence` | `AckedClaimFences` fails | a late claim lands in a collected position and is acknowledged, and it fences nobody: it is not the next entry, so no writer or reader sees it | 9,881, under 1 s, 0.2 GB |
@@ -357,7 +359,7 @@ its first violation).
 | `tomb_epoch2` | pass, nightly | `tomb` with two takeovers: a writer displaces a writer that holds an epoch | 1,937,884, 101 s, 2.0 GB |
 | `tomb_epoch2_reread` | `ClaimFromFirstRead` fails | a claim that lost its race reads the epoch again on its retry and takes the winner's place. The writer-epoch-fence RFC refuses that retry; the code keeps the epoch its first attempt read | 1,260, under 1 s, 0.1 GB |
 | `tomb_cold` | pass | the cold reader under tombstones: `ColdFoldExact` and `ColdMonotone` hold over the whole space of the reader bounds. A reader that meets a tombstone gives that attempt up; no configuration checks that a later attempt succeeds | 2,307,226, 62 s, 1.1 GB |
-| `tomb_refresh` | pass | the refreshing reader under tombstones: `RefreshPrefix`, `RefreshNoRegress` and `RefreshFresh` hold over the whole space of the reader bounds. `RefreshFresh` compares identities: a completed refresh holds each commit acknowledged before it began | 5,350,739, 137 s, 3.9 GB |
+| `tomb_refresh` | pass | the refreshing reader under tombstones: `RefreshPrefix`, `RefreshNoRegress` and `RefreshFresh` hold over the whole space of the reader bounds. `RefreshFresh` compares identities: a completed refresh holds each commit acknowledged before it began | 7,651,342, 184 s, 3.9 GB |
 | `tomb_lossy_digest` | pass, nightly | replies may be lost, a writer may crash, and the store may answer a second put "already present" before the first is visible. The tombstone keeps a digest of the entry it replaced, and a writer compares what is at its position with what it put: the five writer properties of `tomb`, `AppliedOnce` and `NoFalseConflict` hold. Two writers, two commits, three operations each, four positions: room for a collection or a takeover, not both | 4,463,809, 162 s, 3.6 GB |
 | `tomb_lossy_digest_takeover` | pass, nightly | `tomb_lossy_digest` at five positions: a takeover, a collection and lost replies in one run (`probe_lossyTombAfterTakeover`). A sixth position adds no state at these bounds | 6,977,073, 276 s, 5.1 GB |
 | `tomb_lossy_digest_3commits` | pass, manual | `tomb_lossy_digest` with three commits and six positions, so a takeover and a collection fit beside them. Its everystate run is above the 12 GB limit of rule 5, so the nightly job checks it with TLC (7.1 GB, 1,427 s) | 24,142,823, 971 s, 17.8 GB |
