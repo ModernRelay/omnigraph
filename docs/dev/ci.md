@@ -125,13 +125,23 @@ refused there; schema-and-seed datasets with zero steps are admitted.
 `GQT (dst)` runs the whole package on engine v2.
 `GQT (dst-clippy)` checks all package targets with Clippy.
 `GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
-time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=forwarder`, so every direct and DST
-worker installs a second publisher on the publisher seam before it opens a
-graph: the forwarder, which hands each call to the `__manifest` publisher. A
-worker whose seed loaded rows and that counts no publication through it fails
-its case, so the job cannot pass with the variable unread. The worker also
-installs a forwarding reader on the reader seam and reports the catalog reads
-and freshness probes through it as a measurement. It selects the packages `GQT (dst)` selects.
+time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`, so every direct and DST
+worker tells its process the graph log before it opens a graph: every
+publication of a graph the case creates is one log entry under
+`__log/entries/` below the graph root, committed through the first writer's
+loop in place of a `__manifest` version, and every read of the catalog is the
+log reader's, selected at the reader seam by the same setting; the same worker
+installs a forwarding reader on that seam, through which every such read and
+freshness probe passes and is counted. A worker whose seed loaded rows and
+that appended no entry fails its case, so the job cannot pass with the
+variable unread (the read count is a measurement outside the replay comparison
+and evidence alone: a case served from the publisher's acknowledged image
+reads nothing through the seam, and the scans of a free-running block follow
+its interleaving). The log writes and reads through the engine's own store, so
+a case's request counts under this cell are the log's, and a case whose counts
+hold under one implementation alone names it with `# catalog:` and runs only
+in that implementation's cell. It selects the packages `GQT (dst)` selects;
+its wall time on the forwarder it replaced was 8 min 58 s.
 `GQT (served)` runs `crates/omnigraph-gqt-served/tests/gqt_served_conformance.rs`:
 every corpus case that declares the `omnigraph-server` target runs again
 through an in-process server, its in-process verdict must be green and its
