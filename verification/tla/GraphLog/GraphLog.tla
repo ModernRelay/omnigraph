@@ -77,8 +77,11 @@
                                 RFC does not yet say how a writer that opens the
                                 branch learns the identities below the covered
                                 position);
-                   "uncovered"  the commits above the covered position only, which
-                                is what the RFC's cold read fetches;
+                   "uncovered"  what the RFC's cold read fetches: the newest snapshot,
+                                which carries the identities of every commit up to
+                                it, and the commits above the covered position.
+                                It misses a commit that is newer than the snapshot
+                                and already covered;
                    "none"       nothing: no lookup.
                    The bound of the window, the request base and expiry are not
                    modelled, and the receipt is not compared with the first answer.
@@ -125,7 +128,7 @@ IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(t, 1, Len(s)) = s
 
 VARIABLES log, ctl, net, clk, landTick,
           truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-          deleted, holeTry, holeAfter, zombieLanded, refused, falseLost, pending,
+          deleted, holeTry, holeAfter, displaced, zombieLanded, refused, falseLost, pending,
           nCommit, nFlush, nRaise,
           wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq,
           crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned,
@@ -135,7 +138,7 @@ VARIABLES log, ctl, net, clk, landTick,
 
 storeV  == <<log, ctl, net, clk, landTick>>
 ghostV  == <<truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-             deleted, holeTry, holeAfter, zombieLanded, refused, falseLost, pending>>
+             deleted, holeTry, holeAfter, displaced, zombieLanded, refused, falseLost, pending>>
 cntV    == <<nCommit, nFlush, nRaise>>
 wV      == <<wSt, wEp, wOp, wReq, wRep, wTry, wRetry, wSeq>>
 crV     == <<crSt, crM, crCur, crAcc, crMin, crLen, crNum, returned>>
@@ -232,7 +235,7 @@ Init ==
   /\ closeAt = [e \in Epochs |-> 0]
   /\ landInfo = (<<0, 1>> :> NoRep)
   /\ acked = {} /\ ackedClaims = {}
-  /\ deleted = FALSE /\ holeTry = FALSE /\ holeAfter = FALSE /\ zombieLanded = FALSE /\ refused = 0
+  /\ deleted = FALSE /\ holeTry = FALSE /\ holeAfter = FALSE /\ displaced = FALSE /\ zombieLanded = FALSE /\ refused = 0
   /\ falseLost = FALSE /\ pending = {}
   /\ nCommit = 0 /\ nFlush = 0 /\ nRaise = 0
   /\ wSt = [w \in Writers |-> "Idle"]
@@ -282,9 +285,12 @@ InHist(b, id) == LET f == StoreFold(b) IN f.ok /\ \E i \in 1..Len(f.f) : f.f[i] 
 AboveCov(b, id) == \E k \in ValidNames : /\ k[2] > NewestE.bm[b].cov /\ ~IsTomb(log[k])
                                            /\ log[k].rec.kind = "commit" /\ log[k].rec.br = b
                                            /\ log[k].rec.id = id
+\* The identities the newest snapshot of the branch carries (the collector keeps that entry).
+InSnap(b, id) == LET sp == NewestE.bm[b].snap IN
+                 PresentAt(sp) /\ \E i \in 1..Len(EntryAt(sp).rec.hist) : EntryAt(sp).rec.hist[i] = id
 \* The request is one the writer knows to be applied already (RequestWindow).
 Applied(b, id) == CASE RequestWindow = "history"   -> InHist(b, id)
-                    [] RequestWindow = "uncovered" -> AboveCov(b, id)
+                    [] RequestWindow = "uncovered" -> InSnap(b, id) \/ AboveCov(b, id)
                     [] OTHER -> FALSE
 
 Plan(w, op) ==
@@ -357,10 +363,10 @@ Bump(kind) ==
 \* The receipt of a commit that is already in the history (RequestWindow).
 Receipt(b, id) == [id |-> id, br |-> b, pos |-> 0, ep |-> 0, late |-> FALSE,
                    valid |-> FALSE, post |-> FALSE]
-ghostButAcked == <<truth, gEpoch, closeAt, landInfo, ackedClaims, deleted, holeTry, holeAfter,
+ghostButAcked == <<truth, gEpoch, closeAt, landInfo, ackedClaims, deleted, holeTry, holeAfter, displaced,
                    zombieLanded, refused, falseLost, pending>>
 ghostButPending == <<truth, gEpoch, closeAt, landInfo, acked, ackedClaims, deleted, holeTry,
-                     holeAfter, zombieLanded, refused, falseLost>>
+                     holeAfter, displaced, zombieLanded, refused, falseLost>>
 
 \* A writer takes the operation op: a new one (Start), or a client's request sent again
 \* (Resend).  `fresh` says which.
@@ -370,7 +376,8 @@ Begin(w, op, fresh) ==
   IN \/ /\ pl.fenced
         /\ wEp' = [wEp EXCEPT ![w][b] = 0]
         /\ wSeq' = seq
-        \* A request sent again and refused counts as one sending: its client may send it again
+        \* A new request that is refused is answered, so its client does not send it again.  A
+        \* request sent again and refused counts as one sending: its client may send it again
         \* only while sendings are left.
         /\ pending' = IF fresh THEN pending
                       ELSE {x \in pending : x.id # op.id}
@@ -382,7 +389,7 @@ Begin(w, op, fresh) ==
         /\ pending' = {x \in pending : x.id # op.id}
         /\ wSeq' = seq
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, ackedClaims, deleted, holeTry,
-                       holeAfter, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
+                       holeAfter, displaced, zombieLanded, refused, falseLost, cntV, crV, fV, gcV,
                        wSt, wEp, wOp, wReq, wRep, wTry, wRetry>>
      \/ /\ pl.can
         /\ net' = net \cup {pl.req}
@@ -468,6 +475,9 @@ LandPut(req) ==
   /\ holeTry' = (Probes /\ (holeTry \/ p < nw \/ ~NameValid(k)))
   \* The same, arriving after a takeover and a collection.
   /\ holeAfter' = (Probes /\ (holeAfter \/ ((p < nw \/ ~NameValid(k)) /\ post)))
+  \* A claim to a second epoch lands as the next entry while a writer holds the epoch before it.
+  /\ displaced' = (Probes /\ (displaced \/ (valid /\ r.kind = "claim" /\ r.new >= 2
+                                              /\ \E w \in Writers : wEp[w][r.br] = r.new - 1)))
   /\ zombieLanded' = (Probes /\ (zombieLanded \/ (free /\ ~valid)))
   /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.from] = "Replied"] ELSE wSt
   /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.from] = rep] ELSE wRep
@@ -498,7 +508,7 @@ LandCas(req) ==
   /\ wSt' = IF waiting THEN [wSt EXCEPT ![req.from] = "Replied"] ELSE wSt
   /\ wRep' = IF waiting THEN [wRep EXCEPT ![req.from] = rep] ELSE wRep
   /\ UNCHANGED <<log, clk, landTick, truth, closeAt, landInfo, acked, ackedClaims, deleted,
-                 holeTry, holeAfter, zombieLanded, refused, falseLost, pending, cntV, crV, fV, gcV,
+                 holeTry, holeAfter, displaced, zombieLanded, refused, falseLost, pending, cntV, crV, fV, gcV,
                  wEp, wOp, wReq, wTry, wRetry, wSeq>>
 
 Land(req) == /\ req \in net
@@ -539,7 +549,7 @@ HandleReply(w) ==
         /\ falseLost' = (falseLost \/ (op.kind = "commit"
                                         /\ \E i \in 1..Len(truth[op.br]) : truth[op.br][i] = op.id))
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-                       deleted, holeTry, holeAfter, zombieLanded, refused, pending, cntV, crV, fV, gcV,
+                       deleted, holeTry, holeAfter, displaced, zombieLanded, refused, pending, cntV, crV, fV, gcV,
                        wEp, wOp, wReq, wTry, wRetry, wSeq>>
      ELSE IF AckOK(req) THEN
         /\ acked' = IF op.kind = "commit"
@@ -558,7 +568,7 @@ HandleReply(w) ==
                   ELSE wEp
         /\ Abandon(w)
         /\ UNCHANGED <<log, ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, deleted,
-                       holeTry, holeAfter, zombieLanded, refused, falseLost, pending, cntV, crV, fV, gcV,
+                       holeTry, holeAfter, displaced, zombieLanded, refused, falseLost, pending, cntV, crV, fV, gcV,
                        wTry, wRetry, wSeq>>
      ELSE
         \* Refused: the writer does not acknowledge, and its client does not send the request again.
@@ -568,7 +578,7 @@ HandleReply(w) ==
         /\ refused' = IF Probes THEN refused + 1 ELSE 0
         /\ Abandon(w)
         /\ UNCHANGED <<storeV, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-                       deleted, holeTry, holeAfter, zombieLanded, falseLost, pending, cntV, crV, fV, gcV,
+                       deleted, holeTry, holeAfter, displaced, zombieLanded, falseLost, pending, cntV, crV, fV, gcV,
                        wEp, wTry, wRetry, wSeq>>
 
 \* Lost acknowledgement / client timeout: the writer stops waiting.
@@ -643,7 +653,7 @@ GcAtomic(g) ==
   /\ deleted' = Probes
   /\ gcRuns' = [gcRuns EXCEPT ![g] = @ + 1]
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-                 holeTry, holeAfter, zombieLanded, falseLost, refused, pending, cntV, wV, crV, fV, gcSt, gcBound>>
+                 holeTry, holeAfter, displaced, zombieLanded, falseLost, refused, pending, cntV, wV, crV, fV, gcSt, gcBound>>
 
 GcRead(g) ==
   /\ GcStaleOn /\ gcSt[g] = "idle" /\ gcRuns[g] < MaxGcRuns
@@ -658,7 +668,7 @@ GcDelOne(g, k) ==
   /\ log' = ApplyDel(g, {k})
   /\ deleted' = Probes
   /\ UNCHANGED <<ctl, net, clk, landTick, truth, gEpoch, closeAt, landInfo, acked, ackedClaims,
-                 holeTry, holeAfter, zombieLanded, falseLost, refused, pending, cntV, wV, crV, fV, gcV>>
+                 holeTry, holeAfter, displaced, zombieLanded, falseLost, refused, pending, cntV, wV, crV, fV, gcV>>
 
 GcDone(g) ==
   /\ gcSt[g] = "hold"
@@ -738,11 +748,17 @@ CrValidate(r) ==
 \* ------------------------------------------------------------ refreshing reader
 FrList(f) ==
   /\ fSt[f] = "idle" /\ fNum[f] < MaxRefreshes
-  /\ LET names == {k[2] : k \in {x \in ValidNames : x[2] > fS[f]}} IN
-     /\ names # {}
+  /\ LET names == {k[2] : k \in {x \in ValidNames : x[2] > fS[f]}}
+         need == {a.id : a \in {x \in acked : x.br = RB}}
+         held == \A id \in need : \E i \in 1..Len(fHist[f]) : fHist[f][i] = id IN
      /\ fNum' = [fNum EXCEPT ![f] = @ + 1]
-     /\ IF RefreshDense /\ names # (fS[f] + 1)..Max(names)
-        THEN UNCHANGED <<fSt, fList, kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed>>
+     /\ IF names = {}
+        \* Nothing is newer: the refresh completes with what the reader holds.
+        THEN /\ fEnd' = [fEnd EXCEPT ![f] = IF ~held THEN "stale"
+                                            ELSE IF @ = "none" /\ need # {} THEN "fresh" ELSE @]
+             /\ UNCHANGED <<fSt, fList, kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed>>
+        ELSE IF RefreshDense /\ names # (fS[f] + 1)..Max(names)
+        THEN UNCHANGED <<fSt, fList, kS, kHist, kMEp, kMHd, kReg, kFirst, kNeed, fEnd>>
         ELSE /\ fSt' = [fSt EXCEPT ![f] = "apply"]
              /\ fList' = [fList EXCEPT ![f] = names]
              /\ kS' = [kS EXCEPT ![f] = fS[f]]
@@ -752,8 +768,9 @@ FrList(f) ==
              /\ kReg' = [kReg EXCEPT ![f] = fReg[f]]
              /\ kFirst' = [kFirst EXCEPT ![f] = 0]
              \* Ghost: the commits acknowledged when the refresh began.
-             /\ kNeed' = [kNeed EXCEPT ![f] = {a.id : a \in {x \in acked : x.br = RB}}]
-  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fS, fHist, fMEp, fMHd, fReg, fEnd>>
+             /\ kNeed' = [kNeed EXCEPT ![f] = need]
+             /\ UNCHANGED fEnd
+  /\ UNCHANGED <<storeV, ghostV, cntV, wV, crV, gcV, fS, fHist, fMEp, fMHd, fReg>>
 
 FrReset(f) ==
   /\ fSt' = [fSt EXCEPT ![f] = "idle"]
@@ -852,10 +869,10 @@ TypeOK ==
   /\ \A w \in Writers : \A b \in Branches : wEp[w][b] \in Epochs
   /\ \A x \in net : x.what.t \in {"put", "casclaim", "casraise"}
   /\ \A x \in pending : x.id \in (Writers \X (1..MaxSeq)) /\ x.sent < MaxResends
-  \* every operation sends at most MaxPuts creates, each at most MaxRetries + 1 times; a request
-  \* sent again by its client (MaxResends) is one create for each writer and position
-  /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * (MaxRetries + 1)
-                          * (IF MaxResends > 0 THEN Cardinality(Writers) * MaxPos ELSE MaxPuts)
+  \* a client sends each of its requests at most MaxResends + 1 times; the writer that takes one
+  \* sending sends at most MaxPuts creates for it, each at most MaxRetries + 1 times
+  /\ Cardinality(net) <= Cardinality(Writers) * MaxSeq * (MaxResends + 1) * MaxPuts
+                          * (MaxRetries + 1)
 
 \* contract: none.  Model self-check: the store always folds.
 StoreFoldWellFormed == \A b \in Branches : StoreFold(b).ok
@@ -886,8 +903,8 @@ RefreshPrefix == \A f \in Refreshers : IsPrefix(fHist[f], truth[RB])
 \* map it already holds (epoch or head going backward).
 RefreshNoRegress == \A f \in Refreshers : ~fReg[f]
 \* contract: read:2.  A refresh that completes holds every commit acknowledged before it began,
-\* by identity.  A refresh that stops (at a tombstone, at a gap) does not complete, and what the
-\* reader does then is not modelled.
+\* by identity, also when it found nothing newer.  A refresh that stops (at a tombstone, at a
+\* gap) does not complete, and what the reader does then is not modelled.
 RefreshFresh == \A f \in Refreshers : fEnd[f] # "stale"
 
 \* contract: E4, Boundary, Processes (G2).  No acknowledged commit landed after a claim to a
@@ -898,22 +915,25 @@ FencedNoAck == \A a \in acked : ~a.late
 UniqueEpochOwner ==
   \A x, y \in ackedClaims : (x.br = y.br /\ x.new = y.new) => x.w = y.w
 
-\* contract: Boundary, Processes (G2).  An acknowledged claim is in force: its own create landed
-\* as the next entry, so it is the claim that raised the epoch.  (A claim that landed where no
+\* contract: Boundary, Processes (G2).  An acknowledged claim took effect: its own create landed
+\* as the next entry, so it is the claim that raised the epoch to its number.  A later claim
+\* may since have displaced it.  (A claim that landed where no
 \* reader or writer looks, and was acknowledged, fences nothing, also when another writer's
 \* claim has raised the epoch to the same number.)
 AckedClaimFences == \A x \in ackedClaims : x.valid
 
 \* contract: Boundary, Processes (G2).  A claim takes the epoch after the one its first attempt
-\* read: a retry never turns a lost race into a takeover of the winner.
+\* read: a retry never turns a lost race into a takeover of the winner.  It can fail only
+\* where a second epoch can be claimed (MaxEp >= 2).
 ClaimFromFirstRead == \A x \in ackedClaims : x.new = x.base + 1
 
 \* contract: E2, E4 (G7).  A request identity is in the landed history at most once.  Without
 \* MaxResends the only repeats are a writer's own: it prepares one operation again after a
 \* conflict.  With MaxResends a client sends its request again, to any writer, after its
-\* writer crashed, gave up or refused.  Then it holds only if a writer finds every applied
-\* request (RequestWindow = "history"), and fails with the lookup the RFC's cold read supports
-\* ("uncovered"): the model shows what the lookup must cover, not that G7 is closed.
+\* writer crashed or gave up without an answer (a request its writer refused is not sent
+\* again).  Then it holds only if a writer finds every applied request (RequestWindow =
+\* "history"), and fails with the lookup the RFC's cold read supports ("uncovered"): the model
+\* shows what the lookup must cover, not that G7 is closed.
 AppliedOnce ==
   \A b \in Branches : \A i, j \in 1..Len(truth[b]) : truth[b][i] = truth[b][j] => i = j
 
@@ -924,12 +944,13 @@ AppliedOnce ==
 NoFalseConflict == ~falseLost
 
 \* contract: none.  Probes: each is expected to be violated, which shows its state is reachable.
-\* A takeover; a second one that displaces a writer holding the first epoch; a collection; a create below the newest entry; a create that landed
+\* A takeover; a second one whose claim lands while a writer holds the first epoch; a
+\* collection; a create below the newest entry; a create that landed
 \* where it is not the next entry; a refused acknowledgement; a create below the newest entry that
 \* arrives after a takeover and a collection; a commit that landed as the next entry after a
 \* takeover and a collection, and was acknowledged.
 SanityNoTakeover      == \A b \in Branches : gEpoch[b] < 1
-SanityNoSecondEpoch   == \A b \in Branches : ~(gEpoch[b] >= 2 /\ \E w \in Writers : wEp[w][b] = 1)
+SanityNoSecondEpoch   == ~displaced
 SanityNoDelete        == ~deleted
 SanityNoHoleAttempt   == ~holeTry
 SanityNoZombieLanded  == ~zombieLanded
