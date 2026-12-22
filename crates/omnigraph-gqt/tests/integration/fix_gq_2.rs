@@ -468,6 +468,8 @@ struct Counts {
     fixed: usize,
     fixed_without_review: usize,
     stuck: BTreeMap<String, usize>,
+    stuck_texts: BTreeSet<String>,
+    stuck_files: BTreeSet<String>,
     stuck_without_review: BTreeMap<String, usize>,
     does_not_converge: Vec<String>,
     declarations: usize,
@@ -568,6 +570,8 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
                         );
                     }
                     *counts.stuck.entry(code).or_default() += 1;
+                    counts.stuck_texts.insert(step.clone());
+                    counts.stuck_files.insert(unit.path.clone());
                     // Keep the occurrences of later steps aligned.
                     respelled.push(String::new());
                 }
@@ -679,6 +683,11 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         counts.stuck,
         counts.stuck_without_review,
         counts.does_not_converge.len(),
+    );
+    println!(
+        "Unfixed GQ 2 occurrences: {stuck} across {} files, {} distinct source texts (before edits, ignoring schema)",
+        counts.stuck_files.len(),
+        counts.stuck_texts.len(),
     );
     println!(
         "declarations compiled: {}; IR equal to the hand rewrite: {}; listed differences: {}; no counterpart: {}",
