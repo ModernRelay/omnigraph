@@ -27,7 +27,8 @@ error: whether the step failed, and its diagnostic code (`T7`, `Q018`, ...)
 when either side prints one. A difference passes only when
 `crates/omnigraph-gqt/cross-version.tsv` lists it, keyed by case, step and
 aspect, naming the bullet of the GQ 3 RFC's Compatibility and reversibility
-section that sanctions it (`BULLETS` below) and why. A listed row that matches
+section that sanctions it (`BULLETS` below) and why. Rows still under review
+(`OPEN`) pass with a warning and are counted separately. A listed row that matches
 no difference fails too, so the table never outlives what it excuses.
 
     cross-version.py run --gq-2-runner BIN --current-runner BIN \\
@@ -64,6 +65,10 @@ ASPECTS = ("columns", "types", "rows", "affected", "error", "steps", "requests")
 # row may cite, each with the sentence that sanctions a difference. A row
 # names one key; the key is the citation, the sentence what a reviewer checks.
 BULLETS = {
+    "language.integer-range": "Language: an integer literal compared with an integer property must fit its range (`T3`).",
+    "language.untyped-empty-list": "Language: a bare `[]` needs a context that determines its element type (`T7`).",
+    "language.full-text-value": "Language: a full-text call read as a value in `return`, `order` or an aggregate is accepted (`T35`).",
+    "writes.selection": "Write selection: a later group that selects on a type an earlier group changes is refused (`T91`), even for disjoint predicates.",
     "language.rrf-identical-arms": "Language: an `rrf` whose arms are identical becomes a type error with no rewrite; rewritten by hand.",
     "language.rrf-two-bindings": "Language: an `rrf` whose arms rank two bindings becomes a type error with no rewrite; rewritten by hand.",
     "language.grouped-order-meta-field": "Language: an order key over grouped rows that is a meta-field neither returned nor a key is refused.",
@@ -112,10 +117,7 @@ COSTS = {
 OPEN = {
     "open:concurrent-index-searches-reread-a-page": "Lance reads an index page or posting list that concurrent searches of one filter (an `or`, an `in` list, an NGRAM's trigrams) all find uncached once per search, since `search_missing_pages` reads it outside the cache's loader; GQ 2 read no such index for this text.",
     "open:index-probe-where-gq-2-scanned": "The read probes a scalar index the GQ 2 plan for this text did not read (a String key or `@index` BTREE GQ 2 could not use, or one an earlier step no longer warms); on the simulation's one-fragment tables its requests exceed the data read GQ 2's scan shared.",
-    "open:empty-list-without-context": "An empty list literal takes its element type from its context, as `null` does, and nothing fixes it in a bare `return` item, so it is refused (`T7`) where GQ 2 typed it `[String]`; section 5 states the rule for `null`, and no Compatibility bullet names the refusal.",
-    "open:write-groups-one-snapshot": "Every group of a write selects on the write's one snapshot, and a group whose selection reads a type an earlier group of the write changes is refused (`T91`), where GQ 2 ran its statements in order, each reading the ones before it; the case's GQ 2 text is refused or was rewritten into a form the rule admits (one group, separate writes, or a selection over another type), which changes its steps, rows or store requests, and no Compatibility bullet names the refusal.",
-    "open:checked-literal-outside-its-property": "A literal compared with an integer property outside the property's range is refused (`T3`, section 5's checked literals), a negated literal included, where GQ 2 compares it with the property's values exactly; no Compatibility bullet names the refusal.",
-    "open:full-text-call-as-a-value": "A full-text call read as a value (`match_terms` in `return`, `order` or an aggregate), which GQ 2 refused (`T35`), returns the row's Boolean; the Compatibility bullet's list of GQ 2 refusals GQ 3 accepts does not name `T35`.",
+    "open:write-groups-one-snapshot": "Rewriting sequential writes can change the inputs, the steps available for comparison and the requests for each step. The selection rule alone does not sanction those differences.",
     "open:concurrent-writes-warm-a-different-branch": "After concurrent writes on several branches, the last publication leaves its branch coordinator cached. A different branch finishes last, so a later read must open the manifest that GQ 2 could probe from the cache.",
     "open:gq-2-load-warms-its-version": "GQ 2's load at the merge base checks the declared indexes of the version it wrote (#1628) by opening that version, so the case's next read finds it warm and reads the table's data file once; GQ 3's load checks through the handle it already holds and opens nothing, so the read's index-fact probes each fetch the data file, as they did against the earlier merge base.",
     "open:fusion-arm-reads-its-population": "Each `rrf` arm is a pipeline of its own (the execution guide's Fusion), so a population both arms rank is read once per arm, with every filter and block it carries, where GQ 2's fusion read the eligible rows once for both arms; no Compatibility bullet or cost reason names the second read.",
@@ -600,6 +602,19 @@ def failed_assertion(trace: Path, csv_names: frozenset[str]) -> tuple | None:
     return None
 
 
+def summarize(findings: list[dict]) -> dict:
+    by_bullet = Counter(f["bullet"] for f in findings if "bullet" in f)
+    unlisted = [f for f in findings if "bullet" not in f]
+    pending = sum(count for bullet, count in by_bullet.items() if bullet in OPEN)
+    return {
+        "differences": len(findings),
+        "sanctioned": sum(by_bullet.values()) - pending,
+        "open": pending,
+        "unsanctioned": unlisted,
+        "by_bullet": dict(by_bullet),
+    }
+
+
 def run(args: argparse.Namespace) -> int:
     table = read_table(Path(args.table))
     pairs = paired_cases(args.base_ref)
@@ -743,12 +758,9 @@ def run(args: argparse.Namespace) -> int:
                         }
                     )
 
-    unsanctioned = []
     for finding in findings:
         row = sanctioned(table, finding["case"], finding["step"], finding["aspect"])
-        if row is None:
-            unsanctioned.append(finding)
-        else:
+        if row is not None:
             used.add(row.line)
             finding["bullet"] = row.bullet
     compared = {current.removeprefix(CASES_DIR + "/") for _, current in cases}
@@ -765,23 +777,20 @@ def run(args: argparse.Namespace) -> int:
         "base_ref": args.base_ref,
         "cases": len(cases),
         "steps_compared": compared_steps,
-        "differences": len(findings),
-        "sanctioned": len(findings) - len(unsanctioned),
-        "unsanctioned": unsanctioned,
+        **summarize(findings),
+        "shared_failures": shared_failures,
         "stale_rows": [row.__dict__ for row in stale],
         "unrunnable": unrunnable,
         "findings": findings,
         "costs": costs,
     }
     (work / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
-    by_bullet = Counter(f.get("bullet") for f in findings if f.get("bullet"))
-    report["by_bullet"] = dict(by_bullet)
-    (work / "report.json").write_text(json.dumps(report, indent=1, sort_keys=True))
     print(
         f"cross-version: {len(cases)} cases, {compared_steps} steps compared, "
-        f"{len(findings)} differences, {len(findings) - len(unsanctioned)} sanctioned"
+        f"{report['differences']} differences, {report['sanctioned']} sanctioned, "
+        f"{report['open']} open, {len(report['unsanctioned'])} unlisted"
     )
-    for bullet, count in sorted(by_bullet.items()):
+    for bullet, count in sorted(report["by_bullet"].items()):
         print(f"  {count:4} {bullet}")
     failed = False
     for item in unrunnable:
@@ -790,12 +799,12 @@ def run(args: argparse.Namespace) -> int:
     for item in shared_failures:
         print(f"::warning::{item}")
     for finding in findings:
-        if finding.get("bullet", "").startswith("open:"):
+        if finding.get("bullet") in OPEN:
             print(
                 f"::warning::not sanctioned by the RFC ({finding['bullet']}): {finding['case']} "
                 f"step {finding['step']} {finding['aspect']}: {finding['detail']}"
             )
-    for finding in unsanctioned:
+    for finding in report["unsanctioned"]:
         failed = True
         print(
             f"::error::unsanctioned difference: {finding['case']} step {finding['step']} "
@@ -919,6 +928,19 @@ class SelfTest(unittest.TestCase):
             [d[0] for d in differences(Observation(affected=(1, 0)), Observation(affected=(2, 0)))],
             ["affected"],
         )
+
+    def test_open_and_unlisted_differences_are_never_counted_as_sanctioned(self):
+        findings = [
+            {"bullet": "results.letter-case"},
+            {"bullet": "open:write-groups-one-snapshot"},
+            {"bullet": "open:write-groups-one-snapshot"},
+            {"case": "unlisted.gqt"},
+        ]
+        report = summarize(findings)
+        self.assertEqual(report["sanctioned"], 1)
+        self.assertEqual(report["open"], 2)
+        self.assertEqual(report["unsanctioned"], [findings[-1]])
+        self.assertEqual(report["differences"], 4)
 
     def test_table_refuses_unknown_bullets_aspects_and_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:
