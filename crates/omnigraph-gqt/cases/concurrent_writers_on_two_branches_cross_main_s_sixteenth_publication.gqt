@@ -57,14 +57,14 @@ branch merge later into main
 --- expect outcome: merged
 
 --- query
-query main_count() { match { $p: Person } return { count($p) as n } }
+query main_count() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 17}
 --- expect shape
 n: I64
 
 --- query
-query main_new_rows() { match { $p: Person $p.age >= 100 } return { $p.name, $p.age } }
+query main_new_rows() { match { $p: Person, $p.age >= 100 } return { $p.name, $p.age } }
 --- expect unordered
 {"p.name": "m", "p.age": 100}
 {"p.name": "n", "p.age": 300}
@@ -87,7 +87,7 @@ p.age: I32
 --- restart
 
 --- query
-query cold_main_count() { match { $p: Person } return { count($p) as n } }
+query cold_main_count() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 17}
 --- expect shape

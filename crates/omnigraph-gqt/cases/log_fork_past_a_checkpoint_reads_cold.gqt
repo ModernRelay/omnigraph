@@ -123,7 +123,7 @@ query f1() { insert Person { name: "f1", age: 101 } }
 --- query branch: fix
 query fork_count() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -135,7 +135,7 @@ n: I64
 --- query branch: fix
 query fork_edges() {
     match {
-        $p: Person
+        $p: Person,
         $p.age > 15
     }
     return { $p.name, $p.age }
@@ -154,7 +154,7 @@ p.age: I32
 --- query
 query main_count() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -176,7 +176,7 @@ branch create fix
 --- query branch: fix
 query fork_again() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
