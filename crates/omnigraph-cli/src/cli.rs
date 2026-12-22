@@ -17,9 +17,7 @@ use clap::{Parser, Subcommand};
 pub(crate) use crate::commands::history::{BranchCommand, ChangesCommand, CommitCommand};
 use crate::commands::history::{DiffArgs, SnapshotArgs};
 pub(crate) use crate::commands::maintenance::IndexCommand;
-use crate::commands::maintenance::{
-    CleanupArgs, OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
-};
+use crate::commands::maintenance::{CleanupArgs, OptimizeArgs};
 use crate::commands::query::{AliasArgs, CatalogueArgs, MutateArgs, QueryArgs};
 pub(crate) use crate::commands::schema::SchemaCommand;
 use crate::commands::schema::{InitArgs, LintArgs};
@@ -176,9 +174,6 @@ pub(crate) enum Command {
     // ── Storage / local graph ops ── direct storage or local files.
     /// Initialize a new graph from a schema
     Init(InitArgs),
-    /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// v19; create a fresh graph and load exported data to use v20
-    Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),
     /// Build or rebuild one branch's declared indexes
@@ -186,9 +181,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: IndexCommand,
     },
-    /// Deprecated spelling of `index rebuild --kind full-text`
-    #[command(hide = true)]
-    RebuildFullTextIndexes(RebuildFullTextIndexesArgs),
     /// Remove old Lance versions from every backing dataset of the graph (destructive)
     Cleanup(CleanupArgs),
     /// Validate queries against a schema (offline) or repo (repo-backed).
@@ -280,6 +272,16 @@ pub(crate) enum Command {
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
+    },
+    /// List the internal format versions this binary reads and writes by operation.
+    ///
+    /// Needs no target, operator configuration or credentials. A dash means
+    /// the operation has no versions in that column. Use snapshot --json
+    /// to inspect the storage version of a specific graph.
+    Formats {
+        /// Print one JSON object with a formats array. Empty sets are empty arrays.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the CLI version, the HTTP contract it speaks, and the storage
     /// formats it writes and serves.

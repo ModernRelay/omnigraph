@@ -1,4 +1,4 @@
-//! init/config scaffolding, schema plan/apply, graphs listing, version,
+//! init/config scaffolding, schema plan/apply, graphs listing, version, formats,
 //! and the built-in agent skill.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
@@ -66,6 +66,96 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
+}
+
+#[test]
+fn formats_lists_the_binarys_exact_capabilities_offline() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    fs::write(&config, "invalid: [").unwrap();
+    let local = || {
+        let mut command = cli();
+        command
+            .env_clear()
+            .env("OMNIGRAPH_HOME", home.path())
+            .current_dir(home.path())
+            .arg("--operator-config")
+            .arg(&config);
+        command
+    };
+    let report = output_success(local().args(["formats", "--json"]));
+    assert!(report.stderr.is_empty(), "{report:?}");
+    let json = parse_stdout_json(&report);
+
+    // Start from the declarations, independently of the CLI's operation
+    // projection, including purposes that can only read or only write.
+    let mut expected = BTreeMap::new();
+    for format in omnigraph_formats::all() {
+        for version in format.versions {
+            for &purpose in version.read_by.iter().chain(version.written_by) {
+                expected.entry((format.id, purpose)).or_insert_with(|| {
+                    serde_json::json!({
+                        "format": format.id,
+                        "purpose": purpose.0,
+                        "reads": format.reads(purpose).collect::<Vec<_>>(),
+                        "writes": format.writes(purpose).collect::<Vec<_>>(),
+                    })
+                });
+            }
+        }
+    }
+    assert_eq!(
+        json,
+        serde_json::json!({"formats": expected.values().collect::<Vec<_>>() })
+    );
+
+    let text = output_success(local().arg("formats"));
+    assert!(text.stderr.is_empty(), "{text:?}");
+    let human = stdout_string(&text);
+    let mut lines = human
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "));
+    assert_eq!(lines.next().as_deref(), Some("FORMAT PURPOSE READS WRITES"));
+    let rows: Vec<_> = lines.collect();
+    assert_eq!(rows.len(), expected.len());
+    for (row, (id, purpose)) in rows.iter().zip(expected.keys()) {
+        assert!(row.starts_with(&format!("{id} {} ", purpose.0)), "{row}");
+    }
+    for example in [
+        "graph.catalog create - 20",
+        "graph.catalog publish 20 20",
+        "graph.schema_ir validate 5 -",
+        "cluster.ledger CLI status 5 -",
+        "cluster.lock acquire 1,2,3 1,3",
+    ] {
+        assert!(rows.iter().any(|row| row == example), "{human}");
+    }
+
+    // The engine catalogue continues to report the graph storage stamp.
+    let catalogue = parse_stdout_json(&output_success(local().args([
+        "catalogue", "-e",
+        "query engine() { match { $e: @Engine } return { $e.current_internal_schema_version, $e.min_supported_internal_schema_version } }",
+        "--json",
+    ])));
+    let engine = &catalogue["rows"][0];
+    let catalog = |purpose| &expected[&("graph.catalog", omnigraph_formats::Purpose(purpose))];
+    assert_eq!(
+        catalog("create")["writes"][0],
+        engine["e.current_internal_schema_version"]
+    );
+    assert_eq!(
+        catalog("open")["reads"][0],
+        engine["e.min_supported_internal_schema_version"]
+    );
+
+    for flag in ["--target", "--profile", "--graph", "--as"] {
+        let output = output_failure(local().args(["formats", flag, "unused", "--json"]));
+        let error = parse_stdout_json(&output);
+        assert_eq!(error["error"], format!("formats does not accept {flag}"));
+        assert_eq!(error["disposition"]["effects"], "none");
+    }
+    assert_eq!(fs::read_to_string(&config).unwrap(), "invalid: [");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
 }
 
 #[cfg(unix)]
@@ -449,6 +539,14 @@ fn help_groups_commands_by_capability() {
     assert!(
         pos("optimize") < pos("cluster"),
         "direct commands should be listed before the control command"
+    );
+
+    assert!(pos("formats") < pos("version"));
+    let formats = stdout_string(&output_success(cli().args(["formats", "--help"])));
+    assert!(formats.contains("Usage: omnigraph formats"), "{formats}");
+    assert!(
+        formats.contains("--json") && formats.contains("internal format versions"),
+        "{formats}"
     );
 
     // Help must exit before target lookup or deployment input validation.
@@ -914,12 +1012,12 @@ fn schema_apply_json_adds_index_for_existing_property() {
         let dataset = snapshot.open_dataset("node:Person").await.unwrap();
         dataset.load_indices().await.unwrap().len()
     });
-    // iss-848: `schema apply` records the `@index` intent but defers the physical
+    // `schema apply` records the `@index` intent but defers the physical
     // index build (materialized later by ensure_indices/optimize; on this empty
     // table nothing builds anyway). So the physical index count is unchanged.
     assert_eq!(
         after_index_count, before_index_count,
-        "schema apply records @index intent but defers the physical build (iss-848)"
+        "schema apply records @index intent but defers the physical build"
     );
 }
 

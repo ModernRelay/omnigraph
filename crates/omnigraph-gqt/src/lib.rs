@@ -2,16 +2,16 @@
 
 use futures::FutureExt as _;
 use omnigraph::Session;
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::Omnigraph;
 use omnigraph::storage::StorageAdapter;
+use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::{DEFINITIONS, Engine};
-use omnigraph_compiler::{ParamMap, QueryResult};
 use omnigraph_gqt_core::concurrent::{ConcurrentStep, Pass, permutation};
 pub use omnigraph_gqt_core::runner_config;
 use omnigraph_gqt_core::runner_config::{Execution, SeamDirective};
 use omnigraph_gqt_core::{
-    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, QueryStep, Step, StepFail,
-    canonical_json, case_session, parse_case, run_session, seed_case,
+    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, Step, StepFail, canonical_json,
+    case_session, parse_case, run_session, seed_case,
 };
 pub use omnigraph_gqt_core::{ServerTarget, admit_served};
 use serde_json::Value;
@@ -39,19 +39,20 @@ pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
 pub const DEFAULT_CASE_TIMEOUT_SECS: u64 = 10;
 pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
 pub const ENGINE_ENV: &str = "OMNIGRAPH_GQ_ENGINE";
-/// The runner's input for the engine's publisher seam: a worker installs this
-/// [`SecondPublisher`] before it opens a graph.
+/// The runner's input for the engine's publisher and reader seams: a worker
+/// installs this [`SecondPublisher`] before it opens a graph.
 pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
 
-/// What a worker installs on the engine's publisher seam.
+/// What a worker installs on the engine's publisher seam and, with it, on the
+/// reader seam.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondPublisher {
     /// Nothing: a coordinator holds the `__manifest` publisher alone.
     Off,
-    /// The forwarder (`omnigraph::publisher_seam::Forwarder`): it
-    /// hands every call to the `__manifest` publisher it wraps, so the store
-    /// is written as under `Off`.
+    /// The forwarder (`omnigraph::publisher_seam::Forwarder`) and the reader's
+    /// (`omnigraph::reader_seam::ReadForwarder`): each hands every call to
+    /// what it wraps, so the store is written and read as under `Off`.
     Forwarder,
 }
 
@@ -111,26 +112,6 @@ impl ExecutionHost for GqtHost {
     }
     fn finish_seams(&self, guard: Self::StepGuard) -> Result<(), String> {
         dst_runner::finish_seams(guard)
-    }
-    fn active(&self) -> bool {
-        dst_runner::active()
-    }
-    fn reference_query<'a>(
-        &'a self,
-        session: &'a Session,
-        step: &'a QueryStep,
-        target: ReadTarget,
-        params: &'a ParamMap,
-    ) -> futures::future::BoxFuture<'a, Result<QueryResult, String>> {
-        async move {
-            session
-                .clone()
-                .with_read_executor(Arc::new(omnigraph_reference_engine::ReferenceEngine))
-                .query(target, &step.source, &step.name, params)
-                .await
-                .map_err(|error| error.to_string())
-        }
-        .boxed()
     }
     fn concurrent_step<'a, O: Observer>(
         &'a self,
@@ -403,16 +384,19 @@ async fn run_concurrent_step(
             run.draining_flag(),
         );
         let run = Arc::clone(&run);
-        measure::SESSION.scope(ctx, async move {
+        let scoped = measure::SESSION.scope(ctx, async move {
             let outcome = match run.start_session(index).await {
                 Ok(()) => run_session(observer, session, op, 0).await,
                 Err(aborted) => Err(aborted),
             };
             let script = run.finish_session(index).await;
             (outcome, script)
-        })
+        });
+        #[cfg(tokio_unstable)]
+        let scoped = dst_runner::atomic_lance_cpu(scoped);
+        scoped
     });
-    let results = futures::future::join_all(sessions).await;
+    let results = concurrent::join_in_order(sessions.collect()).await;
     let block = run.end();
     let sessions_evidence: Vec<Value> = step
         .sessions

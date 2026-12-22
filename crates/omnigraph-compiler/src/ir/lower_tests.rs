@@ -1069,7 +1069,6 @@ return { $c.name }
     ));
 }
 
-/// Reverse traversal: source binding is deferred when destination is the root.
 #[test]
 fn test_lower_reverse_traversal_defers_source_binding() {
     let catalog = setup();
@@ -1101,7 +1100,6 @@ return { $p.name }
     ));
 }
 
-/// Independent bindings (no traversal) still cross-join.
 #[test]
 fn test_lower_independent_bindings_still_cross_join() {
     let catalog = setup();
@@ -1126,7 +1124,6 @@ return { $p.name, $c.name }
     assert!(matches!(&ir.pipeline[1], IROp::NodeScan { variable, .. } if variable == "c"));
 }
 
-/// Destination binding without filters: no NodeScan, no post-expand filter.
 #[test]
 fn test_lower_destination_binding_without_filters() {
     let catalog = setup();
@@ -1197,7 +1194,6 @@ return { $c.name }
     ));
 }
 
-/// Wildcard $_ must not bridge unrelated components in the adjacency graph.
 #[test]
 fn test_lower_wildcard_does_not_bridge_components() {
     let catalog = setup();
@@ -1348,7 +1344,6 @@ return { $a.name }
     assert!(matches!(&ir.pipeline[3], IROp::Filter(_)));
 }
 
-/// Multiple filters on a single deferred binding.
 #[test]
 fn test_lower_multiple_filters_on_deferred_binding() {
     let catalog = setup();
@@ -1377,7 +1372,6 @@ return { $f.name }
     ));
 }
 
-/// Parameter in a deferred binding filter (unit test level).
 #[test]
 fn test_lower_param_filter_on_deferred_binding() {
     let catalog = setup();

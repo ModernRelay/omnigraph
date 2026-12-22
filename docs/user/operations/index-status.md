@@ -11,6 +11,10 @@ one read of each type's published state. `index status` and `index build` take
 their list of declared indexes from the same enumeration, so what a build
 builds on a freshly loaded graph is what the status calls `missing`.
 
+A new branch report reads the current branch head, even if another handle
+has advanced it and run cleanup. The report uses the schema and table versions
+from that same snapshot. A load receipt still reports the load's own commit.
+
 ## The states
 
 | State | Meaning | Cost to a read | Remedy |
@@ -72,12 +76,6 @@ runs. That is its steady state, not a fault, and answers are unchanged.
   be probed. A probe never starts less than a minute after the previous one, whether
   it succeeded or failed, so an unreadable graph cannot make the endpoint drive
   repeated reads. The `unsupported` count is a standing figure; alert on the others.
-- `omnigraph upgrade --check` adds an `indexes` section with one entry per
-  branch (`main` first): the same state counts `/readyz` carries, and any
-  `incompatible` index this binary will refuse to serve on that branch, so a
-  rebuild can be planned before the upgrade. A graph this binary cannot yet open
-  reports `checked: false`; a branch that cannot be read reports it on its own
-  entry.
 
 ## What it does not do
 

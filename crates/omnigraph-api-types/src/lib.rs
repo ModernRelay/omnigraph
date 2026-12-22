@@ -1,6 +1,5 @@
-//! Shared HTTP wire DTOs (RFC-009 Phase 2) — moved from
-//! omnigraph-server's api module so server and CLI share one definition
-//! and one engine-result -> DTO mapping per verb. Plain serde/utoipa
+//! Shared HTTP wire DTOs (RFC-009), so that the server and the CLI share one
+//! definition and one engine-result -> DTO mapping per verb. Plain serde/utoipa
 //! types; no transport, no server internals.
 
 use omnigraph::db::{
@@ -173,7 +172,7 @@ pub mod build {
 pub const GRAPH_COMMIT_PRECONDITION_HEADER: &str = "omnigraph-if-graph-commit";
 
 /// The `Accept` / `Content-Type` value that selects an Arrow IPC stream on the
-/// query routes (RFC 0051); JSON is the default.
+/// query routes (ADR 0051); JSON is the default.
 pub const ARROW_STREAM_MEDIA_TYPE: &str = "application/vnd.apache.arrow.stream";
 /// Response header carrying `ReadOutput.query_name` beside an Arrow IPC body.
 pub const QUERY_NAME_HEADER: &str = "omnigraph-query-name";
@@ -226,7 +225,7 @@ pub mod query_file_refusals {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields, rename_all = "snake_case")]
 pub struct SettingsRequest {
-    /// `engine`: `v1` or `v2`.
+    /// The only accepted engine is `v2`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schema(schema_with = engine_schema)]
     pub engine: Option<Engine>,
@@ -583,7 +582,8 @@ pub struct BranchMergeRequest {
     pub source: String,
     /// Target branch that will receive the merge. Defaults to `main`.
     pub target: Option<String>,
-    /// Delete the source branch after a successful merge. The deletion runs
+    /// Delete the source branch after a successful merge, unless it took a commit
+    /// the merge does not hold (`precondition_failed`). The deletion runs
     /// under its own `branch_delete` policy check; a refusal or failure is
     /// reported via `branch_deleted` / `branch_delete_error_details` on the response
     /// and never fails the already-landed merge.
@@ -734,7 +734,7 @@ pub struct ReadOutput {
     pub query_name: String,
     pub target: ReadTargetOutput,
     pub row_count: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Projection order, including columns omitted from every row because all values are null.
     pub columns: Vec<String>,
     #[schema(value_type = Value)]
     pub rows: Box<RawValue>,
@@ -1322,16 +1322,11 @@ pub struct CommitOutput {
     /// id, invisible to every branch read; only the former publishes.
     /// `graph_manifest_version` is then the detached version holding it.
     /// Always `kind == published`.
-    #[serde(default = "published_by_default")]
     pub published: bool,
-    /// Which kind of commit this is. Required on the wire; a legacy receipt
-    /// without it derives `published` or `unpublished` from `published`.
-    #[serde(default)]
-    #[schema(required = true)]
+    /// The commit kind determines whether this receipt is published.
     pub kind: CommitKind,
     /// The root of an unattached snapshot's chain, the snapshot's own id on
     /// a root; `null` for the other kinds.
-    #[serde(default)]
     pub root_commit_id: Option<String>,
 }
 
@@ -1349,20 +1344,26 @@ impl<'de> Deserialize<'de> for CommitOutput {
             merged_parent_commit_id: Option<String>,
             actor_id: Option<String>,
             created_at: i64,
-            #[serde(default = "published_by_default")]
             published: bool,
-            #[serde(default, deserialize_with = "deserialize_commit_kind")]
-            kind: Option<CommitKind>,
-            #[serde(default)]
+            kind: CommitKind,
             root_commit_id: Option<String>,
         }
 
         let receipt = Receipt::deserialize(deserializer)?;
-        let kind = receipt.kind.unwrap_or(if receipt.published {
-            CommitKind::Published
-        } else {
-            CommitKind::Unpublished
-        });
+        if receipt.published != (receipt.kind == CommitKind::Published) {
+            return Err(serde::de::Error::custom(
+                "commit kind contradicts published",
+            ));
+        }
+        match (receipt.kind, receipt.root_commit_id.as_deref()) {
+            (CommitKind::Unattached, Some(root)) if !root.is_empty() => {}
+            (CommitKind::Published | CommitKind::Unpublished, None) => {}
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "commit kind contradicts root_commit_id",
+                ));
+            }
+        }
         Ok(Self {
             graph_commit_id: receipt.graph_commit_id,
             graph_branch: receipt.graph_branch,
@@ -1372,30 +1373,18 @@ impl<'de> Deserialize<'de> for CommitOutput {
             actor_id: receipt.actor_id,
             created_at: receipt.created_at,
             published: receipt.published,
-            kind,
+            kind: receipt.kind,
             root_commit_id: receipt.root_commit_id,
         })
     }
 }
 
-fn deserialize_commit_kind<'de, D>(deserializer: D) -> Result<Option<CommitKind>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    CommitKind::deserialize(deserializer).map(Some)
-}
-
-fn published_by_default() -> bool {
-    true
-}
-
 /// `published`: a commit of a branch's lineage. `unpublished`: a proposal
 /// (`as commit`) awaiting `commit publish`. `unattached`: an unattached
 /// snapshot (`as unattached branch`), which never publishes.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CommitKind {
-    #[default]
     Published,
     Unpublished,
     Unattached,
@@ -2154,7 +2143,7 @@ pub struct ChangeRequest {
 /// Body for `POST /queries/{name}` — invokes the server-side stored query
 /// named in the path. The query source and name come from the registry,
 /// never the body; only the runtime inputs are supplied here.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct InvokeStoredQueryRequest {
     /// JSON object keyed by declared parameter name. Unknown names are
@@ -2169,13 +2158,9 @@ pub struct InvokeStoredQueryRequest {
     /// mutation). Mutually exclusive with `branch`.
     #[serde(default)]
     pub snapshot: Option<String>,
-    /// The kind the caller expects: `Some(false)` for
-    /// `omnigraph query <name>`, `Some(true)` for `omnigraph mutate <name>`.
-    /// When set and it disagrees with the stored query's actual kind, the
-    /// server rejects the call (400) so the verb asserts the kind. `None`
-    /// (the default) skips the check — preserving older clients and aliases.
-    #[serde(default)]
-    pub expect_mutation: Option<bool>,
+    /// Required even for a parameterless query. Use `false` for a read or
+    /// `true` for a mutation. A mismatch returns 400 before execution.
+    pub expect_mutation: bool,
 }
 
 /// Response for `POST /queries/{name}`: the read envelope for a stored
@@ -2317,20 +2302,11 @@ pub struct SchemaApplyOutput {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct SchemaOutput {
     pub schema_source: String,
-    /// The graph's physical system column spellings: `__id`/`__src`/`__dst`
-    /// on current-vintage graphs, `id`/`src`/`dst` on legacy ones. This is
-    /// storage discovery for loaders, exports and raw readers of mixed
-    /// vintages; query results address identity and endpoints through the
-    /// meta-fields `@id`, `@src` and `@dst` on every vintage. Optional for
-    /// compatibility with servers predating the field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub system_columns: Option<SystemColumnsOutput>,
-    /// The engine catalogue's built-in `@` types as `.pg`-style
-    /// declarations, listed beside the graph's own schema: read-only rows
-    /// the binary derives from its registries, never part of the schema
-    /// source above. Optional for compatibility with servers predating it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub catalogue_source: Option<String>,
+    /// Physical system columns (`__id`, `__src`, `__dst`). Queries use
+    /// the meta-fields `@id`, `@src` and `@dst`.
+    pub system_columns: SystemColumnsOutput,
+    /// Read-only declarations of the engine catalogue's built-in `@` types.
+    pub catalogue_source: String,
 }
 
 /// A graph's system column spellings (see `SchemaOutput::system_columns`).
@@ -2373,11 +2349,6 @@ pub struct IngestRequest {
         example = "{\"type\": \"Person\", \"data\": {\"name\": \"Alice\", \"age\": 30}}\n{\"type\": \"Person\", \"data\": {\"name\": \"Bob\", \"age\": 25}}"
     )]
     pub data: String,
-    /// On `POST /load`, `true` asks for validation only (default `false`).
-    /// Older servers can ignore this flag and publish. Use `POST /load/check`,
-    /// which always validates without writing, regardless of this field.
-    #[serde(default)]
-    pub check: Option<bool>,
 }
 
 /// Query parameters for `POST /load/ndjson` and `POST /load/ndjson/check`.
@@ -2395,11 +2366,6 @@ pub struct GraphBatchLoadQuery {
     /// match. `overwrite` replaces every type represented in the batch.
     #[param(value_type = LoadModeSchema)]
     pub mode: LoadMode,
-    /// On `POST /load/ndjson`, `true` asks for validation only (default `false`).
-    /// Older servers can ignore this flag and publish. Use `POST /load/ndjson/check`,
-    /// which always validates without writing, regardless of this parameter.
-    #[serde(default)]
-    pub check: Option<bool>,
     /// What a faulty record does: `fail` (the default) refuses the whole load,
     /// `skip` rejects record-level faults (an unparseable line, an unknown
     /// type, a value of the wrong type) and lists the rejected records.
@@ -2754,7 +2720,7 @@ pub struct HealthOutput {
     pub source_version: Option<String>,
 }
 
-/// The readiness witness of one replica (`GET /readyz`, RFC 0049): whether
+/// The readiness witness of one replica (`GET /readyz`, ADR 0049): whether
 /// it is serving or draining, the applied revision it booted from, and how
 /// many graphs it does and does not serve. Unauthenticated, so it carries
 /// no graph id: those stay behind `GET /graphs`.
@@ -3183,8 +3149,6 @@ pub struct ChangeDiffRefusalOutput {
 pub enum BranchStartRefusalReason {
     /// HTTP 409: the commit was written under an earlier schema.
     SchemaChanged,
-    /// HTTP 409: the commit was written before the storage upgrade.
-    EarlierStorageFormat,
     /// HTTP 409: the branch that wrote the commit was deleted, and may have
     /// been created again under the same name since.
     BranchDeleted,
@@ -3263,7 +3227,7 @@ pub struct SuggestionOutput {
     pub edits: Vec<TextEditOutput>,
 }
 
-/// The diagnostics contract for a refused query (RFC 0047): a stable code
+/// The diagnostics contract for a refused query (ADR 0047): a stable code
 /// (`Q…` parse, `T…` typecheck); where the failure is, as a source position
 /// or as the stage and expression when it is post-parse; what was expected or
 /// violated; and one concrete fix, absent when `expected` names the decision.
@@ -4045,7 +4009,7 @@ pub fn read_target_output(target: &ReadTarget) -> ReadTargetOutput {
     }
 }
 
-// ─── MR-668 — management endpoint shapes ──────────────────────────────────
+// ─── Management endpoint shapes ───────────────────────────────────────────
 
 /// One entry in the response from `GET /graphs`. Cluster operators
 /// consume this list to discover which graphs the server is currently
@@ -4478,7 +4442,7 @@ mod tests {
         );
     }
 
-    /// A read's ranking renders in the RFC 0047 wire shape, its order read
+    /// A read's ranking renders in the ADR 0047 wire shape, its order read
     /// off the search function; the envelope reads back unchanged (the
     /// remote CLI prints what it decoded), and an envelope without one stays
     /// without one.
@@ -4528,13 +4492,16 @@ mod tests {
             json!({"by": "rrf", "order": "descending", "exhaustive": true, "score_columns": ["score"]})
         );
 
-        let unranked = serde_json::to_value(
+        let mut unranked = serde_json::to_value(
             read_output("q".to_string(), &ReadTarget::branch("main"), result(), None).unwrap(),
         )
         .unwrap();
         assert!(unranked.get("ranking").is_none());
-        let decoded: ReadOutput = serde_json::from_value(unranked).unwrap();
+        let decoded: ReadOutput = serde_json::from_value(unranked.clone()).unwrap();
         assert!(decoded.ranking.is_none());
+        assert_eq!(unranked["columns"], json!([]));
+        unranked.as_object_mut().unwrap().remove("columns");
+        assert!(serde_json::from_value::<ReadOutput>(unranked).is_err());
     }
 
     /// `SettingsRequest` has one field per `request` row of the definition,
@@ -4734,68 +4701,54 @@ mod tests {
     }
 
     #[test]
-    fn commit_receipts_infer_legacy_kind_and_preserve_explicit_kind() {
-        let receipt = || {
-            json!({
-                "graph_commit_id": "commit",
-                "graph_branch": "feature",
-                "graph_manifest_version": 9_223_372_036_854_775_809u64,
-                "parent_commit_id": "parent",
-                "merged_parent_commit_id": "merged_parent",
-                "actor_id": "actor",
-                "created_at": 1714000000000000i64
-            })
-        };
-        for (published, kind, expected) in [
-            (None, None, CommitKind::Published),
-            (Some(true), None, CommitKind::Published),
-            (Some(false), None, CommitKind::Unpublished),
-            (
-                Some(false),
-                Some(CommitKind::Published),
-                CommitKind::Published,
-            ),
-            (
-                Some(true),
-                Some(CommitKind::Unpublished),
-                CommitKind::Unpublished,
-            ),
-            (
-                Some(false),
-                Some(CommitKind::Unattached),
-                CommitKind::Unattached,
-            ),
+    fn commit_receipts_require_consistent_publication_and_kind() {
+        let mut receipt = json!({
+            "graph_commit_id": "commit",
+            "graph_branch": "feature",
+            "graph_manifest_version": 9_223_372_036_854_775_809u64,
+            "parent_commit_id": "parent",
+            "merged_parent_commit_id": "merged_parent",
+            "actor_id": "actor",
+            "created_at": 1714000000000000i64
+        });
+        for kind in [
+            CommitKind::Published,
+            CommitKind::Unpublished,
+            CommitKind::Unattached,
         ] {
-            let mut wire = receipt();
-            if let Some(published) = published {
-                wire["published"] = json!(published);
-            }
-            if let Some(kind) = kind {
-                wire["kind"] = json!(kind);
-                if kind == CommitKind::Unattached {
-                    wire["root_commit_id"] = json!("root");
-                }
-            }
-            let decoded: CommitOutput = serde_json::from_value(wire.clone()).unwrap();
-            assert_eq!(decoded.kind, expected, "{wire}");
-            wire["published"] = json!(published.unwrap_or(true));
-            wire["kind"] = json!(expected);
-            wire.as_object_mut()
-                .unwrap()
-                .entry("root_commit_id")
-                .or_insert(json!(null));
-            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
-        }
+            receipt["published"] = json!(kind == CommitKind::Published);
+            receipt["kind"] = json!(kind);
+            receipt["root_commit_id"] = json!((kind == CommitKind::Unattached).then_some("root"));
+            let decoded: CommitOutput = serde_json::from_value(receipt.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), receipt);
+            let mut extended = receipt.clone();
+            extended["future_field"] = json!("ignored");
+            assert_eq!(CommitOutput::deserialize(extended).unwrap().kind, kind);
 
-        let mut wire = receipt();
-        wire["future_field"] = json!("ignored");
-        let decoded = CommitOutput::deserialize(wire).unwrap();
-        assert_eq!(decoded.kind, CommitKind::Published);
-
-        for kind in [json!(null), json!("unknown")] {
-            let mut wire = receipt();
-            wire["kind"] = kind;
-            assert!(serde_json::from_value::<CommitOutput>(wire).is_err());
+            for key in ["published", "kind"] {
+                let mut missing = receipt.clone();
+                missing.as_object_mut().unwrap().remove(key);
+                assert!(
+                    serde_json::from_value::<CommitOutput>(missing).is_err(),
+                    "{key}"
+                );
+            }
+            for (key, value) in [
+                ("published", json!(kind != CommitKind::Published)),
+                ("kind", json!(null)),
+                ("kind", json!("unknown")),
+                (
+                    "root_commit_id",
+                    json!((kind != CommitKind::Unattached).then_some("root")),
+                ),
+            ] {
+                let mut invalid = receipt.clone();
+                invalid[key] = value;
+                assert!(
+                    serde_json::from_value::<CommitOutput>(invalid).is_err(),
+                    "{key}"
+                );
+            }
         }
     }
 

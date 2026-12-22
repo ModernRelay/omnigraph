@@ -1526,7 +1526,9 @@ async fn init_output_failure_preserves_the_initialized_graph() {
 #[tokio::test]
 async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
     use crate::client::GraphClient;
-    use crate::commands::maintenance::rebuild_full_text_indexes;
+    use crate::commands::maintenance::{
+        IndexCommand, IndexRebuildArgs, IndexRebuildKind, MaintenanceScope, run_index,
+    };
 
     for json in [false, true] {
         for fault in [OutputFault::AfterPrefix, OutputFault::Flush] {
@@ -1595,22 +1597,30 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 bytes: Vec::new(),
             };
             let mut stderr = Vec::new();
+            let operator = crate::operator::InvocationConfig::at(None, None);
+            let target = direct_test_target(&uri, false);
+            let scope = MaintenanceScope {
+                operator: &operator,
+                target: &target,
+                graph: None,
+                actor: Some("maintenance-operator"),
+                yes: false,
+            };
+            let rebuild = || {
+                IndexCommand::Rebuild(IndexRebuildArgs {
+                    kind: IndexRebuildKind::FullText,
+                    branch: "search".to_owned(),
+                    json,
+                })
+            };
             let result = crate::admission::scope(
                 false,
-                rebuild_full_text_indexes(
-                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))
-                        .unwrap(),
-                    "search",
-                    Some("maintenance-operator"),
-                    json,
-                    &mut stdout,
-                    &mut stderr,
-                ),
+                run_index(rebuild(), scope, &mut stdout, &mut stderr),
             )
             .await;
             assert_eq!(result.is_ok(), matches!(fault, OutputFault::Flush));
             let error = finish(
-                result.map(|()| Completion::success()),
+                result,
                 None,
                 None,
                 json.then_some(MachineErrors::Json),
@@ -1660,21 +1670,13 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
             };
             let error = crate::admission::scope(false, async {
                 crate::scope::report(
-                    &crate::operator::InvocationConfig::at(None, None),
-                    &direct_test_target(&uri, false),
+                    &operator,
+                    &target,
                     None,
                     Some(crate::scope::WriteScope::Branch("search")),
                     &mut stderr,
                 )?;
-                rebuild_full_text_indexes(
-                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))?,
-                    "search",
-                    Some("maintenance-operator"),
-                    json,
-                    &mut stdout,
-                    &mut stderr,
-                )
-                .await
+                run_index(rebuild(), scope, &mut stdout, &mut stderr).await
             })
             .await
             .unwrap_err();

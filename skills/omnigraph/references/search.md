@@ -56,8 +56,11 @@ vector. Vectors from older `omnigraph embed` builds embedded a
 By default it fills missing vectors. Load the output explicitly afterward.
 
 Use the same file/spec form with `--reembed-all` to replace selected vectors,
-or `--clean` to remove them. `--type` and `--select` narrow the records. A seed
-manifest is an alternative:
+or `--clean` to remove them. `--type` and `--select` narrow the records.
+For `--seed`, put the input path in `sources.raw_seed` and the spec in
+`embeddings` in a YAML manifest. Set `artifacts.embedded_seed` for the output
+or omit `artifacts` to use `./build/seed.embedded.jsonl`. Paths are relative
+to the manifest.
 
 ```bash
 omnigraph embed --seed embed-config.yaml --reembed-all
@@ -269,8 +272,8 @@ are `OMNIGRAPH_EMBED_DEADLINE_MS`, `OMNIGRAPH_EMBED_TIMEOUT_MS`,
 `OMNIGRAPH_EMBED_RETRY_ATTEMPTS`, and `OMNIGRAPH_EMBED_RETRY_BACKOFF_MS`;
 `OMNIGRAPH_EMBEDDINGS_MOCK` forces the mock provider.
 
-For a served graph, declare a named provider under `providers.embedding` in
-`cluster.yaml` and bind it with `graphs.<id>.embedding_provider`. API keys must
+For a served graph, set `providers.embedding.<name>.kind` in `cluster.yaml`
+and bind the profile with `graphs.<id>.embedding_provider`. API keys must
 be `${ENV_VAR}` references and are resolved by the server at startup. Generated
 vectors are finite, nonzero, and L2-normalized.
 

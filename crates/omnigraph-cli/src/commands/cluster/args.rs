@@ -87,15 +87,6 @@ pub(crate) enum ClusterCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Convert v1 to legacy v2 or normalize completed v2 receipts on a stopped cluster.
-    UpgradeLedger {
-        /// Attest prior writers and accepted graph/control I/O are quiescent.
-        #[arg(long, required = true)]
-        writers_stopped: bool,
-        /// Emit JSON.
-        #[arg(long)]
-        json: bool,
-    },
     /// Create an empty managed cluster and return its complete identity.
     Create {
         name: String,

@@ -11,7 +11,6 @@ use sha2::{Digest, Sha256};
 
 use crate::commit_graph::GraphCommit;
 use crate::error::{OmniError, Result};
-use crate::migrations::CLEANUP_RELEASE_STAMP;
 use crate::publisher::{ManifestBatchPublisher, RowIntent};
 use crate::{BranchRows, GraphLineageRow, MAIN_BRANCH_HEAD_KEY};
 
@@ -35,9 +34,12 @@ impl ReleaseSnapshot {
     /// fork that still carries its parent's head or a control-only successor.
     pub async fn from_dataset(dataset: &Dataset) -> Result<Self> {
         Self::from_lineage(
-            &crate::state::read_manifest_rows_projected(dataset)
-                .await?
-                .head,
+            &{
+                let reader = crate::reader_seam::reader_for(dataset);
+                let at = reader.opened_at(dataset).await?;
+                reader.rows_projected(dataset, at).await?
+            }
+            .head,
         )
     }
     pub fn from_lineage(row: &GraphLineageRow) -> Result<Self> {
@@ -364,10 +366,10 @@ impl ReleaseHead {
                 "a cleanup release must be read from main",
             ));
         }
+        crate::migrations::guard_stamp(main)?;
         let Some(raw) = main.manifest().config.get(RELEASE_KEY) else {
             return Ok(None);
         };
-        CleanupRelease::require_stamp(crate::migrations::guard_stamp(main)?)?;
         // Fixed-size IDs, hashes and integer versions bound this independently
         // of the number of floors, bases and pins.
         if raw.len() > 512 {
@@ -529,15 +531,6 @@ impl CleanupRelease {
             }
         }
         Ok(release)
-    }
-
-    pub(crate) fn require_stamp(stamp: u32) -> Result<()> {
-        if stamp < CLEANUP_RELEASE_STAMP {
-            return Err(OmniError::manifest(format!(
-                "durable cleanup releases require a fresh graph at format v{CLEANUP_RELEASE_STAMP}; this graph is v{stamp}"
-            )));
-        }
-        Ok(())
     }
 
     pub fn completed_retains(&self, at: &ReleaseSnapshot) -> bool {

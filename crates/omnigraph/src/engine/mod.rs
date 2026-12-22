@@ -65,7 +65,7 @@ use expr::*;
 use scan::*;
 use search::*;
 use typed_value::{check_array_type, typed_literal_to_array};
-pub(crate) use typed_value::{fill_declared_params, validate_params};
+pub(crate) use typed_value::{check_stored_schema, fill_declared_params, validate_params};
 
 use bind::bind;
 pub(crate) use constant::evaluate_constant;
@@ -222,7 +222,6 @@ pub(crate) fn plan_traverses(plan: &PhysicalPlan) -> bool {
         .any(|(_, node)| matches!(node, PhysicalNode::Expand { .. }))
 }
 
-/// The table key of an edge type's dataset.
 pub(crate) fn edge_table_key(edge_type: &str) -> String {
     format!("edge:{edge_type}")
 }

@@ -6,7 +6,9 @@ description: >-
   release publishes before it is unpacked. No package manager runs: the runner
   image's apt sources are not on the build's path. The release and publish
   workflows build a source commit that may predate this action, so they keep
-  their own install step.
+  their own install step. The last step registers rustc-error-matcher.json,
+  so every later step's compiler and clippy errors become error annotations
+  on the job, each with its file, line and message.
 runs:
   using: composite
   steps:
@@ -65,3 +67,7 @@ runs:
         tar -xzf "$tools/mold.tar.gz" -C "$tools"
         echo "$tools/mold-${MOLD_VERSION}-${mold_arch}-linux/bin" >> "$GITHUB_PATH"
         "$tools/mold-${MOLD_VERSION}-${mold_arch}-linux/bin/mold" --version
+
+    - name: Register the compiler error matcher
+      shell: bash
+      run: echo "::add-matcher::$GITHUB_ACTION_PATH/rustc-error-matcher.json"

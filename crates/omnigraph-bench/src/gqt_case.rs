@@ -79,7 +79,6 @@ pub struct ScenarioCase {
 }
 
 impl ScenarioCase {
-    /// The case measuring `step`.
     pub fn measuring(self, step: MeasuredStep) -> GqtCaseV1 {
         GqtCaseV1 {
             version: 1,
@@ -276,8 +275,7 @@ fn block_run(case: &Case, selected: usize) -> Option<BlockRun> {
     })
 }
 
-/// The admission of a host with neither the DST runner's gate nor the
-/// reference engine, at the bench host's worker bounds.
+/// The bench host runs without the DST gate and enforces its own worker limits.
 pub(crate) fn admit_case(case: &Case) -> Result<(), String> {
     omnigraph_gqt_core::admit_ungated_case(case, "the bench host", |block| {
         if block.measured {
@@ -663,10 +661,7 @@ fn validate_run(
     {
         return Err("gqt-v1 requires a manual local reset and a 1..=3600 second budget".into());
     }
-    if matches!(environment.backend, Backend::S3 { .. })
-        && protocol.reset != ResetMode::Clone
-        && !started_server(environment.target, protocol.reset)
-    {
+    if matches!(environment.backend, Backend::S3 { .. }) && protocol.reset != ResetMode::Clone {
         return Err(
             "gqt-v1 reaches an S3 store under reset: clone, embedded or through a server started per repetition".into(),
         );
@@ -679,15 +674,14 @@ fn validate_run(
             }
         }
         Target::Server => {
-            if !(protocol.reset == ResetMode::None
-                || started_server(environment.target, protocol.reset))
+            if !matches!(protocol.reset, ResetMode::None | ResetMode::Clone)
                 || protocol.attribution != crate::case::Attribution::Off
             {
                 return Err(
                     "served execution requires reset: none (a provisioned graph) or reset: clone (a server started per repetition over the frozen cluster root), and attribution: off".into(),
                 );
             }
-            if started_server(environment.target, protocol.reset)
+            if protocol.reset == ResetMode::Clone
                 && environment.network_position != NetworkPosition::SameHost
             {
                 return Err(
@@ -699,12 +693,9 @@ fn validate_run(
     Ok(())
 }
 
-/// Whether a point of `target` under `reset` runs against a server the run
-/// starts per repetition: `clone`, over the frozen cluster root, and
-/// `rebuild`, the level of records written before the clone level, which no
-/// run plans anymore.
-pub fn started_server(target: Target, reset: ResetMode) -> bool {
-    target == Target::Server && matches!(reset, ResetMode::Clone | ResetMode::Rebuild)
+/// The run starts a fresh server over a frozen cluster root for each repetition.
+fn started_server(target: Target, reset: ResetMode) -> bool {
+    target == Target::Server && reset == ResetMode::Clone
 }
 
 fn validate_step(step: &MeasuredStep) -> Result<(), String> {
@@ -1107,49 +1098,6 @@ pub(crate) fn admit_point_queries(
         iterations: reads,
     })
 }
-/// Explicit CLI inputs are frozen by their supplied paths and need not live in a catalog.
-pub fn override_sources(
-    mut plan: PlannedGqt,
-    dataset: Option<&Path>,
-    queries: Option<&Path>,
-) -> Result<PlannedGqt, String> {
-    if let Some(path) = dataset {
-        plan.dataset = DatasetRecipe::Gqt {
-            source: read_source(path)?,
-        };
-        plan.definition.fixture = GqtFixture::Dataset {
-            path: path.to_path_buf(),
-        };
-    }
-    if let Some(path) = queries {
-        plan.queries = read_source(path)?;
-        plan.definition.workload.queries = path.to_path_buf();
-    }
-    let parsed = plan.queries.parse()?;
-    admit_one_point(&parsed)?;
-    plan.definition.protocol.deadline_seconds = Some(budget_seconds(parsed.runner.timeout_ms));
-    let dataset = match &plan.dataset {
-        DatasetRecipe::Gqt { source } => source.parse()?,
-        DatasetRecipe::Registered { preparation, .. } => preparation.parse()?,
-    };
-    plan.cache_condition = admit_point_queries(
-        &parsed,
-        &plan.definition.workload.measured_step,
-        plan.definition.environment.target,
-        plan.definition.protocol.reset,
-    )?;
-    plan.block = block_run(&parsed, plan.definition.workload.measured_step.ordinal);
-    plan.needs_indices = dataset.needs_indices || parsed.needs_indices;
-    plan.recipe_sha256 = recipe_hash(&plan.dataset)?;
-    plan.case_digest = typed_sha256(&plan.definition).map_err(|e| e.to_string())?;
-    plan.planned_sha256 = plan.planned_hash()?;
-    plan.revalidate()?;
-    if serde_json::to_vec(&plan).map_err(|e| e.to_string())?.len() > 256 * 1024 {
-        return Err("frozen inputs exceed 256 KiB protocol budget".into());
-    }
-    Ok(plan)
-}
-
 /// The read step kinds a served workload may contain anywhere in its program
 /// without further condition; `served_step_refusal` admits the writes.
 pub const SERVED_READ_KINDS: [StepKind; 4] = [

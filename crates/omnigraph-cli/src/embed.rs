@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 
 #[derive(Debug, Args, Clone)]
 pub(crate) struct EmbedArgs {
-    /// Seed manifest path
+    /// YAML manifest with sources.raw_seed, embeddings and optional artifacts.embedded_seed
     #[arg(long, conflicts_with_all = ["input", "output", "spec"])]
     pub seed: Option<PathBuf>,
     /// Raw seed JSONL input path
@@ -154,14 +154,9 @@ impl TryFrom<RawEmbedSpec> for EmbedSpec {
 
 #[derive(Debug, Clone, Deserialize)]
 struct SeedManifest {
-    #[serde(default)]
-    sources: Option<SeedSources>,
-    #[serde(default)]
+    sources: SeedSources,
     artifacts: Option<SeedArtifacts>,
-    #[serde(default)]
-    embeddings: Option<EmbedSpec>,
-    #[serde(default)]
-    seed: Option<LegacySeed>,
+    embeddings: EmbedSpec,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -172,11 +167,6 @@ struct SeedSources {
 #[derive(Debug, Clone, Deserialize)]
 struct SeedArtifacts {
     embedded_seed: PathBuf,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct LegacySeed {
-    data: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -212,11 +202,16 @@ pub(crate) fn resolve_embed_job(args: &EmbedArgs) -> Result<EmbedJob> {
     let type_filter = args.types.iter().cloned().collect::<HashSet<_>>();
 
     let (input, output, spec) = if let Some(seed_path) = &args.seed {
-        let manifest = load_seed_manifest(seed_path)?;
+        let base = seed_path.parent().unwrap_or(Path::new("."));
+        let manifest: SeedManifest = yaml_serde::from_str(&fs::read_to_string(seed_path)?)?;
+        let output = manifest.artifacts.map_or_else(
+            || PathBuf::from("./build/seed.embedded.jsonl"),
+            |artifacts| artifacts.embedded_seed,
+        );
         (
-            manifest.raw_seed,
-            args.output.clone().unwrap_or(manifest.embedded_seed),
-            manifest.spec,
+            base.join(manifest.sources.raw_seed),
+            base.join(output),
+            manifest.embeddings,
         )
     } else {
         let input = args
@@ -366,40 +361,6 @@ fn temp_output_path(output: &Path) -> PathBuf {
 
 fn load_embed_spec(path: &Path) -> Result<EmbedSpec> {
     Ok(serde_json::from_str(&fs::read_to_string(path)?)?)
-}
-
-struct ResolvedSeedManifest {
-    raw_seed: PathBuf,
-    embedded_seed: PathBuf,
-    spec: EmbedSpec,
-}
-
-fn load_seed_manifest(path: &Path) -> Result<ResolvedSeedManifest> {
-    let base_dir = path
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or(std::env::current_dir()?);
-    let manifest: SeedManifest = yaml_serde::from_str(&fs::read_to_string(path)?)?;
-    let raw_seed = manifest
-        .sources
-        .as_ref()
-        .map(|sources| sources.raw_seed.clone())
-        .or_else(|| manifest.seed.as_ref().map(|seed| seed.data.clone()))
-        .ok_or_else(|| eyre!("seed manifest is missing sources.raw_seed"))?;
-    let embedded_seed = manifest
-        .artifacts
-        .as_ref()
-        .map(|artifacts| artifacts.embedded_seed.clone())
-        .unwrap_or_else(|| PathBuf::from("./build/seed.embedded.jsonl"));
-    let spec = manifest
-        .embeddings
-        .ok_or_else(|| eyre!("seed manifest is missing embeddings"))?;
-
-    Ok(ResolvedSeedManifest {
-        raw_seed: base_dir.join(raw_seed),
-        embedded_seed: base_dir.join(embedded_seed),
-        spec,
-    })
 }
 
 impl RowSelector {

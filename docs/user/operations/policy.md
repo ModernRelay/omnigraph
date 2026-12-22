@@ -140,14 +140,14 @@ the unpublished commit. Writing an unpublished commit
 needs no new action: a mutation `as commit` is a `change` on its branch and a
 merge `as commit` is a `branch_merge`, so an actor with ordinary write rights
 can omit `as commit`; this is a voluntary review workflow, not an approval
-boundary (see [Unpublished graph commits](../../rfcs/2026-10-10-unpublished-graph-commits.md)).
+boundary (see [Unpublished commits](../branching/index.md#unpublished-commits)).
 A mutation `as unattached branch` is likewise a `change` on the branch it
 records as its target: the first write's branch, and for a write `on "<id>"`
 the target the base snapshot recorded, whatever branch the request names.
 `commit list --unattached` and a query `--snapshot <id>` of an unattached
 snapshot need `read` on that recorded target; `commit show <id>` keeps its
 scope-free `read`; `commit drop` takes `commit_drop` on the recorded target as
-for an unpublished commit (see [Unattached graph branches](../../rfcs/2026-10-11-unattached-graph-branches.md)).
+for an unpublished commit (see [Unattached branches](../branching/index.md#unattached-branches)).
 
 ### Restrict branch creation and merge
 
@@ -260,10 +260,8 @@ With the [readers policy](#bind-a-policy), `act-alice` gets:
 - With `branch`, `actions` lists the actions allowed on it: `read`, `export`,
   `change` and `maintain` (served optimize asks it on `main`), and
   `branch_delete`, `commit_publish`, `commit_drop` and `schema_apply` with that
-  branch as their target. Schema apply and the
-  system-column upgrade target `main` only, and a storage upgrade authorizes
-  each live branch, so `schema_apply` on another branch does not make schema
-  apply possible there. The direct CLI also checks `branch_claim` for an
+  branch as their target. Schema apply targets `main` only, so `schema_apply` on
+  another branch does not make schema apply possible there. The direct CLI also checks `branch_claim` for an
   explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.

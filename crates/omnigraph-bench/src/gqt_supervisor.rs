@@ -16,8 +16,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::executable::Executable;
-use crate::gqt_case::BoundGqt as ValidatedCase;
-use crate::gqt_runner::GqtRepObservation as RepObservation;
+use crate::gqt_case::BoundGqt;
+use crate::gqt_runner::GqtRepObservation;
 
 use crate::gqt_protocol::{
     ChildFrameV2, MAX_WORKER_FRAME_BYTES, ParentFrameV2, WORKER_PROTOCOL_VERSION, WorkerBuildV1,
@@ -56,7 +56,7 @@ pub(crate) struct SupervisionInput {
     /// before its clone root is witnessed; the other routes, whose phases
     /// nothing reads, when this input is built.
     pub repetition_started: Instant,
-    pub case: ValidatedCase,
+    pub case: BoundGqt,
     pub worker_scratch_root: PathBuf,
     pub deadline: Option<Duration>,
     #[cfg(test)]
@@ -77,7 +77,7 @@ pub(crate) struct SupervisorPhases {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SupervisedRepetition {
-    pub sample: RepObservation,
+    pub sample: GqtRepObservation,
     pub worker_build: WorkerBuildV1,
     pub machine: MachineIdentityV1,
     pub phases: SupervisorPhases,
@@ -768,7 +768,7 @@ impl WorkerProcess {
         stage: WorkerStageV1,
         code: String,
         message: String,
-        settled_sample: Option<Box<RepObservation>>,
+        settled_sample: Option<Box<GqtRepObservation>>,
     ) -> RunnerResult<T> {
         let status = self.wait_for_exit(REAP_DEADLINE).ok();
         let group_gone = process_group_is_gone(self.process_group).unwrap_or(false);
@@ -1301,7 +1301,7 @@ fn wait_for_process_group_gone(process_group: i32, timeout: Duration) -> Result<
 
 #[cfg(unix)]
 fn validate_sample_admission(
-    sample: &RepObservation,
+    sample: &GqtRepObservation,
     input: &SupervisionInput,
     settled_elapsed_us: u64,
 ) -> Result<(), String> {
@@ -1525,5 +1525,126 @@ pub(crate) mod process_group_tests {
     #[test]
     fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
         assert_unreaped_process_group_is_not_gone(wait_for_process_group_gone);
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    #[cfg(unix)]
+    use std::sync::{Mutex, MutexGuard};
+
+    #[cfg(unix)]
+    static WORKER_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[cfg(unix)]
+    pub(crate) fn machine_identity() -> MachineIdentityV1 {
+        MachineIdentityV1 {
+            format_version: crate::machine::MACHINE_IDENTITY_FORMAT_VERSION,
+            os_name: "macos".to_string(),
+            os_version: "15.6".to_string(),
+            kernel_version: "24.6.0".to_string(),
+            architecture: "aarch64".to_string(),
+            cpu_model: "Apple M4".to_string(),
+            logical_cores: 10,
+            physical_cores: 10,
+            total_memory_bytes: 32 * 1024 * 1024 * 1024,
+            resource_control: crate::machine::ResourceControlV1::MacosNative,
+            scheduling: crate::machine::SchedulingIdentityV1 {
+                nice_level: 0,
+                policy: crate::machine::SchedulerPolicyV1::Other,
+                priority: 0,
+                reset_on_fork: false,
+            },
+            resource_limits: crate::machine::ResourceLimitIdentityV1 {
+                scope_version: crate::machine::RESOURCE_LIMIT_SCOPE_VERSION,
+                values_sha256: "9".repeat(64),
+            },
+            machine_label: format!("hostname-sha256:{}", "8".repeat(64)),
+        }
+    }
+
+    pub(crate) fn worker_build() -> WorkerBuildV1 {
+        WorkerBuildV1 {
+            source_commit: "0".repeat(40),
+            source_tree_dirty: Some(false),
+            cargo_profile: "release".to_string(),
+            cargo_opt_level: "2".to_string(),
+            debug_assertions: false,
+            effective_lance_mem_pool_size: Box::new(
+                crate::runner::EffectiveEnvironmentValue::Unset,
+            ),
+            target_triple: "aarch64-apple-darwin".to_string(),
+            rustc_version: "rustc 1.97.1".to_string(),
+            declared_release_lto: "thin".to_string(),
+            declared_release_codegen_units: Some(16),
+            declared_release_strip: Some(true),
+            cargo_encoded_rustflags_present: Some(false),
+            release_profile_environment_overrides_supported: Some(true),
+            effective_codegen_options_proved: false,
+            engine_feature_flags: omnigraph::instrumentation::enabled_engine_cargo_features()
+                .iter()
+                .map(|feature| (*feature).to_string())
+                .collect(),
+            enabled_techniques: Vec::new(),
+            executable_sha256: "d".repeat(64),
+        }
+    }
+
+    #[cfg(unix)]
+    /// A stand-in worker that runs `body` under the name `worker-stub` in a
+    /// fresh directory, where the sidecar files it writes land.
+    pub(crate) fn worker_script(
+        body: &str,
+    ) -> (MutexGuard<'static, ()>, tempfile::TempDir, Executable) {
+        let guard = WORKER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let directory = tempfile::tempdir().unwrap();
+        let worker = Executable::shell(body, &directory.path().join("worker-stub"));
+        (guard, directory, worker)
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn run_fifo_operation_with_deadline<T, F>(fifo: &Path, operation: F) -> T
+    where
+        T: Send + 'static,
+        F: FnOnce(PathBuf) -> T + Send + 'static,
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let fifo_for_thread = fifo.to_path_buf();
+        let handle = std::thread::spawn(move || {
+            let result = operation(fifo_for_thread);
+            let _ = sender.send(result);
+        });
+        match receiver.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => {
+                handle.join().expect("FIFO protocol reader panicked");
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                use std::os::unix::fs::OpenOptionsExt;
+
+                // A read/write nonblocking endpoint releases a buggy blocking
+                // read-open without introducing another unbounded test wait.
+                let mut options = std::fs::OpenOptions::new();
+                options
+                    .read(true)
+                    .write(true)
+                    .custom_flags(nix::libc::O_NONBLOCK);
+                let unblocker = options.open(fifo).expect("could not unblock test FIFO");
+                drop(unblocker);
+                if receiver.recv_timeout(Duration::from_secs(1)).is_ok() {
+                    handle
+                        .join()
+                        .expect("blocked FIFO protocol reader panicked after release");
+                }
+                panic!("protocol reader blocked while opening a FIFO");
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                handle.join().expect("FIFO protocol reader panicked");
+                panic!("protocol reader exited without reporting a result");
+            }
+        }
     }
 }

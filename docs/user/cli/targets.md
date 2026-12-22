@@ -122,8 +122,8 @@ of an opaque standalone token. A new invocation can observe source rotation.
 
 Exec uses an absolute executable path and argv, never a shell. Timeout is `1s`–`120s`, default `30s`; stdout and
 stderr are each bounded to 64 KiB. The helper receives one version-1 JSON request on stdin with purpose, endpoint,
-`interactive: false` and applicable identity constraints. It returns one object with `version: 1`,
-`credential: {type: bearer, token: ...}` and optional RFC 3339 `expires_at`. Unknown fields, expired results and
+`interactive: false` and, where they apply, `audience`, `organization_id`, `cluster_id` and `cluster_incarnation`. It must exit nonzero
+on failure and must not write a credential to stderr. On success it returns one object with `version: 1`, `credential: {type: bearer, token: ...}` and optional RFC 3339 `expires_at`. Unknown fields, expired results and
 unsupported types refuse.
 Expiry is rechecked before authenticated dispatch, including after discovery. Renewal can precede submission but never
 replay a mutation. Managed control and data credentials have independent expiry times. Without expiry the result is
@@ -319,32 +319,31 @@ Update the CLI or remove the fields. Retired fields always refuse: `operator`, `
 
 ## Upgrade from the old format
 
-For released **0.13 → 0.14**, follow the [upgrade checklist](../operations/upgrade-0.14.md)
-with paired YAML and commands. Old resource-binding `profiles` become `targets`;
-new profiles hold managed sign-in settings. There is no config importer.
+**Everyone with saved version 1 credential bindings needs a fresh operator home.** Omnigraph 0.18.1
+saved these on first use even for server tokens from environment variables. The CLI now requires
+version 2 bindings under `$OMNIGRAPH_HOME/auth-state/`. The YAML still uses `version: 1`.
+`config validate` can succeed even when credential resolution refuses the saved bindings.
 
-For intermediate 0.14 formats, replace `connections`/account targets with profiles,
-target `connection` with `profile`, and `defaults.connection` with `defaults.profile`.
-Flatten each `auth` to one provider and remove `default_auth`. Split identities into
-separate profiles or server targets; reinstall stored server tokens with
-`credentials set --target NAME --stdin`. Use `login --create-profile NAME` for setup.
-Old `--connection`, `--auth`, `config rename-auth`, `target register` and
-`login --register` refuse. Remove alias `args`/`format`; use explicit `--as` for direct actors.
+Keep the original home, configuration, credentials, keys and journals together. Use the original CLI
+to finish renames and verify uncertain writes with the original principal. For managed operations,
+check `cluster operation ID --profile NAME` or recover the original idempotency key. If the outcome
+is unclear, stop. Never discard evidence, switch homes or submit a new request to bypass uncertainty.
 
-Preserve old homes and journals; config replacement changes no graph data. Finish
-interrupted old server renames with the previous CLI's `config recover-rename`.
-The new CLI refuses incompatible journals; compatible profile renames can recover.
+The current CLI does not import old folder contexts or lifecycle journals. An earlier
+`config recover-operations` could leave files in the project and original operator home.
 
-For version-2 folder contexts carrying an organization ID, recover lifecycle evidence:
-```bash
-omnigraph config recover-operations --source /path/to/old-workspace --profile work --json
-```
+- `legacy_lifecycle_custody` blocks submissions even with an explicit key. After verifying the final
+  outcome of each request, move the corresponding `.omnigraph/pending-lifecycle.json`,
+  `.omnigraph/last-lifecycle.json` or `.omnigraph/pending-lifecycle.json.retired` intact to a private
+  archive outside the project. A retired request can still be pending in another home. Leave
+  `.omnigraph/target-custody-migrated.json` in place. It does not prove the operation finished.
+- Keep `.omnigraph/last-lifecycle.json.retired` and `$OMNIGRAPH_HOME/lifecycle/<account-hash>/legacy-accepted.json`
+  intact. If either is present, `cluster create`, `cluster delete` and `cluster undo-delete` require
+  `--idempotency-key`. Use the original key for an exact retry and a new key only for a distinct request.
 
-It verifies API/organization against `.omnigraph` evidence, durably copies matching
-pending/accepted records, then retires originals. Conflicts refuse; preserve both
-copies. It neither converts config nor submits operations. Resume with the original
-verified principal/key; observe accepted IDs. Exclude older CLIs after migration.
-
-The version-1 context shipped in 0.13 lacks an organization ID and is unsupported.
-Settle its pending/accepted work with the originating build before cutover; preserve
-identity, keys and journals. Never edit versions or invent identity fields to import.
+Set `OMNIGRAPH_HOME` to an unused private directory, for example `export OMNIGRAPH_HOME="$HOME/.omnigraph-current"`.
+Copy only the operator YAML to `$OMNIGRAPH_HOME/config.yaml` and check its paths. Alternatively, pass
+`--operator-config FILE` if that file has no adjacent `.bindings.json`. Run `omnigraph config validate`.
+For managed sign-in run `omnigraph login --profile NAME`. For stored server tokens use
+`omnigraph credentials set --target NAME --stdin`. Restore external token sources or helpers.
+Check the target and [credential status](#manage-credentials) before issuing writes.

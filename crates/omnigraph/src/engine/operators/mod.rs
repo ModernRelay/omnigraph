@@ -229,8 +229,7 @@ pub(super) async fn drain_one(
 
 /// A produced batch under the schema the operator declared: columns matched
 /// by name, types exact, nothing missing or extra. A zero-row batch carries
-/// no data, so it is re-declared without a check (v1 shapes an empty
-/// hydration and an empty scan differently).
+/// no data, so it is re-declared without a check.
 pub(super) fn conform(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));
@@ -266,8 +265,7 @@ pub(super) fn conform(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBa
     RecordBatch::try_new(Arc::clone(schema), columns).map_err(OmniError::arrow_internal)
 }
 
-/// A produced batch re-declared by position: the RRF fusion concatenates
-/// slices of both legs positionally, as v1's `build_fused_batch` does.
+/// RRF fusion concatenates slices of both legs by column position.
 pub(super) fn conform_positional(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     if batch.num_rows() == 0 {
         return Ok(RecordBatch::new_empty(Arc::clone(schema)));

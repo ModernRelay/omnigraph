@@ -1,6 +1,6 @@
 //! The benchmark store: frozen bases, per-repetition clone roots, archived
 //! records and per-commit binaries under one local path or one `s3://` prefix
-//! (RFC 0039 §The store). A base is built where it lives and never written
+//! (ADR 0039). A base is built where it lives and never written
 //! again; a repetition reads it through an empty clone root the engine opens
 //! with `Omnigraph::open_clone`; a record is one immutable object; a binary is
 //! keyed by the commit it was built from and its target triple.
@@ -21,7 +21,7 @@
 use crate::dataset_cache::GQT_ENGINE_DIGEST;
 use crate::dataset_identity::DatasetLogicalV1;
 use crate::gqt_case::{DatasetBuildPlan, DatasetRecipe};
-use crate::gqt_record::{AuthorityRecord, canonical_bytes};
+use crate::gqt_record::{AnyRunRecordV1, AuthorityRecord, canonical_bytes};
 use crate::model::{digest as valid_digest, sha256_bytes, typed_sha256};
 use crate::runner::{RunnerError, RunnerResult};
 use futures::StreamExt;
@@ -31,6 +31,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// The object is intact but its contents are not a supported, canonical record.
+pub(crate) const RECORD_INVALID: &str = "record_invalid";
 
 /// The key algorithm; a term of every base key.
 pub const BASE_KEY_ALGORITHM: &str = "gqt-base-v1";
@@ -1168,8 +1171,8 @@ impl FixtureStore {
         Ok(uris)
     }
 
-    /// One record's bytes, refused when they do not hash to the name.
-    pub async fn read_record(&self, uri: &str) -> RunnerResult<Vec<u8>> {
+    /// Check the content address before decoding and validating the record.
+    pub async fn read_record(&self, uri: &str) -> RunnerResult<AnyRunRecordV1> {
         let named = uri
             .rsplit('/')
             .next()
@@ -1185,7 +1188,8 @@ impl FixtureStore {
         if sha256_bytes(&bytes) != named {
             return Err(corrupt(format!("{uri} does not hash to its name")));
         }
-        Ok(bytes)
+        crate::gqt_record::parse(&bytes)
+            .map_err(|error| RunnerError::new(RECORD_INVALID, format!("{uri}: {error}")))
     }
 
     fn build_uris(&self, key: BuildKey<'_>) -> (String, String) {
@@ -1897,8 +1901,12 @@ mod tests {
         );
         let listed = runtime.block_on(store.list_records()).unwrap();
         assert_eq!(listed.len(), 1);
-        let bytes = runtime.block_on(store.read_record(&listed[0])).unwrap();
-        assert_eq!(sha256_bytes(&bytes), receipt.record_sha256);
+        let read = runtime.block_on(store.read_record(&listed[0])).unwrap();
+        assert_eq!(read.record(), &record);
+        assert_eq!(
+            sha256_bytes(&canonical_bytes(&read).unwrap()),
+            receipt.record_sha256
+        );
 
         let binary = scratch.path().join("omnigraph");
         std::fs::write(&binary, b"#!/bin/sh\nexit 0\n").unwrap();

@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 mod helpers;
 
 use std::env;
@@ -1465,7 +1467,6 @@ async fn issue_567_line_docs(uri: &str, rows: usize, edge_every: Option<usize>) 
     db
 }
 
-/// The `total` of a `count($d) as total` result.
 fn count_total(result: &QueryResult) -> i64 {
     let batch = result.concat_batches().unwrap();
     batch
@@ -2091,7 +2092,7 @@ async fn nearest_string_errors_when_query_model_differs_from_recorded_model() {
 async fn injected_embedding_config_is_used_instead_of_env() {
     // No mock flag and no provider keys in env, so `from_env()` would error.
     // Injecting a Mock config proves the resolver uses the injected config
-    // (RFC-012 Phase 5), and its model satisfies the recorded same-space check.
+    // (RFC-012), and its model satisfies the recorded same-space check.
     let _guard = EnvGuard::set(&[
         ("OMNIGRAPH_EMBEDDINGS_MOCK", None),
         ("OMNIGRAPH_EMBED_PROVIDER", None),
@@ -2198,7 +2199,6 @@ async fn rrf_rank_preserves_every_bound_edge_row_once() {
     );
 }
 
-/// A BM25-ordered aggregate's `count` sees every matching document.
 #[tokio::test]
 #[serial]
 async fn bm25_ordered_aggregate_counts_all_matches_not_the_capped_scan() {
@@ -2423,7 +2423,7 @@ async fn rrf_fuses_two_vector_queries() {
     assert_eq!(
         result_slugs(&r),
         vec!["rl-intro", "dl-basics", "ml-intro"],
-        "rl-intro sits in both windows (1/63 + 1/62); ml-intro and dl-basics each lead one arm and miss the other's window of three, tie at 1/61, and the id tie-break orders dl before ml (RFC 0047 §One total order)"
+        "rl-intro sits in both windows (1/63 + 1/62); ml-intro and dl-basics each lead one arm and miss the other's window of three, tie at 1/61, and the id tie-break orders dl before ml (ADR 0047 §One total order)"
     );
 }
 

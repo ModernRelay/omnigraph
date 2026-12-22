@@ -12,15 +12,14 @@
 //! instead, inside whatever lock the engine holds at that point, until the
 //! session's next entry is due. A request no entry names runs at once.
 //!
-//! Nothing drives the paused clock (RFC 0045 §Concurrent block): while a
+//! Nothing drives the paused clock: while a
 //! session waits on the script the runtime idles, and tokio moves the clock
 //! only to the earliest pending timer (a request sleeping its modeled cost,
 //! a commit backoff) and never while a task of the runtime's blocking pool
-//! runs, so a session's work on a foreign thread takes no virtual time and
-//! a wait is a function of the model and the request sequence, up to the
-//! one-tick window where a hop onto Lance's CPU pool (a second runtime the
-//! paused clock does not see) wakes before or after a jump to another
-//! session's pending sleep. A far
+//! runs; the universe holds Lance's CPU pool and runs its queue only while
+//! its own thread is stopped (`omnigraph_dst::atomic_lance_cpu`), so a
+//! session's work on a foreign thread takes no virtual time and a wait is a
+//! function of the model and the request sequence. A far
 //! timer would fire the moment a session parks with nothing nearer pending,
 //! which is why the engine's commits run without Lance's commit timeout
 //! under simulation (`omnigraph_core::lance_commit`); any other far timer
@@ -56,6 +55,36 @@ use crate::measure::SESSION;
 
 /// The most sessions one block declares.
 pub(crate) use omnigraph_gqt_core::concurrent::*;
+
+/// Joins a block's sessions, polling every pending one in declaration order
+/// on every poll whatever the block's size. `futures::future::join_all` does
+/// so only up to 30 futures and polls a larger set in wake order, which for a
+/// wake from another thread is wall-clock order: a 32-session block replayed
+/// on the wakes' timing where a 24-session one did not.
+pub(crate) fn join_in_order<F: Future>(futures: Vec<F>) -> impl Future<Output = Vec<F::Output>> {
+    let mut pending: Vec<Option<Pin<Box<F>>>> =
+        futures.into_iter().map(|f| Some(Box::pin(f))).collect();
+    let mut outputs: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(move |cx| {
+        for (slot, output) in pending.iter_mut().zip(outputs.iter_mut()) {
+            if let Some(future) = slot
+                && let Poll::Ready(value) = future.as_mut().poll(cx)
+            {
+                *output = Some(value);
+                *slot = None;
+            }
+        }
+        if pending.iter().any(Option::is_some) {
+            return Poll::Pending;
+        }
+        Poll::Ready(
+            outputs
+                .iter_mut()
+                .map(|o| o.take().expect("every session ended"))
+                .collect(),
+        )
+    })
+}
 
 /// The longest a block waits, in wall time, with neither a cursor move nor a
 /// request before it is starved; the budget is half the case's `timeout_ms`

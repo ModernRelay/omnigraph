@@ -600,6 +600,20 @@ fn load_nodes_survive_the_bound_plan_mirror() {
         back.plan.node(back.plan.root()),
         Some(PhysicalNode::FragmentWrite { .. })
     ));
+    let mut missing = serde_json::to_value(&bound).unwrap();
+    let validation = missing["body"]["plan"]["slots"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["node"] == "Validate")
+        .unwrap();
+    validation
+        .as_object_mut()
+        .unwrap()
+        .remove("removal")
+        .unwrap();
+    let error = serde_json::from_value::<BoundPlan>(missing).unwrap_err();
+    assert!(error.to_string().contains("removal"), "{error}");
     let _ = ValidateCheck::Value {
         columns: Vec::new(),
     };

@@ -71,9 +71,10 @@ with another owner or anonymous access blocks the request before discovery;
 the CLI never switches credentials to match the nested route.
 
 Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it. Before each protected request,
-the CLI sends an uncached `HEAD /healthz` without credentials or body consumption. This adds a round trip with its own
-five-second deadline. Failure prevents dispatch. Neither request follows redirects or retries automatically.
-Older clients and servers without this contract are unsupported. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
+the CLI sends an uncached, credential-free `HEAD /healthz` with a five-second deadline. Failure prevents dispatch.
+Neither request follows redirects or retries automatically. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
+
+Read responses include `columns` in projection order. Schema responses include `system_columns` and `catalogue_source`.
 
 ### Request fields
 
@@ -139,8 +140,8 @@ cluster id, and cluster incarnation. Invalid trust or a root mismatch refuses
 startup before graphs open. Trust alone requires bearer authentication. The
 server verifies tokens locally; it does not contact an identity or control
 service. The provisioning operator owns supplying the correct identity binding.
-The [trust and credential format](../../rfcs/0053-offline-data-token-verification.md#public-trust-and-root-binding)
-defines the machine-written file.
+[Data credential trust](identity-trust-files.md#data-credential-trust) is the
+reference for the machine-written file and the credential.
 
 Signed credentials use the actor `principal:<immutable-principal-id>`. A caller
 cannot change its actor through request headers or JSON. The server accepts
@@ -194,8 +195,8 @@ unqualified machine identities refuse. Every refresh must request the exact
 resource again and check the returned audience.
 
 Supply at most four RSA keys, 1,000 subject mappings and 256 KiB per public file.
-The [resource identity contract](../../rfcs/2026-09-09-identity-credentials-and-applied-policy.md#provider-native-access-and-standard-clients)
-defines the versioned format. Authority is held by whoever can publish this
+[OIDC identity admission](identity-trust-files.md#oidc-identity-admission) is the
+reference for the file and the token. Authority is held by whoever can publish this
 file; it contains no provider secret or graph policy. Protect its filesystem
 permissions and publish complete updates atomically.
 
@@ -272,12 +273,12 @@ curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
   -H 'Omnigraph-Http-Api: 0.15' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
-  -d '{"params":{"name":"Ada"}}'
+  -d '{"expect_mutation":false,"params":{"name":"Ada"}}'
 ```
 
-Only declared names are valid inside `params`, including on conditional calls. Omitting a nullable parameter
-binds null. Misspelling one returns `400`. Invocation denials return `404` to prevent registry probing.
-The normal `read` or `change` authorization check still applies to the body.
+Every JSON body requires `expect_mutation`, even without parameters. Use `false` for reads or `true` for mutations.
+Missing or mismatched intent and undeclared names in `params` return `400` before execution. Omitted nullable parameters bind null.
+Invocation denials return `404` to prevent registry probing. The normal `read` or `change` check still applies.
 
 ## Conditional mutations
 
@@ -294,8 +295,8 @@ curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
 ```
 
 Stored mutations use `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit` with
-that header. Ordinary `/mutate` and `/queries/{query_name}`
-reject it rather than ignore the condition. Never fall back to an unconditional
+that header and `"expect_mutation": true` in the JSON body. Ordinary `/mutate` and `/queries/{query_name}`
+reject the header. Never fall back to an unconditional
 route after a conditional request fails.
 
 The header must contain one raw commit id; wildcard, quoted, weak-ETag, and
@@ -304,8 +305,8 @@ If its effective head differs, the server returns `412` with
 `precondition_failure { expected, actual? }` and writes nothing. Re-read and
 decide again.
 
-A published mutation or load returns its exact `commit` receipt. A mutation with
-no matches, a checked load or a load that rejects every record returns `"commit": null`.
+A published mutation or load returns its exact `commit` receipt with `"kind":"published"` and `"published":true`.
+A mutation with no matches, a checked load or a load that rejects every record returns `"commit": null`.
 
 ## Load NDJSON
 
@@ -316,10 +317,10 @@ The branch defaults to `main`. A missing target requires `from`.
 JSON and NDJSON loads and checks require `mode`. Choose `append`, `upsert`, `replace` or `overwrite`.
 Omitted and retired modes fail before branch creation. Send [CSV statements](../mutations/index.md#csv-loading) to `/mutate`.
 
-For validation, append `/check` to the NDJSON or JSON load path. Proxies must
-preserve that suffix. Removing it can publish the batch. **Upgrade the CLI and
-server before remote checks.** The 0.18.0 and 0.18.1 CLIs can publish the batch
-on servers older than 0.18.0.
+For validation, append `/check` to the NDJSON or JSON load path. Proxies must preserve that suffix.
+Removing it can publish the batch. Omit the `check` parameter or field on every HTTP load route.
+**Upgrade the CLI and server before [remote checks](../mutations/load-check-and-report.md#check-a-load-without-writing).**
+The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
 
 ## Deliver Blob values
 

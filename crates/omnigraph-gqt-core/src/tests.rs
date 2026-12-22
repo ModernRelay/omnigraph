@@ -1281,7 +1281,6 @@ fn bind_commit_refusals() {
     }
 }
 
-/// The fence still refuses `${` outside a whole quoted commit operand.
 #[test]
 fn bind_fence_admits_only_a_whole_quoted_commit_operand() {
     let text = format!(
@@ -1446,8 +1445,10 @@ fn refuses_affected_expect_missing_a_count() {
 
 #[test]
 fn refuses_unknown_expect_mode() {
-    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- expect sorted\n");
-    assert!(refusal("x", &text).contains("unknown expect mode"));
+    for (prior, mode) in [("", "sorted"), (EXPECT, "same as v1")] {
+        let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{prior}--- expect {mode}\n");
+        assert!(refusal("x", &text).contains(&format!("unknown expect mode `{mode}`")));
+    }
 }
 
 #[test]
@@ -1460,72 +1461,6 @@ fn refuses_row_expect_on_a_mutate_step() {
 fn refuses_ok_expect_on_a_query_step() {
     let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT_OK}");
     assert!(refusal("x", &text).contains("a query step takes"));
-}
-
-const SAME: &str = "--- expect same as v1\n";
-
-#[test]
-fn same_as_v1_follows_a_query_steps_shape_or_plan() {
-    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{QUERY}{EXPECT}");
-    let case = parse_case("x", &text).unwrap();
-    let flags: Vec<bool> = case
-        .items
-        .iter()
-        .map(|item| match item {
-            Item::Step(Step::Query(step)) => step.same_as_v1,
-            other => panic!("expected query steps, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(flags, [true, false]);
-    let after_plan = format!(
-        "{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- expect plan\npass projection_pushdown\n{SAME}"
-    );
-    let case = parse_case("x", &after_plan).unwrap();
-    let Some(Item::Step(Step::Query(step))) = case.items.first() else {
-        panic!("first item is the query step");
-    };
-    assert!(step.same_as_v1 && step.plan.is_some());
-}
-
-#[test]
-fn same_as_v1_is_refused_off_a_query_rows_expect() {
-    for text in [
-        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{SAME}"),
-        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}{SAME}"),
-    ] {
-        let refused = refusal("x", &text);
-        assert!(refused.contains("refused on a mutate step"), "{refused}");
-    }
-    let rows = "--- expect unordered\n{\"p.name\": \"alice\"}\n";
-    for (text, needle) in [
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{SAME}{SHAPE}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{rows}{SAME}{SHAPE}"),
-            "needs an `--- expect shape`",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}--- expect error: boom\n{SAME}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{SAME}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{{\"p.name\": \"alice\"}}\n"),
-            "carries no body",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{CREATE}{LIST}{SAME}"),
-            "only on a query declaration step",
-        ),
-    ] {
-        let refused = refusal("x", &text);
-        assert!(refused.contains(needle), "{needle}: {refused}");
-    }
 }
 
 #[test]
@@ -1966,6 +1901,7 @@ mod result_contract {
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: vec![],
+                estimate: None,
             },
         );
         plan.set_root(root);
@@ -3492,12 +3428,7 @@ fn execute_case<'a>(
 #[test]
 fn core_manifest_has_no_runner_or_test_feature_dependency() {
     let manifest = include_str!("../Cargo.toml");
-    for forbidden in [
-        "omnigraph-dst",
-        "omnigraph-reference-engine",
-        "test-util",
-        "[build-dependencies]",
-    ] {
+    for forbidden in ["omnigraph-dst", "test-util", "[build-dependencies]"] {
         assert!(
             !manifest.contains(forbidden),
             "core dependency boundary: {forbidden}"
@@ -4313,4 +4244,36 @@ fn a_route_admits_the_needs_it_offers() {
     for capability in Capability::ALL {
         assert!(!capability.name().is_empty());
     }
+}
+
+/// A plan section needs the plan capability on every step that takes one, a
+/// mutation and a `branch merge` as a query and a load, so a route that
+/// offers no plan refuses the case.
+#[test]
+fn a_plan_claim_on_a_write_needs_the_plan_capability_issue_1726() {
+    const PLAN: &str = "--- expect plan\nload write: overwrite fragments\n";
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}{PLAN}{CREATE}--- mutate\nbranch merge b0\n{EXPECT_OK}{PLAN}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    assert_eq!(
+        case.needs()
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [(Some(1), Capability::Plan), (Some(3), Capability::Plan)]
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect plan on a mutation: plan), step 3 (expect plan on a branch merge: plan); it offers nothing"
+        ),
+        "{served}"
+    );
+    let process = admit_process_workload(&case, 0).unwrap_err();
+    assert!(
+        process
+            .contains("step 1 (expect plan on a mutation), step 3 (expect plan on a branch merge)"),
+        "{process}"
+    );
 }

@@ -27,7 +27,7 @@ pub struct QueryResult {
     ranking: Option<Ranking>,
 }
 
-/// How a ranked read ordered its rows (RFC 0047, "The ranking a read
+/// How a ranked read ordered its rows (ADR 0047, "The ranking a read
 /// reports"): the search function its order names, whether the run's
 /// search compared every row it could rank, and the returned columns that
 /// hold the score it ordered by. A read whose order is no search has none.
