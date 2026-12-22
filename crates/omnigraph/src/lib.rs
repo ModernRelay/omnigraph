@@ -34,11 +34,15 @@ pub(crate) use omnigraph_core::dst_ids;
 /// term of the storage format a frozen benchmark fixture is keyed by (ADR
 /// 0039 §Fixture), beside the internal schema version it writes.
 pub use omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION;
+#[cfg(feature = "dst")]
+pub mod catalog_format;
 pub mod embedding;
 pub(crate) mod engine;
 pub mod error;
 pub(crate) mod exec;
 pub mod graph_index;
+#[cfg(feature = "dst")]
+pub mod graph_log;
 #[cfg(test)]
 pub(crate) use omnigraph_core::handle_cache;
 pub mod instrumentation;

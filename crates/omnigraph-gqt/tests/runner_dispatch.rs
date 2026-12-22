@@ -682,6 +682,144 @@ fn external_store_admission_refuses_before_workers() {
     assert!(error.contains("requires --store"), "{error}");
 }
 
+/// The second publisher is a runner input: a spelling the runner does not know
+/// is `invalid_case` before any worker, and so is a value that writes a copy
+/// below the graph root on a root supplied through `--store`.
+#[test]
+fn second_publisher_input_refusals_land_before_workers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let case = root.join("tests/fixtures/runner/external_store.gqt");
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let uri = format!("file://{}", store.display());
+    for (value, with_store, expected) in [
+        ("forwarder", false, "takes off or graph_log"),
+        (
+            "graph_log",
+            true,
+            "does not run on a root supplied through --store",
+        ),
+    ] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        command
+            .arg(&case)
+            .arg("--artifacts")
+            .arg(dir.path())
+            .env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value);
+        if with_store {
+            command.args(["--store", uri.as_str()]);
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("invalid_case"), "{expected}: {stderr}");
+        assert!(stderr.contains(expected), "{expected}: {stderr}");
+        assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
+        assert!(
+            std::fs::read_dir(&store).unwrap().next().is_none(),
+            "the store root stays untouched"
+        );
+    }
+}
+
+/// A `# catalog:` header is a requirement and selects nothing: under the other
+/// catalog the runner plans the case's executions, runs none and passes.
+#[test]
+fn a_case_of_the_other_catalog_is_planned_and_not_run() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text =
+        std::fs::read_to_string(root.join("cases/second_merge_of_merged_branch.gqt")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (required, input) in [("chain", Some("graph_log")), ("log", None)] {
+        let path = dir.path().join(format!("requires_{required}.gqt"));
+        let header = format!("# issue: none\n# catalog: {required}\n");
+        std::fs::write(&path, text.replacen("# issue: none\n", &header, 1)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        command.arg(&path).arg("--artifacts").arg(dir.path());
+        match input {
+            Some(value) => command.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+            None => command.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+        };
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{required}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = format!("GQT not run: requires_{required}: its `# catalog: {required}`");
+        assert!(stdout.contains(&line), "{stdout}");
+        assert!(
+            !stdout.contains("GQT replay: "),
+            "nothing ran, so nothing replays: {stdout}"
+        );
+        let summary = report(&output).1;
+        assert!(summary["attempts"].as_array().unwrap().is_empty());
+        let not_run = summary["not_run"].as_array().unwrap();
+        assert_eq!(not_run.len(), summary["planned"].as_array().unwrap().len());
+        assert!(
+            not_run
+                .iter()
+                .all(|entry| entry["reason"]["kind"] == "unselected"),
+            "{not_run:?}"
+        );
+        let mut wrong = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        wrong.arg(&path).args(["--seed", "7"]);
+        match input {
+            Some(value) => wrong.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+            None => wrong.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+        };
+        let refused = wrong.output().unwrap();
+        assert!(!refused.status.success(), "{required}: a wrong selector");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("--seed requires --target or --storage"),
+            "{required}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+}
+
+/// Under the log a served run is refused before any request: no count is
+/// defined for an execution that reaches the engine through a server's routes.
+#[test]
+fn second_publisher_refuses_a_served_run_before_any_request() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(path)
+        .args(["--server", "http://127.0.0.1:1", "--graph", "g"])
+        .env(omnigraph_gqt::SECOND_PUBLISHER_ENV, "graph_log")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("covers no served case"), "{stderr}");
+    assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
+}
+
+/// In process the catalog is the chain, so a case that requires the log is
+/// not run there: its wrong row is never judged.
+#[test]
+fn a_case_that_requires_the_log_is_not_run_in_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requires_log.gqt");
+    let text = concat!(
+        "# issue: none\n# catalog: log\n\n",
+        "--- runner\ntimeout_ms: 10000\nenvironments:\n",
+        "  - target: omnigraph-engine\n    storage: local-filesystem\n\n",
+        "--- schema\nnode Person {\n    name: String @key\n}\n\n",
+        "--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n\n",
+        "--- query\nquery q() { match { $p: Person } return { count($p) as n } }\n\n",
+        "--- expect unordered\n{\"n\": 2}\n\n--- expect shape\nn: I64\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(omnigraph_gqt::run_case(path, false))
+        .expect("the case is planned and not run");
+}
+
 #[test]
 fn measure_requires_a_selected_dst_environment() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");

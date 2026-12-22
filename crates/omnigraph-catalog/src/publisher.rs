@@ -264,8 +264,14 @@ pub struct UnattachedOutcome {
 /// The result of a manifest publish that may have folded in a graph commit.
 #[derive(Debug)]
 pub struct PublishOutcome {
-    /// The advanced `__manifest` dataset (its version is the published version).
+    /// The `__manifest` dataset the publication stands on: the advanced
+    /// version on the chain, where it is the published version; the branch's
+    /// anchor on a catalog whose commit point is not a version of it.
     pub dataset: Dataset,
+    /// The number the publication is named by, the one `known_state.version`
+    /// carries: the `__manifest` version on the chain, the position on a
+    /// catalog that names commits otherwise.
+    pub number: u64,
     /// The parent the publisher resolved for the recorded commit, if a
     /// [`LineageIntent`] was supplied. `None` when no lineage was recorded.
     pub parent_commit_id: Option<String>,
@@ -457,18 +463,178 @@ pub trait ManifestBatchPublisher: Send + Sync {
     /// This process deleted the incarnation `native` of `branch`: it holds
     /// nothing there from here on.
     fn release_writer_epoch(&self, _branch: &str, _native: &str) {}
+
+    /// The branch `native` is about to fork at `source`'s version; `rows`
+    /// reads the fork point's. A second catalog implementation records the
+    /// start before the ref exists, so a reachable tree has it; nothing on the chain.
+    #[cfg(any(test, feature = "dst"))]
+    async fn branch_started<'a>(
+        &self,
+        _source: &'a Dataset,
+        _native: &'a str,
+        _rows: ForkRows<'a>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub struct GraphNamespacePublisher {
     root_uri: String,
     branch: Option<String>,
     control_session: Arc<lance::session::Session>,
-    published_rows: Mutex<Option<PublishedRows>>,
+    /// The chain's storage of the bound branch: its opens, its version
+    /// writes and the acknowledged image they share.
+    chain: Arc<ChainCommit>,
     holders: Arc<WriterEpochHolders>,
     holder_key: OnceLock<HolderKey>,
     pub(crate) admission: Option<u64>,
     /// The coordinator's native tree before a publish first resolves the logical name.
     pub(crate) captured_native: Option<String>,
+    /// The implementation this writer commits through: the chain's own
+    /// unless the select place installed another.
+    commit: Arc<dyn CommitPoint>,
+}
+
+/// A publication as its attempt hands it to the commit point: `next` to
+/// commit at `number` over `dataset`, the loaded state's anchor.
+pub(crate) struct Publication<'a> {
+    pub(crate) dataset: &'a Dataset,
+    pub(crate) next: &'a ManifestRows,
+    pub(crate) number: u64,
+    pub(crate) cold: Option<&'a crate::state::LineageRegistry>,
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) seen_contract: bool,
+    /// Whether the loop has another attempt, so a lost number is retried.
+    pub(crate) retry_left: bool,
+    /// Whether the rows carry a lineage intent, which a read-back identifies.
+    pub(crate) has_lineage: bool,
+}
+
+/// The fork point's rows with the contract's text, read when a commit point
+/// records a branch's start; the chain's never asks.
+#[cfg(any(test, feature = "dst"))]
+pub type ForkRows<'a> =
+    Box<dyn FnOnce() -> futures::future::BoxFuture<'a, Result<ManifestRows>> + Send + 'a>;
+
+/// One record a commit point commits.
+pub(crate) enum Record<'a> {
+    /// The next rows of the bound branch at their number.
+    Publication(&'a Publication<'a>),
+    /// A writer epoch claim: `rows` with the raised epoch over `dataset`;
+    /// `cold` is the registry's cold push.
+    Claim {
+        claim: &'a ClaimIntent,
+        dataset: Dataset,
+        rows: &'a ManifestRows,
+        cold: Option<&'a crate::state::LineageRegistry>,
+    },
+    /// A row intent: its `entries` over `dataset` with `rows` kept, whose
+    /// branch rows become the landed version's.
+    Row {
+        intent: &'a RowIntent,
+        dataset: Dataset,
+        rows: &'a mut ManifestRows,
+        entries: &'a [(String, String)],
+    },
+    /// The start of the branch `native`, about to fork at `source`'s version,
+    /// before its ref exists; `rows` reads the fork point's catalog rows.
+    #[cfg(any(test, feature = "dst"))]
+    BranchStart {
+        source: &'a Dataset,
+        native: &'a str,
+        rows: ForkRows<'a>,
+    },
+}
+
+/// Where a committed record stands: the version it stands on and the number
+/// it is named by.
+pub(crate) struct Controlled {
+    pub(crate) dataset: Dataset,
+    pub(crate) number: u64,
+}
+
+/// What a commit point answered for a record.
+pub(crate) enum Committed {
+    /// The record is durable at its number over its anchor.
+    Landed(Box<Controlled>),
+    /// A publication's number was taken by another writer: load again and retry.
+    Lost,
+    /// A claim's attempted number holds another publication. The claim checks
+    /// its fence against that historical version's `writer_epoch` row, which
+    /// is no fresh read of the branch, before it returns `error`.
+    LostClaim {
+        writer_epoch: Option<WriterEpochRow>,
+        error: OmniError,
+    },
+}
+
+impl Committed {
+    pub(crate) fn at(dataset: Dataset, number: u64) -> Self {
+        Self::Landed(Box::new(Controlled { dataset, number }))
+    }
+
+    /// The landed record of a kind whose lost number its commit point
+    /// returns as an error itself.
+    pub(crate) fn landed(self) -> Result<Controlled> {
+        match self {
+            Self::Landed(controlled) => Ok(*controlled),
+            Self::LostClaim { error, .. } => Err(error),
+            Self::Lost => Err(OmniError::manifest_internal(
+                "a commit point answered a lost number for a record its caller does not retry",
+            )),
+        }
+    }
+}
+
+/// The commit point of a catalog implementation (the catalog writer RFC's
+/// implementations: the chain, the graph log): the publish loop asks it where
+/// it would load, number, commit and probe, so the loop holds no arm of any
+/// implementation's own. Four things cross it, the number, the rows, the
+/// anchor dataset the rows stand on and the branch; nothing of an
+/// implementation's storage does.
+#[async_trait]
+pub(crate) trait CommitPoint: Send + Sync {
+    /// The bound branch's state a publication loads: the chain's open, or
+    /// what the implementation holds of the branch with no request.
+    async fn load(&self) -> Result<LoadedPublishState>;
+
+    /// The number the next publication takes; `floor` is the chain's next
+    /// version, which a number never falls below.
+    async fn allocate(&self, floor: u64) -> Result<u64>;
+
+    /// Commit `record`: a publication at its number, a claim, a row intent's
+    /// config-only version, or a branch's start before its ref exists.
+    async fn commit(&self, record: Record<'_>) -> Result<Committed>;
+
+    /// The newest incarnation of the bound branch: the freshness probe.
+    async fn newest(
+        &self,
+        dataset: &Dataset,
+        active_branch: Option<&str>,
+        main: Option<&Dataset>,
+    ) -> Result<crate::ManifestIncarnation>;
+
+    /// The head commit at `number` of the branch `native`, read from the
+    /// implementation's storage or checked out from `dataset`.
+    async fn head_at(
+        &self,
+        dataset: &Dataset,
+        native: Option<&str>,
+        number: u64,
+    ) -> Result<GraphLineageRow>;
+
+    /// Drop what this implementation holds of the branch after a retryable
+    /// conflict, so the next attempt reads the store.
+    fn forget(&self);
+
+    /// The commit point of main on the same graph over `chain`, main's
+    /// storage, for the publisher a branch-bound coordinator writes main's
+    /// control facts through.
+    fn for_main(&self, chain: Arc<ChainCommit>) -> Arc<dyn CommitPoint>;
+
+    /// This commit point over `chain`, the bound branch's storage as a
+    /// publisher bound to an admission holds it.
+    fn rebound(&self, chain: Arc<ChainCommit>) -> Arc<dyn CommitPoint>;
 }
 
 pub(crate) const PUBLISHED_ROWS_CACHE_BYTES: usize = 8 * 1024 * 1024;
@@ -535,12 +701,15 @@ pub(crate) fn manifest_image_matches(
 }
 
 /// Everything one CAS attempt needs, from one `__manifest` scan: the open
-/// dataset, its rows, and the main a branch was resolved through, whose rows
-/// hold its identifier (`None` on main and under the acknowledged image).
-struct LoadedPublishState {
-    dataset: Dataset,
-    rows: ManifestRows,
-    main: Option<Dataset>,
+/// dataset, its rows, the main a branch was resolved through, whose rows
+/// hold its identifier (`None` on main and under the acknowledged image), and
+/// the number the head stands at (the dataset's version on the chain, the
+/// position under a commit point).
+pub(crate) struct LoadedPublishState {
+    pub(crate) dataset: Dataset,
+    pub(crate) rows: ManifestRows,
+    pub(crate) main: Option<Dataset>,
+    pub(crate) number: u64,
 }
 
 type TableRows = BTreeMap<TableIdentity, TableRow>;
@@ -648,13 +817,18 @@ decide_seam! {
     pub static PROPOSE_POST_TAG_PRE_PROBE = ("propose.post_tag_pre_probe", AnyWrite, [Fail]);
 }
 
-impl GraphNamespacePublisher {
-    #[cfg(any(test, feature = "test-util"))]
-    pub fn new(root_uri: &str, branch: Option<&str>) -> Self {
-        Self::new_with_session(root_uri, branch, crate::lance_access::control_session())
-    }
+/// The chain's storage of one branch: where its `__manifest` is opened and
+/// its next version written, with the acknowledged image both share. It is
+/// the chain's commit point (`chain_commit.rs`) and a second one's anchor.
+pub(crate) struct ChainCommit {
+    root_uri: String,
+    branch: Option<String>,
+    control_session: Arc<lance::session::Session>,
+    published_rows: Mutex<Option<PublishedRows>>,
+}
 
-    pub(crate) fn new_with_session(
+impl ChainCommit {
+    pub(crate) fn new(
         root_uri: &str,
         branch: Option<&str>,
         control_session: Arc<lance::session::Session>,
@@ -666,38 +840,27 @@ impl GraphNamespacePublisher {
                 .map(ToOwned::to_owned),
             control_session,
             published_rows: Mutex::new(None),
-            holders: WriterEpochHolders::of_process(),
-            holder_key: OnceLock::new(),
-            admission: None,
-            captured_native: None,
         }
     }
 
-    /// A publisher whose process is `holders`: a registry of its own stands
-    /// for a second process on the root.
-    #[cfg(test)]
-    pub(crate) fn new_holding(
-        root_uri: &str,
-        branch: Option<&str>,
-        holders: Arc<WriterEpochHolders>,
-    ) -> Self {
+    /// This storage with the acknowledged image moved out of it and into the
+    /// one returned.
+    fn moved(&self) -> Self {
+        let image = self
+            .published_rows
+            .lock()
+            .expect("published rows cache lock poisoned")
+            .take();
         Self {
-            holders,
-            ..Self::new(root_uri, branch)
-        }
-    }
-
-    /// A publisher of main on this root with this publisher's holders.
-    fn main_sibling(&self, control_session: Arc<lance::session::Session>) -> Self {
-        Self {
-            holders: Arc::clone(&self.holders),
-            admission: self.admission,
-            ..Self::new_with_session(&self.root_uri, None, control_session)
+            root_uri: self.root_uri.clone(),
+            branch: self.branch.clone(),
+            control_session: Arc::clone(&self.control_session),
+            published_rows: Mutex::new(image),
         }
     }
 
     /// The bound branch at its latest version and the main it was resolved
-    /// through: the acknowledged image when this publisher holds one on
+    /// through: the acknowledged image when this storage holds one on
     /// main, else one open.
     async fn dataset(&self) -> Result<(Dataset, Option<Dataset>)> {
         if self.branch.is_none() {
@@ -725,11 +888,9 @@ impl GraphNamespacePublisher {
         .await
     }
 
-    async fn load_publish_state(&self) -> Result<LoadedPublishState> {
-        // Test seam: inject a retryable contention here to exercise the outer
-        // retry loop's re-run-on-retryable-load-error path (no-op without the
-        // `failpoints` feature). The migration surfaces the same typed error.
-        contention(&PUBLISH_LOAD_STATE)?;
+    /// The chain's open of the bound branch: its latest `__manifest` version,
+    /// the stamp guarded, the rows from the acknowledged image or one read.
+    pub(crate) async fn open_publish_state(&self) -> Result<LoadedPublishState> {
         let (dataset, main) = self.dataset().await?;
         guard_stamp(&dataset)?;
         let rows = match self.cached_rows(&dataset) {
@@ -745,6 +906,7 @@ impl GraphNamespacePublisher {
             }
         };
         Ok(LoadedPublishState {
+            number: dataset.version().version,
             dataset,
             rows,
             main,
@@ -754,7 +916,7 @@ impl GraphNamespacePublisher {
     /// Hold `batch`, the hot fragment's rows read from `dataset`, as the
     /// acknowledged image, so the next load of this image serves from it: one
     /// hot-fragment read per foreign version (ADR "Branch existence in the catalog" §Readers).
-    async fn remember(&self, dataset: &Dataset, batch: RecordBatch) {
+    pub(crate) async fn remember(&self, dataset: &Dataset, batch: RecordBatch) {
         let cached = PublishedRows::new(dataset, batch).await;
         if cached.is_some() {
             *self
@@ -762,6 +924,110 @@ impl GraphNamespacePublisher {
                 .lock()
                 .expect("published rows cache lock poisoned") = cached;
         }
+    }
+
+    pub(crate) fn cached_rows(&self, dataset: &Dataset) -> Option<RecordBatch> {
+        self.published_rows
+            .lock()
+            .expect("published rows cache lock poisoned")
+            .as_ref()
+            .filter(|rows| rows.matches(dataset))
+            .map(|rows| rows.batch.clone())
+    }
+
+    pub(crate) async fn rekey_image(&self, dataset: &Dataset) {
+        let batch = self
+            .published_rows
+            .lock()
+            .expect("published rows cache lock poisoned")
+            .as_ref()
+            .filter(|rows| {
+                !rows.matches(dataset)
+                    && crate::ManifestCoordinator::same_rows_image(
+                        &rows.manifest,
+                        dataset.manifest(),
+                    )
+            })
+            .map(|rows| rows.batch.clone());
+        if let Some(batch) = batch {
+            self.remember(dataset, batch).await;
+        }
+    }
+}
+
+impl GraphNamespacePublisher {
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new(root_uri: &str, branch: Option<&str>) -> Self {
+        Self::new_with_session(root_uri, branch, crate::lance_access::control_session())
+    }
+
+    pub(crate) fn new_with_session(
+        root_uri: &str,
+        branch: Option<&str>,
+        control_session: Arc<lance::session::Session>,
+    ) -> Self {
+        let chain = Arc::new(ChainCommit::new(
+            root_uri,
+            branch,
+            Arc::clone(&control_session),
+        ));
+        Self {
+            root_uri: chain.root_uri.clone(),
+            branch: chain.branch.clone(),
+            control_session,
+            commit: Arc::clone(&chain) as Arc<dyn CommitPoint>,
+            chain,
+            holders: WriterEpochHolders::of_process(),
+            holder_key: OnceLock::new(),
+            admission: None,
+            captured_native: None,
+        }
+    }
+
+    /// This writer with `commit` as its commit point: the select place hands
+    /// it the implementation the process's format selected.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) fn with_commit_point(mut self, commit: Arc<dyn CommitPoint>) -> Self {
+        self.commit = commit;
+        self
+    }
+
+    /// The chain's storage of the bound branch, which a second commit point
+    /// writes its `__manifest` versions through.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) fn chain(&self) -> Arc<ChainCommit> {
+        Arc::clone(&self.chain)
+    }
+
+    /// A publisher whose process is `holders`: a registry of its own stands
+    /// for a second process on the root.
+    #[cfg(test)]
+    pub(crate) fn new_holding(
+        root_uri: &str,
+        branch: Option<&str>,
+        holders: Arc<WriterEpochHolders>,
+    ) -> Self {
+        Self {
+            holders,
+            ..Self::new(root_uri, branch)
+        }
+    }
+
+    /// A publisher of main on this root with this publisher's holders.
+    fn main_sibling(&self, control_session: Arc<lance::session::Session>) -> Self {
+        let main = Self::new_with_session(&self.root_uri, None, control_session);
+        let commit = self.commit.for_main(Arc::clone(&main.chain));
+        Self {
+            holders: Arc::clone(&self.holders),
+            admission: self.admission,
+            commit,
+            ..main
+        }
+    }
+
+    async fn load_publish_state(&self) -> Result<LoadedPublishState> {
+        contention(&PUBLISH_LOAD_STATE)?;
+        self.commit.load().await
     }
 
     /// ADR "Branch existence in the catalog" §Readers: an ordinary publication
@@ -1317,14 +1583,16 @@ impl GraphNamespacePublisher {
         Ok(())
     }
 
-    /// Check authority against this attempt's own scan (graph head) and the
-    /// branch's lifetime on main so a CAS loser cannot re-parent on its next attempt.
+    /// Check authority against this attempt's own scan (graph head, at the
+    /// number `current`) and the branch's lifetime on main, so a CAS loser
+    /// cannot re-parent on its next attempt.
     fn check_publish_precondition(
         &self,
         dataset: &Dataset,
         main: Option<&Dataset>,
         head: &GraphLineageRow,
         precondition: &PublishPrecondition,
+        current: u64,
     ) -> Result<()> {
         let (branch, branch_identifier, expected) = match precondition {
             PublishPrecondition::Any => return Ok(()),
@@ -1338,11 +1606,11 @@ impl GraphNamespacePublisher {
                 Some(expected),
             ),
             PublishPrecondition::ExactGraphVersion { authority, version } => {
-                if dataset.version().version != *version {
+                if current != *version {
                     return Err(OmniError::manifest_read_set_changed(
                         "prepared_schema_manifest_version",
                         Some(version.to_string()),
-                        Some(dataset.version().version.to_string()),
+                        Some(current.to_string()),
                     ));
                 }
                 (
@@ -1426,15 +1694,20 @@ impl GraphNamespacePublisher {
         }
         Ok(())
     }
+}
 
-    async fn merge_rows(
+impl ChainCommit {
+    pub(crate) async fn merge_rows(
         &self,
         dataset: Dataset,
         rows: &ManifestRows,
         cold: Option<&crate::state::LineageRegistry>,
+        metadata: &[(String, String)],
     ) -> std::result::Result<Dataset, PublishAttemptFailure> {
-        self.merge_through(commit::overwrite(dataset, rows, cold))
-            .await
+        self.merge_through(commit::overwrite_with_metadata(
+            dataset, rows, cold, metadata,
+        ))
+        .await
     }
 
     /// The config-only sibling of `merge_rows`: `entries` over `rows`, which
@@ -1472,6 +1745,209 @@ impl GraphNamespacePublisher {
         Ok(new_dataset)
     }
 
+    /// The chain's commit of `publication` with `metadata` on the version's
+    /// schema: the landed version, or `None` when another writer took it and
+    /// the loop has an attempt left. A put with no answer is read back.
+    pub(crate) async fn write_version(
+        &self,
+        publication: &Publication<'_>,
+        metadata: &[(String, String)],
+    ) -> Result<Option<Dataset>> {
+        let &Publication {
+            dataset,
+            next,
+            cold,
+            retry_left,
+            has_lineage,
+            ..
+        } = publication;
+        let failure = match self.merge_rows(dataset.clone(), next, cold, metadata).await {
+            Ok(landed) => return Ok(Some(landed)),
+            Err(failure) => failure,
+        };
+        let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
+        let err = match failure {
+            PublishAttemptFailure::BeforeAck(err) => {
+                if retry_left && is_retryable_publish_conflict(&err) {
+                    return Ok(None);
+                }
+                if err.completion_evidence().is_some() || !err.outcome_opaque() {
+                    return Err(err);
+                }
+                err
+            }
+            PublishAttemptFailure::AfterAck(err) => err,
+        };
+        if !has_lineage {
+            return Err(err.with_completion_evidence(CompletionEvidence::Uncertain));
+        }
+        if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
+            return Err(publish_outcome_in_doubt(
+                &err,
+                &next.head.graph_commit_id,
+                readback_err,
+            ));
+        }
+        let attempted_version = dataset.version().version + 1;
+        let attempted = match dataset.checkout_version(attempted_version).await {
+            Ok(attempted) => attempted,
+            Err(readback_err) => {
+                return Err(publish_outcome_in_doubt(
+                    &err,
+                    &next.head.graph_commit_id,
+                    readback_err,
+                ));
+            }
+        };
+        let rows = match read_manifest_rows(&attempted).await {
+            Ok(rows) => rows,
+            Err(scan_err) => {
+                return Err(publish_outcome_in_doubt(
+                    &err,
+                    &next.head.graph_commit_id,
+                    scan_err,
+                ));
+            }
+        };
+        let landed = rows.head == next.head;
+        if !landed && rows.head.graph_commit_id == next.head.graph_commit_id {
+            return Err(publish_outcome_in_doubt(
+                &err,
+                &next.head.graph_commit_id,
+                "attempted commit identity has inconsistent lineage",
+            ));
+        }
+        match settle_unanswered(landed, after_ack) {
+            UnansweredPublication::Landed => Ok(Some(attempted)),
+            UnansweredPublication::InDoubt => Err(publish_outcome_in_doubt(
+                &err,
+                &next.head.graph_commit_id,
+                "the acknowledged version holds another commit",
+            )),
+            UnansweredPublication::Lost => Err(err),
+        }
+    }
+
+    /// The chain's config-only version for `intent`: `entries` over `rows`,
+    /// which the version keeps; a put with no answer is read back by them.
+    pub(crate) async fn write_row(
+        &self,
+        intent: &RowIntent,
+        dataset: Dataset,
+        rows: &ManifestRows,
+        entries: &[(String, String)],
+    ) -> Result<Dataset> {
+        let upserts = entries.iter().cloned().collect();
+        match self
+            .merge_config(dataset.clone(), rows, upserts, intent.properties.clone())
+            .await
+        {
+            Ok(landed) => Ok(landed),
+            Err(failure) => self.read_back_row(intent, entries, &dataset, failure).await,
+        }
+    }
+
+    /// Settle a claim whose put returned no answer from the version it
+    /// attempted: the row with this claim's attempt id is the claim landed,
+    /// answered with that version.
+    pub(crate) async fn read_back_claim(
+        &self,
+        claim: &ClaimIntent,
+        dataset: &Dataset,
+        failure: PublishAttemptFailure,
+    ) -> Result<Committed> {
+        let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
+        let err = match failure {
+            PublishAttemptFailure::BeforeAck(err)
+                if err.completion_evidence().is_some() || !err.outcome_opaque() =>
+            {
+                return Err(err);
+            }
+            PublishAttemptFailure::BeforeAck(err) | PublishAttemptFailure::AfterAck(err) => err,
+        };
+        let in_doubt = |cause: &dyn std::fmt::Display| {
+            Err(claim_outcome_in_doubt(&err, &claim.attempt_id, cause))
+        };
+        if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
+            return in_doubt(&readback_err);
+        }
+        let attempted = match dataset
+            .checkout_version(dataset.version().version + 1)
+            .await
+        {
+            Ok(attempted) => attempted,
+            Err(readback_err) => return in_doubt(&readback_err),
+        };
+        let rows = match read_manifest_rows(&attempted).await {
+            Ok(rows) => rows,
+            Err(scan_err) => return in_doubt(&scan_err),
+        };
+        match settle_unanswered_claim(rows.writer_epoch.as_ref(), &claim.attempt_id, after_ack) {
+            UnansweredPublication::Landed => {
+                let number = attempted.version().version;
+                Ok(Committed::at(attempted, number))
+            }
+            UnansweredPublication::InDoubt => {
+                in_doubt(&"the acknowledged version holds another publication")
+            }
+            UnansweredPublication::Lost => Ok(Committed::LostClaim {
+                writer_epoch: rows.writer_epoch,
+                error: err,
+            }),
+        }
+    }
+
+    /// Settle a row whose put returned no answer from the version it
+    /// attempted: the entries there are the row landed, answered with that
+    /// version; another publication there is the version lost.
+    async fn read_back_row(
+        &self,
+        intent: &RowIntent,
+        entries: &[(String, String)],
+        dataset: &Dataset,
+        failure: PublishAttemptFailure,
+    ) -> Result<Dataset> {
+        let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
+        let err = match failure {
+            PublishAttemptFailure::BeforeAck(err)
+                if err.completion_evidence().is_some() || !err.outcome_opaque() =>
+            {
+                return Err(err);
+            }
+            PublishAttemptFailure::BeforeAck(err) | PublishAttemptFailure::AfterAck(err) => err,
+        };
+        let in_doubt =
+            |cause: &dyn std::fmt::Display| Err(row_outcome_in_doubt(&err, intent, cause));
+        if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
+            return in_doubt(&readback_err);
+        }
+        let attempted = match dataset
+            .checkout_version(dataset.version().version + 1)
+            .await
+        {
+            Ok(attempted) => attempted,
+            Err(readback_err) => return in_doubt(&readback_err),
+        };
+        let landed = entries_landed_in(entries, &attempted.manifest().config);
+        match settle_unanswered(landed, after_ack) {
+            UnansweredPublication::Landed => {
+                if intent.kind == RowKind::CleanupRelease
+                    && let Err(error) =
+                        crate::cleanup_release::CleanupRelease::read(&attempted).await
+                {
+                    return in_doubt(&error);
+                }
+                Ok(attempted)
+            }
+            UnansweredPublication::InDoubt => {
+                in_doubt(&"the acknowledged version holds another publication")
+            }
+            UnansweredPublication::Lost => Err(err),
+        }
+    }
+}
+
+impl GraphNamespacePublisher {
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) async fn publish_requests(
         &self,
@@ -1536,7 +2012,7 @@ pub fn map_lance_publish_error(err: LanceError) -> OmniError {
 /// error so a caller does not blindly retry a possibly-durable write; kind
 /// Internal, so the server surfaces it as a server-side unknown rather than a
 /// definitive conflict (ADR 0067).
-fn publish_outcome_in_doubt(
+pub(crate) fn publish_outcome_in_doubt(
     original: &OmniError,
     graph_commit_id: &str,
     cause: impl std::fmt::Display,
@@ -1571,7 +2047,7 @@ fn claim_outcome_in_doubt(
 
 /// Where a publication attempt failed, relative to the store's
 /// acknowledgement of its conditional manifest request.
-enum PublishAttemptFailure {
+pub(crate) enum PublishAttemptFailure {
     /// Before the acknowledgement. `commit::overwrite` marks the error
     /// `Unpublished` when no request for the version can land, and leaves an
     /// opaque error without evidence when one may have.
@@ -1595,53 +2071,49 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
         // The image moves: a coordinator binds before it shares its publisher,
         // so nothing else reads it here, and the first publish under the
         // admission rereads none of the rows the open read.
-        let image = self
-            .published_rows
-            .lock()
-            .expect("published rows cache lock poisoned")
-            .take();
+        let chain = Arc::new(self.chain.moved());
+        let commit = self.commit.rebound(Arc::clone(&chain));
         Some(Arc::new(Self {
             root_uri: self.root_uri.clone(),
             branch: self.branch.clone(),
             control_session: Arc::clone(&self.control_session),
-            published_rows: Mutex::new(image),
+            chain,
             holders: Arc::clone(&self.holders),
             holder_key: self.holder_key.clone(),
             admission: Some(generation),
             captured_native: native.map(str::to_owned),
+            commit,
         }))
     }
 
+    #[cfg(any(test, feature = "dst"))]
+    async fn branch_started<'a>(
+        &self,
+        source: &'a Dataset,
+        native: &'a str,
+        rows: ForkRows<'a>,
+    ) -> Result<()> {
+        self.commit
+            .commit(Record::BranchStart {
+                source,
+                native,
+                rows,
+            })
+            .await?
+            .landed()
+            .map(|_| ())
+    }
+
     fn cached_rows(&self, dataset: &Dataset) -> Option<RecordBatch> {
-        self.published_rows
-            .lock()
-            .expect("published rows cache lock poisoned")
-            .as_ref()
-            .filter(|rows| rows.matches(dataset))
-            .map(|rows| rows.batch.clone())
+        self.chain.cached_rows(dataset)
     }
 
     async fn adopt_image(&self, dataset: &Dataset, batch: RecordBatch) {
-        self.remember(dataset, batch).await;
+        self.chain.remember(dataset, batch).await;
     }
 
     async fn rekey_image(&self, dataset: &Dataset) {
-        let batch = self
-            .published_rows
-            .lock()
-            .expect("published rows cache lock poisoned")
-            .as_ref()
-            .filter(|rows| {
-                !rows.matches(dataset)
-                    && crate::ManifestCoordinator::same_rows_image(
-                        &rows.manifest,
-                        dataset.manifest(),
-                    )
-            })
-            .map(|rows| rows.batch.clone());
-        if let Some(batch) = batch {
-            self.remember(dataset, batch).await;
-        }
+        self.chain.rekey_image(dataset).await;
     }
 
     fn main_publisher(
@@ -1908,11 +2380,12 @@ impl GraphNamespacePublisher {
                     ..
                 },
             main,
+            number,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&branch_rows)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition)?;
+        self.check_publish_precondition(&dataset, main.as_ref(), &head, &precondition, number)?;
         let tables: TableRows = tables
             .into_iter()
             .map(|table| (table.registration.identity, table))
@@ -1927,7 +2400,7 @@ impl GraphNamespacePublisher {
             ));
         }
 
-        let captured_manifest_version = dataset.version().version;
+        let captured_manifest_version = number;
         let candidate_clock = captured_manifest_version + 1;
         let (next_tables, wrote) = Self::apply_changes(changes, &tables, candidate_clock)?;
         if !wrote {
@@ -1980,8 +2453,7 @@ impl GraphNamespacePublisher {
         .await?;
         let probe = async {
             fail(&PROPOSE_POST_TAG_PRE_PROBE)?;
-            super::probe_dataset_latest_incarnation(&dataset, self.branch.as_deref(), main.as_ref())
-                .await
+            self.probe_newest(&dataset, main.as_ref()).await
         }
         .await;
         let latest = match probe {
@@ -2046,6 +2518,7 @@ impl GraphNamespacePublisher {
                 Err(err)
                     if attempt < PUBLISHER_RETRY_BUDGET && is_retryable_publish_conflict(&err) =>
                 {
+                    self.forget_commit_point();
                     continue;
                 }
                 Err(err) => return Err(err),
@@ -2064,6 +2537,7 @@ impl GraphNamespacePublisher {
                         ..
                     },
                 main,
+                number: current,
             } = loaded;
             let native_branch = dataset.manifest().branch.clone();
             let read_epoch =
@@ -2079,7 +2553,7 @@ impl GraphNamespacePublisher {
                 EpochAssertion::Publish,
                 before_load,
             )?;
-            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition)?;
+            self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition, current)?;
 
             held.claim_order = loaded_claim;
 
@@ -2092,7 +2566,7 @@ impl GraphNamespacePublisher {
             // surfaced as `PublishedDatasetVersionMismatch` rather than retried.
             Self::check_expected_table_versions(&tables, expected_table_versions)?;
 
-            let new_manifest_version = dataset.version().version + 1;
+            let new_manifest_version = self.commit.allocate(dataset.version().version + 1).await?;
             let (next_tables, mut wrote) =
                 Self::apply_changes(changes, &tables, new_manifest_version)?;
             let mut next_contract = schema_contract;
@@ -2140,6 +2614,7 @@ impl GraphNamespacePublisher {
                 held.keep();
                 return Ok(PublishOutcome {
                     dataset,
+                    number: known_state.version,
                     parent_commit_id: None,
                     known_state,
                     head: rows.head,
@@ -2253,133 +2728,48 @@ impl GraphNamespacePublisher {
             };
             let cold = next.registry.cold_push();
 
-            match self.merge_rows(dataset.clone(), &next, cold.as_ref()).await {
-                Ok(new_dataset) => {
-                    if new_dataset.version().version != new_manifest_version {
-                        return Err(OmniError::manifest_internal(format!(
-                            "manifest commit at version {} is durable but its rows carry manifest \
-                             version {}; the coordinator's view is stale, reopen the graph",
-                            new_dataset.version().version,
-                            new_manifest_version
-                        ))
-                        .with_completion_evidence(CompletionEvidence::Uncertain));
+            let (landed, number) = match self
+                .commit
+                .commit(Record::Publication(&Publication {
+                    dataset: &dataset,
+                    next: &next,
+                    number: new_manifest_version,
+                    cold: cold.as_ref(),
+                    #[cfg(any(test, feature = "dst"))]
+                    seen_contract,
+                    retry_left: attempt < PUBLISHER_RETRY_BUDGET,
+                    has_lineage: lineage.is_some(),
+                }))
+                .await?
+            {
+                Committed::Landed(landed) => (landed.dataset, landed.number),
+                Committed::LostClaim { error, .. } => return Err(error),
+                Committed::Lost => {
+                    if attempt < PUBLISHER_RETRY_BUDGET {
+                        continue;
                     }
-                    known_state.version = new_dataset.version().version;
-                    held.settle(Some(new_manifest_version));
-                    return Ok(PublishOutcome {
-                        dataset: new_dataset,
-                        parent_commit_id,
-                        known_state,
-                        head: next.head,
-                        tables: next.tables,
-                        buffer: next.buffer,
-                        schema_contract: next.schema_contract,
-                        registry: next.registry,
-                        writer_epoch: next.writer_epoch,
-                        branch_rows: next.branch_rows,
-                    });
+                    return Err(OmniError::manifest_read_set_changed(
+                        "commit_number",
+                        Some(new_manifest_version.to_string()),
+                        None,
+                    ));
                 }
-                Err(failure) => {
-                    // Ambiguity resolution (ADR 0067). Before the store
-                    // acknowledged the version, the error says what the
-                    // manifest request established: a typed conflict and
-                    // `Unpublished` evidence are definite, and an opaque
-                    // error without evidence means a request may have
-                    // landed. After the acknowledgement only the result was
-                    // lost. Either way a version that may hold this commit is
-                    // read back.
-                    let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
-                    let err = match failure {
-                        PublishAttemptFailure::BeforeAck(err) => {
-                            if attempt < PUBLISHER_RETRY_BUDGET
-                                && is_retryable_publish_conflict(&err)
-                            {
-                                continue;
-                            }
-                            if err.completion_evidence().is_some() || !err.outcome_opaque() {
-                                return Err(err);
-                            }
-                            err
-                        }
-                        PublishAttemptFailure::AfterAck(err) => err,
-                    };
-                    if lineage.is_none() {
-                        // Without a lineage intent the attempted rows keep the
-                        // head they read, so a read-back cannot tell them apart.
-                        return Err(err.with_completion_evidence(CompletionEvidence::Uncertain));
-                    }
-                    if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
-                        return Err(publish_outcome_in_doubt(
-                            &err,
-                            &next.head.graph_commit_id,
-                            readback_err,
-                        ));
-                    }
-                    match dataset.checkout_version(new_manifest_version).await {
-                        Ok(reloaded) => match read_manifest_rows(&reloaded).await {
-                            Ok(rows) => {
-                                // Read the attempted immutable version on the captured
-                                // native branch, even when another writer has moved HEAD.
-                                let landed = rows.head == next.head;
-                                if landed {
-                                    // Durable; only the ack was lost. Return
-                                    // the exact success outcome this attempt
-                                    // would have produced.
-                                    known_state.version = reloaded.version().version;
-                                    held.settle(Some(new_manifest_version));
-                                    return Ok(PublishOutcome {
-                                        dataset: reloaded,
-                                        parent_commit_id,
-                                        known_state,
-                                        head: next.head,
-                                        tables: next.tables,
-                                        buffer: next.buffer,
-                                        schema_contract: next.schema_contract,
-                                        registry: next.registry,
-                                        writer_epoch: next.writer_epoch,
-                                        branch_rows: next.branch_rows,
-                                    });
-                                }
-                                if rows.head.graph_commit_id == next.head.graph_commit_id {
-                                    return Err(publish_outcome_in_doubt(
-                                        &err,
-                                        &next.head.graph_commit_id,
-                                        "attempted commit identity has inconsistent lineage",
-                                    ));
-                                }
-                                if after_ack {
-                                    return Err(publish_outcome_in_doubt(
-                                        &err,
-                                        &next.head.graph_commit_id,
-                                        "the acknowledged version holds another commit",
-                                    ));
-                                }
-                                // This exact version belongs to a different
-                                // commit, so none of this attempt's requests can
-                                // land. A moved latest HEAD alone would prove
-                                // nothing.
-                                return Err(err);
-                            }
-                            Err(scan_err) => {
-                                return Err(publish_outcome_in_doubt(
-                                    &err,
-                                    &next.head.graph_commit_id,
-                                    scan_err,
-                                ));
-                            }
-                        },
-                        // Absent is not final: a request that may have
-                        // landed can still land after this read.
-                        Err(readback_err) => {
-                            return Err(publish_outcome_in_doubt(
-                                &err,
-                                &next.head.graph_commit_id,
-                                readback_err,
-                            ));
-                        }
-                    }
-                }
-            }
+            };
+            known_state.version = number;
+            held.settle(Some(number));
+            return Ok(PublishOutcome {
+                dataset: landed,
+                number,
+                parent_commit_id,
+                known_state,
+                head: next.head,
+                tables: next.tables,
+                buffer: next.buffer,
+                schema_contract: next.schema_contract,
+                registry: next.registry,
+                writer_epoch: next.writer_epoch,
+                branch_rows: next.branch_rows,
+            });
         }
 
         Err(OmniError::manifest_conflict(format!(
@@ -2391,9 +2781,9 @@ impl GraphNamespacePublisher {
 
 /// What a claim carries across its attempts: the identity of its control
 /// fact, the epoch its first load read, and the incarnation it claims.
-struct ClaimIntent {
+pub(crate) struct ClaimIntent {
     local_order: u64,
-    attempt_id: String,
+    pub(crate) attempt_id: String,
     read: Option<u64>,
     identity: PublishPrecondition,
 }
@@ -2439,6 +2829,7 @@ impl GraphNamespacePublisher {
     ) -> PublishOutcome {
         PublishOutcome {
             dataset,
+            number: known_state.version,
             parent_commit_id: None,
             known_state,
             head: rows.head,
@@ -2460,6 +2851,7 @@ impl GraphNamespacePublisher {
             dataset,
             mut rows,
             main,
+            number: version,
         } = self.load_publish_state().await?;
         let native = dataset.manifest().branch.clone();
         let current = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
@@ -2470,8 +2862,13 @@ impl GraphNamespacePublisher {
             EpochAssertion::Claim { read },
             before_load,
         )?;
-        self.check_publish_precondition(&dataset, main.as_ref(), &rows.head, &claim.identity)?;
-        let version = dataset.version().version;
+        self.check_publish_precondition(
+            &dataset,
+            main.as_ref(),
+            &rows.head,
+            &claim.identity,
+            version,
+        )?;
         if verdict == EpochVerdict::AlreadyHeld {
             let known_state = rows.state(version, native.as_deref())?;
             return Ok(PreparedClaim::Held(WriterEpochClaim {
@@ -2519,12 +2916,36 @@ impl GraphNamespacePublisher {
         {
             self.holders.settle_claim_version(key, order, None);
         }
-        let landed = match self.merge_rows(dataset.clone(), &rows, cold.as_ref()).await {
-            Ok(landed) => landed,
-            Err(failure) => self.read_back_claim(claim, &dataset, read, failure).await?,
+        let Controlled {
+            dataset: landed,
+            number,
+        } = match self
+            .commit
+            .commit(Record::Claim {
+                claim,
+                dataset,
+                rows: &rows,
+                cold: cold.as_ref(),
+            })
+            .await?
+        {
+            Committed::Landed(controlled) => *controlled,
+            Committed::LostClaim {
+                writer_epoch,
+                error,
+            } => {
+                self.assert_writer_epoch(
+                    writer_epoch.as_ref(),
+                    native.as_deref(),
+                    EpochAssertion::Claim { read },
+                    None,
+                )?;
+                return Err(error);
+            }
+            lost @ Committed::Lost => lost.landed()?,
         };
+        known_state.version = number;
         let epoch = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
-        known_state.version = landed.version().version;
         self.holders.record_claim(
             key,
             native.as_deref(),
@@ -2539,61 +2960,6 @@ impl GraphNamespacePublisher {
             publication: ClaimPublication::Published,
             published: Self::control_fact_outcome(landed, rows, known_state),
         })
-    }
-
-    /// Settle a claim whose put returned no answer from the version it
-    /// attempted: the row with this claim's attempt id is the claim landed,
-    /// answered with that version.
-    async fn read_back_claim(
-        &self,
-        claim: &ClaimIntent,
-        dataset: &Dataset,
-        read: u64,
-        failure: PublishAttemptFailure,
-    ) -> Result<Dataset> {
-        let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
-        let err = match failure {
-            PublishAttemptFailure::BeforeAck(err)
-                if err.completion_evidence().is_some() || !err.outcome_opaque() =>
-            {
-                return Err(err);
-            }
-            PublishAttemptFailure::BeforeAck(err) | PublishAttemptFailure::AfterAck(err) => err,
-        };
-        let in_doubt = |cause: &dyn std::fmt::Display| {
-            Err(claim_outcome_in_doubt(&err, &claim.attempt_id, cause))
-        };
-        if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
-            return in_doubt(&readback_err);
-        }
-        let attempted = match dataset
-            .checkout_version(dataset.version().version + 1)
-            .await
-        {
-            Ok(attempted) => attempted,
-            Err(readback_err) => return in_doubt(&readback_err),
-        };
-        let rows = match read_manifest_rows(&attempted).await {
-            Ok(rows) => rows,
-            Err(scan_err) => return in_doubt(&scan_err),
-        };
-        match settle_unanswered_claim(rows.writer_epoch.as_ref(), &claim.attempt_id, after_ack) {
-            UnansweredPublication::Landed => Ok(attempted),
-            UnansweredPublication::InDoubt => {
-                in_doubt(&"the acknowledged version holds another publication")
-            }
-            UnansweredPublication::Lost => {
-                let native = dataset.manifest().branch.as_deref();
-                self.assert_writer_epoch(
-                    rows.writer_epoch.as_ref(),
-                    native,
-                    EpochAssertion::Claim { read },
-                    // This is a historical attempted version, not a fresh root read.
-                    None,
-                )?;
-                Err(err)
-            }
-        }
     }
 
     /// The claim's attempts: a put that lost its version to another
@@ -2619,6 +2985,7 @@ impl GraphNamespacePublisher {
                 Err(err)
                     if attempt < PUBLISHER_RETRY_BUDGET && is_retryable_publish_conflict(&err) =>
                 {
+                    self.forget_commit_point();
                     attempt += 1;
                 }
                 attempted => return attempted,
@@ -2697,8 +3064,8 @@ pub struct RowAttempt<'a> {
     pub branch_rows: &'a crate::BranchRows,
     /// The schema contract the loaded version pins.
     pub schema_contract: Option<&'a crate::state::SchemaContractHead>,
-    /// The `__manifest` version main is loaded at: the fork point of a branch
-    /// created from main.
+    /// The number main is loaded at, its `__manifest` version on the chain:
+    /// the fork point of a branch created from main.
     pub version: u64,
 }
 
@@ -2856,11 +3223,12 @@ impl RowIntent {
                         if member == "cleanup_release")))
     }
 
-    /// The entries of one attempt over the rows it loaded at `version`.
+    /// The entries of one attempt over the rows it loaded at the number `version`.
     async fn entries_for(
         &self,
         rows: &ManifestRows,
         dataset: &Dataset,
+        version: u64,
     ) -> Result<Vec<(String, String)>> {
         match &self.entries {
             RowEntries::Fixed(entries) => Ok(entries.clone()),
@@ -2869,7 +3237,7 @@ impl RowIntent {
                     release: &crate::cleanup_release::CleanupRelease::read(dataset).await?,
                     branch_rows: &rows.branch_rows,
                     schema_contract: rows.schema_contract_head.as_ref(),
-                    version: dataset.version().version,
+                    version,
                 },
                 dataset,
             ),
@@ -2941,7 +3309,12 @@ impl GraphNamespacePublisher {
     async fn prepare_row(&self, intent: &RowIntent) -> Result<PreparedRow> {
         self.holder_key()?;
         let before_load = self.captured_claim_order(self.captured_native.as_deref(), None);
-        let LoadedPublishState { dataset, rows, .. } = self.load_publish_state().await?;
+        let LoadedPublishState {
+            dataset,
+            rows,
+            number: version,
+            ..
+        } = self.load_publish_state().await?;
         let native = dataset.manifest().branch.clone();
         intent.refuse_replaced_lifetime(native.as_deref())?;
         intent.refuse_moved_head(&rows.head.graph_commit_id)?;
@@ -2951,8 +3324,7 @@ impl GraphNamespacePublisher {
             intent.assertion(),
             before_load,
         )?;
-        let version = dataset.version().version;
-        let entries = intent.entries_for(&rows, &dataset).await?;
+        let entries = intent.entries_for(&rows, &dataset, version).await?;
         if intent.settled_by(&entries, &dataset.manifest().config) {
             let known_state = rows.state(version, native.as_deref())?;
             return Ok(PreparedRow::Settled(Self::control_fact_outcome(
@@ -2988,76 +3360,46 @@ impl GraphNamespacePublisher {
         if let Some(order) = claim {
             self.holders.settle_claim_version(key, order, None);
         }
-        let upserts = entries.iter().cloned().collect();
-        let landed = match self
-            .merge_config(dataset.clone(), &rows, upserts, intent.properties.clone())
+        let Controlled {
+            dataset: landed,
+            number,
+        } = self
+            .commit
+            .commit(Record::Row {
+                intent,
+                dataset,
+                rows: &mut rows,
+                entries: &entries,
+            })
             .await
-        {
-            Ok(landed) => landed,
-            Err(failure) => {
-                self.read_back_row(intent, &entries, &dataset, failure)
-                    .await?
-            }
-        };
-        known_state.version = landed.version().version;
+            .and_then(Committed::landed)
+            .inspect_err(|_| self.forget_commit_point())?;
+        known_state.branch_rows = Arc::clone(&rows.branch_rows);
+        known_state.version = number;
         if let Some(order) = claim
             && intent.assertion() == EpochAssertion::Publish
         {
             self.holders
                 .settle_claim_version(key, order, Some(known_state.version));
         }
-        rows.branch_rows = Arc::new(crate::BranchRows::decode(landed.manifest())?);
-        known_state.branch_rows = Arc::clone(&rows.branch_rows);
         Ok(Self::control_fact_outcome(landed, rows, known_state))
     }
 
-    /// Settle a row whose put returned no answer from the version it
-    /// attempted: the entries there are the row landed, answered with that
-    /// version; another publication there is the version lost.
-    async fn read_back_row(
+    /// Drop what the commit point holds of the branch after a retryable
+    /// conflict, so the next attempt reads the store.
+    fn forget_commit_point(&self) {
+        self.commit.forget();
+    }
+
+    /// The newest incarnation of the bound branch: the commit point's probe.
+    async fn probe_newest(
         &self,
-        intent: &RowIntent,
-        entries: &[(String, String)],
         dataset: &Dataset,
-        failure: PublishAttemptFailure,
-    ) -> Result<Dataset> {
-        let after_ack = matches!(failure, PublishAttemptFailure::AfterAck(_));
-        let err = match failure {
-            PublishAttemptFailure::BeforeAck(err)
-                if err.completion_evidence().is_some() || !err.outcome_opaque() =>
-            {
-                return Err(err);
-            }
-            PublishAttemptFailure::BeforeAck(err) | PublishAttemptFailure::AfterAck(err) => err,
-        };
-        let in_doubt =
-            |cause: &dyn std::fmt::Display| Err(row_outcome_in_doubt(&err, intent, cause));
-        if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
-            return in_doubt(&readback_err);
-        }
-        let attempted = match dataset
-            .checkout_version(dataset.version().version + 1)
+        main: Option<&Dataset>,
+    ) -> Result<crate::ManifestIncarnation> {
+        self.commit
+            .newest(dataset, self.branch.as_deref(), main)
             .await
-        {
-            Ok(attempted) => attempted,
-            Err(readback_err) => return in_doubt(&readback_err),
-        };
-        let landed = entries_landed_in(entries, &attempted.manifest().config);
-        match settle_unanswered(landed, after_ack) {
-            UnansweredPublication::Landed => {
-                if intent.kind == RowKind::CleanupRelease
-                    && let Err(error) =
-                        crate::cleanup_release::CleanupRelease::read(&attempted).await
-                {
-                    return in_doubt(&error);
-                }
-                Ok(attempted)
-            }
-            UnansweredPublication::InDoubt => {
-                in_doubt(&"the acknowledged version holds another publication")
-            }
-            UnansweredPublication::Lost => Err(err),
-        }
     }
 
     /// The row's attempts: a put that lost its version to another publication
@@ -3153,11 +3495,18 @@ impl GraphNamespacePublisher {
             dataset,
             rows: live,
             main,
+            number,
         } = self.load_publish_state().await?;
         self.refuse_tombstoned_chain(&live.branch_rows)?;
         let native_branch = dataset.manifest().branch.clone();
         let precondition = PublishPrecondition::ExactGraphHead(authority.clone());
-        self.check_publish_precondition(&dataset, main.as_ref(), &live.head, &precondition)?;
+        self.check_publish_precondition(
+            &dataset,
+            main.as_ref(),
+            &live.head,
+            &precondition,
+            number,
+        )?;
         let branch = intent.branch.as_deref().filter(|branch| *branch != "main");
         if branch != self.branch.as_deref() {
             return Err(OmniError::manifest_internal(format!(
@@ -3166,7 +3515,7 @@ impl GraphNamespacePublisher {
                 self.branch.as_deref().unwrap_or("main"),
             )));
         }
-        let captured_manifest_version = dataset.version().version;
+        let captured_manifest_version = number;
         let captured_head_commit_id = live.head.graph_commit_id.clone();
         let (source, root_commit_id, parent_commit_id, captured) = match base {
             UnattachedWriteBase::Head => (
@@ -3300,9 +3649,7 @@ impl GraphNamespacePublisher {
     /// incarnation identifier and the effective head, never the linear version
     /// number. A refusal releases the tag; a failed release is reported in doubt.
     async fn confirm_unattached(&self, staged: StagedUnattached) -> Result<UnattachedOutcome> {
-        use super::state::read_manifest_rows_projected;
         use super::unattached::release_unattached_tag;
-        use lance::dataset::refs::Ref;
 
         let StagedUnattached {
             dataset,
@@ -3317,12 +3664,7 @@ impl GraphNamespacePublisher {
         let authority = property.authority();
         let probe = async {
             fail(&PROPOSE_POST_TAG_PRE_PROBE)?;
-            let latest = super::probe_dataset_latest_incarnation(
-                &dataset,
-                self.branch.as_deref(),
-                main.as_ref(),
-            )
-            .await?;
+            let latest = self.probe_newest(&dataset, main.as_ref()).await?;
             if latest.branch_identifier != authority.branch_identifier {
                 return Err(OmniError::manifest_read_set_changed(
                     format!(
@@ -3336,14 +3678,10 @@ impl GraphNamespacePublisher {
             if latest.version == captured_manifest_version {
                 return Ok(());
             }
-            let current = dataset
-                .checkout_version(Ref::Version(
-                    property.native_branch.clone(),
-                    Some(latest.version),
-                ))
-                .await
-                .map_err(OmniError::storage)?;
-            let head = read_manifest_rows_projected(&current).await?.head;
+            let head = self
+                .commit
+                .head_at(&dataset, property.native_branch.as_deref(), latest.version)
+                .await?;
             if head.graph_commit_id != captured_head_commit_id {
                 return Err(OmniError::manifest_read_set_changed(
                     authority.read_set_member(),

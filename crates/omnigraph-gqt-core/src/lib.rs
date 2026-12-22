@@ -116,6 +116,9 @@ pub struct Case {
     /// The `# writer: held` pin: the case's process claims the writer epoch
     /// of `main` after the fixture loads and before the first step.
     writer_held: bool,
+    /// The `# catalog:` requirement: the catalog implementation the case's
+    /// expectations hold under. A run on the other one executes nothing.
+    catalog: Option<CatalogRequirement>,
     pub items: Vec<Item>,
     pub needs_indices: bool,
     /// `--- csv <name>` sections: the CSV text a `load csv "<name>"` step
@@ -129,6 +132,24 @@ pub struct Case {
     pub bench: Option<BenchSection>,
     /// The value this parse bound the section's swept name to.
     swept: Option<u64>,
+}
+
+/// The catalog implementation a `# catalog:` header requires: `chain` for a
+/// case whose expectations name `__manifest` versions (a scripted put or head
+/// of `__manifest/_versions/`), `log` for one that names log entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogRequirement {
+    Chain,
+    Log,
+}
+
+impl CatalogRequirement {
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Chain => "chain",
+            Self::Log => "log",
+        }
+    }
 }
 
 /// The key under which the request ledger reports a step's request total,
@@ -296,6 +317,12 @@ pub struct Fixture {
 }
 
 impl Case {
+    /// The `# catalog:` requirement, `None` for a case that runs on either
+    /// catalog.
+    pub fn catalog(&self) -> Option<CatalogRequirement> {
+        self.catalog
+    }
+
     pub fn admit_store(&self, store: Option<&str>) -> Result<(), String> {
         match (&self.fixture, store) {
             (None, None) => {
@@ -846,6 +873,7 @@ struct Header {
     csv_slice_bytes: Option<usize>,
     overwrite_chunk_rows: Option<usize>,
     writer_held: bool,
+    catalog: Option<CatalogRequirement>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -854,8 +882,8 @@ enum IssueRef {
     Num(u64),
 }
 
-/// The seven header keys, in the spelling the canonical form requires.
-const HEADER_KEYS: [&str; 7] = [
+/// The eight header keys, in the spelling the canonical form requires.
+const HEADER_KEYS: [&str; 8] = [
     "issue",
     "red_on",
     "notes",
@@ -863,6 +891,7 @@ const HEADER_KEYS: [&str; 7] = [
     "csv_slice_bytes",
     "overwrite_chunk_rows",
     "writer",
+    "catalog",
 ];
 
 /// Canonical spelling for one header key and its trimmed value.
@@ -923,6 +952,7 @@ fn parse_header(lines: &[&str]) -> Result<Header, (Option<IssueRef>, Vec<CaseErr
     let mut csv_slice_bytes: Option<usize> = None;
     let mut overwrite_chunk_rows: Option<usize> = None;
     let mut writer_held = false;
+    let mut catalog: Option<CatalogRequirement> = None;
     for (idx, line) in lines.iter().enumerate() {
         let line_no = idx + 1;
         if line.trim().is_empty() {
@@ -956,6 +986,7 @@ fn parse_header(lines: &[&str]) -> Result<Header, (Option<IssueRef>, Vec<CaseErr
             "csv_slice_bytes" => csv_slice_bytes.is_some(),
             "overwrite_chunk_rows" => overwrite_chunk_rows.is_some(),
             "writer" => writer_held,
+            "catalog" => catalog.is_some(),
             _ => false,
         };
         if duplicate {
@@ -1051,6 +1082,18 @@ fn parse_header(lines: &[&str]) -> Result<Header, (Option<IssueRef>, Vec<CaseErr
                 }
                 writer_held = true;
             }
+            "catalog" => {
+                catalog = Some(match value {
+                    "chain" => CatalogRequirement::Chain,
+                    "log" => CatalogRequirement::Log,
+                    other => {
+                        errors.push(value_error(format!(
+                            "`# catalog:` takes `chain` or `log`, got `{other}`"
+                        )));
+                        continue;
+                    }
+                });
+            }
             other => unreachable!("split_header_line admits only HEADER_KEYS, got `{other}`"),
         }
     }
@@ -1089,6 +1132,7 @@ fn parse_header(lines: &[&str]) -> Result<Header, (Option<IssueRef>, Vec<CaseErr
             csv_slice_bytes,
             overwrite_chunk_rows,
             writer_held,
+            catalog,
         }),
         (issue, _) => Err((issue, errors)),
     }
@@ -3939,6 +3983,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         csv_slice_bytes: header.csv_slice_bytes,
         overwrite_chunk_rows: header.overwrite_chunk_rows,
         writer_held: header.writer_held,
+        catalog: header.catalog,
         items,
         needs_indices,
         csv_sections,

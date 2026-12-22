@@ -11,6 +11,9 @@ pub(crate) use omnigraph_core::{
 };
 pub mod branch_detail;
 pub mod branch_rows;
+#[cfg(any(test, feature = "dst"))]
+pub mod catalog_format;
+mod chain_commit;
 pub mod cleanup_release;
 pub mod commit_graph;
 
@@ -44,6 +47,8 @@ use omnigraph_compiler::{SYSTEM_COLUMNS_V3, SystemColumns};
 use omnigraph_core::graph_commit_id::commit_id_answers;
 
 pub mod graph;
+#[cfg(any(test, feature = "dst"))]
+pub mod graph_log;
 pub mod history;
 pub mod layout;
 pub mod migrations;
@@ -86,9 +91,8 @@ pub use history::HistoryRecord;
 use layout::open_manifest_dataset;
 pub use layout::{history_uri, manifest_uri};
 use layout::{
-    open_manifest_branch_with_identifier, open_manifest_dataset_native_at_with_session,
-    open_manifest_dataset_native_with_session, open_manifest_dataset_with_session,
-    resolve_native_manifest_branch, table_uri_for_path,
+    open_manifest_branch_with_identifier, open_manifest_dataset_native_with_session,
+    open_manifest_dataset_with_session, resolve_native_manifest_branch, table_uri_for_path,
 };
 pub use metadata::TableVersionMetadata;
 #[cfg(test)]
@@ -842,6 +846,28 @@ pub struct ManifestIncarnation {
 }
 
 impl ManifestIncarnation {
+    /// The incarnation a catalog implementation names by a number alone (the
+    /// log's position), with no e-tag and no timestamp: the number and the
+    /// branch's identifier are its whole identity.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) fn at_number(
+        version: u64,
+        branch_identifier: lance::dataset::refs::BranchIdentifier,
+    ) -> Self {
+        Self {
+            version,
+            e_tag: None,
+            timestamp_nanos: None,
+            branch_identifier,
+        }
+    }
+
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) fn branch_identifier(&self) -> &lance::dataset::refs::BranchIdentifier {
+        &self.branch_identifier
+    }
+
+    /// Whether this incarnation and `other` belong to one branch lifetime.
     pub fn same_lifetime(&self, other: &Self) -> bool {
         self.branch_identifier == other.branch_identifier
     }
@@ -881,12 +907,15 @@ pub struct CapturedManifestProbe {
     /// The main the branch resolved through, whose rows answer the lifetime with no
     /// request. `None` on main.
     main: Option<Dataset>,
+    /// The selection of the coordinator this handle was captured from.
+    selection: crate::reader_seam::Selection,
 }
 
 impl CapturedManifestProbe {
     pub async fn probe_latest_incarnation(&self) -> Result<ManifestIncarnation> {
         crate::instrumentation::record_probe();
-        crate::reader_seam::reader_for(&self.dataset)
+        self.selection
+            .reader
             .newest(
                 &self.dataset,
                 self.active_branch.as_deref(),
@@ -973,7 +1002,7 @@ pub(crate) async fn probe_dataset_latest_incarnation(
 
 /// The row arm of [`probe_dataset_latest_incarnation`]. A held chain that cannot be
 /// listed is resolved again by name, through main's latest rows.
-async fn probe_latest_incarnation_by_rows(
+pub(crate) async fn probe_latest_incarnation_by_rows(
     dataset: &Dataset,
     branch: &str,
     main: &Dataset,
@@ -1105,6 +1134,8 @@ pub struct CollectorBranch {
     /// The number the opened head stands at: the dataset's version on the chain.
     number: u64,
     identifier: lance::dataset::refs::BranchIdentifier,
+    /// The reader the open selected, which every read of this branch goes through.
+    reader: Arc<dyn crate::reader_seam::ManifestRowsReader>,
 }
 
 impl CollectorBranch {
@@ -1151,16 +1182,15 @@ impl CollectorBranch {
             row.parent_version,
         )
         .await?;
-        crate::retention::PinnedGraphManifest::from_dataset(root_uri, dataset).await
+        crate::retention::PinnedGraphManifest::from_dataset(root_uri, dataset, &self.reader).await
     }
 
     pub async fn commit_graph(
         &self,
         history: &crate::commit_graph::HistoryCache,
     ) -> Result<crate::commit_graph::CommitGraph> {
-        let reader = crate::reader_seam::reader_for(&self.dataset);
-        let at = reader.opened_at(&self.dataset).await?;
-        let rows = reader.rows_projected(&self.dataset, at).await?;
+        let at = self.reader.opened_at(&self.dataset).await?;
+        let rows = self.reader.rows_projected(&self.dataset, at).await?;
         Ok(crate::commit_graph::CommitGraph::from_head(
             &self.root_uri,
             self.dataset.session(),
@@ -1168,7 +1198,7 @@ impl CollectorBranch {
             rows.buffer.commits(),
             history.clone(),
         )
-        .with_registry(Arc::new(rows.registry), &self.dataset))
+        .with_registry(Arc::new(rows.registry), &self.dataset, &self.reader))
     }
 
     /// The attached version numbers up to the opened version, ascending. `version_refs`
@@ -1221,7 +1251,8 @@ impl CollectorBranch {
     }
 
     pub async fn snapshot(&self) -> Result<Snapshot> {
-        let rows = crate::reader_seam::reader_for(&self.dataset)
+        let rows = self
+            .reader
             .rows_projected(&self.dataset, self.number)
             .await?;
         let mut snapshot = ManifestCoordinator::snapshot_from_state(
@@ -1245,7 +1276,11 @@ impl CollectorBranch {
             version,
         )
         .await?;
-        let state = read_manifest_state(&dataset).await?;
+        let state = self
+            .reader
+            .rows_projected(&dataset, version)
+            .await?
+            .state(version, dataset.manifest().branch.as_deref())?;
         Ok(ManifestCoordinator::version_snapshot(
             &self.root_uri,
             branch,
@@ -1397,9 +1432,9 @@ pub struct ManifestCoordinator {
     /// the catalog" §Readers). `None` when main-bound.
     main: Option<Dataset>,
     publisher: Arc<dyn ManifestBatchPublisher>,
-    /// The reader of this coordinator's own dataset, chosen beside the
-    /// publisher.
-    reader: Arc<dyn crate::reader_seam::ManifestRowsReader>,
+    /// What the open selected in one lookup, by the process's format in a
+    /// harness build: the reader of this graph's rows and what `publisher` was built from.
+    selection: crate::reader_seam::Selection,
     /// A branch-bound coordinator's publisher of main, built on its first control fact
     /// and kept, so that its acknowledged image serves the next.
     main_publisher: std::sync::OnceLock<Arc<dyn ManifestBatchPublisher>>,
@@ -1591,7 +1626,7 @@ impl ManifestCoordinator {
             branch_identifier: self.branch_identifier.clone(),
             main: self.main.clone(),
             publisher: Arc::clone(&self.publisher),
-            reader: Arc::clone(&self.reader),
+            selection: self.selection.clone(),
             main_publisher: self.shared_main_publisher(),
             head: Arc::clone(&self.head),
             buffer: Arc::clone(&self.buffer),
@@ -1609,22 +1644,45 @@ impl ManifestCoordinator {
         self.main_publisher.clone()
     }
 
+    /// The select place (the catalog writer RFC, rule 1): the publisher of
+    /// `active_branch` built from `selection`, the graph's one lookup, and
+    /// handed to the publisher seam a harness build may decorate.
     fn default_batch_publisher(
         root_uri: &str,
         active_branch: Option<&str>,
         native: Option<&str>,
         control_session: Arc<lance::session::Session>,
         admission: Option<u64>,
+        selection: &crate::reader_seam::Selection,
     ) -> Arc<dyn ManifestBatchPublisher> {
-        let mut publisher = GraphNamespacePublisher::new_with_session(
+        let mut first = GraphNamespacePublisher::new_with_session(
             root_uri,
             active_branch,
             Arc::clone(&control_session),
         );
-        publisher.admission = admission;
-        publisher.captured_native = native.map(str::to_owned);
+        first.admission = admission;
+        first.captured_native = native.map(str::to_owned);
+        #[cfg(any(test, feature = "dst"))]
+        let publisher: Arc<dyn ManifestBatchPublisher> = match &selection.log {
+            None => Arc::new(first),
+            Some(store) => {
+                let commit = graph_log::publisher::GraphLogCommit::new(
+                    root_uri,
+                    Arc::clone(&control_session),
+                    active_branch.is_none(),
+                    first.chain(),
+                    Arc::clone(store),
+                );
+                Arc::new(first.with_commit_point(Arc::new(commit)))
+            }
+        };
+        #[cfg(not(any(test, feature = "dst")))]
+        let publisher: Arc<dyn ManifestBatchPublisher> = {
+            let _ = selection;
+            Arc::new(first)
+        };
         publisher_seam::decorate(
-            Arc::new(publisher),
+            publisher,
             root_uri,
             active_branch,
             native,
@@ -1651,12 +1709,20 @@ impl ManifestCoordinator {
                     self.native_branch.as_deref(),
                     self.dataset.session(),
                     Some(generation),
+                    &self.selection,
                 )
             });
         self.main_publisher = std::sync::OnceLock::new();
     }
 
-    fn from_opened(root_uri: &str, opened: OpenedManifest, active_branch: Option<String>) -> Self {
+    /// A coordinator of `active_branch` over one opened `__manifest` version,
+    /// with the publisher `selection` builds and no settled commit read.
+    fn from_opened(
+        root_uri: &str,
+        opened: OpenedManifest,
+        active_branch: Option<String>,
+        selection: crate::reader_seam::Selection,
+    ) -> Self {
         let OpenedManifest {
             dataset,
             known_state,
@@ -1671,8 +1737,8 @@ impl ManifestCoordinator {
             native_branch.as_deref(),
             dataset.session(),
             None,
+            &selection,
         );
-        let reader = crate::reader_seam::reader_for(&dataset);
         let ManifestRows {
             tables,
             head,
@@ -1691,7 +1757,7 @@ impl ManifestCoordinator {
             branch_identifier,
             main,
             publisher,
-            reader,
+            selection,
             main_publisher: std::sync::OnceLock::new(),
             head: Arc::new(HistoryRecord {
                 commit: head,
@@ -1780,10 +1846,13 @@ impl ManifestCoordinator {
                 self.known_state.schema_contract.as_ref(),
             );
         }
-        let reader = crate::reader_seam::reader_for(&self.dataset);
-        let at = reader.opened_at(&self.dataset).await?;
-        reader
-            .schema_contract(&self.dataset, at, self.known_state.schema_contract.as_ref())
+        self.selection
+            .reader
+            .schema_contract(
+                &self.dataset,
+                self.dataset.version().version,
+                self.known_state.schema_contract.as_ref(),
+            )
             .await
     }
 
@@ -1812,10 +1881,12 @@ impl ManifestCoordinator {
         }
         let dataset =
             Self::snapshot_manifest_dataset(root_uri, snapshot, "schema-contract").await?;
-        let reader = crate::reader_seam::reader_for(&dataset);
-        let at = reader.opened_at(&dataset).await?;
-        reader
-            .schema_contract(&dataset, at, snapshot.schema_contract())
+        crate::reader_seam::reader(&snapshot.root_uri, &snapshot.session)
+            .schema_contract(
+                &dataset,
+                dataset.version().version,
+                snapshot.schema_contract(),
+            )
             .await
     }
 
@@ -1851,13 +1922,16 @@ impl ManifestCoordinator {
                 "named {purpose} snapshot lacks native branch provenance"
             )));
         }
-        open_manifest_dataset_native_at_with_session(
-            root_uri.trim_end_matches('/'),
-            snapshot.native_branch(),
-            snapshot.graph_manifest_version(),
-            &snapshot.session,
-        )
-        .await
+        let root = root_uri.trim_end_matches('/');
+        crate::reader_seam::reader(root, &snapshot.session)
+            .resolve_native(
+                root,
+                snapshot.native_branch(),
+                snapshot.graph_manifest_version(),
+                &snapshot.session,
+            )
+            .await
+            .map(|resolved| resolved.dataset)
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -1867,18 +1941,15 @@ impl ManifestCoordinator {
         version: u64,
     ) -> Result<SchemaContractRow> {
         let control_session = crate::lance_access::control_session();
-        let dataset = layout::open_manifest_dataset_at_with_session(
-            root_uri.trim_end_matches('/'),
-            branch,
-            version,
-            &control_session,
-        )
-        .await?;
-        let reader = crate::reader_seam::reader_for(&dataset);
-        let rows = reader.rows_projected(&dataset, version).await?;
-        let state = rows.state(version, dataset.manifest().branch.as_deref())?;
+        let root = root_uri.trim_end_matches('/');
+        let reader = crate::reader_seam::reader(root, &control_session);
+        let crate::reader_seam::Resolved { dataset, at } = reader
+            .resolve(root, branch, version, &control_session)
+            .await?;
+        let rows = reader.rows_projected(&dataset, at).await?;
+        let state = rows.state(at, dataset.manifest().branch.as_deref())?;
         reader
-            .schema_contract(&dataset, version, state.schema_contract.as_ref())
+            .schema_contract(&dataset, at, state.schema_contract.as_ref())
             .await
     }
 
@@ -2005,7 +2076,8 @@ impl ManifestCoordinator {
             native_branch,
             main,
         } = opened;
-        let reader = crate::reader_seam::reader_for(&dataset);
+        let selection = crate::reader_seam::select(root, &dataset.session());
+        let reader = &selection.reader;
         let at = reader.opened_at(&dataset).await?;
         let (rows, contract, batch) = reader.rows_with_contract_and_batch(&dataset, at).await?;
         let known_state = rows.state(at, native_branch.as_deref())?;
@@ -2017,7 +2089,7 @@ impl ManifestCoordinator {
             native_branch,
             main,
         };
-        let coordinator = Self::from_opened(root, opened, branch.map(str::to_string));
+        let coordinator = Self::from_opened(root, opened, branch.map(str::to_string), selection);
         if let Some(batch) = batch {
             coordinator
                 .publisher
@@ -2036,8 +2108,11 @@ impl ManifestCoordinator {
         control_session: &Arc<lance::session::Session>,
     ) -> Result<Self> {
         let root = root_uri.trim_end_matches('/');
-        let opened = open_exact_genesis_manifest(root, attempt, control_session).await?;
-        Ok(Self::from_opened(root, opened, None))
+        let selection = crate::reader_seam::select(root, control_session);
+        let opened =
+            open_exact_genesis_manifest(root, attempt, control_session, selection.reader.as_ref())
+                .await?;
+        Ok(Self::from_opened(root, opened, None, selection))
     }
 
     /// The half of manifest init after the commit. See `init_post_commit_checks` for
@@ -2045,7 +2120,8 @@ impl ManifestCoordinator {
     pub async fn finish_init(root_uri: &str, dataset: Dataset) -> Result<Self> {
         let root = root_uri.trim_end_matches('/');
         let opened = load_initial_manifest_state(dataset).await?;
-        Ok(Self::from_opened(root, opened, None))
+        let selection = crate::reader_seam::select(root, &opened.dataset.session());
+        Ok(Self::from_opened(root, opened, None, selection))
     }
 
     #[doc(hidden)]
@@ -2060,8 +2136,15 @@ impl ManifestCoordinator {
         control_session: &Arc<lance::session::Session>,
     ) -> Result<Self> {
         let root = root_uri.trim_end_matches('/');
-        let opened = Box::pin(open_manifest_graph(root, None, control_session)).await?;
-        Ok(Self::from_opened(root, opened, None))
+        let selection = crate::reader_seam::select(root, control_session);
+        let opened = Box::pin(open_manifest_graph(
+            root,
+            None,
+            control_session,
+            selection.reader.as_ref(),
+        ))
+        .await?;
+        Ok(Self::from_opened(root, opened, None, selection))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2080,8 +2163,20 @@ impl ManifestCoordinator {
         }
 
         let root = root_uri.trim_end_matches('/');
-        let opened = Box::pin(open_manifest_graph(root, Some(branch), control_session)).await?;
-        Ok(Self::from_opened(root, opened, Some(branch.to_string())))
+        let selection = crate::reader_seam::select(root, control_session);
+        let opened = Box::pin(open_manifest_graph(
+            root,
+            Some(branch),
+            control_session,
+            selection.reader.as_ref(),
+        ))
+        .await?;
+        Ok(Self::from_opened(
+            root,
+            opened,
+            Some(branch.to_string()),
+            selection,
+        ))
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -2107,7 +2202,9 @@ impl ManifestCoordinator {
         session: &Arc<lance::session::Session>,
     ) -> Result<Snapshot> {
         let root = root_uri.trim_end_matches('/');
-        let (dataset, state) = snapshot_state_at(root, branch, version, session).await?;
+        let reader = crate::reader_seam::reader(root, session);
+        let (dataset, state) =
+            snapshot_state_at(root, branch, version, session, reader.as_ref()).await?;
         Ok(Self::version_snapshot(root, branch, dataset, state))
     }
 
@@ -2137,8 +2234,17 @@ impl ManifestCoordinator {
             branch_identifier: identifier,
             ..
         } = open_manifest_branch_with_identifier(root_uri, branch, control_session).await?;
-        let reader = crate::reader_seam::reader_for(&dataset);
+        let selection = crate::reader_seam::select(root_uri, &dataset.session());
+        let reader = selection.reader.clone();
         let number = reader.opened_at(&dataset).await?;
+        #[cfg(any(test, feature = "dst"))]
+        if selection.format() == catalog_format::CatalogFormat::Log {
+            return Err(OmniError::manifest(format!(
+                "cleanup of '{}' waits for the graph log's retention: the collector reads the \
+                 chain's versions, and this process was told the log",
+                root_uri.trim_end_matches('/'),
+            )));
+        }
         Ok(CollectorBranch {
             root_uri: root_uri.trim_end_matches('/').to_string(),
             branch: branch
@@ -2147,6 +2253,7 @@ impl ManifestCoordinator {
             dataset,
             number,
             identifier,
+            reader,
         })
     }
 
@@ -2174,6 +2281,7 @@ impl ManifestCoordinator {
             active_branch: self.active_branch.clone(),
             captured: self.incarnation(),
             main: self.main.clone(),
+            selection: self.selection.clone(),
         }
     }
 
@@ -2313,7 +2421,7 @@ impl ManifestCoordinator {
         crate::instrumentation::record_projection_incremental_refresh();
         let recreated = branch_identifier != self.branch_identifier;
         let mut replaced_root = false;
-        let reader = crate::reader_seam::reader_for(&dataset);
+        let reader = Arc::clone(&self.selection.reader);
         let at = reader.opened_at(&dataset).await?;
         if !recreated && at == self.version() {
             let held_image_still_pinned = publisher::manifest_image_matches(
@@ -2332,6 +2440,7 @@ impl ManifestCoordinator {
         }
         if !recreated
             && !replaced_root
+            && at == dataset.version().version
             && Self::same_rows_image(self.dataset.manifest(), dataset.manifest())
         {
             let branch_rows = Arc::new(BranchRows::decode(dataset.manifest())?);
@@ -2464,7 +2573,11 @@ impl ManifestCoordinator {
             self.buffer.commits(),
             self.history.clone(),
         )
-        .with_registry(Arc::clone(&self.registry), &self.dataset)
+        .with_registry(
+            Arc::clone(&self.registry),
+            &self.dataset,
+            &self.selection.reader,
+        )
     }
 
     pub fn history(&self) -> &HistoryCache {
@@ -2617,6 +2730,7 @@ impl ManifestCoordinator {
     ) -> GraphLineageRow {
         let PublishOutcome {
             dataset,
+            number: _,
             parent_commit_id: _,
             known_state,
             head,
@@ -2650,7 +2764,7 @@ impl ManifestCoordinator {
     ) -> Result<GraphLineageRow> {
         let dataset = open_manifest_dataset_with_session(root_uri, branch, control_session).await?;
         Ok({
-            let reader = crate::reader_seam::reader_for(&dataset);
+            let reader = crate::reader_seam::reader(root_uri, &dataset.session());
             let at = reader.opened_at(&dataset).await?;
             reader.rows_projected(&dataset, at).await?
         }
@@ -2662,20 +2776,26 @@ impl ManifestCoordinator {
         branch: Option<&str>,
         control_session: &Arc<lance::session::Session>,
     ) -> Result<(GraphLineageRow, CommitBuffer)> {
-        let (rows, _) = Self::read_rows_at(root_uri, branch, control_session).await?;
+        let (rows, ..) = Self::read_rows_at(root_uri, branch, control_session).await?;
         Ok((rows.head, rows.buffer))
     }
 
+    /// The rows of the latest version of `branch`'s `__manifest`, beside the
+    /// version they were read from and the reader that read them.
     pub(crate) async fn read_rows_at(
         root_uri: &str,
         branch: Option<&str>,
         control_session: &Arc<lance::session::Session>,
-    ) -> Result<(ManifestRows, Dataset)> {
+    ) -> Result<(
+        ManifestRows,
+        Dataset,
+        Arc<dyn crate::reader_seam::ManifestRowsReader>,
+    )> {
         let dataset = open_manifest_dataset_with_session(root_uri, branch, control_session).await?;
-        let reader = crate::reader_seam::reader_for(&dataset);
+        let reader = crate::reader_seam::reader(root_uri, &dataset.session());
         let at = reader.opened_at(&dataset).await?;
         let rows = reader.rows_projected(&dataset, at).await?;
-        Ok((rows, dataset))
+        Ok((rows, dataset, reader))
     }
 
     /// Find a commit that `__history` does not hold yet, in the head or the buffer of a
@@ -2734,7 +2854,7 @@ impl ManifestCoordinator {
                     }
                 }
             };
-            let reader = crate::reader_seam::reader_for(&branch);
+            let reader = &self.selection.reader;
             let at = reader.opened_at(&branch).await?;
             let rows = reader.rows_projected(&branch, at).await?;
             if let Some(record) = rows.record(graph_commit_id) {
@@ -2801,7 +2921,7 @@ impl ManifestCoordinator {
                 Err(error) => return Err(OmniError::storage(error)),
             },
         };
-        let reader = crate::reader_seam::reader_for(&branch);
+        let reader = &self.selection.reader;
         let at = reader.opened_at(&branch).await?;
         let rows = reader.rows_projected(&branch, at).await?;
         let record = rows.record(graph_commit_id);
@@ -2893,8 +3013,10 @@ impl ManifestCoordinator {
             .map(drop)
     }
 
+    /// The number this coordinator's head stands at: the `__manifest` version
+    /// on the chain, the position under the log.
     pub fn version(&self) -> u64 {
-        self.dataset.version().version
+        self.known_state.version
     }
 
     #[cfg(test)]
@@ -2936,7 +3058,8 @@ impl ManifestCoordinator {
     }
 
     pub async fn probe_latest_incarnation(&self) -> Result<ManifestIncarnation> {
-        self.reader
+        self.selection
+            .reader
             .newest(
                 &self.dataset,
                 self.active_branch.as_deref(),
@@ -2966,7 +3089,8 @@ impl ManifestCoordinator {
                 snapshot: cleanup_release::ReleaseSnapshot::from_lineage(self.head())?,
             },
         };
-        self.create_branch_by_row(source, fork, name, binding).await
+        self.create_branch_by_row(source, version, fork, name, binding)
+            .await
     }
 
     /// Create the logical branch `name` as it would be had it been created while
@@ -2986,12 +3110,16 @@ impl ManifestCoordinator {
         let dataset = if version == self.version() {
             self.dataset.clone()
         } else {
-            self.dataset
-                .checkout_version(version)
+            self.selection
+                .reader
+                .resolve_from(&self.dataset, version, version)
                 .await
-                .map_err(|error| OmniError::storage(error).before_effect())?
+                .map_err(OmniError::before_effect)?
+                .dataset
         };
-        let rows = crate::reader_seam::reader_for(&dataset)
+        let rows = self
+            .selection
+            .reader
             .rows_projected(&dataset, version)
             .await
             .map_err(OmniError::before_effect)?;
@@ -3009,16 +3137,17 @@ impl ManifestCoordinator {
             contract: rows.schema_contract_head.clone(),
             snapshot: cleanup_release::ReleaseSnapshot::from_lineage(&rows.head)?,
         };
-        self.create_branch_by_row(dataset, fork, name, binding)
+        self.create_branch_by_row(dataset, version, fork, name, binding)
             .await
     }
 
     /// ADR "Branch existence in the catalog" §Create: the row on main, with every check
-    /// run per attempt; the tree, a shallow clone of `source` at the fork point the
-    /// landed row names; then one probe of main.
+    /// run per attempt; the tree, a shallow clone of `source` (read at the number
+    /// `source_at`) at its anchor version; then one probe of main.
     async fn create_branch_by_row(
         &mut self,
         source: Dataset,
+        source_at: u64,
         fork: ForkPoint,
         name: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
@@ -3063,24 +3192,37 @@ impl ManifestCoordinator {
         self.adopt_main(outcome);
         fail(&BRANCH_CREATE_POST_ROW)?;
         let source = match source_native {
-            None if source.version().version != row.parent_version => self
-                .main_manifest()
-                .checkout_version(row.parent_version)
-                .await
-                .map_err(OmniError::storage)?,
+            None if source_at != row.parent_version => {
+                self.selection
+                    .reader
+                    .resolve_from(self.main_manifest(), row.parent_version, row.parent_version)
+                    .await?
+                    .dataset
+            }
             _ => source,
         };
+        let fork_version = source.version().version;
+        #[cfg(any(test, feature = "dst"))]
+        {
+            let (reader, fork_point, at) = (&self.selection.reader, &source, row.parent_version);
+            let fork_rows: publisher::ForkRows<'_> = Box::new(move || {
+                Box::pin(async move { Ok(reader.rows_with_contract(fork_point, at).await?.0) })
+            });
+            self.publisher
+                .branch_started(&source, &native, fork_rows)
+                .await?;
+        }
         crate::branch_control::install_branch_ref(
             &source,
             &native,
-            row.parent_version,
+            fork_version,
             &row.identifier,
             row.created_at,
         )
         .await
         .map_err(OmniError::storage)?;
         fail(&BRANCH_CREATE_POST_REF)?;
-        crate::lance_clone::create_branch_tree(&source, &native, row.parent_version, binding)
+        crate::lance_clone::create_branch_tree(&source, &native, fork_version, binding)
             .await
             .map_err(OmniError::storage)?;
         fail(&BRANCH_CREATE_POST_TREE)?;
@@ -3215,6 +3357,7 @@ impl ManifestCoordinator {
                     Some(&row.native),
                     self.dataset.session(),
                     self.writer_admission(),
+                    &self.selection,
                 ),
             };
             let ended = branch_publisher
