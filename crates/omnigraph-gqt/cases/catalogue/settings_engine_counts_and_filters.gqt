@@ -70,7 +70,7 @@ query operator_count() {
 }
 
 --- expect unordered
-{"n":29}
+{"n":30}
 
 --- expect shape
 n: I64
@@ -127,7 +127,7 @@ query distinct_identities() {
 }
 
 --- expect unordered
-{"ids":29,"rows":29}
+{"ids":30,"rows":30}
 
 --- expect shape
 ids: I64

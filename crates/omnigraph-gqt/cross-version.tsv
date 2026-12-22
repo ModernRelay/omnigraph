@@ -4,11 +4,11 @@
 bare_node_projection_object_fields.gqt	7	error	language.diagnostic	Both refuse `min` over a bare node name; GQ 3 refuses at the word, since a bare identifier is not a value (section 5), where GQ 2's type checker raised T8.
 boolean_literal_refused_where_a_property_is_named_false.gqt	1	error	language.diagnostic	GQ 2's `delete T where` form stops compiling; it now fails with the statement-where parse error and its printed fix (Q008), where GQ 2 refused the bare `false` with T46.
 catalogue/mixed_joins_and_refusals.gqt	5	error	language.diagnostic	Both refuse a full-text call over a catalogue binding; `match_text` is respelled `match_terms`, whose refusal is the full-text code T27 (section 5: T27 stays the full-text code) where GQ 2 used T23.
-catalogue/operators_and_passes.gqt	1	rows	settings.catalogue-operators	The operator catalogue lists the engine's operators; the new core adds seven and drops RankFuse.
-catalogue/operators_and_passes.gqt	3	rows	settings.catalogue-operators	The logical-kind catalogue follows the new core: seven kinds arrive, RankFuse and TextSearch leave.
+catalogue/operators_and_passes.gqt	1	rows	settings.catalogue-operators	The operator catalogue lists the engine's operators; the new core adds eight and drops RankFuse.
+catalogue/operators_and_passes.gqt	3	rows	settings.catalogue-operators	The logical-kind catalogue follows the new core: eight kinds arrive, RankFuse and TextSearch leave.
 catalogue/settings_engine_counts_and_filters.gqt	1	rows	settings.engine-setting-removed	The `engine` setting row is gone; `read_work_limit` and `plan_budget_limit` rows are added (additive).
-catalogue/settings_engine_counts_and_filters.gqt	3	rows	settings.catalogue-operators	The operator count follows the catalogue: 23 operators became 29.
-catalogue/settings_engine_counts_and_filters.gqt	6	rows	settings.catalogue-operators	The distinct operator identities follow the catalogue: 23 became 29.
+catalogue/settings_engine_counts_and_filters.gqt	3	rows	settings.catalogue-operators	The operator count follows the catalogue: 23 operators became 30.
+catalogue/settings_engine_counts_and_filters.gqt	6	rows	settings.catalogue-operators	The distinct operator identities follow the catalogue: 23 became 30.
 expression_type_errors.gqt	gq2:4	steps	language.accepted-lexical-under-not-or	GQ 2's step refused a search under `or` (T38); GQ 3 accepts it, so the refusal step was removed.
 expression_type_errors.gqt	3	error	language.diagnostic	Both refuse an aggregate compared in a filter; GQ 3 names the aggregate rule (T8) where GQ 2 raised the comparison code T7.
 expression_type_errors.gqt	5	error	language.diagnostic	Both refuse `count` in a write's `where`; the write's `where` is a read's `where` in GQ 3, which refuses the aggregate with T8 where GQ 2 raised T44.

@@ -139,6 +139,7 @@ binary's rows.
 | SortMergeJoin | [2] |
 | TargetCut | [1] |
 | Union | [2] |
+| Unit | [0] |
 | Validate | [1] |
 <!-- /catalogue:operators -->
 
@@ -205,5 +206,6 @@ binary's rows.
 | TableScan | routable |
 | TargetCut | refused_by_name |
 | Union | refused_by_name |
+| Unit | refused_by_name |
 | Validate | refused_by_name |
 <!-- /catalogue:logical_kinds -->
