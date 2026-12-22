@@ -4,6 +4,7 @@
 # notes: Covers 3+ updates on @key/@unique, insert + 2 upserts, silent lost-update predicate check,
 # notes: partial-batch eviction across two rows, unkeyed multi-update affected counts, and real @unique refusal.
 # notes: Repeated updates are statements over one group's selection, each applying to the staged version while expressions read the selected row. A later group re-selecting a type an earlier group changed is refused (`T91`), so the lost-update form publishes nothing.
+# notes: Assigning age 20 leaves Alice unchanged. The next statement needs her stored row and both staged siblings. Its expression sees all three original ages.
 
 --- runner
 timeout_ms: 10000
@@ -129,3 +130,28 @@ query real_unique_collision_across_distinct_rows_still_refuses() {
 }
 
 --- expect error: @unique violation
+
+--- mutate
+query update_stored_and_staged_rows() {
+    match { $p: Person }
+    update $p set { age: 20 }
+    update $p set { flag: $p.age = 20 }
+}
+
+--- expect affected: nodes=6 edges=0
+
+--- query
+query original_ages_and_latest_rows() {
+    match { $p: Person }
+    return { $p.handle, $p.age, $p.flag }
+}
+
+--- expect unordered
+{"p.handle":"alice","p.age":20,"p.flag":true}
+{"p.handle":"bob","p.age":20,"p.flag":false}
+{"p.handle":"carol","p.age":20,"p.flag":false}
+
+--- expect shape
+p.handle: String
+p.age: I64?
+p.flag: Bool?
