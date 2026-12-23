@@ -209,7 +209,11 @@ when opened; empty input need not open it. Bound plans use a versioned envelope
 and require regeneration when the stored version is unsupported.
 The current envelope version is `BOUND_PLAN_VERSION` (`omnigraph-planner`
 `bound.rs`, which lists what each version added); a plan saved under any other
-version must be regenerated before replay.
+version must be regenerated before replay. The replay envelope around a plan
+carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
+when a field of the envelope changes meaning, a field of the plan it nests
+under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
+version asks for the query again.
 
 ### Expand path selection
 
@@ -221,9 +225,11 @@ Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
 to one for equality on an `@key` or unique property and to one part in
 `EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
 one part in the property's distinct count when the source holds one, then
-multiplied per hop by the edge type's average fanout and capped at the
-larger of its edge count and its destination count and at the input's rows
-times that destination count, a dependent scan
+multiplied per hop by the edge type's average fanout, an undirected hop
+counting each edge at both of its ends, and capped at the larger of its
+destination count and its edge count, the edges counted once for every row a
+source has in an input of more rows than the source type, and at the input's
+rows times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
 an upper bound; one `Estimator` per plan makes each number once and keeps it
 as an `EstimateRecord`, the rule, its inputs and the kind of the number,
