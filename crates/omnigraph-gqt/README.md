@@ -178,7 +178,7 @@ capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
 capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect requests`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, `--- pin`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -868,6 +868,10 @@ The optional `# traversal: auto` header prepares indexes while leaving mode
 selection to the cost model. Without a traversal header or another index
 requirement, a fixture does not build indexes. `indexed` and `csr` prepare
 indexes and force their respective paths.
+A `--- pin` section fixes one cost decision of one query step to a choice
+(`access_path $e: id_lookup`), so a case runs the choice the cost rule does
+not make on its fixture; a pin the plan did not take fails the step
+([FORMAT.md](FORMAT.md#pins)).
 
 The optional `# csv_slice_bytes: <n>` header sets the source bytes one
 `load csv` parse partition owns and the slice it reads at once, 8 MiB without
@@ -983,8 +987,9 @@ Every successful inspected query also holds the document's `decisions` to its
 own physical plan, without a plan section: every `HashJoin`, every `Expand`
 that lists an alternative, every hydrated binding and every `key_set` block
 has a record with its choice (an `Expand`'s also with its
-`frontier_estimate`), and no more records than nodes; every record stands on
-such a node, on an id-lookup scan or on a `correlated` block, with that
+`frontier_estimate`), and no more records than nodes; a decision the plan's
+settings list as pinned has no record, and a record of it fails the step;
+every record stands on such a node, on an id-lookup scan or on a `correlated` block, with that
 node's input as its `rows_of`, an `early` one on the scan of its binding; and
 every `rows_of` has a row in the execution report. The second arm of an `rrf`
 plan is a copy of the first, so one record stands for both arms' nodes and
@@ -1222,7 +1227,9 @@ attempt, the step's explain document and the same run's profile rows as one
 JSON file, `<dir>/documents/<stem>/attempt-<n>/<seq>-step-<ordinal>.json`,
 with the keys `step`, `query`, `explain` and `profile`; the sequence counts
 the attempt's documents in run order, so a looped step's generations stay
-apart. The file is written before the step's expectations are read, so a
+apart. The document of a step with a `--- pin` section, and of no other, also
+has the key `pins`: the section's pins in order, each as its `pass`, its
+`bindings` and its `choice`. The file is written before the step's expectations are read, so a
 failing step leaves one too, and the attempt names its directory in the
 invocation report (`documents`). Without `--artifacts` no document is
 written. A document the worker could not write is a `documents_failed` line,
