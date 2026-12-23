@@ -1136,7 +1136,7 @@ fn anti_join_of(plan: &PhysicalPlan) -> (omnigraph_planner::AntiJoinStrategy, Ve
 
 /// A block bounded by a key equality on its own binding runs from it when its
 /// chain is cheaper (one `$k`, ten `$m`, a hundred `$a` keys against 1,000 outer
-/// rows at 10,000 per hop): `$k`'s scan, both hops reversed, no scan of `$a`.
+/// rows growing tenfold a hop): `$k`'s scan, both hops reversed, no scan of `$a`.
 #[test]
 fn bounded_block_runs_from_its_key_set_when_its_rows_are_fewer() {
     use omnigraph_planner::AntiJoinStrategy;
@@ -1151,7 +1151,7 @@ fn bounded_block_runs_from_its_key_set_when_its_rows_are_fewer() {
     assert!(
         optimized.statistics.iter().any(|statistic| {
             statistic.statistic == "anti_join_rows($a)"
-                && statistic.value == "correlated 31010 estimated, key_set 121 estimated"
+                && statistic.value == "correlated 121100 estimated, key_set 121 estimated"
         }),
         "{:?}",
         optimized.statistics
@@ -1281,7 +1281,7 @@ fn unbounded_or_outer_reading_blocks_stay_correlated() {
 }
 
 /// A non-key equality bounds its binding to one row in a hundred, so the
-/// block runs from `$k`'s ten rows: 1,210 rows against the 31,100 of the
+/// block runs from `$k`'s ten rows: 1,210 rows against the 122,000 of the
 /// correlated tree.
 #[test]
 fn a_non_key_equality_bounds_a_key_set_root() {
@@ -1297,7 +1297,7 @@ fn a_non_key_equality_bounds_a_key_set_root() {
     assert!(
         optimized.statistics.iter().any(|statistic| {
             statistic.statistic == "anti_join_rows($a)"
-                && statistic.value == "correlated 31100 estimated, key_set 1210 estimated"
+                && statistic.value == "correlated 122000 estimated, key_set 1210 estimated"
         }),
         "{:?}",
         optimized.statistics
