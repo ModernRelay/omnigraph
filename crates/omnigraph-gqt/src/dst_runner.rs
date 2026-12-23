@@ -13,6 +13,7 @@ pub(crate) use omnigraph_dst::atomic_lance_cpu;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::fixture_base::{self, AcquireBase, FixtureBase};
 use crate::runner_config::{Environment, Execution};
 use crate::{CaseOutcome, SecondPublisher, ServerTarget, admit_served, parse_case, stem_of};
 
@@ -28,6 +29,9 @@ pub(crate) use seams::{admit_seam, arm_seams, finish_seams, refuse_two_store_act
 const WORKER_INPUT: &str = "OMNIGRAPH_GQT_WORKER_INPUT";
 const WORKER_REPORT: &str = "OMNIGRAPH_GQT_WORKER_REPORT";
 const WORKER_DOCUMENTS: &str = "OMNIGRAPH_GQT_WORKER_DOCUMENTS";
+/// The entries of a graph's log below its root, the only mark there of the
+/// catalog the graph was born on.
+pub(crate) const LOG_ENTRIES: &str = "__log/entries";
 const LIMIT: usize = 256 * 1024 * 1024;
 
 /// The directory this worker writes an inspected query step's document to,
@@ -428,6 +432,17 @@ struct Input {
     /// through to it, on the direct engine only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base: Option<String>,
+    /// The worker acquires this base and runs no step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acquire: Option<AcquireBase>,
+    /// The key of the base that holds the case's fixture, which the case then
+    /// runs without: DST mounts its root as `store`, and the direct engine
+    /// opens `clones` over it as `base`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_base: Option<String>,
+    /// One clone root per pass of the case.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    clones: Vec<String>,
     /// `--server`: the case runs against this server instead of an engine
     /// the worker opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -595,6 +610,10 @@ struct Summary {
     case_digest: Option<String>,
     executable_digest: Option<String>,
     declared: Option<Vec<Environment>>,
+    /// The base of the case's fixture under `--store`: its key and root,
+    /// whether this run built it, and its size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture_base: Option<serde_json::Value>,
     attempts: Vec<Attempt>,
     not_run: Vec<NotRun>,
     result: Result<(), String>,
@@ -612,6 +631,7 @@ fn new_summary(case_path: Option<PathBuf>) -> Summary {
         case_digest: None,
         executable_digest: None,
         declared: None,
+        fixture_base: None,
         attempts: vec![],
         not_run: vec![],
         result: Ok(()),
@@ -780,6 +800,8 @@ pub fn run_corpus_case(path: &Path, executable: &Path, bless: bool) -> CaseOutco
             storage: None,
             store: None,
             base: None,
+            bases: &[],
+            no_build: false,
             server: None,
             seed: None,
             fast_tier: true,
@@ -797,6 +819,9 @@ pub fn run_corpus_case(path: &Path, executable: &Path, bless: bool) -> CaseOutco
 /// `trace` records each selected DST attempt outside replay comparisons.
 /// `server` runs the declared `omnigraph-server` environments against that
 /// server and selects nothing else.
+/// `store` names a graph for a case without schema and seed. For a case with
+/// them it is the fixture store that keeps the graph they declare, looked up in
+/// `bases` first and never built under `no_build`.
 pub fn run_selected(
     path: &Path,
     executable: &Path,
@@ -808,6 +833,8 @@ pub fn run_selected(
     artifacts: Option<PathBuf>,
     store: Option<&str>,
     base: Option<&str>,
+    bases: &[String],
+    no_build: bool,
     server: Option<&ServerTarget>,
     trace: bool,
 ) -> CaseOutcome {
@@ -820,6 +847,8 @@ pub fn run_selected(
             storage,
             store,
             base,
+            bases,
+            no_build,
             server,
             seed,
             fast_tier: false,
@@ -842,6 +871,8 @@ struct Selection<'a> {
     storage: Option<&'a str>,
     store: Option<&'a str>,
     base: Option<&'a str>,
+    bases: &'a [String],
+    no_build: bool,
     server: Option<&'a ServerTarget>,
     seed: Option<u64>,
     fast_tier: bool,
@@ -868,14 +899,27 @@ fn run_with_selection(
     let started = Instant::now();
     let _in_flight = slots::process().hold();
     let mut summary = new_summary(Some(path.to_path_buf()));
-    summary.result = run_invocation(path, executable, bless, &selection, started, &mut summary);
+    let mut fixture_base = None;
+    summary.result = run_invocation(
+        path,
+        executable,
+        bless,
+        &selection,
+        started,
+        &mut summary,
+        &mut fixture_base,
+    );
+    if let Some(fixture_base) = fixture_base {
+        let contained =
+            !(summary.result.as_ref()).is_err_and(|error| error.contains("fault_cleanup_failed:"));
+        if let Err(error) = fixture_base.finish(contained) {
+            summary.result = beside(summary.result, error);
+        }
+    }
     (summary.scope, summary.not_run) = coverage(&summary);
     if let Some(options) = &selection.measure {
         if let Err(error) = report_measurements(&summary, options, selection.artifacts.as_deref()) {
-            summary.result = Err(match summary.result {
-                Ok(()) => error,
-                Err(original) => format!("{original}\n{error}"),
-            });
+            summary.result = beside(summary.result, error);
         }
     }
     summary.code = summary_code(&summary).into();
@@ -889,6 +933,14 @@ fn run_with_selection(
         elapsed: started.elapsed(),
         result,
     }
+}
+
+/// `error` as the run's failure, after the one it already has.
+fn beside(result: Result<(), String>, error: String) -> Result<(), String> {
+    Err(match result {
+        Ok(()) => error,
+        Err(original) => format!("{original}\n{error}"),
+    })
 }
 
 /// Render rows as an ASCII table; a cell that parses as a number is right-aligned.
@@ -1484,7 +1536,8 @@ fn persisted(mut input: Input) -> Input {
 /// An attempt whose state lives outside the report: an external `--store`
 /// or a `--server` graph, neither frozen by the report, so neither replays.
 fn external_attempt(attempt: &Attempt) -> bool {
-    attempt.input.store.is_some() || attempt.input.server.is_some()
+    let input = &attempt.input;
+    input.store.is_some() || input.fixture_base.is_some() || input.server.is_some()
 }
 
 /// Retains the report; `announced` prints its path and the replay command,
@@ -1638,6 +1691,80 @@ fn charge_evidence(
     Ok(true)
 }
 
+/// Whether the root at `uri` holds an entry of the graph log; `None` for a
+/// root that is not a local directory, which no listing here answers for.
+fn holds_log_entries(option: &str, uri: &str) -> Result<Option<bool>, String> {
+    use omnigraph::storage::{LocalRoot, StorageKind, storage_kind_for_uri};
+    if !matches!(storage_kind_for_uri(uri), Ok(StorageKind::Local)) {
+        return Ok(None);
+    }
+    let entries = LocalRoot::parse_as_written(uri)
+        .map_err(|e| format!("invalid_case: {option}: {e}"))?
+        .as_path()
+        .join(LOG_ENTRIES);
+    let unread = |e| {
+        format!(
+            "invalid_case: {option}: cannot list {}: {e}",
+            entries.display()
+        )
+    };
+    let listing = match std::fs::read_dir(&entries) {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
+        Err(e) => return Err(unread(e)),
+    };
+    for entry in listing {
+        let name = entry.map_err(unread)?.file_name();
+        if name
+            .to_str()
+            .is_some_and(|name| name.parse::<u64>().is_ok())
+        {
+            return Ok(Some(true));
+        }
+    }
+    Ok(Some(false))
+}
+
+/// Refuse a supplied graph born on another catalog than the worker's, which
+/// the graph itself cannot tell it. With `--base` the graph is the base's.
+fn admit_supplied_catalog(
+    selection: &Selection<'_>,
+    publisher: SecondPublisher,
+) -> Result<(), String> {
+    let supplied = [("--base", selection.base), ("--store", selection.store)]
+        .into_iter()
+        .filter_map(|(option, uri)| uri.map(|uri| (option, uri)));
+    let input = crate::SECOND_PUBLISHER_ENV;
+    match publisher {
+        SecondPublisher::Off => {
+            for (option, uri) in supplied {
+                if holds_log_entries(option, uri)? == Some(true) {
+                    return Err(format!(
+                        "invalid_case: the {option} root {uri} was born on the graph log; run it under {input}={}",
+                        SecondPublisher::GraphLog.spelling()
+                    ));
+                }
+            }
+            Ok(())
+        }
+        SecondPublisher::GraphLog => {
+            let Some((option, uri)) = supplied.into_iter().next() else {
+                return Ok(());
+            };
+            let input = format!("{input}={}", publisher.spelling());
+            match holds_log_entries(option, uri)? {
+                Some(true) => Ok(()),
+                Some(false) => Err(format!(
+                    "invalid_case: the {option} root {uri} was not born on the graph log: it holds no entry under {LOG_ENTRIES}, and {input} opens no other root"
+                )),
+                None => Err(format!(
+                    "invalid_case: {input} covers a file:// directory alone as a {option} root, where a listing shows the graph was born on the log; {uri} is not one"
+                )),
+            }
+        }
+    }
+}
+
 fn run_invocation(
     path: &Path,
     executable: &Path,
@@ -1645,6 +1772,7 @@ fn run_invocation(
     selection: &Selection<'_>,
     started: Instant,
     summary: &mut Summary,
+    fixture_base: &mut Option<FixtureBase>,
 ) -> Result<(), String> {
     refuse_ambient()?;
     let engine = crate::engine_from_env()?;
@@ -1668,13 +1796,6 @@ fn run_invocation(
     if served && second_publisher != SecondPublisher::Off {
         return Err(format!(
             "invalid_case: {}={} covers no served case: a served execution reaches the engine through a server's routes, and no count is defined for it",
-            crate::SECOND_PUBLISHER_ENV,
-            second_publisher.spelling()
-        ));
-    }
-    if selection.store.is_some() && second_publisher.configures_the_catalog() {
-        return Err(format!(
-            "invalid_case: {}={} configures the catalog format of the graphs the worker creates and does not run on a root supplied through --store, which was born already",
             crate::SECOND_PUBLISHER_ENV,
             second_publisher.spelling()
         ));
@@ -1752,9 +1873,16 @@ fn run_invocation(
                 selected_envs.len()
             ));
         }
-    } else {
+    } else if case.fixture.is_none() {
         case.admit_store(selection.store)?;
     }
+    fixture_base::admit_options(
+        &case,
+        selection.store,
+        selection.base,
+        selection.bases,
+        selection.no_build,
+    )?;
     if selection.base.is_some() {
         if selection.store.is_none() {
             return Err(
@@ -1796,13 +1924,27 @@ fn run_invocation(
         offered.dedup();
         omnigraph_gqt_core::admit_capabilities("the selection", &offered, &flags)?;
     }
-    for env in &selected_envs {
-        if served {
-            env.admit_served()?;
-        } else {
-            env.admit_store(case.needs_dst(), selection.store)?;
+    let acquire = match selection.store {
+        Some(store) if case.fixture.is_some() => Some(fixture_base::admit(
+            &case,
+            &selected_envs,
+            second_publisher.catalog(),
+            store,
+            selection.bases,
+            selection.no_build,
+        )?),
+        _ => {
+            for env in &selected_envs {
+                if served {
+                    env.admit_served()?;
+                } else {
+                    env.admit_store(case.needs_dst(), selection.store)?;
+                }
+            }
+            admit_supplied_catalog(selection, second_publisher)?;
+            None
         }
-    }
+    };
     for (ordinal, seams) in &case.seams {
         let step = case
             .items
@@ -1842,6 +1984,40 @@ fn run_invocation(
     }
     let build = build_identity::digest_of(executable)?;
     summary.executable_digest = Some(build.clone());
+    let input = Input {
+        case_path: path.to_path_buf(),
+        stem: stem_of(path),
+        text: text.clone(),
+        case_digest: digest(text.as_bytes()),
+        plan_digest,
+        executable_digest: build,
+        source_revision: env!("GQT_SOURCE_REVISION").into(),
+        source_digest: env!("GQT_SOURCE_DIGEST").into(),
+        environment: selected_envs[0].clone(),
+        seed: None,
+        effective_settings: settings::EffectiveSettings::for_seed(None),
+        engine,
+        second_publisher: (second_publisher != SecondPublisher::Off).then_some(second_publisher),
+        store: selection.store.map(str::to_owned),
+        base: selection.base.map(str::to_owned),
+        acquire: None,
+        fixture_base: None,
+        clones: Vec::new(),
+        server: selection.server.cloned(),
+        bless,
+        measure: selection.measure.is_some() || !case.requests.is_empty(),
+        model: selection
+            .measure
+            .as_ref()
+            .map_or_else(String::new, |options| options.model.clone()),
+    };
+    let mut started = started;
+    if let Some(request) = acquire {
+        let held = acquire_base(&input, request, executable, second_publisher.catalog())?;
+        summary.fixture_base = Some(held.summary());
+        *fixture_base = Some(held);
+        started = Instant::now();
+    }
     let budget = case_budget(&case);
     let remaining = || {
         budget
@@ -1871,31 +2047,23 @@ fn run_invocation(
                     failures.push(error);
                     return Err(failures.join("\n"));
                 }
-                let input = Input {
-                    case_path: path.to_path_buf(),
-                    stem: stem_of(path),
-                    text: text.clone(),
-                    case_digest: digest(text.as_bytes()),
-                    plan_digest: plan_digest.clone(),
-                    executable_digest: build.clone(),
-                    source_revision: env!("GQT_SOURCE_REVISION").into(),
-                    source_digest: env!("GQT_SOURCE_DIGEST").into(),
+                let mut input = Input {
                     environment: env.clone(),
                     seed,
                     effective_settings: settings::EffectiveSettings::for_seed(seed),
-                    engine,
-                    second_publisher: (second_publisher != SecondPublisher::Off)
-                        .then_some(second_publisher),
-                    store: selection.store.map(str::to_owned),
-                    base: selection.base.map(str::to_owned),
-                    server: selection.server.cloned(),
-                    bless,
-                    measure: selection.measure.is_some() || !case.requests.is_empty(),
-                    model: selection
-                        .measure
-                        .as_ref()
-                        .map_or_else(String::new, |options| options.model.clone()),
+                    ..input.clone()
                 };
+                if let Some(held) = fixture_base.as_mut() {
+                    input.fixture_base = Some(held.key().to_owned());
+                    if matches!(env.execution, Execution::Engine { .. }) {
+                        let passes = if bless { 1 } else { case.plain_passes() };
+                        input.clones = held.clone_roots(&summary.invocation_id, passes)?;
+                        input.base = Some(held.root());
+                        input.store = None;
+                    } else {
+                        input.store = Some(held.root());
+                    }
+                }
                 let invocation_id = summary.invocation_id.clone();
                 let create_trace = |replay: usize| -> Result<Option<PathBuf>, String> {
                     let Some(seed) = seed.filter(|_| selection.trace) else {
@@ -2066,6 +2234,28 @@ fn run_invocation(
     }
 }
 
+/// The base of the case's fixture, acquired by a worker of its own on the
+/// direct engine, whatever the case's environments.
+fn acquire_base(
+    input: &Input,
+    request: AcquireBase,
+    executable: &Path,
+    catalog: omnigraph_gqt_core::CatalogRequirement,
+) -> Result<FixtureBase, String> {
+    let store = fixture_base::OpenStore::open(&request)?;
+    let input = Input {
+        store: None,
+        acquire: Some(request),
+        ..input.clone()
+    };
+    let report = run_child(&input, executable, fixture_base::ACQUIRE_BUDGET, None, None)?;
+    report.result?;
+    let held = store.hold(&report.evidence, catalog)?;
+    let outcome = if held.built() { "built" } else { "found" };
+    println!("GQT base: {outcome} {} key={}", held.root(), held.key());
+    Ok(held)
+}
+
 fn store_environment_variable(store: &str, key: &str) -> bool {
     if store.starts_with("s3://") {
         return key.starts_with("AWS_");
@@ -2132,7 +2322,8 @@ fn dispatch(
         cmd.env(build_identity::WORKER_EXECUTABLE, file);
     }
     input.effective_settings.configure(&mut cmd);
-    for store in input.store.iter().chain(&input.base) {
+    let acquired = input.acquire.as_ref().map(|request| &request.store);
+    for store in input.store.iter().chain(&input.base).chain(acquired) {
         cmd.envs(std::env::vars_os().filter(|(key, _)| {
             key.to_str()
                 .is_some_and(|key| store_environment_variable(store, key))
@@ -2432,7 +2623,17 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     if !build_identity::is_build(&executable, &input.executable_digest, hashed.as_deref())? {
         return Err("environment_changed: worker executable digest differs".into());
     }
+    if input.second_publisher == Some(SecondPublisher::GraphLog) {
+        omnigraph::catalog_format::configure_default(omnigraph::catalog_format::CatalogFormat::Log);
+    }
+    if let Some(request) = &input.acquire {
+        return direct_runtime(input)?
+            .block_on(capture(input_digest, fixture_base::acquire(request)));
+    }
     let mut case = parse_case(&input.stem, &input.text)?;
+    if input.fixture_base.is_some() {
+        case.fixture = None;
+    }
     if !case.runner.environments.contains(&input.environment)
         || !input.environment.seeds().contains(&input.seed)
     {
@@ -2455,11 +2656,15 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
             crate::execute_case_on_server(&case, server),
         ));
     }
-    case.admit_store(input.store.as_deref())?;
-    input
-        .environment
-        .admit_store(case.needs_dst(), input.store.as_deref())?;
-    if input.base.is_some() && input.store.is_none() {
+    let roots = if input.clones.is_empty() {
+        input.store.as_slice()
+    } else {
+        &input.clones
+    };
+    let root = roots.first().map(String::as_str);
+    case.admit_store(root)?;
+    input.environment.admit_store(case.needs_dst(), root)?;
+    if input.base.is_some() && root.is_none() {
         return Err("environment_changed: --base reached the worker without a --store root".into());
     }
     if input.base.is_some() && input.seed.is_some() {
@@ -2468,44 +2673,23 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
     let csv_dir = tempfile::tempdir().map_err(|e| format!("worker_failed: tempdir: {e}"))?;
     case.materialize_csv_fixtures(csv_dir.path())
         .map_err(|e| format!("invalid_case: {e}"))?;
-    if input.second_publisher == Some(SecondPublisher::GraphLog) {
-        omnigraph::catalog_format::configure_default(omnigraph::catalog_format::CatalogFormat::Log);
-    }
     let read_forwarder = (input.second_publisher == Some(SecondPublisher::GraphLog))
         .then(|| std::sync::Arc::new(omnigraph::reader_seam::ReadForwarder::default()));
     let _reads_installed = read_forwarder
         .clone()
         .map(|forwarder| omnigraph::reader_seam::READER.install(forwarder));
     let mut report = match input.seed {
-        None => {
-            let settings::TokioRuntime::MultiThread {
-                worker_threads,
-                thread_stack_bytes,
-            } = input.effective_settings.tokio
-            else {
-                return Err(
-                    "environment_changed: direct engine requires its multi-thread runtime settings"
-                        .into(),
-                );
-            };
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(worker_threads)
-                .enable_all()
-                .thread_stack_size(thread_stack_bytes)
-                .build()
-                .map_err(|e| format!("worker_failed: runtime: {e}"))?;
-            runtime.block_on(capture(
-                input_digest,
-                crate::execute_case_on_engine(
-                    &case,
-                    &input.case_path,
-                    input.bless,
-                    input.engine,
-                    input.store.as_deref(),
-                    input.base.as_deref(),
-                ),
-            ))
-        }
+        None => direct_runtime(input)?.block_on(capture(
+            input_digest,
+            crate::execute_case_on_engine(
+                &case,
+                &input.case_path,
+                input.bless,
+                input.engine,
+                roots,
+                input.base.as_deref(),
+            ),
+        )),
         Some(seed) => dst_report(input, &case, seed, input_digest),
     }?;
     if let Some(value) = input.second_publisher {
@@ -2532,6 +2716,25 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
         }
     }
     Ok(report)
+}
+
+/// The runtime the direct engine runs on under the recorded settings.
+fn direct_runtime(input: &Input) -> Result<tokio::runtime::Runtime, String> {
+    let settings::TokioRuntime::MultiThread {
+        worker_threads,
+        thread_stack_bytes,
+    } = input.effective_settings.tokio
+    else {
+        return Err(
+            "environment_changed: direct engine requires its multi-thread runtime settings".into(),
+        );
+    };
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .enable_all()
+        .thread_stack_size(thread_stack_bytes)
+        .build()
+        .map_err(|e| format!("worker_failed: runtime: {e}"))
 }
 
 /// The worker's `second_publisher` evidence: one row with the value, the log
@@ -3443,6 +3646,9 @@ mod action_tests {
             second_publisher: None,
             store: None,
             base: None,
+            acquire: None,
+            fixture_base: None,
+            clones: Vec::new(),
             server: None,
             bless: false,
             measure: false,

@@ -2881,6 +2881,70 @@ fn catalog_header_takes_chain_or_log_once() {
     assert!(reason.contains("duplicate `# catalog:` header"), "{reason}");
 }
 
+const FORKS: &str = "--- branches generate: v1 seed: 0 count: 2 prefix: w from: main\ntables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: \"${branch}-\", width: 3}\n";
+
+#[test]
+fn fixture_recipe_holds_the_fixture_alone() {
+    let recipe = |text: &str, catalog| {
+        parse_case("x", text)
+            .unwrap()
+            .fixture_recipe(catalog)
+            .unwrap()
+    };
+    let chain = |text: &str| recipe(text, CatalogRequirement::Chain);
+    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let first = chain(&text);
+    for steps in [
+        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}"),
+        text.replace("10000", "20000"),
+        text.replace(HDR, "# issue: none\n# notes: another note\n"),
+        text.replace(HDR, "# issue: none\n# catalog: chain\n"),
+        text.replace("--- query", "\n\n--- query"),
+    ] {
+        assert_eq!(chain(&steps), first, "{steps}");
+    }
+
+    let changed = [
+        chain(&text.replace("\"name\":\"alice\"", "\"name\":\"bob\"")),
+        chain(&text.replace("name: String @key", "name: String @key\n    age: I32?")),
+        chain(&format!("{HDR}{SCHEMA}{SEED}{FORKS}{QUERY}{EXPECT}")),
+        chain(&text.replace(HDR, "# issue: none\n# traversal: indexed\n")),
+        recipe(&text, CatalogRequirement::Log),
+    ];
+    let distinct: HashSet<&String> = changed.iter().chain([&first]).collect();
+    assert_eq!(distinct.len(), changed.len() + 1);
+
+    let runner = SCHEMA.split("--- schema").next().unwrap();
+    let bare = parse_case("x", &format!("{HDR}{runner}{QUERY}{EXPECT}")).unwrap();
+    assert_eq!(bare.fixture_recipe(CatalogRequirement::Chain), None);
+}
+
+#[test]
+fn fixture_recipe_parses_and_binds_the_sweep() {
+    let generated = GENERATED_PERSON.replace("rows: 1", "rows: ${W}");
+    let text = block_case(SWEPT, "--- concurrent measured", "x${W}")
+        .replace(HDR, "# issue: none\n# traversal: csr\n")
+        .replace(
+            SEED,
+            &format!("--- seed generate: v1 seed: 0\n{generated}{FORKS}"),
+        );
+    let case = parse_case_at("measured", &text, Some(4)).unwrap();
+    let recipe = case.fixture_recipe(CatalogRequirement::Log).unwrap();
+    assert!(
+        recipe.contains("rows: 4\n") && !recipe.contains("${W}"),
+        "{recipe}"
+    );
+    let parsed = parse_case("fixture", &recipe).unwrap();
+    assert!(parsed.items.is_empty() && parsed.needs_indices);
+    assert_eq!(parsed.catalog(), Some(CatalogRequirement::Log));
+    assert!(parsed.fixture.as_ref().unwrap().branches.is_some());
+    assert_eq!(
+        parsed.fixture_recipe(CatalogRequirement::Log).unwrap(),
+        recipe,
+        "a recipe is its own recipe"
+    );
+}
+
 /// The `# writer: held` pin makes the case's process the writer of `main`:
 /// the runner's claim is one `__manifest` version that moves no head, and a
 /// claim after the case answers that epoch and writes nothing.

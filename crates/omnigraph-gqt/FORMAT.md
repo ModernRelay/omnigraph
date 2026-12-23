@@ -184,7 +184,9 @@ twice, and the two runs must agree.
 
 **Use a disposable graph for external runs.** The direct engine writes to the
 supplied `--store`. With `--base`, it writes to the clone and leaves the base
-untouched. DST keeps its writes in memory. A `--server` run uses the selected
+untouched. For a case with a fixture, `--store` names a fixture store: the runner
+builds the declared graph there once and runs the case on a clone of it, so the
+kept graph is never written. DST keeps its writes in memory. A `--server` run uses the selected
 graph, where a nonempty inline seed can overwrite existing data on `main`
 before the first step. See [Explicit execution](README.md#explicit-execution).
 
@@ -659,8 +661,10 @@ sequence for each environment and each DST seed.
 5. Claim `main`, if the header has `# writer: held`.
 6. Run the steps.
 
-With `--store`, the runner opens the supplied graph and goes straight to the
-steps. With `--server`, it checks the schema, loads the seed and creates the
+With `--store` and no fixture, the runner opens the supplied graph and goes
+straight to the steps. With `--store` and a fixture, steps 1 to 4 run once, when
+the fixture store has no base for the fixture; every run then opens that base and
+starts at step 6. With `--server`, it checks the schema, loads the seed and creates the
 declared branches if the case supplies a fixture, then runs the steps.
 
 The case has one session, and it lasts through every step. The runner does not
@@ -668,8 +672,8 @@ retry a step. The one exception is a session in a concurrent block, which it
 runs again after a write conflict.
 
 On `omnigraph-engine` with a fixture, a free-running concurrent block makes the
-runner repeat the whole case, each time on a fresh graph and with another order
-of sessions.
+runner repeat the whole case, each time on a fresh graph (a new clone, on a
+fixture store) and with another order of sessions.
 
 [Run and reproduce](README.md#run-and-reproduce) covers the commands, reports,
 replay, `--measure` and `--trace`.

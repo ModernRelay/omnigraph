@@ -314,6 +314,8 @@ pub struct Fixture {
     pub seed: Seed,
     /// The `--- branches` section after the seed, when the case declares one.
     pub branches: Option<Branches>,
+    /// The sections above as the case spells them, a swept name bound.
+    pub source: String,
 }
 
 impl Case {
@@ -321,6 +323,27 @@ impl Case {
     /// catalog.
     pub fn catalog(&self) -> Option<CatalogRequirement> {
         self.catalog
+    }
+
+    /// The text of a case that holds this case's fixture and nothing else of
+    /// it: the schema, the seed, the branches, whether the seeded graph is
+    /// indexed and the `catalog` it is born on. Two cases with one recipe seed
+    /// equal graphs. `None` for a case without a fixture.
+    pub fn fixture_recipe(&self, catalog: CatalogRequirement) -> Option<String> {
+        let fixture = self.fixture.as_ref()?;
+        let traversal = if self.needs_indices {
+            "# traversal: auto\n"
+        } else {
+            ""
+        };
+        let catalog = match catalog {
+            CatalogRequirement::Chain => "",
+            CatalogRequirement::Log => "# catalog: log\n",
+        };
+        Some(format!(
+            "# issue: none\n{traversal}{catalog}\n--- runner\ntimeout_ms: 600000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n\n{}\n",
+            fixture.source
+        ))
     }
 
     pub fn admit_store(&self, store: Option<&str>) -> Result<(), String> {
@@ -336,14 +359,14 @@ impl Case {
         }
     }
 
-    /// Refuse the `# writer: held` pin on a store the case does not own: the
+    /// Refuse the `# writer: held` pin on a store that outlives the case: the
     /// claim stays in the store, and every process that holds nothing is
     /// refused its writes there from then on.
     pub fn admit_lasting_store(&self) -> Result<(), String> {
         if self.writer_held {
             return Err(
                 "invalid_case: `# writer: held` cannot run on --store or in a bench dataset \
-                 or workload: its claim stays in a store the case does not own"
+                 or workload: its claim stays in a store that outlives the case"
                     .into(),
             );
         }
@@ -1193,6 +1216,18 @@ struct Section<'a> {
     name: String,
     header_line: usize,
     body: Vec<(usize, &'a str)>,
+}
+
+impl Section<'_> {
+    /// The header and the body as the case spells them, newline-ended.
+    fn text(&self) -> String {
+        let mut text = format!("--- {}\n", self.name);
+        for (_, line) in &self.body {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text
+    }
 }
 
 fn split_sections<'a>(lines: &[&'a str]) -> (Vec<&'a str>, Vec<Section<'a>>) {
@@ -2491,12 +2526,17 @@ fn parse_fixture<'a>(
                 }
                 _ => (None, &sections[2..]),
             };
+            let source = sections[..sections.len() - rest.len()]
+                .iter()
+                .map(Section::text)
+                .collect::<String>();
             if errors.is_empty() {
                 Ok((
                     Some(Fixture {
                         schema,
                         seed,
                         branches,
+                        source: source.trim_end().into(),
                     }),
                     rest,
                 ))
