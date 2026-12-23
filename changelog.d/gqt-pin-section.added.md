@@ -1,0 +1,1 @@
+- A `.gqt` query step takes `--- pin`: a line `<pass> $var[ $var]: <choice>` fixes one cost decision of that step's plan, and a pin the plan did not take fails the step.

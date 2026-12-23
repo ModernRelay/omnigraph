@@ -28,7 +28,9 @@ use omnigraph_compiler::query::typecheck::{
 };
 use omnigraph_compiler::schema::ast::{Annotation, PropDecl, SchemaDecl};
 use omnigraph_compiler::schema::parser::parse_schema;
-use omnigraph_compiler::settings::{Engine, SessionSettings, SettingId, SettingRow, Traversal};
+use omnigraph_compiler::settings::{
+    DecisionPin, Engine, SessionSettings, SettingId, SettingRow, Traversal,
+};
 use omnigraph_compiler::{
     JsonParamMode, PropType, QueryResult, ScalarType, json_params_to_param_map,
 };
@@ -88,7 +90,10 @@ mod plan;
 mod report;
 mod shape;
 use load_plan::{LoadPlanExpect, load_plan_mismatch, parse_load_plan_body};
-use plan::{PlanExpect, parse_plan_body, plan_mismatch, validate_plan_columns};
+use plan::{
+    PlanExpect, parse_pin_body, parse_plan_body, plan_mismatch, resolved_pins, untaken_pins,
+    validate_plan_columns,
+};
 
 use shape::{
     ShapeExpect, ShapeLine, ShapeType, bless_shape_lines, parse_shape_body, shape_mismatch,
@@ -102,6 +107,9 @@ pub struct Case {
     pub seams: BTreeMap<usize, Vec<SeamDirective>>,
     /// `--- expect requests` sections, by the ordinal of the step each bounds.
     pub requests: BTreeMap<usize, RequestExpect>,
+    /// `--- pin` sections, by the ordinal of the query step each pins. A
+    /// line's choice may still hold the enclosing loop's `${var}`.
+    pub pins: BTreeMap<usize, Vec<DecisionPin>>,
     pub source_lines: BTreeMap<usize, usize>,
     pub fixture: Option<Fixture>,
     /// The harness-only traversal setting; any header requests index preparation.
@@ -2385,7 +2393,7 @@ fn complete_decl_step(
 }
 
 /// The section kinds a header may name, for a near miss.
-const SECTION_KINDS: [&str; 19] = [
+const SECTION_KINDS: [&str; 20] = [
     "runner",
     "bench",
     "schema",
@@ -2397,6 +2405,7 @@ const SECTION_KINDS: [&str; 19] = [
     "mutate",
     "concurrent",
     "params",
+    "pin",
     "expect",
     "bind",
     "restart",
@@ -2901,6 +2910,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
     let mut ordinal = 0usize;
     let mut seams = BTreeMap::new();
     let mut requests = BTreeMap::new();
+    let mut pins: BTreeMap<usize, Vec<DecisionPin>> = BTreeMap::new();
     let mut loop_closed_at: Option<usize> = None;
     let mut source_lines = BTreeMap::new();
     let mut csv_sections: BTreeMap<String, String> = BTreeMap::new();
@@ -3474,6 +3484,13 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         )
                         .fix("fold the values into the step's one `--- params` body"));
                     }
+                    if pins.contains_key(&step.ordinal) {
+                        return Err(CaseError::new(
+                            CaseErrorCode::ParamsPlacement,
+                            "`--- params` comes before the step's `--- pin`",
+                        )
+                        .fix("move `--- params` directly under the query, above its `--- pin`"));
+                    }
                     if rest.is_empty() {
                         let body: String = section
                             .body
@@ -3490,6 +3507,54 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                             &yaml_body(&section.body),
                         )?));
                     }
+                }
+                "pin" => {
+                    if !rest.is_empty() {
+                        return Err(CaseError::new(
+                            CaseErrorCode::UnknownSection,
+                            format!("unknown section `--- {}`", section.name),
+                        )
+                        .fix("write `--- pin` bare"));
+                    }
+                    let pinned = match cursor.pending.as_ref() {
+                        Some(Pending::Decl(step)) if !step.is_mutation => step.ordinal,
+                        _ => {
+                            return Err(CaseError::new(
+                                CaseErrorCode::SectionOrder,
+                                "`--- pin` must directly follow a query declaration or its `--- params`",
+                            )
+                            .fix("move `--- pin` directly under the query it pins; a plan records the cost decisions of a query and of no other step"));
+                        }
+                    };
+                    if pins.contains_key(&pinned) {
+                        return Err(CaseError::new(
+                            CaseErrorCode::SectionOrder,
+                            "a second `--- pin` for one step is refused",
+                        )
+                        .fix("fold the lines into the step's one `--- pin` body"));
+                    }
+                    let lines = parse_pin_body(&section.body, loops.var())
+                        .map_err(|message| CaseError::new(CaseErrorCode::BodyShape, message))?;
+                    let expand_pinned = lines.iter().any(|pin| pin.pass == "expand_mode");
+                    let path_forced = header
+                        .as_ref()
+                        .is_some_and(|h| h.traversal.is_some_and(|mode| mode != "auto"));
+                    if expand_pinned && path_forced {
+                        return Err(CaseError::new(
+                            CaseErrorCode::SectionOrder,
+                            "an `expand_mode` pin under a `# traversal:` header that forces a path is refused: the decision would hold two pins",
+                        )
+                        .fix("drop the `expand_mode` line, or write `# traversal: auto`"));
+                    }
+                    needs_indices |= expand_pinned;
+                    substitutable_lines.extend(
+                        section
+                            .body
+                            .iter()
+                            .filter(|(_, line)| line.contains("${"))
+                            .map(|(index, _)| *index),
+                    );
+                    pins.insert(pinned, lines);
                 }
                 "expect" => {
                     if let Some(Pending::Concurrent(mut step)) = cursor
@@ -3658,6 +3723,13 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                             expect: complete_write_expect("load", &mode, section)?,
                         }),
                         Some(Pending::Decl(step)) => {
+                            if matches!(mode, ExpectHeader::Error(_))
+                                && pins.contains_key(&step.ordinal)
+                            {
+                                return Err(mode_for_step(
+                                    "a step with a `--- pin` section takes `unordered` or `ordered`: a run that fails leaves no plan to hold its pins to",
+                                ));
+                            }
                             complete_decl_step(step, &mode, section, loop_var)?
                         }
                         Some(Pending::List { ordinal }) => {
@@ -3977,6 +4049,7 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
         runner,
         seams,
         requests,
+        pins,
         source_lines,
         fixture,
         traversal: header.traversal,
@@ -4616,6 +4689,7 @@ async fn run_query_step(
     session: &Session,
     mode: Option<&'static str>,
     step: &QueryStep,
+    pins: &[DecisionPin],
     binding: Option<(&str, &str)>,
     bindings: &Bindings,
 ) -> Result<(), StepFail> {
@@ -4626,9 +4700,17 @@ async fn run_query_step(
         bless_lines: None,
     };
     let target = read_target(step, bindings).map_err(&fail)?;
+    let pins = resolved_pins(pins, |choice| substitute(choice, binding)).map_err(&fail)?;
+    let pinned;
+    let session = if pins.is_empty() {
+        session
+    } else {
+        pinned = session.with_pins(pins.clone());
+        &pinned
+    };
     let inspected = match session.effective(&step.source) {
         Ok(_) => true,
-        Err(error) if step.plan.is_some() => {
+        Err(error) if step.plan.is_some() || !pins.is_empty() => {
             return Err(fail(format!("query settings failed: {error}")));
         }
         Err(_) => false,
@@ -4670,7 +4752,11 @@ async fn run_query_step(
                     .and_then(report::profile_rows);
                 let report = report::read_report(&run.report).and_then(|mut report| {
                     report.validate_ann(&explain, profile.as_ref().map_err(String::clone)?)?;
-                    plan::validate_decisions(&explain, &report)?;
+                    plan::validate_decisions(
+                        &explain,
+                        &report,
+                        &run.plan.plan.assumptions().settings,
+                    )?;
                     report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });
@@ -4681,7 +4767,7 @@ async fn run_query_step(
                     report,
                 };
                 observer.document(step.ordinal, || {
-                    serde_json::json!({
+                    let mut document = serde_json::json!({
                         "step": step.ordinal,
                         "query": step.name,
                         "explain": &inspection.explain,
@@ -4689,7 +4775,20 @@ async fn run_query_step(
                             Ok(rows) => Value::Array(rows.clone()),
                             Err(error) => serde_json::json!({"error": error}),
                         },
-                    })
+                    });
+                    if !pins.is_empty() {
+                        document["pins"] = pins
+                            .iter()
+                            .map(|pin| {
+                                serde_json::json!({
+                                    "pass": pin.pass,
+                                    "bindings": pin.bindings,
+                                    "choice": pin.choice,
+                                })
+                            })
+                            .collect();
+                    }
+                    document
                 });
                 (Ok(run.result), counts, Some(inspection))
             }
@@ -4706,6 +4805,12 @@ async fn run_query_step(
         &outcome,
         matches!(step.expect, QueryExpect::Rows { ordered: true, .. }),
     );
+    if let Some(run) = &inspection
+        && let Some(untaken) =
+            untaken_pins(&pins, &run.plan.plan.assumptions().settings, &run.explain)
+    {
+        return Err(fail(untaken));
+    }
     let require_expand =
         step.expects_expand && outcome.is_ok() && matches!(step.expect, QueryExpect::Rows { .. });
     if let Some(violation) = check_pin(mode, &counts, require_expand) {
@@ -6063,6 +6168,7 @@ async fn execute_steps_inner<H: ExecutionHost, O: Observer>(
                             &session,
                             pinned_mode(&session),
                             q,
+                            case.pins.get(&ordinal).map_or(&[][..], Vec::as_slice),
                             binding,
                             &bindings,
                         )

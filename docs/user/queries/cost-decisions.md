@@ -43,8 +43,10 @@ not. The constant between the sides is the record's own (`hash_join_ratio`,
 | `late_materialization` | `rows` against `threshold` (`limit` times `hydrate_row_ratio`); `early` when the rows are known and within it |
 | `anti_join_strategy` | none beside the record's own `correlated_rows` and `key_set_rows`, the two sides |
 
-A choice no cost rule made has no record: a traversal mode the harness
-pinned, one a work budget admitted, one chosen without edge statistics; an
+A choice no cost rule made has no record: a decision a test harness pinned
+(the plan's `assumptions` list it under `settings`: one decision as
+`pin.<pass>.<bindings>`, the mode of every traversal as `traversal`), a
+traversal mode a work budget admitted, one chosen without edge statistics; an
 access path whose input or table has no row estimate (the scan keeps
 `id_lookup`); a block with no `key_set` form, or with no estimate for one of
 its trees. The records cover a query's four cost rules. The cost rules of a

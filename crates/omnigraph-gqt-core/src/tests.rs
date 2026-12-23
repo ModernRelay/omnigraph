@@ -2949,6 +2949,187 @@ fn pin_violation_names_the_path_that_ran() {
     assert!(v.contains("no expand ran on it"), "{v}");
 }
 
+const PIN_QUERY: &str = "--- query\nquery friends() {\n    match {\n        $a: Person\n        $a knows $b\n    }\n    \
+                         return { $b.name }\n}\n";
+
+/// What a `--- pin` section refuses; a refused case has no `expect` form.
+#[test]
+fn pin_section_refusals_name_the_rule() {
+    let case = |header: &str, steps: &str| {
+        format!("{HDR}{header}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{steps}")
+    };
+    let pinned = |body: &str| format!("{PIN_QUERY}--- pin\n{body}{TRAVERSAL_EXPECT}");
+    let pin = "--- pin\naccess_path $b: id_lookup\n";
+    let block = "--- concurrent\nw1: query add() { insert Person { name: \"cat\" } }\nr1: query all() { match { $p: Person } return { $p.name } }\n";
+    let refused = [
+        (
+            case("", &format!("{pin}{PIN_QUERY}{TRAVERSAL_EXPECT}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{MUTATE}{pin}{PARAMS}{EXPECT_OK}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{block}{pin}{BLOCK_EXPECT}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{PIN_QUERY}{pin}{pin}{TRAVERSAL_EXPECT}")),
+            "a second `--- pin`",
+        ),
+        (
+            case(
+                "",
+                &format!("{TRAVERSAL_QUERY}{pin}{TRAVERSAL_PARAMS}{TRAVERSAL_EXPECT}"),
+            ),
+            "`--- params` comes before the step's `--- pin`",
+        ),
+        (
+            case(
+                "",
+                &format!("{PIN_QUERY}--- pin plan\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}"),
+            ),
+            "unknown section `--- pin plan`",
+        ),
+        (
+            case("", &format!("{PIN_QUERY}{pin}--- expect error: boom\n")),
+            "takes `unordered` or `ordered`",
+        ),
+        (case("", &pinned("")), "holds no pin"),
+        (
+            case("", &pinned("decision access_path $b: id_lookup\n")),
+            "names a pass whose cost rule records its decision",
+        ),
+        (
+            case(
+                "",
+                &pinned("access_path $b: id_lookup, from 2 rows hash_join\n"),
+            ),
+            "names a choice of `access_path`",
+        ),
+        (
+            case("", &pinned("access_path $b: ${path}\n")),
+            "names a choice of `access_path`",
+        ),
+        (
+            case("", &pinned("expand_mode $a: csr\n")),
+            "names the decision's bindings",
+        ),
+        (
+            case(
+                "",
+                &pinned("access_path $b: id_lookup\naccess_path $b: hash_join\n"),
+            ),
+            "pins one decision twice",
+        ),
+        (
+            case(
+                "# traversal: csr\n",
+                &pinned("expand_mode $a $b: indexed_scan\n"),
+            ),
+            "would hold two pins",
+        ),
+    ];
+    for (text, message) in refused {
+        let errors = check_text("pins", &text, false);
+        assert!(
+            errors.iter().any(|error| error.message.contains(message)),
+            "{message}: {errors:?}\n{text}"
+        );
+    }
+}
+
+/// Whether a case prepares its indexes is a parsed flag no `expect` form reads.
+#[test]
+fn an_expand_mode_pin_prepares_the_indexes_without_a_traversal_header() {
+    for (pin, prepared) in [
+        ("expand_mode $a $b: csr", true),
+        ("access_path $b: id_lookup", false),
+    ] {
+        let text = format!(
+            "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\n{pin}\n{TRAVERSAL_EXPECT}"
+        );
+        let case = parse_case("pins", &text).unwrap();
+        assert_eq!(case.needs_indices, prepared, "{pin}");
+    }
+}
+
+/// Keeps every step document the executor hands over, with its step.
+#[derive(Default)]
+struct DocumentRecorder(std::sync::Mutex<Vec<(usize, Value)>>);
+
+impl Observer for DocumentRecorder {
+    fn document(&self, ordinal: usize, value: impl FnOnce() -> Value) {
+        self.0.lock().unwrap().push((ordinal, value()));
+    }
+}
+
+/// No `expect` form reads the document the runner keeps for a step.
+#[tokio::test]
+async fn a_pinned_steps_document_lists_its_pins() {
+    let text = format!(
+        "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}{PIN_QUERY}{TRAVERSAL_EXPECT}"
+    );
+    let case = parse_case("pins", &text).unwrap();
+    let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
+    let recorder = DocumentRecorder::default();
+    execute_steps(
+        &case,
+        Path::new("unused.gqt"),
+        false,
+        session,
+        &uri,
+        None,
+        &PlainHost,
+        &recorder,
+    )
+    .await
+    .unwrap();
+    let documents = recorder.0.into_inner().unwrap();
+    let [(1, pinned), (2, unpinned)] = documents.as_slice() else {
+        panic!("one document per query step: {documents:?}");
+    };
+    assert_eq!(
+        pinned["pins"],
+        serde_json::json!([{"pass": "access_path", "bindings": ["b"], "choice": "id_lookup"}])
+    );
+    assert!(unpinned.get("pins").is_none(), "{unpinned}");
+}
+
+/// An untaken pin fails its step before any claim is read, and a loop value
+/// that is no choice of its pass fails the iteration that carries it.
+#[tokio::test]
+async fn an_untaken_pin_and_a_loop_value_that_is_no_choice_fail_their_step() {
+    let run = |steps: String| async move {
+        let text = format!("{HDR}# traversal: auto\n{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{steps}");
+        let case = parse_case("pins", &text).unwrap();
+        execute_case(&case, Path::new("unused.gqt"), false).await
+    };
+    let untaken = run(format!(
+        "{PIN_QUERY}--- pin\naccess_path $a: hash_join\n{TRAVERSAL_EXPECT}--- expect plan\nhash join $a\n"
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        untaken.contains("pinned `access_path $a: hash_join`, but the plan did not take it"),
+        "{untaken}"
+    );
+    let looped = |values: &str| {
+        run(format!(
+            "--- foreach $mode {values}\n{PIN_QUERY}--- pin\nexpand_mode $a $b: ${{mode}}\n{TRAVERSAL_EXPECT}--- endloop\n"
+        ))
+    };
+    let no_choice = looped("csr sideways").await.unwrap_err().to_string();
+    assert!(
+        no_choice.contains("$mode=sideways")
+            && no_choice.contains("`sideways` is no choice of `expand_mode`"),
+        "{no_choice}"
+    );
+    looped("csr indexed_scan").await.unwrap();
+}
+
 #[test]
 fn expects_expand_ignores_bound_edges_and_plain_bindings() {
     let unbound = parse_query(TRAVERSAL_QUERY.trim_start_matches("--- query\n")).unwrap();
@@ -4267,6 +4448,26 @@ fn a_route_admits_the_needs_it_offers() {
     for capability in Capability::ALL {
         assert!(!capability.name().is_empty());
     }
+}
+
+/// A route's refusal comes before any step, so no `expect` form holds it.
+#[test]
+fn a_pinned_step_is_refused_by_the_served_and_process_routes() {
+    let text = format!(
+        "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    assert_eq!(
+        case.needs()
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [(Some(1), Capability::EngineKnobs)]
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(served.contains("(pin: engine knobs)"), "{served}");
+    let process = admit_process_workload(&case, 1).unwrap_err();
+    assert!(process.contains("`--- pin` sections"), "{process}");
 }
 
 /// A plan section needs the plan capability on every step that takes one, a
