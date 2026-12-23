@@ -7,6 +7,9 @@
 # notes: target they remove (law 2), and the `order` is a plain sort that may read the score anywhere.
 # notes: `bm25` has no window; `rrf` windows each `nearest` arm at its own `k`. An aggregate reads the
 # notes: score as a column of every row the ranking keeps.
+# notes: When only b has no outgoing citation, the first vector candidate a fails the test.
+# notes: Text alone fills the page with a. The vector vote for b must still make b win
+# notes: with 1/61 from nearest and 1/62 from bm25.
 
 --- runner
 timeout_ms: 10000
@@ -212,6 +215,25 @@ query bm25_where_on_the_score() {
 
 --- expect shape
 d.slug: String
+
+--- query
+query rrf_fills_a_filtered_arm_before_the_page_limit() {
+    match {
+        let $sinks = { match { $d: Doc, not exists { $x: Doc, $d cites $x } } return { $d } },
+        let $all = { match { $d: Doc } return { $d } },
+        from rrf(nearest($sinks, $d.embedding, [0.0, 1.0], k: 1), bm25($all, $d.text, "needle")) as $score,
+    }
+    return { $d.slug, $score }
+    order { $score desc }
+    limit 1
+}
+
+--- expect ordered
+{"d.slug":"b","score":0.032522474881}
+
+--- expect shape
+d.slug: String
+score: F64
 
 --- query
 query rrf_arm_window_other_than_the_limit() {

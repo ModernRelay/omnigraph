@@ -100,7 +100,12 @@ omnigraph-gqt
 
 ### KNN probe budget
 
-A `nearest` scan sets `maximum_nprobes` per index delta and widens it from
+An uncapped `nearest` scan sets `search_effort(1.0)` so Lance 15 probes every
+partition of each delta. Omitting `maximum_nprobes` alone leaves adaptive
+probing enabled and can miss nearer rows even when the window fills. Without
+evidence of exhaustive coverage the engine retries flat.
+
+A capped `nearest` scan sets `maximum_nprobes` per index delta and widens it from
 Lance's execution summary (`partitions_searched` / `partitions_ranked`, read
 through `scan_stats_callback`). Lance 15 can cover a small IVF index in its
 initial probe. If a later probe would be needed and the prefilter admits fewer

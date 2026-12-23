@@ -1,3 +1,3 @@
-- `lint` names every canonical form with its fix (`L203`, `L206` to `L212`, `L217`, `L218`) and the rows-equal count rewrites (`L204`, `L205`). See [lint][lint].
+- [Lint][lint] names canonical forms and equivalent count rewrites. It flags filtered `rrf` migrations for review and keeps tests on a single binding inside the ranked population.
 
 [lint]: ../docs/user/queries/lint.md

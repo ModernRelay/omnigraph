@@ -105,14 +105,16 @@ built for another distance, or written another way (quantized vectors or
 HNSW), is not used: the scan ranks every row flat, which is exact and reads
 the whole column.
 
-IVF vector searches keep Lance's adaptive one-partition minimum and cap the
-partitions a `nearest` scan reads at 20 per index delta by default. The cap
-prevents Lance's centroid-distance heuristic from expanding a small search
-across the entire index; larger values can improve recall at the cost of
-latency and object-store I/O. `nearest(rel, $d.f, $q, k: n, recall: r)`
-declares the recall the read accepts, a literal in `(0, 1]`: `recall: 1`
-searches every partition with no cap, so the search is exhaustive, and any
-other bound takes the session's cap (`explain` shows the scan's `nprobes`).
+Use `nearest(rel, $d.f, $q, k: n, recall: 1)` when the window must contain
+the exact nearest targets. It searches every IVF partition or scores the
+rows directly. Setting `ann_nprobes` to `0` requests the same exhaustive
+search for the session. Both can increase latency and object-store I/O.
+
+The optional `recall` target is a literal in `(0, 1]`. Omitting it or choosing
+any value below 1 uses the session's probe cap (default 20 partitions per
+index delta, shown as `nprobes` in `explain`). Lance can fill the window and
+stop before it reaches that cap. Raising a positive cap may improve recall
+but promises no particular fraction of the exact neighbors.
 
 A capped scan that returns fewer candidates than requested with partitions
 left unread is rerun with the cap raised four-fold, then without a cap, until
@@ -138,7 +140,7 @@ cap remains a recall/latency tradeoff.
 
 | Setting or variable | Meaning |
 |---|---|
-| `ann_nprobes` ([session setting](../queries/index.md#session-settings), `request` scope; process default `OMNIGRAPH_ANN_NPROBES`) | Partition cap per index delta of a `nearest` scan; default 20, `0` removes the cap, an invalid value refuses startup |
+| `ann_nprobes` ([session setting](../queries/index.md#session-settings), `request` scope; process default `OMNIGRAPH_ANN_NPROBES`) | Partition cap per index delta of a `nearest` scan; default 20, `0` searches exhaustively, an invalid value refuses startup |
 | `OMNIGRAPH_RRF_GATE_RATIO` | Fraction of the ranked type below which a traversal-constrained `nearest`, an `rrf` arm included, prefilters its scan; default 0.10, `0` turns the gate off, an invalid value is the default |
 | `OMNIGRAPH_RRF_GATE_MAX_IDS` | Largest eligible set the gate pushes into the scan; default 100000, `0` turns the gate off, an invalid value is the default |
 | `rrf_plan` ([session setting](../queries/index.md#session-settings), `process` scope; process default `OMNIGRAPH_RRF_PLAN`) | `auto` (default), `force_prefilter`, or `force_postfilter`, for diagnosis. On a traversal-constrained `nearest`, an `rrf` arm included, `force_postfilter` skips the gate, so the scan ranks the whole type and its overfetch ladder refills the window, and `force_prefilter` ranks the eligible entities regardless of the size threshold |
@@ -289,9 +291,8 @@ larger is more relevant.
 admitted and did not return ranks above a returned row. `bm25` scores every
 match with the exact lexical scan, so it is always exhaustive. A `nearest` search is exhaustive when it
 searched every partition of the vector index, scored every row without one,
-or returned every row it admitted. It is `false` when the `ann_nprobes` cap
-left partitions unsearched, so a nearer row may exist; raising the cap
-searches more. An `rrf` is exhaustive when every `nearest` arm searched
+or can prove it returned every row it admitted. A value of `false` means
+the scan could not establish complete coverage. A nearer row may exist. An `rrf` is exhaustive when every `nearest` arm searched
 everything over its own population; its `distance` and `bm25` arms always
 are. When `nearest` ranks rows from a projection by exact distance, it
 reports an exhaustive search. Sorting the output of `distance` and applying

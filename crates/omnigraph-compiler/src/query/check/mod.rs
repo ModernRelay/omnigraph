@@ -932,11 +932,13 @@ fn ranking_in_order_or_return(
     };
     let mut diagnostic = ranking_as_scalar(&call.name);
     diagnostic.position = written.map(|s| s.position);
-    if let Some((edits, fix)) = ranking_edits(catalog, body, call, sc) {
-        diagnostic = diagnostic.with_fix(fix).with_suggestion(Suggestion {
-            applicability: Applicability::MachineApplicable,
-            edits,
-        });
+    if let Some((suggestion, fix)) = ranking_edits(catalog, body, call, sc) {
+        if suggestion.applicability == Applicability::NeedsReview {
+            diagnostic.message.push_str(
+                ". Check which rows each arm should rank. Filters after `rrf` cannot refill a `nearest` window.",
+            );
+        }
+        diagnostic = diagnostic.with_fix(fix).with_suggestion(suggestion);
     }
     Some(diagnostic)
 }
@@ -951,7 +953,7 @@ fn ranking_edits(
     body: &ReadBody,
     call: &Call,
     sc: &Scope,
-) -> Option<(Vec<TextEdit>, String)> {
+) -> Option<(Suggestion, String)> {
     use crate::query::syntax::print;
     let spans = &body.spans;
     let inner = spans.match_inner.as_ref()?;
@@ -1028,6 +1030,7 @@ fn ranking_edits(
         .map(|v| format!("${v}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let mut applicability = Applicability::MachineApplicable;
     let (prefix, suffix, score, ordered) = match call.name.as_str() {
         "nearest" | "distance" | "bm25" => {
             let [field, query] = args.as_slice() else {
@@ -1061,8 +1064,6 @@ fn ranking_edits(
             )
         }
         "rrf" => {
-            // The arms rank the type of the ranked binding; the pattern
-            // follows, correlated on it.
             let all = fresh("all");
             let mut arms = Vec::new();
             let mut ranked: Option<String> = None;
@@ -1143,15 +1144,32 @@ fn ranking_edits(
                 format!(", rank_constant: {k}")
             };
             let score = fresh("score");
-            (
-                format!(
-                    " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, from rrf({}{constant}) as {score}, ",
-                    arms.join(", ")
-                ),
-                String::new(),
-                score.clone(),
-                format!("{score} desc"),
-            )
+            let draw = format!("from rrf({}{constant}) as {score}", arms.join(", "));
+            let pattern = &body.pattern.elements;
+            if !matches!(pattern.as_slice(), [Element::Binding { .. }]) {
+                applicability = Applicability::NeedsReview;
+            }
+            // Fusion returns only the target. Its own tests belong inside
+            // the ranked population. A wider pattern can bind other columns
+            // or multiply rows, so retain it outside for the author to review.
+            let (prefix, suffix) = if pattern.iter().all(|element| match element {
+                Element::Binding { variable, .. } => variable == &ranked,
+                Element::Test(_) => true,
+                _ => false,
+            }) {
+                (
+                    format!(" let {all} = {{ match {{"),
+                    format!("}} return {{ ${ranked} }} }}, {draw} "),
+                )
+            } else {
+                (
+                    format!(
+                        " let {all} = {{ match {{ ${ranked}: {type_name} }} return {{ ${ranked} }} }}, {draw}, "
+                    ),
+                    String::new(),
+                )
+            };
+            (prefix, suffix, score.clone(), format!("{score} desc"))
         }
         _ => return None,
     };
@@ -1234,7 +1252,13 @@ fn ranking_edits(
         format!("match {{{prefix} {elements} {suffix}}}  order {{ {ordered} }}")
     };
     edits.sort_by_key(|e| (e.start, e.end));
-    Some((edits, fix))
+    Some((
+        Suggestion {
+            applicability,
+            edits,
+        },
+        fix,
+    ))
 }
 
 // ---------------------------------------------------------------------------

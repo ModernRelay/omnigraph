@@ -93,7 +93,8 @@ one) without `as`, or an `as` on any other `from`, is refused (`T85`) with the
 fix printed. Inside an
 `rrf` arm a score has no name. A ranking written as a call in `order` or
 `return` (`order { nearest($c.embedding, $q) }`) is refused (`T65`), and the
-diagnostic prints the let-first `from` form as a machine-applicable fix.
+diagnostic can suggest the let-first `from` form. Check the suggestion's
+applicability before using it, especially for filtered fusion.
 
 Order by the score: `order { $distance }` (ascending distance) or
 `order { $score desc }` (descending relevance), or put another key first;
@@ -222,9 +223,9 @@ line, `POST /query`, stored-query calls):
 ```
 
 `order` is `ascending` for a `nearest` distance and `descending` for a `bm25`
-or fused score. `exhaustive: false` means the `ann_nprobes` cap left
-partitions unsearched, so a nearer row may exist (raise `ann_nprobes`); `bm25`
-is always exhaustive, and `rrf` is when every `nearest` arm searched
+or fused score. `exhaustive: false` means the scan could not prove complete
+coverage. A nearer row may exist. Use `recall: 1` for exact neighbors.
+`bm25` is always exhaustive, and `rrf` is when every `nearest` arm searched
 everything over its own population (its exact arms always are). A `nearest`
 window over exact distances reports an exhaustive ranking. Sorting and limiting
 `distance` alone does not create a `nearest` ranking. `score_columns`
@@ -339,6 +340,10 @@ underfilled candidate set, finally using an exact scan if needed to fill its
 window with available survivors of its population. An entity outside an
 `rrf` arm's window has no contribution from that arm; elements written after
 the `rrf`'s `from` run over the fused targets and refill nothing.
+When migrating a filtered `rrf`, review the `T65` suggestion. Keep eligibility
+filters inside the ranked population. If a traversal supplies extra columns
+after fusion, check whether it must also restrict the population before
+ranking. Compare the winning identities and their order with the old query.
 
 A `nearest` scan uses only the IVF_FLAT vector index Omnigraph builds for the
 field's declared distance; an index built for another distance or written
@@ -347,9 +352,10 @@ Changing a field's distance is an in-place `schema apply` with no reload:
 reads answer exactly at once, and `omnigraph index build` (or `optimize`)
 rebuilds the index for the new distance.
 
-An indexed `nearest` scan reads a bounded number of partitions per index delta
-(`OMNIGRAPH_ANN_NPROBES`, default 20; `0` removes the cap) and widens only to
-fill the limit, so a filled limit does not make the ANN ranking exact. A scoped
+Omitting `recall` or setting it below 1 uses the session's partition cap
+per index delta (`OMNIGRAPH_ANN_NPROBES`, default 20). Lance can stop before
+a positive cap, so no particular recall percentage is guaranteed. Setting
+`ann_nprobes` to `0` searches exhaustively, as does `recall: 1`. A scoped
 `nearest` whose survivors are always fewer than `limit` pays an exact
 whole-type pass on every execution. `OMNIGRAPH_RRF_GATE_RATIO` and
 `OMNIGRAPH_RRF_GATE_MAX_IDS` tune the prefilter that a selective traversal

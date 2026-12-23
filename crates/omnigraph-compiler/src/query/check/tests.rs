@@ -2353,22 +2353,16 @@ fn t65_suggests_an_applicable_edit() {
         ),
         (
             "query q($s: String, $v: Vector(3)) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s)) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score } return { $d.title } order { $score desc } limit 3 }",
         ),
         // GQ 2's third positional argument is the fusion constant.
         (
             "query q($s: String, $v: Vector(3)) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), 60) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score } return { $d.title } order { $score desc } limit 3 }",
         ),
         (
             "query q($s: String, $v: Vector(3), $c: I64) { match { $d: Doc } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s), $c) } limit 3 }",
-            "query q($s: String, $v: Vector(3), $c: I64) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), rank_constant: $c) as $score, $d: Doc } return { $d.title } order { $score desc } limit 3 }",
-        ),
-        // The ranked binding introduced by a triple alone has the type the
-        // edge declares for that end.
-        (
-            "query q($s: String, $v: Vector(3)) { match { $p: Person, $p authored $d } return { $d.title } order { rrf(nearest($d.embedding, $v), bm25($d.body, $s)) } limit 3 }",
-            "query q($s: String, $v: Vector(3)) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $p: Person, $p authored $d } return { $d.title } order { $score desc } limit 3 }",
+            "query q($s: String, $v: Vector(3), $c: I64) { match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s), rank_constant: $c) as $score } return { $d.title } order { $score desc } limit 3 }",
         ),
     ] {
         let d = refused_with(written, "T65");
@@ -2385,6 +2379,44 @@ fn t65_suggests_an_applicable_edit() {
         );
         ok(&repaired);
         assert!(d.position.is_some(), "{written}");
+    }
+}
+
+/// A filter can take a document outside the global nearest window. Ranking
+/// the whole type first would silently lose it. A fusion exposes only its
+/// target, so a traversal that also binds an author needs a placement choice.
+#[test]
+fn t65_exposes_the_population_choice_for_filtered_fusion() {
+    use crate::query::syntax::parse::apply_edits;
+    for (pattern, intended) in [
+        (
+            "$d: Doc { year: 2020 }",
+            "let $all = { match { $d: Doc, $d.year = 2020 } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score",
+        ),
+        (
+            "$p: Person, $p authored $d",
+            "let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 3), bm25($all, $d.body, $s)) as $score, $p: Person, $p authored $d",
+        ),
+    ] {
+        let written = format!(
+            "query q($s: String, $v: Vector(3)) {{ match {{ {pattern} }} return {{ $d.title }} order {{ rrf(nearest($d.embedding, $v), bm25($d.body, $s)) }} limit 3 }}"
+        );
+        let d = refused_with(&written, "T65");
+        let suggestion = d.suggestion.expect("an edit");
+        assert_eq!(
+            suggestion.applicability,
+            crate::query::diagnostic::Applicability::NeedsReview
+        );
+        let repaired = apply_edits(&written, &suggestion.edits);
+        let intended = format!(
+            "query q($s: String, $v: Vector(3)) {{ match {{ {intended} }} return {{ $d.title }} order {{ $score desc }} limit 3 }}"
+        );
+        assert_eq!(
+            parse_source(&repaired).unwrap(),
+            parse_source(&intended).unwrap(),
+            "{repaired}"
+        );
+        ok(&repaired);
     }
 }
 

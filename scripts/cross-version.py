@@ -84,7 +84,7 @@ BULLETS = {
     "results.full-text-analysis": "Results: rows change on every full-text field where GQ 2's analysis differs from its profile (`english_v1` by default: the token filter, the stop list's stems and NFC).",
     "results.bm25-f64": "Results: `bm25` scores are `bm25_v1`'s `F64` on every field, where GQ 2 gave Lance's `F32`.",
     "results.full-text-index-required": "Results: a read that GQ 2 refused with `FullTextIndexRequired` returns rows.",
-    "results.fusion-window": "Results: fusion rows change where an arm's window differs from today's `limit`-sized one, and a fusion result loses the fan-out rows and population columns today's carries.",
+    "results.fusion-window": "Results: fusion rows can change when a filtered arm fills its window independently of the page limit, and a fusion result loses the fan-out rows and population columns today's carries.",
     "results.limit-tie-rule": "Results: a read with `limit` and no `order` returns the first rows under the tie rule rather than the first rows a scan yields.",
     "results.signed-zero": "Results: numeric predicates treat the two signs of zero as equal, including membership tests and write selections (read:10).",
     "results.integer-float-comparison": "Results: an integer property compared with a whole-number float literal compares as `F64`.",
@@ -120,7 +120,7 @@ OPEN = {
     "open:write-groups-one-snapshot": "Rewriting sequential writes can change the inputs, the steps available for comparison and the requests for each step. The selection rule alone does not sanction those differences.",
     "open:concurrent-writes-warm-a-different-branch": "After concurrent writes on several branches, the last publication leaves its branch coordinator cached. A different branch finishes last, so a later read must open the manifest that GQ 2 could probe from the cache.",
     "open:gq-2-load-warms-its-version": "GQ 2's load at the merge base checks the declared indexes of the version it wrote (#1628) by opening that version, so the case's next read finds it warm and reads the table's data file once; GQ 3's load checks through the handle it already holds and opens nothing, so the read's index-fact probes each fetch the data file, as they did against the earlier merge base.",
-    "open:fusion-arm-reads-its-population": "Each `rrf` arm is a pipeline of its own (the execution guide's Fusion), so a population both arms rank is read once per arm, with every filter and block it carries, where GQ 2's fusion read the eligible rows once for both arms; no Compatibility bullet or cost reason names the second read.",
+    "open:fusion-window-refill": "A filtered nearest window in a fusion can need more candidates even when the fused page is full. GQ 3 reruns the plan, including arms whose windows did not change. GQ 2 stopped after one pass.",
     "open:pushed-filter-late-materializes": "The respelled text tests a key equality at the top level, where it is pushed into the scan, and Lance's heuristic late materialization reads the filter column, then fetches the scan's other projected columns (`__id`) for the matching rows: on the simulation's one-fragment tables, a second request for the same small data file; GQ 2's text tested the equality inside a nested block, in memory over the one read.",
 }
 
