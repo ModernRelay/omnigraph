@@ -539,12 +539,15 @@ pub(super) async fn execute_node_scan(
                 .plan(None, |scanner| {
                     if let Some((prop, query_arr, _)) = nearest_target.as_ref() {
                         scanner
-                            .nearest(prop, query_arr, attempt_fetch, nearest_distance)
+                            .nearest(
+                                prop,
+                                query_arr,
+                                attempt_fetch,
+                                nearest_distance,
+                                probe_budget,
+                            )
                             .map_err(|error| OmniError::storage_context("nearest", error))?;
                         scanner.use_index(use_index);
-                        if let Some(maximum) = probe_budget {
-                            scanner.maximum_nprobes(maximum);
-                        }
                         crate::instrumentation::record_ann_probe_budget(probe_budget);
                         scanner.scan_stats_callback(Arc::new(move |summary| {
                             *stats_sink
@@ -652,20 +655,25 @@ pub(super) async fn execute_node_scan(
             }
             break (batches, attempt_memory);
         }
-        let Some(policy) = policy else {
+        let step = if probe_budget.is_none() && !scan_report.exact {
+            // An exhaustive request needs evidence of coverage even on a full page.
+            LadderStep::FlatRescan
+        } else if let Some(policy) = policy {
+            ladder_step(
+                policy,
+                rows,
+                *k,
+                known_matches,
+                dataset_rows,
+                unreached,
+                summary,
+                probe_budget,
+                last_rung,
+            )
+        } else {
             break (batches, attempt_memory);
         };
-        match ladder_step(
-            policy,
-            rows,
-            *k,
-            known_matches,
-            dataset_rows,
-            unreached,
-            summary,
-            probe_budget,
-            last_rung,
-        ) {
+        match step {
             LadderStep::Stop => {
                 if let Some(wider) = wider_fetch_for_a_boundary_tie(&batches, *k, fetch, type_rows)
                 {
@@ -679,7 +687,7 @@ pub(super) async fn execute_node_scan(
                     variable,
                     k = *k,
                     rows,
-                    "nearest scan holds prefilter-admitted rows at +inf distance; rescanning as the flat exact kNN"
+                    "nearest index scan could not establish coverage; rescanning as the flat exact kNN"
                 );
                 crate::instrumentation::record_ann_rescan();
                 crate::instrumentation::record_ann_flat_rescan();

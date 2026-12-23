@@ -486,6 +486,13 @@ query nearest_all($q: Vector(4)) {
     limit 10
 }
 
+query nearest_all_exhaustive($q: Vector(4)) {
+    match { let $pop = { match { $d: Doc } return { $d } }, from nearest($pop, $d.embedding, $q, k: 10, recall: 1) as $distance }
+    return { $d.slug }
+    order { $distance }
+    limit 10
+}
+
 query rrf_friends($q: Vector(4)) {
     match {
       let $friends = { match { $d: Doc, $t: Doc, $d knows $t } return { $d } },
@@ -978,7 +985,7 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
 
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let db = issue_567_partitioned_docs(uri, 4).await;
+    let db = issue_567_partitioned_docs(uri, 64).await;
     let db = with_setting(&db, "ann_nprobes", "1");
 
     let probes = QueryIoProbes::default();
@@ -1001,7 +1008,7 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
     );
     assert!(
         !result.ranking().unwrap().exhaustive,
-        "three partitions went unsearched, so a nearer row may exist"
+        "other partitions went unsearched, so a nearer row may exist"
     );
     assert_eq!(
         probes
@@ -1030,6 +1037,27 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );
+
+    // Filling the page in one partition must not stop an exhaustive search.
+    for (name, cap) in [("nearest_all_exhaustive", "1"), ("nearest_all", "0")] {
+        let session = with_setting(&db, "ann_nprobes", cap);
+        let probes = QueryIoProbes::default();
+        let exact = with_query_io_probes(probes.clone(), async {
+            query_main(
+                &session,
+                ISSUE_567_QUERIES,
+                name,
+                &vector_param("$q", &[0.0, 0.0, 0.0, 0.0]),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result_slugs(&exact), result_slugs(&result));
+        let searched = probes.ann_rung_partitions_searched.lock().unwrap();
+        assert_eq!(searched.as_slice(), &[64], "{name}");
+        assert!(exact.ranking().unwrap().exhaustive, "{name}");
+    }
 }
 
 /// A fusion's `nearest` arm is the standalone `nearest` over its population:

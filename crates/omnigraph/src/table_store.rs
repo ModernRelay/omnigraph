@@ -378,18 +378,21 @@ impl ScanTuning<'_> {
         query: &dyn Array,
         limit: usize,
         distance: VectorDistance,
+        probe_budget: Option<usize>,
     ) -> std::result::Result<&mut Self, lance::Error> {
         self.scanner.nearest(column, query, limit)?;
+        if let Some(maximum) = probe_budget {
+            self.scanner.maximum_nprobes(maximum);
+        } else {
+            // Without a maximum, Lance still stops when its adaptive initial
+            // probe fills k. Full effort visits every partition of each delta.
+            self.scanner.search_effort(1.0)?;
+        }
         self.scanner.distance_metric(metric_type(distance));
         if distance == VectorDistance::Cosine {
             self.scanner.refine(1);
         }
         Ok(self)
-    }
-
-    pub(crate) fn maximum_nprobes(&mut self, n: usize) -> &mut Self {
-        self.scanner.maximum_nprobes(n);
-        self
     }
 
     /// `false` makes `nearest` a flat exact kNN over the rows the filter admits. No

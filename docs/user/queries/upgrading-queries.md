@@ -141,19 +141,19 @@ query near($v: Vector(3)) {
 |---|---|
 | `order { nearest($d.e, $q) }  limit n` | `from nearest($pop, $d.e, $q, k: n) as $distance` and `order { $distance }`; the window `k` and the `limit` are separate values |
 | `order { bm25($d.t, $q) }`, a bare rank key sorting descending | `from bm25($pop, $d.t, $q) as $score` and `order { $score desc }` |
-| `order { rrf(nearest($d.e, $q), bm25($d.t, $s), 60) }  limit n` | `let $all = { match { $d: T } return { $d } }, from rrf(nearest($all, $d.e, $q, k: n), bm25($all, $d.t, $s)) as $score`, the rest of the pattern after it, and `order { $score desc }`; `k: 100` in each arm when the read has no `limit` |
+| `order { rrf(nearest($d.e, $q), bm25($d.t, $s), 60) }  limit n` | `let $all = { match { $d: T } return { $d } }, from rrf(nearest($all, $d.e, $q, k: n), bm25($all, $d.t, $s)) as $score`, with `order { $score desc }` for a bare binding; `k: 100` in each arm when the read has no `limit` |
 | an unaliased ranking in `return` | `$distance as $_distance` or `$score as $_score` |
 | `asc` on a rank key | refused, as before |
 | a ranking under an aggregate or `return distinct` | the ranking drawn with `from`, its `k` the old `limit`, and `limit` the cut of the groups; the refusal prints the form without an edit |
 
-The edit also inserts the binding of every name a population's triple
-introduces. For `rrf` it reads the ranked binding's type from its binding, or
-from the end of the edge whose triple alone introduces it, and takes the
-older third argument, `rrf(a, b, 60)`, as `k`. It is written only when the
-read gives it every piece: a `limit` to size a `nearest` window, the same call
-wherever the ranking appears, and no aggregate or `distinct`. The `rrf` form ranks the whole type in each arm,
-which keeps the rows the older read returned; a read written new ranks its
-population instead ([Fusion](../search/fusion.md#populations)).
+The third argument in `rrf(a, b, 40)` becomes `rank_constant: 40`.
+The page limit supplies the vector window `k`.
+
+**Review filtered fusion queries.** For one ranked binding, `T65` keeps
+its tests inside the population. For traversals or additional bindings it
+ranks the whole type and keeps the pattern after fusion. Both suggestions
+carry `needs_review`. Check [which documents should compete](../search/fusion.md#populations)
+and compare the winners with GQ 2.
 
 ## Moved error codes
 

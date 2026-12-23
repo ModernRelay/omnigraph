@@ -76,7 +76,9 @@ Review the suggestion and edit the file in your editor. For example, the
 suggestion for `and($a or $b, $c)` is `(($a or $b) and ($c))`, so both
 alternatives still require `$c`. A `needs_review` suggestion can change
 meaning. Replacing an out-of-range literal with the nearest value can
-select a row, and dropping an `offset` can select many more.
+select a row, and dropping an `offset` can select many more. For filtered
+`rrf` queries, check whether each filter should restrict the population
+before ranking or remove targets after fusion.
 
 Run lint again after each edit. Positions refer to the version you checked,
 and fixing syntax can reveal type errors. Before running a changed write,

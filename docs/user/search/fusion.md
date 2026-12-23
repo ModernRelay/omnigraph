@@ -70,6 +70,12 @@ $t: Tag,
 $d tagged $t,
 ```
 
+When migrating a filtered query, decide which documents can compete. The
+nearest two documents in one project may both lie outside the nearest two
+across all projects. Put the project filter inside the population to find
+the nearest two in that project. Filtering after fusion can remove a winner
+but cannot recover either document if neither arm selected it.
+
 ## Refusals and limits
 
 Two arms that rank the same population, property and query are refused
