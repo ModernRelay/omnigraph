@@ -412,15 +412,22 @@ cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_ro
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/concurrent_read_beside_publish.gqt --measure   # a `--- concurrent scripted` block: sessions overlap under its `order:` line, one cost row per session
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure --baseline /tmp/gqt-cost.tsv --write-baseline   # record a cost baseline anywhere on disk; --baseline alone prints the delta
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store /path/to/fixtures cases/dst_restart_preserves_rows.gqt --target omnigraph-engine   # the fixture graph is built once and found by later runs
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --check cases/   # every format error of every case, each with its code and fix; runs nothing
 ```
 
 Schema and seed are optional together; a file without them needs `--store`
 and belongs outside the automatically discovered corpus. Dataset-only files
-with schema and seed may have zero steps. `--store` opens the supplied root,
-skips fixture preparation, and runs ordinary steps, including writes and
-restart, on that root. Its backend must match the declared direct-engine
-environment; DST and server targets are refused. External-store reports
+with schema and seed may have zero steps. For a file without them, `--store`
+opens the supplied root, skips fixture preparation, and runs ordinary steps,
+including writes and restart, on that root. Its backend must match the declared
+direct-engine environment; DST reads a `file://` root through and writes nothing
+to it, and server targets are refused. For a file with schema and seed, `--store`
+names a fixture store, which keeps the declared graph as a frozen base; the
+`a_fixture_store_…`, `…_base…` and `fixture_store_…` tests of
+`crates/omnigraph-gqt/tests/runner_dispatch.rs` own its options, keys, clones,
+lease and refusals, and `fixture_store_runs_against_a_bucket` needs
+`OMNIGRAPH_S3_TEST_BUCKET`. External-store reports
 cannot replay because the data is not frozen. `--measure` requires at least
 one selected DST environment; direct-only selections fail before execution.
 

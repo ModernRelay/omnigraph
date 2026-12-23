@@ -1217,19 +1217,26 @@ jobs:
               || { echo "::error::required RustFS failpoint cell did not pass: $test_name"; exit 1; }
           done
 
-      - name: Run RustFS GQT clone cases
+      - name: Run RustFS GQT clone and fixture store cases
         if: matrix.shard == 'gqt'
         run: |
           set -euo pipefail
           test_log="$RUNNER_TEMP/rustfs-gqt.log"
           cargo test --locked -p omnigraph-gqt --test runner_dispatch \
             clone_cases_run_against_a_bucket -- --exact --nocapture 2>&1 | tee "$test_log"
+          cargo test --locked -p omnigraph-gqt --test runner_dispatch \
+            fixture_store_runs_against_a_bucket -- --exact --nocapture 2>&1 | tee -a "$test_log"
           if grep -Eiq 'skipping s3[ _]' "$test_log"; then
-            echo "::error::the configured RustFS GQT test emitted its unconfigured skip"
+            echo "::error::a configured RustFS GQT test emitted its unconfigured skip"
             exit 1
           fi
-          grep -Fq 'test clone_cases_run_against_a_bucket ... ok' "$test_log" \
-            || { echo "::error::required RustFS GQT cell clone_cases_run_against_a_bucket did not pass"; exit 1; }
+          for test_name in \
+            clone_cases_run_against_a_bucket \
+            fixture_store_runs_against_a_bucket
+          do
+            grep -Fq "test ${test_name} ... ok" "$test_log" \
+              || { echo "::error::required RustFS GQT cell did not pass: $test_name"; exit 1; }
+          done
 
       - name: Dump RustFS diagnostics on failure
         if: failure()
