@@ -682,7 +682,7 @@ const INTENDED: &[(&str, &str)] = &[
     (
         "rank_key_asc_direction_refused.gqt step 8",
         r#"query rrf_asc($v: Vector(2), $w: Vector(2)) {
-    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2)) as $score,  $d: Doc }
+    match { let $all = { match { $d: Doc } return { $d } }, from rrf(nearest($all, $d.embedding, $v, k: 2), nearest($all, $d.embedding, $w, k: 2)) as $score }
     return { $d.slug }
     order { $score desc }
     limit 2
