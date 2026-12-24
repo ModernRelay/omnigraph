@@ -10,7 +10,7 @@ use crate::read_shape::ReadShape;
 use arrow_schema::SchemaRef;
 use omnigraph_compiler::ir::IRExpr;
 use omnigraph_compiler::query::file::LoadStmtMode;
-use omnigraph_compiler::settings::{SettingId, Traversal};
+use omnigraph_compiler::settings::{DecisionPin, SettingId, Traversal};
 use omnigraph_compiler::types::Direction;
 use serde_json::{Value, json};
 
@@ -21,6 +21,7 @@ use crate::operation::{Operation, TableSource};
 use crate::optimizer::{
     Bounds, Optimized, physical_plan, physical_plan_with, resolve, rewrite, rewrite_with,
 };
+use crate::passes::PassId;
 use crate::physical::{
     Assumptions, DatasetPin, GatePolicy, NodeId, PhysicalNode, PhysicalPlan, StatisticSource,
 };
@@ -219,6 +220,18 @@ impl PlanSource for Recorded<'_> {
             .settings
             .insert("traversal".to_string(), traversal.as_str().to_string());
         traversal
+    }
+
+    /// Recorded when the session pins this decision, so the plan lists every
+    /// pin it took as `pin.<pass>.<bindings>`.
+    fn pinned_choice(&self, pass: PassId, bindings: &[&str], choices: &[&str]) -> Option<usize> {
+        let taken = self.source.pinned_choice(pass, bindings, choices)?;
+        let choice = choices.get(taken)?;
+        self.read.borrow_mut().settings.insert(
+            DecisionPin::setting_key(pass.name(), bindings),
+            choice.to_string(),
+        );
+        Some(taken)
     }
 
     fn traversal_work_limit(&self) -> Option<u64> {

@@ -62,6 +62,9 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Declared switches: the report names the side a run took | `cases/planner/switch_ran_on_the_report.gqt` (the `ran` line of `--- expect plan`); in-source `engine/report/tests.rs` owns the switch's row and a scan whose plan declares no fallback |
 | Cost decisions: the explain document records each | `cases/planner/cost_decisions_in_the_explain_document.gqt` (the `decision` lines of `--- expect plan`): each recording pass on both of its choices; the runner's `validate_decisions` holds every inspected query's records to the document's own physical plan; `integration/execution.rs::explain_records_frontier_estimates_and_honors_the_traversal_pin` owns the row form's `decisions` row and a pinned mode's absence |
 | Cost decisions: the profile makes each again from the rows the run counted | `cases/planner/cost_decisions_made_again_from_counted_rows.gqt` (the `from` of the `decision` lines of `--- expect plan`): one decision per recording pass, three of them turned by the counted rows; `cases/planner/cost_decisions_made_again_under_dst_replay.gqt` owns the same clause under a DST seed, a run and its replay agreeing; `scrubbed_replay.rs::profile_rows_carry_the_report_in_the_explain_row_schema` owns the rows' place and keys in the profile |
+| Cost decisions: a harness pins one | `cases/planner/cost_decisions_pinned_from_a_case.gqt` (the `--- pin` section): each recording pass pinned to the choice its rule does not make on the fixture, the rows unchanged, one loop over both access paths, and one step without pins after a pinned one, decided by the rules; `crates/omnigraph-planner/tests/query_plan/cost.rs` owns the planner's side, each of the four sites taking its pin and pushing no record, and the `pin.` entries of the assumptions: `::a_pinned_decision_replaces_its_rule_and_the_plan_lists_it` for `expand_mode` and `access_path`, which do not fire under a pin, `::a_pinned_anti_join_strategy_replaces_its_rule_both_ways` for `anti_join_strategy`, which does not either, and `::a_pinned_late_materialization_fires_only_when_its_rewrite_runs` for `late_materialization`, the one pass a pin lists as fired, when its rewrite ran; `omnigraph-gqt-core` `tests.rs::pin_section_refusals_name_the_rule` owns the section's refusals, `::an_untaken_pin_and_a_loop_value_that_is_no_choice_fail_their_step` the untaken pin, `::an_expand_mode_pin_prepares_the_indexes_without_a_traversal_header` the index preparation, `::a_pinned_steps_document_lists_its_pins` the `pins` of the step document, `::a_pinned_step_is_refused_by_the_served_and_process_routes` the two route refusals, `plan.rs::an_untaken_pin_is_named_beside_the_decisions_the_plan_records` the untaken pin's message, and `plan.rs::decisions_are_checked_against_the_physical_plan` that a pinned decision has no record |
+| Row estimates: every physical node carries the planner's estimate record and each decision its margin | `cases/planner/row_estimates_in_the_explain_document.gqt` (the `rows <n> <kind>` lines of `--- expect plan`): a scan's exact count, a range filter's bound, a key equality's and a key list's bounds, an expand's fanout estimate; `crates/omnigraph-planner/tests/query_plan/edge_selections.rs::estimate_records_carry_the_rule_its_inputs_and_the_kind` and `::estimator_keeps_a_record_per_node_and_outer_row_count` own the record's serde form and the `(LogicalId, outer_rows)` memo; `omnigraph-gqt-core` `plan.rs::estimate_claims_read_the_properties_of_the_physical_plan` owns the claim's refusals |
+| Row estimates: an expand's rows under repeated sources and an undirected hop | `cases/planner/expand_rows_count_repeated_sources_and_both_ends.gqt` (the `rows <n> estimate` lines of its expands, beside the count each query returns): an input that holds one source many times, an undirected hop and its directed twin, an undirected hop range, the rows per source rounded up; `cases/planner/undirected_hop_rows_choose_the_destination_access_path.gqt` owns a choice that reads the number (the destination's `access_path`, made again from the counted rows); `crates/omnigraph-planner/tests/query_plan/edge_selections.rs::issue_659_large_finite_bounds_stop_estimation_at_a_fixed_point` owns the fixed point under large hop bounds |
 | Search and physical indexes | `search.rs`, `integration/scalar_indexes.rs`, `lance_surface_guards.rs`, `cases/rrf_*.gqt` (fusion rows against the reference interpreter, every population shape included), in-source `engine/operators/fuse.rs` tests (ranks counted once per target per arm), `integration/repro_issue_563.rs` (`#[ignore]`d overflow-scale symptom tier) |
 | Writes, validation, schema, and policy | `writes.rs`, `integration/validators.rs`, `schema_apply.rs`, `policy_engine_chassis.rs` |
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
@@ -460,15 +463,22 @@ cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_ro
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/concurrent_read_beside_publish.gqt --measure   # a `--- concurrent scripted` block: sessions overlap under its `order:` line, one cost row per session
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure --baseline /tmp/gqt-cost.tsv --write-baseline   # record a cost baseline anywhere on disk; --baseline alone prints the delta
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store /path/to/fixtures cases/dst_restart_preserves_rows.gqt --target omnigraph-engine   # the fixture graph is built once and found by later runs
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --check cases/   # every format error of every case, each with its code and fix; runs nothing
 ```
 
 Schema and seed are optional together; a file without them needs `--store`
 and belongs outside the automatically discovered corpus. Dataset-only files
-with schema and seed may have zero steps. `--store` opens the supplied root,
-skips fixture preparation, and runs ordinary steps, including writes and
-restart, on that root. Its backend must match the declared direct-engine
-environment; DST and server targets are refused. External-store reports
+with schema and seed may have zero steps. For a file without them, `--store`
+opens the supplied root, skips fixture preparation, and runs ordinary steps,
+including writes and restart, on that root. Its backend must match the declared
+direct-engine environment; DST reads a `file://` root through and writes nothing
+to it, and server targets are refused. For a file with schema and seed, `--store`
+names a fixture store, which keeps the declared graph as a frozen base; the
+`a_fixture_store_…`, `…_base…` and `fixture_store_…` tests of
+`crates/omnigraph-gqt/tests/runner_dispatch.rs` own its options, keys, clones,
+lease and refusals, and `fixture_store_runs_against_a_bucket` needs
+`OMNIGRAPH_S3_TEST_BUCKET`. External-store reports
 cannot replay because the data is not frozen. `--measure` requires at least
 one selected DST environment; direct-only selections fail before execution.
 

@@ -39,7 +39,10 @@
 //! counted for the node the decision's row estimate stands for, and what the
 //! pass's rule chooses from them.
 
+use std::collections::BTreeMap;
+
 use omnigraph_compiler::catalog::Catalog;
+use omnigraph_compiler::settings::DecisionPin;
 use omnigraph_planner::ValidationScope;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -59,9 +62,17 @@ const ANTI_JOIN_STRATEGIES: [&str; 2] = ["correlated", "key_set"];
 /// the inner tree's keys fetched by id.
 const ANTI_JOIN_SIDES: [&str; 2] = ["sequential", "id_lookup"];
 
+/// A pass, the keys of its record that hold the decision's bindings, and the
+/// choices of its rule.
+type DecisionRow = (
+    &'static str,
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
 /// The passes whose cost rule records its decision: the record's keys that
 /// hold the bindings a `decision` line names, and the rule's choices.
-const DECISIONS: [(&str, &[&str], &[&str]); 4] = [
+const DECISIONS: [DecisionRow; 4] = [
     ("access_path", &["binding"], &JOIN_SIDES),
     ("expand_mode", &["src", "dst"], &EXPAND_MODES),
     ("anti_join_strategy", &["outer_var"], &ANTI_JOIN_STRATEGIES),
@@ -305,6 +316,159 @@ pub(crate) enum PlanLine {
 #[derive(Debug, Default)]
 pub(crate) struct PlanExpect {
     pub lines: Vec<PlanLine>,
+}
+
+const PIN_FORM: &str = "`<pass> $var[ $var]: <choice>`";
+
+/// The [`DECISIONS`] row and the bindings a selector `<pass> $var[ $var]`
+/// names, one binding per key of the row; else what the selector must name.
+fn decision_selector(selector: &str) -> Result<(DecisionRow, Vec<&str>), &'static str> {
+    let mut words = selector.split_whitespace();
+    let pass = words.next().unwrap_or_default();
+    let Some(row) = DECISIONS.iter().find(|(name, ..)| *name == pass) else {
+        return Err(
+            "names a pass whose cost rule records its decision: `access_path`, `expand_mode`, `anti_join_strategy` or `late_materialization`",
+        );
+    };
+    let bindings = words
+        .map(|word| word.strip_prefix('$').filter(|name| identifier(name)))
+        .collect::<Option<Vec<_>>>()
+        .filter(|bindings| bindings.len() == row.1.len())
+        .ok_or(
+            "names the decision's bindings with `$`: one, or the source and destination of an `expand_mode`",
+        )?;
+    Ok((*row, bindings))
+}
+
+/// The pass of a decision's record or fact and its bindings, read by the
+/// pass's keys; `None` for a pass that records no decision.
+fn decided_at(record: &Value) -> Option<(&str, Vec<&str>)> {
+    let pass = record["pass"].as_str()?;
+    let (_, keys, _) = DECISIONS.iter().find(|(name, ..)| *name == pass)?;
+    let bindings = keys
+        .iter()
+        .map(|key| record[*key].as_str())
+        .collect::<Option<Vec<_>>>()?;
+    Some((pass, bindings))
+}
+
+/// The pins of a `--- pin` body: per line a cost decision's pass, its
+/// bindings and the choice it is fixed to. A line's whole choice may be
+/// the enclosing loop's `${var}`, checked against the pass per iteration.
+pub(crate) fn parse_pin_body(
+    body: &[(usize, &str)],
+    loop_var: Option<&str>,
+) -> Result<Vec<DecisionPin>, String> {
+    let mut pins: Vec<DecisionPin> = Vec::new();
+    for (index, raw) in body {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let refused = |what: &str| {
+            format!(
+                "line {}: `--- pin` {what}: `{line}` ({PIN_FORM})",
+                index + 1
+            )
+        };
+        let (selector, choice) = line
+            .split_once(':')
+            .ok_or_else(|| refused("takes one decision and its choice per line"))?;
+        let ((pass, _, choices), bindings) = decision_selector(selector).map_err(refused)?;
+        let choice = choice.trim();
+        let looped = loop_var.is_some_and(|var| choice == format!("${{{var}}}"));
+        if !looped && !choices.contains(&choice) {
+            return Err(refused(&format!("names a choice of `{pass}`: {choices:?}")));
+        }
+        if pins
+            .iter()
+            .any(|pin| pin.pass == pass && pin.bindings == bindings)
+        {
+            return Err(refused("pins one decision twice"));
+        }
+        pins.push(DecisionPin {
+            pass: pass.to_string(),
+            bindings: bindings.into_iter().map(str::to_string).collect(),
+            choice: choice.to_string(),
+        });
+    }
+    if pins.is_empty() {
+        return Err(format!("`--- pin` holds no pin ({PIN_FORM})"));
+    }
+    Ok(pins)
+}
+
+/// `pins` for one run: each choice spelled out, a loop value in place of its
+/// `${var}`. Refuses a value that is no choice of its line's pass.
+pub(crate) fn resolved_pins(
+    pins: &[DecisionPin],
+    resolve: impl Fn(&str) -> String,
+) -> Result<Vec<DecisionPin>, String> {
+    pins.iter()
+        .map(|pin| {
+            let choice = resolve(&pin.choice);
+            let known = DECISIONS
+                .iter()
+                .any(|(pass, _, choices)| *pass == pin.pass && choices.contains(&choice.as_str()));
+            if !known {
+                return Err(format!(
+                    "`--- pin`: `{choice}` is no choice of `{}`",
+                    pin.pass
+                ));
+            }
+            Ok(DecisionPin {
+                choice,
+                ..pin.clone()
+            })
+        })
+        .collect()
+}
+
+fn pin_line(pass: &str, bindings: &[&str], choice: &str) -> String {
+    let bindings: String = bindings
+        .iter()
+        .map(|binding| format!(" ${binding}"))
+        .collect();
+    format!("`{pass}{bindings}: {choice}`")
+}
+
+/// The pins the plan did not take, if any: those `taken`, the plan's
+/// `assumptions.settings`, does not list, with the decisions `explain` records.
+pub(crate) fn untaken_pins(
+    pins: &[DecisionPin],
+    taken: &BTreeMap<String, String>,
+    explain: &Value,
+) -> Option<String> {
+    let untaken: Vec<String> = pins
+        .iter()
+        .filter_map(|pin| {
+            let bindings: Vec<&str> = pin.bindings.iter().map(String::as_str).collect();
+            let key = DecisionPin::setting_key(&pin.pass, &bindings);
+            (taken.get(&key) != Some(&pin.choice))
+                .then(|| pin_line(&pin.pass, &bindings, &pin.choice))
+        })
+        .collect();
+    if untaken.is_empty() {
+        return None;
+    }
+    let recorded: Vec<String> = explain["decisions"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(|record| {
+            let (pass, bindings) = decided_at(record)?;
+            Some(pin_line(pass, &bindings, record["chosen"].as_str()?))
+        })
+        .collect();
+    Some(format!(
+        "pinned {}, but the plan did not take it; a pin names a decision site of this plan, and the plan records {}",
+        untaken.join(", "),
+        if recorded.is_empty() {
+            "none".to_string()
+        } else {
+            recorded.join(", ")
+        }
+    ))
 }
 
 pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, String> {
@@ -564,20 +728,8 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
         }
         if let Some(rest) = line.strip_prefix("decision ") {
             let (selector, claim) = rest.split_once(':').ok_or_else(|| refused(DECISION_FORM))?;
-            let mut words = selector.split_whitespace();
-            let pass = words.next().unwrap_or_default();
-            let Some((_, keys, choices)) = DECISIONS.iter().find(|(name, ..)| *name == pass) else {
-                return Err(refused(
-                    "names a pass whose cost rule records its decision: `access_path`, `expand_mode`, `anti_join_strategy` or `late_materialization`",
-                ));
-            };
-            let keyed: Vec<(String, String)> = words
-                .map(|word| word.strip_prefix('$').filter(|name| identifier(name)))
-                .collect::<Option<Vec<_>>>()
-                .filter(|bindings| bindings.len() == keys.len())
-                .ok_or_else(|| {
-                    refused("names the decision's bindings with `$`: one, or the source and destination of an `expand_mode`")
-                })?
+            let ((pass, keys, choices), bindings) = decision_selector(selector).map_err(refused)?;
+            let keyed: Vec<(String, String)> = bindings
                 .into_iter()
                 .zip(keys.iter())
                 .map(|(binding, key)| (key.to_string(), binding.to_string()))
@@ -1926,10 +2078,14 @@ fn decision_nodes(node: &Value, nodes: &mut Vec<DecisionNode>, scans: &mut Vec<(
     }
 }
 
-/// The document's `decisions` against its own physical plan: what only a
-/// decision builds has a record (one stands for both arms of an `rrf`, the
-/// second a copy), a record its node, and a `rows_of` its report row.
-pub(crate) fn validate_decisions(explain: &Value, report: &Report) -> Result<(), String> {
+/// The document's `decisions` against its own physical plan: what only a decision
+/// builds has a record (one for both arms of an `rrf`), and what `pinned`, the plan's
+/// settings, fixes has none; a record has its node, a `rows_of` its report row.
+pub(crate) fn validate_decisions(
+    explain: &Value,
+    report: &Report,
+    pinned: &BTreeMap<String, String>,
+) -> Result<(), String> {
     let records: Vec<&Value> = explain["decisions"]
         .as_array()
         .into_iter()
@@ -1945,10 +2101,23 @@ pub(crate) fn validate_decisions(explain: &Value, report: &Report) -> Result<(),
                 .all(|(key, value)| record.get(key) == Some(value))
         })
     };
+    let pinned_choice = |fact: &Value| {
+        let (pass, bindings) = decided_at(fact)?;
+        pinned.get(&DecisionPin::setting_key(pass, &bindings))
+    };
+    if let Some(record) = records
+        .iter()
+        .find(|record| pinned_choice(record).is_some())
+    {
+        return Err(format!(
+            "explain decisions: {record} records a decision the plan's settings pin"
+        ));
+    }
     for (fact, _, decided) in &nodes {
         let shown = nodes.iter().filter(|(other, ..)| other == fact).count();
         let recorded = records.iter().filter(|record| holds(fact, record)).count();
-        if recorded > shown || (*decided && recorded == 0) {
+        let fixed = pinned_choice(fact).is_some_and(|choice| fact["chosen"] == choice.as_str());
+        if recorded > shown || (*decided && recorded == 0 && !fixed) {
             return Err(format!(
                 "explain decisions: {shown} plan node(s) show {fact}, {recorded} record(s) hold it"
             ));
@@ -3887,7 +4056,11 @@ mod tests {
             .map(|id| json!({"id": id, "attempts": []}))
             .collect();
         let report: Report = serde_json::from_value(json!({"rows": rows})).unwrap();
-        assert_eq!(validate_decisions(&explain(&decisions), &report), Ok(()));
+        let unpinned = BTreeMap::new();
+        assert_eq!(
+            validate_decisions(&explain(&decisions), &report, &unpinned),
+            Ok(())
+        );
         for (record, key, value, message) in [
             (0, "chosen", json!("indexed_scan"), "1 plan node(s) show"),
             (0, "frontier_rows", json!(4), "1 plan node(s) show"),
@@ -3898,34 +4071,67 @@ mod tests {
         ] {
             let mut broken = decisions.clone();
             broken[record][key] = value;
-            let mismatch = validate_decisions(&explain(&broken), &report).unwrap_err();
+            let mismatch = validate_decisions(&explain(&broken), &report, &unpinned).unwrap_err();
             assert!(mismatch.contains(message), "{key}: {mismatch}");
         }
         let mut missing = decisions.clone();
         missing.as_array_mut().unwrap().remove(1);
         assert!(
-            validate_decisions(&explain(&missing), &report)
+            validate_decisions(&explain(&missing), &report, &unpinned)
                 .unwrap_err()
                 .contains("0 record(s) hold it")
+        );
+        let pinned = BTreeMap::from([("pin.access_path.d".to_string(), "hash_join".to_string())]);
+        assert_eq!(
+            validate_decisions(&explain(&missing), &report, &pinned),
+            Ok(())
+        );
+        assert!(
+            validate_decisions(&explain(&decisions), &report, &pinned)
+                .unwrap_err()
+                .contains("settings pin")
+        );
+        let other = BTreeMap::from([("pin.access_path.d".to_string(), "id_lookup".to_string())]);
+        assert!(
+            validate_decisions(&explain(&missing), &report, &other)
+                .unwrap_err()
+                .contains("0 record(s) hold it")
+        );
+        let mut early = decisions.clone();
+        early.as_array_mut().unwrap().push(json!(
+            {"pass": "late_materialization", "rows_of": 0, "binding": "s", "chosen": "early"}
+        ));
+        assert_eq!(
+            validate_decisions(&explain(&early), &report, &unpinned),
+            Ok(())
+        );
+        let scan = BTreeMap::from([(
+            "pin.late_materialization.s".to_string(),
+            "early".to_string(),
+        )]);
+        assert!(
+            validate_decisions(&explain(&early), &report, &scan)
+                .unwrap_err()
+                .contains("settings pin")
         );
         let mut stray = decisions.clone();
         stray.as_array_mut().unwrap().push(json!(
             {"pass": "anti_join_strategy", "outer_var": "s", "chosen": "key_set"}
         ));
         assert!(
-            validate_decisions(&explain(&stray), &report)
+            validate_decisions(&explain(&stray), &report, &unpinned)
                 .unwrap_err()
                 .contains("no plan node shows")
         );
         let unread: Report = serde_json::from_value(json!({"rows": rows[2..]})).unwrap();
         assert!(
-            validate_decisions(&explain(&decisions), &unread)
+            validate_decisions(&explain(&decisions), &unread, &unpinned)
                 .unwrap_err()
                 .contains("has no row in the execution report")
         );
         let undecided = json!({"physical_plan": {"node": "Scan", "id": 1, "binding": "d",
             "id_restriction": "input", "inputs": [{"node": "Scan", "id": 0, "binding": "s"}]}});
-        assert_eq!(validate_decisions(&undecided, &report), Ok(()));
+        assert_eq!(validate_decisions(&undecided, &report, &unpinned), Ok(()));
         let arm = |probe: u64| {
             json!({"node": "HashJoin", "id": probe + 2, "binding": "d", "inputs": [
                 {"node": "Scan", "id": probe, "binding": "s"},
@@ -3940,16 +4146,50 @@ mod tests {
             json!({"physical_plan": {"node": "RankFuse", "id": 8, "inputs": [arm(1), arm(5)]},
                 "decisions": decisions})
         };
-        assert_eq!(validate_decisions(&fused(&[1]), &report), Ok(()));
+        assert_eq!(validate_decisions(&fused(&[1]), &report, &unpinned), Ok(()));
         let broken: [(&[u64], &str); 3] = [
             (&[9], "no plan node shows"),
             (&[1, 1, 1], "2 plan node(s) show"),
             (&[], "0 record(s) hold it"),
         ];
         for (rows_of, message) in broken {
-            let mismatch = validate_decisions(&fused(rows_of), &report).unwrap_err();
+            let mismatch = validate_decisions(&fused(rows_of), &report, &unpinned).unwrap_err();
             assert!(mismatch.contains(message), "{rows_of:?}: {mismatch}");
         }
+    }
+
+    /// An untaken pin is named with the decisions the plan records; a pin the
+    /// plan's settings list is taken.
+    #[test]
+    fn an_untaken_pin_is_named_beside_the_decisions_the_plan_records() {
+        let pins = parse_pin_body(
+            &[
+                (0, "access_path $d: hash_join"),
+                (1, "expand_mode $s $d: csr"),
+            ],
+            None,
+        )
+        .unwrap();
+        let explain = json!({"decisions": [
+            {"pass": "access_path", "rows_of": 1, "binding": "e", "chosen": "id_lookup"}
+        ]});
+        let expand = ("pin.expand_mode.s.d".to_string(), "csr".to_string());
+        let access = ("pin.access_path.d".to_string(), "hash_join".to_string());
+        let untaken = untaken_pins(&pins, &BTreeMap::from([expand.clone()]), &explain).unwrap();
+        assert_eq!(
+            untaken,
+            "pinned `access_path $d: hash_join`, but the plan did not take it; a pin names a decision site of this plan, and the plan records `access_path $e: id_lookup`"
+        );
+        let other = ("pin.access_path.d".to_string(), "id_lookup".to_string());
+        assert!(untaken_pins(&pins, &BTreeMap::from([expand.clone(), other]), &explain).is_some());
+        assert_eq!(
+            untaken_pins(&pins, &BTreeMap::from([expand, access]), &explain),
+            None
+        );
+        let looped = parse_pin_body(&[(0, "access_path $d: ${path}")], Some("path")).unwrap();
+        let resolved = resolved_pins(&looped, |choice| choice.replace("${path}", "id_lookup"));
+        assert_eq!(resolved.unwrap()[0].choice, "id_lookup");
+        assert!(resolved_pins(&looped, str::to_string).is_err());
     }
 
     /// A `decision` line's failing directions are a step's failure, which no

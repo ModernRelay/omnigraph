@@ -1,6 +1,6 @@
 gqt format 2
 header keys: issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, layout, catalog
-sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, expect, bind, restart, apply, optimize, loop, foreach, endloop, seam, reference
+sections: runner, bench, schema, seed, branches, csv, load, query, mutate, concurrent, params, pin, expect, bind, restart, apply, optimize, loop, foreach, endloop, seam, reference
 expect modes: ok, unordered, ordered, error:, affected:, outcome:, shape, plan, requests
 corpus timeout_ms: at most 10000
 rules:
@@ -48,8 +48,9 @@ needs:
   --- expect plan: plan
   --- apply schema: schema apply
   --- expect requests: request ledger
-  search, fuzzy, nearest, rrf: indices
+  index preparation: indices
   --- csv: csv fixtures
+  --- pin: engine knobs
   the # traversal:, # csv_slice_bytes:, # overwrite_chunk_rows: and # writer: pins: engine knobs
   load csv from a path without a URI: local files
   --measure, --trace: request ledger

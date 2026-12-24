@@ -87,6 +87,16 @@ pub enum AccessPath {
     HashJoin,
 }
 
+impl AccessPath {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::IdLookup => "id_lookup",
+            Self::HashJoin => "hash_join",
+        }
+    }
+}
+
 /// Reading the destination table once beats per-id lookups once the
 /// frontier is at least this fraction (one over the ratio) of the table. A
 /// lookup costs about a hundred build rows measured; the ratio stays well
@@ -152,6 +162,16 @@ pub const HYDRATE_ROW_RATIO: u64 = 4;
 pub enum Materialization {
     Early,
     Late,
+}
+
+impl Materialization {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Early => "early",
+            Self::Late => "late",
+        }
+    }
 }
 
 /// `Late` above a root limit of `limit` rows, unless the binding's scan
@@ -275,6 +295,16 @@ pub enum AntiJoinStrategy {
     /// rows, and ends on the correlation binding; the outer rows are kept by
     /// the aggregate of their key's matches. Work scales with the block alone.
     KeySet,
+}
+
+impl AntiJoinStrategy {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Correlated => "correlated",
+            Self::KeySet => "key_set",
+        }
+    }
 }
 
 /// The strategy of a correlated block from the summed row estimates of its two
@@ -472,13 +502,19 @@ pub fn executed_hops(min_hops: u32, max_hops: Option<u32>) -> u32 {
     max_hops.unwrap_or(min_hops.max(1))
 }
 
+/// The endpoints of an edge a hop is keyed on: one for a directed traversal,
+/// both for an undirected one, which reaches every edge from each of its ends.
+fn keyed_endpoints(direction: Direction) -> u64 {
+    match direction {
+        Direction::Out | Direction::In => 1,
+        Direction::Both => 2,
+    }
+}
+
 /// Per-hop probe multiplier for the indexed path: one scan for a directed
 /// traversal and two for an undirected one.
 pub fn direction_probe_factor(direction: Direction) -> f64 {
-    match direction {
-        Direction::Out | Direction::In => 1.0,
-        Direction::Both => 2.0,
-    }
+    keyed_endpoints(direction) as f64
 }
 
 /// One equality on a property whose distinct count the source does not hold
@@ -635,15 +671,17 @@ fn bounded_property<'a>(
 
 /// The cardinality estimate of one logical node from the node types' row
 /// counts and the edge statistics the source holds: an `Expand` multiplies
-/// its input by the edge type's average fanout per hop and saturates at the
-/// larger of the edge count and the destination type's row count (distinct
-/// inputs emit at most one row per edge; a many-to-one hop keeps its input's
-/// rows, which are not distinct destinations), so a hub can exceed it, and at
-/// its input's rows times the destination count (one input reaches at most
-/// every destination, however many hops it takes); a
-/// dependent scan keeps its input's rows scaled by its own bound
-/// (`dependent_scan_rows`). `None` where the source holds no statistic for a
-/// node the estimate depends on.
+/// its input by the edge type's average fanout per hop, an undirected hop
+/// counting every edge at both of its ends, and saturates at the larger of
+/// the destination type's row count and the edges its sources hold (distinct
+/// inputs emit at most one row per edge, and an input of more rows than the
+/// source type repeats its sources, each repeat emitting those edges again;
+/// a many-to-one hop keeps its input's rows, which are not distinct
+/// destinations), so a hub can exceed it, and at its input's rows times the
+/// destination count (one input reaches at most every destination, however
+/// many hops it takes); a dependent scan keeps its input's rows scaled by its
+/// own bound (`dependent_scan_rows`). `None` where the source holds no
+/// statistic for a node the estimate depends on.
 pub fn estimate_rows(plan: &LogicalPlan, node: LogicalId, source: &dyn PlanSource) -> Option<u64> {
     Estimator::new(plan, source).rows(node)
 }
@@ -673,7 +711,9 @@ pub struct SelectivityFactor {
 
 /// The rule that made a row estimate and the numbers it read: one variant per
 /// arm of the estimator, its fields the arm's own inputs, so a reader redoes
-/// the number from the record alone. Printed as `rule` and `inputs`.
+/// the number from the record alone (an `Expand`'s `fanout` and `ceiling` also
+/// read the hop's direction, which is on the node). Printed as `rule` and
+/// `inputs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rule", content = "inputs", rename_all = "snake_case")]
 pub enum EstimateRule {
@@ -694,8 +734,9 @@ pub enum EstimateRule {
         bound: u64,
         table_rows: u64,
     },
-    /// An `Expand`: the input times the edge type's average fanout per hop,
-    /// each hop saturating at the ceiling.
+    /// An `Expand`: the input times `fanout` per hop, the edges a source holds
+    /// (both ends of each on an undirected hop), each hop saturating at the
+    /// ceiling.
     Fanout {
         input_rows: u64,
         edge_count: u64,
@@ -987,14 +1028,16 @@ impl<'a> Estimator<'a> {
                 let (input_rows, _) = input_of(self, *input)?;
                 let member = edges.named()?;
                 let stats = source.expand_statistics(&member.edge_type, member.direction)?;
-                let fanout = stats
+                let sources = stats.src_node_count.max(1);
+                let edge_ends = stats
                     .edge_count
-                    .div_ceil(stats.src_node_count.max(1))
-                    .max(1);
+                    .saturating_mul(keyed_endpoints(member.direction));
+                let fanout = edge_ends.div_ceil(sources).max(1);
                 let hops = executed_hops(*min_hops, *max_hops);
+                let rows_per_source = input_rows.div_ceil(sources).max(1);
                 let ceiling = stats
                     .dst_node_count
-                    .max(stats.edge_count)
+                    .max(edge_ends.saturating_mul(rows_per_source))
                     .min(input_rows.saturating_mul(stats.dst_node_count));
                 let mut rows = input_rows;
                 for _ in 0..hops.max(1) {
@@ -1684,9 +1727,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_mode_word_is_its_serde_spelling() {
+    fn choice_words_are_their_serde_spellings() {
         for mode in [ExpandMode::IndexedScan, ExpandMode::Csr] {
             assert_eq!(serde_json::json!(mode), mode.word());
+        }
+        for access in [AccessPath::IdLookup, AccessPath::HashJoin] {
+            assert_eq!(serde_json::json!(access), access.word());
+        }
+        for materialization in [Materialization::Early, Materialization::Late] {
+            assert_eq!(serde_json::json!(materialization), materialization.word());
+        }
+        for strategy in [AntiJoinStrategy::Correlated, AntiJoinStrategy::KeySet] {
+            assert_eq!(serde_json::json!(strategy), strategy.word());
         }
     }
 

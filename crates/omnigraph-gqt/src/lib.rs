@@ -26,6 +26,7 @@ pub mod check;
 mod concurrent;
 mod discovery;
 mod dst_runner;
+mod fixture_base;
 mod measure;
 mod trace;
 pub use check::{check_cases, explain};
@@ -63,13 +64,6 @@ impl SecondPublisher {
             Self::Off => "off",
             Self::GraphLog => "graph_log",
         }
-    }
-
-    /// Whether the value configures the catalog format of the graphs the
-    /// worker creates: such a value never runs on a root a person supplies
-    /// through `--store`, which was born already.
-    pub const fn configures_the_catalog(self) -> bool {
-        matches!(self, Self::GraphLog)
     }
 
     /// The catalog a worker under this value publishes and reads through,
@@ -300,7 +294,7 @@ fn execute_case<'a>(
             );
             futures::future::ready(Ok(())).boxed()
         }
-        None => execute_case_on_engine(case, path, bless, None, None),
+        None => execute_case_on_engine(case, path, bless, &[], None),
     }
 }
 
@@ -327,46 +321,51 @@ fn execute_case_on_engine<'a>(
     case: &'a Case,
     path: &'a Path,
     bless: bool,
-    store: Option<&'a str>,
+    roots: &'a [String],
     base: Option<&'a str>,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    execute_case_inner(case, path, bless, store, base).boxed()
+    execute_case_inner(case, path, bless, roots, base).boxed()
 }
 
-/// With `base`, the `--store` root is opened as a clone read through to that
-/// graph (`Omnigraph::open_clone`); without it, as the graph it holds.
+/// The graph at `root`, or with `base` the clone of that graph rooted there.
+async fn open_root(case: &Case, root: &str, base: Option<&str>) -> Result<Session, String> {
+    let db = match base {
+        Some(base) => Omnigraph::open_clone(base, root).await,
+        None => Omnigraph::open(root).await,
+    }
+    .map_err(|e| format!("open failed: {e}"))?;
+    case_session(with_case_external_blob_policy(db, case)?, case)
+}
+
+/// One pass per root, each on its own; with none, every pass seeds a graph of
+/// its own from the case's fixture.
 async fn execute_case_inner(
     case: &Case,
     path: &Path,
     bless: bool,
-    store: Option<&str>,
+    roots: &[String],
     base: Option<&str>,
 ) -> Result<(), String> {
-    case.admit_store(store)?;
-    if let Some(uri) = store {
-        let db = match base {
-            Some(base) => Omnigraph::open_clone(base, uri).await,
-            None => Omnigraph::open(uri).await,
-        }
-        .map_err(|e| format!("open failed: {e}"))?;
-        let db = with_case_external_blob_policy(db, case)?;
-        let session = case_session(db, case)?;
+    case.admit_store(roots.first().map(String::as_str))?;
+    let passes = match roots.len() {
+        0 if bless => 1,
+        0 => case.plain_passes(),
+        given => given,
+    };
+    for pass in 0..passes {
+        let (session, uri, _dir) = match roots.get(pass) {
+            Some(root) => {
+                let session = open_root(case, root, base).await?;
+                (session, root.clone(), None)
+            }
+            None => {
+                let (session, uri, dir) = open_case_store(case).await?;
+                (session, uri, Some(dir))
+            }
+        };
+        let pass = Pass(pass);
         let host = GqtHost {
             base: base.map(str::to_owned),
-            layout: None,
-            pass: Pass(0),
-        };
-        return omnigraph_gqt_core::execute_steps(
-            case, path, bless, session, uri, None, &host, &host,
-        )
-        .await
-        .map(|_| ());
-    }
-    let passes = if bless { 1 } else { case.plain_passes() };
-    for pass in (0..passes).map(Pass) {
-        let (session, uri, _dir) = open_case_store(case).await?;
-        let host = GqtHost {
-            base: None,
             layout: None,
             pass,
         };
