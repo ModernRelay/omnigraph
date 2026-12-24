@@ -73,8 +73,9 @@ fn earlier_group_change(
         ),
     );
     d.fix = Some(
-        "use a second write to read the new values. Share one `match` only if every \
-         statement can use the original selected rows"
+        "Use one `match` only when every statement should run for the same original rows. \
+         To read new values, use a second write. It commits separately, so its failure \
+         cannot roll back the first write."
             .to_string(),
     );
     let span = group_pattern(decl, change.group)

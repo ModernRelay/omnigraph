@@ -948,7 +948,9 @@ fn l221_reports_only_implicit_null_placement_on_nullable_keys() {
             .collect();
         assert_eq!(findings.len(), usize::from(expected), "{order}: {output:?}");
         for finding in findings {
-            assert_eq!(finding.severity, QueryLintSeverity::Info);
+            assert_eq!(finding.severity, QueryLintSeverity::Warning);
+            assert_eq!(output.warnings, 1);
+            assert!(finding.message.contains("limit"));
             assert_eq!(finding.query_names, ["q"]);
             assert!(finding.fix.is_none() && finding.suggestion.is_none());
         }

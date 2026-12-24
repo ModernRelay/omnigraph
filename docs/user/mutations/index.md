@@ -38,12 +38,12 @@ match { $x: Person, $x.email = $email }
 delete $x
 ```
 
-A write body is one or more groups. A group selects its rows with a read's
-`match { ... }`, tests included, and its statements run once per row: `update $x
-set { ... }` and `delete $x` name a bound node or edge variable (another is
-`T77`), and `insert`, `upsert` and `replace` write one entity per row, once with no `match`.
-Each new `match` starts a group on the original snapshot. A group that reads
-a type an earlier group changes is refused (`T91`). Use a second write to read new values.
+Each `match { ... }` starts a group on the original snapshot. Statements run once per
+selected row. An empty match skips every statement, including constant inserts.
+`update $x set { ... }` and `delete $x` require a bound node or edge (`T77`).
+`insert`, `upsert` and `replace` run once without a match.
+A group that reads a type an earlier group changed is refused (`T91`).
+A second write can read new values but commits separately. Its failure leaves the first committed.
 
 Statements sharing a `match` apply in order. An edge can use a newly inserted
 node, and updates keep earlier changes to properties they leave alone. Expressions

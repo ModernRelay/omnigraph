@@ -8,7 +8,7 @@
 //! every `.gqt` case of the GQT corpus and of the benchmark catalog (a
 //! workload with the schema of the fixture `benchmarks.yaml` pairs it with)
 //! and every `.gq` file beside a `.pg` of the same stem. Each query step
-//! GQ 2 ran (not one it refused) is one text, given to
+//! with a success expectation is one text, including its settings, given to
 //! [`fix_source`] with its case's schema and review fixes applied
 //! in memory. A text whose refusals all print fixes
 //! must converge to a compiling text; one stuck at a refusal with no fix is
@@ -39,6 +39,7 @@ use omnigraph_compiler::catalog::{Catalog, build_catalog};
 use omnigraph_compiler::ir::core::CoreDecl;
 use omnigraph_compiler::query::check::{check_source, check_source_all};
 use omnigraph_compiler::query::fix::{FixOptions, FixOutcome, FixStatus, fix_source};
+use omnigraph_compiler::query::syntax::recover::declaration_units;
 use omnigraph_compiler::schema::parser::parse_schema;
 
 /// Why a respelled declaration may compile to another typed IR than its
@@ -111,32 +112,19 @@ fn sections(text: &str) -> Vec<(String, String)> {
     sections
 }
 
-/// The query sources of the steps a case ran: a `query` or `mutate` section
-/// holding declarations, whose expectation is not `expect error`.
-fn ran_steps(sections: &[(String, String)]) -> Vec<String> {
-    let starts_a_declaration = |body: &str| {
-        let body = body
-            .lines()
-            .map(str::trim_start)
-            .find(|l| !l.is_empty() && !l.starts_with("//"))
-            .unwrap_or_default();
-        body.starts_with("query ") || body.starts_with("mutation ")
-    };
-    (0..sections.len())
-        .filter(|&i| {
-            let (h, b) = &sections[i];
-            let step = h == "query"
-                || h.starts_with("query ")
-                || h == "mutate"
-                || h.starts_with("mutate ");
-            let refused = sections[i + 1..]
-                .iter()
-                .find(|(h, _)| h != "params")
-                .is_some_and(|(h, _)| h.starts_with("expect error"));
-            step && starts_a_declaration(b) && !refused
-        })
-        .map(|i| sections[i].1.clone())
-        .collect()
+#[test]
+fn replay_keeps_settings_with_declarations_and_excludes_control_and_refused_steps() {
+    let input = "set read_work_limit = 50; /* query fake() */ reset plan_budget_limit;\n\
+                 query q() { match { $p: Person } return { $p.age } }\n";
+    let case = format!(
+        "--- query\n{input}--- expect unordered\n\
+         --- mutate\nset read_work_limit = 50; branch create work\n--- expect ok\n\
+         --- query\n{input}--- params\n{{}}\n--- expect error: budget\n"
+    );
+    let unit = Unit::case(String::new(), &sections(&case), None);
+    assert_eq!(unit.steps, [input]);
+    assert_eq!(unit.expected_errors, 1);
+    assert_eq!(declared_names(input), ["q"]);
 }
 
 /// `None` when `step`, with a comment written at three gaps between its
@@ -212,6 +200,38 @@ struct Unit {
     path: String,
     schema: Option<String>,
     steps: Vec<String>,
+    expected_errors: usize,
+}
+
+impl Unit {
+    fn case(path: String, sections: &[(String, String)], schema: Option<String>) -> Self {
+        let mut steps = Vec::new();
+        let mut expected_errors = 0;
+        for (i, (header, body)) in sections.iter().enumerate() {
+            if !matches!(header.split_whitespace().next(), Some("query" | "mutate"))
+                || !declaration_units(body)
+                    .iter()
+                    .any(|unit| unit.name.is_some())
+            {
+                continue;
+            }
+            if sections[i + 1..]
+                .iter()
+                .find(|(h, _)| h != "params")
+                .is_some_and(|(h, _)| h.starts_with("expect error"))
+            {
+                expected_errors += 1;
+            } else {
+                steps.push(body.clone());
+            }
+        }
+        Self {
+            path,
+            schema,
+            steps,
+            expected_errors,
+        }
+    }
 }
 
 fn schema_of(sections: &[(String, String)]) -> Option<String> {
@@ -243,11 +263,7 @@ fn units(root: &Path) -> Vec<Unit> {
     for path in cases {
         let text = std::fs::read_to_string(&path).unwrap_or_default();
         let sections = sections(&text);
-        out.push(Unit {
-            path: relative(&path),
-            schema: schema_of(&sections),
-            steps: ran_steps(&sections),
-        });
+        out.push(Unit::case(relative(&path), &sections, schema_of(&sections)));
     }
     // A workload has no schema; `benchmarks.yaml` pairs it with a fixture.
     let catalog =
@@ -275,11 +291,7 @@ fn units(root: &Path) -> Vec<Unit> {
             schema_of(&sections(&text))
         });
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        out.push(Unit {
-            path: relative(&path),
-            schema,
-            steps: ran_steps(&sections(&text)),
-        });
+        out.push(Unit::case(relative(&path), &sections(&text), schema));
     }
     let mut stored = Vec::new();
     for dir in ["crates/omnigraph/tests/fixtures", "docs/user"] {
@@ -293,6 +305,7 @@ fn units(root: &Path) -> Vec<Unit> {
         out.push(Unit {
             path: relative(&path),
             schema: Some(schema),
+            expected_errors: 0,
             steps: vec![std::fs::read_to_string(&path).unwrap_or_default()],
         });
     }
@@ -320,30 +333,13 @@ fn typed(catalog: &Catalog, source: &str) -> Vec<(String, Result<CoreDecl, Strin
     }
 }
 
-/// The names `source` declares, in order, read from its text so that a
-/// step whose fix is stuck keeps its place: each `query` or `mutation`
-/// keyword followed by a name and `(`.
+/// Recover names even when a GQ 2 declaration cannot yet parse as GQ 3.
+/// A stuck occurrence still has to occupy its place in the comparison.
 fn declared_names(source: &str) -> Vec<String> {
-    let mut names = Vec::new();
-    let words: Vec<(usize, &str)> = source
-        .match_indices(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .scan(0, |start, (at, sep)| {
-            let word = (*start, &source[*start..at]);
-            *start = at + sep.len();
-            Some(word)
-        })
-        .filter(|(_, w)| !w.is_empty())
-        .collect();
-    for pair in words.windows(2) {
-        let [(_, keyword), (at, name)] = pair else {
-            continue;
-        };
-        let after = source[at + name.len()..].trim_start();
-        if matches!(*keyword, "query" | "mutation") && after.starts_with('(') {
-            names.push(name.to_string());
-        }
-    }
-    names
+    declaration_units(source)
+        .into_iter()
+        .filter_map(|unit| unit.name)
+        .collect()
 }
 
 /// One step's declarations: their names, read from the step's text, and
@@ -382,15 +378,14 @@ fn in_tree_gq_2(root: &Path) -> Vec<Unit> {
         .map(|path| {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             let sections = sections(&text);
-            Unit {
-                path: path
-                    .strip_prefix(root)
+            Unit::case(
+                path.strip_prefix(root)
                     .unwrap_or(&path)
                     .to_string_lossy()
                     .into_owned(),
-                schema: schema_of(&sections),
-                steps: ran_steps(&sections),
-            }
+                &sections,
+                schema_of(&sections),
+            )
         })
         .collect()
 }
@@ -463,6 +458,7 @@ fn table() -> BTreeMap<Key, String> {
 struct Counts {
     texts: usize,
     no_schema: usize,
+    expected_errors: usize,
     compiled_as_written: usize,
     canonical_only: usize,
     fixed: usize,
@@ -520,6 +516,7 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
     let mut comment_violations: Vec<String> = Vec::new();
     let mut plan_checks: Vec<PlanCheck> = Vec::new();
     for unit in gq_2 {
+        counts.expected_errors += unit.expected_errors;
         let catalog = unit.schema.as_deref().and_then(catalog_of);
         let Some(catalog) = catalog else {
             counts.no_schema += unit.steps.len();
@@ -669,6 +666,10 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         .filter(|k| !matched.contains(k))
         .filter(|k| pinned.is_some() || k.case.starts_with(GQ_2_DIR))
         .collect();
+    println!(
+        "GQ 2 declaration steps excluded because they expect errors: {}",
+        counts.expected_errors
+    );
     println!("in-tree GQ 2 cases paired with their hand rewrite: {paired_in_tree}");
     let stuck: usize = counts.stuck.values().sum();
     let stuck_without_review: usize = counts.stuck_without_review.values().sum();
