@@ -707,9 +707,9 @@ pub enum EstimateRule {
         hops: u32,
         ceiling: u64,
     },
-    /// A node that keeps its input's estimate (a filter, projection, sort,
-    /// diff, text search, rank fusion, anti join, aggregate or validation);
-    /// `narrows` marks the ones that only remove rows, so an exact input is at most.
+    /// A node that keeps its input's estimate (a filter, projection, sort, diff, text
+    /// search, rank fusion, anti join, aggregate, validation or column hydration); `narrows`
+    /// marks the ones that only remove rows, so an exact input is at most.
     PassThrough {
         input_rows: u64,
         input_kind: EstimateKind,
@@ -816,6 +816,19 @@ impl EstimateRecord {
     pub fn kind(&self) -> EstimateKind {
         self.rule.kind()
     }
+
+    /// The record of a node that sends every row of the node this record
+    /// estimates and no other: a `PassThrough` of these rows, their kind kept.
+    pub(crate) fn kept(&self) -> Self {
+        Self {
+            rows: self.rows,
+            rule: EstimateRule::PassThrough {
+                input_rows: self.rows,
+                input_kind: self.kind(),
+                narrows: false,
+            },
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for EstimateRecord {
@@ -859,7 +872,9 @@ impl Serialize for EstimateRecord {
 /// and kept as an `EstimateRecord`, keyed by the node and the outer rows it
 /// was asked under, since a correlated block's chain is estimated under each
 /// outer row count it is costed for (`chain_rows`). The optimizer holds one
-/// estimator per plan so every decision reads the record explain prints.
+/// estimator per plan so every decision reads the record explain prints, but
+/// for the rules inside a correlated block: they ask with no outer rows, and
+/// its nodes print the records made under the block's.
 pub struct Estimator<'a> {
     plan: &'a LogicalPlan,
     source: &'a dyn PlanSource,

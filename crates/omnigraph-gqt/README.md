@@ -951,7 +951,9 @@ the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
 claims the planner's own row estimate of the node, read from the explain
 document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
 digits alone, no sign); it fails when the node carries none or states another
-number or kind. A `scan <Type>[ as $var]: ranked
+number or kind. On a hash join's destination the selected scan is the build
+scan, whose record is its own table read; the join's own estimate has no
+line. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -1003,6 +1005,13 @@ nearest arms must report both, while a BM25 sibling is not selected. A missing
 scan, missing report, or missing diagnostic fails the assertion. Other attempts
 may have no metrics, and their positions are never renumbered. The clause is
 refused on BM25 and takes no duration or counter value.
+
+Every successful inspected query also holds its physical plan to the places a
+row estimate is left out, without a plan section: a node prints no
+`properties.estimate` only over an edge selection, on a type the snapshot
+holds no count for (a scan whose rows are unknown, an expand whose `versions`
+hold a `null`), in the second arm of an `rrf`, or where a node it is estimated
+from prints none; any other node without one fails the step.
 
 Every successful inspected query also validates any ANN diagnostics without
 requiring a plan section: known counter/timing names with unsigned integer
