@@ -59,7 +59,7 @@ edge Links: Item -> Item
 
 --- query
 query neighbours_either_way() {
-    match { $p: Item, $p <links> $q, $q: Item, $p.name = "i01" }
+    match { $p: Item { name: "i01" }, $p <links> $q }
     return { $q.name }
 }
 

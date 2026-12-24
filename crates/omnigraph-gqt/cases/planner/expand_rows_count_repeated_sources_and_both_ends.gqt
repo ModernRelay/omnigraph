@@ -71,7 +71,7 @@ edge Cites: Paper -> Paper
 
 --- query
 query papers_sharing_an_author() {
-    match { $p: Paper, $a: Author, $a wrote $p, $a wrote $q, $q: Paper }
+    match { $p: Paper, $a wrote $p, $a wrote $q }
     return { count($q) as $pairs }
 }
 
@@ -118,7 +118,7 @@ expand $p Cites $o: rows 12 estimate
 
 --- query
 query within_five_citations_either_way() {
-    match { $p: Paper, $p <cites>{1,5} $o, $o: Paper, $p.slug = "p06" }
+    match { $p: Paper { slug: "p06" }, $o <cites>{1,5} $p }
     return { count($o) as $reached }
 }
 

@@ -53,7 +53,7 @@ edge Cites: Doc -> Doc
 
 --- query
 query cited_by_the_top_ranked_on_each_path() {
-    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
+    match { $a: Doc, $a.rank > 19, $a cites $b }
     return { $a.slug, $b.slug }
 }
 
@@ -71,7 +71,7 @@ b.slug: String
 
 --- query
 query cited_by_the_top_ranked_by_lookup() {
-    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
+    match { $a: Doc, $a.rank > 19, $a cites $b }
     return { $a.slug, $b.slug }
 }
 
@@ -90,7 +90,7 @@ scan Doc as $b: access id_lookup
 
 --- query
 query cited_by_one_doc_by_hash_join() {
-    match { $a: Doc, $a cites $b, $b: Doc, $a.slug = "d20" }
+    match { $a: Doc { slug: "d20" }, $a cites $b }
     return { $a.slug, $b.slug }
 }
 
@@ -109,7 +109,7 @@ hash join $b ran hash_join
 
 --- query
 query cited_by_the_top_ranked_over_the_csr() {
-    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
+    match { $a: Doc, $a.rank > 19, $a cites $b }
     return { $a.slug, $b.slug }
 }
 
@@ -128,7 +128,7 @@ expand $a Cites $b: mode csr ran csr
 
 --- query
 query cited_by_the_top_ranked_by_the_rule() {
-    match { $a: Doc, $a cites $b, $b: Doc, $a.rank > 19 }
+    match { $a: Doc, $a.rank > 19, $a cites $b }
     return { $a.slug, $b.slug }
 }
 
@@ -145,7 +145,7 @@ decision expand_mode $a $b: indexed_scan
 
 --- query
 query within_two_citations_by_indexed_scan() {
-    match { $a: Doc, $a cites{1,2} $b, $b: Doc, $a.rank > 19 }
+    match { $a: Doc, $a.rank > 19, $a cites{1,2} $b }
     return { $b.slug }
 }
 
@@ -208,9 +208,9 @@ hydrate $d: columns [title]
 
 --- query
 query low_docs_the_top_doc_does_not_cite_from_the_outer_rows() {
-    match { $d: Doc, $d.rank < 3
-      and not exists {
-        $c: Doc, $c cites $d, $c.slug = "d20"
+    match { $d: Doc, $d.rank < 3,
+      not exists {
+        $c: Doc { slug: "d20" }, $c cites $d
       } }
     return { $d.slug }
 }
@@ -229,9 +229,9 @@ anti join $d: correlated
 
 --- query
 query one_doc_two_docs_do_not_cite_from_a_key_set() {
-    match { $d: Doc, $d.slug = "d03"
-      and not exists {
-        $c: Doc, $c cites $d, $c.slug in ["d20", "d19"]
+    match { $d: Doc { slug: "d03" },
+      not exists {
+        $c: Doc, $c.slug in ["d20", "d19"], $c cites $d
       } }
     return { $d.slug }
 }
