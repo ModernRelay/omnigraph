@@ -5,18 +5,19 @@
 # notes: d01, d01 cites d02, d02 cites d03. Links: d20 links to d01 through d12, d01 to d13, d13
 # notes: to d14. Refs: every doc refs the next two, forty edges. A run asks a cost rule again with
 # notes: a number it counted, and the profile holds one `switch` row per ask; the tail of a `ran`
-# notes: clause claims the ask that took the side the run ended on. Step 1: twenty estimated rows
-# notes: plan the CSR, the start counts one and takes the indexed scan. Step 2: the hub's twelve
-# notes: neighbours at hop 2, with two hops left, cost more than the CSR build (twelve plus the
-# notes: twenty the next frontier is capped at, over thirty), so the traversal switches there,
-# notes: and the second traversal starts after that switch built the CSR, and starts on it.
-# notes: Step 3: an equality on kind is priced at one row in a hundred, so both hops plan the
-# notes: indexed scan; the first counts twenty rows and stays, the second counts forty, over
-# notes: one and a half times the twenty docs, and switches before it walks them. Steps 4 and
-# notes: 5: an `exists` block fetches its one key by id (sixteen under twenty rows) and reads
-# notes: its outer table whole for twelve keys. Step 7: a pinned hash join whose build of forty
-# notes: papers of 4 KiB the 128 KiB pool refuses falls to id lookups; its tail names the pool,
-# notes: since the bytes the pool refused at follow what else the query held at that instant.
+# notes: clause claims the ask that took the side the run ended on. A start that leaves the
+# notes: planned mode is claimed where its query already ran, in
+# notes: cost_decisions_made_again_from_counted_rows. Step 1: the hub's twelve neighbours at hop
+# notes: 2, with two hops left, cost more than the CSR build (twelve plus the twenty the next
+# notes: frontier is capped at, over thirty), so the traversal switches there, and the second
+# notes: traversal starts after that switch built the CSR, and starts on it. Step 2: an equality
+# notes: on kind is priced at one row in a hundred, so both hops plan the indexed scan; the first
+# notes: counts twenty rows and stays, the second counts forty, over one and a half times the
+# notes: twenty docs, and switches before it walks them. Steps 3 and 4: an `exists` block fetches
+# notes: its one key by id (sixteen under twenty rows) and reads its outer table whole for twelve
+# notes: keys. Step 6: a pinned hash join whose build of forty papers of 4 KiB the 128 KiB pool
+# notes: refuses falls to id lookups; its tail names the pool, since the bytes the pool refused
+# notes: at follow what else the query held at that instant.
 
 --- runner
 timeout_ms: 10000
@@ -119,27 +120,6 @@ edge Covers: Doc -> Paper
 {"edge":"Refs","from":"d19","to":"d01"}
 {"edge":"Refs","from":"d20","to":"d01"}
 {"edge":"Refs","from":"d20","to":"d02"}
-
---- query
-query within_two_citations() {
-    match {
-        $a: Doc
-        $a.rank > 19
-        $a cites{1,2} $b
-    }
-    return { $b.slug }
-}
-
---- expect unordered
-{"b.slug":"d01"}
-{"b.slug":"d02"}
-
---- expect shape
-b.slug: String
-
---- expect plan
-decision expand_mode $a $b: csr, from 1 rows indexed_scan
-expand $a Cites $b: mode csr ran indexed_scan, at start from 1 rows
 
 --- query
 query cited_by_what_the_hub_reaches() {
