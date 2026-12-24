@@ -127,3 +127,52 @@ does not reach the rows after it. When `drained` is not `true` the count is a
 lower bound, and so is what the rule chooses from it. An `anti_join_strategy`
 decision has no row, since a run executes one of the block's two inner trees.
 A decision under an `rrf` fusion is made again from its first arm's rows.
+
+## Run-time choices
+
+A plan declares where a run may leave the planned side: an `Expand`'s
+`alternatives`, the `fallback` of a `HashJoin` or of an `exists` block. The
+run takes the other side when a cost rule, asked again with a number the run
+counted, says so, or when the memory pool refuses a hash join's build. Each
+such ask or refusal is one `node` `switch` row of the
+[profile](explain.md#profile), after the node rows and before the `decision`
+rows. Its `detail` holds the node's `id`, the pass's `rung`, the place under
+`switch`, and what the run had counted there:
+
+| `switch` | The run asks | Rows | Other `detail` keys |
+|---|---|---|---|
+| `expand_start` | the `expand_mode` rule before the first hop, with the first frontier in place of `frontier_rows` where it is smaller, and a CSR the query already built as cached | one when the rule is asked: the plan chose `indexed_scan`, or it chose `csr` and the first frontier is below its estimate | `planned`, `started`, `observed_frontier`, `csr_ready`, `margin` (`indexed_cost`, `csr_cost`, `capped`) |
+| `expand_hop` | whether to leave the indexed scan, at the top of each hop after the first while the traversal is on it | one per ask | `hop`, `observed_frontier`, `prev_frontier`, `remaining_hops`, `csr_ready`, `switched`, `margin` (`remaining_cost`, `csr_cost`, `capped`) |
+| `expand_batch` | the same, before a one-hop traversal walks an input batch, the first included, of the input rows read so far | one at the switch; an ask that stays leaves none, since the plan does not bound the batches | `observed_rows`, `csr_ready`, `margin` |
+| `outer_read` | whether an `exists` block fetches its kept rows by id: `keys` times `hash_join_ratio` under `table_rows` | one per run of the block | `keys`, `table_rows`, `hash_join_ratio`, `chosen` (`id_lookup` or `sequential`) |
+| `build_refused` | nothing: the pool refused the join's build, and the join looked ids up | one | `refused_bytes`, the demand the pool could not admit (what it held plus the request), and `limit_bytes`, the pool |
+
+The first frontier is the first input batch of a one-hop traversal and the
+whole input of a longer one. `csr_ready` says whether the query had built the
+CSR when the rule was asked.
+`margin` is the rule's comparison, made from the row's own numbers and the
+cost inputs of the node's `expand_mode` decision, both sides as the rule
+computes them; a start's is made from the smaller of `frontier_rows` and
+`observed_frontier`:
+
+```json
+{"id":1,"rung":0,"switch":"expand_hop","hop":2,"observed_frontier":12,"prev_frontier":1,"remaining_hops":2,"csr_ready":false,"switched":true,"margin":{"remaining_cost":22.4,"csr_cost":21.0,"capped":false}}
+```
+
+Here a traversal planned on the indexed scan reached twelve nodes at its
+second hop with two hops left; staying was priced at 22.4 against a CSR build
+of 21, and it switched.
+
+Two of these numbers can differ between runs of one plan, as a `spill` row
+can. `refused_bytes` follows what else the query held when the pool refused.
+Where one traversal builds the CSR while another runs, the second one's
+`csr_ready` and the batch at which it leaves its indexed scan follow the
+schedule.
+
+A traversal whose mode was pinned, chosen without statistics or admitted by a
+work budget asks no rule and has no row, as it has no decision record. Neither
+does a `csr` plan whose first frontier is at least its estimate. A `.gqt` case
+claims a row with the tail of a `ran` clause: `expand $src <Edge> $dst: mode
+<m> ran <m>, at <start|hop <n>|batch> from <n> rows`, `anti join $var:
+<strategy> ran <side>, from <n> keys` and `hash join $var ran id_lookup,
+refused under <n> bytes`, which names the pool.
