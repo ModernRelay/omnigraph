@@ -73,7 +73,6 @@ Stable code owners:
 | Read doors | `crates/omnigraph/src/exec/query_doors.rs` |
 | Plan acceptance | `crates/omnigraph-planner/src/validate/` |
 | Plan lowering, operators and context (engine v2) | `crates/omnigraph/src/engine/` |
-| Frozen engine v1, the GQT test reference | `crates/omnigraph-reference-engine/` |
 | Lance scan boundary | `crates/omnigraph/src/table_store.rs` |
 | Topology build/cache | `crates/omnigraph/src/graph_index/`, `runtime_cache.rs` |
 | Mutation orchestration | `crates/omnigraph/src/exec/mutation.rs` |
@@ -210,7 +209,11 @@ when opened; empty input need not open it. Bound plans use a versioned envelope
 and require regeneration when the stored version is unsupported.
 The current envelope version is `BOUND_PLAN_VERSION` (`omnigraph-planner`
 `bound.rs`, which lists what each version added); a plan saved under any other
-version must be regenerated before replay.
+version must be regenerated before replay. The replay envelope around a plan
+carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
+when a field of the envelope changes meaning, a field of the plan it nests
+under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
+version asks for the query again.
 
 ### Expand path selection
 
@@ -222,11 +225,16 @@ Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
 to one for equality on an `@key` or unique property and to one part in
 `EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
 one part in the property's distinct count when the source holds one, then
-multiplied per hop by the edge type's average fanout and capped at the
-larger of its edge count and its destination count and at the input's rows
-times that destination count, a dependent scan
+multiplied per hop by the edge type's average fanout, an undirected hop
+counting each edge at both of its ends, and capped at the larger of its
+destination count and its edge count, the edges counted once for every row a
+source has in an input of more rows than the source type, and at the input's
+rows times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
-an upper bound),
+an upper bound; one `Estimator` per plan makes each number once and keeps it
+as an `EstimateRecord`, the rule, its inputs and the kind of the number,
+which `derive_properties` prints on the physical node as
+`properties.estimate`),
 the manifest-resident edge and endpoint node counts the engine serves through
 `PlanSource::expand_statistics`, pinned endpoint index coverage, the effective hop count and whether an
 earlier `Expand` or `AntiJoin` of the same plan realized the CSR. The
@@ -247,9 +255,9 @@ frontier, the CSR this run built); the report row's
 `ran` names the mode the traversal ended on.
 
 `coverage_provenance: pinned_index_facts` means coverage was derived from the
-pinned catalog and is never probed again. Accepted saved plans without this
-field default to `legacy_assumed` and retain the runtime coverage correction.
-Explain statistics do not select this compatibility behavior. The [index-facts
+pinned catalog and is never probed again. A costed expansion that omits
+this field or claims assumed coverage fails replay. Regenerate the plan
+from the original query. The [index-facts
 contract](architecture.md#index-facts-in-read-planning) owns catalog normalization.
 
 | Setting | Default | Effect |
@@ -257,6 +265,7 @@ contract](architecture.md#index-facts-in-read-planning) owns catalog normalizati
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` | `1024` | A larger estimated input frontier always selects CSR before the cost comparison. It is read once by `QuerySource::gather`, carried on every `Expand`'s cost inputs and recorded in the plan's `assumptions.env`; the run reads the plan's value. |
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS` | `6` | A larger effective maximum hop count always selects CSR before the cost comparison. Read and carried like the frontier ceiling. |
 | the expand path | cost model | No session setting names it: the cost model chooses, and only the harness forces one through `SessionSettings::with_traversal` (`Traversal::Indexed` for per-hop BTREE scans, `Traversal::Csr` for the in-memory path), as the GQT `# traversal:` header pin does; the pin is read at plan time (`PlanSource::traversal`) and the engine runs a forced mode without the runtime corrections. |
+| one cost decision | cost model | No session setting names it either: only the harness fixes one, through `SessionSettings::with_pins`, as a GQT `--- pin` section does. Each of the four recording passes asks `PlanSource::pinned_choice` before its rule; a pin it takes replaces the rule, leaves no decision record, and is listed in the plan's `assumptions.settings` as `pin.<pass>.<bindings>`. The planner never fails a query over a pin: one that names no decision site of the plan is not taken, and the harness reads that from the list. A pinned `Expand` runs as under the traversal pin; a pinned hash join keeps its declared fall to id lookups. |
 
 The hop cap is a plan-time cap (the hop count is fully known when the plan is
 built). A missing or nonnumeric value uses its default; a zero hop cap also
@@ -339,29 +348,11 @@ destination, so its shapes never have a bounded binding and stay correlated.
 
 ## Filters and pushdown
 
-A read query runs on engine v2, from a plan. The session setting `engine`
-(`omnigraph_compiler::settings::Engine`, the Session settings RFC) keeps one
-value, `v2`, and refuses `v1` as an unknown value. The doors
-(`Session::query`, `query_with_head`, `run_query_at` in
-`exec/query_doors.rs`) plan every read through `engine::execute_query`. A
-query shape the planner refuses (`UnsupportedQuery`) is a `BadRequest` user
-error on execute, the error `explain_query` gives for it.
-
-Engine v1, the executor v2 replaced, is the crate
-`omnigraph-reference-engine` (`publish = false`). Its source and the compiler's
-`ir::untyped` read IR are frozen and pinned by the crate's `tests/frozen.rs`;
-it depends on `omnigraph-compiler`, `omnigraph-core`, `omnigraph-catalog` and
-third-party crates only, so it is
-independent of the production engine and planner in either direction; the
-compiler, core and catalog crates are shared. `omnigraph-gqt` is its one dependent: it
-installs `ReferenceEngine` on a session copy through
-`Session::with_read_executor` (the `ReadExecutor` trait in
-`omnigraph_catalog::read_executor`, both under the `test-util` feature) to run
-a step's `--- expect same as v1` comparison. Only this reference door converts
-the compiled query with `QueryIR::erase` into `ir::untyped`; erasure is one-way,
-and engine v2 keeps the compiler's normal IR. It answers `not { ... }` blocks
-only among the correlated blocks, and refuses count predicates and a string
-`nearest` argument. A defect is fixed on v2, never in the reference.
+Every read uses the v2 plan runner. The `engine` setting accepts only
+`v2`. `Session::query`, `query_with_head` and `run_query_at` in
+`exec/query_doors.rs` plan each read through `engine::execute_query`.
+A query shape the planner refuses (`UnsupportedQuery`) produces the same
+`BadRequest` on execution and on `explain_query`.
 
 Filter placement is a planner decision, the `predicate_pushdown` pass
 on a query plan (`place_query_filters`, per scope: the top-level tree and
@@ -404,7 +395,7 @@ and a logical `RankFuse` becomes a physical `RankFuse` over two copies of the
 pipeline subtree, one per arm, each with its own ranked `Scan`; the fusion
 appends the fused score as `<primary binding>._rrf` (`F64`) and the physical
 `Sort` above leads with it, then the remaining keys, then the binding ids,
-so `Limit` cuts rows and never fused entities (RFC 0047 §Total order). Before planning, the engine reads destination dataset file sizes
+so `Limit` cuts rows and never fused entities (ADR 0047 §Total order). Before planning, the engine reads destination dataset file sizes
 from pinned Lance manifests for the hash-join byte estimate. If the row ratio
 allows a hash join but whole-table bytes reject it, the engine reads per-column
 compressed sizes from Lance metadata and plans with those statistics. Sparse
@@ -1190,10 +1181,9 @@ so every door, replay included, reports the same ranking for one run, and
 engine builds is IVF_FLAT (`forbidden_apis.rs::vector_indexes_are_ivf_flat`),
 which is what makes a search of every partition exact.
 
-Lance 13 V2 row-stream payload hydration preserves input order and the valid
+Lance V2 row-stream payload hydration preserves input order and the valid
 prefixes of its ordering metadata. `WorkMemory` uses that metadata for the final
-sorted merge, so nearest keeps parallel output. Supported graph writers and
-upgrade sources use V2_2 data files.
+sorted merge, so nearest keeps parallel output. Graph writers use V2_2 data files.
 `lance_surface_guards.rs::flat_knn_v2_late_payload_preserves_order` pins native
 ordering through payload hydration, and `search.rs` owns the engine's complete
 ranked-result check.
@@ -1314,12 +1304,9 @@ containers, simultaneous conversion copies, predicate/validation state or
 native scan buffers. Overwrite's bulk input retains its separate checks and is
 not subject to keyed aggregate row limits. See [writes.md](writes.md#keyed-writes).
 
-`load_graph_batch_as` is the strict graph-level NDJSON boundary. Each nonblank
-line is one logical node or edge envelope; duplicate members, physical fields,
-unknown properties, invalid values, and noncanonical supplied node IDs are
-rejected before effects. The older loader-compatible `load_as` parser and
-deprecated `ingest*` SDK shims share the transaction machinery but are not a
-second durability path. See [ingestion.md](ingestion.md).
+`load_graph_batch_as` reads one JSON object per nonblank line. `load_as`
+reads a stream of objects that can span lines. Both use the same record
+validator and batch builder for all modes. See [ingestion](ingestion.md).
 
 ## Validation
 

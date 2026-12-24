@@ -1311,7 +1311,7 @@ fn dst_unbounded_staleness_probe() {
 /// (the shim's documented "draw order binds" limitation) — so retry
 /// OUTCOMES, not just counters, can flip between same-seed runs. This is
 /// the exact leak the prepared upstream Lance deterministic-mode
-/// contribution closes (RFC 0037, Determinism: what remains, item 1);
+/// contribution closes (ADR 0037, Determinism: what remains, item 1);
 /// once it lands, assert two-run `replay_normalized` equality here.
 #[test]
 #[serial]
@@ -1343,7 +1343,7 @@ fn dst_lance_realm_faults_bite_and_oracles_hold() {
 
 /// Availability panel under a short, harsh fault plan (issue #554's
 /// descendant). The 13 seeds once wedged a live handle on its own failed
-/// attempt's recovery sidecar; since RFC 0067 no writer arms a recovery
+/// attempt's recovery sidecar; since ADR 0067 no writer arms a recovery
 /// operation, so nothing can wedge and every seed must run green under the
 /// same weather — any red here is a genuine availability or oracle
 /// regression. ops is deliberately SHORT and error_pct HIGH so retry
@@ -1376,7 +1376,7 @@ fn dst_availability_panel_survives_harsh_faults_issue_554() {
 
 // The arbitration-widening regression pin
 // (`dst_keep_serving_widened_arbitration_no_false_reds` and its seed
-// search) retired with RFC 0067's last sidecar writer: a keep-serving
+// search) retired with ADR 0067's last sidecar writer: a keep-serving
 // deferral needs a live handle refused on a pending recovery operation,
 // and no writer the workload reaches arms one any more (the 0..60 search
 // found no seed entering the shape). The keep-serving machinery itself
@@ -1423,7 +1423,7 @@ fn dst_ack_loss_bite_and_replay() {
     assert!(
         a.acks_lost > 0,
         "acknowledgements should actually be lost (acks_lost={}); the adapter realm's routine \
-         writes are Optimize's CSR persist since RFC 0067 removed the sidecars and the reaper \
+         writes are Optimize's CSR persist since ADR 0067 removed the sidecars and the reaper \
          moved to the Lance realm, so every one of them loses its ack here",
         a.acks_lost
     );
@@ -1431,7 +1431,7 @@ fn dst_ack_loss_bite_and_replay() {
 }
 
 // The ack-loss client-retry pin (`dst_ack_loss_client_retry` and its seed
-// search) retired with RFC 0067's last sidecar writer: the standard
+// search) retired with ADR 0067's last sidecar writer: the standard
 // workload's only adapter-realm write whose lost acknowledgement failed an
 // op was the recovery sidecar, so no fault seed can exercise a client
 // retry any more (the search enumerated 80 schedules with zero retries).
@@ -1444,7 +1444,7 @@ fn dst_ack_loss_bite_and_replay() {
 /// Write-class calls of Lance's own table IO — data files, txn files, and
 /// the `__manifest` dataset's commit puts, the graph-publication door
 /// itself — have their acknowledgement lost AFTER the store applied them.
-/// Under RFC 0067 nothing becomes graph-visible before the manifest
+/// Under ADR 0067 nothing becomes graph-visible before the manifest
 /// commit, a failed attempt is presumed aborted, and a promotion replay is
 /// refused over its own twin, so every schedule must land in a state the
 /// arbitration accepts ("reconcile arbitrates which picture holds"): an
@@ -2214,7 +2214,7 @@ fn dst_sensitivity_maintenance_rerun_failure_is_red() {
 /// engine ACCEPTED. Rerun exactly those census cells with the prediction
 /// reason log on (`DST_PREDICT_LOG`), so every disagreement names its
 /// rejecting rule (both-changed-differently / H-B referential; the H-A
-/// born-on-both rule is retired, RFC 0044) and its evidence — engine bug
+/// born-on-both rule is retired, ADR 0044) and its evidence — engine bug
 /// XOR wrong model belief, and the reason decides which.
 #[test]
 #[serial]
@@ -2235,7 +2235,7 @@ fn dst_predict_triage() {
             .expect("triage window in catalog");
         for base in [40_000u64, 50_000, 60_000] {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 probe_window: Some(window),
                 reach_target: Some(window),
@@ -3299,6 +3299,11 @@ fn warm_read_labels(commits: u64) -> Vec<String> {
         "ReadWarmHop",
         "ReadStaleLookup",
         "ReadStaleHop",
+        "FingerprintCold",
+        "FingerprintWarm",
+        "FingerprintDelta",
+        "FingerprintPinnedFork",
+        "FingerprintPinnedRepeat",
     ]
     .iter()
     .map(|label| format!("{label}History{commits}"))
@@ -3433,6 +3438,61 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for W
             .to_rust_json()
             .unwrap();
         assert_eq!(bob, serde_json::json!([{"p.name": "Bob", "p.age": 40}]));
+
+        // Start the fingerprint with a fresh handle, then measure both
+        // reuse paths. The writer has never fingerprinted this graph.
+        let target = || omnigraph::db::ReadTarget::branch("main");
+        let fresh = Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[7]);
+        let cold = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[8]);
+        let warm = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_external_commit");
+        writer
+            .mutate(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 41)]),
+            )
+            .await
+            .unwrap();
+        omnigraph_dst::cost::set_label(&labels[9]);
+        let delta = fresh.fingerprint(target()).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let reference = writer.fingerprint(target()).await.unwrap();
+        assert_eq!(cold.graph_digest, warm.graph_digest);
+        assert_ne!(warm.graph_digest, delta.graph_digest);
+        assert_eq!(delta.graph_digest, reference.graph_digest);
+
+        // Pin the fork by ID from a reader bound to main. On the repeat the
+        // cache holds both the initial base and the selected fork.
+        writer.branch_create("copy").await.unwrap();
+        writer
+            .mutate(
+                "copy",
+                MUTATION_QUERIES,
+                "set_age",
+                &mixed_params(&[("$name", "Bob")], &[("$age", 42)]),
+            )
+            .await
+            .unwrap();
+        let pinned =
+            omnigraph::db::ReadTarget::snapshot(writer.resolve_snapshot("copy").await.unwrap());
+        omnigraph_dst::cost::set_label(&labels[10]);
+        let fork = fresh.fingerprint(pinned.clone()).await.unwrap();
+        omnigraph_dst::cost::set_label(&labels[11]);
+        let repeat = fresh.fingerprint(pinned).await.unwrap();
+        omnigraph_dst::cost::set_label("_fingerprint_verify");
+        let expected = writer
+            .fingerprint(omnigraph::db::ReadTarget::branch("copy"))
+            .await
+            .unwrap();
+        assert_ne!(delta.graph_digest, fork.graph_digest);
+        assert_eq!(fork.graph_digest, expected.graph_digest);
+        assert_eq!(fork, repeat);
     }
 }
 
@@ -6231,7 +6291,7 @@ fn dst_reborn_branch_cache_poison_minimal_shape_probe() {
 /// (edge duplication) widened to node rows under a declared `@key` —
 /// engine wrong-accept. One row = the engine resolves equal-content
 /// born-on-both exactly as the plain three-way arms predict (the H-A edge
-/// rule, since retired entirely by RFC 0044, never applied to persons).
+/// rule, since retired entirely by ADR 0044, never applied to persons).
 #[test]
 #[serial]
 #[ignore = "instrument: law-8 deciding probe — run explicitly"]
@@ -6344,7 +6404,7 @@ fn dst_window_reach_probe() {
         let mut verdict: Result<bool, ()> = Ok(false);
         for (attempt, base) in [40_000u64, 50_000, 60_000].into_iter().enumerate() {
             let sc = Scenario {
-                seed: base + idx as u64,
+                seed: base + catalog::census_seed_offset(idx),
                 ops: 30,
                 setup_crash: omnigraph_dst::harness::setup_crash_for(window),
                 probe_window: Some(window),
@@ -6865,7 +6925,7 @@ fn dst_v11_conservation_transfers() {
 
 /// DOUBLE-FAULT lever — CRASH-DURING-REOPEN: die in a workload window after a
 /// detached table commit, then die AGAIN inside the reopen, then let a clean
-/// reopen finish. Since RFC 0067 the reopen runs no recovery sweep over table
+/// reopen finish. Since ADR 0067 the reopen runs no recovery sweep over table
 /// effects (the unpublished detached commit is garbage), so the second fault
 /// lands on the open path itself, which every reopen crosses. Must still land
 /// atomically and replay identically.
@@ -7221,7 +7281,7 @@ fn dst_merge_duplicates_born_on_both_edge() {
                     bound_dup, 2,
                     "multiset default: an unkeyed born-on-both edge merges \
                      into two physical rows. If this is 1, unkeyed edges \
-                     started converging — a contract change beyond RFC 0044 \
+                     started converging — a contract change beyond ADR 0044 \
                      (which scopes convergence to @key(@src, @dst) types)."
                 );
                 println!(

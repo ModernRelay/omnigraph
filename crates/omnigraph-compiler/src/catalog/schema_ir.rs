@@ -11,13 +11,13 @@ use std::fmt;
 use std::num::NonZeroU64;
 use std::str::FromStr;
 
+use omnigraph_formats::{Purpose, engine::schema_ir};
 use serde::{Deserialize, Deserializer, Serialize};
 use sha2::{Digest, Sha256};
 use ulid::Ulid;
 
 use crate::error::{CompilerError, Result, SchemaIdentityError};
 use crate::schema::ast::{Annotation, Cardinality, Constraint, ConstraintBound};
-use crate::schema::is_reserved_storage_system_column;
 use crate::types::PropType;
 
 use super::schema_shape::{
@@ -25,36 +25,20 @@ use super::schema_shape::{
     SchemaShape, ShapePropertyRef, constraint_sort_key, schema_shape_hash,
 };
 
-/// The base `ir_version`: an IR whose feature set is empty. Graphs at this
-/// number keep the legacy system column spellings (`id`, `src`, `dst`) and the
-/// legacy reservation of those three property names.
-pub const SCHEMA_IR_VERSION: u32 = 2;
-
-/// RFC 0044's edge-key number as merged: accepted on load for keyed schemas
-/// stamped before RFC 0040's feature set existed, never emitted again (a keyed
-/// accept now stamps [`SCHEMA_IR_VERSION_FEATURES`] with `edge-keys` in the
-/// set). 3 is burned: the withdrawn actor-provenance build stamped it and RFC
-/// 0054 refuses it before recovery.
-pub const SCHEMA_IR_VERSION_EDGE_KEYS: u32 = 4;
-
-/// The scalar's last value (RFC 0040): an IR at this number carries
+/// The scalar's last value (ADR 0040): an IR at this number carries
 /// `features`, a set of feature names, and every later schema feature adds a
 /// name, never a number.
-pub const SCHEMA_IR_VERSION_FEATURES: u32 = 5;
+pub const SCHEMA_IR_VERSION_FEATURES: u32 = omnigraph_formats::engine::schema_ir::V5;
 
-/// Feature name: system columns spelled `__id`/`__src`/`__dst`, with `id`,
-/// `src`, `dst` free for user properties. Recorded at graph creation or added
-/// by the upgrade, never derived from declarations, so no ordinary schema
-/// apply can flip a graph's spellings.
+/// Every accepted graph uses `__id`/`__src`/`__dst` as system columns,
+/// leaving `id`, `src` and `dst` free for user properties.
 pub const FEATURE_SYSTEM_COLUMNS: &str = "system-columns";
 
-/// Feature name: the schema declares an edge `@key` (RFC 0044). Derived from
+/// Feature name: the schema declares an edge `@key` (ADR 0044). Derived from
 /// the declarations at every accept.
 pub const FEATURE_EDGE_KEYS: &str = "edge-keys";
 
-/// The per-graph spellings of the implicit stored columns. Resolved from the
-/// accepted IR's feature set; no other code path may assume a spelling
-/// (RFC 0040).
+/// Column names in a stored scan or a query's metadata references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SystemColumns {
     pub id: &'static str,
@@ -68,12 +52,6 @@ pub const SYSTEM_COLUMNS_META: SystemColumns = SystemColumns {
     dst: "@dst",
 };
 
-pub const SYSTEM_COLUMNS_LEGACY: SystemColumns = SystemColumns {
-    id: "id",
-    src: "src",
-    dst: "dst",
-};
-
 /// Spellings for graphs whose feature set carries [`FEATURE_SYSTEM_COLUMNS`].
 pub const SYSTEM_COLUMNS_V3: SystemColumns = SystemColumns {
     id: "__id",
@@ -81,22 +59,25 @@ pub const SYSTEM_COLUMNS_V3: SystemColumns = SystemColumns {
     dst: "__dst",
 };
 
-/// The system column spellings a feature set records: the vintage is
-/// `system-columns` membership, never the number.
-pub fn system_columns_for_features(features: &BTreeSet<String>) -> SystemColumns {
-    if features.contains(FEATURE_SYSTEM_COLUMNS) {
-        SYSTEM_COLUMNS_V3
+/// Only suggest a system field when the schema declares no such property.
+/// A bare `id`, `src` or `dst` can be a user property.
+pub(crate) fn system_field_hint(name: &str, is_edge: bool) -> Option<&'static str> {
+    if name == "id" || name == SYSTEM_COLUMNS_V3.id {
+        Some(SYSTEM_COLUMNS_META.id)
+    } else if is_edge && (name == "src" || name == SYSTEM_COLUMNS_V3.src) {
+        Some(SYSTEM_COLUMNS_META.src)
+    } else if is_edge && (name == "dst" || name == SYSTEM_COLUMNS_V3.dst) {
+        Some(SYSTEM_COLUMNS_META.dst)
     } else {
-        SYSTEM_COLUMNS_LEGACY
+        None
     }
 }
 
-/// The one owner of "which stamped `ir_version`s this build opens": the
-/// contract validator and the engine's pre-recovery envelope gate both ask here.
+/// Whether this build can validate an IR at this version.
 pub fn is_supported_ir_version(version: u32) -> bool {
-    version == SCHEMA_IR_VERSION
-        || version == SCHEMA_IR_VERSION_EDGE_KEYS
-        || version == SCHEMA_IR_VERSION_FEATURES
+    schema_ir::FORMAT
+        .admit(Purpose("validate"), version)
+        .is_ok()
 }
 
 /// Every feature name this build knows; an IR naming any other is refused.
@@ -104,14 +85,9 @@ pub fn is_known_feature(name: &str) -> bool {
     name == FEATURE_SYSTEM_COLUMNS || name == FEATURE_EDGE_KEYS
 }
 
-/// The feature set an accepted schema must carry: the names its declarations
-/// derive (`edge-keys` when any edge declares a `@key`) plus the one name that
-/// is never derived, `system-columns`, preserved from the IR it evolves.
+/// Every graph requires `system-columns`. Keyed edges also require `edge-keys`.
 pub fn required_features(ir: &SchemaIR) -> BTreeSet<String> {
-    let mut features = BTreeSet::new();
-    if ir.features.contains(FEATURE_SYSTEM_COLUMNS) {
-        features.insert(FEATURE_SYSTEM_COLUMNS.to_string());
-    }
+    let mut features = BTreeSet::from([FEATURE_SYSTEM_COLUMNS.to_string()]);
     let has_edge_key = ir.edges.iter().any(|edge| {
         edge.constraints
             .iter()
@@ -121,131 +97,6 @@ pub fn required_features(ir: &SchemaIR) -> BTreeSet<String> {
         features.insert(FEATURE_EDGE_KEYS.to_string());
     }
     features
-}
-
-/// The `ir_version` an accept stamps: the base number for an empty feature
-/// set, [`SCHEMA_IR_VERSION_FEATURES`] for any name. The rule is total;
-/// [`SCHEMA_IR_VERSION_EDGE_KEYS`] is never emitted again.
-pub fn required_ir_version(features: &BTreeSet<String>) -> u32 {
-    if features.is_empty() {
-        SCHEMA_IR_VERSION
-    } else {
-        SCHEMA_IR_VERSION_FEATURES
-    }
-}
-
-/// The legacy-vintage twin of an accepted IR: drop `system-columns` and
-/// re-derive the version. The one place the vintage is ever stripped.
-pub fn into_legacy_vintage(mut ir: SchemaIR) -> SchemaIR {
-    ir.features.remove(FEATURE_SYSTEM_COLUMNS);
-    ir.ir_version = required_ir_version(&ir.features);
-    ir
-}
-
-/// The current-vintage twin of a legacy accepted IR: add `system-columns` and
-/// re-derive the version (RFC 0040 upgrade); graph creation records the
-/// vintage through [`initialize_schema_ir`] instead.
-pub fn into_system_columns_vintage(mut ir: SchemaIR) -> SchemaIR {
-    ir.features.insert(FEATURE_SYSTEM_COLUMNS.to_string());
-    ir.ir_version = required_ir_version(&ir.features);
-    ir
-}
-
-/// The catalog a pre-upgrade image of an upgraded graph plans against:
-/// [`into_legacy_vintage`] minus every user property whose name the legacy
-/// physical namespace reserves (`id`; `src`/`dst` on edges), together with
-/// the constraints, embeddings and interface links that name one. A legacy
-/// accept refused those names, so such a property was declared after the
-/// upgrade and the image has no column for it (RFC 0040 Historical reads).
-pub fn into_legacy_image_vintage(ir: SchemaIR) -> SchemaIR {
-    let mut ir = into_legacy_vintage(ir);
-    let legacy = SYSTEM_COLUMNS_LEGACY;
-    let node_reserved = [legacy.id];
-    let edge_reserved = [legacy.id, legacy.src, legacy.dst];
-    let mut removed = BTreeSet::new();
-    for interface in &mut ir.interfaces {
-        remove_reserved_properties(
-            &interface.name,
-            &mut interface.properties,
-            &node_reserved,
-            &mut removed,
-        );
-    }
-    for node in &mut ir.nodes {
-        remove_reserved_properties(
-            &node.name,
-            &mut node.properties,
-            &node_reserved,
-            &mut removed,
-        );
-    }
-    for edge in &mut ir.edges {
-        remove_reserved_properties(
-            &edge.name,
-            &mut edge.properties,
-            &edge_reserved,
-            &mut removed,
-        );
-    }
-    let names_removed = |property: &PropertyRefIR| {
-        removed.contains(&(
-            property.owner_type_name.clone(),
-            property.property_name.clone(),
-        ))
-    };
-    let field_removed = |field: &FieldRefIR| match field {
-        FieldRefIR::Property(property) => names_removed(property),
-        FieldRefIR::System(_) => false,
-    };
-    let constraint_removed =
-        |constraint: &ConstraintIR| constraint.fields().iter().any(field_removed);
-    for interface in &mut ir.interfaces {
-        prune_removed_links(&mut interface.properties, &names_removed);
-    }
-    for node in &mut ir.nodes {
-        prune_removed_links(&mut node.properties, &names_removed);
-        node.constraints
-            .retain(|constraint| !constraint_removed(constraint));
-    }
-    for edge in &mut ir.edges {
-        prune_removed_links(&mut edge.properties, &names_removed);
-        edge.constraints
-            .retain(|constraint| !constraint_removed(constraint));
-    }
-    ir
-}
-
-fn remove_reserved_properties(
-    owner: &str,
-    properties: &mut Vec<PropertyIR>,
-    reserved: &[&str],
-    removed: &mut BTreeSet<(String, String)>,
-) {
-    properties.retain(|property| {
-        let keep = !reserved.contains(&property.name.as_str());
-        if !keep {
-            removed.insert((owner.to_string(), property.name.clone()));
-        }
-        keep
-    });
-}
-
-fn prune_removed_links(
-    properties: &mut [PropertyIR],
-    names_removed: &dyn Fn(&PropertyRefIR) -> bool,
-) {
-    for property in properties {
-        property
-            .satisfies_interface_properties
-            .retain(|link| !names_removed(link));
-        if property
-            .embed_source
-            .as_ref()
-            .is_some_and(|embed| names_removed(&embed.source))
-        {
-            property.embed_source = None;
-        }
-    }
 }
 
 /// Opaque namespace for every numeric identity in one graph root.
@@ -362,10 +213,7 @@ identity_newtype!(TableIncarnationId, "table incarnation id");
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SchemaIR {
     pub ir_version: u32,
-    /// The feature names this graph requires (RFC 0040). Absent below
-    /// [`SCHEMA_IR_VERSION_FEATURES`], so an IR with no names serializes to
-    /// exactly the pre-feature bytes.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    /// The feature names this graph requires (ADR 0040).
     pub features: BTreeSet<String>,
     pub schema_identity_domain: SchemaIdentityDomain,
     /// The next value to consume.  Type, property, and incarnation IDs share
@@ -374,13 +222,6 @@ pub struct SchemaIR {
     pub interfaces: Vec<InterfaceIR>,
     pub nodes: Vec<NodeIR>,
     pub edges: Vec<EdgeIR>,
-}
-
-impl SchemaIR {
-    /// This graph's system column spellings, fixed by its feature set.
-    pub fn system_columns(&self) -> SystemColumns {
-        system_columns_for_features(&self.features)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -593,30 +434,20 @@ pub fn initialize_schema_ir(
 /// Resolve evolution against the one accepted identity authority.
 pub fn resolve_schema_ir(accepted: &SchemaIR, shape: &SchemaShape) -> Result<SchemaResolution> {
     validate_schema_ir(accepted)?;
-    let shape =
-        shape.canonicalized_for_system_columns(system_columns_for_features(&accepted.features));
     resolve(
         accepted.schema_identity_domain.clone(),
         accepted.next_identity_id,
         Some(accepted),
-        &shape,
+        shape,
     )
 }
 
-/// Resolves a shape into IR. The `system-columns` feature is never derived from
-/// the shape: a new graph is born with it, an evolving graph keeps exactly what
-/// its accepted IR carried.
 fn resolve(
     domain: SchemaIdentityDomain,
     next_identity_id: u64,
     accepted: Option<&SchemaIR>,
     shape: &SchemaShape,
 ) -> Result<SchemaResolution> {
-    let mut carried_features = BTreeSet::new();
-    if accepted.is_none_or(|ir| ir.features.contains(FEATURE_SYSTEM_COLUMNS)) {
-        carried_features.insert(FEATURE_SYSTEM_COLUMNS.to_string());
-    }
-    let system_columns = system_columns_for_features(&carried_features);
     let accepted_types = accepted.map(accepted_types).unwrap_or_default();
     let accepted_by_key = accepted_types
         .iter()
@@ -870,7 +701,6 @@ fn resolve(
                     incarnation,
                     &node.constraints,
                     &property_assignments,
-                    system_columns,
                 )?,
             })
         })
@@ -903,15 +733,17 @@ fn resolve(
                     incarnation,
                     &edge.constraints,
                     &property_assignments,
-                    system_columns,
                 )?,
             })
         })
         .collect::<Result<Vec<_>>>()?;
 
     let mut schema_ir = SchemaIR {
-        ir_version: SCHEMA_IR_VERSION,
-        features: carried_features,
+        ir_version: schema_ir::FORMAT
+            .select(Purpose("accept with features"), SCHEMA_IR_VERSION_FEATURES)
+            .expect("current schema IR is a registered writer")
+            .number(),
+        features: BTreeSet::new(),
         schema_identity_domain: domain,
         next_identity_id: allocator.next,
         interfaces,
@@ -919,7 +751,6 @@ fn resolve(
         edges,
     };
     schema_ir.features = required_features(&schema_ir);
-    schema_ir.ir_version = required_ir_version(&schema_ir.features);
     validate_schema_ir(&schema_ir)?;
     Ok(SchemaResolution {
         schema_ir,
@@ -1108,7 +939,6 @@ fn build_constraints(
     incarnation: TableIncarnationId,
     constraints: &[Constraint],
     properties: &BTreeMap<(StableTypeId, String), StablePropertyId>,
-    system_columns: SystemColumns,
 ) -> Result<Vec<ConstraintIR>> {
     constraints
         .iter()
@@ -1121,7 +951,6 @@ fn build_constraints(
                     incarnation,
                     name,
                     properties,
-                    system_columns,
                 )
             };
             let fields = |names: &[String]| {
@@ -1154,9 +983,7 @@ fn build_constraints(
         .collect()
 }
 
-/// Resolves a constraint argument to a field. `@id`/`@src`/`@dst` name system
-/// fields on every vintage; a legacy graph additionally answers to the bare
-/// `id`/`src`/`dst` its persisted constraints were written under.
+/// Source names system fields with `@id`/`@src`/`@dst`.
 fn field_ref(
     kind: TypeKind,
     owner_type_id: StableTypeId,
@@ -1164,18 +991,12 @@ fn field_ref(
     incarnation: TableIncarnationId,
     name: &str,
     properties: &BTreeMap<(StableTypeId, String), StablePropertyId>,
-    system_columns: SystemColumns,
 ) -> Result<FieldRefIR> {
-    let legacy_bare = system_columns == SYSTEM_COLUMNS_LEGACY;
-    let system_role = if name == SYSTEM_COLUMNS_META.id || (legacy_bare && name == "id") {
+    let system_role = if name == SYSTEM_COLUMNS_META.id {
         Some(SystemFieldRole::Id)
-    } else if (name == SYSTEM_COLUMNS_META.src || (legacy_bare && name == "src"))
-        && kind == TypeKind::Edge
-    {
+    } else if name == SYSTEM_COLUMNS_META.src && kind == TypeKind::Edge {
         Some(SystemFieldRole::Src)
-    } else if (name == SYSTEM_COLUMNS_META.dst || (legacy_bare && name == "dst"))
-        && kind == TypeKind::Edge
-    {
+    } else if name == SYSTEM_COLUMNS_META.dst && kind == TypeKind::Edge {
         Some(SystemFieldRole::Dst)
     } else {
         None
@@ -1188,25 +1009,12 @@ fn field_ref(
             role,
         }));
     }
-    if !properties.contains_key(&(owner_type_id, name.to_string())) {
-        let meta = if name == SYSTEM_COLUMNS_LEGACY.id || name == SYSTEM_COLUMNS_V3.id {
-            Some(SYSTEM_COLUMNS_META.id)
-        } else if kind == TypeKind::Edge
-            && (name == SYSTEM_COLUMNS_LEGACY.src || name == SYSTEM_COLUMNS_V3.src)
-        {
-            Some(SYSTEM_COLUMNS_META.src)
-        } else if kind == TypeKind::Edge
-            && (name == SYSTEM_COLUMNS_LEGACY.dst || name == SYSTEM_COLUMNS_V3.dst)
-        {
-            Some(SYSTEM_COLUMNS_META.dst)
-        } else {
-            None
-        };
-        if let Some(meta) = meta {
-            return resolution_error(format!(
-                "unknown property reference '{owner_name}.{name}'; the system field is '{meta}'"
-            ));
-        }
+    if !properties.contains_key(&(owner_type_id, name.to_string()))
+        && let Some(meta) = system_field_hint(name, kind == TypeKind::Edge)
+    {
+        return resolution_error(format!(
+            "unknown property reference '{owner_name}.{name}'; the system field is '{meta}'"
+        ));
     }
     Ok(FieldRefIR::Property(property_ref(
         owner_type_id,
@@ -1240,8 +1048,60 @@ pub fn schema_ir_hash(ir: &SchemaIR) -> Result<String> {
 /// Project accepted identity authority back to canonical source semantics.
 /// This never allocates or reconstructs identities from names.
 pub fn schema_shape_from_ir(ir: &SchemaIR) -> Result<SchemaShape> {
+    project_shape(ir)
+}
+
+/// Identity-free comparison of accepted catalogs. Only the runtime key
+/// tuple has an observable order (it determines entity IDs).
+pub fn logical_schema_shape(catalog: &super::Catalog) -> Result<SchemaShape> {
+    let invalid = || CompilerError::Catalog("ambiguous fingerprint schema".into());
+    let ir = catalog.bound_schema_ir().ok_or_else(invalid)?;
+    let mut shape = project_shape(ir)?;
+    let restore_key =
+        |constraints: &mut Vec<Constraint>, key: Option<&[String]>, edge: bool| -> Result<()> {
+            *constraints = super::schema_shape::canonical_constraints(constraints);
+            let mut found = false;
+            for constraint in constraints {
+                let Constraint::Key(members) = constraint else {
+                    continue;
+                };
+                let mut tuple = key.ok_or_else(invalid)?.to_vec();
+                if edge {
+                    let [src, dst, ..] = tuple.as_mut_slice() else {
+                        return Err(invalid());
+                    };
+                    if src != catalog.system_columns.src || dst != catalog.system_columns.dst {
+                        return Err(invalid());
+                    }
+                    *src = SYSTEM_COLUMNS_META.src.into();
+                    *dst = SYSTEM_COLUMNS_META.dst.into();
+                }
+                let mut sorted = tuple.clone();
+                sorted.sort();
+                if found || sorted != *members {
+                    return Err(invalid());
+                }
+                *members = tuple;
+                found = true;
+            }
+            if found != key.is_some() {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+    for node in &mut shape.nodes {
+        let ty = catalog.node_types.get(&node.name).ok_or_else(invalid)?;
+        restore_key(&mut node.constraints, ty.key.as_deref(), false)?;
+    }
+    for edge in &mut shape.edges {
+        let ty = catalog.edge_types.get(&edge.name).ok_or_else(invalid)?;
+        restore_key(&mut edge.constraints, ty.key.as_deref(), true)?;
+    }
+    Ok(shape)
+}
+
+fn project_shape(ir: &SchemaIR) -> Result<SchemaShape> {
     validate_schema_ir(ir)?;
-    let system_columns = ir.system_columns();
     let interfaces = ir
         .interfaces
         .iter()
@@ -1274,11 +1134,7 @@ pub fn schema_shape_from_ir(ir: &SchemaIR) -> Result<SchemaShape> {
                 annotations: node.annotations.clone(),
                 implements,
                 properties: node.properties.iter().map(property_shape_from_ir).collect(),
-                constraints: node
-                    .constraints
-                    .iter()
-                    .map(|constraint| constraint_from_ir(constraint, system_columns))
-                    .collect(),
+                constraints: node.constraints.iter().map(constraint_from_ir).collect(),
             }
         })
         .collect();
@@ -1293,11 +1149,7 @@ pub fn schema_shape_from_ir(ir: &SchemaIR) -> Result<SchemaShape> {
             cardinality: edge.cardinality.clone(),
             annotations: edge.annotations.clone(),
             properties: edge.properties.iter().map(property_shape_from_ir).collect(),
-            constraints: edge
-                .constraints
-                .iter()
-                .map(|constraint| constraint_from_ir(constraint, system_columns))
-                .collect(),
+            constraints: edge.constraints.iter().map(constraint_from_ir).collect(),
         })
         .collect();
     Ok(SchemaShape {
@@ -1340,20 +1192,9 @@ fn property_shape_from_ir(property: &PropertyIR) -> PropertyShape {
     }
 }
 
-/// The constraint as `.pg` source spells it: a system field is `@id`/`@src`/
-/// `@dst` on a current-vintage graph and the historical bare `id`/`src`/`dst`
-/// on a legacy graph, so a shape rendered from the IR hashes equal to the
-/// parsed source (RFC 0040: storage spellings never appear in source).
-pub(crate) fn constraint_from_ir(
-    constraint: &ConstraintIR,
-    system_columns: SystemColumns,
-) -> Constraint {
-    let spellings = if system_columns == SYSTEM_COLUMNS_LEGACY {
-        SYSTEM_COLUMNS_LEGACY
-    } else {
-        SYSTEM_COLUMNS_META
-    };
-    constraint_with_spellings(constraint, spellings)
+/// Render system fields as source names so shape hashes match parsed source.
+pub(crate) fn constraint_from_ir(constraint: &ConstraintIR) -> Constraint {
+    constraint_with_spellings(constraint, SYSTEM_COLUMNS_META)
 }
 
 /// The constraint over the graph's physical column names, for the catalog's
@@ -1396,10 +1237,9 @@ fn constraint_with_spellings(constraint: &ConstraintIR, spellings: SystemColumns
 
 /// Fail closed on malformed or hand-authored identity authority.
 pub fn validate_schema_ir(ir: &SchemaIR) -> Result<()> {
-    if !is_supported_ir_version(ir.ir_version) {
+    if let Err(error) = schema_ir::FORMAT.admit(Purpose("validate"), ir.ir_version) {
         return invalid_ir(format!(
-            "unsupported ir_version {} (supported {SCHEMA_IR_VERSION}, \
-             {SCHEMA_IR_VERSION_EDGE_KEYS} and {SCHEMA_IR_VERSION_FEATURES})",
+            "unsupported ir_version {}: {error}; use a build that supports this schema",
             ir.ir_version
         ));
     }
@@ -1410,36 +1250,11 @@ pub fn validate_schema_ir(ir: &SchemaIR) -> Result<()> {
         ));
     }
     let required = required_features(ir);
-    if ir.ir_version == SCHEMA_IR_VERSION_FEATURES {
-        if ir.features.is_empty() {
-            return invalid_ir(format!(
-                "ir_version {SCHEMA_IR_VERSION_FEATURES} carries no feature name"
-            ));
-        }
-        if ir.features != required {
-            return invalid_ir(format!(
-                "feature set {:?} does not match the declared features (expected {:?})",
-                ir.features, required
-            ));
-        }
-    } else {
-        if !ir.features.is_empty() {
-            return invalid_ir(format!(
-                "ir_version {} cannot carry a feature set",
-                ir.ir_version
-            ));
-        }
-        let expected = if required.contains(FEATURE_EDGE_KEYS) {
-            SCHEMA_IR_VERSION_EDGE_KEYS
-        } else {
-            SCHEMA_IR_VERSION
-        };
-        if ir.ir_version != expected {
-            return invalid_ir(format!(
-                "ir_version {} does not match the declared features (expected {expected})",
-                ir.ir_version
-            ));
-        }
+    if ir.features != required {
+        return invalid_ir(format!(
+            "feature set {:?} does not match the declared features (expected {:?})",
+            ir.features, required
+        ));
     }
     SchemaIdentityDomain::parse(ir.schema_identity_domain.as_str())?;
     if ir.next_identity_id == 0 {
@@ -1476,45 +1291,12 @@ pub fn validate_schema_ir(ir: &SchemaIR) -> Result<()> {
         }
         let mut property_names = HashSet::new();
         for property in entry.properties {
-            if ir.features.contains(FEATURE_SYSTEM_COLUMNS) {
-                if crate::schema::is_reserved_system_column_name(&property.name) {
-                    return invalid_ir(format!(
-                        "property '{}.{}' uses a name reserved for system columns \
-                         (names starting with '_')",
-                        entry.name, property.name
-                    ));
-                }
-            } else {
-                if is_reserved_storage_system_column(&property.name) {
-                    return invalid_ir(format!(
-                        "property '{}.{}' uses a name reserved for a virtual storage system \
-                         column; a graph created with a pre-RC Lance binary must be exported \
-                         with that binary, renamed, and rebuilt",
-                        entry.name, property.name
-                    ));
-                }
-                let legacy = SYSTEM_COLUMNS_LEGACY;
-                let collides = property.name == legacy.id
-                    || (entry.kind == TypeKind::Edge
-                        && (property.name == legacy.src || property.name == legacy.dst));
-                if collides {
-                    return invalid_ir(format!(
-                        "property '{}.{}' collides with this graph's physical column of \
-                         the same name; only graphs created with the system-columns feature admit this property",
-                        entry.name, property.name
-                    ));
-                }
-                let current = SYSTEM_COLUMNS_V3;
-                let claims_upgrade_target = property.name == current.id
-                    || (entry.kind == TypeKind::Edge
-                        && (property.name == current.src || property.name == current.dst));
-                if claims_upgrade_target {
-                    return invalid_ir(format!(
-                        "property '{}.{}' is reserved for the system column upgrade (RFC 0040), \
-                         this build does not rename existing graphs",
-                        entry.name, property.name
-                    ));
-                }
+            if crate::schema::is_reserved_system_column_name(&property.name) {
+                return invalid_ir(format!(
+                    "property '{}.{}' uses a name reserved for system columns \
+                     (names starting with '_')",
+                    entry.name, property.name
+                ));
             }
             if !property_names.insert(property.name.as_str()) {
                 return invalid_ir(format!(
@@ -1672,7 +1454,7 @@ pub fn validate_schema_ir(ir: &SchemaIR) -> Result<()> {
                 }
             }
         }
-        validate_constraint_order(&node.constraints, &node.name, ir.system_columns())?;
+        validate_constraint_order(&node.constraints, &node.name)?;
         validate_constraints(
             TypeKind::Node,
             node.type_id,
@@ -1697,7 +1479,7 @@ pub fn validate_schema_ir(ir: &SchemaIR) -> Result<()> {
         }
         validate_type_ref(&edge.from_type, TypeKind::Node, &type_by_id)?;
         validate_type_ref(&edge.to_type, TypeKind::Node, &type_by_id)?;
-        validate_constraint_order(&edge.constraints, &edge.name, ir.system_columns())?;
+        validate_constraint_order(&edge.constraints, &edge.name)?;
         validate_constraints(
             TypeKind::Edge,
             edge.type_id,
@@ -1736,17 +1518,11 @@ fn validate_annotations(annotations: &[Annotation], entity: &str) -> Result<()> 
     Ok(())
 }
 
-/// Checks that persisted constraints are sorted and unique. The sort key is
-/// projected with the IR's own system column spellings, because the stored
-/// order was established under them and must not shift underneath it.
-fn validate_constraint_order(
-    constraints: &[ConstraintIR],
-    entity: &str,
-    system_columns: SystemColumns,
-) -> Result<()> {
+/// Check persisted constraints in the canonical source order.
+fn validate_constraint_order(constraints: &[ConstraintIR], entity: &str) -> Result<()> {
     let keys = constraints
         .iter()
-        .map(|constraint| constraint_sort_key(&constraint_from_ir(constraint, system_columns)))
+        .map(|constraint| constraint_sort_key(&constraint_from_ir(constraint)))
         .collect::<Vec<_>>();
     if keys.windows(2).any(|pair| pair[0] >= pair[1]) {
         return invalid_ir(format!(
@@ -1906,6 +1682,16 @@ fn validate_constraints(
             match field {
                 FieldRefIR::Property(reference) => {
                     validate_property_ref(reference, Some(owner_id), types, properties)?;
+                    if matches!(constraint, ConstraintIR::Unique { .. })
+                        && let Some(kind) = crate::schema::unsupported_unique_type(
+                            &properties[&reference.property_id].1.prop_type,
+                        )
+                    {
+                        return invalid_ir(format!(
+                            "@unique is not supported on {kind} property {}.{}",
+                            reference.owner_type_name, reference.property_name
+                        ));
+                    }
                 }
                 FieldRefIR::System(_) if !system_refs_allowed => {
                     return invalid_ir(
@@ -1952,6 +1738,10 @@ fn ensure_sorted_unique<'a>(values: impl IntoIterator<Item = &'a str>, entity: &
 fn invalid_ir<T>(message: String) -> Result<T> {
     Err(SchemaIdentityError::InvalidIr(message).into())
 }
+
+#[cfg(test)]
+#[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
 
 #[cfg(test)]
 mod tests {
@@ -2235,16 +2025,37 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
     }
 
     #[test]
-    fn new_graphs_stamp_the_feature_version_with_system_columns() {
-        let shape = compile_schema_shape(
-            &parse_schema("node P { n: String } edge E: P -> P { @unique(src, dst) }").unwrap(),
-        )
-        .unwrap();
-        let error = initialize_schema_ir(domain(), &shape).unwrap_err();
-        assert!(
-            error.to_string().contains("the system field is '@dst'"),
-            "{error}"
+    fn stored_writer_specimens() {
+        let source = "node P { n: String } edge E: P -> P { @key(@src, @dst) }";
+        let ir = initialize(source);
+        let current = schema_ir_pretty_json(&ir).unwrap();
+        let original = specimen::specimen(
+            schema_ir::FORMAT.id,
+            ir.ir_version,
+            "body.json",
+            current.as_bytes(),
+            specimen::Description {
+                input: &format!(
+                    "Schema identity domain {} with source {source}",
+                    domain().as_str()
+                ),
+                expected: "The catalog contains P and the edge E keyed by both system endpoints",
+                varying: "none",
+            },
         );
+        assert_eq!(current.as_bytes(), original, "schema IR writer changed");
+        let captured: SchemaIR = serde_json::from_slice(&original).unwrap();
+        validate_schema_ir(&captured).unwrap();
+        assert_eq!(captured, ir);
+        let catalog = build_catalog_from_ir(&captured).unwrap();
+        assert_eq!(
+            catalog.edge_types["E"].key.as_deref(),
+            Some(&["__src".to_string(), "__dst".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn new_graphs_stamp_the_feature_version_with_system_columns() {
         let unkeyed = initialize("node P { n: String } edge E: P -> P { s: String }");
         assert_eq!(unkeyed.ir_version, SCHEMA_IR_VERSION_FEATURES);
         assert_eq!(unkeyed.features, features(&[FEATURE_SYSTEM_COLUMNS]));
@@ -2254,59 +2065,6 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
         assert_eq!(
             keyed.features,
             features(&[FEATURE_EDGE_KEYS, FEATURE_SYSTEM_COLUMNS])
-        );
-    }
-
-    #[test]
-    fn legacy_graphs_stamp_the_base_number_and_return_to_it_when_the_last_key_drops() {
-        let keyed = into_legacy_vintage(initialize(
-            "node P { n: String } edge E: P -> P { @key(@src, @dst) }",
-        ));
-        assert_eq!(keyed.ir_version, SCHEMA_IR_VERSION_FEATURES);
-        assert_eq!(keyed.features, features(&[FEATURE_EDGE_KEYS]));
-        assert_eq!(keyed.system_columns(), SYSTEM_COLUMNS_LEGACY);
-        let unkeyed_shape =
-            compile_schema_shape(&parse_schema("node P { n: String }").unwrap()).unwrap();
-        let resolved = resolve_schema_ir(&keyed, &unkeyed_shape).unwrap().schema_ir;
-        assert_eq!(resolved.ir_version, SCHEMA_IR_VERSION);
-        assert!(resolved.features.is_empty());
-        assert_eq!(resolved.system_columns(), SYSTEM_COLUMNS_LEGACY);
-    }
-
-    #[test]
-    fn legacy_image_vintage_drops_the_properties_only_the_upgraded_namespace_admits() {
-        let accepted = initialize(
-            "node P { n: String @key\n id: String?\n @unique(id) }\n\
-             edge E: P -> P { src: String?\n dst: I32?\n w: String?\n @unique(src, dst) }",
-        );
-        validate_schema_ir(&accepted).expect("the upgraded namespace admits id/src/dst");
-        let names = |properties: &[PropertyIR]| {
-            properties
-                .iter()
-                .map(|property| property.name.clone())
-                .collect::<Vec<_>>()
-        };
-        let image = into_legacy_image_vintage(accepted);
-        assert_eq!(image.system_columns(), SYSTEM_COLUMNS_LEGACY);
-        validate_schema_ir(&image).expect("the image catalog validates at the legacy vintage");
-        assert_eq!(names(&image.nodes[0].properties), ["n"]);
-        assert_eq!(names(&image.edges[0].properties), ["w"]);
-        assert!(
-            matches!(&image.nodes[0].constraints[..], [ConstraintIR::Key { .. }]),
-            "only the @key on n survives, the @unique(id) goes with its property: {:?}",
-            image.nodes[0].constraints
-        );
-        assert!(image.edges[0].constraints.is_empty());
-
-        let untouched = into_legacy_image_vintage(initialize(
-            "node P { n: String } edge E: P -> P { w: String? @unique(@src, @dst) }",
-        ));
-        assert_eq!(names(&untouched.nodes[0].properties), ["n"]);
-        assert_eq!(names(&untouched.edges[0].properties), ["w"]);
-        assert_eq!(
-            untouched.edges[0].constraints.len(),
-            1,
-            "a constraint on system fields survives"
         );
     }
 
@@ -2324,36 +2082,28 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
             resolved.features,
             features(&[FEATURE_EDGE_KEYS, FEATURE_SYSTEM_COLUMNS])
         );
-        assert_eq!(resolved.system_columns(), SYSTEM_COLUMNS_V3);
-    }
-
-    #[test]
-    fn merged_edge_key_number_is_accepted_on_load_and_never_emitted() {
-        let mut merged = into_legacy_vintage(initialize(
-            "node P { n: String } edge E: P -> P { @key(@src, @dst) }",
-        ));
-        merged.features.clear();
-        merged.ir_version = SCHEMA_IR_VERSION_EDGE_KEYS;
-        validate_schema_ir(&merged).expect("a keyed IR stamped 4 before the feature set loads");
-        let unkeyed_shape =
-            compile_schema_shape(&parse_schema("node P { n: String }").unwrap()).unwrap();
-        let resolved = resolve_schema_ir(&merged, &unkeyed_shape)
-            .unwrap()
-            .schema_ir;
-        assert_eq!(resolved.ir_version, SCHEMA_IR_VERSION);
+        assert_eq!(
+            build_catalog_from_ir(&resolved).unwrap().system_columns,
+            SYSTEM_COLUMNS_V3
+        );
     }
 
     #[test]
     fn validation_rejects_ir_version_feature_mismatch() {
         let keyed = initialize("node P { n: String } edge E: P -> P { @key(@src, @dst) }");
-        let mut spoofed_low = keyed.clone();
-        spoofed_low.ir_version = SCHEMA_IR_VERSION;
-        assert!(validate_schema_ir(&spoofed_low).is_err());
-
         let unkeyed = initialize("node P { n: String }");
-        let mut spoofed_number = unkeyed.clone();
-        spoofed_number.ir_version = SCHEMA_IR_VERSION_EDGE_KEYS;
-        assert!(validate_schema_ir(&spoofed_number).is_err());
+        for (ir, version) in [(&unkeyed, 2), (&keyed, 4)] {
+            let mut historical = ir.clone();
+            historical.ir_version = version;
+            historical.features.clear();
+            assert!(!is_supported_ir_version(version));
+            let error = validate_schema_ir(&historical).unwrap_err().to_string();
+            assert!(error.contains("unsupported ir_version"), "{error}");
+        }
+
+        let mut bare_keyed = keyed.clone();
+        bare_keyed.features.remove(FEATURE_SYSTEM_COLUMNS);
+        assert!(validate_schema_ir(&bare_keyed).is_err());
 
         let mut empty_set = unkeyed.clone();
         empty_set.features.clear();
@@ -2371,10 +2121,6 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
                 .to_string()
                 .contains("time-travel-v9")
         );
-
-        let mut legacy_unkeyed_at_edge_key_number = into_legacy_vintage(unkeyed);
-        legacy_unkeyed_at_edge_key_number.ir_version = SCHEMA_IR_VERSION_EDGE_KEYS;
-        assert!(validate_schema_ir(&legacy_unkeyed_at_edge_key_number).is_err());
     }
 
     #[test]
@@ -2427,66 +2173,19 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
                 assert!(error.contains(name), "unexpected error: {error}");
             }
         }
-
-        let legacy = into_legacy_vintage(accepted.clone());
-        for name in RESERVED {
-            let mut malformed = legacy.clone();
-            malformed.nodes[0].properties[0].name = name.to_string();
-            let error = validate_schema_ir(&malformed).unwrap_err().to_string();
-            assert!(
-                error.contains("exported"),
-                "legacy IRs keep the historical Lance-name refusal for {name}: {error}"
-            );
-        }
-        let mut similar = legacy.clone();
-        similar.nodes[0].properties[0].name = "_row_id".to_string();
-        validate_schema_ir(&similar)
-            .expect("legacy graphs may carry underscore-leading user properties");
-        for (owner, name) in [
-            ("node", "id"),
-            ("edge", "id"),
-            ("edge", "src"),
-            ("edge", "dst"),
-        ] {
-            let mut malformed = legacy.clone();
-            match owner {
-                "node" => malformed.nodes[0].properties[0].name = name.to_string(),
-                "edge" => malformed.edges[0].properties[0].name = name.to_string(),
-                _ => unreachable!(),
-            }
-            let error = validate_schema_ir(&malformed).unwrap_err().to_string();
-            assert!(
-                error.contains("collides with this graph's physical"),
-                "unexpected error for legacy {owner}.{name}: {error}"
-            );
-        }
-        let mut node_src = legacy.clone();
-        node_src.nodes[0].properties[0].name = "src".to_string();
-        validate_schema_ir(&node_src)
-            .expect("'src' collides with nothing on legacy nodes and stays valid");
-
-        for (owner, name) in [("node", "__id"), ("edge", "__src"), ("edge", "__dst")] {
-            let mut malformed = legacy.clone();
-            match owner {
-                "node" => malformed.nodes[0].properties[0].name = name.to_string(),
-                "edge" => malformed.edges[0].properties[0].name = name.to_string(),
-                _ => unreachable!(),
-            }
-            let error = validate_schema_ir(&malformed).unwrap_err().to_string();
-            assert!(
-                error.contains("reserved for the system column upgrade"),
-                "unexpected error for legacy {owner}.{name}: {error}"
-            );
-        }
-        let mut node_dunder_src = legacy.clone();
-        node_dunder_src.nodes[0].properties[0].name = "__src".to_string();
-        validate_schema_ir(&node_dunder_src)
-            .expect("'__src' collides with nothing on legacy nodes and stays valid");
     }
 
     #[test]
     fn validation_rejects_ir_only_constraint_shapes() {
         let accepted = initialize("node N { np: String } edge E: N -> N { ep: String }");
+
+        let mut list_unique = initialize("node N { np: String @unique }");
+        list_unique.nodes[0].properties[0].prop_type.list = true;
+        let error = validate_schema_ir(&list_unique).unwrap_err().to_string();
+        assert!(
+            error.contains("@unique is not supported on list"),
+            "{error}"
+        );
 
         let mut edge_key = accepted.clone();
         edge_key.edges[0]
@@ -2556,7 +2255,10 @@ edge Relates: Human -> Human @rename_from("Knows") { @unique(@src, @dst) }
             catalog.property_id("Person", "name"),
             Some(ir.nodes[0].properties[0].property_id)
         );
-        assert_eq!(catalog.node_types["Person"].key_property(), Some("name"));
+        assert_eq!(
+            catalog.node_types["Person"].key,
+            Some(vec!["name".to_owned()])
+        );
     }
 
     #[test]

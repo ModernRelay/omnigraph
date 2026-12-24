@@ -1,10 +1,8 @@
-//! Typed, versioned definitions for the OmniGraph benchmark harness.
+//! Typed, versioned definitions for the Omnigraph benchmark harness.
 //!
-//! A config pairs fixture/workload GQT, expands defaults and selects experiments.
-//! Each resolved case describes one experiment; sample counts remain outside
-//! experiment identity. Legacy case/suite readers are retained. The local runner consumes those resolved plans, canonical JSON is
-//! the durable telemetry authority, and OmniGraph provides a disposable query
-//! projection over that archive. Cloud orchestration is a later harness slice.
+//! Each case pairs a GQT dataset with a workload. The runner executes each
+//! resolved plan and records canonical JSON. Omnigraph provides a disposable
+//! query projection over the archive.
 //!
 //! Three levels, each inside the one before. The harness is this crate: it
 //! plans the points, prepares and resets the fixture, runs each repetition in
@@ -15,7 +13,6 @@
 #![recursion_limit = "512"]
 
 pub mod archive;
-pub mod branch_merge;
 pub mod case;
 pub mod catalog;
 pub mod check;
@@ -30,9 +27,6 @@ pub mod environment;
 mod executable;
 pub mod export;
 pub mod fixture_reference;
-#[doc(hidden)]
-#[cfg(test)]
-pub mod fixture_worker;
 pub mod gqt_case;
 #[doc(hidden)]
 pub mod gqt_evidence;
@@ -48,15 +42,12 @@ mod gqt_server_process;
 mod gqt_supervisor;
 #[doc(hidden)]
 pub mod gqt_worker;
-pub mod legacy;
 pub mod machine;
 pub mod model;
 pub mod not_finished;
 mod preparation;
 pub mod projection;
 pub mod real_graph;
-#[cfg(test)]
-pub mod real_graph_run;
 pub mod record;
 pub mod registered_fixture;
 pub mod reset;
@@ -65,20 +56,13 @@ pub mod runner;
 pub mod source_provenance;
 pub mod store;
 pub mod suite;
-#[cfg(test)]
-mod supervisor;
-#[doc(hidden)]
-#[cfg(test)]
-pub mod worker;
-#[doc(hidden)]
-#[cfg(test)]
-pub mod worker_protocol;
 
-pub use case::{CaseV1, PointIdentityV1, ValidatedCase, load_case, parse_case, validate_case};
+pub use case::{load_case, parse_case, validate_case};
 pub use fixture_reference::{
     FixtureReferenceV1, NormalizedFixtureReferenceV1, load_fixture_reference,
     normalize_fixture_reference, parse_fixture_reference,
 };
+pub use gqt_case::{GqtCaseV1, GqtPointIdentityV1, PlannedGqt};
 pub use model::{Diagnostic, DiagnosticSeverity, ValidationOutcome};
 pub use not_finished::{NotFinishedBudget, NotFinishedRun};
 pub use runner::{BuildEvidence, RUNNER_OUTPUT_VERSION, RunnerError};
@@ -96,7 +80,7 @@ pub const SUITE_FORMAT_VERSION: u32 = 1;
 pub const POINT_IDENTITY_VERSION: u32 = 1;
 
 /// Version of the CLI's resolved, execution-free suite-plan projection.
-pub const PLAN_FORMAT_VERSION: u32 = 1;
+pub const PLAN_FORMAT_VERSION: u32 = 2;
 
 pub use gqt_runner::{RunExecution, RunOptions, SuiteExecution, execute_run, execute_suite};
 

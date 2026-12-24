@@ -423,10 +423,8 @@ impl TypedExpr {
         }
     }
 
-    /// The alias an unaliased meta-field projection needs: the executor keys
-    /// a projection by its physical column, which is vintage-specific, so the
-    /// logical `var.@id` rides as the alias and result columns read as the
-    /// query wrote them.
+    /// The executor keys projections by physical column. Preserve the
+    /// logical name, such as `var.@id`, as the result alias.
     pub(crate) fn meta_field_result_key(&self) -> Option<String> {
         match self {
             Self::PropAccess {
@@ -849,7 +847,6 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
 
     refuse_reserved_variable_names(&query.match_clause)?;
 
-    // Typecheck match clauses
     let clauses = typecheck_clauses(
         catalog,
         &query.match_clause,
@@ -1055,8 +1052,7 @@ fn refuse_rrf_over_one_component(
     ))
 }
 
-/// T42 (RFC 2026-09-24-shared-expression-model, "Order keys bind against the
-/// return list"): a property key has a hidden column only on ungrouped rows;
+/// T42 (RFC 2026-09-24-shared-expression-model): a property key has a hidden column only on ungrouped rows;
 /// the leading rank key is the search node's; others bind to return.
 fn bind_order_key(
     index: usize,

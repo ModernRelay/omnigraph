@@ -379,7 +379,6 @@ async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_is
     }
 }
 
-/// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
 }
@@ -2974,7 +2973,7 @@ async fn branch_merge_records_single_latest_commit_with_two_parents() {
 // true current head. These two tests are RED before that fix, GREEN after.
 
 /// Non-strict insert: the fork is pre-existing (commit_all rebases the manifest
-/// regardless of the stale head), independent of Fix 1.
+/// regardless of the stale head).
 #[tokio::test]
 async fn same_branch_insert_after_external_commit_is_linear() {
     let dir = tempfile::tempdir().unwrap();
@@ -4329,7 +4328,7 @@ async fn branch_merge_reports_unique_violation_conflict() {
     }
 }
 
-/// Regression for the MR-983 follow-up: branch merge must enforce an edge
+/// Branch merge must enforce an edge
 /// composite `@unique(@src, @dst)` as a true composite key, like intake, so two
 /// branches inserting the same `(__src, __dst)` pair conflict on merge.
 #[tokio::test]
@@ -4543,6 +4542,90 @@ async fn branch_api_rejects_reserved_main_and_same_source_target_merge() {
     db.sync_branch("feature").await.unwrap();
     let err = db.branch_delete("feature").await.unwrap_err();
     assert!(err.to_string().contains("currently active branch"));
+}
+
+/// A merge releases its source once it has captured it, so a delete bound to the merge
+/// keeps a source that took a write since, or that was deleted and created again. The HTTP
+/// half is `branch_merge_keeps_a_source_written_during_the_merge_issue_1723`.
+#[tokio::test]
+async fn branch_delete_merged_deletes_only_what_the_merge_read_issue_1723() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let insert = async |branch: &str, name: &str| {
+        mutate_branch(
+            &db,
+            branch,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", name)], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+    };
+
+    for (since, outcome) in [
+        ("nothing", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::AlreadyUpToDate),
+        ("a recreate", MergeOutcome::FastForward),
+    ] {
+        let case = format!("{outcome:?}, then {since}");
+        db.branch_create("feature").await.unwrap();
+        if outcome != MergeOutcome::AlreadyUpToDate {
+            insert("feature", &format!("merged {case}")).await;
+        }
+        let merge = db.branch_merge_as("feature", "main", None).await.unwrap();
+        assert_eq!(merge.outcome, outcome, "{case}");
+        match since {
+            "a write" => insert("feature", &format!("late {case}")).await,
+            "a recreate" => {
+                db.branch_delete("feature").await.unwrap();
+                db.branch_create("feature").await.unwrap();
+            }
+            _ => {}
+        }
+        let before = count_rows_branch(&db, "main", "node:Person").await;
+        let deleted = db.branch_delete_merged_as(&merge, None).await;
+        let live = db.branch_list().await.unwrap();
+        if since == "nothing" {
+            deleted.unwrap();
+            assert_eq!(live, vec!["main"], "{case}");
+            continue;
+        }
+        let refused = deleted.expect_err(&case);
+        assert_eq!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: {refused:?}"
+        );
+        let (refused, _) = refused.into_completion_evidence();
+        assert_eq!(
+            matches!(refused, OmniError::PreconditionFailed { .. }),
+            since == "a write",
+            "{case}: {refused:?}"
+        );
+        assert_eq!(live, vec!["main", "feature"], "{case}");
+        assert_eq!(
+            count_rows_branch(&db, "feature", "node:Person").await,
+            before + usize::from(since == "a write"),
+            "{case}: the branch keeps its rows"
+        );
+        db.branch_delete("feature").await.unwrap();
+    }
+
+    db.branch_create("feature").await.unwrap();
+    insert("feature", "proposed").await;
+    for unpublished in [
+        db.branch_merge_dry_run("feature", "main").await.unwrap(),
+        db.branch_merge_as_with_options("feature", "main", None, true)
+            .await
+            .unwrap(),
+    ] {
+        db.branch_delete_merged_as(&unpublished, None)
+            .await
+            .expect_err("main does not hold the source");
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
 
 #[tokio::test]

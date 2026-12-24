@@ -11,22 +11,8 @@ use crate::storage::{join_uri, storage_kind_for_uri};
 
 use super::TableIdentity;
 
-const MANIFEST_DIR: &str = "__manifest";
+pub(crate) const MANIFEST_DIR: &str = "__manifest";
 const HISTORY_DIR: &str = "__history";
-const BRANCH_IDENTIFIER_CAPTURE_ATTEMPTS: usize = 8;
-
-pub(crate) fn branch_ref_error(error: lance::Error, branch: &str) -> OmniError {
-    match error {
-        // Only Lance's typed ref miss proves logical branch absence. A generic
-        // object miss can be the branch's manifest or another required object
-        // and must remain an internal/storage failure rather than a public 404.
-        lance::Error::RefNotFound { .. } => OmniError::BranchNotFound {
-            branch: branch.to_string(),
-        },
-        other => OmniError::storage(other),
-    }
-}
-
 /// Whether a failed checkout of a tree's latest version found no version
 /// under its `_versions/`: Lance answers that listing with `NotFound`, and a
 /// version it listed whose manifest object is missing with `DatasetNotFound`.
@@ -40,7 +26,7 @@ pub(crate) fn tree_has_no_head(error: &lance::Error) -> bool {
     tree_never_written(error) || matches!(error, lance::Error::DatasetNotFound { .. })
 }
 
-/// A failed read of the tree a live row names (RFC "Branch existence in the
+/// A failed read of the tree a live row names (ADR "Branch existence in the
 /// catalog" §Readers): no version under its `_versions/` is the not-ready
 /// verdict, a row whose create wrote no tree; the rest is the read's own.
 pub(crate) fn branch_tree_error(error: lance::Error, branch: &str) -> OmniError {
@@ -52,30 +38,35 @@ pub(crate) fn branch_tree_error(error: lance::Error, branch: &str) -> OmniError 
     }
 }
 
-/// Whether `main`'s rows decide graph branch existence. Lance uses the
-/// registered native ref to open its physical tree.
-pub fn has_branch_rows(main: &Dataset) -> bool {
-    crate::migrations::guard_stamp(main).is_ok_and(crate::migrations::supports_branch_rows)
-}
-
-/// The error of a branch checkout from `main` at `resolution`: the tree's
-/// for its latest version at or above the branch-row stamp, the ref's below
-/// it; a known version that is missing is the storage miss it is.
+/// A missing known version is a storage miss. A new branch may still lack a tree.
 pub(crate) fn branch_open_error(
     main: &Dataset,
     resolution: VersionResolution,
     error: lance::Error,
     branch: &str,
 ) -> OmniError {
-    match (has_branch_rows(main), resolution) {
-        (true, VersionResolution::Latest) => branch_tree_error(error, branch),
-        (true, VersionResolution::At(_)) => OmniError::storage(error),
-        (false, _) => branch_ref_error(error, branch),
+    if let Err(error) = crate::migrations::guard_stamp(main) {
+        return error;
+    }
+    match resolution {
+        VersionResolution::Latest => branch_tree_error(error, branch),
+        VersionResolution::At(_) => OmniError::storage(error),
     }
 }
 
 pub fn manifest_uri(root: &str) -> String {
     format!("{}/{}", root.trim_end_matches('/'), MANIFEST_DIR)
+}
+
+/// The graph root of a `__manifest` dataset: its URI less `__manifest` and,
+/// on a branch, less `tree/<native>` after it; `None` for another dataset.
+#[cfg(test)]
+pub(crate) fn graph_root_of(dataset: &Dataset) -> Option<String> {
+    let uri = dataset.uri().trim_end_matches('/');
+    let marker = format!("/{MANIFEST_DIR}");
+    let at = uri.rfind(&marker)?;
+    let rest = &uri[at + marker.len()..];
+    (rest.is_empty() || rest.starts_with("/tree/")).then(|| uri[..at].to_string())
 }
 
 /// The `__history` dataset of the graph at `root`, a sibling of `__manifest`
@@ -85,26 +76,10 @@ pub fn history_uri(root: &str) -> String {
 }
 
 /// Resolve a logical graph branch to its live native manifest ref.
-///
-/// The manifest dataset's ref list is the branch registry: a logical branch is
-/// live iff exactly one native ref splits back to it (see `branch_names`).
-/// Only that branch's own refs are read, so another branch's concurrent
-/// retirement cannot fail this lookup. Absence is the typed public miss; more
-/// than one incarnation fails loudly.
-pub(crate) async fn resolve_native_manifest_branch(
-    dataset: &Dataset,
-    logical: &str,
-) -> Result<String> {
-    if has_branch_rows(dataset) {
-        return crate::BranchRows::decode(dataset.manifest())?
-            .by_logical(logical)
-            .map(|row| row.native.clone())
-            .ok_or_else(|| OmniError::BranchNotFound {
-                branch: logical.to_string(),
-            });
-    }
-    crate::branch_control::resolve_live_native_branch(dataset, logical)
-        .await?
+pub(crate) fn resolve_native_manifest_branch(dataset: &Dataset, logical: &str) -> Result<String> {
+    crate::BranchRows::decode(dataset.manifest())?
+        .by_logical(logical)
+        .map(|row| row.native.clone())
         .ok_or_else(|| OmniError::BranchNotFound {
             branch: logical.to_string(),
         })
@@ -125,8 +100,7 @@ pub async fn open_manifest_dataset_with_session(
 }
 
 /// [`open_manifest_dataset_with_session`] keeping the main the branch was
-/// resolved through, whose rows answer the branch's identifier at or above
-/// the branch-row stamp; `None` when main itself was opened.
+/// resolved through. No separate main is needed on main itself.
 pub(crate) async fn open_manifest_dataset_through_main(
     root_uri: &str,
     branch: Option<&str>,
@@ -137,7 +111,7 @@ pub(crate) async fn open_manifest_dataset_through_main(
         return Ok((main, None));
     };
     let main = open_main_manifest(root_uri, VersionResolution::Latest, control_session).await?;
-    let native = resolve_native_manifest_branch(&main, branch).await?;
+    let native = resolve_native_manifest_branch(&main, branch)?;
     let dataset = checkout_manifest_branch(&main, &native, VersionResolution::Latest)
         .await
         .map_err(|error| branch_open_error(&main, VersionResolution::Latest, error, branch))?;
@@ -206,7 +180,7 @@ async fn open_manifest_branch(
         return open_main_manifest(root_uri, resolution, control_session).await;
     };
     let main = open_main_manifest(root_uri, VersionResolution::Latest, control_session).await?;
-    let native = resolve_native_manifest_branch(&main, branch).await?;
+    let native = resolve_native_manifest_branch(&main, branch)?;
     checkout_manifest_branch(&main, &native, resolution)
         .await
         .map_err(|error| branch_open_error(&main, resolution, error, branch))
@@ -224,6 +198,7 @@ async fn open_manifest_native(
         return open_main_manifest(root_uri, resolution, control_session).await;
     };
     let main = open_main_manifest(root_uri, VersionResolution::Latest, control_session).await?;
+    crate::migrations::guard_stamp(&main)?;
     checkout_manifest_branch(&main, native, resolution)
         .await
         .map_err(|error| {
@@ -297,7 +272,7 @@ pub async fn checkout_manifest_branch(
     match resolution {
         VersionResolution::Latest => {
             let result = main.checkout_branch(native).await;
-            if matches!(&result, Err(lance::Error::RefNotFound { .. })) && has_branch_rows(main) {
+            if matches!(&result, Err(lance::Error::RefNotFound { .. })) {
                 // Registration precedes both the native ref and the clone. A
                 // missing ref on a tree with existing versions is damage.
                 use futures::TryStreamExt;
@@ -332,8 +307,7 @@ pub async fn checkout_manifest_branch(
 /// One manifest branch opened at its latest version with the lifetime that
 /// selected it: the identifier, the native name the logical branch resolved
 /// to (`None` for main), and the main the branch resolved through (`None` for
-/// main), whose rows answer the branch's existence without a request at or
-/// above [`crate::migrations::BRANCH_ROWS_STAMP`].
+/// main), whose rows answer branch existence without a request.
 pub(crate) struct OpenedBranch {
     pub(crate) dataset: Dataset,
     pub(crate) branch_identifier: BranchIdentifier,
@@ -353,7 +327,7 @@ impl OpenedBranch {
     }
 }
 
-/// RFC "Branch existence in the catalog" §Readers: a chain whose head carries
+/// ADR "Branch existence in the catalog" §Readers: a chain whose head carries
 /// a tombstone refuses a reader's open and refresh with `branch_deleted`; the
 /// delete's own open and the collector's inventory read the row and go on.
 pub(crate) fn refuse_tombstoned(opened: &OpenedBranch, branch: Option<&str>) -> Result<()> {
@@ -374,14 +348,7 @@ pub(crate) fn refuse_tombstoned(opened: &OpenedBranch, branch: Option<&str>) -> 
 /// Open one manifest branch together with the exact Lance branch lifetime
 /// that selected it and the native name the logical branch resolved to.
 ///
-/// At or above the branch-row stamp the lifetime is the row of the main
-/// opened here, and the tree is checked out by that row's native name. Below
-/// it, `checkout_branch` and `BranchContents` are separate reads: surrounding
-/// the checkout with identifier reads prevents a concurrent delete/recreate
-/// from pairing an old checked-out dataset with the replacement branch's
-/// identity. A later recreation is harmless: the returned identifier remains
-/// the witness for this pinned dataset and the coordinator's freshness probe
-/// will observe the new identity.
+/// The lifetime is captured from main’s row, then checked out by its native name.
 pub(crate) async fn open_manifest_branch_with_identifier(
     root_uri: &str,
     branch: Option<&str>,
@@ -395,54 +362,26 @@ pub(crate) async fn open_manifest_branch_with_identifier(
         crate::instrumentation::manifest_wrapper(),
     )
     .await?;
+    crate::migrations::guard_stamp(&dataset)?;
     let Some(branch) = branch.filter(|branch| *branch != "main") else {
         return Ok(OpenedBranch::main(dataset));
     };
-    if crate::migrations::supports_branch_rows(crate::migrations::guard_stamp(&dataset)?) {
-        let row = crate::BranchRows::decode(dataset.manifest())?
-            .by_logical(branch)
-            .cloned()
-            .ok_or_else(|| OmniError::BranchNotFound {
-                branch: branch.to_string(),
-            })?;
-        let branch_dataset =
-            checkout_manifest_branch(&dataset, &row.native, VersionResolution::Latest)
-                .await
-                .map_err(|error| branch_tree_error(error, branch))?;
-        return Ok(OpenedBranch {
-            dataset: branch_dataset,
-            branch_identifier: row.identifier,
-            native_branch: Some(row.native),
-            main: Some(dataset),
-        });
-    }
-    let native = resolve_native_manifest_branch(&dataset, branch).await?;
-
-    for _ in 0..BRANCH_IDENTIFIER_CAPTURE_ATTEMPTS {
-        let before = crate::branch_control::get_branch_identifier(&dataset, &native)
-            .await
-            .map_err(|error| branch_ref_error(error, branch))?;
-        let branch_dataset = dataset
-            .checkout_branch(&native)
-            .await
-            .map_err(|error| branch_ref_error(error, branch))?;
-        let after = crate::branch_control::get_branch_identifier(&dataset, &native)
-            .await
-            .map_err(|error| branch_ref_error(error, branch))?;
-        if before == after {
-            return Ok(OpenedBranch {
-                dataset: branch_dataset,
-                branch_identifier: before,
-                native_branch: Some(native),
-                main: Some(dataset),
-            });
-        }
-        tokio::task::yield_now().await;
-    }
-
-    Err(OmniError::manifest_conflict(format!(
-        "manifest branch '{branch}' changed repeatedly during coherent open; retry"
-    )))
+    let row = crate::BranchRows::decode(dataset.manifest())?
+        .by_logical(branch)
+        .cloned()
+        .ok_or_else(|| OmniError::BranchNotFound {
+            branch: branch.to_string(),
+        })?;
+    let branch_dataset = checkout_manifest_branch(&dataset, &row.native, VersionResolution::Latest)
+        .await
+        .map_err(|error| branch_tree_error(error, branch))?;
+    crate::migrations::guard_stamp(&branch_dataset)?;
+    Ok(OpenedBranch {
+        dataset: branch_dataset,
+        branch_identifier: row.identifier,
+        native_branch: Some(row.native),
+        main: Some(dataset),
+    })
 }
 
 pub(crate) fn table_object_id(identity: TableIdentity) -> String {

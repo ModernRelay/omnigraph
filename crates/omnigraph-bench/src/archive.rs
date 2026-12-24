@@ -3333,7 +3333,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
         assert_eq!(
             loaded[0].record,
-            AnyRunRecordV1::Legacy(Box::new(record.clone()))
+            AnyRunRecordV1::Gqt(Box::new(record.clone()))
         );
         assert_eq!(loaded[0].receipt.record_sha256, first.record_sha256);
         assert!(!loaded[0].receipt.newly_published);
@@ -3383,7 +3383,7 @@ mod tests {
 
         assert_eq!(
             load_archive(&archive).unwrap()[0].record,
-            AnyRunRecordV1::Legacy(Box::new(record.clone()))
+            AnyRunRecordV1::Gqt(Box::new(record.clone()))
         );
         assert!(archive.join(receipt.object_relative_path).is_file());
         assert!(archive.join(receipt.pointer_relative_path).is_file());
@@ -3611,7 +3611,7 @@ mod tests {
         assert_eq!(remaining_pointer_directory_sync_failures(), 0);
         assert_eq!(
             load_archive(archive.path()).unwrap()[0].record,
-            AnyRunRecordV1::Legacy(Box::new(record.clone()))
+            AnyRunRecordV1::Gqt(Box::new(record.clone()))
         );
     }
 
@@ -3722,7 +3722,7 @@ mod tests {
         );
         assert_eq!(
             load_archive(&archive).unwrap()[0].record,
-            AnyRunRecordV1::Legacy(Box::new(record.clone()))
+            AnyRunRecordV1::Gqt(Box::new(record.clone()))
         );
     }
 
@@ -3819,7 +3819,7 @@ mod tests {
         assert_eq!(remaining_pointer_directory_sync_failures(), 0);
         assert_eq!(
             load_archive(archive.path()).unwrap()[0].record,
-            AnyRunRecordV1::Legacy(Box::new(record.clone()))
+            AnyRunRecordV1::Gqt(Box::new(record.clone()))
         );
 
         inject_pointer_directory_sync_failures(std::iter::repeat_n(
@@ -3963,7 +3963,8 @@ mod tests {
         let original = crate::record::tests::valid_record_fixture();
         publish_record(&archive, &original).unwrap();
         let mut forged_external_root = original.clone();
-        forged_external_root.machine.machine_label = format!("hostname-sha256:{}", "b".repeat(64));
+        forged_external_root.machine.as_mut().unwrap().machine_label =
+            format!("hostname-sha256:{}", "b".repeat(64));
         publish_record(&replacement, &forged_external_root).unwrap();
 
         let mut inventory = iter_archive(&archive).unwrap();
@@ -3982,18 +3983,18 @@ mod tests {
             .0;
         assert_eq!(
             anchored.record,
-            AnyRunRecordV1::Legacy(Box::new(original.clone()))
+            AnyRunRecordV1::Gqt(Box::new(original.clone()))
         );
         assert_ne!(
             anchored.record,
-            AnyRunRecordV1::Legacy(Box::new(forged_external_root))
+            AnyRunRecordV1::Gqt(Box::new(forged_external_root))
         );
 
         fs::rename(&archive, &replacement).unwrap();
         fs::rename(&displaced, &archive).unwrap();
         assert_eq!(
             inventory.next().unwrap().unwrap().record,
-            AnyRunRecordV1::Legacy(Box::new(original))
+            AnyRunRecordV1::Gqt(Box::new(original))
         );
     }
 
@@ -4076,6 +4077,80 @@ mod tests {
         assert!(error.to_string().contains(path.to_string_lossy().as_ref()));
     }
 
+    // Stage bytes and return their matching unpublished invocation pointer.
+    #[cfg(unix)]
+    fn stage_record(archive: &Path, invocation_id: &str, bytes: &[u8]) -> (PathBuf, Vec<u8>) {
+        let digest = sha256_bytes(bytes);
+        let object_relative_path = object_relative_path(&digest);
+        install_immutable(
+            archive,
+            &archive.join(&object_relative_path),
+            bytes,
+            MAX_ARCHIVE_RECORD_BYTES,
+        )
+        .unwrap();
+        let pointer_path = archive.join(pointer_relative_path(invocation_id).unwrap());
+        let pointer_bytes = serde_json::to_vec(&InvocationPointerV1 {
+            archive_format_version: ARCHIVE_FORMAT_VERSION,
+            invocation_id: invocation_id.into(),
+            record_sha256: digest,
+            object_relative_path,
+        })
+        .unwrap();
+        (pointer_path, pointer_bytes)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unsupported_record_after_a_valid_one_refuses_the_whole_archive_and_rebuild() {
+        use crate::projection::{list_points, rebuild_projection};
+
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let projection = root.path().join("projection");
+        preflight_archive_publication(&archive).unwrap();
+        let empty = rebuild_projection(&archive, &projection).await.unwrap();
+        let mut record = crate::record::tests::valid_record_fixture();
+        let first = publish_record(&archive, &record).unwrap();
+
+        // Both the pointer and the object digest match the unsupported bytes.
+        record.invocation.invocation_id.replace_range(25..26, "B");
+        let unsupported = String::from_utf8(canonical_record_bytes(&record).unwrap())
+            .unwrap()
+            .replacen(
+                r#""scenario":"gqt-v1""#,
+                r#""scenario":"branch-merge-v1""#,
+                1,
+            );
+        let (path, pointer) = stage_record(
+            &archive,
+            &record.invocation.invocation_id,
+            unsupported.as_bytes(),
+        );
+        install_immutable(&archive, &path, &pointer, MAX_POINTER_BYTES).unwrap();
+
+        let mut inventory = iter_archive(&archive).unwrap();
+        assert_eq!(
+            inventory.next().unwrap().unwrap().receipt.invocation_id,
+            first.invocation_id
+        );
+        assert_eq!(
+            inventory.next().unwrap().unwrap_err().code,
+            "archive_record_invalid"
+        );
+        assert!(inventory.next().is_none());
+        assert_eq!(
+            load_archive(&archive).unwrap_err().code,
+            "archive_record_invalid"
+        );
+
+        let error = rebuild_projection(&archive, &projection).await.unwrap_err();
+        assert_eq!(error.code, "projection_archive_invalid");
+        let page = list_points(&projection).await.unwrap();
+        assert_eq!(page.generation_id, empty.generation_id);
+        assert!(page.rows.is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn inventory_capture_waits_for_pointer_publication_and_then_is_fixed() {
@@ -4091,24 +4166,8 @@ mod tests {
         let mut second = first.clone();
         second.invocation.invocation_id.replace_range(25..26, "B");
         let bytes = canonical_record_bytes(&second).unwrap();
-        let digest = sha256_bytes(&bytes);
-        let object_relative_path = object_relative_path(&digest);
-        install_immutable(
-            archive.path(),
-            &archive.path().join(&object_relative_path),
-            &bytes,
-            MAX_ARCHIVE_RECORD_BYTES,
-        )
-        .unwrap();
-        let pointer_relative_path =
-            pointer_relative_path(&second.invocation.invocation_id).unwrap();
-        let pointer_bytes = serde_json::to_vec(&InvocationPointerV1 {
-            archive_format_version: ARCHIVE_FORMAT_VERSION,
-            invocation_id: second.invocation.invocation_id,
-            record_sha256: digest,
-            object_relative_path,
-        })
-        .unwrap();
+        let (pointer_path, pointer_bytes) =
+            stage_record(archive.path(), &second.invocation.invocation_id, &bytes);
 
         let publication_lock = acquire_archive_lock(
             archive.path(),
@@ -4128,7 +4187,7 @@ mod tests {
 
         install_immutable(
             archive.path(),
-            &archive.path().join(pointer_relative_path),
+            &pointer_path,
             &pointer_bytes,
             MAX_POINTER_BYTES,
         )

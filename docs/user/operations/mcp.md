@@ -38,9 +38,9 @@ later unauthenticated request.
 ### Upgrade tool schemas
 
 After upgrading the server, reconnect clients and refresh cached tool schemas
-with `tools/list`. Since 0.14 the `access` tool returns `actor_id` instead of
-`actor`; clients with fixed response types must update those types before
-reconnecting. Its output matches the [HTTP access report](policy.md#learn-your-access).
+with `tools/list`. The `schema` tool returns `schema_source`, `system_columns` and
+`catalogue_source`. Since 0.14 `access` returns `actor_id` in place of `actor`, matching the
+[HTTP access report](policy.md#learn-your-access). Update fixed response types before reconnecting.
 Since 0.15 `queries` lists stored mutations too, marked `mutation: true`, and
 `mutate` no longer requires `query`.
 
@@ -60,8 +60,8 @@ WWW-Authenticate: Bearer resource_metadata="https://graphs.example.com/.well-kno
 
 When a bearer credential was presented and refused (bad signature, expired,
 wrong audience or organization), the challenge also carries
-`error="invalid_token"`, which tells a client to refresh or sign in again.
-Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
+`error="invalid_token"`, which tells a client to refresh or sign in again. A request with no `Authorization` header, several, another
+scheme or an empty `Bearer` counts as having no credential, so its challenge does not carry that error. Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
 
 Two refusals of a valid token carry no challenge, because signing in again
 issues a token for the same person and cannot help:

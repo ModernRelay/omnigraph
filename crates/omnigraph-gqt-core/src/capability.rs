@@ -28,21 +28,18 @@ pub enum Capability {
     Settings,
     /// The executor's plan (`--- expect plan`).
     Plan,
-    /// The frozen reference engine (`--- expect same as v1`).
-    ReferenceEngine,
     /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
     Indices,
-    /// Inline `--- csv` fixtures.
     CsvFixtures,
-    /// The engine knobs a header pins: `# traversal:`, `# csv_slice_bytes:`,
-    /// `# overwrite_chunk_rows:`, `# writer:`.
+    /// The engine knobs the header pins (`# traversal:`, `# csv_slice_bytes:`,
+    /// `# overwrite_chunk_rows:`, `# writer:`) and the `--- pin` section set.
     EngineKnobs,
     /// Files on the runner's own disk: a `load csv` source without a URI.
     LocalFiles,
 }
 
 impl Capability {
-    pub const ALL: [Capability; 13] = [
+    pub const ALL: [Capability; 12] = [
         Self::Seeds,
         Self::RequestLedger,
         Self::Reopen,
@@ -51,7 +48,6 @@ impl Capability {
         Self::Blocks,
         Self::Settings,
         Self::Plan,
-        Self::ReferenceEngine,
         Self::Indices,
         Self::CsvFixtures,
         Self::EngineKnobs,
@@ -69,7 +65,6 @@ impl Capability {
             Self::Blocks => "free-running blocks",
             Self::Settings => "settings",
             Self::Plan => "plan",
-            Self::ReferenceEngine => "reference engine",
             Self::Indices => "indices",
             Self::CsvFixtures => "csv fixtures",
             Self::EngineKnobs => "engine knobs",
@@ -94,7 +89,6 @@ const ENGINE_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
-    Capability::ReferenceEngine,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -110,7 +104,6 @@ const DST_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
-    Capability::ReferenceEngine,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -191,10 +184,10 @@ pub const NEED_TABLE: &[(&str, Capability)] = &[
     ("--- concurrent (free-running)", Capability::Blocks),
     ("settings statements and prefixes", Capability::Settings),
     ("--- expect plan", Capability::Plan),
-    ("--- expect same as v1", Capability::ReferenceEngine),
     ("--- expect requests", Capability::RequestLedger),
     ("search, fuzzy, nearest, rrf", Capability::Indices),
     ("--- csv", Capability::CsvFixtures),
+    ("--- pin", Capability::EngineKnobs),
     (
         "the # traversal:, # csv_slice_bytes:, # overwrite_chunk_rows: and # writer: pins",
         Capability::EngineKnobs,
@@ -263,6 +256,9 @@ impl Case {
         if self.seams.contains_key(&ordinal) {
             needs.push(Need::step(ordinal, "seam directives", Capability::Seams));
         }
+        if self.pins.contains_key(&ordinal) {
+            needs.push(Need::step(ordinal, "pin", Capability::EngineKnobs));
+        }
         match step {
             Step::Restart { .. } => needs.push(Need::step(ordinal, "restart", Capability::Reopen)),
             Step::Settings(_) => needs.push(Need::step(ordinal, "settings", Capability::Settings)),
@@ -273,13 +269,6 @@ impl Case {
             Step::Query(query) => {
                 if query.plan.is_some() {
                     needs.push(Need::step(ordinal, "expect plan", Capability::Plan));
-                }
-                if query.same_as_v1 {
-                    needs.push(Need::step(
-                        ordinal,
-                        "expect same as v1",
-                        Capability::ReferenceEngine,
-                    ));
                 }
             }
             Step::Control(control) => {
@@ -306,7 +295,19 @@ impl Case {
                         Capability::Plan,
                     ));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    needs.push(Need::step(
+                        ordinal,
+                        "expect plan on a branch merge",
+                        Capability::Plan,
+                    ));
+                }
             }
+            Step::Mutate(mutate) if mutate.plan.is_some() => needs.push(Need::step(
+                ordinal,
+                "expect plan on a mutation",
+                Capability::Plan,
+            )),
             Step::Show(show) if !show.prefix.is_empty() => needs.push(Need::step(
                 ordinal,
                 "show with a settings prefix",

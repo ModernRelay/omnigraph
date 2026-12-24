@@ -91,7 +91,6 @@ impl ContainsJoinFields<'_> {
     }
 }
 
-/// The fields of [`PhysicalNode::CsvSource`].
 #[derive(Debug, Clone, Copy)]
 pub struct CsvSourceFields<'p> {
     pub spec: &'p CsvSourceSpec,
@@ -99,7 +98,6 @@ pub struct CsvSourceFields<'p> {
     pub max_workers: u32,
 }
 
-/// The fields of [`PhysicalNode::DeltaSource`].
 #[derive(Debug, Clone, Copy)]
 pub struct DeltaSourceFields<'p> {
     pub spec: &'p DeltaSourceSpec,

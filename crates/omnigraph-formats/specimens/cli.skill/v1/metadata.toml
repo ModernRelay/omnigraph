@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Export the bundled skill to an empty directory"
+expected = "Recognize the skill and verify the structure of its path and digest map"
+varying = "skill_version, cli_version, http_contract and files track the bundled release"
+
+[files]
+"body.json" = "d196c2f52ba4a3d8bfa67351c2dc7cec9d79ca53893a58e9e0ca2efc3068a3e1"

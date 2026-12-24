@@ -1223,7 +1223,7 @@ async fn export_route_returns_jsonl_for_branch_snapshot() {
         .unwrap();
     drop(db);
 
-    // MR-723: tokens-without-policy is now default-deny. Install a
+    // Tokens without a policy are denied by default. Install a
     // permit-all policy alongside the bearer token so /export
     // (action=Export) passes Cedar evaluation. The test is exercising
     // export semantics, not policy — the policy is just enough to clear
@@ -1669,7 +1669,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let (temp, app) = app_for_loaded_graph_with_auth_tokens(&[("act-andrew", "token-one")]).await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -1725,7 +1724,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // The fork publishes before the rows, so a typed refusal of the rows
     // follows effects: the body says so, and the branch is there.
     let refused = IngestRequest {
-        check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Append,
@@ -1761,7 +1759,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // Onto a branch that exists, `from` forks nothing: the refused rows were
     // the load's one publication, and it did not happen.
     let unforked = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         ..refused
     };
@@ -1958,7 +1955,6 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     .unwrap();
     let app = build_app(state);
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
         mode: LoadMode::Replace,
@@ -1988,7 +1984,6 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2031,7 +2026,6 @@ async fn ingest_without_from_loads_into_existing_branch() {
             .unwrap();
     }
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2063,7 +2057,6 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2098,7 +2091,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2129,7 +2121,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
 async fn ingest_rejects_payloads_over_32_mib() {
     let (_temp, app) = app_for_loaded_graph().await;
     let oversize = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2792,6 +2783,81 @@ async fn branch_merge_receipts_keep_own_publication_when_a_later_writer_finishes
                 "neither result construction nor delivery may replay the merge"
             );
         }
+    }
+}
+
+/// The source takes writes while the merge runs. One confirmed after the merge captured
+/// the source must survive `delete_branch`.
+#[tokio::test(flavor = "multi_thread")]
+#[serial(branch_merge_pre_return)]
+async fn branch_merge_keeps_a_source_written_during_the_merge_issue_1723() {
+    use omnigraph::seams::catalog::BRANCH_MERGE_PRE_RETURN;
+
+    for outcome in ["fast_forward", "already_up_to_date"] {
+        let (_temp, app) = app_for_loaded_graph().await;
+        let insert = |name: &str| {
+            json_post(
+                "/mutate",
+                &json!({
+                    "query": MUTATION_QUERIES,
+                    "name": "insert_person",
+                    "params": {"name": name, "age": 31},
+                    "branch": "feature"
+                }),
+            )
+        };
+        let create = json_post("/mutate", &json!({"query": "branch create feature"}));
+        let (status, body) = json_response(&app, create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if outcome == "fast_forward" {
+            let (status, body) = json_response(&app, insert("Merged")).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+
+        let request = json_post(
+            "/branches/merge",
+            &json!({"source": "feature", "target": "main", "delete_branch": true}),
+        );
+        let request_app = app.clone();
+        let (start, started) = std::sync::mpsc::channel();
+        let request_thread = std::thread::spawn(move || {
+            started.recv().unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(json_response(&request_app, request))
+        });
+        let hold = Arc::new(omnigraph::seams::Hold::default());
+        let guard = BRANCH_MERGE_PRE_RETURN.install(Arc::new(MergeReturnHold {
+            thread: request_thread.thread().id(),
+            hold: hold.clone(),
+        }));
+        start.send(()).unwrap();
+        hold.wait_until_reached();
+        let (status, confirmed) = json_response(&app, insert("Confirmed")).await;
+        assert_eq!(status, StatusCode::OK, "{confirmed}");
+        hold.release();
+        let (status, receipt) = request_thread.join().unwrap();
+        assert!(!hold.timed_out(), "the test must release the reached hold");
+        drop(guard);
+
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["outcome"], outcome, "{receipt}");
+        assert_eq!(receipt["branch_deleted"], false, "{receipt}");
+        let refusal = &receipt["branch_delete_error_details"];
+        assert_eq!(refusal["code"], "precondition_failed", "{receipt}");
+        let commits = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/commits?branch=feature"))
+            .body(Body::empty())
+            .unwrap();
+        let (status, commits) = json_response(&app, commits).await;
+        assert_eq!(status, StatusCode::OK, "{commits}");
+        assert_eq!(
+            commits["commits"][0], confirmed["commit"],
+            "the confirmed write is still the head of its branch"
+        );
     }
 }
 
@@ -3780,7 +3846,6 @@ async fn sprout_person(app: &axum::Router, name: &str, base: Option<&str>) -> Va
     body["commit"].clone()
 }
 
-/// `row_count` of every `Person` at the snapshot.
 async fn person_count_at_snapshot(app: &axum::Router, snapshot: &str) -> u64 {
     let (status, body) = json_response(
         app,
@@ -3977,7 +4042,11 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
     .await;
     let (status, body) = json_response(
         &app,
-        invoke_request("sprout_root", "t-full", json!({"params": {"name": "Root"}})),
+        invoke_request(
+            "sprout_root",
+            "t-full",
+            json!({"expect_mutation":true,"params": {"name": "Root"}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -3993,7 +4062,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Child", "base": root_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Child", "base": root_id}}),
         ),
     )
     .await;
@@ -4012,7 +4081,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Grandchild", "base": child_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Grandchild", "base": child_id}}),
         ),
     )
     .await;
@@ -4025,7 +4094,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
+            json!({"expect_mutation":true,"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
         ),
     )
     .await;
@@ -4035,7 +4104,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Lost"}}),
+            json!({"expect_mutation":true,"params": {"name": "Lost"}}),
         ),
     )
     .await;
@@ -5084,8 +5153,36 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     let ndjson = |query: &str, body: &str| ndjson_post(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
+    // Never interpret a request to validate as a write. The route alone
+    // selects the effect, including for a load that could create a branch.
+    for suffix in ["", "/check"] {
+        for check in [true, false] {
+            for request in [
+                json_post(
+                    &format!("/load{suffix}"),
+                    &json!({"branch":"planned","from":"main","mode":"replace","data":valid,"check":check}),
+                ),
+                ndjson_post(
+                    &format!(
+                        "/load/ndjson{suffix}?branch=planned&from=main&mode=replace&check={check}"
+                    ),
+                    valid,
+                ),
+            ] {
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{error}");
+                assert!(
+                    error["error"].as_str().unwrap().contains("check"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     // Strict door, check: no commit, the would-be counts, the report fields.
-    let (status, report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
+    let (status, report) =
+        json_response(&app, ndjson_post("/load/ndjson/check?mode=replace", valid)).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
@@ -5099,13 +5196,11 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         "a check publishes nothing"
     );
 
+    let strict_report = report;
     // JSON door, check: the same shape.
     let (status, report) = json_response(
         &app,
-        json_post(
-            "/load",
-            &json!({"mode": "replace", "data": valid, "check": true}),
-        ),
+        json_post("/load/check", &json!({"mode": "replace", "data": valid})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -5119,7 +5214,6 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         keys.sort();
         keys
     };
-    let (_, strict_report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
     assert_eq!(keys(&report), keys(&strict_report));
     assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
     for field in [
@@ -5132,21 +5226,17 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         assert!(report.get(field).is_some(), "the JSON door reports {field}");
     }
 
-    // A dedicated check never publishes, even when the legacy flag is false.
     // Check both an existing target and a load that would first create a branch.
     let mixed = format!("{valid}\nnot json");
     let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
     for (request, branch, rejected) in [
         (
-            json_post(
-                "/load/check",
-                &json!({"data": edge, "mode": "overwrite", "check": false}),
-            ),
+            json_post("/load/check", &json!({"data": edge, "mode": "overwrite"})),
             "main",
             0,
         ),
         (
-            ndjson_post("/load/ndjson/check?mode=overwrite&check=false", edge),
+            ndjson_post("/load/ndjson/check?mode=overwrite", edge),
             "main",
             0,
         ),
@@ -5251,7 +5341,6 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         "{refused}"
     );
     assert_eq!(main_head_commit_id(&app).await, head);
-    // skip is refused with overwrite.
     let (status, refused) =
         json_response(&app, ndjson("mode=overwrite&on_error=skip", &source)).await;
     assert!(!status.is_success(), "{refused}");
@@ -5474,7 +5563,7 @@ async fn query_endpoint_answers_an_explain_load_statement_as_rows() {
         assert_eq!(validate["inputs"][0]["node"], "CsvSource", "{physical}");
         assert_eq!(explain_tree(&body, "logical")["node"], "FragmentWrite");
         assert_eq!(explain_plan_rows(&body, "route"), ["engine"], "{body}");
-        assert_eq!(explain_plan_rows(&body, "explain_version"), ["8"], "{body}");
+        assert_eq!(explain_plan_rows(&body, "explain_version"), ["9"], "{body}");
     }
     assert_eq!(
         main_head_commit_id(&app).await,
@@ -5811,11 +5900,9 @@ async fn mutate_endpoint_runs_inline_mutation() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn load_endpoint_loads_into_existing_branch() {
-    // Canonical bulk-load endpoint (RFC-009 Phase 5). Same wire shape as
-    // /load, no deprecation signal.
+    // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -7788,7 +7875,7 @@ async fn ingest_per_actor_admission_cap_returns_429() {
         1,             // per-actor in-flight cap (the fixture under test)
         1_000_000_000, // per-actor byte budget — large so it never bottlenecks
     );
-    // MR-723: install a permit-all policy alongside the bearer token so
+    // Install a permit-all policy alongside the bearer token so
     // /load (action=Change) passes Cedar evaluation. The test is
     // exercising the admission cap, not policy — the policy is just
     // enough to clear the State 3 path so the test reaches workload.
@@ -7821,7 +7908,6 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             barrier.wait().await;
 
             let body = serde_json::to_vec(&IngestRequest {
-                check: None,
                 data: format!(
                     "{{\"type\":\"Person\",\"data\":{{\"name\":\"flooder-{i}\",\"age\":{i}}}}}\n"
                 ),
@@ -8708,7 +8794,6 @@ async fn merge_dry_run_conflict_matches_the_merge_409() {
 
 async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,

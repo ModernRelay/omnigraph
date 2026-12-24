@@ -15,12 +15,13 @@ use omnigraph_compiler::types::Direction;
 
 use crate::cost::{
     AccessCostInputs, AccessPath, AntiJoinStrategy, CSR_BUILD_FACTOR, CoverageProvenance,
-    EndpointProbe, ExpandCostInputs, ExpandMode, ExpandPolicy, HASH_JOIN_POOL_DIVISOR,
-    HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization, ValidateAccess,
-    ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, chain_rows, choose_access_path,
-    choose_anti_join_strategy, choose_expand_mode, choose_materialization, choose_validate_access,
-    coverage_validate_access, direction_probe_factor, estimate_rows, executed_hops,
-    hydrate_chunk_bytes, scan_row_estimate,
+    EndpointProbe, EstimateRecord, Estimator, ExpandCostInputs, ExpandMode, ExpandPolicy,
+    HASH_JOIN_POOL_DIVISOR, HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization,
+    ValidateAccess, ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, access_path_margin,
+    chain_rows, choose_access_path, choose_anti_join_strategy, choose_expand_mode,
+    choose_validate_access, coverage_validate_access, direction_probe_factor, estimate_rows,
+    executed_hops, expand_mode_margin, hydrate_chunk_bytes, materialization_margin,
+    scan_row_estimate,
 };
 use crate::decision::CostDecision;
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
@@ -902,7 +903,7 @@ pub(crate) fn rank_score(binding: &str, kind: RankKind) -> IRExpr {
 }
 
 /// The fused score a `RankFuse` appends under its primary arm's binding,
-/// the key the query's `Sort` leads with (RFC 0047 §Total order).
+/// the key the query's `Sort` leads with (ADR 0047 §Total order).
 fn fused_score(binding: &str) -> IRExpr {
     IRExpr::PropAccess {
         variable: binding.to_string(),
@@ -1037,7 +1038,7 @@ fn with_group_keys(
 }
 
 /// A key the type checker bound to a `return` item (T42, RFC
-/// 2026-09-24-shared-expression-model, "Order key binding") as the `AliasRef`
+/// 2026-09-24-shared-expression-model) as the `AliasRef`
 /// of that item's column; ungrouped property keys keep their source column.
 pub(crate) fn bind_order_key(key: &IRExpr, return_exprs: &[IRProjection], grouped: bool) -> IRExpr {
     if matches!(key, IRExpr::AliasRef(_, _))
@@ -1578,6 +1579,8 @@ pub(crate) fn physical_plan_with(
         source,
         bounds,
         key_sets: &key_sets,
+        estimator: Estimator::new(plan, source),
+        estimates: HashMap::new(),
         physical: PhysicalPlan::new(),
         late_materialization: false,
         join_algorithm: false,
@@ -1603,6 +1606,7 @@ pub(crate) fn physical_plan_with(
         anti_join_strategy,
         mut decisions,
         mut records,
+        estimates,
         ..
     } = lowering;
     physical.set_root(root);
@@ -1640,7 +1644,12 @@ pub(crate) fn physical_plan_with(
         }
     }
     let mut statistics = decisions;
-    statistics.extend(derive_properties(&mut physical, source, bounds)?);
+    statistics.extend(derive_properties(
+        &mut physical,
+        source,
+        bounds,
+        &estimates,
+    )?);
     let after = physical
         .properties(physical.root())
         .map(|properties| properties.schema.clone())
@@ -2495,6 +2504,20 @@ fn settle_block_fallbacks(physical: &mut PhysicalPlan) {
     }
 }
 
+/// The choice the session pins for the decision of `pass` at `bindings`, among
+/// `choices`. Asking takes it: the plan's assumptions list the pin from then on.
+fn pinned<C: Copy, const N: usize>(
+    source: &dyn PlanSource,
+    pass: PassId,
+    bindings: &[&str],
+    choices: [C; N],
+    word: fn(C) -> &'static str,
+) -> Option<C> {
+    let words = choices.map(word);
+    let taken = source.pinned_choice(pass, bindings, &words)?;
+    choices.get(taken).copied()
+}
+
 /// Pass 6: a return column only the output reads leaves its binding's scan
 /// (row address instead) for a `HydrateColumns` above the root `Limit` when
 /// the scan estimates over `HYDRATE_ROW_RATIO` rows per kept row; a fusion's two arms together.
@@ -2667,24 +2690,38 @@ fn materialize_returns_late(
         if columns.is_empty() {
             continue;
         }
-        let rows = scan_row_estimate(spec, source);
-        decisions.push(StatisticSource {
-            statistic: format!("hydrate_rows({binding})"),
-            value: format!(
-                "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
-                rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
-            ),
-            origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
-        });
-        let chosen = choose_materialization(rows, limit);
-        records.push(CostDecision::LateMaterialization {
-            rows_of: scan,
-            binding: binding.clone(),
-            chosen,
-            rows,
-            limit,
-            hydrate_row_ratio: HYDRATE_ROW_RATIO,
-        });
+        let chosen = match pinned(
+            source,
+            PassId::LateMaterialization,
+            &[binding.as_str()],
+            [Materialization::Early, Materialization::Late],
+            Materialization::word,
+        ) {
+            Some(chosen) => chosen,
+            None => {
+                let rows = scan_row_estimate(spec, source);
+                decisions.push(StatisticSource {
+                    statistic: format!("hydrate_rows({binding})"),
+                    value: format!(
+                        "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
+                        rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
+                    ),
+                    origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
+                });
+                let margin = materialization_margin(rows, limit);
+                let chosen = margin.chosen();
+                records.push(CostDecision::LateMaterialization {
+                    rows_of: scan,
+                    binding: binding.clone(),
+                    chosen,
+                    rows,
+                    limit,
+                    hydrate_row_ratio: HYDRATE_ROW_RATIO,
+                    margin,
+                });
+                chosen
+            }
+        };
         if chosen == Materialization::Early {
             continue;
         }
@@ -2823,6 +2860,14 @@ struct Lowering<'a> {
     /// plan's arena. A tree's own ids overlap these, so a tree must hold no
     /// `AntiJoin` to look up while it is lowered (checked at the swap).
     key_sets: &'a HashMap<LogicalId, KeySetTree>,
+    /// The one row estimator of the arena `lower` reads: every decision's
+    /// number and every record explain prints come from it. Swapped with
+    /// `logical` while a key-set tree is lowered.
+    estimator: Estimator<'a>,
+    /// The record of the logical node each physical node was lowered from,
+    /// taken from the estimator that costed it: the plan's own, or a key-set
+    /// tree's while that tree is lowered.
+    estimates: HashMap<NodeId, EstimateRecord>,
     physical: PhysicalPlan,
     late_materialization: bool,
     join_algorithm: bool,
@@ -2956,7 +3001,6 @@ impl Lowering<'_> {
         }
     }
 
-    /// The one scan of `binding` under `root`.
     fn ranked_scan(&self, root: NodeId, binding: &str) -> Result<NodeId, PlanError> {
         let scans: Vec<NodeId> = self
             .physical
@@ -3192,7 +3236,7 @@ impl Lowering<'_> {
             })
     }
 
-    /// The `Sort` a query's return runs under (RFC 0047 §One total order): the
+    /// The `Sort` a query's return runs under (ADR 0047 §One total order): the
     /// ranking's score keys then the user's; over an aggregate, or a `distinct`
     /// return with or without a ranking, the user's keys then every group key.
     fn sort_keys(&self, input: NodeId, order_by: &[IROrdering]) -> Option<Vec<IROrdering>> {
@@ -3230,7 +3274,18 @@ impl Lowering<'_> {
         Some(keys)
     }
 
+    /// Lower `id` and keep the current estimator's record for it under the
+    /// physical node it became: a key-set tree's nodes take the tree
+    /// estimator's records, never the plan's, whose ids they overlap.
     fn lower(&mut self, id: LogicalId) -> Result<NodeId, PlanError> {
+        let lowered = self.lower_node(id)?;
+        if let Some(record) = self.estimator.record(id) {
+            self.estimates.insert(lowered, record.clone());
+        }
+        Ok(lowered)
+    }
+
+    fn lower_node(&mut self, id: LogicalId) -> Result<NodeId, PlanError> {
         let logical = self.logical;
         let node = logical
             .node(id)
@@ -3264,6 +3319,12 @@ impl Lowering<'_> {
                         chosen: access,
                         inputs,
                         hash_join_ratio: HASH_JOIN_RATIO,
+                        margin: access_path_margin(
+                            inputs.input_rows,
+                            inputs.table_rows,
+                            inputs.build_bytes,
+                            inputs.build_bytes_budget,
+                        ),
                     });
                 }
                 match access {
@@ -3377,8 +3438,14 @@ impl Lowering<'_> {
                 ..
             } => {
                 let lowered = self.lower(*input)?;
-                let (mode, frontier_estimate, policy) =
-                    self.expand_mode(*input, edges, src_type, *min_hops, *max_hops)?;
+                let (mode, frontier_estimate, policy) = self.expand_mode(
+                    *input,
+                    [src.as_str(), dst.as_str()],
+                    edges,
+                    src_type,
+                    *min_hops,
+                    *max_hops,
+                )?;
                 if let (ExpandPolicy::Costed { inputs }, Some(member)) = (&policy, edges.named()) {
                     self.records.push(CostDecision::ExpandMode {
                         rows_of: lowered,
@@ -3389,6 +3456,7 @@ impl Lowering<'_> {
                         chosen: mode,
                         inputs: inputs.clone(),
                         csr_build_factor: CSR_BUILD_FACTOR,
+                        margin: expand_mode_margin(inputs),
                     });
                 }
                 let versions = edges
@@ -3443,8 +3511,13 @@ impl Lowering<'_> {
                             )));
                         }
                         let logical = std::mem::replace(&mut self.logical, &tree.plan);
+                        let estimator = std::mem::replace(
+                            &mut self.estimator,
+                            Estimator::new(&tree.plan, self.source),
+                        );
                         let lowered = self.lower(tree.root);
                         self.logical = logical;
+                        self.estimator = estimator;
                         lowered?
                     }
                     _ => {
@@ -3827,7 +3900,7 @@ impl Lowering<'_> {
                 checks,
                 replaced,
             } => {
-                let estimated_rows = estimate_rows(self.logical, *input, self.source);
+                let estimated_rows = self.estimator.rows(*input);
                 let lowered = self.lower(*input)?;
                 let overwrite = *replaced;
                 let target_rows = table
@@ -4051,12 +4124,13 @@ impl Lowering<'_> {
         )
     }
 
-    /// Pass 8, the traversal mode: the session's pin, else the cost model over
-    /// the input's row-count estimate and the edge statistics (`Csr` and no
-    /// estimate without them); the `ExpandPolicy` says what the run may do.
+    /// Pass 8, the traversal mode: the pin of `ends` or of the session, else
+    /// the cost model over the input's row-count estimate and the edge statistics
+    /// (`Csr` and no estimate without them); the `ExpandPolicy` says what the run may do.
     fn expand_mode(
         &mut self,
         input: LogicalId,
+        ends: [&str; 2],
         edges: &EdgeSelection,
         src_type: &str,
         min_hops: u32,
@@ -4065,7 +4139,7 @@ impl Lowering<'_> {
         if self.logical.traversal_work_limit().is_some() {
             return Ok((
                 ExpandMode::IndexedScan,
-                estimate_rows(self.logical, input, self.source),
+                self.estimator.rows(input),
                 ExpandPolicy::Budgeted,
             ));
         }
@@ -4078,12 +4152,19 @@ impl Lowering<'_> {
         })?;
         let edge_type = &member.edge_type;
         let direction = member.direction;
-        let forced = match self.source.traversal() {
+        let forced = pinned(
+            self.source,
+            PassId::ExpandMode,
+            &ends,
+            [ExpandMode::Csr, ExpandMode::IndexedScan],
+            ExpandMode::word,
+        )
+        .or_else(|| match self.source.traversal() {
             Traversal::Indexed => Some(ExpandMode::IndexedScan),
             Traversal::Csr => Some(ExpandMode::Csr),
             Traversal::Auto => None,
-        };
-        let input_rows = estimate_rows(self.logical, input, self.source);
+        });
+        let input_rows = self.estimator.rows(input);
         let columns = self.source.node_type(src_type)?.columns;
         let facts = self.source.index_facts(&format!("edge:{edge_type}"));
         let covered = |column| crate::source::btree_covers_column(&facts, column);
@@ -4127,14 +4208,25 @@ impl Lowering<'_> {
     }
 
     /// Pass 9, a dependent scan's access path with what the cost model decided
-    /// from: the input's row estimate, the table's rows and its build-side
-    /// bytes against the pool; `IdLookup` and `None` when a count is unknown.
+    /// from: the input's row estimate, the table's rows and its build-side bytes
+    /// against the pool. A pinned path, and `IdLookup` on an unknown count, carry `None`.
     fn access_path(
         &mut self,
         input: LogicalId,
         spec: &ScanSpec,
     ) -> Result<(AccessPath, Option<AccessCostInputs>), PlanError> {
-        let input_rows = estimate_rows(self.logical, input, self.source);
+        if let Some(binding) = spec.binding.as_deref()
+            && let Some(access) = pinned(
+                self.source,
+                PassId::AccessPath,
+                &[binding],
+                [AccessPath::IdLookup, AccessPath::HashJoin],
+                AccessPath::word,
+            )
+        {
+            return Ok((access, None));
+        }
+        let input_rows = self.estimator.rows(input);
         let node_type = node_type_of(spec, self.source)?;
         let rows = node_type.row_count;
         let build_bytes = rows.and_then(|rows| {
@@ -4181,9 +4273,18 @@ impl Lowering<'_> {
         outer_var: &str,
         tree: &KeySetTree,
     ) -> AntiJoinStrategy {
-        let outer_rows = estimate_rows(self.logical, input, self.source);
+        if let Some(strategy) = pinned(
+            self.source,
+            PassId::AntiJoinStrategy,
+            &[outer_var],
+            [AntiJoinStrategy::Correlated, AntiJoinStrategy::KeySet],
+            AntiJoinStrategy::word,
+        ) {
+            return strategy;
+        }
+        let outer_rows = self.estimator.rows(input);
         let (Some(correlated), Some(key_set)) = (
-            chain_rows(self.logical, inner, self.source, outer_rows),
+            self.estimator.chain_rows(inner, outer_rows),
             chain_rows(&tree.plan, tree.root, self.source, None),
         ) else {
             return AntiJoinStrategy::Correlated;
@@ -4470,11 +4571,13 @@ pub fn derived_order(plan: &PhysicalPlan, id: NodeId) -> Option<Vec<OrderKey>> {
 }
 
 /// Stage 3. Bottom-up: output schema, ordering, row estimate, estimated work
-/// bytes, retained-memory limit and the statistic each derives from.
+/// bytes, retained-memory limit and the statistic each derives from; a node in
+/// `estimates` prints that record as its `estimate` and its `rows`.
 fn derive_properties(
     plan: &mut PhysicalPlan,
     source: &dyn PlanSource,
     bounds: &Bounds,
+    estimates: &HashMap<NodeId, EstimateRecord>,
 ) -> Result<Vec<StatisticSource>, PlanError> {
     let mut read = Vec::new();
     for id in plan.post_order() {
@@ -4491,6 +4594,7 @@ fn derive_properties(
                 schema: metadata_count_schema(return_exprs)?,
                 ordering: ordering.clone(),
                 rows: Estimate::Known(1),
+                estimate: None,
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: Vec::new(),
@@ -4505,6 +4609,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: ordering.clone(),
                     rows: Estimate::Unknown,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4532,6 +4637,7 @@ fn derive_properties(
                     schema: key_schema(spec),
                     ordering: ordering.clone(),
                     rows,
+                    estimate: None,
                     work_bytes,
                     retained_limit: None,
                     sources,
@@ -4569,6 +4675,7 @@ fn derive_properties(
                     schema,
                     ordering: ordering.clone(),
                     rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources,
@@ -4618,6 +4725,7 @@ fn derive_properties(
                     ),
                     ordering: ordering.clone(),
                     rows,
+                    estimate: None,
                     work_bytes: sum_estimates(left_props.work_bytes, right_props.work_bytes),
                     retained_limit,
                     sources,
@@ -4630,6 +4738,7 @@ fn derive_properties(
                     schema,
                     ordering: ordering.clone(),
                     rows: input_props.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: Some(bounds.hydration_chunk_hard_bytes),
                     sources: vec![StatisticSource {
@@ -4646,6 +4755,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: input.ordering.clone(),
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: Some(retained),
                     sources: vec![StatisticSource {
@@ -4661,6 +4771,7 @@ fn derive_properties(
                     schema: diff_schema(&input.schema),
                     ordering: ordering.clone(),
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: input.work_bytes,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4672,6 +4783,7 @@ fn derive_properties(
                     schema: classify_schema(&source.schema(SideId::Base)?),
                     ordering: ordering.clone(),
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: input.work_bytes,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4688,6 +4800,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: ordering.clone(),
                     rows: bounded,
+                    estimate: None,
                     work_bytes: input.work_bytes,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4715,6 +4828,7 @@ fn derive_properties(
                     ),
                     ordering: ordering.clone(),
                     rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4732,6 +4846,7 @@ fn derive_properties(
                     ),
                     ordering: ordering.clone(),
                     rows: Estimate::Unknown,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4741,6 +4856,7 @@ fn derive_properties(
                 schema: Arc::new(Schema::empty()),
                 ordering: ordering.clone(),
                 rows: Estimate::Unknown,
+                estimate: None,
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: Vec::new(),
@@ -4751,6 +4867,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: ordering.clone(),
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4764,6 +4881,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: ordering.clone(),
                     rows: Estimate::Unknown,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4777,6 +4895,7 @@ fn derive_properties(
                 schema: return_schema(return_exprs, node_objects)?,
                 ordering: None,
                 rows: Estimate::Unknown,
+                estimate: None,
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: Vec::new(),
@@ -4791,6 +4910,7 @@ fn derive_properties(
                     schema: return_schema(return_exprs, node_objects)?,
                     ordering: ordering.clone(),
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4802,6 +4922,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: None,
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4811,6 +4932,7 @@ fn derive_properties(
                 schema: source.schema(SideId::Child)?,
                 ordering: None,
                 rows: Estimate::Known(spec.estimated_rows),
+                estimate: None,
                 work_bytes: Estimate::Known(spec.source_bytes),
                 retained_limit: None,
                 sources: vec![StatisticSource {
@@ -4826,6 +4948,7 @@ fn derive_properties(
                 schema: source.schema(SideId::Child)?,
                 ordering: None,
                 rows: Estimate::Known(spec.rows),
+                estimate: None,
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: vec![StatisticSource {
@@ -4845,6 +4968,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: None,
                     rows: input.rows,
+                    estimate: None,
                     work_bytes: Estimate::Unknown,
                     retained_limit: None,
                     sources: Vec::new(),
@@ -4854,11 +4978,17 @@ fn derive_properties(
                 schema: write_count_schema(),
                 ordering: None,
                 rows: Estimate::Known(1),
+                estimate: None,
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: Vec::new(),
             },
         };
+        let mut properties = properties;
+        if let Some(record) = estimates.get(&id) {
+            properties.rows = Estimate::Known(record.rows);
+            properties.estimate = Some(record.clone());
+        }
         read.extend(properties.sources.iter().cloned());
         plan.set_properties(id, properties);
     }

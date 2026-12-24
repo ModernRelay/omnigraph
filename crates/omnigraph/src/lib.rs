@@ -15,6 +15,9 @@ pub mod changes;
 #[cfg(test)]
 mod core_tests;
 pub mod db;
+#[cfg(test)]
+#[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
 #[cfg(feature = "dst")]
 pub use omnigraph_core::dst_clock;
 #[cfg(not(feature = "dst"))]
@@ -28,14 +31,18 @@ pub use omnigraph_core::dst_ids;
 #[cfg(not(feature = "dst"))]
 pub(crate) use omnigraph_core::dst_ids;
 /// The full-text analyzer generation this engine certifies indexes with: a
-/// term of the storage format a frozen benchmark fixture is keyed by (RFC
+/// term of the storage format a frozen benchmark fixture is keyed by (ADR
 /// 0039 §Fixture), beside the internal schema version it writes.
 pub use omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION;
+#[cfg(feature = "dst")]
+pub mod catalog_format;
 pub mod embedding;
 pub(crate) mod engine;
 pub mod error;
 pub(crate) mod exec;
 pub mod graph_index;
+#[cfg(feature = "dst")]
+pub mod graph_log;
 #[cfg(test)]
 pub(crate) use omnigraph_core::handle_cache;
 pub mod instrumentation;
@@ -46,6 +53,8 @@ pub mod loader;
 pub(crate) mod ordered_cursor;
 #[cfg(feature = "dst")]
 pub mod publisher_seam;
+#[cfg(feature = "dst")]
+pub mod reader_seam;
 pub(crate) mod runtime_cache;
 pub mod seams;
 pub mod session;

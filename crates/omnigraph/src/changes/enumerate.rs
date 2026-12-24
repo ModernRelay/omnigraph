@@ -14,7 +14,7 @@
 //! the continuation key inside a page token names a position in that order.
 
 use lance::Dataset;
-use omnigraph_compiler::SystemColumns;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 use omnigraph_compiler::settings::ChangeLineage;
 
 use super::candidate_scan::{CandidatePlan, EmitSource};
@@ -22,12 +22,9 @@ use super::model::{
     COMMIT_CHANGES_MAX_BYTES, ChangeEntityKind, ChangeFeedScope, ChangeOpKind, EntityEndpoints,
     EntityImage, GraphEntityChange, GraphTypeRef,
 };
-use super::row_compare::{
-    OrderedRows, RawRow, ScanTargets, rows_equal_across_vintages, user_schema_fingerprint,
-};
+use super::row_compare::{OrderedRows, RawRow, ScanTargets, rows_equal, user_schema_fingerprint};
 use super::token::{cursor_rejected, opaque_type_id};
 use super::{changed_table_intervals, parse_table_key};
-use crate::db::DatasetEntry;
 use crate::db::Snapshot;
 use crate::db::commit_graph::GraphCommit;
 use crate::db::logical_row_image;
@@ -135,18 +132,17 @@ async fn emitted_image(
     dataset: &Dataset,
     raw: &RawRow,
     kind: ChangeEntityKind,
-    system_columns: SystemColumns,
 ) -> Result<EntityImage> {
     crate::instrumentation::record_change_image_materialized();
-    let mut properties = logical_row_image(dataset, &raw.slice, 0, system_columns.id).await?;
-    properties.remove(system_columns.id);
+    let mut properties = logical_row_image(dataset, &raw.slice, 0, SYSTEM_COLUMNS_V3.id).await?;
+    properties.remove(SYSTEM_COLUMNS_V3.id);
     let endpoints = if kind == ChangeEntityKind::Edge {
         let from = properties
-            .remove(system_columns.src)
+            .remove(SYSTEM_COLUMNS_V3.src)
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or_else(|| OmniError::manifest_internal("edge image is missing src"))?;
         let to = properties
-            .remove(system_columns.dst)
+            .remove(SYSTEM_COLUMNS_V3.dst)
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or_else(|| OmniError::manifest_internal("edge image is missing dst"))?;
         Some(EntityEndpoints { from, to })
@@ -182,9 +178,6 @@ pub(crate) async fn next_emit(
     from: &mut OrderedRows,
     to: &mut OrderedRows,
     scope: &ChangeFeedScope,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
 ) -> Result<Option<Emit>> {
     loop {
         let left_id = from.peek().await?.map(|row| row.id.clone());
@@ -202,17 +195,7 @@ pub(crate) async fn next_emit(
             (Some(_), Some(_)) => {
                 let left = from.pop().await?.expect("peeked row present");
                 let right = to.pop().await?.expect("peeked row present");
-                if rows_equal_across_vintages(
-                    from.dataset(),
-                    &left,
-                    to.dataset(),
-                    &right,
-                    from_columns,
-                    to_columns,
-                    is_edge,
-                )
-                .await?
-                {
+                if rows_equal(from.dataset(), &left, to.dataset(), &right).await? {
                     continue;
                 }
                 Emit::Update {
@@ -231,27 +214,21 @@ pub(crate) async fn next_emit(
 /// One paired table lifetime that survived the schema gate, with both pinned
 /// datasets already open (the same handles the scans consume, so a changed
 /// interval costs at most two opens per page).
-pub(crate) struct IntervalPlan {
+struct IntervalPlan {
     /// The published opaque type identity: the block ordering key, the
     /// continuation key, and `GraphTypeRef.id`, all one value.
     opaque_id: String,
     kind: ChangeEntityKind,
     type_name: String,
-    /// The paired manifest entries (begin/end version, branch, identity).
-    pub(crate) from_entry: DatasetEntry,
-    pub(crate) from_dataset: Dataset,
-    pub(crate) to_dataset: Dataset,
-    /// The system column spellings each side's image carries, resolved from
-    /// the image (RFC 0040 Historical reads); the two differ only across the
-    /// upgrade commit.
-    pub(crate) from_columns: SystemColumns,
-    pub(crate) to_columns: SystemColumns,
+    type_key: String,
+    from_dataset: Dataset,
+    to_dataset: Dataset,
     /// The candidate-pruning decision, computed by `plan_intervals` BEFORE the
     /// final post-open head witness. The adjacent transaction is referenced by
     /// the already-pinned child manifest, and `Some` stores the complete
     /// transaction-touched parent/child fragment plan so emission performs no
     /// later history lookup. `None` means the exact ordered merge.
-    pub(crate) candidate_plan: Option<CandidatePlan>,
+    candidate_plan: Option<CandidatePlan>,
 }
 
 /// Resolve the exceptional bounded digest position to its exact logical ID.
@@ -268,29 +245,11 @@ async fn resolve_digest_position(
     key: &ContinuationKey,
 ) -> Result<String> {
     debug_assert!(key.position.is_digest());
-    let mut left = OrderedRows::open(
-        plan.from_dataset.clone(),
-        Some(key.position.scan_after()),
-        plan.from_columns.id,
-    )
-    .await?;
-    let mut right = OrderedRows::open(
-        plan.to_dataset.clone(),
-        Some(key.position.scan_after()),
-        plan.to_columns.id,
-    )
-    .await?;
+    let after = Some(key.position.scan_after());
+    let mut left = OrderedRows::open(plan.from_dataset.clone(), after).await?;
+    let mut right = OrderedRows::open(plan.to_dataset.clone(), after).await?;
     let mut resolved: Option<String> = None;
-    while let Some(emit) = next_emit(
-        &mut left,
-        &mut right,
-        scope,
-        plan.from_columns,
-        plan.to_columns,
-        plan.kind == ChangeEntityKind::Edge,
-    )
-    .await?
-    {
+    while let Some(emit) = next_emit(&mut left, &mut right, scope).await? {
         let (id, operation_rank) = match &emit {
             Emit::Insert(row) | Emit::Delete(row) => (row.id.as_str(), emit.op().rank()),
             Emit::Update { after, .. } => (after.id.as_str(), emit.op().rank()),
@@ -394,17 +353,9 @@ async fn plan_intervals(
             (Some(from), Some(to)) => {
                 let from_dataset = store.open_at_entry_verified(from).await?;
                 let to_dataset = store.open_at_entry_verified(to).await?;
-                let from_columns = system_columns_at_image(from_dataset.schema(), table_key)?;
-                let to_columns = system_columns_at_image(to_dataset.schema(), table_key)?;
-                if user_schema_fingerprint(
-                    &from_dataset,
-                    from_columns,
-                    crate::db::manifest::is_edge_table_key(table_key),
-                ) != user_schema_fingerprint(
-                    &to_dataset,
-                    to_columns,
-                    crate::db::manifest::is_edge_table_key(table_key),
-                ) {
+                system_columns_at_image(from_dataset.schema(), table_key)?;
+                system_columns_at_image(to_dataset.schema(), table_key)?;
+                if user_schema_fingerprint(&from_dataset) != user_schema_fingerprint(&to_dataset) {
                     return Err(schema_boundary(graph_commit_id, table_key));
                 }
                 let (kind, type_name) = parse_table_key(table_key);
@@ -431,11 +382,9 @@ async fn plan_intervals(
                     opaque_id: opaque_type_id(schema_identity_domain, interval.identity),
                     kind,
                     type_name: type_name.to_string(),
-                    from_entry: from.clone(),
+                    type_key: from.type_key.clone(),
                     from_dataset,
                     to_dataset,
-                    from_columns,
-                    to_columns,
                     candidate_plan,
                 });
             }
@@ -608,15 +557,12 @@ pub(crate) async fn enumerate_commit_changes(
         let oracle = if verify {
             Some(
                 EmitSource::plan(
-                    &plan.from_entry,
                     plan.from_dataset.clone(),
                     plan.to_dataset.clone(),
                     None,
                     after_id.as_deref(),
                     scope,
                     scan_targets,
-                    plan.from_columns,
-                    plan.to_columns,
                 )
                 .await?,
             )
@@ -624,19 +570,16 @@ pub(crate) async fn enumerate_commit_changes(
             None
         };
         let mut source = EmitSource::plan(
-            &plan.from_entry,
             plan.from_dataset,
             plan.to_dataset,
             plan.candidate_plan,
             after_id.as_deref(),
             scope,
             scan_targets,
-            plan.from_columns,
-            plan.to_columns,
         )
         .await?;
         if let Some(oracle) = oracle {
-            source = EmitSource::verified(source, oracle, &plan.from_entry.type_key);
+            source = EmitSource::verified(source, oracle, &plan.type_key);
         }
 
         while let Some(emit) = source.next().await? {
@@ -656,28 +599,18 @@ pub(crate) async fn enumerate_commit_changes(
             let op = emit.op();
             let (id, before, after) = match emit {
                 Emit::Insert(raw) => {
-                    let image =
-                        emitted_image(source.child_dataset(), &raw, plan.kind, plan.to_columns)
-                            .await?;
+                    let image = emitted_image(source.child_dataset(), &raw, plan.kind).await?;
                     (raw.id, None, Some(image))
                 }
                 Emit::Delete(raw) => {
-                    let image =
-                        emitted_image(source.parent_dataset(), &raw, plan.kind, plan.from_columns)
-                            .await?;
+                    let image = emitted_image(source.parent_dataset(), &raw, plan.kind).await?;
                     (raw.id, Some(image), None)
                 }
                 Emit::Update { before, after } => {
-                    let before_image = emitted_image(
-                        source.parent_dataset(),
-                        &before,
-                        plan.kind,
-                        plan.from_columns,
-                    )
-                    .await?;
+                    let before_image =
+                        emitted_image(source.parent_dataset(), &before, plan.kind).await?;
                     let after_image =
-                        emitted_image(source.child_dataset(), &after, plan.kind, plan.to_columns)
-                            .await?;
+                        emitted_image(source.child_dataset(), &after, plan.kind).await?;
                     (after.id, Some(before_image), Some(after_image))
                 }
             };

@@ -1,0 +1,4 @@
+# The files RecordGate.tla describes. A change to one runs the models (tla.yml).
+crates/omnigraph-server/src/recorded_operations.rs
+crates/omnigraph-cluster/src/operations.rs
+crates/omnigraph/src/db/omnigraph/optimize.rs

@@ -1,6 +1,6 @@
 //! Seam admission, arming and delivery: what a case's `seam:` directive
 //! selects in the engine catalog or the store-place table, how it is armed
-//! around one step, and what proves it was delivered (RFC 0066).
+//! around one step, and what proves it was delivered (ADR 0066).
 
 use omnigraph_dst::store_places;
 
@@ -177,7 +177,6 @@ fn store_actions_list(actions: &[omnigraph_dst::store_places::StoreAction]) -> S
     format!("[{}]", names.join(", "))
 }
 
-/// Whether a step of this kind crosses a seam of operation `op`.
 fn crosses(op: omnigraph::seams::Op, step: Option<&crate::Step>) -> bool {
     use omnigraph::seams::Op;
     matches!(

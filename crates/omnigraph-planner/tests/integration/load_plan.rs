@@ -175,7 +175,7 @@ fn node_overwrite_resolves_to_source_validate_chain_and_write() {
         ]
     );
     let document = explain.to_value();
-    assert_eq!(document["explain_version"], 8);
+    assert_eq!(document["explain_version"], 9);
     assert!(document["logical_plan_initial"].is_object());
     assert_eq!(document["route"], "engine");
     assert_eq!(document["operation"]["kind"], "load");
@@ -600,6 +600,20 @@ fn load_nodes_survive_the_bound_plan_mirror() {
         back.plan.node(back.plan.root()),
         Some(PhysicalNode::FragmentWrite { .. })
     ));
+    let mut missing = serde_json::to_value(&bound).unwrap();
+    let validation = missing["body"]["plan"]["slots"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["node"] == "Validate")
+        .unwrap();
+    validation
+        .as_object_mut()
+        .unwrap()
+        .remove("removal")
+        .unwrap();
+    let error = serde_json::from_value::<BoundPlan>(missing).unwrap_err();
+    assert!(error.to_string().contains("removal"), "{error}");
     let _ = ValidateCheck::Value {
         columns: Vec::new(),
     };

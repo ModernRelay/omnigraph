@@ -68,6 +68,8 @@ pub(super) fn read<T: DeserializeOwned>(
     dir: &Path,
     name: &str,
     limit: u64,
+    records: crate::local_record::Records,
+    purpose: &'static str,
 ) -> io::Result<Option<T>> {
     let path = dir.join(name);
     match std::fs::symlink_metadata(&path) {
@@ -82,6 +84,7 @@ pub(super) fn read<T: DeserializeOwned>(
     if bytes.len() as u64 > limit {
         return Err(io::Error::other("custody size limit exceeded"));
     }
+    records.check(&bytes, purpose, false)?;
     serde_json::from_slice(&bytes)
         .map(Some)
         .map_err(io::Error::other)
@@ -94,11 +97,19 @@ pub(super) fn lock(dir: &Path, name: &str) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) fn save(dir: &Path, name: &str, value: &impl Serialize, limit: u64) -> io::Result<()> {
+pub(super) fn save(
+    dir: &Path,
+    name: &str,
+    value: &impl Serialize,
+    limit: u64,
+    records: crate::local_record::Records,
+    purpose: &'static str,
+) -> io::Result<()> {
     let bytes = serde_json::to_vec(value).map_err(io::Error::other)?;
     if bytes.len() as u64 > limit {
         return Err(io::Error::other("custody size limit exceeded"));
     }
+    records.check(&bytes, purpose, true)?;
     let mut temporary = tempfile::NamedTempFile::new_in(dir)?;
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;

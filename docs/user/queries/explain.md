@@ -43,7 +43,9 @@ null). Uncovered fragments still apply the full filter. `runtime` records a
 `reason`: ranking, search membership, join-generated filters or a dynamic
 expression can add inputs unavailable during planning. Those reads retain
 Lance's default. A dependent `id_lookup` adds `index`, its usable identity
-BTREE name or null. A saved plan predating these fields retains the default.
+BTREE name or null. Regenerate saved plans from the query when switching
+builds. Replay refuses retired system column spellings and costed expansions
+without `pinned_index_facts` coverage provenance.
 
 A bare equality on a single String key can gain an identity predicate when
 its ID index is usable. The written equality remains. Other key types are
@@ -158,8 +160,8 @@ explained: the query fails as it would fail to run. The
 last `plan` row is `assumptions`, what the planner read to build the plan,
 as one JSON object: `params`, the names of the parameters it read (never a
 value); `settings`, each setting it read with its spelling (`ann_nprobes`;
-`traversal` is the internal traversal pin, which has no public setting and
-reads `auto`); `env`, each environment variable it read with the value it
+`traversal` and `pin.<pass>.<bindings>` are test pins no public setting sets,
+so `traversal` reads `auto`); `env`, each environment variable it read with the value it
 resolved (`OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`,
 `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS`, when the query traverses); `gate_policy`,
 the `rrf_plan` mode and the prefilter gate's admission thresholds;
@@ -218,6 +220,12 @@ search that widens its scan after a short answer lowers it again. An
 (a `nearest()` whose query is a string), the tree is left out and one `plan`
 row `datafusion` reads `unavailable: …` with the reason.
 
+## Row estimates
+
+Every physical row's `properties` carries `estimate`, the node's
+[row estimate](cost-decisions.md#row-estimates), the number every cost decision
+below it read; `properties.rows` is that number, known above the scans too.
+
 ## Profile
 
 The run's `profile` describes each plan node in the explain row schema
@@ -231,6 +239,7 @@ and its operator's JSON report in `detail`:
 | `operator` | the operator's name (`ScanExec`, `HashJoinExec`, `SortExec`, …) |
 | `status` | `executed` (a stream of the operator was polled) or `skipped` (in the tree, never polled) |
 | `attempts` | one entry per pass: `rung` (0 the first pass, then the overfetch rung taken), `ran`, `actual_rows` (the operator's output rows) and `drained` (whether `actual_rows` is complete, defined in [execution.md](../../dev/execution.md#v2-plan-lowering-one-node-one-operator)) |
+| `estimate` | the node's [row estimate](#row-estimates) as the plan's `properties` hold it (`rows`, `kind`, `rule`, `inputs`), beside the `actual_rows` of its attempts; `null` on a node that carries none. Nothing is computed: the quotient and the first departing node are the reader's |
 
 `ran` is `true` or `false` on an operator without a choice, and on the
 operator of a declared switch it is the side that ran: `hash_join` or
@@ -247,17 +256,17 @@ declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 overfetch `rung`. Explain itself runs nothing and carries no `profile` row; the
 profile is returned beside the rows by the run that produced them
 (`Session::query_inspected`, the v2 inspection door, through
-`Executed::profile`). The row schema is `explain_version` 8 (version 8 added
-the `DeltaSource` node a staged write's plan starts from): `pipelines`
-entries (on every planner document since version 7, on diff and merge
-documents only before it) carry a pipeline `id` and `depends_on`, with
-`source`, `operators` and `sink` as objects whose `id` joins the
+`Executed::profile`). The row schema is `explain_version` 9 (version 9 changed how an `Expand`'s
+[row estimate](cost-decisions.md#row-estimates) makes `fanout` and `ceiling`: both ends of an undirected hop's edges, and
+the input's rows per source in `ceiling`; version 8 added the `DeltaSource` node a staged write's plan starts from):
+`pipelines` entries (on every planner document since version 7, on diff and merge documents only before it) carry a
+pipeline `id` and `depends_on`, with `source`, `operators` and `sink` as objects whose `id` joins the
 `physical_plan` node ids; an operator's emission is set by the shape wrapper
 the engine builds its stream through, the one the planner's cut names, so the
 printed pipelines are the executed ones. Saved physical
-plans use a `bound_plan_version: 11` envelope whose `body` contains `plan` and
-`values`. Unversioned plans and other versions are refused with a regeneration
-instruction, including plans without traversal nodes.
+plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
+versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
+(`Executed::replay_envelope`) carries `replay_version: 2`; another version is refused, and running the query again yields a new one.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 

@@ -1,77 +1,24 @@
-//! Explicit accounting for one owner's storage mutations.
+//! Accounting for one owner's storage mutations.
 //!
-//! This is process-local settlement evidence, never a writer fence. Every
-//! wrapped remote client must disable retries before construction: a successful
-//! retry cannot establish what happened to an earlier, unacknowledged request.
+//! A scope tracks requests that could overwrite a newer value if they land late.
+//! A lost answer or cancellation on a mutable key ([`KeyClass`]) leaves it unsettled
+//! even if the caller consumes the error. Until it settles, the scope refuses
+//! conflicting mutations on that key and the owner cannot release cleanly.
 //!
-//! Settlement depends on the request's operation and the Lance 11 key it names:
+//! This is evidence inside one process, never a writer fence. Nor does a settled
+//! request show that a graph was not published: the catalog owns the result of an
+//! unacknowledged numbered-manifest publication, and that uncertainty must reach the
+//! logical owner independently of this scope.
 //!
-//! - Lance writes fresh table files (`data/*.lance`, their Blob sidecars,
-//!   `_transactions/*.txn`, `_deletions/*.arrow|*.bin`, flat files in
-//!   `_indices/<uuid>/`, detached `_versions/d*.manifest`) and creates numbered
-//!   manifest versions only if absent. Late fresh files remain unreachable;
-//!   a conditional create cannot replace an existing publication. These
-//!   requests settle at the physical scope even after an error or cancellation.
-//!   This is not evidence of graph non-publication: the catalogue still owns
-//!   the result of an unacknowledged numbered-manifest publication, and its
-//!   uncertainty must reach the logical owner independently of this scope.
-//! - Other keys (refs, version hints, control objects and unknown paths),
-//!   if-match replacements and recursive deletes stay conservative. An
-//!   unacknowledged request leaves its key unsettled even if its caller
-//!   consumes the error: a later request to that key, which the earlier one
-//!   could still overwrite by landing late, is refused, and the scope refuses
-//!   a clean release. Other keys are unaffected. Rename accounts for its
-//!   source deletion too.
-//! - A request the store refused before it could apply (a permission or
-//!   authentication failure, a missing bucket or container, an invalid path,
-//!   an unsupported operation) leaves nothing to settle, on any key: every
-//!   such request goes to a single-attempt client, so no earlier copy of it
-//!   was sent.
-//! - A key left unsettled by a conditional request admits a request with the
-//!   same precondition: its owner's re-issue. The precondition fences the
-//!   earlier copy, so the re-issue's success settles the key: no earlier
-//!   copy can apply after it. Its conflict or refusal settles nothing, since
-//!   the earlier copy may be what conflicted (S3 answers 409 while another
-//!   conditional write to the key is in flight); the owner's read of the key
-//!   settles it once the precondition no longer holds there. Every other
-//!   request to the key stays refused.
-//! - A manifest write the store did not acknowledge may still land after
-//!   Lance reads it back as absent and tries to delete its transaction file.
-//!   One sticky flag therefore refuses transaction-file deletion throughout
-//!   this scope, including rename source deletion and recursive removal. This
-//!   deliberately over-retains other datasets' transaction files without an
-//!   unbounded path list. A replacement scope may reclaim them only through
-//!   the collector's normal reachability, authority and age checks. Definite
-//!   conditional conflicts hold nothing.
-//! - Multipart uploads to fresh immutable keys settle even if completion or
-//!   abort fails or the handle is abandoned: the object exists whole or not at
-//!   all. Leftover parts are the bucket's to expire. Unacknowledged manifest
-//!   completion retains transaction files by the same rule above.
+//! The rules live with the items that enforce them:
 //!
-//! Requests are routed by class. Reads and unconditional writes of fresh
-//! immutable keys go to a retrying client: a retry re-sends the same bytes
-//! to a name only this request uses, so its late copies are the ones a lost
-//! acknowledgement already allows. Conditional requests and mutable keys go
-//! to a single-attempt client: a conditional request is resolved by its
-//! owner's re-issue and read-back, which needs every attempt to be its own,
-//! and a mutable key is the class whose late landing matters. A multipart
-//! upload follows its key's class, and its parts, completion and abort follow
-//! the upload.
-//!
-//! [`StorageIoScope::fence`] is stronger than closing. It is for an owner
-//! that has lost its right to write, when a successor may act: it refuses
-//! every later request, including the parts, completion and abort of an
-//! admitted multipart upload, and it cancels every admitted request still
-//! running. A cancelled request's future is dropped, so its client sends no
-//! further attempt and no retry. A request already sent may still be
-//! applied by the store, as after a crash, and its caller sees an ambiguous
-//! error rather than this scope's definite refusal.
-//!
-//! [`StorageIoScope::fence_at`] fences the scope at a deadline, the end of
-//! its owner's lease, without the task that set it. After a pause of the
-//! whole process any task may resume first, so admission, a multipart part
-//! and every poll of an admitted request check the deadline before they
-//! send anything, and the first to find it passed fences the scope.
+//! - which keys settle whatever happens: [`KeyClass`];
+//! - the owner's re-issue of a conditional request: [`Precondition`];
+//! - transaction files a late manifest may name:
+//!   `ScopeState::hold_transaction_deletes`;
+//! - which client carries a request: `ScopedObjectStore::client`;
+//! - an owner that lost its right to write: [`StorageIoScope::fence`] and
+//!   [`StorageIoScope::fence_at`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -91,12 +38,9 @@ use object_store::{
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-/// Shared mutation accounting for an explicitly owned storage lifetime.
-///
-/// Failed or abandoned requests to mutable keys make the scope uncertain. Closing
-/// it refuses new mutations, while already admitted multipart uploads may still
-/// finish or abort. Reads remain available. An idle scope is not proof of
-/// settlement unless it is also unpoisoned and its logical owners have drained.
+/// One owner's mutation accounting (see the module documentation). Reads are always
+/// admitted. An idle scope proves settlement only if it is not uncertain and its
+/// logical owners have drained.
 #[derive(Clone, Debug, Default)]
 pub struct StorageIoScope {
     inner: Arc<ScopeInner>,
@@ -114,31 +58,33 @@ struct ScopeInner {
 struct ScopeState {
     pending: usize,
     closed: bool,
-    /// The owner lost its right to write: nothing more is sent.
     fenced: bool,
     /// When the owner's right to write ends, if it is leased.
     deadline: Option<Instant>,
-    /// Mutable keys whose last request has an unknown outcome, each with
-    /// that request's precondition (`None` for an unconditional request).
-    /// Bounded by [`MAX_UNSETTLED_KEYS`]; past the bound
-    /// `unsettled_overflow` refuses every mutation rather than growing.
+    /// Mutable keys with a request of unknown outcome, each with that request's
+    /// precondition (`None` for an unconditional one).
     unsettled: BTreeMap<Path, Option<Precondition>>,
     unsettled_overflow: bool,
-    /// An unacknowledged manifest write may still land. Retain transaction
-    /// files for this scope's lifetime with bounded, conservative state.
+    /// Set by a manifest write the store did not acknowledge, and never cleared. Lance
+    /// may read that manifest back as absent and try to delete its transaction file,
+    /// and the manifest can still land after that. So this scope refuses every deletion
+    /// of a transaction file, as a rename's source or under a recursive delete too.
+    ///
+    /// One flag keeps the state bounded. Its cost is that other datasets' transaction
+    /// files stay as well. A replacement scope reclaims them, through the collector's
+    /// ordinary reachability, authority and age checks.
     hold_transaction_deletes: bool,
 }
 
-/// How many unsettled mutable keys one scope remembers. A store that leaves
-/// this many mutable requests unanswered is failing; past the bound the
-/// scope refuses every mutation, and reads continue.
+/// How many unsettled keys one scope remembers. A store that leaves this many requests
+/// unanswered is failing, so past the bound the scope refuses every mutation rather
+/// than grow. Reads continue.
 pub const MAX_UNSETTLED_KEYS: usize = 4096;
 
 impl ScopeState {
-    /// Whether `request` touches an unsettled key: its own key, or for a
-    /// recursive delete any key under its prefix. A request with the
-    /// precondition that left its key unsettled, its owner's re-issue, is
-    /// admitted (see the module documentation).
+    /// Whether `request` touches an unsettled key: its own, or for a recursive delete
+    /// any key under its prefix. The owner's re-issue does not conflict
+    /// ([`Precondition`]).
     fn unsettled_conflict(&self, request: &Request) -> bool {
         if request.op == "delete_prefix" {
             let prefix = request.path.as_ref();
@@ -153,7 +99,8 @@ impl ScopeState {
         }
     }
 
-    /// Fence when the deadline has passed; whether this call fenced.
+    /// Fence if the deadline has passed. True only for the call that fenced, which must
+    /// then wake the waiters.
     fn reached_deadline(&mut self) -> bool {
         if self.fenced
             || !self
@@ -184,40 +131,35 @@ impl StorageIoScope {
         Self::default()
     }
 
-    /// Whether some mutable key's last request has an unknown outcome. A
-    /// clean release requires this to be false; serving does not.
+    /// Whether some mutable key has a request with an unknown outcome. A clean release
+    /// requires this to be false; serving does not.
     pub fn is_uncertain(&self) -> bool {
         let state = self.inner.state.lock().unwrap();
         !state.unsettled.is_empty() || state.unsettled_overflow
     }
 
-    /// How many mutable keys this scope holds unsettled.
     pub fn unsettled_keys(&self) -> usize {
         self.inner.state.lock().unwrap().unsettled.len()
     }
 
-    /// A read of `path` observed the object at `observed` (its CAS token: the
-    /// ETag, or the generation on Google Cloud Storage), or absent (`None`).
-    /// A conditional request left unsettled there whose precondition no
-    /// longer holds can never apply: an if-match names another version (or
-    /// an object that is gone), a create-if-absent meets an object. Settle it, as the module documentation says an owner's read
-    /// does. An unconditional request stays unsettled.
+    /// A read of `path` observed the object at `observed`, its CAS token (the ETag, or
+    /// the generation on Google Cloud Storage), or found none (`None`). A conditional
+    /// request left unsettled there can never apply once its precondition no longer
+    /// holds, so this settles it. An unconditional request stays unsettled.
     ///
-    /// "Another ETag" stands for "another version" only while an object's
-    /// ETag never comes back to an earlier value. On S3 a single-part ETag is
-    /// a hash of the bytes, so content that changes A to B and back to A
-    /// returns A's ETag, and a late copy conditioned on A could then apply.
-    /// The keys this settles are records that change on every write (ids,
-    /// times), so their bytes never repeat; a key whose bytes can repeat must
-    /// not rely on this. A GCS generation is new on every write, so it has no
-    /// such return.
+    /// Another ETag stands for another version only while an object's ETag never
+    /// returns to an earlier value. On S3 a single-part ETag is a hash of the bytes, so
+    /// content that goes from A to B and back to A gets A's ETag again, and a late copy
+    /// conditioned on A could then apply. The keys settled here are records that change
+    /// on every write (ids, times). A key whose bytes can repeat must not rely on this.
+    /// A GCS generation is new on every write.
     pub(crate) fn settle_superseded(&self, path: &Path, observed: Option<&str>) {
         let mut state = self.inner.state.lock().unwrap();
         let superseded = match (state.unsettled.get(path), observed) {
             (Some(Some(Precondition::Matches(expected))), Some(token)) => {
                 // The precondition names its version by ETag or by version id
-                // (`Precondition::update`); it still holds when the observed
-                // token is the one it names.
+                // (`Precondition::update`) and still holds when the observed token is
+                // either.
                 !expected.rsplit_once('/').is_some_and(|(tag, version)| {
                     (!tag.is_empty() && tag == token) || (!version.is_empty() && version == token)
                 })
@@ -231,12 +173,11 @@ impl StorageIoScope {
         }
     }
 
-    /// An unconditional replacement of `path` on a local filesystem returned
-    /// an error. A local write cannot land after it returns (its rename has
-    /// happened or it has not), so the key is settled whatever the error;
-    /// its owner reads the file to learn which. The local emulation of a
-    /// conditional update is the only caller, under its caller's lock on the
-    /// key, so the request it settles is its own.
+    /// An unconditional replacement of `path` on a local filesystem returned an error.
+    /// A local write cannot land after it returns, so the key is settled whatever the
+    /// error; its owner reads the file to learn the outcome. Only the local emulation
+    /// of a conditional update calls this, under its caller's lock on the key, so the
+    /// request it settles is its own.
     pub(crate) fn settle_returned_local_write(&self, path: &Path) {
         let mut state = self.inner.state.lock().unwrap();
         if state.unsettled.get(path) == Some(&None) {
@@ -248,16 +189,20 @@ impl StorageIoScope {
         self.inner.state.lock().unwrap().pending
     }
 
-    /// Irreversibly refuse new mutation admission.
+    /// Irreversibly refuse new mutations. An admitted multipart upload may still finish
+    /// or abort.
     pub fn close(&self) {
         self.inner.state.lock().unwrap().closed = true;
     }
 
-    /// Irreversibly stop sending: refuse every later request, including the
-    /// parts, completion and abort of an admitted multipart upload, and
-    /// cancel every admitted request still running (see the module
-    /// documentation). For an owner whose lease fenced, so that it sends
-    /// nothing after a successor may act, however long the process lives.
+    /// Irreversibly stop sending, for an owner that lost its right to write while a
+    /// successor may act. Stronger than [`Self::close`]: it refuses every later
+    /// request, including the parts, completion and abort of an admitted upload, and
+    /// cancels every admitted request still running.
+    ///
+    /// A cancelled request's future is dropped, so its client sends no further attempt.
+    /// A request already sent may still apply, as after a crash, and its caller gets an
+    /// ambiguous error rather than this scope's definite refusal.
     pub fn fence(&self) {
         {
             let mut state = self.inner.state.lock().unwrap();
@@ -267,10 +212,12 @@ impl StorageIoScope {
         self.inner.fence.notify_waiters();
     }
 
-    /// Fence the scope at `deadline` unless a later call moves it, for an
-    /// owner whose lease ends then: from `deadline` the first request, part
-    /// or check to run fences it, before sending anything, whichever task
-    /// that is. Returns false, and moves nothing, once the scope is fenced.
+    /// Fence the scope at `deadline`, the end of its owner's lease, unless a later call
+    /// moves it. Returns false, and moves nothing, once the scope is fenced.
+    ///
+    /// After a pause of the whole process any task may resume first. So admission, each
+    /// multipart part and every poll of an admitted request check the deadline before
+    /// they send anything, and the first to find it passed fences the scope.
     pub fn fence_at(&self, deadline: Instant) -> bool {
         let mut state = self.inner.state.lock().unwrap();
         if state.fenced {
@@ -280,8 +227,7 @@ impl StorageIoScope {
         true
     }
 
-    /// Whether the scope is fenced. Past its deadline it is, from the first
-    /// call that notices.
+    /// Whether the scope is fenced. The first call past the deadline fences it.
     pub fn is_fenced(&self) -> bool {
         let (fenced, reached) = {
             let mut state = self.inner.state.lock().unwrap();
@@ -294,7 +240,6 @@ impl StorageIoScope {
         fenced
     }
 
-    /// Resolves once the scope is fenced.
     async fn fenced(&self) {
         loop {
             let fence = self.inner.fence.notified();
@@ -307,10 +252,9 @@ impl StorageIoScope {
         }
     }
 
-    /// Run an admitted request until it answers or the scope is fenced. A
-    /// fence drops the request's future, so its client sends nothing more.
-    /// Every poll checks the fence before the request's own: a request that
-    /// resumes past the deadline sends no further attempt.
+    /// Run an admitted request until it answers or the scope is fenced. Every poll
+    /// checks the fence before it polls the request, so one that resumes past the
+    /// deadline sends no further attempt.
     async fn until_fenced<T>(
         &self,
         request: impl std::future::Future<Output = Result<T>>,
@@ -330,9 +274,8 @@ impl StorageIoScope {
         }
     }
 
-    /// Wait until all admitted requests and multipart lifetimes have settled
-    /// or poisoned the scope. The caller owns the shutdown deadline and must
-    /// separately check [`Self::is_uncertain`].
+    /// Wait until no admitted request or multipart upload is pending. The caller owns
+    /// the shutdown deadline and must check [`Self::is_uncertain`] separately.
     pub async fn wait_idle(&self) {
         loop {
             let changed = self.inner.changed.notified();
@@ -345,19 +288,17 @@ impl StorageIoScope {
         }
     }
 
-    /// Wrap a client whose mutating requests perform at most one attempt,
-    /// for every request class.
-    ///
-    /// The caller must configure that client (and any outer retry layer) before
-    /// wrapping it.
+    /// Wrap one client for every request. It must be single-attempt, as
+    /// [`Self::wrap_object_stores`] says of `single`.
     pub fn wrap_object_store(&self, inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
         self.wrap_object_stores(Arc::clone(&inner), inner)
     }
 
-    /// Wrap two clients of one store: `retrying` serves reads and fresh
-    /// immutable writes with its own bounded retries; `single` performs at
-    /// most one attempt per request and serves conditional requests and
-    /// mutable keys.
+    /// Wrap two clients of one store. `retrying` serves reads and unconditional writes
+    /// of fresh immutable keys, with its own bounded retries. `single` serves the rest
+    /// and must send each request at most once: the caller disables its retries, and
+    /// any outer retry layer's, first. A retry that succeeds cannot show what happened
+    /// to the earlier, unacknowledged request.
     pub fn wrap_object_stores(
         &self,
         retrying: Arc<dyn ObjectStore>,
@@ -387,9 +328,8 @@ impl StorageIoScope {
             return Err(unsettled_error(&request.path));
         }
         if state.hold_transaction_deletes && request.deletes_transactions() {
-            // A settled refusal: Lance's best-effort cleanup logs it and
-            // returns the commit's own error; the collector reclaims the
-            // file later from another process.
+            // Lance's best-effort cleanup logs this refusal and returns the commit's
+            // own error.
             tracing::warn!(
                 path = %request.path,
                 "refusing to delete a transaction file a late manifest may name"
@@ -408,12 +348,10 @@ impl StorageIoScope {
     }
 
     fn begin_child(&self, request: Request, cleanup: bool) -> Result<Mutation> {
-        // Only an admitted multipart lifetime can call this. Its outstanding
-        // guard prevents an idle observation before the child is registered.
+        // Only an admitted multipart upload calls this, and its own pending count
+        // prevents an idle observation before the child is registered.
         let mut state = self.inner.state.lock().unwrap();
-        // A close lets an admitted upload finish or abort; a fence sends
-        // nothing more, its cleanup included. Leftover parts are the
-        // bucket's to expire.
+        // `closed` is not checked: an admitted upload may still finish or abort.
         if state.reached_deadline() {
             drop(state);
             self.inner.fence.notify_waiters();
@@ -432,8 +370,8 @@ impl StorageIoScope {
         Ok(Mutation {
             scope: self.clone(),
             settled: false,
-            // Completion can publish before returning or being cancelled.
-            // A later successful abort cannot erase that earlier evidence.
+            // Completion can publish before it returns or is cancelled, and a later
+            // successful abort does not erase that.
             hold_transactions: request.writes_manifest && request.op == "multipart complete",
             reissue: false,
             request,
@@ -441,33 +379,39 @@ impl StorageIoScope {
     }
 }
 
-/// Match a file in a known Lance directory at the tail of its key.
 fn file_in_directory(path: &Path, directory: &str, suffix: &str) -> bool {
     let parts: Vec<_> = path.parts().collect();
     matches!(parts.as_slice(), [.., parent, name]
         if parent.as_ref() == directory && name.as_ref().ends_with(suffix))
 }
 
-/// Whether a request to this key that lands after its owner gave up on it,
-/// or lands twice, can change what a later owner reads.
+/// Whether an unknown outcome leaves this key unsettled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum KeyClass {
-    /// A Lance table file written once under a fresh name, or a manifest
-    /// version written put-if-absent: a late or duplicate landing is
-    /// unreachable garbage or a refused duplicate.
+    /// A fresh Lance file has a name no other writer reuses. A numbered manifest
+    /// written put-if-absent can still win and publish late, but cannot overwrite a
+    /// winner. Both settle in this scope even after an error or cancellation.
     Immutable,
-    /// A key a later owner may read or rewrite in place.
+    /// A key a later owner may read or rewrite in place: refs, version hints, control
+    /// objects and every unknown path.
     Mutable,
 }
 
-/// What a conditional request requires of its key. Two requests with the
-/// same key and precondition are one request sent twice: an owner's
-/// re-issue.
+/// What a conditional request requires of its key.
+///
+/// Two requests with one key and one precondition are one request sent twice. So a key
+/// that a conditional request left unsettled admits a request with the same
+/// precondition, its owner's re-issue, and refuses every other. The re-issue's success
+/// settles the key, because the precondition then keeps any earlier copy from applying.
+///
+/// The re-issue's conflict or refusal settles nothing, since the earlier copy may be
+/// what conflicted: S3 answers 409 while another conditional write to the key is in
+/// flight. The owner's read of the key then settles it, once the precondition no longer
+/// holds there ([`StorageIoScope::settle_superseded`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Precondition {
-    /// Create only if no object exists.
     Absent,
-    /// Replace only the version named, by ETag or version id.
+    /// The version named: its ETag and version id joined by `/`, either of them empty.
     Matches(String),
 }
 
@@ -481,17 +425,13 @@ impl Precondition {
     }
 }
 
-/// One mutating request as the scope accounts for it.
 #[derive(Clone, Debug)]
 pub(crate) struct Request {
     op: &'static str,
     path: Path,
-    /// What a put-if-absent or if-match request requires of its key. Its
-    /// conflict is a definite refusal and its late landing applies at most
-    /// once.
+    /// `None` for an unconditional request.
     precondition: Option<Precondition>,
     class: KeyClass,
-    /// This request may write a manifest which names a transaction file.
     writes_manifest: bool,
 }
 
@@ -523,10 +463,9 @@ impl Request {
     }
 }
 
-/// Classify a key by Lance's table layout, anchored at the tail of the path
-/// so a root prefix never matches. A numbered manifest is immutable only
-/// through a conditional request; the version hint beside it, every ref and
-/// every unknown path is mutable.
+/// Classify a key by Lance's table layout, anchored at the tail of the path so a root
+/// prefix never matches. A numbered manifest is immutable only through a conditional
+/// request.
 pub(crate) fn key_class(path: &Path, conditional: bool) -> KeyClass {
     let owned: Vec<String> = path.parts().map(|part| part.as_ref().to_owned()).collect();
     let parts: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -555,9 +494,9 @@ pub(crate) fn key_class(path: &Path, conditional: bool) -> KeyClass {
         if *grandparent == "data" && name.ends_with(".blob") {
             return KeyClass::Immutable;
         }
-        // Lance 11 writes each index's files directly in its UUID directory.
-        // Unknown nested paths stay mutable: a root prefix can itself contain
-        // `_indices/<uuid>/` before an unrelated control object.
+        // Lance writes an index's files directly in its UUID directory. A nested path
+        // stays mutable: a root prefix can itself contain `_indices/<uuid>/` before an
+        // unrelated control object.
         if *grandparent == "_indices" && is_uuid(parent) {
             return KeyClass::Immutable;
         }
@@ -565,7 +504,6 @@ pub(crate) fn key_class(path: &Path, conditional: bool) -> KeyClass {
     KeyClass::Mutable
 }
 
-/// A hyphenated UUID as Lance names index directories: `8-4-4-4-12` hex.
 fn is_uuid(text: &str) -> bool {
     let groups: Vec<&str> = text.split('-').collect();
     groups.len() == 5
@@ -575,9 +513,8 @@ fn is_uuid(text: &str) -> bool {
             .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// The `store` of every error the scope returns for a request it refuses
-/// before sending it. A caller may read such an error as definite: no copy of
-/// the request can land.
+/// The `store` of every error for a request the scope refused before sending it. A
+/// caller may read such an error as definite: this request cannot land.
 pub const OWNED_STORE_NAME: &str = "owned storage";
 
 fn closed_error() -> object_store::Error {
@@ -594,9 +531,9 @@ fn fenced_error() -> object_store::Error {
     }
 }
 
-/// The `store` of the error a request cancelled by a fence returns. Not
-/// [`OWNED_STORE_NAME`]: the request may already have been sent, so its
-/// outcome is unknown.
+/// The `store` of the error for a request that a fence cancelled. Not
+/// [`OWNED_STORE_NAME`]: the request may already have been sent, so its outcome is
+/// unknown.
 const FENCED_REQUEST_STORE_NAME: &str = "fenced storage request";
 
 fn fenced_in_flight_error() -> object_store::Error {
@@ -645,19 +582,18 @@ fn transaction_file_held_error() -> object_store::Error {
 pub(crate) struct Mutation {
     scope: StorageIoScope,
     settled: bool,
-    /// Set for a manifest write until the store acknowledges it or refuses it
-    /// definitively: on drop, this scope holds transaction-file deletion.
+    /// Set for a manifest write until the store acknowledges it or definitively refuses
+    /// it. On drop it sets the scope's `hold_transaction_deletes`.
     hold_transactions: bool,
-    /// This request is its owner's re-issue of the conditional request that
-    /// left its key unsettled.
+    /// This is the owner's re-issue ([`Precondition`]).
     reissue: bool,
     request: Request,
 }
 
-/// Whether a request was refused before it could apply: by the store, or by
-/// this scope before sending it. Every request that can leave a key
-/// unsettled goes to a single-attempt client, so no earlier copy of it was
-/// sent, and the shared classification's single-attempt rule applies.
+/// Whether the store refused a request before it could apply, or this scope before
+/// sending it, which leaves nothing to settle on any key. The single-attempt rule
+/// applies because every request that can leave a key unsettled goes to a
+/// single-attempt client, so no earlier copy of it was sent.
 fn refused_before_applying(error: &object_store::Error) -> bool {
     crate::conditional::classify_failed_request(
         error,
@@ -666,12 +602,9 @@ fn refused_before_applying(error: &object_store::Error) -> bool {
 }
 
 impl Mutation {
-    /// Settle on success, on a definite refusal (a conditional request's
-    /// conflict, a delete's "not found", a store's refusal before applying),
-    /// and on any failure of an immutable key. Everything else leaves the
-    /// scope uncertain when this guard drops, and is logged here because the
-    /// error may be swallowed above and the later refusals name only the
-    /// scope. A re-issue's success also settles the earlier copy it repeats.
+    /// Settle the request if its outcome is known or its key is immutable. An unknown
+    /// outcome is logged here because the error may be swallowed above, and later
+    /// refusals do not repeat it.
     pub(crate) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
         let Err(error) = &result else {
             self.settled = true;
@@ -724,8 +657,6 @@ impl Mutation {
         self.hold_transactions = false;
     }
 
-    /// A re-issue the store applied is the last copy that could apply: the
-    /// earlier one is fenced by the same precondition.
     fn settle_earlier_copy(&self) {
         if self.reissue {
             self.scope
@@ -738,8 +669,8 @@ impl Mutation {
         }
     }
 
-    /// The previous request was acknowledged. Account the next request before
-    /// it can be polled, even when new admission closed between the phases.
+    /// The previous request was acknowledged. Account for the next one before it can be
+    /// polled, even if the scope closed in between.
     fn with_request(mut self, request: Request) -> Result<Self> {
         self.settled = true;
         self.hold_transactions = false;
@@ -765,9 +696,7 @@ impl Drop for Mutation {
     fn drop(&mut self) {
         let mut state = self.scope.inner.state.lock().unwrap();
         if !self.settled {
-            // A request never finished was cancelled in flight. On an
-            // immutable key that is one more unreachable or refused landing;
-            // anywhere else it is the uncertainty the scope exists to keep.
+            // The request was cancelled in flight, or `finish` could not settle it.
             if self.request.class == KeyClass::Immutable {
                 tracing::warn!(
                     op = self.request.op,
@@ -792,15 +721,21 @@ impl Drop for Mutation {
 
 #[derive(Debug)]
 struct ScopedObjectStore {
-    /// Reads and fresh immutable writes; retries within its own budget.
     inner: Arc<dyn ObjectStore>,
-    /// Conditional requests and mutable keys; one attempt per request.
     single: Arc<dyn ObjectStore>,
     scope: StorageIoScope,
 }
 
 impl ScopedObjectStore {
-    /// The client a request goes to (see the module documentation).
+    /// The client that carries `request`.
+    ///
+    /// A retry of a read, or of an unconditional write to a fresh immutable key,
+    /// re-sends the same bytes to a name only this request uses, so its late copies are
+    /// the ones a lost acknowledgement already allows. The owner resolves a conditional
+    /// request by re-issue and read-back, which needs every attempt to be its own, and
+    /// a late landing on a mutable key matters. So both of those go to the
+    /// single-attempt client. A multipart upload follows its key's class, and its
+    /// parts, completion and abort follow the upload.
     fn client(&self, request: &Request) -> &Arc<dyn ObjectStore> {
         if request.conditional() || request.class == KeyClass::Mutable {
             &self.single
@@ -828,8 +763,8 @@ impl ObjectStore for ScopedObjectStore {
         let conditional = !matches!(opts.mode, object_store::PutMode::Overwrite);
         let mut request = Request::new("put", path, conditional);
         if let object_store::PutMode::Update(version) = &opts.mode {
-            // If-match can replace existing bytes, including a publication
-            // key. Only Create has the numbered-manifest exemption.
+            // If-match can replace existing bytes, at a numbered manifest too. Only
+            // Create makes that key immutable.
             request.class = KeyClass::Mutable;
             request.precondition = Some(Precondition::update(version));
         }
@@ -880,8 +815,8 @@ impl ObjectStore for ScopedObjectStore {
         let retrying = self.inner.clone();
         let single = self.single.clone();
         let scope = self.scope.clone();
-        // Track each one-key request to its acknowledgement. In particular,
-        // ObjectStoreExt::delete consumes one item then drops this stream.
+        // Each key is its own request, tracked to its answer: `ObjectStoreExt::delete`
+        // consumes one item and then drops this stream.
         locations
             .map(move |path| {
                 let retrying = retrying.clone();
@@ -944,11 +879,10 @@ impl ObjectStore for ScopedObjectStore {
             return Err(transaction_file_held_error());
         }
         if opts.target_mode == object_store::RenameTargetMode::Create {
-            // The standard conditional rename is copy-Create then delete.
-            // Keep its phases visible: a copy conflict is known no-effect,
-            // whereas an error after a successful copy must not inherit that
-            // classification. The outer owner spans both requests, even if
-            // new admission closes between them.
+            // A conditional rename is copy-Create, then delete. The two are accounted
+            // separately: a copy conflict is known to have no effect, and an error
+            // after a successful copy must not inherit that. One `Mutation` spans both,
+            // even if the scope closes in between.
             let mutation = self.scope.begin(Request::new("rename", to, true))?;
             let copy = CopyOptions {
                 mode: object_store::CopyMode::Create,
@@ -962,8 +896,8 @@ impl ObjectStore for ScopedObjectStore {
                 Err(error) => mutation.finish(Err(error)),
                 Ok(()) => {
                     if self.scope.is_fenced() {
-                        // The copy landed, so this is no refusal; the source
-                        // delete is never sent.
+                        // The copy landed, so this is no refusal; the source delete is
+                        // never sent.
                         return mutation.finish(Err(fenced_in_flight_error()));
                     }
                     let mutation =
@@ -972,11 +906,11 @@ impl ObjectStore for ScopedObjectStore {
                 }
             }
         } else {
-            // Preserve the backend's optimized atomic overwrite rename.
+            // Not split, because the backend's own overwrite rename may be atomic.
             let mut request = Request::new("rename", to, false);
             if key_class(from, false) == KeyClass::Mutable {
-                // An atomic rename changes both keys; a safe destination
-                // cannot establish settlement of a mutable source removal.
+                // The rename also removes its source, which an immutable destination
+                // does not settle.
                 request.class = KeyClass::Mutable;
             }
             let client = Arc::clone(self.client(&request));
@@ -990,6 +924,9 @@ impl ObjectStore for ScopedObjectStore {
     }
 }
 
+/// A multipart object exists whole or not at all, so an upload to an immutable key
+/// settles even if its completion or abort fails or the handle is dropped. Leftover
+/// parts are the bucket's to expire.
 #[derive(Debug)]
 struct ScopedUpload {
     inner: Box<dyn MultipartUpload>,
@@ -1013,8 +950,8 @@ impl MultipartUpload for ScopedUpload {
         if self.lifetime.is_none() {
             return Box::pin(async { Err(closed_error()) });
         }
-        // Register before invoking the synchronous backend method: a backend
-        // may start work there, before its returned future is first polled.
+        // Register before the call: a backend may start work in `put_part` itself,
+        // before its returned future is first polled.
         let mutation = match self.scope.begin_child(self.child("multipart part"), false) {
             Ok(mutation) => mutation,
             Err(error) => return Box::pin(async move { Err(error) }),
@@ -1315,8 +1252,6 @@ mod tests {
                 scope.is_uncertain(),
                 "lost {point:?} acknowledgement must leave its key unsettled"
             );
-            // A higher layer cannot turn its retry into apparent success: a
-            // later request to the same key is refused before it is sent.
             let key = Path::from(if point == Point::Delete {
                 "source"
             } else {
@@ -1336,9 +1271,6 @@ mod tests {
         }
     }
 
-    /// An unsettled mutable key refuses later requests to itself, including
-    /// a recursive delete over it, and nothing else: other mutable keys,
-    /// immutable keys and reads stay admitted. A clean release still refuses.
     #[tokio::test]
     async fn an_unsettled_key_refuses_only_itself_issue_1067() {
         let (scope, store, _) = fixture(Point::Delete, true).await;
@@ -1375,12 +1307,6 @@ mod tests {
         assert!(scope.is_uncertain(), "a clean release still refuses");
     }
 
-    /// A conditional request whose answer was lost leaves its key unsettled
-    /// with its precondition. Only a request with that precondition, its
-    /// owner's re-issue, is admitted. The re-issue's conflict settles
-    /// nothing, since the earlier copy may be what it met; a read showing the
-    /// precondition no longer holds settles the key, and so does the
-    /// re-issue's success.
     #[tokio::test]
     async fn a_conditional_reissue_is_admitted_issue_1067() {
         let (scope, store, _) = fixture(Point::Put, true).await;
@@ -1441,8 +1367,7 @@ mod tests {
             .await
             .expect("the settled key admits every request again");
 
-        // A conditional copy whose request was lost before it applied: the
-        // re-issue applies, and its success settles the key.
+        // A conditional copy whose request was lost before it applied.
         let (scope, store, _, inner) = fixture_with_inner(Point::Copy, true).await;
         let target = Path::from("target");
         assert!(
@@ -1460,10 +1385,6 @@ mod tests {
         assert!(!scope.is_uncertain(), "its success settled the key");
     }
 
-    /// The owner's read of a key settles an unsettled conditional request
-    /// whose precondition the observed generation no longer meets, and only
-    /// that: a lost record put that landed late used to keep the operation
-    /// record refused for the life of the process.
     #[test]
     fn a_read_that_observes_another_generation_settles_the_key() {
         let path = Path::from("__cluster/operations.json");
@@ -1483,8 +1404,7 @@ mod tests {
         scope.settle_superseded(&path, Some("\"e2\""));
         assert_eq!(scope.unsettled_keys(), 0, "another generation settles it");
 
-        // A generation-conditioned request (GCS) names its version in the
-        // version-id half and is compared there.
+        // A GCS request names its version in the version-id half.
         unsettle(Some(Precondition::Matches("/1700000000000001".into())));
         scope.settle_superseded(&path, Some("1700000000000001"));
         assert_eq!(scope.unsettled_keys(), 1, "the generation still holds");
@@ -1522,8 +1442,6 @@ mod tests {
         );
     }
 
-    /// A store's refusal before applying leaves nothing to settle, and a
-    /// refused re-issue keeps the uncertainty its first copy left.
     #[tokio::test]
     async fn a_refused_request_leaves_its_key_settled_issue_1067() {
         let scope = StorageIoScope::new();
@@ -1578,7 +1496,6 @@ mod tests {
         );
     }
 
-    /// Counts the requests one client of a store serves.
     #[derive(Debug)]
     struct Counted {
         inner: Arc<InMemory>,
@@ -1647,9 +1564,6 @@ mod tests {
         }
     }
 
-    /// Reads and fresh immutable writes go to the retrying client; a
-    /// conditional request and every request to a mutable key go to the
-    /// single-attempt client, whose every attempt the owner sees.
     #[tokio::test]
     async fn requests_route_by_class_issue_1067() {
         let inner = Arc::new(InMemory::new());
@@ -1698,8 +1612,6 @@ mod tests {
         );
     }
 
-    /// The scope remembers a bounded number of unsettled keys. Past the bound
-    /// it refuses every mutation rather than grow, and reads continue.
     #[tokio::test]
     async fn unsettled_keys_are_bounded_issue_1067() {
         let (scope, store, _) = fixture(Point::Put, true).await;
@@ -1731,11 +1643,6 @@ mod tests {
         assert!(store.get(&fresh).await.is_ok(), "reads continue");
     }
 
-    /// Lance's table layout, anchored at the tail of a key: the files it
-    /// writes once and the manifest versions it writes put-if-absent are
-    /// immutable; refs, the version hint, control objects and unknown keys
-    /// are mutable. A root prefix that happens to spell a layout name does
-    /// not match.
     #[test]
     fn key_class_follows_lance_table_layout_issue_1067() {
         let immutable = [
@@ -1821,10 +1728,6 @@ mod tests {
         }
     }
 
-    /// A lost acknowledgement on an immutable key fails the request but
-    /// leaves the scope settled: a late landing is unreachable garbage or a
-    /// refused duplicate, so later mutations are admitted and a clean release
-    /// still holds. The same loss on a mutable key still poisons.
     #[tokio::test]
     async fn lost_ack_on_an_immutable_key_fails_without_poison_issue_1067() {
         let immutable_puts = [
@@ -1854,8 +1757,8 @@ mod tests {
             assert!(error.to_string().contains("acknowledgement lost"), "{key}");
             scope.wait_idle().await;
             assert!(!scope.is_uncertain(), "{key} must not poison the scope");
-            // The fixture loses every put's acknowledgement; what matters is
-            // that the scope still admits the request instead of refusing it.
+            // The fixture loses every put's acknowledgement, so that error shows the
+            // scope admitted the request.
             let later = store
                 .put(
                     &Path::from("g/node_Person/data/later.lance"),
@@ -1932,8 +1835,6 @@ mod tests {
                 refused.to_string().contains("unknown outcome"),
                 "{key}: a later request to the unsettled key is refused: {refused}"
             );
-            // The fixture loses every put's acknowledgement; what matters is
-            // that another key is still admitted rather than refused.
             let admitted = store
                 .put(
                     &Path::from("g/node_Person/data/later.lance"),
@@ -1961,10 +1862,6 @@ mod tests {
         assert!(scope.is_uncertain(), "a lost ref delete poisons");
     }
 
-    /// After a manifest put the store did not acknowledge, transaction files
-    /// cannot be deleted through this scope. One sticky flag intentionally
-    /// retains other datasets' transactions too, bounding the bookkeeping.
-    /// The refusal is settled; a definite conflict on the put holds nothing.
     #[tokio::test]
     async fn unacknowledged_manifest_put_holds_the_transaction_file_issue_1067() {
         let manifest = Path::from("g/node_Person/_versions/d12770445047132701458.manifest");
@@ -2037,9 +1934,6 @@ mod tests {
         assert!(!scope.is_uncertain());
     }
 
-    /// A rename also removes its source. Cancellation must use that source's
-    /// classification as soon as its delete begins, including when the target
-    /// is one of Lance's immutable files.
     async fn rename_to_immutable_file_keeps_mutable_source_uncertainty(conditional: bool) {
         for lost_ack in [false, true] {
             let point = if conditional {
@@ -2097,10 +1991,8 @@ mod tests {
         rename_to_immutable_file_keeps_mutable_source_uncertainty(false).await;
     }
 
-    /// Windows' Lance RenameCommitHandler publishes with conditional rename;
-    /// the wrapper implements that as a conditional copy followed by delete.
-    /// A lost or cancelled copy acknowledgement must retain transaction files
-    /// just as an unacknowledged manifest put does.
+    /// Lance's `RenameCommitHandler`, used on Windows, publishes a manifest with a
+    /// conditional rename, which the scope sends as a conditional copy and a delete.
     #[tokio::test]
     async fn unacknowledged_manifest_copy_or_rename_holds_transactions_issue_1067() {
         for rename in [false, true] {
@@ -2168,10 +2060,9 @@ mod tests {
                     scope.wait_idle().await;
                     assert!(!scope.is_uncertain(), "the retention refusal is settled");
 
-                    // The hold is local to the old scope. A replacement owner
-                    // can delete after its collector establishes the ordinary
-                    // reachability/authority/age predicates; this fixture has
-                    // no graph references and removes the manifest first.
+                    // The hold is local to the old scope. A replacement owner deletes
+                    // the file once its collector's checks allow it; here the manifest
+                    // that names it goes first.
                     let fresh_scope = StorageIoScope::new();
                     let fresh = fresh_scope.wrap_object_store(inner);
                     fresh.delete(&manifest).await.unwrap();
@@ -2352,8 +2243,8 @@ mod tests {
                     result = &mut complete => panic!("completion acknowledgement should be parked: {result:?}"),
                     reached = tokio::time::timeout(Duration::from_secs(2), fault.entered.notified()) => reached.unwrap(),
                 }
-                // Dropping this borrowed completion future cancels it while
-                // retaining the upload handle, so abort can still succeed.
+                // Dropping the completion future cancels it and keeps the upload
+                // handle, so abort can still succeed.
             }
             upload.abort().await.unwrap();
             drop(upload);
@@ -2376,10 +2267,6 @@ mod tests {
         }
     }
 
-    /// A multipart upload to an immutable key settles whatever its `complete`,
-    /// its `abort` or an abandonment does: the object exists whole under its
-    /// fresh name or never does. The same losses on a mutable key keep
-    /// poisoning, as the other multipart tests pin.
     #[tokio::test]
     async fn multipart_upload_to_an_immutable_key_settles_on_every_outcome_issue_1067() {
         let path = Path::from("g/node_Person/data/3f2c4d9e.lance");
@@ -2418,7 +2305,6 @@ mod tests {
             assert!(!scope.is_uncertain(), "an abandoned upload settles");
         }
         {
-            // A request cancelled in flight on an immutable key settles too.
             let (scope, store, fault) = fixture(Point::Put, false).await;
             let task = tokio::spawn(async move { store.put(&path, "data".into()).await });
             tokio::time::timeout(Duration::from_secs(2), fault.entered.notified())
@@ -2431,11 +2317,6 @@ mod tests {
         }
     }
 
-    /// A fence cancels every admitted request still running, so its client
-    /// sends nothing more, at every mutation boundary. The cancelled request
-    /// may already have been sent, so its error is not the scope's definite
-    /// refusal. Everything later is refused, including the parts, completion
-    /// and abort of an upload admitted before the fence; reads continue.
     #[tokio::test]
     async fn a_fence_stops_admitted_requests_and_later_parts_issue_1067() {
         for point in POINTS {
@@ -2510,8 +2391,8 @@ mod tests {
         );
     }
 
-    /// A store whose put sends a first attempt and, after a backoff, a
-    /// second, the way a retrying client resends.
+    /// A put that sends a first attempt and, after a backoff, a second, as a retrying
+    /// client does.
     #[derive(Debug, Default)]
     struct Resending {
         inner: InMemory,
@@ -2565,12 +2446,6 @@ mod tests {
         }
     }
 
-    /// A leased owner's scope fences itself at its deadline, without the
-    /// task that set it: after a pause of the whole process any task may
-    /// resume first. A request admitted before the deadline sends no
-    /// attempt after it, a request or part that starts after it is refused
-    /// before it is sent, and a fenced scope's deadline no longer moves. A
-    /// deadline moved forward before it passes keeps the scope open.
     #[tokio::test(start_paused = true)]
     async fn a_scope_fences_itself_at_its_deadline_issue_1067() {
         let refused_unsent = |error: object_store::Error| {
@@ -2595,8 +2470,8 @@ mod tests {
         let path = Path::from("g/node_Person/data/3f2c4d9e.lance");
         let mut upload = store.put_multipart(&path).await.unwrap();
         upload.put_part("data".into()).await.unwrap();
-        // The first attempt goes now; the second would go after the
-        // deadline, when nothing else has run to fence the scope.
+        // The first attempt goes now. The second would go after the deadline, when
+        // nothing else has run to fence the scope.
         let error = store
             .put(&Path::from("target"), "data".into())
             .await
@@ -2616,8 +2491,7 @@ mod tests {
         drop(upload);
         scope.wait_idle().await;
 
-        // A request that is the first to run after the deadline fences the
-        // scope itself.
+        // Here the request itself is the first to run after the deadline.
         let scope = StorageIoScope::new();
         let resending = Arc::new(Resending::default());
         let store = scope.wrap_object_store(resending.clone());
@@ -2634,8 +2508,7 @@ mod tests {
         assert!(scope.is_fenced());
     }
 
-    /// A delete the store answers "not found" is definite on any key, and a
-    /// local root answers it for a missing file.
+    /// A local root answers "not found" for a missing file.
     #[tokio::test]
     async fn not_found_delete_is_definite_on_a_mutable_key_issue_1067() {
         let root = tempfile::tempdir().unwrap();
@@ -2832,9 +2705,8 @@ mod tests {
         );
         scope.wait_idle().await;
 
-        // InMemory treats a missing delete as success. Exercise the explicit
-        // NotFound response at the same source-delete guard boundary: the copy
-        // was acknowledged and the source is definitely absent.
+        // `InMemory` answers success for a missing delete, so pass `NotFound` to the
+        // source-delete guard directly.
         let scope = StorageIoScope::new();
         let result: Result<()> = scope
             .begin(Request::new(
@@ -2914,15 +2786,15 @@ mod tests {
                 requests += 1;
                 if requests == 1 {
                     deadline = Instant::now() + Duration::from_millis(500);
-                    // Both cases represent a request whose body was accepted.
-                    // Any illicit second request would receive apparent success.
+                    // The server accepted the request's body in both cases. A second
+                    // request, which must not come, would see success.
                     if let Some(status) = fail_status {
                         write!(socket, "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                     }
                 } else {
                     write!(socket, "HTTP/1.1 200 OK\r\nETag: \"second-attempt\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
                 }
-                // None deliberately drops the connection without an ack.
+                // `None` drops the connection without an acknowledgement.
             }
             requests
         });
