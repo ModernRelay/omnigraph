@@ -405,6 +405,19 @@ pub fn expand_mode_margin(i: &ExpandCostInputs) -> ExpandModeMargin {
     }
 }
 
+impl ExpandCostInputs {
+    /// These inputs as the start of a costed `Expand` asks the rule again:
+    /// the first frontier the run counted in place of the estimate where it
+    /// is smaller, and a CSR the run already holds as cached.
+    pub fn at_start(&self, observed_frontier: u64, csr_ready: bool) -> Self {
+        Self {
+            frontier_rows: self.frontier_rows.min(observed_frontier),
+            csr_cached: self.csr_cached || csr_ready,
+            ..self.clone()
+        }
+    }
+}
+
 /// Mid-traversal re-decision (issue #533): asked by the engine at the top of
 /// every indexed hop after the first with the OBSERVED union frontier, where
 /// the plan-time decision only saw an estimate of the initial one.
@@ -428,9 +441,42 @@ pub fn should_switch_to_csr(
     csr_ready: bool,
     i: &ExpandCostInputs,
 ) -> bool {
-    if observed_frontier > i.max_frontier_cap {
-        return true;
+    switch_margin(
+        observed_frontier,
+        prev_frontier,
+        remaining_hops,
+        csr_ready,
+        i,
+    )
+    .switches()
+}
+
+/// The two costs `should_switch_to_csr` compares, as it computed them, and
+/// whether the frontier ceiling (`max_frontier_cap`) switched before the
+/// comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SwitchMargin {
+    pub remaining_cost: f64,
+    pub csr_cost: f64,
+    pub capped: bool,
+}
+
+impl SwitchMargin {
+    /// Switch when the ceiling applied, or staying on the indexed path costs
+    /// more than the CSR still does.
+    pub fn switches(&self) -> bool {
+        self.capped || self.remaining_cost > self.csr_cost
     }
+}
+
+pub fn switch_margin(
+    observed_frontier: u64,
+    prev_frontier: u64,
+    remaining_hops: u32,
+    csr_ready: bool,
+    i: &ExpandCostInputs,
+) -> SwitchMargin {
+    let capped = observed_frontier > i.max_frontier_cap;
     let edges = i.edge_count as f64;
     let src = i.src_node_count.max(1) as f64;
     let fanout = edges / src;
@@ -452,7 +498,48 @@ pub fn should_switch_to_csr(
     } else {
         CSR_BUILD_FACTOR * edges
     };
-    remaining_cost > csr_cost
+    SwitchMargin {
+        remaining_cost,
+        csr_cost,
+        capped,
+    }
+}
+
+/// `switch_margin` as a one-hop `Expand` asks it before walking an input
+/// batch: the input rows read so far are the frontier, with no growth
+/// observed and the one hop left.
+pub fn switch_margin_between_batches(
+    observed_rows: u64,
+    csr_ready: bool,
+    i: &ExpandCostInputs,
+) -> SwitchMargin {
+    switch_margin(observed_rows, observed_rows, 1, csr_ready, i)
+}
+
+/// What an `exists` block with a declared `id_lookup` fallback compares once
+/// its inner tree has yielded its distinct `keys`: the access-path rule
+/// asked of counted keys in place of an estimated frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OuterReadMargin {
+    pub keys: u64,
+    pub table_rows: u64,
+    pub hash_join_ratio: u64,
+}
+
+impl OuterReadMargin {
+    /// Whether the kept rows are fetched by id and the outer table is never
+    /// read: the keys times `hash_join_ratio` stay under the table's rows.
+    pub fn fetches_by_id(&self) -> bool {
+        self.keys.saturating_mul(self.hash_join_ratio) < self.table_rows
+    }
+}
+
+pub fn outer_read_margin(keys: u64, table_rows: u64) -> OuterReadMargin {
+    OuterReadMargin {
+        keys,
+        table_rows,
+        hash_join_ratio: HASH_JOIN_RATIO,
+    }
 }
 
 /// The hops an `Expand` runs for the cost model: its `max_hops`, or its
@@ -1698,6 +1785,97 @@ mod tests {
         let i = inputs(1, 10_000_000, 1_000_000, 4, IndexCoverage::Indexed);
         assert!(!should_switch_to_csr(40, 20, 2, false, &i));
         assert!(should_switch_to_csr(40, 20, 2, true, &i));
+    }
+
+    /// A hub of 12 neighbours among 20 nodes, two hops left: 12 rows, then
+    /// the 20 the next frontier saturates at, times the fanout of 0.7, over
+    /// the build of 14 edges; one row stays, and 1025 rows cross the ceiling.
+    #[test]
+    fn hop_margin_holds_both_costs_and_the_ceiling() {
+        let i = inputs(1, 14, 20, 3, IndexCoverage::Indexed);
+        let hub = switch_margin(12, 1, 2, false, &i);
+        assert!((hub.remaining_cost - 22.4).abs() < 1e-9, "{hub:?}");
+        assert_eq!((hub.csr_cost, hub.capped), (21.0, false));
+        assert!(hub.switches());
+
+        let stays = switch_margin(1, 1, 2, false, &i);
+        assert!((stays.remaining_cost - 1.4).abs() < 1e-9, "{stays:?}");
+        assert!(!stays.switches());
+
+        let warm = switch_margin(1, 1, 2, true, &i);
+        assert_eq!(warm.csr_cost, 0.0);
+        assert!(warm.switches());
+
+        let capped = switch_margin(1_025, 1_025, 0, false, &i);
+        assert_eq!(
+            (capped.remaining_cost, capped.csr_cost, capped.capped),
+            (0.0, 21.0, true)
+        );
+        assert!(capped.switches());
+        for (observed, prev, hops, ready) in
+            [(12, 1, 2, false), (1, 1, 2, true), (1_025, 0, 3, false)]
+        {
+            assert_eq!(
+                should_switch_to_csr(observed, prev, hops, ready, &i),
+                switch_margin(observed, prev, hops, ready, &i).switches()
+            );
+        }
+    }
+
+    /// The start asks with the smaller of the estimate and the counted
+    /// frontier, and with a CSR the run holds as cached; no other input moves.
+    #[test]
+    fn start_inputs_take_the_counted_frontier_only_below_the_estimate() {
+        let planned = inputs(20, 3, 20, 2, IndexCoverage::Indexed);
+        let below = planned.at_start(1, false);
+        assert_eq!((below.frontier_rows, below.csr_cached), (1, false));
+        assert_eq!(choose_expand_mode(&planned), ExpandMode::Csr);
+        assert_eq!(choose_expand_mode(&below), ExpandMode::IndexedScan);
+
+        let above = planned.at_start(400, true);
+        assert_eq!((above.frontier_rows, above.csr_cached), (20, true));
+        assert_eq!(
+            ExpandCostInputs {
+                frontier_rows: planned.frontier_rows,
+                csr_cached: planned.csr_cached,
+                ..above
+            },
+            planned
+        );
+    }
+
+    /// The hop rule reads nothing `at_start` changes, so the margin made from
+    /// a node's inputs is the one a run compared under its start's.
+    #[test]
+    fn hop_margin_reads_nothing_the_start_corrects() {
+        let planned = inputs(20, 14, 20, 3, IndexCoverage::Indexed);
+        let corrected = planned.at_start(1, true);
+        assert_ne!(corrected, planned);
+        for (observed, prev, hops, ready) in
+            [(12, 1, 2, false), (1, 1, 2, true), (1_025, 0, 3, false)]
+        {
+            assert_eq!(
+                switch_margin(observed, prev, hops, ready, &corrected),
+                switch_margin(observed, prev, hops, ready, &planned)
+            );
+        }
+        assert_eq!(
+            switch_margin_between_batches(40, false, &corrected),
+            switch_margin_between_batches(40, false, &planned)
+        );
+    }
+
+    /// One key under 20 rows is fetched by id (16 < 20); two keys are not
+    /// (32), nor is one key under 16 rows, the bound itself.
+    #[test]
+    fn outer_read_fetches_while_sixteen_rows_per_key_stay_under_the_table() {
+        let one = outer_read_margin(1, 20);
+        assert_eq!((one.keys, one.table_rows, one.hash_join_ratio), (1, 20, 16));
+        assert!(one.fetches_by_id());
+        assert!(!outer_read_margin(2, 20).fetches_by_id());
+        assert!(!outer_read_margin(1, 16).fetches_by_id());
+        assert!(outer_read_margin(0, 1).fetches_by_id());
+        assert!(!outer_read_margin(u64::MAX, u64::MAX).fetches_by_id());
     }
 }
 
