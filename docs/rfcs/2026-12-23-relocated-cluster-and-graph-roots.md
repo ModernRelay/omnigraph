@@ -30,7 +30,8 @@ is missing it refuses, and it never reads the object at the old location.
 
 Opening a copy can silently select the wrong version. The copy or restore job
 must account for every object. Before admitting traffic or graph writes, the
-operator also checks that every branch opens at its expected commit.
+operator also checks that every ready branch opens at its expected commit
+and every unfinished branch remains in the same state.
 
 One stored fact prevents this today. Lance records the absolute address of the
 source branch in every named branch, and reads inherited files there.
@@ -115,22 +116,28 @@ It needs no access to the old location and never uses it.
    although the copy is complete.
 2. **Finish any outstanding deployment.**
 3. **Stop the server and every other writer.** On Azure only the server can
-   list branches. Block new writes, drain outstanding writes and perform step 4
-   before stopping the server and settling the old root's lease.
-4. **Record the source heads.** For every graph in the applied cluster ledger,
-   run `branch list --detailed --json` and check [the inventory](#checking-the-move).
-   For a backup, save it at the backup point. Stop if the inventory is missing,
-   including after an Azure crash without a record of the final heads.
-5. **Copy the whole root.** Before unlocking or starting the copy, check that
-   the copy or restore job transferred every relative key listed in the source
-   or backup inventory. If a previous attempt left files behind, start with an
-   empty destination or verify an exact mirror with the same keys and content
+   list branches. Block new writes, drain outstanding writes and capture the
+   branch inventory from step 4 before stopping the server and settling the
+   old root's lease.
+4. **Record both source inventories.** Keep them outside the root. For a backup,
+   save both at the backup point. Stop if either is unavailable.
+   - **Branches.** Record every graph in the applied cluster ledger. For each,
+     run `branch list --detailed --json` and record each branch's name, state
+     and, when ready, head commit ID. [Validate the listing](#checking-the-move).
+   - **Files.** Record every file or object under the stopped root by relative
+     key, including `__cluster/` and `graphs/` for a cluster. Reuse the copy
+     job's source listing, keeping it separate from its successful transfers.
+5. **Copy the whole root.** Before unlocking the new root or starting its server,
+   verify that the copy or restore job transferred every key in the file
+   inventory. If a previous attempt left files behind, start with an empty
+   destination or verify an exact mirror with the same keys and content
    checksums and no extra key. Use checksums collected in transit to avoid a
    second read.
-6. **Compare the heads.** Check the destination inventory independently. Require
-   the same graphs, branch names and head commit IDs. On Azure, do this through
-   the new server after step 9, with client traffic and graph writes still
-   blocked. A standalone graph uses the same checks for that one graph.
+6. **Compare the branch inventories.** Read and validate the destination
+   independently. Require the same graphs, branch names and states. Compare
+   head commit IDs for each ready branch. On Azure, do this through the new
+   server after step 9, with client traffic and graph writes still blocked.
+   A standalone graph uses the same checks for that one graph.
 7. **Issue new trust files.** The server refuses to start when the
    `canonical_root` of a `--data-token-trust` or `--oidc-identity-trust` file is
    not the new root. Write new files for the same access policy. Do not reuse a
@@ -147,12 +154,24 @@ second root, and this RFC adds no fence between them.
 
 ### Checking the move
 
-Validate both listings independently. Each must include `main`. The names in
-`branches` and `details` must match exactly, without duplicates. Require a
-nonempty `head.graph_commit_id` for each branch. Stop on a pending retirement
-or a branch that is not ready. A server can list a branch while withholding its
-head under policy. Use an identity with read access to every branch of every
-graph. Two equally incomplete listings must fail.
+Each listing must include `main`. The names in `branches` and `details` must
+match exactly, without duplicates. Use an identity with read access to every
+branch of every graph. If policy hides a detail entry, stop even if both
+listings omit it.
+
+Match branches by name. Both sides must satisfy the same row below. An omitted
+`retirement_pending` means false. Only the ready row is valid for `main`.
+
+| Branch state | Detail on both sides |
+|---|---|
+| Ready | Same nonempty `head.graph_commit_id` and `retirement_pending` false |
+| Not ready | `head` absent and `retirement_pending` false |
+| Retirement pending | `head` absent and `retirement_pending` true |
+
+A crash can interrupt a [branch create or delete](../adr/2026-11-19-branch-row-in-the-catalog.md).
+Preserve that state through the move. The original server stays stopped.
+After the move, `branch delete` on the new server can remove a branch that
+never became ready or finish a pending retirement.
 
 Opening a branch selects the newest manifest it finds. A leftover or missing
 manifest that changes the visible commit shows up in the head comparison.
@@ -437,9 +456,12 @@ Required of the implementation, extending existing owners:
   `fingerprint` of a graph with an unwritten type equals the original at the
   head and at a retained snapshot, on a cold open. Another table's version 1 in
   its place is refused.
-- **Incomplete inventories.** Refuse a policy-hidden head, a branch mid-create
-  or mid-retirement, a missing `main` and duplicate details on either side.
-  Include identical listings that both omit the same head.
+- **Interrupted branches.** Move an S3 cluster with a branch in each unfinished
+  state. Keep the source stopped. Check both states survive and `branch delete`
+  settles each on the destination. Refuse every mismatch between the three states.
+- **Incomplete inventories.** Refuse missing, extra or duplicate details on
+  either side, even when policy hides the same entry on both. Refuse a missing
+  or unfinished `main`. Refuse a missing source file inventory or branch inventory.
 - **The wrong copy.** On `main` and a named branch, add or omit a version that
   moves the head and verify that the head comparison fails. Then omit a manifest
   that only claimed the writer epoch. The heads still match and the transfer
@@ -499,8 +521,9 @@ None block acceptance.
   - The gate is a second-bucket cluster test. #1234 names the predecessor journey,
     whose jobs were removed with #1735.
 - 2026-12-24: Changed after review:
-  - Verify the whole copy before startup. Compare complete branch inventories
-    before opening to clients. A writer claim leaves the head unchanged.
+  - Record both the file and branch inventories. Check every file before
+    unlocking the new root or starting its server. Preserve matching interrupted
+    branch states and require matching heads on ready branches.
   - `cleanup` no longer follows a base of a table branch the graph does not own,
     whatever its suffix. The first text resolved it under the opened root, which
     could delete a borrowed file.
