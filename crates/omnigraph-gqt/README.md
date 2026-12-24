@@ -79,7 +79,8 @@ the run by name, so nothing outside the root is ever read; a foreign file
 (a stray dotfile, say) is ignored. Each run of the replay pair starts from the
 root again, and the report's observations name the root; a saved report of
 such a run still does not replay, since the root is not frozen by the report.
-`--store` refuses files with schema and seed and server targets everywhere.
+`--store` refuses server targets everywhere. For a case with schema and seed it
+names a fixture store, described below.
 Direct-engine memory storage and cloud fixture initialization fail admission
 explicitly.
 
@@ -102,6 +103,57 @@ run with `--store` alone, gives it that branch): a clone reads the branch,
 deletes it, and after a restart still lacks it, while the base and a second
 clone keep it; `runner_dispatch` runs them over a local base and, with
 `OMNIGRAPH_S3_TEST_BUCKET`, against a bucket.
+
+For a case with schema and seed, `--store <dir>` or
+`--store s3://bucket/prefix` names a fixture store, which keeps the graph the
+case declares. The first run builds that graph once, as a frozen base; every
+later run opens the base and seeds nothing. The store is the benchmark's
+([benchmarks](../../benchmarks/README.md)), with its layout, key, lease,
+manifest and checks: a base lies at `bases/format-<n>/<key>/root/`, its
+`base-manifest.json` beside it. The key covers the schema, the seed, the
+branches, whether the graph is indexed, the catalog it is born on, the storage
+format and the location, and nothing else of the case, so an edited
+expectation finds the same base and two cases with one fixture share it. The
+run prints `GQT base: built <root> key=<key>`, or `found` in place of `built`,
+and the report keeps the same facts under `fixture_base`. The printed root is
+a graph, which a case without schema and seed opens with `--store`.
+
+A fixture store is a directory path or an `s3://` prefix, never a `file://`
+URI, and a location that is itself a graph is refused. An S3 store needs a
+declared `s3-compatible` environment of the direct engine.
+`--bases <dir | s3://bucket/prefix>`, repeatable, names other locations to
+find a base in, in order; one that is in none of them is built in the last.
+The store and the locations are all directories or all S3 prefixes.
+`--no-build` refuses a base that no location holds (`dataset_store_miss`).
+Both options need `--store` and a case with schema and seed, and `--base` is
+refused for such a case.
+
+On the direct engine each pass of the case runs on an empty clone root under
+`clones/` in the store, opened over the base as `--base` opens one. The run
+deletes its clone roots whether it passed or failed, unless a worker could not
+be stopped, then checks that the base's objects are unchanged. Under
+`omnigraph-engine-dst` every execution reads the base through, as it reads a
+`--store` root, and takes no clone; that check is skipped there, since the
+store that reads the base has no write path. A DST environment takes a local
+store only. Such a run does not replay.
+
+A worker of its own finds or builds the base, for at most an hour and outside
+the case's `timeout_ms`. Finding one reads every object of a local base (an S3
+base is listed) and digests the graph's content, once per case. A base that
+another run is building is waited for up to the case's `timeout_ms` and then
+refused (`dataset_store_busy`). A build that fails leaves its lease,
+`building.json`, and the message names it: delete the entry before building
+again. The base's manifest is limited to 4 MiB and lists every object of the
+graph, so a fixture of several thousand commits can exceed it. That is known
+only after the build; the run then refuses the case, names both sizes and
+deletes what it built.
+
+Refused before anything is built: `# writer: held`, a node type without
+`@key`, a node type with a composite index, a fixture above the benchmark's
+source limits (512 KiB of text, 256 KiB as a plan), and an S3 store under
+`OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`. `--- expect requests` counts from a
+handle that has just opened the base, not from the one that seeded, so a case
+meant to count alike both ways starts with `--- restart`.
 
 With `--server <URL> --graph <ID>` (plus `--token <TOKEN>` on a
 token-protected deployment), the declared `omnigraph-server` environments run
@@ -126,7 +178,7 @@ capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
 capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect requests`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, `--- pin`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -816,6 +868,10 @@ The optional `# traversal: auto` header prepares indexes while leaving mode
 selection to the cost model. Without a traversal header or another index
 requirement, a fixture does not build indexes. `indexed` and `csr` prepare
 indexes and force their respective paths.
+A `--- pin` section fixes one cost decision of one query step to a choice
+(`access_path $e: id_lookup`), so a case runs the choice the cost rule does
+not make on its fixture; a pin the plan did not take fails the step
+([FORMAT.md](FORMAT.md#pins)).
 
 The optional `# csv_slice_bytes: <n>` header sets the source bytes one
 `load csv` parse partition owns and the slice it reads at once, 8 MiB without
@@ -851,7 +907,7 @@ claim is one `__manifest` version outside every step: it moves no head and
 no measured step carries its requests; under `--measure` they are the `setup`
 label's. The pin runs on the case's own schema and seed only: `--store`
 refuses it, and so do a bench dataset recipe and a bench workload file,
-because the claim would stay in a store the case does not own and no command
+because the claim would stay in a store that outlives the case and no command
 claims a branch back in this release. An in-process pin: no route claims, so a
 server target refuses it.
 
@@ -931,8 +987,9 @@ Every successful inspected query also holds the document's `decisions` to its
 own physical plan, without a plan section: every `HashJoin`, every `Expand`
 that lists an alternative, every hydrated binding and every `key_set` block
 has a record with its choice (an `Expand`'s also with its
-`frontier_estimate`), and no more records than nodes; every record stands on
-such a node, on an id-lookup scan or on a `correlated` block, with that
+`frontier_estimate`), and no more records than nodes; a decision the plan's
+settings list as pinned has no record, and a record of it fails the step;
+every record stands on such a node, on an id-lookup scan or on a `correlated` block, with that
 node's input as its `rows_of`, an `early` one on the scan of its binding; and
 every `rows_of` has a row in the execution report. The second arm of an `rrf`
 plan is a copy of the first, so one record stands for both arms' nodes and
@@ -1103,6 +1160,7 @@ cargo run --bin omnigraph-gqt -- --replay ../../target/gqt-artifacts/invocation-
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --trace
 cargo run --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run --bin omnigraph-gqt -- --store /path/to/fixtures cases/dst_restart_preserves_rows.gqt --target omnigraph-engine
 cargo run --bin omnigraph-gqt -- --check cases/dst_restart_preserves_rows.gqt
 cargo run --bin omnigraph-gqt -- --check --json cases/
 cargo run --bin omnigraph-gqt -- --explain missing_expect
@@ -1147,7 +1205,8 @@ reads, and every `--check --json` object carries the latter as
 
 `--store` may precede or follow the case paths. External-store reports retain
 the URI and step evidence, but cannot replay: the report does not freeze the
-store contents. `--- restart` reopens that same root.
+store contents. `--- restart` reopens that same root. Both hold for a run on a
+fixture store.
 
 `--trace` saves diagnostic JSONL for each selected DST attempt, including
 both runs of every seed. It requires at least one selected DST environment;
@@ -1168,7 +1227,9 @@ attempt, the step's explain document and the same run's profile rows as one
 JSON file, `<dir>/documents/<stem>/attempt-<n>/<seq>-step-<ordinal>.json`,
 with the keys `step`, `query`, `explain` and `profile`; the sequence counts
 the attempt's documents in run order, so a looped step's generations stay
-apart. The file is written before the step's expectations are read, so a
+apart. The document of a step with a `--- pin` section, and of no other, also
+has the key `pins`: the section's pins in order, each as its `pass`, its
+`bindings` and its `choice`. The file is written before the step's expectations are read, so a
 failing step leaves one too, and the attempt names its directory in the
 invocation report (`documents`). Without `--artifacts` no document is
 written. A document the worker could not write is a `documents_failed` line,
@@ -1484,10 +1545,22 @@ job cannot pass with the variable unread. It names the result of a case that
 was otherwise green; a case that already failed for another reason keeps that
 result, and the failure stays in its evidence. A served case is refused: its
 executions reach the engine through a server's routes, and no count is defined
-for them. So is a case run in process, and so is a run with `--store`, since
-the value fixes the format graphs are born under and a root a person supplies
-was born already. Any other value, non-UTF-8 values included, produces an
-`invalid_case` report before workers start, including on replay.
+for them. So is a case run in process. Any other value, non-UTF-8 values
+included, produces an `invalid_case` report before workers start, including on
+replay.
+
+A graph's catalog is fixed when it is created and no stamp in the store names
+it, so the runner looks before any worker starts: a local root with an entry
+under `__log/entries/` was born on the graph log. Under `graph_log`, `--store`
+takes such a root, on the direct engine or read through under
+`omnigraph-engine-dst`, and with `--base` the base must be one; every other
+root is `invalid_case`, a bucket root included, since the runner looks in a
+`file://` directory alone. Under `off` a local `--store` or `--base` root born
+on the log is `invalid_case` too, and the message names the input to run it
+under; a bucket root is not looked at, so one born on the log fails when its
+graph is opened. A fixture store holds bases of both catalogs: the catalog is a
+term of a base's key, and the runner checks that the base it acquired holds log
+entries exactly when the worker runs on the log.
 
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine
 environment. A subset selection cannot bless a multi-environment case. It rewrites a failing row or shape expectation and still returns

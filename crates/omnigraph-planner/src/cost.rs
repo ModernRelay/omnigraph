@@ -87,6 +87,16 @@ pub enum AccessPath {
     HashJoin,
 }
 
+impl AccessPath {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::IdLookup => "id_lookup",
+            Self::HashJoin => "hash_join",
+        }
+    }
+}
+
 /// Reading the destination table once beats per-id lookups once the
 /// frontier is at least this fraction (one over the ratio) of the table. A
 /// lookup costs about a hundred build rows measured; the ratio stays well
@@ -113,6 +123,16 @@ pub const HYDRATE_ROW_RATIO: u64 = 4;
 pub enum Materialization {
     Early,
     Late,
+}
+
+impl Materialization {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Early => "early",
+            Self::Late => "late",
+        }
+    }
 }
 
 /// `Late` above a root limit of `limit` rows, unless the binding's scan
@@ -236,6 +256,16 @@ pub enum AntiJoinStrategy {
     /// rows, and ends on the correlation binding; the outer rows are kept by
     /// the aggregate of their key's matches. Work scales with the block alone.
     KeySet,
+}
+
+impl AntiJoinStrategy {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Correlated => "correlated",
+            Self::KeySet => "key_set",
+        }
+    }
 }
 
 /// The strategy of a correlated block from the summed row estimates of its two
@@ -1609,9 +1639,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_mode_word_is_its_serde_spelling() {
+    fn choice_words_are_their_serde_spellings() {
         for mode in [ExpandMode::IndexedScan, ExpandMode::Csr] {
             assert_eq!(serde_json::json!(mode), mode.word());
+        }
+        for access in [AccessPath::IdLookup, AccessPath::HashJoin] {
+            assert_eq!(serde_json::json!(access), access.word());
+        }
+        for materialization in [Materialization::Early, Materialization::Late] {
+            assert_eq!(serde_json::json!(materialization), materialization.word());
+        }
+        for strategy in [AntiJoinStrategy::Correlated, AntiJoinStrategy::KeySet] {
+            assert_eq!(serde_json::json!(strategy), strategy.word());
         }
     }
 

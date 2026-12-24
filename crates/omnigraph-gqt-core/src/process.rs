@@ -58,6 +58,9 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
     if !case.seams.is_empty() {
         refused.push("seam directives".to_string());
     }
+    if !case.pins.is_empty() {
+        refused.push("`--- pin` sections".to_string());
+    }
     if case.traversal.is_some() {
         refused.push("the `# traversal:` pin".to_string());
     }
