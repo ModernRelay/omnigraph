@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - Ragnor Comerford
 created: 2026-11-01
-updated: 2026-11-09
+updated: 2026-12-24
 discussion: https://github.com/ModernRelay/omnigraph/pull/1224
 supersedes: []
 superseded_by: []
@@ -499,8 +499,11 @@ is the authorization server's job, and with WorkOS Connect the facts are:
   fails at the authorization endpoint with `invalid_scope`.
 - Clients registered through DCR or CIMD, which is how MCP clients usually
   arrive, "cannot have scopes assigned per client" and receive only `openid`,
-  `profile`, `email` and `offline_access`. An environment-wide default set for
-  such clients exists but is enabled by WorkOS support.
+  `profile`, `email` and `offline_access`. A deployment configures one
+  environment-wide default set for all such clients in the dashboard, under
+  Connect, Configuration, MCP. Every DCR and CIMD client receives every
+  default scope, whether or not it requested it, and the set cannot differ
+  per client or per resource.
 - Revoking a client's consent (deleting the authorized application) ends
   refresh. Access tokens already issued remain valid until `exp`, at most 300
   seconds under the admitted profile.
@@ -638,12 +641,19 @@ touched.
 - **Branch-limited writes through policy rules that name the client**, the
   way a GitHub ruleset names an app as a bypass actor. This is the fuller
   model and is where #1173 points, but it is not this RFC: `client_id` would
-  have to reach Cedar as a selector, and the clients that most need
-  narrowing, those registered through DCR or CIMD, receive a new `client_id`
-  per registration, so no policy could list them. A fixed scope in the
-  authorization server's environment default is the one lever that reaches
-  them. The two compose: a later client selector can widen or narrow what a
-  scoped client may do on protected branches without changing the scope.
+  have to reach Cedar as a selector, which is item 1 of #1226 and an RFC of
+  its own. The two levers reach different clients. A DCR client receives a
+  new `client_id` per registration, so no policy could list it, and the
+  environment default is the one lever that reaches it. A CIMD client's
+  `client_id` is the URL of its metadata document, the same value for every
+  user and every sign-in: behind AuthKit, `access` reports
+  `https://claude.ai/oauth/mcp-oauth-client-metadata` for Claude, and Claude
+  Code has its own document. A policy can name such a client, and only a
+  policy can: the environment default is one set for every DCR and CIMD
+  client, so it cannot let one of them write unprotected branches while
+  another stays read-only. The two compose: a later client selector can
+  widen or narrow what a scoped client may do on protected branches without
+  changing the scope.
 - **A parametric scope** such as `graph.write:branch=feature/*`. WorkOS
   assigns scopes from a fixed environment-wide catalog and cannot assign any
   to dynamically registered clients, so a scope that embeds a branch pattern
@@ -821,3 +831,9 @@ touched.
   deployment 403 is built as `insufficient_scope`; the detailed branch list
   is described as it is; `maintain` is given `graph.maintain` and `reclaim`
   is excluded ahead of #1282.
+- 2026-12-24: corrected after a review comment on #1224. A CIMD client's
+  `client_id` is its metadata document URL and stable across users, so a
+  policy client selector (item 1 of #1226) can name it where the
+  environment default cannot tell clients apart; only DCR clients receive a
+  new `client_id` per registration. The environment default is now
+  configured by the deployment in the dashboard, not enabled by support.
