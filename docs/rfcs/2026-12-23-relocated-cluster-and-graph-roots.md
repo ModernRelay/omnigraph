@@ -2,7 +2,7 @@
 rfc: "2026-12-23-relocated-cluster-and-graph-roots"
 title: "Relocated cluster and graph roots"
 track: maintainer
-status: draft
+status: accepted
 implementation: not-started
 authors:
   - Andrew Altshuler (@aaltshuler)
@@ -65,7 +65,7 @@ moved graph with named branches fails in three ways:
 The rule itself comes from
 [#1234](https://github.com/ModernRelay/omnigraph/pull/1234), which proposes it
 for one graph root. This RFC widens it to a whole cluster and changes how it
-treats tables and `cleanup`. The two overlap, so at most one should be accepted.
+treats tables and `cleanup`. It replaces that proposal, which was never merged.
 
 This needs an RFC and not only a fix. It decides when Omnigraph may override
 an address Lance stored, and it adds a promise about backups that every later
@@ -485,7 +485,7 @@ Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 
 ## Rollout
 
-1. **Accept this RFC.** The table entry in the README changes with it.
+1. **Accept this RFC.** Done on 2026-12-24, together with its README entry.
 2. **Update and merge the implementation**, draft
    [#1235](https://github.com/ModernRelay/omnigraph/pull/1235). Its
    `branch_base` module works unchanged on Lance 15; the callers need porting,
@@ -533,3 +533,4 @@ None block acceptance.
   - The design targets 0.19 only. The rules for table versions from before storage
     format v11, the warning about earlier releases and the scan of existing
     clusters are gone.
+- 2026-12-24: Accepted. It replaces the unmerged proposal in #1234.
