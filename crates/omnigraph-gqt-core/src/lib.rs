@@ -5144,6 +5144,7 @@ async fn run_query_step(
                         &report,
                         &run.plan.plan.assumptions().settings,
                     )?;
+                    plan::validate_estimates(&explain)?;
                     report.decisions = report::decision_rows(rows.as_ref().map_err(String::clone)?);
                     Ok(report)
                 });

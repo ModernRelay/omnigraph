@@ -709,10 +709,19 @@ and lowers the `key_set` tree only when it produces fewer rows; an unknown
 estimate keeps `correlated`. Each hop is priced at its edge type's average
 degree, so a hub root is under-priced: with a tiny outer side, `key_set` can
 read every edge of the hub, bounded by that root's neighborhood and never by
-the outer rows. The recorded estimates make such a choice visible. The logical
-plan keeps the correlated tree as the block's meaning; the strategy is the
-physical `AntiJoin`'s `strategy` and the GQT line `anti join $x: key_set`. Plan
-acceptance refuses a strategy its inner tree does not have (check `block
+the outer rows. The recorded estimates make such a choice visible, and the
+tree that is lowered prints them node by node: the `correlated` tree's records
+are made under the outer input's rows (`Estimator::record_under`, the
+`OuterReference` leaf under the rule `outer_rows`), the `key_set` tree's by
+its own estimator. `OptionalJoin` and `Correlate` use the same lowering
+path for their inner plans. Each sibling sees its parent's input bound.
+The `expand_mode`, `access_path` and `anti_join_strategy`
+rules of a correlated tree are still asked with no outer rows: a hop that
+starts from them is priced with no frontier estimate, its destination keeps
+`id_lookup`, and a block nested in it stays `correlated` with no record. The
+logical plan keeps the correlated tree as the block's meaning; the strategy is
+the physical `AntiJoin`'s `strategy` and the GQT line `anti join $x: key_set`.
+Plan acceptance refuses a strategy its inner tree does not have (check `block
 strategy`), so an edited saved plan fails before it runs.
 
 An `exists` block under `key_set` whose input is the unranked table scan of

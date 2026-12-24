@@ -998,7 +998,14 @@ not say (a consumer that stopped early leaves a floor, not a count). A line
 that fails is the step's failure, which no `expect` form pins, so the failing
 directions live in the crate's unit test. It is the one line that
 sees a scan reading a whole type for an answer that needed a few rows, which
-the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
+<exact|at_most|estimate>` or `expand $src <Edge> $dst: rows <n> <kind>` line
+claims the planner's own row estimate of the node, read from the explain
+document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
+digits alone, no sign); it fails when the node carries none or states another
+number or kind. On a hash join's destination the selected scan is the build
+scan, whose record is its own table read; the join's own estimate has no
+line. A `scan <Type>[ as $var]: ranked
 nearest[ fetch <n>][ nprobes <n>]` line claims the ranked access path of the
 scan, the candidates it asks the index for and the probe cap the plan carries
 (`0` spells no cap, as the `ann_nprobes` setting does). `validation scope <exact_subset|invariants_only>` claims
@@ -1035,9 +1042,8 @@ has a record with its choice (an `Expand`'s also with its
 settings list as pinned has no record, and a record of it fails the step;
 every record stands on such a node, on an id-lookup scan or on a `correlated` block, with that
 node's input as its `rows_of`, an `early` one on the scan of its binding; and
-every `rows_of` has a row in the execution report. The second arm of an `rrf`
-plan is a copy of the first, so one record stands for both arms' nodes and
-names the first arm's. A record that breaks one is the step's failure, so
+every `rows_of` has a row in the execution report. Each arm of an `rrf`
+has its own physical subtree. A record that breaks one is the step's failure, so
 the failing directions live in the crate's unit test.
 
 A nearest ranked-scan line may end in `diagnostics present`, for example
@@ -1049,6 +1055,14 @@ selected ones. A missing
 scan, missing report, or missing diagnostic fails the assertion. Other attempts
 may have no metrics, and their positions are never renumbered. The clause is
 refused on BM25 and takes no duration or counter value.
+
+Every successful inspected query also holds its physical plan to the places a
+row estimate is left out, without a plan section: a node prints no
+`properties.estimate` only over an edge selection, on a type the snapshot
+holds no count for (a scan whose rows are unknown, an expand whose `versions`
+hold a `null`), at a `Correlate` whose inline read can group or cut its rows,
+or above a missing input estimate. The check visits every fusion arm and
+the inner plan of each correlated block, optional match and inline read.
 
 Every successful inspected query also validates any ANN diagnostics without
 requiring a plan section: known counter/timing names with unsigned integer
