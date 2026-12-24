@@ -584,10 +584,33 @@ pub struct MutateStep {
     /// Whether the header spelled `branch:`; an omitted branch lets a child
     /// write inherit its base's target.
     branch_spelled: bool,
+    /// The header's `from:` and `if_commit:` arguments, when it spells either.
+    start: Option<Box<BranchStart>>,
     /// `--- expect plan` after the step's `--- expect ok|affected`: facts of
     /// the planner documents the mutation's receipt carries, one per table
     /// the write validated.
     plan: Option<LoadPlanExpect>,
+}
+
+/// What a `--- mutate` header says of where its branch starts.
+#[derive(Debug, PartialEq)]
+struct BranchStart {
+    /// `from: <base>`: the branch a missing `branch` is created from.
+    from: Option<String>,
+    /// `if_commit: $name`: the bound commit the write names as its head.
+    if_commit: Option<String>,
+}
+
+impl MutateStep {
+    /// The branch a missing `branch` is created from.
+    fn base(&self) -> Option<&str> {
+        self.start.as_ref()?.from.as_deref()
+    }
+
+    /// The bound name of the commit the write names as its head.
+    fn if_commit(&self) -> Option<&str> {
+        self.start.as_ref()?.if_commit.as_deref()
+    }
 }
 
 /// A `--- mutate` step holding a control write. The expect lives inside
@@ -1273,9 +1296,9 @@ enum ExpectHeader {
     Outcome(MergeOutcome),
 }
 
-/// The one argument a `--- query` or `--- mutate` header takes,
-/// `branch: <name>` (a word, a colon, the trimmed remainder, as
-/// `--- expect error: <substring>`); `None` when the header is bare.
+/// The `branch: <name>` argument of a `--- query` header (a word, a colon,
+/// the trimmed remainder, as `--- expect error: <substring>`); `None` when
+/// the header is bare.
 fn parse_step_branch(kind: &str, rest: &str) -> Result<Option<String>, String> {
     let rest = rest.trim();
     if rest.is_empty() {
@@ -1291,6 +1314,58 @@ fn parse_step_branch(kind: &str, rest: &str) -> Result<Option<String>, String> {
         return Err(format!("`--- {kind} branch:` needs a branch name"));
     }
     Ok(Some(name.to_string()))
+}
+
+/// A `--- mutate` header's arguments, each at most once and in any order.
+#[derive(Debug, Default, PartialEq)]
+struct MutateTarget {
+    branch: Option<String>,
+    /// `from: <base>`: the branch a missing `branch` is created from.
+    from: Option<String>,
+    /// `if_commit: $name`: the bound commit the write names as its head.
+    if_commit: Option<String>,
+}
+
+fn parse_mutate_target(rest: &str) -> Result<MutateTarget, String> {
+    let mut target = MutateTarget::default();
+    let mut words = rest.split_whitespace();
+    while let Some(word) = words.next() {
+        let Some((key, glued)) = ["branch:", "from:", "if_commit:"]
+            .into_iter()
+            .find_map(|key| word.strip_prefix(key).map(|value| (key, value)))
+        else {
+            return Err(format!(
+                "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `{}`",
+                rest.trim()
+            ));
+        };
+        let slot = match key {
+            "branch:" => &mut target.branch,
+            "from:" => &mut target.from,
+            _ => &mut target.if_commit,
+        };
+        let value = if glued.is_empty() {
+            words.next()
+        } else {
+            Some(glued)
+        };
+        let Some(value) = value else {
+            return Err(match key {
+                "if_commit:" => "`--- mutate if_commit:` needs a bound name, `$name`".into(),
+                _ => format!("`--- mutate {key}` needs a branch name"),
+            });
+        };
+        let value = match key {
+            "if_commit:" => parse_loop_var(value).map_err(|_| {
+                format!("`--- mutate if_commit: {value}` must name a binding, $[a-z][a-z0-9_]*")
+            })?,
+            _ => value.to_string(),
+        };
+        if slot.replace(value).is_some() {
+            return Err(format!("`--- mutate` takes `{key}` once"));
+        }
+    }
+    Ok(target)
 }
 
 /// A `--- query` header's argument: `branch: <name>`, or `snapshot: $name`
@@ -1426,6 +1501,19 @@ pub fn bound_source<'a>(
         }
         None => Ok(step.source.as_str().into()),
     }
+}
+
+/// The commit id a mutate step's `if_commit: $name` resolves to; `None`
+/// when the step names no head.
+pub fn bound_head(step: &MutateStep, bindings: &Bindings) -> Result<Option<String>, String> {
+    step.if_commit()
+        .map(|name| {
+            bindings
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("`if_commit: ${name}` is not bound at this step"))
+        })
+        .transpose()
 }
 
 /// The commit id a query step's `snapshot: $name` resolves to; `None` for a
@@ -2044,6 +2132,7 @@ struct PendingStep {
     params_raw: Option<ParamsInput>,
     base_binding: Option<String>,
     branch_spelled: bool,
+    start: Option<Box<BranchStart>>,
 }
 
 /// The rows expect of a read step: the body under its substitution rule,
@@ -2370,6 +2459,7 @@ fn complete_decl_step(
                     bind: None,
                     base_binding: step.base_binding,
                     branch_spelled: step.branch_spelled,
+                    start: step.start,
                     plan: None,
                 })
             } else {
@@ -2401,6 +2491,7 @@ fn complete_decl_step(
                 bind: None,
                 base_binding: step.base_binding,
                 branch_spelled: step.branch_spelled,
+                start: step.start,
                 plan: None,
             }))
         }
@@ -2421,6 +2512,7 @@ fn complete_decl_step(
                 bind: None,
                 base_binding: step.base_binding,
                 branch_spelled: step.branch_spelled,
+                start: step.start,
                 plan: None,
             }))
         }
@@ -3114,14 +3206,14 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                     });
                 }
                 "query" | "mutate" => {
-                    let (branch, snapshot) = if kind == "query" {
-                        parse_query_target(rest).map_err(coded(CaseErrorCode::StepKind))?
+                    let (branch, snapshot, from, if_commit) = if kind == "query" {
+                        let (branch, snapshot) =
+                            parse_query_target(rest).map_err(coded(CaseErrorCode::StepKind))?;
+                        (branch, snapshot, None, None)
                     } else {
-                        (
-                            parse_step_branch(kind, rest)
-                                .map_err(coded(CaseErrorCode::StepKind))?,
-                            None,
-                        )
+                        let target =
+                            parse_mutate_target(rest).map_err(coded(CaseErrorCode::StepKind))?;
+                        (target.branch, None, target.from, target.if_commit)
                     };
                     if cursor.pending.is_some() {
                         return Err(missing_previous_expect());
@@ -3178,6 +3270,27 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                                 "`snapshot:` selects a query declaration's read target; a statement takes no target",
                             ));
                         }
+                    }
+                    if let Some(name) = &if_commit
+                        && !bound_names.contains(name)
+                    {
+                        return Err(CaseError::new(
+                            CaseErrorCode::UnboundName,
+                            format!(
+                                "`if_commit: ${name}` is not bound; `--- bind commit ${name}` must precede this step"
+                            ),
+                        )
+                        .fix(format!(
+                            "write `--- bind commit ${name}` after the write step whose commit this names"
+                        )));
+                    }
+                    if (from.is_some() || if_commit.is_some())
+                        && !matches!(&file.body, FileBody::Queries(decls) if !decls.is_empty())
+                    {
+                        return Err(CaseError::new(
+                            CaseErrorCode::StepKind,
+                            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
+                        ));
                     }
                     let decls = match file.body {
                         FileBody::Queries(_) if matches!(empty, Some(EmptyFile::SettingsOnly)) => {
@@ -3417,6 +3530,8 @@ fn parse_text(stem: &str, text: &str) -> Result<Case, CaseErrors> {
                         expects_expand: expects_expand(&decl.match_clause),
                         params_raw: None,
                         base_binding: base_binding.map(str::to_string),
+                        start: (from.is_some() || if_commit.is_some())
+                            .then(|| Box::new(BranchStart { from, if_commit })),
                     }));
                 }
                 "concurrent" => {
@@ -5555,20 +5670,39 @@ async fn run_mutate_step(
             };
         }
     };
+    let expected_head = bound_head(step, bindings).map_err(&fail)?;
+    let branch = step.branch_spelled.then_some(step.branch.as_str());
     let (outcome, counts) = under_traversal(
         mode,
-        operation(
-            observer,
-            step.ordinal,
-            session.mutate_as_with_optional_branch_receipt(
-                step.branch_spelled.then_some(step.branch.as_str()),
-                &source,
-                &step.name,
-                &params,
-                None,
-                None,
-            ),
-        ),
+        operation(observer, step.ordinal, async {
+            match step.base() {
+                Some(base) => {
+                    session
+                        .mutate_as_with_base_receipt(
+                            branch,
+                            base,
+                            &source,
+                            &step.name,
+                            &params,
+                            None,
+                            expected_head.as_deref(),
+                        )
+                        .await
+                }
+                None => {
+                    session
+                        .mutate_as_with_optional_branch_receipt(
+                            branch,
+                            &source,
+                            &step.name,
+                            &params,
+                            None,
+                            expected_head.as_deref(),
+                        )
+                        .await
+                }
+            }
+        }),
     )
     .await;
     let outcome = outcome

@@ -201,6 +201,9 @@ pub mod branch_statement_refusals {
     pub const NAME_OR_PARAMS: &str = "a branch statement takes no name and no parameters";
     /// An expected head beside a statement.
     pub const COMMIT_PRECONDITION: &str = "a branch statement takes no commit precondition";
+    /// A base branch (`from`) beside a statement.
+    pub const REQUEST_BASE: &str =
+        "a statement takes no base branch; `from` applies to a mutation declaration";
     /// Fill the `{statement}` placeholder of the two door refusals.
     pub fn with_statement(template: &str, statement: &str) -> String {
         template.replace("{statement}", statement)
@@ -841,6 +844,16 @@ pub enum BranchOutcomeOutput {
     Dropped { graph_commit_id: String },
 }
 
+/// A field a writer may omit, read so that a `null` it does send stays
+/// distinct from its absence.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct ChangeOutput {
     /// The branch that received the effect, or the recorded target of an
@@ -863,6 +876,20 @@ pub struct ChangeOutput {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     pub commit: Option<CommitOutput>,
+    /// The base the request named for `branch` (its `from`), echoed even
+    /// when the branch existed; `null` when the request named none. On a
+    /// mutation's answer always, on a statement's answer never.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    #[schema(value_type = Option<String>)]
+    pub base_branch: Option<Option<String>>,
+    /// Whether this mutation created `branch` from `base_branch` before it
+    /// wrote. On a mutation's answer always, on a statement's answer never.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_created: Option<bool>,
     /// Present only when the request was a branch statement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<BranchOutcomeOutput>,
@@ -2132,9 +2159,17 @@ pub struct ChangeRequest {
     /// JSON object whose keys match the mutation's declared parameters.
     #[serde(default)]
     pub params: Option<Value>,
-    /// Target branch. Defaults to `main`.
+    /// Target branch. Defaults to `main`. Without `from`, the branch must
+    /// already exist: a missing branch is a 404, never a new branch.
     #[serde(default)]
     pub branch: Option<String>,
+    /// Base branch `branch` is created from when it does not exist, before
+    /// the mutation runs on it. Beside `Omnigraph-If-Graph-Commit`, a missing
+    /// branch is created only while this base's head is that commit. Needs
+    /// `branch_create` from it to `branch`, whether or not `branch` exists.
+    /// Beside the target `main` only its name is checked; refused on a statement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Session settings for this request (the Session settings RFC); see [`SettingsRequest`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings: Option<SettingsRequest>,
@@ -2154,6 +2189,11 @@ pub struct InvokeStoredQueryRequest {
     /// write targets this branch.
     #[serde(default)]
     pub branch: Option<String>,
+    /// Base branch `branch` is created from when it does not exist, before
+    /// a stored mutation runs on it (stored mutations only: rejected for a
+    /// read query). The rules are those of `from` on `POST /mutate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     /// Snapshot id to read from (read queries only — rejected for a stored
     /// mutation). Mutually exclusive with `branch`.
     #[serde(default)]
@@ -2826,11 +2866,9 @@ error_codes! {
     /// replay the write blindly. An MCP write call that was cancelled or
     /// passed its deadline answers it too.
     OutcomeUnknown = "outcome_unknown", [500];
-    /// A request precondition no longer holds: the branch head moved past
-    /// `Omnigraph-If-Graph-Commit` (see `precondition_failure`), or a Blob's
-    /// `If-Match` names a value the cell no longer holds (a write's
-    /// `blob_precondition_failure` names the current one). Nothing was
-    /// written.
+    /// A request precondition no longer holds: `Omnigraph-If-Graph-Commit` (see
+    /// `precondition_failure`) or a Blob's `If-Match` (see `blob_precondition_failure`).
+    /// The write wrote nothing; a mutation that named `from` may have created its branch.
     PreconditionFailed = "precondition_failed", [412];
     /// An overlapping durable recovery intent must be resolved first; see
     /// `recovery_required`.
@@ -3100,14 +3138,22 @@ pub struct BlobPreconditionFailureOutput {
 }
 
 /// Structured details for a caller write-precondition failure: HTTP 412, a
-/// mutation carried `Omnigraph-If-Graph-Commit: <commit_id>`, and the branch
-/// head no longer matches that id. The write had no effect; the caller re-reads
-/// the branch and decides again. `actual` is `None` on a branch with no commits.
+/// mutation carried `Omnigraph-If-Graph-Commit: <commit_id>`, and the head
+/// compared no longer matches that id. The mutation wrote nothing; the caller
+/// reads `branch` again and decides again. A request that named `from` may
+/// have created its branch before the comparison failed: the `disposition`
+/// then reports `effects: partial`. `actual` is `None` on a branch with no
+/// commits.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct PreconditionFailureOutput {
     pub expected: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub actual: Option<String>,
+    /// The branch whose head is `actual`: the write's branch when it exists,
+    /// the base it named when its branch does not exist yet. Absent from a
+    /// server that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
 }
 
 /// A change continuation can no longer be reconstructed from retained history

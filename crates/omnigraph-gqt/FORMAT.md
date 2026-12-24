@@ -253,7 +253,8 @@ that number. The case stops at its first failing step.
 | `--- query [branch: <name>]` | One read declaration |
 | `--- query snapshot: $<name>` | One read declaration, run at a [bound commit](#commit-bindings) |
 | `--- query` | One read statement: `branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run` or `show` |
-| `--- mutate [branch: <name>]` | One mutation declaration, or one `load csv` statement |
+| `--- mutate [branch: <name>] [from: <base>] [if_commit: $<name>]` | One mutation declaration |
+| `--- mutate [branch: <name>]` | One `load csv` statement |
 | `--- mutate` | One write statement: `branch create`, `branch delete`, `branch merge`, `commit publish` or `commit drop` |
 | `--- mutate` | Only `set` and `reset` lines: a [settings step](#settings) |
 | `--- load generate: v1 seed: <u64> mode: <append\|upsert\|replace> [branch: <name>]` | YAML recipe of rows to load |
@@ -263,11 +264,17 @@ that number. The case stops at its first failing step.
 
 - `branch:` defaults to `main`. The name is taken as written, so do not quote
   it.
+- `from:` names the branch a missing `branch:` is created from before the
+  mutation runs on it. `if_commit:` names a [bound commit](#commit-bindings)
+  as the head the write requires: the head of `branch:`, or the head of
+  `from:` while `branch:` does not exist. The three arguments come in any
+  order, each at most once.
 - A section holds exactly one declaration or one statement.
 - The parser checks that a read is under `--- query` and a write is under
   `--- mutate`.
 - A branch, commit, settings or `show` statement takes no `branch:` argument. A
-  branch statement names its branches itself.
+  branch statement names its branches itself. No statement takes `from:` or
+  `if_commit:`.
 - `explain` is refused. Use `--- expect plan`.
 - `nearest` takes a vector literal or a vector parameter. A string is refused,
   because it would need an embedding provider.
@@ -604,6 +611,7 @@ A bound name is used in these places:
 | Place | Spelling |
 |---|---|
 | Read at that commit | `--- query snapshot: $name` |
+| Head a mutation requires | `--- mutate if_commit: $name` |
 | Commit statements | `commit publish "${name}"`, `commit drop "${name}"` |
 | Start of a branch | `branch create b from commit "${name}"` |
 | Base of an unattached branch | `query q() as unattached branch on "${name}" { … }` |

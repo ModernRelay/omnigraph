@@ -714,6 +714,7 @@ pub mod matrix {
                 name: Some("insert_person".to_string()),
                 params: Some(json!({ "name": name, "age": age })),
                 branch: Some(branch.to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -867,6 +868,7 @@ pub mod matrix {
                 name: Some("insert_person".to_string()),
                 params: Some(json!({ "name": sentinel, "age": 99 })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -953,6 +955,7 @@ pub mod matrix {
                     name: Some("insert_person".to_string()),
                     params: Some(json!({ "name": name, "age": age })),
                     branch: Some(branch),
+                    from: None,
                     settings: None,
                 })
                 .unwrap();
@@ -1142,6 +1145,7 @@ pub async fn http_change_decision(
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "ParityCharlie", "age": 30 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (status, _body) = json_response(

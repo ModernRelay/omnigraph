@@ -49,7 +49,7 @@ create of a held name, ready or not, refuses with `branch_exists`.
 
 Creating a branch defaults to `main` when `--from` is omitted; `--from-commit`
 starts it at a past commit (see [start a branch at a commit](#start-a-branch-at-a-commit));
-a load creates a missing target branch with `--branch <name>` and `--from <base>`.
+a load or a mutation creates a missing target branch with `--branch <name>` and `--from <base>` ([create the branch with the first write](../mutations/conditional.md#create-the-branch-with-the-first-write)).
 
 Each branch operation is also a GQ statement, so a client that already sends
 `.gq` source needs no second transport. The three control writes go to
