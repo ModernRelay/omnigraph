@@ -22,7 +22,7 @@ use crate::cost::{
     ValidateAccess, ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, access_path_margin,
     chain_rows, choose_access_path, choose_anti_join_strategy, choose_expand_mode,
     choose_validate_access, coverage_validate_access, direction_probe_factor, estimate_rows,
-    executed_hops, expand_mode_margin, hydrate_chunk_bytes, materialization_margin,
+    executed_hops, expand_mode_margin, hydrate_chunk_bytes, materialization_margin, scan_estimate,
     scan_row_estimate,
 };
 use crate::decision::CostDecision;
@@ -2031,6 +2031,7 @@ pub(crate) fn physical_plan_with(
         key_sets: &key_sets,
         estimator: Estimator::new(plan, source),
         estimates: HashMap::new(),
+        outer_rows: None,
         physical: PhysicalPlan::new(),
         late_materialization: false,
         join_algorithm: false,
@@ -3104,6 +3105,10 @@ struct Lowering<'a> {
     /// taken from the estimator that costed it: the plan's own, or a key-set
     /// tree's while that tree is lowered.
     estimates: HashMap<NodeId, EstimateRecord>,
+    /// The estimated rows of the input of the correlated block whose inner
+    /// tree is being lowered, which that tree's records are made under
+    /// (`Estimator::record_under`); `None` outside one.
+    outer_rows: Option<u64>,
     physical: PhysicalPlan,
     late_materialization: bool,
     join_algorithm: bool,
@@ -3481,15 +3486,33 @@ impl Lowering<'_> {
         Some(keys)
     }
 
-    /// Lower `id` and keep the current estimator's record for it under the
-    /// physical node it became: a key-set tree's nodes take the tree
-    /// estimator's records, never the plan's, whose ids they overlap.
+    /// Lower `id` and keep the current estimator's record for it, made under
+    /// `outer_rows`, on the physical node it became: a key-set tree's nodes take
+    /// the tree estimator's records, never the plan's, whose ids they overlap.
     fn lower(&mut self, id: LogicalId) -> Result<NodeId, PlanError> {
         let lowered = self.lower_node(id)?;
-        if let Some(record) = self.estimator.record(id) {
-            self.estimates.insert(lowered, record.clone());
-        }
+        self.record_estimate(id, lowered);
         Ok(lowered)
+    }
+
+    fn record_estimate(&mut self, logical: LogicalId, physical: NodeId) {
+        if let Some(record) = self.estimator.record_under(logical, self.outer_rows) {
+            self.estimates.insert(physical, record.clone());
+        }
+    }
+
+    /// A correlated subtree reads the rows of its immediate outer input.
+    /// Restore the enclosing estimate before lowering the next sibling.
+    fn lower_inner(
+        &mut self,
+        input: Option<LogicalId>,
+        inner: LogicalId,
+    ) -> Result<NodeId, PlanError> {
+        let rows = input.and_then(|id| self.estimator.rows_under(id, self.outer_rows));
+        let enclosing = std::mem::replace(&mut self.outer_rows, rows);
+        let lowered = self.lower(inner);
+        self.outer_rows = enclosing;
+        lowered
     }
 
     fn lower_node(&mut self, id: LogicalId) -> Result<NodeId, PlanError> {
@@ -3545,6 +3568,9 @@ impl Lowering<'_> {
                             )
                         })?;
                         let build = self.physical.add(scan(ScanInput::Table));
+                        if let Some((rows, rule)) = scan_estimate(spec, self.source) {
+                            self.estimates.insert(build, EstimateRecord { rows, rule });
+                        }
                         Ok(self.physical.add(PhysicalNode::HashJoin {
                             probe,
                             build,
@@ -3607,6 +3633,9 @@ impl Lowering<'_> {
                     if lexical.is_empty() {
                         return Ok(join);
                     }
+                    // The retained filter gets its own estimate. The join bypassed
+                    // `lower` when it absorbed the other conjuncts.
+                    self.record_estimate(*input, join);
                     self.tracer.record(&[Role::Filter], Rule::Lower, &[]);
                     return Ok(self.physical.add(PhysicalNode::Filter {
                         input: join,
@@ -3752,7 +3781,7 @@ impl Lowering<'_> {
                         lowered?
                     }
                     _ => {
-                        let lowered = self.lower(*inner)?;
+                        let lowered = self.lower_inner(Some(*input), *inner)?;
                         self.csr_cached = true;
                         lowered
                     }
@@ -3788,7 +3817,7 @@ impl Lowering<'_> {
                 ..
             } => {
                 let lowered = self.lower(*input)?;
-                let inner = self.lower(*inner)?;
+                let inner = self.lower_inner(Some(*input), *inner)?;
                 self.csr_cached = true;
                 Ok(self.physical.add(PhysicalNode::OptionalJoin {
                     input: lowered,
@@ -3805,7 +3834,7 @@ impl Lowering<'_> {
                 ..
             } => {
                 let lowered = input.map(|input| self.lower(input)).transpose()?;
-                let inner = self.lower(*inner)?;
+                let inner = self.lower_inner(*input, *inner)?;
                 self.tracer.record(&[Role::Projection], Rule::Lower, &[]);
                 Ok(self.physical.add(PhysicalNode::Correlate {
                     input: lowered,
@@ -4773,9 +4802,9 @@ pub fn derived_order(plan: &PhysicalPlan, id: NodeId) -> Option<Vec<OrderKey>> {
     node_order(plan.node(id)?, |input| derived_order(plan, input))
 }
 
-/// Stage 3. Bottom-up: output schema, ordering, row estimate, estimated work
-/// bytes, retained-memory limit and the statistic each derives from; a node in
-/// `estimates` prints that record as its `estimate` and its `rows`.
+/// Stage 3. Bottom-up: output schema, ordering, row estimate, estimated work bytes,
+/// retained-memory limit and the statistic each derives from; a node in `estimates` prints
+/// that record as its `estimate` and `rows`, a column hydration its input's as a `PassThrough`.
 fn derive_properties(
     plan: &mut PhysicalPlan,
     source: &dyn PlanSource,
@@ -4958,7 +4987,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: input.ordering.clone(),
                     rows: input.rows,
-                    estimate: None,
+                    estimate: input.estimate.as_ref().map(EstimateRecord::kept),
                     work_bytes: Estimate::Unknown,
                     retained_limit: Some(retained),
                     sources: vec![StatisticSource {

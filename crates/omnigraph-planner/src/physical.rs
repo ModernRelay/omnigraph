@@ -514,8 +514,9 @@ impl std::fmt::Display for OrderKey {
 /// recomputed when a later pass changes the node, never recomputed by an
 /// executor. Each is a bound the executor adapts within, never above.
 /// `estimate` is the planner's row estimate of the logical node this one was
-/// lowered from, with the rule that made it; `rows` is that number where the
-/// record exists.
+/// lowered from, with the rule that made it (a hash join's build scan carries
+/// its own table read's, a column hydration its input's kept); `rows` is that number
+/// where the record exists.
 #[derive(Debug, Clone)]
 pub struct Properties {
     pub schema: SchemaRef,

@@ -1119,6 +1119,17 @@ fn a_top_k_fetches_its_return_only_column_by_row_address() {
         assert_eq!(json["node"], "HydrateColumns");
         assert_eq!(json["bindings"][0]["columns"], serde_json::json!(["body"]));
         assert!(json["properties"]["retained_limit"].as_u64().is_some());
+        let kept = serde_json::json!({
+            "rows": 10,
+            "kind": "at_most",
+            "rule": "pass_through",
+            "inputs": {"input_rows": 10, "input_kind": "at_most", "narrows": false},
+        });
+        assert_eq!(
+            json["properties"]["estimate"],
+            rows.map_or(serde_json::Value::Null, |_| kept),
+            "{rows:?}: a hydration keeps its input's estimate, the limit's, and has none where the limit has none"
+        );
     }
     let (plan, fired) = physical(&op, &source_with_rows(Some(40)));
     assert!(!fired.contains(&"late_materialization"), "{fired:?}");

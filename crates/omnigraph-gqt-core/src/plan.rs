@@ -2149,6 +2149,57 @@ pub(crate) fn validate_decisions(
     Ok(())
 }
 
+/// The document's physical plan against the places a row estimate is left out: a node
+/// prints none only over an edge selection, on a type the snapshot holds no count for, in
+/// a shaped inline read (`Correlate`), or where a node it is estimated from prints none.
+pub(crate) fn validate_estimates(explain: &Value) -> Result<(), String> {
+    fn estimated(node: &Value) -> bool {
+        !node["properties"]["estimate"].is_null()
+    }
+    fn uncounted(expand: &Value) -> bool {
+        let versions = expand["versions"].as_object();
+        versions.is_some_and(|versions| versions.values().any(Value::is_null))
+    }
+    fn walk(node: &Value, outer_estimated: bool) -> Result<(), String> {
+        let inputs = node["inputs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let kind = node["node"].as_str().unwrap_or_default();
+        let left_out = match kind {
+            "Expand" => node["edges"]["kind"] != "named" || uncounted(node),
+            "Scan" => node["properties"]["rows"] == "unknown",
+            "OuterReference" => !outer_estimated,
+            // An inline read can group and cut independently per outer row.
+            "Correlate" => true,
+            _ => false,
+        };
+        if node["properties"].is_object()
+            && !estimated(node)
+            && !left_out
+            && inputs.iter().all(estimated)
+        {
+            return Err(format!(
+                "explain estimates: the physical `{kind}` (node {}) carries no `properties.estimate` where the planner has a rule for it",
+                node["id"]
+            ));
+        }
+        for (index, input) in inputs.iter().enumerate() {
+            let second = index == 1;
+            let outer = if matches!(kind, "AntiJoin" | "OptionalJoin" | "Correlate") && second {
+                estimated(&inputs[0])
+            } else {
+                outer_estimated
+            };
+            walk(input, outer)?;
+        }
+        Ok(())
+    }
+    explain
+        .get("physical_plan")
+        .map_or(Ok(()), |plan| walk(plan, true))
+}
+
 /// The records among `records` (an explain document's `decisions`, or the
 /// `decision` rows of a run's profile) that `pass` made for `keyed`.
 fn decisions_of<'r>(
@@ -4034,6 +4085,57 @@ mod tests {
         }
     }
 
+    /// A node with no estimate that nothing explains is a step's failure too.
+    #[test]
+    fn estimates_are_left_out_only_where_no_rule_gives_one() {
+        let record = json!({"rows": 2, "kind": "estimate", "rule": "fanout", "inputs": {}});
+        let node = |kind: &str, id: u64, estimate: Value, inputs: Vec<Value>| {
+            json!({"node": kind, "id": id, "inputs": inputs,
+                "properties": {"rows": {"known": 2}, "estimate": estimate}})
+        };
+        let scan = |id: u64| node("Scan", id, record.clone(), vec![]);
+        let bare = |kind: &str, id: u64, inputs: Vec<Value>| node(kind, id, Value::Null, inputs);
+        let mut selection = bare("Expand", 1, vec![scan(0)]);
+        selection["edges"] = json!({"kind": "alternation"});
+        let mut uncounted = bare("Scan", 0, vec![]);
+        uncounted["properties"]["rows"] = json!("unknown");
+        let mut hop = bare("Expand", 1, vec![scan(0)]);
+        hop["edges"] = json!({"kind": "named"});
+        hop["versions"] = json!({"Cites": 7});
+        let mut absent = hop.clone();
+        absent["versions"] = json!({"Cites": null});
+        let above = bare("Projection", 2, vec![selection.clone()]);
+        let block = bare(
+            "AntiJoin",
+            4,
+            vec![above, bare("OuterReference", 3, vec![])],
+        );
+        let arms = vec![scan(0), bare("Scan", 1, vec![])];
+        let fused = node("Fuse", 2, record.clone(), arms.clone());
+        let inline = bare("Correlate", 1, vec![scan(0)]);
+        for left_out in [selection, uncounted, absent, block, inline] {
+            let explain = json!({"physical_plan": left_out});
+            assert_eq!(validate_estimates(&explain), Ok(()), "{explain}");
+        }
+        let build = node("HashJoin", 2, record.clone(), arms);
+        let hydration = bare("HydrateColumns", 1, vec![scan(0)]);
+        let leaf = bare("OuterReference", 1, vec![]);
+        let inner = |kind| node(kind, 2, record.clone(), vec![scan(0), leaf.clone()]);
+        for (unexplained, named) in [
+            (build, "`Scan` (node 1)"),
+            (fused, "`Scan` (node 1)"),
+            (hop, "`Expand` (node 1)"),
+            (hydration, "`HydrateColumns` (node 1)"),
+            (inner("AntiJoin"), "`OuterReference` (node 1)"),
+            (inner("OptionalJoin"), "`OuterReference` (node 1)"),
+            (inner("Correlate"), "`OuterReference` (node 1)"),
+        ] {
+            let refusal = validate_estimates(&json!({"physical_plan": unexplained}))
+                .expect_err("a node no place explains");
+            assert!(refusal.contains(named), "{refusal}");
+        }
+    }
+
     /// A broken record is a step's failure, which no `expect` form pins.
     #[test]
     fn decisions_are_checked_against_the_physical_plan() {
@@ -4143,7 +4245,7 @@ mod tests {
                 .iter()
                 .map(|node| json!({"pass": "access_path", "rows_of": node, "binding": "d", "chosen": "hash_join"}))
                 .collect();
-            json!({"physical_plan": {"node": "RankFuse", "id": 8, "inputs": [arm(1), arm(5)]},
+            json!({"physical_plan": {"node": "Fuse", "id": 8, "inputs": [arm(1), arm(5)]},
                 "decisions": decisions})
         };
         assert_eq!(validate_decisions(&fused(&[1]), &report, &unpinned), Ok(()));
