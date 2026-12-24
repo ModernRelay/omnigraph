@@ -10,9 +10,9 @@
 //! a switch, the operator sets the `switch` gauge to the side it took; the
 //! execution report reads both off `metrics()`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use self::memory::WorkMemory;
+use self::memory::{WorkMemory, locked};
 use self::shape::{DRAINED, POLLS};
 use arrow_array::RecordBatch;
 use arrow_schema::{Field, Schema, SchemaRef};
@@ -22,6 +22,7 @@ use datafusion::physical_plan::metrics::{
     ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricValue, MetricsSet,
 };
 use futures::StreamExt;
+use omnigraph_planner::{ExpandMode, NodeId};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
@@ -157,11 +158,11 @@ impl Switch {
 
     /// The gauge an operator with a declared switch sets; a later `record`
     /// overwrites, so the value is the side the operator ended on.
-    pub(super) fn gauge(metrics: &ExecutionPlanMetricsSet) -> Gauge {
+    fn gauge(metrics: &ExecutionPlanMetricsSet) -> Gauge {
         MetricBuilder::new(metrics).gauge(SWITCH, 0)
     }
 
-    pub(super) fn record(self, gauge: &Gauge) {
+    fn record(self, gauge: &Gauge) {
         gauge.set(self.slot());
     }
 
@@ -172,6 +173,106 @@ impl Switch {
             MetricValue::Gauge { name, gauge } if name == SWITCH => Self::from_slot(gauge.value()),
             _ => None,
         })
+    }
+}
+
+/// One choice a run made at a node with a declared switch, with what it had
+/// counted when it made it. Integers and sides only: the costs a rule made
+/// of them are asked of the planner again when the profile is printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "switch", rename_all = "snake_case")]
+pub(crate) enum RunChoice {
+    /// A costed `Expand` asked `choose_expand_mode` again before its first
+    /// hop, having counted this first frontier.
+    ExpandStart {
+        planned: ExpandMode,
+        started: ExpandMode,
+        observed_frontier: u64,
+        csr_ready: bool,
+    },
+    /// An `Expand` on the indexed path asked `should_switch_to_csr` at the
+    /// top of hop `hop`.
+    ExpandHop {
+        hop: u32,
+        observed_frontier: u64,
+        prev_frontier: u64,
+        remaining_hops: u32,
+        csr_ready: bool,
+        switched: bool,
+    },
+    /// A one-hop `Expand` left the indexed path before walking an input batch,
+    /// its rule asked of the `observed_rows` input rows read by then. An ask
+    /// that stays leaves no record: the plan does not bound the input batches.
+    ExpandBatch { observed_rows: u64, csr_ready: bool },
+    /// An `exists` block weighed its inner tree's distinct `keys` against
+    /// its outer table (`OuterReadMargin`, whose three numbers these are).
+    OuterRead {
+        keys: u64,
+        table_rows: u64,
+        hash_join_ratio: u64,
+        chosen: Switch,
+    },
+    /// The pool refused a `HashJoin`'s build at `refused_bytes`, what it held
+    /// plus the request, under `limit_bytes`; no rule was asked.
+    BuildRefused {
+        refused_bytes: u64,
+        limit_bytes: u64,
+    },
+}
+
+/// The run-time choices of one pass of the tree, by plan node, in the order
+/// made.
+#[derive(Debug, Default)]
+pub(crate) struct PassChoices(Mutex<Vec<(NodeId, RunChoice)>>);
+
+impl PassChoices {
+    pub(in crate::engine) fn made(&self) -> Vec<(NodeId, RunChoice)> {
+        locked(&self.0).clone()
+    }
+}
+
+/// Where the operator of plan node `node` records its run-time choices, as
+/// its lowering hands it over, before the operator has metrics.
+#[derive(Debug, Clone)]
+pub(crate) struct Choices {
+    node: NodeId,
+    pass: Arc<PassChoices>,
+}
+
+impl Choices {
+    pub(in crate::engine) fn of(node: NodeId, pass: &Arc<PassChoices>) -> Self {
+        Self {
+            node,
+            pass: Arc::clone(pass),
+        }
+    }
+
+    /// The node's declared switch for one execution of its operator, whose
+    /// side the report reads back from `metrics`.
+    pub(in crate::engine) fn on(&self, metrics: &ExecutionPlanMetricsSet) -> SwitchSite {
+        SwitchSite {
+            side: Switch::gauge(metrics),
+            choices: self.clone(),
+        }
+    }
+}
+
+/// The declared switch of one execution of an operator: the side it ends on,
+/// and each choice with what the run had counted when it made it.
+#[derive(Debug, Clone)]
+pub(crate) struct SwitchSite {
+    side: Gauge,
+    choices: Choices,
+}
+
+impl SwitchSite {
+    /// A later side overwrites: the report reads the one the operator ended on.
+    pub(in crate::engine) fn took(&self, side: Switch) {
+        side.record(&self.side);
+    }
+
+    pub(in crate::engine) fn chose(&self, choice: RunChoice) {
+        locked(&self.choices.pass.0).push((self.choices.node, choice));
     }
 }
 

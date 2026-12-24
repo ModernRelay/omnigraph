@@ -15,7 +15,7 @@
 //! id_lookup`); otherwise the scan runs and its rows are kept by the key set
 //! (`ran sequential`).
 
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge, MetricsSet};
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -31,14 +31,16 @@ use futures::StreamExt;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{ParamMap, SubqueryPredicate};
 use omnigraph_compiler::types::Direction;
-use omnigraph_planner::{AccessPath, AggregateSpec, AntiJoinStrategy, HASH_JOIN_RATIO};
+use omnigraph_planner::{
+    AccessPath, AggregateSpec, AntiJoinStrategy, OuterReadMargin, outer_read_margin,
+};
 
 use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
 use super::scan::lookup_rows;
 use super::shape::{Breaker, work};
 use super::subquery_aggregate::{RowCountPredicate, SubqueryAggregate};
-use super::{LookupSpec, ScanExec, Switch, drain_one, external};
+use super::{Choices, LookupSpec, RunChoice, ScanExec, Switch, SwitchSite, drain_one, external};
 use crate::engine::graph::{GraphIndexHandle, bulk_anti_join_mask};
 use crate::error::{OmniError, Result};
 
@@ -108,11 +110,10 @@ impl KeptByKeys {
         Ok(Some(Self { spec, table_rows }))
     }
 
-    /// Whether `keys` distinct keys are few enough against the table to fetch
-    /// by id: the access-path rule (`HASH_JOIN_RATIO`) asked of the observed
-    /// keys in place of an estimated frontier.
-    fn fetches(&self, keys: usize) -> bool {
-        (keys as u64).saturating_mul(HASH_JOIN_RATIO) < self.table_rows
+    /// The comparison of `keys` distinct keys against the table that decides
+    /// whether they are fetched by id.
+    fn weighs(&self, keys: usize) -> OuterReadMargin {
+        outer_read_margin(keys as u64, self.table_rows)
     }
 }
 
@@ -243,6 +244,7 @@ pub(crate) struct AntiJoinMaskExec {
     kept_by_keys: Option<KeptByKeys>,
     catalog: Arc<Catalog>,
     graph_index: Arc<GraphIndexHandle>,
+    choices: Choices,
     shape: Breaker,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -263,6 +265,7 @@ impl AntiJoinMaskExec {
         kept_by_keys: Option<KeptByKeys>,
         catalog: Arc<Catalog>,
         graph_index: Arc<GraphIndexHandle>,
+        choices: Choices,
     ) -> Self {
         let schema = outer.schema();
         Self {
@@ -279,6 +282,7 @@ impl AntiJoinMaskExec {
             kept_by_keys,
             catalog,
             graph_index,
+            choices,
             shape: Breaker::new(schema),
             metrics: ExecutionPlanMetricsSet::new(),
         }
@@ -321,12 +325,24 @@ async fn kept_rows(
     ctx: Arc<TaskContext>,
     key_column: &str,
     declared: &SchemaRef,
-    switch: &Gauge,
+    site: &SwitchSite,
     reservation: &Arc<WorkMemory>,
 ) -> DfResult<RecordBatch> {
     let keys = distinct_keys(inner.execute(0, Arc::clone(&ctx))?, key_column, reservation).await?;
-    if kept.fetches(keys.len()) {
-        Switch::IdLookup.record(switch);
+    let weighed = kept.weighs(keys.len());
+    let fetches = weighed.fetches_by_id();
+    site.chose(RunChoice::OuterRead {
+        keys: weighed.keys,
+        table_rows: weighed.table_rows,
+        hash_join_ratio: weighed.hash_join_ratio,
+        chosen: if fetches {
+            Switch::IdLookup
+        } else {
+            Switch::Sequential
+        },
+    });
+    if fetches {
+        site.took(Switch::IdLookup);
         if keys.is_empty() {
             return Ok(RecordBatch::new_empty(Arc::clone(declared)));
         }
@@ -334,7 +350,7 @@ async fn kept_rows(
             .await
             .map_err(external);
     }
-    Switch::Sequential.record(switch);
+    site.took(Switch::Sequential);
     let wide = drain_one(outer.execute(0, ctx)?, declared, reservation).await?;
     let held: HashSet<&str> = keys.iter().map(String::as_str).collect();
     let outer_keys = key_array(&wide, key_column).map_err(external)?;
@@ -452,6 +468,7 @@ impl ExecutionPlan for AntiJoinMaskExec {
             self.kept_by_keys.clone(),
             Arc::clone(&self.catalog),
             Arc::clone(&self.graph_index),
+            self.choices.clone(),
         )))
     }
 
@@ -475,7 +492,7 @@ impl ExecutionPlan for AntiJoinMaskExec {
         let strategy = self.strategy;
         let bulk = self.bulk.clone();
         let kept_by_keys = self.kept_by_keys.clone();
-        let switch = Switch::gauge(&self.metrics);
+        let site = self.choices.on(&self.metrics);
         let catalog = Arc::clone(&self.catalog);
         let graph_index = Arc::clone(&self.graph_index);
         let declared = Arc::clone(&schema);
@@ -494,7 +511,7 @@ impl ExecutionPlan for AntiJoinMaskExec {
                                 inner_ctx,
                                 &key_column,
                                 &declared,
-                                &switch,
+                                &site,
                                 &reservation,
                             )
                             .await

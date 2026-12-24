@@ -682,6 +682,47 @@ fn search_decisions(report: &impl serde::Serialize) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The ids of the nodes whose every attempt both runs drained: an operator a
+/// consumer stopped early may have asked its rule fewer times.
+fn drained_by_both(first: &[Value], replay: &[Value]) -> Vec<Value> {
+    let drained = |row: &Value| {
+        row["attempts"]
+            .as_array()
+            .is_some_and(|attempts| attempts.iter().all(|attempt| attempt["drained"] == true))
+    };
+    first
+        .iter()
+        .zip(replay)
+        .filter(|(a, b)| drained(a) && drained(b))
+        .map(|(a, _)| a["id"].clone())
+        .collect()
+}
+
+/// The run-time choices of the nodes `ids` that a replay repeats: the bytes
+/// of a refused build follow what else the query held, and with `traversals`
+/// above one a traversal's readiness follows the one that builds the CSR.
+fn choices_of(report: &impl serde::Serialize, ids: &[Value], traversals: usize) -> Vec<Value> {
+    let of_a_traversal = |choice: &Value| {
+        choice["switch"]
+            .as_str()
+            .is_some_and(|place| place.starts_with("expand_"))
+    };
+    serde_json::to_value(report).unwrap()["switches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|choice| ids.contains(&choice["id"]))
+        .filter(|choice| traversals <= 1 || !of_a_traversal(choice))
+        .cloned()
+        .map(|mut choice| {
+            if let Some(record) = choice.as_object_mut() {
+                record.remove("refused_bytes");
+            }
+            choice
+        })
+        .collect()
+}
+
 /// The rule a replay's trace is held to: `id`, `operator`, `status`, `rung`
 /// and `ran` repeat always; `actual_rows` repeats where both attempts were
 /// drained; `drained` itself is a scheduling fact and is not compared.
@@ -755,8 +796,19 @@ async fn replayed(db: &Session, source: &str, name: &str, params: &ParamMap) -> 
             run.result.ranking(),
             "the replayed plan reports the run's ranking"
         );
-        assert_same_trace(&rows, &report_rows(&replay.report));
+        let replayed = report_rows(&replay.report);
+        assert_same_trace(&rows, &replayed);
         assert_eq!(search_decisions(&replay.report), search);
+        let settled = drained_by_both(&rows, &replayed);
+        let traversals = rows
+            .iter()
+            .filter(|row| row["operator"] == "ExpandExec")
+            .count();
+        assert_eq!(
+            choices_of(&replay.report, &settled, traversals),
+            choices_of(&run.report, &settled, traversals),
+            "a replay repeats the run-time choices of the nodes both runs drained"
+        );
     }
     Replayed {
         result,

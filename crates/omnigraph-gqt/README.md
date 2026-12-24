@@ -987,7 +987,27 @@ whose sides are `sequential`, the block's outer scan read whole, and
 node's declared switch the run took, read from the execution report of the
 same run (the last attempt of the node's row, joined to the explain row by the
 node's `id`); it fails when the run recorded no side on that node or another
-side. A `scan <Type>[ as $var]: sent <=
+side. The `hash join`, `expand` and `anti join` lines can also take a
+tail that claims where the run took that side and the number it had counted
+there, read from the same report's `switches`, the
+[run-time choices](../../docs/user/queries/cost-decisions.md#run-time-choices)
+of the node in the pass of its last attempt. On an `expand` line: `, at start
+from <n> rows` (the traversal counted a first frontier of `<n>` rows before the
+first hop, asked its cost rule, and started on the mode it ran), `, at hop <h>
+from <n> rows` (it switched to the CSR at the top of hop `<h>`, from `<n>`
+frontier nodes) or `, at batch from <n> rows` (a one-hop traversal switched
+before walking an input batch, the first included, with `<n>` input rows
+read). On an `anti join` line: `, from
+<n> keys` (the block weighed `<n>` distinct keys of its pattern against its
+outer table and took the side it ran). After `hash join $var ran id_lookup`:
+`, refused under <n> bytes` (the query's memory pool of `<n>` bytes refused the
+join's build, which is why it looked ids up; the bytes at which it refused are
+in the profile and follow what else the query held). Every `<n>` is digits
+alone. A tail fails when the run made no such choice, as on a pinned traversal,
+which asks no rule, or when it counted another number; the failing directions
+live in the crate's unit test. Where another traversal of the query builds the
+CSR while this one runs, the place and the rows of its tail follow the
+schedule, so such a tail is claimed under a DST environment. A `scan <Type>[ as $var]: sent <=
 <n>` line claims the work the selected scans did: the rows each sent in the
 run, summed over its attempts, read from the same execution report by the
 node's `id`, at most `n` (an attempt that never polled the scan sent no

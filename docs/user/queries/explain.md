@@ -298,9 +298,9 @@ pass that spilled:
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
 
-The profile ends with one `node` `decision` row per
-[cost decision](cost-decisions.md#in-the-profile) the run made again from
-the rows it counted.
+Then come one `node` `switch` row per [run-time choice](cost-decisions.md#run-time-choices)
+at a declared switch, with the number the run had counted when it chose, and last one `node` `decision`
+row per [cost decision](cost-decisions.md#in-the-profile) the run made again from the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

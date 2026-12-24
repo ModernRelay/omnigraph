@@ -376,9 +376,116 @@ async fn ann_nprobes_is_a_field_of_the_ranked_scan_and_the_rows_do_not_move() {
     assert_eq!(rows_of(&crossed.result), fused[0].0);
 }
 
-/// The profile surface: one row per report row in the explain row schema
-/// (`node` the plan node's kind, `detail` the row's own fields), then one per
-/// search decision the run took and per cost decision made again from it.
+const HUB_SCHEMA: &str = r#"
+node Doc { slug: String @key }
+edge Links: Doc -> Doc
+"#;
+
+const REACHED: &str = r#"query reached() {
+    match { $a: Doc { slug: "d20" }, $a links{1,3} $b }
+    return { count($b) as $reached }
+}"#;
+
+/// Rust and not `.gqt`: a tail claims a counted number, never a margin. A hub
+/// of twelve neighbors makes the traversal ask at its start and at hop 2,
+/// and each `switch` row's margin is the planner's function for its place.
+#[tokio::test]
+async fn profile_switch_rows_carry_the_margin_of_their_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = session(
+        Omnigraph::init(dir.path().to_str().unwrap(), HUB_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    let mut lines: Vec<String> = (1..=20)
+        .map(|d| serde_json::json!({"type":"Doc","data":{"slug":format!("d{d:02}")}}).to_string())
+        .collect();
+    let link = |from: &str, to: String| {
+        serde_json::json!({"edge":"Links","from":from,"to":to}).to_string()
+    };
+    lines.extend((1..=12).map(|d| link("d20", format!("d{d:02}"))));
+    lines.push(link("d01", "d13".to_string()));
+    lines.push(link("d13", "d14".to_string()));
+    db.load_jsonl(&lines.join("\n"), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+    let run = db
+        .query_inspected(
+            ReadTarget::branch("main"),
+            REACHED,
+            "reached",
+            &ParamMap::new(),
+        )
+        .await
+        .unwrap();
+    let (expand, inputs) = run
+        .plan
+        .plan
+        .live()
+        .find_map(|(id, node)| match node {
+            PhysicalNode::Expand { policy, .. } => Some((id, policy.cost()?)),
+            _ => None,
+        })
+        .expect("a costed traversal");
+    let batch = run.profile().unwrap().concat_batches().unwrap();
+    let column = |index: usize| {
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap()
+            .clone()
+    };
+    let (node, detail) = (column(2), column(3));
+    let switches: Vec<Value> = (0..batch.num_rows())
+        .filter(|row| node.value(*row) == "switch")
+        .map(|row| serde_json::from_str(detail.value(row)).unwrap())
+        .collect();
+    let number = |record: &Value, key: &str| record[key].as_u64().unwrap();
+    let ready = |record: &Value| record["csr_ready"].as_bool().unwrap();
+    for record in &switches {
+        assert_eq!(record["id"], serde_json::json!(expand), "{record}");
+        let margin = match record["switch"].as_str().unwrap() {
+            "expand_start" => serde_json::json!(omnigraph_planner::expand_mode_margin(
+                &inputs.at_start(number(record, "observed_frontier"), ready(record))
+            )),
+            "expand_hop" => serde_json::json!(omnigraph_planner::switch_margin(
+                number(record, "observed_frontier"),
+                number(record, "prev_frontier"),
+                number(record, "remaining_hops") as u32,
+                ready(record),
+                inputs
+            )),
+            other => panic!("no ask of this run is at `{other}`: {record}"),
+        };
+        assert_eq!(record["margin"], margin, "{record}");
+    }
+    let hop = switches
+        .iter()
+        .find(|record| record["switch"] == "expand_hop")
+        .expect("the traversal asks at the top of hop 2");
+    assert_eq!(
+        (
+            number(hop, "hop"),
+            number(hop, "observed_frontier"),
+            number(hop, "prev_frontier"),
+            number(hop, "remaining_hops"),
+            &hop["switched"],
+        ),
+        (2, 12, 1, 2, &serde_json::json!(true)),
+        "{hop}"
+    );
+    assert_eq!(
+        hop["margin"],
+        serde_json::json!({"remaining_cost": 22.4, "csr_cost": 21.0, "capped": false}),
+        "twelve rows, then the twenty the next frontier saturates at, times 0.7, over a build of 14 edges"
+    );
+}
+
+/// The profile surface: one row per report row in the explain row schema,
+/// then one per search decision, per run-time choice (the report's record
+/// with the planner's margin) and per cost decision made again from it.
 #[tokio::test]
 async fn profile_rows_carry_the_report_in_the_explain_row_schema() {
     let dir = tempfile::tempdir().unwrap();
@@ -415,8 +522,58 @@ async fn profile_rows_carry_the_report_in_the_explain_row_schema() {
         .filter(|decision| decision.rows_of().is_some())
         .count();
     assert!(made_again > 0, "the traversal's mode is a decision");
-    assert_eq!(batch.num_rows(), rows.len() + made_again);
-    for index in rows.len()..batch.num_rows() {
+    let switches = report["switches"]
+        .as_array()
+        .expect("the costed traversal asks its rule again at its start");
+    assert_eq!(batch.num_rows(), rows.len() + switches.len() + made_again);
+    let (expand, inputs) = run
+        .plan
+        .plan
+        .live()
+        .find_map(|(id, node)| match node {
+            PhysicalNode::Expand { policy, .. } => Some((id, policy.cost()?)),
+            _ => None,
+        })
+        .expect("a costed traversal");
+    for (offset, record) in switches.iter().enumerate() {
+        let index = rows.len() + offset;
+        assert_eq!(
+            (tree.value(index), node.value(index)),
+            ("profile", "switch")
+        );
+        let mut detail: Value = serde_json::from_str(detail.value(index)).unwrap();
+        let margin = detail.as_object_mut().unwrap().remove("margin");
+        assert_eq!(&detail, record, "row {index} is the report's record");
+        assert_eq!(
+            (&record["id"], &record["rung"], &record["switch"]),
+            (
+                &serde_json::json!(expand),
+                &serde_json::json!(0),
+                &serde_json::json!("expand_start")
+            ),
+            "the one choice of this run is the traversal's start: {record}"
+        );
+        assert_eq!(
+            (&record["planned"], &record["started"]),
+            (
+                &serde_json::json!("indexed_scan"),
+                &serde_json::json!("indexed_scan")
+            ),
+            "{record}"
+        );
+        let asked = inputs.at_start(
+            record["observed_frontier"].as_u64().unwrap(),
+            record["csr_ready"].as_bool().unwrap(),
+        );
+        assert_eq!(
+            margin,
+            Some(serde_json::json!(omnigraph_planner::expand_mode_margin(
+                &asked
+            ))),
+            "the margin is the planner's, asked again with the record's numbers"
+        );
+    }
+    for index in rows.len() + switches.len()..batch.num_rows() {
         assert_eq!(
             (tree.value(index), node.value(index)),
             ("profile", "decision")
