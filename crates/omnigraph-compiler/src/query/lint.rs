@@ -318,10 +318,10 @@ fn lint_null_order(core: &CoreDecl) -> Option<QueryLintFinding> {
         CoreDecl::Write(write) => write.groups.iter().any(|group| implicit(&group.input)),
     };
     found.then(|| QueryLintFinding {
-        severity: QueryLintSeverity::Info,
+        severity: QueryLintSeverity::Warning,
         code: L221_CODE.into(),
         message: format!(
-            "`{}` orders a nullable key without explicit null placement. GQ 3 puts nulls last ascending and first descending. To keep GQ 2 order, use `nulls first` ascending or `nulls last` descending.",
+            "`{}` orders a nullable key without explicit null placement. GQ 3 puts nulls last ascending and first descending. A `limit` can now select different rows. To keep GQ 2 order, use `nulls first` ascending or `nulls last` descending.",
             core.name()
         ),
         query_names: vec![core.name().to_string()],

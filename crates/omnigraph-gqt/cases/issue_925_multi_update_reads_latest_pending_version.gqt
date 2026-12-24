@@ -2,6 +2,7 @@
 # red_on: d20eba74; 3 updates on a keyed/@unique row fail with false @unique violation, stale pending versions cause a silent lost update on `where age > 30`, and unkeyed multi-updates double affected counts.
 # notes: Read-your-writes within one mutation must see only the latest pending version of each row.
 # notes: Covers 3+ updates on @key/@unique, insert + 2 upserts, silent lost-update predicate check,
+# notes: Alice must exist for the eviction test. The product selects her alongside each sibling.
 # notes: partial-batch eviction across two rows, unkeyed multi-update affected counts, and real @unique refusal.
 # notes: Repeated updates are statements over one group's selection, each applying to the staged version while expressions read the selected row. A later group re-selecting a type an earlier group changed is refused (`T91`), so the lost-update form publishes nothing.
 # notes: Assigning age 20 leaves Alice unchanged. The next statement needs her stored row and both staged siblings. Its expression sees all three original ages.
@@ -154,4 +155,25 @@ query original_ages_and_latest_rows() {
 --- expect shape
 p.handle: String
 p.age: I64?
+p.flag: Bool?
+
+--- mutate
+query independent_updates_without_a_product() {
+    match { $p: Person, $p.email in ["missing", "b@x"] }
+    update $p set { score: if($p.email = "missing", 11.0, 12.0), flag: false }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+query selected_sibling() {
+    match { $p: Person, $p.email = "b@x" }
+    return { $p.score, $p.flag }
+}
+
+--- expect unordered
+{"p.score":12.0,"p.flag":false}
+
+--- expect shape
+p.score: F64?
 p.flag: Bool?

@@ -3148,7 +3148,7 @@ query people_2() { match { $p: Person } return { $p.handle } }"#,
 }"#,
         message: "",
         fix: Some(
-            "use a second write to read the new values. Share one `match` only if every statement can use the original selected rows",
+            "Use one `match` only when every statement should run for the same original rows. To read new values, use a second write. It commits separately, so its failure cannot roll back the first write.",
         ),
         intended: None,
     },

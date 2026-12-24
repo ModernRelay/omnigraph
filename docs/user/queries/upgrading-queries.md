@@ -9,11 +9,9 @@ when one set of edits suffices ([Diagnostics](diagnostics.md)). Use
 omnigraph lint --query queries.gq --schema schema.pg --json
 ```
 
-Lint leaves the file unchanged. Edit the source and lint again. Even if it
-compiles, compare results at a fixed snapshot, including inner limits.
-For `L221`, keep GQ 2 placement with `nulls first` ascending or `nulls last`
-descending. Give a bare `limit` an explicit order if the choice of rows
-matters. Compare writes on disposable copies, especially keyed `insert`.
+Lint leaves the file unchanged. Edit and lint again. Compare ordered IDs on a fixed snapshot,
+including inner limits. For `L221`, preserve GQ 2 order with `nulls first` ascending or
+`nulls last` descending. Order a bare `limit` if membership matters. Test writes on disposable copies.
 
 Review literal changes against the intended range. For example, comparing
 an `I64` property with `9223372036854775808` gives `T3`. Its suggested edit
@@ -92,10 +90,10 @@ the fix.
 | `fuzzy($x.t, $q)`, `fuzzy($x.t, $q, n)` | `match_terms($x.t, terms($q, mode: any, max_edits: 2))`, or `max_edits: n` for the third argument (none for `0`); every removed lexical call's fix is a machine edit | `T6` |
 | `delete T where φ` | `match { $x: T, φ′ }  delete $x`: each bare property is written `$x.p`, and an edge's `from` and `to` are `$x.@src` and `$x.@dst` | `Q008` |
 | `update T set { … } where φ` | `match { $x: T, φ′ }  update $x set { … }`, a bare property in an assignment written `$x.p` | `Q008` |
-| a body of several statements | one group per `update … where` and `delete … where`, in order, each opening with its `match`; a statement that selects nothing of its own (an `insert`) stays in the group it was written in, ahead of the groups the fix opens, so it runs once rather than once per selected row. A later group that selects a type an earlier statement changes is refused (`T91`, below), and so is the fix's own move where the moved statement changes the type the group selects: `update Doc … where …` then `insert Doc { … }` writes the `insert` first, and the `update`'s group then selects `Doc`, which it changed. Write the two statements as two writes | `Q008` |
-| `insert T { … }` over a type with `@key` | `replace T { … }`, which means what that `insert` meant; narrow it to `insert` where only creation is meant, or `upsert` where only the named properties should change | none: it compiles, and on an existing key, or on a key an earlier statement of the same write inserted (where the older release kept the last row), fails at run time with `key_conflict`, naming `upsert` and `replace`, changing no data |
+| a body of several statements | one group per `update … where` and `delete … where`, in order, each opening with its `match`; a statement that selects nothing of its own (an `insert`) stays in the group it was written in, ahead of the groups the fix opens, so it runs once rather than once per selected row. A later group that selects a type an earlier statement changes is refused (`T91`, below), and so is the fix's own move where the moved statement changes the type the group selects: `update Doc … where …` then `insert Doc { … }` writes the `insert` first, and the `update`'s group then selects `Doc`, which it changed. Review the selection and atomicity rules below | `Q008` |
+| `insert T { … }` over a type with `@key` | Keep `insert` for creation. If the old binary replaced rows on conflict, use `replace` for a complete row or `upsert` for a patch. Some GQ 2 builds already reject conflicts. | none: it compiles, and on an existing key, or on a key an earlier statement of the same write inserted (where the older release kept the last row), fails at run time with `key_conflict`, naming `upsert` and `replace`, changing no data |
 | `from:` and `to:` in an edge insert | `@src:` and `@dst:` | `T11` |
-| an `order` key with no `nulls` over a value that can be null, where the read depends on the older placement | the key with that placement written: `nulls first` ascending, `nulls last` descending | none: it compiles, and returns its null rows at the other end |
+| an `order` key with no `nulls` over a value that can be null, where the read depends on the older placement | the key with that placement written: `nulls first` ascending, `nulls last` descending | `L221` warning |
 | `omnigraph load --mode append`, `load csv … mode append` | `insert` | the CLI's and HTTP's mode refusal, `Q004` |
 | `--mode merge`, `mode merge` | `replace` | the same |
 | a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` | `Q012` |
@@ -251,12 +249,13 @@ refuses a `sum`, `avg`, `min`, `max` or `collect` block without its argument.
 - Every group of a write selects on the snapshot the write started from, where
   the older release ran its statements in order. A write whose `update … where`
   or `delete … where` reads a type an earlier statement of the same write
-  changes is refused (`T91`), with no edit: no single write means the same.
-  The `Q008` fix can lead there itself: it writes a statement that selects
-  nothing ahead of the group it opens, so `update Doc … where …` followed by
-  `insert Doc { … }` becomes an `insert Doc` and then a group selecting `Doc`.
-  Split it into two writes, the `update` first, or write the final row in one
-  keyed statement.
+  changes is refused (`T91`). The compiler cannot infer which selection you intended.
+  A `Q008` edit can cause this by moving an insert ahead of a match on the same type.
+  Prefer a single statement when it preserves key and conflict rules. Check affected counts.
+  Share a `match` only for the same rows. Combining independent selections can skip both
+  operations when one side is empty or multiply them when several rows match.
+  A second write can read the first result but exposes it to other readers.
+  If the second write fails, the first stays committed.
 - A `where`, in any scope, is refused (`Q025`); its fix moves the expression
   into the `match` list as the last element. An
   `optional` of tests alone, `optional { $p.age > 3 }`, binds nothing and keeps

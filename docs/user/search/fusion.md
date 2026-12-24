@@ -8,13 +8,22 @@ score with `as`:
 query hybrid($vector: Vector(4), $text: String) {
   match {
     let $all = { match { $d: Document } return { $d } },
-    from rrf(nearest($all, $d.embedding, $vector, k: 10), bm25($all, $d.body, $text)) as $score,
+    from rrf(nearest($all, $d.embedding, $vector, k: 50), bm25($all, $d.body, $text)) as $score,
   }
   return { $d.slug, $d.title }
   order { $score desc }
   limit 10
 }
 ```
+
+Here `k: 50` gives the vector arm 50 candidates for ten final results.
+Choose the window on representative queries. Put eligibility tests inside
+`$all` so ineligible rows cannot consume those slots.
+
+For a known identifier, use equality on its field. For a reference number
+embedded in text, try `bm25` alone first. Fusion can move an exact text hit
+down when only one arm finds it. For a topic with several possible phrasings,
+compare fusion with each arm alone on questions with known relevant results.
 
 ## Arms
 

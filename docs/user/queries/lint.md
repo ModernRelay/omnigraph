@@ -27,7 +27,7 @@ and `suggestion`, the same fix as byte-range edits of the source.
 |---|---|---|
 | `L219` | warning | a read named like a registry row added after Omnigraph 0.19.0: in its file every call of the name reads the read, and the row is unreachable there; rename the read to call the row |
 | `L220` | warning | two single-hop triples over one edge type that meet at one node with no `!=` between their other ends or their edges, so both may match one edge (`$a knows $b, $a knows $c` binds `$b` and `$c` to one node too); write `$b != $c` if two edges are meant |
-| `L221` | info | a nullable order key uses the default null placement, which changed in GQ 3. To preserve GQ 2 order use `nulls first` ascending or `nulls last` descending |
+| `L221` | warning | a nullable order key uses the default null placement, which changed in GQ 3. To preserve GQ 2 order use `nulls first` ascending or `nulls last` descending |
 
 These findings leave the choice to the author and offer no automated edit.
 

@@ -175,13 +175,22 @@ again after the `from` (`$t: Tag, $d tagged $t`), correlated on the target:
 query hybrid($vq: Vector(1536), $tq: String) {
     match {
         let $all = { match { $d: Doc } return { $d } },
-        from rrf(nearest($all, $d.embedding, $vq, k: 10), bm25($all, $d.title, $tq)) as $score,
+        from rrf(nearest($all, $d.embedding, $vq, k: 50), bm25($all, $d.title, $tq)) as $score,
     }
     return { $d.slug, $d.title }
     order { $score desc }
     limit 10
 }
 ```
+
+Here `k: 50` gives the vector arm 50 candidates for ten final results.
+Choose the window on representative queries. Put eligibility tests inside
+`$all` so ineligible rows cannot consume those slots.
+
+For a known identifier, use equality on its field. For a reference number
+embedded in text, try `bm25` alone first. Fusion can move an exact text hit
+down when only one arm finds it. For a topic with several possible phrasings,
+compare fusion with each arm alone on questions with known relevant results.
 
 ### Projecting scores
 

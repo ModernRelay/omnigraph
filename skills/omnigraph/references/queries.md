@@ -41,8 +41,8 @@ omnigraph lint --query queries/signals.gq --target ./graph.omni --json
 With `--json`, lint returns:
 - `"status": "ok"` — all queries passed
 - `"errors": N` — count of type errors (exit 1 when nonzero)
-- `"warnings": N` — count of per-query warnings in `results[].warnings` (such as a mutation that declares no params) plus `L201` findings in `findings` (a nullable property that no update query sets)
-- `"infos": N` — count of info findings, including `L221` for implicit null placement on a nullable order key. This has no fix. For GQ 2 placement use `nulls first` ascending or `nulls last` descending. Check limited results even when the query compiles.
+- `"warnings": N` — count of per-query warnings in `results[].warnings` (such as a mutation that declares no params) plus warning findings, including `L201` (a nullable property that no update query sets) and `L221` (implicit null placement on a nullable order key). For GQ 2 placement use `nulls first` ascending or `nulls last` descending. Compare ordered IDs under each limit.
+- `"infos": N` — count of informational findings.
 - Canonical forms carry a `fix`: `L203` (`count { } > 0` → `exists`), `L206` (nested `union` → flat), `L207` (`<e>` ends and alternation members in name order), `L208` (drop `asc`), `L209` (drop an alias equal to its column), `L210` (options in registry order, defaults dropped), `L211` (`bm25` over `terms(q, mode: any)` → the String), `L212` (`case … end` → nested `if`), `L217` (`$x is null desc, $x` → `$x nulls first`), `L218` (`knows{1,1}` → `knows`); warnings `L219` (a read shadows a registry row added later) and `L220` (two triples over one edge type that may match one edge: add `$b != $c`); `L204`/`L205` (`count { } >= 1` / `= 0`: same rows as `exists` / `not exists`, your choice). Write the canonical form
 
 Lint reads one file and leaves it unchanged. In `--json`, check both
@@ -584,8 +584,10 @@ and its statements follow and run once per row: `update $x set { … }`,
 `delete $x`. An `insert`, `upsert` or `replace T { … }` with no `match` runs once; a later group opens
 with its own `match`. Every group selects on the graph the write started from,
 never on an earlier group's effects, so a group whose selection reads a type an
-earlier group changes is refused (`T91`). Use a second write to read the new
-values. Statements sharing one `match` all read the original selected row in
+earlier group changes is refused (`T91`). Share a `match` only when every statement
+needs the same rows. An empty match skips even a constant insert. Reading
+new values in a second write creates a separate commit. If it fails, the
+first change remains visible. Statements sharing one `match` all read the original selected row in
 expressions. Two updates assigning `n: $x.n + 1` increment it once. Use
 `n: $x.n + 2` for two increments. Key and endpoint lookups see staged writes,
 and updates keep staged changes to properties they leave alone. A test always names
