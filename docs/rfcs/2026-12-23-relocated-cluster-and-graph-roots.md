@@ -486,13 +486,14 @@ Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 ## Rollout
 
 1. **Accept this RFC.** Done on 2026-12-24, together with its README entry.
-2. **Update and merge the implementation**, draft
-   [#1235](https://github.com/ModernRelay/omnigraph/pull/1235). Its
-   `branch_base` module works unchanged on Lance 15; the callers need porting,
-   and the rules above for tables and `cleanup` are new. The same pull request
-   changes the Copies statement in `docs/dev/contract.md`, adds the row to
-   `docs/dev/lance-fences.md`, corrects `docs/dev/control-plane.md`, and adds
-   the move steps to the storage, cluster, deployment and maintenance guides.
+2. **Merge the implementation**,
+   [#1794](https://github.com/ModernRelay/omnigraph/pull/1794). It replaces the
+   draft [#1235](https://github.com/ModernRelay/omnigraph/pull/1235) and keeps its
+   rule and store-cache limit. The same pull request changes the Copies statement in
+   `docs/dev/contract.md`, adds the row to `docs/dev/lance-fences.md`, corrects
+   `docs/dev/control-plane.md`, and adds
+   [the move steps](../user/operations/move-a-root.md) as one operator guide, linked
+   from the storage, cluster, deployment and maintenance guides.
 3. **Release it in 0.19.**
 4. **Replace this RFC with its ADR** when the work is finished. No accepted
    decision has to change: ADR 0006 already calls moving a cluster a migration
