@@ -43,8 +43,10 @@ not. The constant between the sides is the record's own (`hash_join_ratio`,
 | `late_materialization` | `rows` against `threshold` (`limit` times `hydrate_row_ratio`); `early` when the rows are known and within it |
 | `anti_join_strategy` | none beside the record's own `correlated_rows` and `key_set_rows`, the two sides |
 
-A choice no cost rule made has no record: a traversal mode the harness
-pinned, one a work budget admitted, one chosen without edge statistics; an
+A choice no cost rule made has no record: a decision a test harness pinned
+(the plan's `assumptions` list it under `settings`: one decision as
+`pin.<pass>.<bindings>`, the mode of every traversal as `traversal`), a
+traversal mode a work budget admitted, one chosen without edge statistics; an
 access path whose input or table has no row estimate (the scan keeps
 `id_lookup`); a block with no `key_set` form, or with no estimate for one of
 its trees. The records cover a query's four cost rules. The cost rules of a
@@ -67,7 +69,7 @@ the number is redone from the document alone:
 |---|---|---|
 | `scan` | `table_rows`, the manifest count; `key_bound` and `unique_bound`, the bound a whole-key or unique equality or list membership gives (`null` without one; the server's plan source reports no unique properties yet, so `unique_bound` is `null` and a `@unique` equality is priced as a factor); `factors`, one per other bounded property: `property`, `values`, `distinct` (the source's distinct count, or 100 when `defaulted`); `unbounded_filters`, the pushed conjuncts none of them reads (a range, a comparison of two columns) | `exact` with no bound, no factor and no unbounded filter; `at_most` under a bound or an unbounded filter, which only removes rows; `estimate` under factors |
 | `dependent_fraction` | `input_rows`, `bound`, `table_rows`: a traversal's destination keeps its input scaled by its own bound over the table | `estimate` |
-| `fanout` | `input_rows`, `edge_count`, `src_node_count`, `dst_node_count`, `fanout` (edges per source, at least one), `hops`, `ceiling` | `estimate` |
+| `fanout` | `input_rows`, `edge_count`, `src_node_count`, `dst_node_count`, `fanout`, `hops`, `ceiling`: each hop multiplies its rows by `fanout`, the edges per source (at least one; an undirected hop counts every edge at both of its ends, and the hop's direction is read from the node's `edges`, not from these inputs), and stops at `ceiling`, the larger of `dst_node_count` and the edges counted the same way times the input's rows per source (`input_rows` over `src_node_count`, rounded up), never above `input_rows` times `dst_node_count`. An edge type that stores both directions of a pair is counted twice on an undirected hop, which returns each neighbour once. A document before `explain_version` 9 counts an undirected hop's edges once in both keys, and its `ceiling` has no rows-per-source factor | `estimate` |
 | `pass_through` | `input_rows`, `input_kind`: a filter, projection, sort, diff, scoring, target cut, let, anti join, aggregate or validation keeps its input's estimate; `narrows` is true for the ones that only remove rows (filter, diff, scoring, target cut, anti join, aggregate) | the input's; `at_most` when a narrowing node has an `exact` input |
 | `limit_cap`, `nearest_k` | `input_rows`, `input_kind`, `cap` or `k` | `at_most` when the cap is below the input's rows, else the input's (a cap equal to an exact input leaves the rows exact) |
 | `input_sum` | `inputs` lists each arm’s row count and kind. A union adds the counts. Fusion can collapse duplicate targets (`deduplicate`). | `estimate` if any arm is estimated, otherwise `at_most` for fusion or a bounded arm, otherwise `exact` |

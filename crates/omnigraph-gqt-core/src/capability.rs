@@ -30,11 +30,11 @@ pub enum Capability {
     Plan,
     /// Applying a schema in place (`--- apply schema`).
     SchemaApply,
-    /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
+    /// Index preparation requested by a query, traversal header or expand pin.
     Indices,
     CsvFixtures,
-    /// The engine knobs a header pins: `# traversal:`, `# csv_slice_bytes:`,
-    /// `# overwrite_chunk_rows:`, `# writer:`.
+    /// The engine knobs the header pins (`# traversal:`, `# csv_slice_bytes:`,
+    /// `# overwrite_chunk_rows:`, `# writer:`) and the `--- pin` section set.
     EngineKnobs,
     /// Files on the runner's own disk: a `load csv` source without a URI.
     LocalFiles,
@@ -192,8 +192,9 @@ pub const NEED_TABLE: &[(&str, Capability)] = &[
     ("--- expect plan", Capability::Plan),
     ("--- apply schema", Capability::SchemaApply),
     ("--- expect requests", Capability::RequestLedger),
-    ("search, fuzzy, nearest, rrf", Capability::Indices),
+    ("index preparation", Capability::Indices),
     ("--- csv", Capability::CsvFixtures),
+    ("--- pin", Capability::EngineKnobs),
     (
         "the # traversal:, # csv_slice_bytes:, # overwrite_chunk_rows: and # writer: pins",
         Capability::EngineKnobs,
@@ -247,10 +248,7 @@ impl Case {
             needs.push(Need::case("the `# writer:` pin", Capability::EngineKnobs));
         }
         if self.needs_indices {
-            needs.push(Need::case(
-                "queries that need indices (search, fuzzy, nearest, rrf)",
-                Capability::Indices,
-            ));
+            needs.push(Need::case("index preparation", Capability::Indices));
         }
         needs
     }
@@ -261,6 +259,9 @@ impl Case {
         let mut needs = Vec::new();
         if self.seams.contains_key(&ordinal) {
             needs.push(Need::step(ordinal, "seam directives", Capability::Seams));
+        }
+        if self.pins.contains_key(&ordinal) {
+            needs.push(Need::step(ordinal, "pin", Capability::EngineKnobs));
         }
         match step {
             Step::Restart { .. } => needs.push(Need::step(ordinal, "restart", Capability::Reopen)),

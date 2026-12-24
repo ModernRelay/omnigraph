@@ -159,8 +159,8 @@ explained: the query fails as it would fail to run. The
 last `plan` row is `assumptions`, what the planner read to build the plan,
 as one JSON object: `params`, the names of the parameters it read (never a
 value); `settings`, each setting it read with its spelling (`ann_nprobes`;
-`traversal` is the internal traversal pin, which has no public setting and
-reads `auto`); `env`, each environment variable it read with the value it
+`traversal` and `pin.<pass>.<bindings>` are test pins no public setting sets,
+so `traversal` reads `auto`); `env`, each environment variable it read with the value it
 resolved (`OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER`,
 `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS`, when the query traverses); `gate_policy`,
 the `rrf_plan` mode and the prefilter gate's admission thresholds;
@@ -259,12 +259,13 @@ declared policy: `node` `gate` (a pre-pass gate's `plan`, `prefilter`,
 `maximum_nprobes`, `flat` and `rows`), each with the node's `id` and the
 overfetch `rung`. Explain itself runs nothing and carries no `profile` row; the
 profile comes from the same run as the rows (`Session::query_inspected`, `Executed::profile`).
-The row schema is `explain_version` 9. It replaces `RankFuse` with `Fuse`, removes `TextSearch`,
+The row schema is `explain_version` 10. It replaces `RankFuse` with `Fuse`, removes `TextSearch`,
 and adds `TargetCut`, `Score`, `Let`, `Union`, `OptionalJoin` and `Correlate`.
 Each entry in `pipelines` has an `id` and `depends_on`. Its `source`, `operators` and `sink`
 refer to `physical_plan` nodes by `id`. The pipelines describe what the engine executes.
-Saved plans use a `bound_plan_version: 20` envelope. Its `body` holds `plan` and `values`,
-including the plan’s row estimates. Regenerate unversioned plans and plans from any other version.
+Version 9 updated [expand estimates](cost-decisions.md#row-estimates) for repeated sources and undirected edges.
+Saved plans use `bound_plan_version: 21`. The `body` contains the `plan` with row estimates and its bound `values`.
+Replay envelopes use `replay_version: 2`. Rerun the query to replace older or unversioned artifacts.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 

@@ -207,6 +207,214 @@ fn a_forced_traversal_overrides_the_cost_model() {
     );
 }
 
+/// The pass of every decision record of `op` planned over `source`.
+fn recorded_passes(op: &Operation, source: &MemorySource) -> Vec<&'static str> {
+    use omnigraph_planner::CostDecision;
+
+    let mut plan = resolve(op, source).expect("resolve");
+    omnigraph_planner::optimizer::optimize(&mut plan, source, &bounds())
+        .expect("optimize")
+        .decisions
+        .iter()
+        .map(|decision| match decision {
+            CostDecision::AccessPath { .. } => "access_path",
+            CostDecision::ExpandMode { .. } => "expand_mode",
+            CostDecision::AntiJoinStrategy { .. } => "anti_join_strategy",
+            CostDecision::LateMaterialization { .. } => "late_materialization",
+        })
+        .collect()
+}
+
+/// The `pin.` entries of the settings `op`'s plan over `source` assumes.
+fn listed_pins(op: &Operation, source: &MemorySource) -> Vec<(String, String)> {
+    let Operation::Query(query) = op else {
+        panic!("`ir` builds a query");
+    };
+    futures::executor::block_on(omnigraph_planner::plan_query(query, source, &bounds()))
+        .unwrap()
+        .assumptions()
+        .settings
+        .clone()
+        .into_iter()
+        .filter(|(key, _)| key.starts_with("pin."))
+        .collect()
+}
+
+/// A pinned decision replaces its rule: no record is pushed, the plan lists the pin,
+/// and `expand_mode` and `access_path` do not fire. A pin that names no decision site
+/// of the plan, or no choice of its pass, is listed nowhere.
+#[test]
+fn a_pinned_decision_replaces_its_rule_and_the_plan_lists_it() {
+    let op = ir(
+        vec![scan("a"), expand("a", "b")],
+        vec![prop("b", "slug")],
+        vec![],
+    );
+    let source = || {
+        pooled(source_with_rows(Some(20_000))).with_expand_statistics(
+            "knows",
+            Direction::Out,
+            knows_statistics(20_000),
+        )
+    };
+    let (unpinned, fired) = physical(&op, &source());
+    let mode = expand_modes(&unpinned)[0].0;
+    let path = access_paths(&unpinned).0[0];
+    assert!(
+        fired.contains(&"expand_mode") && fired.contains(&"access_path"),
+        "{fired:?}"
+    );
+    let recorded = recorded_passes(&op, &source());
+    assert!(
+        recorded.contains(&"expand_mode") && recorded.contains(&"access_path"),
+        "{recorded:?}"
+    );
+    assert!(listed_pins(&op, &source()).is_empty());
+
+    let other_mode = match mode {
+        ExpandMode::Csr => ExpandMode::IndexedScan,
+        ExpandMode::IndexedScan => ExpandMode::Csr,
+    };
+    let other_path = match path {
+        AccessPath::HashJoin => AccessPath::IdLookup,
+        AccessPath::IdLookup => AccessPath::HashJoin,
+    };
+    let pinned = source()
+        .with_pin(
+            omnigraph_planner::PassId::ExpandMode,
+            &["a", "b"],
+            other_mode.word(),
+        )
+        .with_pin(
+            omnigraph_planner::PassId::AccessPath,
+            &["b"],
+            other_path.word(),
+        )
+        .with_pin(
+            omnigraph_planner::PassId::AccessPath,
+            &["nobody"],
+            "hash_join",
+        )
+        .with_pin(omnigraph_planner::PassId::AccessPath, &["a"], "sideways");
+    let (plan, fired) = physical(&op, &pinned);
+    assert_eq!(expand_modes(&plan)[0].0, other_mode);
+    assert_eq!(access_paths(&plan).0, vec![other_path]);
+    assert!(
+        !fired.contains(&"expand_mode") && !fired.contains(&"access_path"),
+        "{fired:?}"
+    );
+    let recorded = recorded_passes(&op, &pinned);
+    assert!(
+        !recorded.contains(&"expand_mode") && !recorded.contains(&"access_path"),
+        "{recorded:?}"
+    );
+    assert_eq!(
+        listed_pins(&op, &pinned),
+        vec![
+            (
+                "pin.access_path.b".to_string(),
+                other_path.word().to_string()
+            ),
+            (
+                "pin.expand_mode.a.b".to_string(),
+                other_mode.word().to_string()
+            ),
+        ]
+    );
+}
+
+/// A pinned `late_materialization` pushes no record and is listed in the plan;
+/// the pass lists itself as fired when its rewrite ran, so under `late` alone.
+/// No GQT claim reads the assumptions.
+#[test]
+fn a_pinned_late_materialization_fires_only_when_its_rewrite_runs() {
+    use omnigraph_planner::{Materialization, PassId};
+
+    let op = ir(vec![scan("c")], vec![prop("c", "body")], vec![]);
+    let hydrated = Some(vec![("c".to_string(), vec![(0, "body".to_string())])]);
+    for (rows, choice) in [(40, Materialization::Late), (1_000, Materialization::Early)] {
+        let late = choice == Materialization::Late;
+        let source = || source_with_rows(Some(rows));
+        let (unpinned, _) = physical(&op, &source());
+        assert_eq!(root_hydration(&unpinned).is_some(), !late, "{choice:?}");
+        assert_eq!(
+            recorded_passes(&op, &source()),
+            ["late_materialization"],
+            "{choice:?}"
+        );
+
+        let pinned = source().with_pin(PassId::LateMaterialization, &["c"], choice.word());
+        let (plan, fired) = physical(&op, &pinned);
+        assert_eq!(
+            root_hydration(&plan),
+            hydrated.clone().filter(|_| late),
+            "{choice:?}"
+        );
+        assert_eq!(
+            fired.contains(&"late_materialization"),
+            late,
+            "{choice:?}: {fired:?}"
+        );
+        let recorded = recorded_passes(&op, &pinned);
+        assert!(
+            !recorded.contains(&"late_materialization"),
+            "{choice:?}: {recorded:?}"
+        );
+        assert_eq!(
+            listed_pins(&op, &pinned),
+            vec![(
+                "pin.late_materialization.c".to_string(),
+                choice.word().to_string()
+            )]
+        );
+    }
+}
+
+/// A block with a key-set tree takes the pinned strategy against its rule's, with
+/// no record and without firing the pass; the plan lists the pin under the outer
+/// variable. No GQT claim reads the assumptions.
+#[test]
+fn a_pinned_anti_join_strategy_replaces_its_rule_both_ways() {
+    use omnigraph_planner::{AntiJoinStrategy, PassId};
+
+    for (in_fanout, outer_filters, ruled, choice) in [
+        (
+            10,
+            vec![],
+            AntiJoinStrategy::KeySet,
+            AntiJoinStrategy::Correlated,
+        ),
+        (
+            100,
+            vec![equals("a", "slug", "a1")],
+            AntiJoinStrategy::Correlated,
+            AntiJoinStrategy::KeySet,
+        ),
+    ] {
+        let op = negated_two_hops(outer_filters, vec![equals("k", "slug", "k1")], vec![]);
+        let (unpinned, fired) = physical(&op, &anti_join_source(in_fanout));
+        assert_eq!(anti_join_of(&unpinned).0, ruled);
+        assert!(fired.contains(&"anti_join_strategy"), "{fired:?}");
+        let recorded = recorded_passes(&op, &anti_join_source(in_fanout));
+        assert!(recorded.contains(&"anti_join_strategy"), "{recorded:?}");
+
+        let pinned =
+            anti_join_source(in_fanout).with_pin(PassId::AntiJoinStrategy, &["a"], choice.word());
+        let (plan, fired) = physical(&op, &pinned);
+        assert_eq!(anti_join_of(&plan).0, choice);
+        assert!(!fired.contains(&"anti_join_strategy"), "{fired:?}");
+        let recorded = recorded_passes(&op, &pinned);
+        assert!(!recorded.contains(&"anti_join_strategy"), "{recorded:?}");
+        assert_eq!(
+            listed_pins(&op, &pinned),
+            vec![(
+                "pin.anti_join_strategy.a".to_string(),
+                choice.word().to_string()
+            )]
+        );
+    }
+}
+
 #[test]
 fn a_second_expand_after_a_csr_expand_reuses_the_warm_csr() {
     let op = ir(
@@ -1151,7 +1359,7 @@ fn anti_join_of(plan: &PhysicalPlan) -> (omnigraph_planner::AntiJoinStrategy, Ve
 
 /// A block bounded by a key equality on its own binding runs from it when its
 /// chain is cheaper (one `$k`, ten `$m`, a hundred `$a` keys against 1,000 outer
-/// rows at 10,000 per hop): `$k`'s scan, both hops reversed, no scan of `$a`.
+/// rows growing tenfold a hop): `$k`'s scan, both hops reversed, no scan of `$a`.
 /// Nothing reads `$m` beyond its identity, so neither tree scans it.
 #[test]
 fn bounded_block_runs_from_its_key_set_when_its_rows_are_fewer() {
@@ -1167,7 +1375,7 @@ fn bounded_block_runs_from_its_key_set_when_its_rows_are_fewer() {
     assert!(
         optimized.statistics.iter().any(|statistic| {
             statistic.statistic == "anti_join_rows($a)"
-                && statistic.value == "correlated 21010 estimated, key_set 111 estimated"
+                && statistic.value == "correlated 111100 estimated, key_set 111 estimated"
         }),
         "{:?}",
         optimized.statistics
@@ -1296,7 +1504,7 @@ fn unbounded_or_outer_reading_blocks_stay_correlated() {
 }
 
 /// A non-key equality bounds its binding to one row in a hundred, so the
-/// block runs from `$k`'s ten rows: 1,110 rows against the 21,100 of the
+/// block runs from `$k`'s ten rows: 1,110 rows against the 112,000 of the
 /// correlated tree.
 #[test]
 fn a_non_key_equality_bounds_a_key_set_root() {
@@ -1312,7 +1520,7 @@ fn a_non_key_equality_bounds_a_key_set_root() {
     assert!(
         optimized.statistics.iter().any(|statistic| {
             statistic.statistic == "anti_join_rows($a)"
-                && statistic.value == "correlated 21100 estimated, key_set 1110 estimated"
+                && statistic.value == "correlated 112000 estimated, key_set 1110 estimated"
         }),
         "{:?}",
         optimized.statistics

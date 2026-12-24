@@ -614,7 +614,11 @@ when opened; empty input need not open it. Bound plans use a versioned envelope
 and require regeneration when the stored version is unsupported.
 The current envelope version is `BOUND_PLAN_VERSION` (`omnigraph-planner`
 `bound.rs`, which lists what each version added); a plan saved under any other
-version must be regenerated before replay.
+version must be regenerated before replay. The replay envelope around a plan
+carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
+when a field of the envelope changes meaning, a field of the plan it nests
+under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
+version asks for the query again.
 
 ### Expand path selection
 
@@ -626,9 +630,11 @@ Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
 to one for equality on an `@key` or unique property and to one part in
 `EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
 one part in the property's distinct count when the source holds one, then
-multiplied per hop by the edge type's average fanout and capped at the
-larger of its edge count and its destination count and at the input's rows
-times that destination count, a dependent scan
+multiplied per hop by the edge type's average fanout, an undirected hop
+counting each edge at both of its ends, and capped at the larger of its
+destination count and its edge count, the edges counted once for every row a
+source has in an input of more rows than the source type, and at the input's
+rows times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
 an upper bound; one `Estimator` per plan makes each number once and keeps it
 as an `EstimateRecord`, the rule, its inputs and the kind of the number,
@@ -664,6 +670,7 @@ contract](architecture.md#index-facts-in-read-planning) owns catalog normalizati
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` | `1024` | A larger estimated input frontier always selects CSR before the cost comparison. It is read once by `QuerySource::gather`, carried on every `Expand`'s cost inputs and recorded in the plan's `assumptions.env`; the run reads the plan's value. |
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS` | `6` | A larger effective maximum hop count always selects CSR before the cost comparison. Read and carried like the frontier ceiling. |
 | the expand path | cost model | No session setting names it: the cost model chooses, and only the harness forces one through `SessionSettings::with_traversal` (`Traversal::Indexed` for per-hop BTREE scans, `Traversal::Csr` for the in-memory path), as the GQT `# traversal:` header pin does; the pin is read at plan time (`PlanSource::traversal`) and the engine runs a forced mode without the runtime corrections. |
+| one cost decision | cost model | No session setting names it either: only the harness fixes one, through `SessionSettings::with_pins`, as a GQT `--- pin` section does. Each of the four recording passes asks `PlanSource::pinned_choice` before its rule; a pin it takes replaces the rule, leaves no decision record, and is listed in the plan's `assumptions.settings` as `pin.<pass>.<bindings>`. The planner never fails a query over a pin: one that names no decision site of the plan is not taken, and the harness reads that from the list. A pinned `Expand` runs as under the traversal pin; a pinned hash join keeps its declared fall to id lookups. |
 
 The hop cap is a plan-time cap (the hop count is fully known when the plan is
 built). A missing or nonnumeric value uses its default; a zero hop cap also
