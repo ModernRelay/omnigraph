@@ -221,10 +221,10 @@ crates/omnigraph-cli/src/managed/auth/renewal.rs#Index [cli.session_index]
 }
 
 crates/omnigraph-cli/src/managed/auth/renewal.rs#RefreshState [cli.session]
-#[serde(rename_all = "snake_case")] enum RefreshState {
-  Ready,
-  Pending,
-  LoginRequired,
+enum RefreshState {
+  #[serde(rename = "ready")] Verified,
+  #[serde(rename = "pending")] Unverified,
+  #[serde(rename = "login_required")] LoginRequired,
 }
 
 crates/omnigraph-cli/src/managed/auth/renewal.rs#Session [cli.session]
