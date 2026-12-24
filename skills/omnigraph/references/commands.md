@@ -487,7 +487,10 @@ A refused sign-in names its check: `provider_response_invalid` means the
 identity provider's tokens do not fit the API's published sign-in
 configuration, which signing in again does not fix; `credential_invalid` means
 a session saved on this machine fails a check, which `logout` then `login`
-replaces.
+replaces. A renewal that could not finish (`refresh_outcome_unknown`,
+`identity_verification_unavailable`) keeps the saved sign-in: run the next
+command rather than `login`; its `renewal` member names the stage, HTTP status
+and attempts. Only `login_required` needs a new sign-in.
 Managed target add uses `--profile NAME` or `defaults.profile`.
 Reconcile old journals with the originating CLI before [switching homes](migrations.md#operator-configuration-rewrite).
 

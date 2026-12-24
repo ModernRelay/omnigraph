@@ -6,20 +6,42 @@ use sha2::{Digest as _, Sha256};
 
 const MAX_CACHE: usize = 64 * 1024;
 const HUMAN_SESSION_LIFETIME: time::Duration = time::Duration::days(30);
-const REFRESH_BUDGET: Duration = Duration::from_secs(20);
-const REFRESH_ATTEMPT: Duration = Duration::from_secs(6);
-const VERIFY_BUDGET: Duration = Duration::from_secs(15);
-const VERIFY_ATTEMPT: Duration = Duration::from_secs(4);
+/// A saved access token closer than this to its expiry is renewed first.
+const RENEW_AHEAD: time::Duration = time::Duration::seconds(30);
+/// The network time one renewal or verification may take while it holds the
+/// origin lock: less than the 40 seconds another invocation waits for it.
+const RENEWAL_DEADLINE: Duration = Duration::from_secs(35);
+/// The part of [`RENEWAL_DEADLINE`] the provider exchange may use, leaving
+/// at least one verification attempt after it.
+const EXCHANGE_BUDGET: Duration = Duration::from_secs(20);
+const EXCHANGE_ATTEMPT: Duration = Duration::from_secs(6);
+/// The managed API answers a session read within its authority budget, and
+/// bounds each identity-provider call it makes inside that budget. These are
+/// the control plane's limits, not this client's.
+const API_AUTHORITY_BUDGET: Duration = Duration::from_secs(30);
+const API_PROVIDER_CALL: Duration = Duration::from_secs(10);
+/// Connection setup and delivery on top of the API's own time.
+const TRANSPORT_MARGIN: Duration = Duration::from_secs(2);
 const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from_secs(1)];
 /// The seconds a fresh device token must still have for its verification:
-/// [`VERIFY_BUDGET`] and the 30 seconds a saved token is renewed ahead of.
-const VERIFY_MARGIN: i64 = 45;
+/// [`RENEWAL_DEADLINE`] and the [`RENEW_AHEAD`] a saved token is renewed ahead of.
+const VERIFY_MARGIN: i64 = RENEWAL_DEADLINE.as_secs() as i64 + RENEW_AHEAD.whole_seconds();
 
-#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+/// What a saved session's tokens may be used for. The wire names are those
+/// of the saved format, which earlier releases also read.
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub(super) enum RefreshState {
-    Ready,
-    Pending,
+    /// The API verified the access token for the pinned identity, and the
+    /// refresh token is the newest the provider returned.
+    #[serde(rename = "ready")]
+    Verified,
+    /// The refresh token is the newest this machine holds, and the access
+    /// token is not authority until the API verifies it. Earlier releases
+    /// wrote this before an exchange whose outcome they might not learn.
+    #[serde(rename = "pending")]
+    Unverified,
+    /// The provider refused the refresh token: only a new login continues.
+    #[serde(rename = "login_required")]
     LoginRequired,
 }
 
@@ -47,10 +69,6 @@ pub(super) struct Session {
 }
 
 impl Session {
-    pub(super) fn access_token(&self) -> &str {
-        &self.access_token
-    }
-
     pub(super) async fn revoke(&self) -> bool {
         revoke(&self.origin, self.access_token.clone()).await
     }
@@ -578,6 +596,7 @@ pub(super) async fn verify(
     token: &str,
     expected_user: Option<&str>,
     source: Source,
+    deadline: Instant,
 ) -> Result<(Identity, String, Value)> {
     let decoded = claims(token, config, false, source)?;
     if expected_user.is_some_and(|id| id != decoded.sub) {
@@ -585,7 +604,7 @@ pub(super) async fn verify(
             source.refuse("the access token names another user than the provider's response")
         );
     }
-    let body = verify_session_response(&Api::new(origin.into(), Some(token.into()))?)
+    let body = verify_session_response(&Api::new(origin.into(), Some(token.into()))?, deadline)
         .await
         .map_err(|error| scrub(error, token))?;
     let data = &body["data"];
@@ -626,14 +645,33 @@ pub(super) async fn verify(
     Ok((identity, expires.into(), output))
 }
 
+/// The earlier of a verified access expiry and the sign-in deadline, which
+/// no renewal extends.
+fn bounded_expiry(expires_at: &str, refresh_expires_at: &str) -> Result<String> {
+    Ok(if timestamp(expires_at)? > timestamp(refresh_expires_at)? {
+        refresh_expires_at.into()
+    } else {
+        expires_at.into()
+    })
+}
+
+/// A verification's output, stating the session's own deadlines.
+fn receipt(mut output: Value, saved: &Session) -> Value {
+    output["data"]["expires_at"] = json!(saved.expires_at);
+    output["data"]["refresh_expires_at"] = json!(saved.refresh_expires_at);
+    output
+}
+
+/// Verifies a device sign-in's fresh tokens and builds the session to save.
+/// Nothing is saved before this succeeds: the storage key names the
+/// principal only the API's verification supplies.
 pub(super) async fn accept(
     origin: &str,
     config: provider::Config,
     tokens: workos::AuthenticateResponse,
-    previous: Option<&Session>,
 ) -> Result<(Session, Value)> {
-    // The provider's tokens are fresh here, from a device sign-in or a
-    // renewal: a defect in them is the provider's, not a saved session's.
+    // The provider's tokens are fresh here: a defect in them is the
+    // provider's, not a saved session's.
     let organization = tokens
         .organization_id
         .clone()
@@ -643,12 +681,13 @@ pub(super) async fn accept(
     validate_token(&refresh).map_err(|_| {
         provider_invalid("the provider's refresh token is empty, too long or not printable ASCII")
     })?;
-    let (identity, mut expires_at, mut output) = verify(
+    let (identity, expires_at, output) = verify(
         origin,
         &config,
         &access,
         Some(&tokens.user.id),
         Source::Provider,
+        Instant::now() + RENEWAL_DEADLINE,
     )
     .await
     .map_err(|error| scrub(scrub(error, &access), &refresh))?;
@@ -657,48 +696,75 @@ pub(super) async fn accept(
             "the provider's response names another organization than its access token",
         ));
     }
-    let refresh_expires_at = match previous {
-        Some(previous) => {
-            if previous.config != config
-                || previous.identity != identity
-                || previous.origin != origin
-            {
-                return Err(Failure::refused(
-                    "session_identity_mismatch",
-                    "renewal changed the selected identity or provider profile",
-                ));
-            }
-            previous.refresh_expires_at.clone()
-        }
-        None => (OffsetDateTime::now_utc() + HUMAN_SESSION_LIFETIME)
-            .format(&Rfc3339)
-            .map_err(|_| invalid("the sign-in deadline is not a representable time"))?,
-    };
-    if timestamp(&expires_at)? > timestamp(&refresh_expires_at)? {
-        expires_at = refresh_expires_at.clone();
-    }
-    output["data"]["expires_at"] = json!(expires_at);
-    output["data"]["refresh_expires_at"] = json!(refresh_expires_at);
-    scrub_value(&mut output, &refresh);
+    let refresh_expires_at = (OffsetDateTime::now_utc() + HUMAN_SESSION_LIFETIME)
+        .format(&Rfc3339)
+        .map_err(|_| invalid("the sign-in deadline is not a representable time"))?;
     let saved = Session {
         version: omnigraph_formats::cli::session::V2,
         origin: origin.into(),
         config,
         identity,
         access_token: access,
-        expires_at,
+        expires_at: bounded_expiry(&expires_at, &refresh_expires_at)?,
         refresh_token: refresh,
         refresh_expires_at,
-        state: RefreshState::Ready,
+        state: RefreshState::Verified,
     };
+    let mut output = receipt(output, &saved);
+    scrub_value(&mut output, &saved.refresh_token);
     Ok((saved, output))
 }
 
+/// A device sign-in's organization selection did not finish in time.
 pub(super) fn unknown() -> Failure {
     Failure::refused(
         "refresh_outcome_unknown",
         "renewal may have completed; run login --target NAME explicitly to recover",
     )
+}
+
+/// The provider never confirmed an exchange of the saved refresh token. The
+/// saved session is unchanged, so the next invocation asks again with the
+/// same token, which the provider either accepts or refuses as spent.
+fn unconfirmed() -> Failure {
+    Failure::refused(
+        "refresh_outcome_unknown",
+        "the identity provider did not confirm the renewal; the saved sign-in is kept and the next command retries it",
+    )
+}
+
+/// The step of a renewal a failure came from.
+#[derive(Clone, Copy)]
+enum Stage {
+    /// The refresh-token exchange with the identity provider.
+    Exchange,
+    /// The managed API's read of the session an access token names.
+    Verify,
+}
+
+/// Names the stage, the last HTTP status and the attempts behind a renewal
+/// failure. Every value is fixed vocabulary, a status code or a count; the
+/// provider's request ID is kept only when it is short printable ASCII.
+fn staged(
+    mut failure: Failure,
+    stage: Stage,
+    status: Option<u16>,
+    attempts: usize,
+    request_id: Option<&str>,
+) -> Failure {
+    let stage = match stage {
+        Stage::Exchange => "exchange",
+        Stage::Verify => "verify",
+    };
+    let request_id = request_id
+        .filter(|id| !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_graphic()));
+    failure.body["renewal"] = json!({
+        "stage": stage,
+        "status": status,
+        "attempts": attempts,
+        "provider_request_id": request_id,
+    });
+    failure
 }
 
 async fn retry_pause(
@@ -724,43 +790,71 @@ async fn retry_pause(
     true
 }
 
-// AuthKit's replay grace applies only to this exact token/organization pair in
-// this invocation. Keep the whole loop comfortably inside its 30-second window.
-async fn refresh_tokens(
+/// Exchanges the saved refresh token, retrying the same token after a
+/// transient failure. A retry is safe whenever it happens: the provider
+/// accepts a replay of a token it just rotated, or refuses it as spent
+/// (`invalid_grant`) while the session's newest token stays valid. No
+/// correctness here depends on how long the provider honours a replay.
+async fn exchange(
     provider: &provider::Provider,
     saved: &Session,
+    deadline: Instant,
 ) -> Result<workos::AuthenticateResponse> {
-    let deadline = Instant::now() + REFRESH_BUDGET;
-    for attempt in 0..3 {
-        if Instant::now() + REFRESH_ATTEMPT > deadline {
-            return Err(unknown());
+    let deadline = deadline.min(Instant::now() + EXCHANGE_BUDGET);
+    let (mut status, mut request_id) = (None, None);
+    let mut attempts = 0;
+    loop {
+        if Instant::now() + EXCHANGE_ATTEMPT > deadline {
+            break;
         }
+        attempts += 1;
         let outcome = tokio::time::timeout(
-            REFRESH_ATTEMPT,
+            EXCHANGE_ATTEMPT,
             provider.refresh(&saved.refresh_token, &saved.identity.account_id),
         )
         .await;
         let headers = match outcome {
             Ok(Ok(tokens)) => return Ok(tokens),
-            Ok(Err(error)) if provider::transient(&error) => error
-                .api()
-                .map(|error| {
-                    error
-                        .headers
-                        .get_all(reqwest::header::RETRY_AFTER)
-                        .iter()
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default(),
-            Ok(Err(error)) => return Err(provider::failure(&error)),
-            Err(_) => Vec::new(),
+            Ok(Err(error)) => {
+                status = error.status();
+                request_id = error.api().and_then(|api| api.request_id.clone());
+                if !provider::transient(&error) {
+                    return Err(staged(
+                        provider::failure(&error),
+                        Stage::Exchange,
+                        status,
+                        attempts,
+                        request_id.as_deref(),
+                    ));
+                }
+                error
+                    .api()
+                    .map(|error| {
+                        error
+                            .headers
+                            .get_all(reqwest::header::RETRY_AFTER)
+                            .iter()
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            }
+            Err(_) => {
+                (status, request_id) = (None, None);
+                Vec::new()
+            }
         };
-        if !retry_pause(attempt, &headers, deadline, REFRESH_ATTEMPT).await {
-            return Err(unknown());
+        if !retry_pause(attempts - 1, &headers, deadline, EXCHANGE_ATTEMPT).await {
+            break;
         }
     }
-    Err(unknown())
+    Err(staged(
+        unconfirmed(),
+        Stage::Exchange,
+        status,
+        attempts,
+        request_id.as_deref(),
+    ))
 }
 
 pub(in crate::managed) fn verification_unavailable() -> Failure {
@@ -771,23 +865,30 @@ pub(in crate::managed) fn verification_unavailable() -> Failure {
     )
 }
 
-// A successful rotation must never be repeated to recover a failed read. Reuse
-// the returned bearer for bounded verification; only accept() installs the pair.
-async fn verify_session_response(api: &Api) -> Result<Value> {
-    let deadline = Instant::now() + VERIFY_BUDGET;
-    for attempt in 0..3 {
-        if Instant::now() + VERIFY_ATTEMPT > deadline {
-            return Err(verification_unavailable());
+/// Reads the session an access token names, retrying a transient failure.
+/// An attempt waits as long as the API may take to answer, so it observes
+/// the API's verdict instead of abandoning it and making the API repeat its
+/// provider calls; one starts only while it can still outlast one provider
+/// call inside the API.
+async fn verify_session_response(api: &Api, deadline: Instant) -> Result<Value> {
+    let (mut status, mut attempts) = (None, 0);
+    let mut failure = verification_unavailable();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining < API_PROVIDER_CALL + TRANSPORT_MARGIN {
+            break;
         }
+        let attempt = remaining.min(API_AUTHORITY_BUDGET + TRANSPORT_MARGIN);
+        attempts += 1;
         let outcome = tokio::time::timeout(
-            VERIFY_ATTEMPT,
+            attempt,
             api.raw_bounded(
                 Method::GET,
                 "/v1/auth/session",
                 None,
                 None,
                 ResponseLimits {
-                    timeout: VERIFY_ATTEMPT,
+                    timeout: attempt,
                     max_body: MAX_BODY,
                     preserved: None,
                     observe_status: true,
@@ -795,9 +896,10 @@ async fn verify_session_response(api: &Api) -> Result<Value> {
             ),
         )
         .await;
-        let (failure, headers, transient) = match outcome {
+        let (next, headers, transient) = match outcome {
             Ok(Ok(response)) if response.status.is_success() => return Ok(response.body),
             Ok(Ok(response)) => {
+                status = Some(response.status.as_u16());
                 let transient = matches!(response.status.as_u16(), 408 | 429 | 500..=599);
                 (
                     Failure {
@@ -814,45 +916,185 @@ async fn verify_session_response(api: &Api) -> Result<Value> {
                 )
             }
             Ok(Err(error)) => {
+                status = error
+                    .response_status
+                    .filter(|status| !status.is_success())
+                    .map(|status| status.as_u16());
                 let transient = error.body["type"] == "identity_verification_unavailable"
                     && error
                         .response_status
                         .is_none_or(|status| status.is_success());
                 (error, Vec::new(), transient)
             }
-            Err(_) => (verification_unavailable(), Vec::new(), true),
+            Err(_) => {
+                status = None;
+                (verification_unavailable(), Vec::new(), true)
+            }
         };
-        if !transient || !retry_pause(attempt, &headers, deadline, VERIFY_ATTEMPT).await {
-            return Err(failure);
+        failure = next;
+        if !transient
+            || !retry_pause(
+                attempts - 1,
+                &headers,
+                deadline,
+                API_PROVIDER_CALL + TRANSPORT_MARGIN,
+            )
+            .await
+        {
+            break;
         }
     }
-    Err(verification_unavailable())
+    Err(staged(failure, Stage::Verify, status, attempts, None))
 }
 
-async fn refresh(
+/// Verifies a saved session's access token for its pinned identity, then
+/// saves it as verified. On failure the record is left as it was, so an
+/// unverified token stays unusable and is verified again next time.
+async fn confirm(store: &dyn Store, saved: &mut Session, deadline: Instant) -> Result<Value> {
+    let (identity, expires_at, output) = verify(
+        &saved.origin,
+        &saved.config,
+        &saved.access_token,
+        None,
+        Source::Saved,
+        deadline,
+    )
+    .await
+    .map_err(|error| scrub(error, &saved.refresh_token))?;
+    if identity != saved.identity {
+        return Err(Failure::refused(
+            "session_identity_mismatch",
+            "the API verified this sign-in for another identity than the profile's",
+        ));
+    }
+    saved.expires_at = bounded_expiry(&expires_at, &saved.refresh_expires_at)?;
+    saved.state = RefreshState::Verified;
+    persist(store, saved, "renew")?;
+    Ok(receipt(output, saved))
+}
+
+/// The provider's renewal of `saved`, checked locally against the pinned
+/// identity and not yet verified by the API. It keeps the sign-in deadline.
+fn rotation(saved: &Session, tokens: workos::AuthenticateResponse) -> Result<Session> {
+    let access = tokens.access_token.into_inner();
+    let refresh = tokens.refresh_token.into_inner();
+    validate_token(&refresh).map_err(|_| {
+        provider_invalid("the provider's refresh token is empty, too long or not printable ASCII")
+    })?;
+    let renewed = claims(&access, &saved.config, false, Source::Provider)?;
+    if tokens.user.id != renewed.sub || tokens.organization_id != renewed.org_id {
+        return Err(provider_invalid(
+            "the provider's response names another user or organization than its access token",
+        ));
+    }
+    if renewed.org_id.as_deref() != Some(saved.identity.account_id.as_str())
+        || renewed.sub != saved.identity.subject
+        || renewed.sid != saved.identity.session_id
+    {
+        return Err(Failure::refused(
+            "session_identity_mismatch",
+            "renewal changed the selected identity or provider profile",
+        ));
+    }
+    let expiry = token_expiry(&renewed)?
+        .format(&Rfc3339)
+        .map_err(|_| invalid("an access token's expiry is not a representable time"))?;
+    Ok(Session {
+        expires_at: bounded_expiry(&expiry, &saved.refresh_expires_at)?,
+        access_token: access,
+        refresh_token: refresh,
+        state: RefreshState::Unverified,
+        ..saved.clone()
+    })
+}
+
+/// Renews `saved` with its refresh token. The returned rotation is the
+/// newest custody, so it is saved before the API verifies it; until then
+/// its access token is not authority.
+async fn renew(
     store: &dyn Store,
     saved: &mut Session,
     provider: &provider::Provider,
-) -> Result<()> {
-    saved.state = RefreshState::Pending;
+) -> Result<Value> {
+    // The provider retires the token it rotates: first prove the keychain
+    // still takes this record, by writing it unchanged.
     persist(store, saved, "renew")?;
-    let outcome = tokio::time::timeout(Duration::from_secs(35), async {
-        let tokens = refresh_tokens(provider, saved).await?;
-        accept(&saved.origin, saved.config.clone(), tokens, Some(saved)).await
-    })
-    .await;
-    match outcome {
-        Ok(Ok((next, _))) => {
-            persist(store, &next, "renew")?;
-            *saved = next;
-            Ok(())
+    let deadline = Instant::now() + RENEWAL_DEADLINE;
+    let tokens = match exchange(provider, saved, deadline).await {
+        Ok(tokens) => tokens,
+        Err(error) => {
+            if error.body["type"] == "login_required" {
+                saved.state = RefreshState::LoginRequired;
+                persist(store, saved, "renew")?;
+            }
+            return Err(error);
         }
-        Ok(Err(error)) if error.body["type"] == "login_required" => {
-            saved.state = RefreshState::LoginRequired;
-            persist(store, saved, "renew")?;
-            Err(error)
+    };
+    let next = rotation(saved, tokens)?;
+    persist(store, &next, "renew")?;
+    *saved = next;
+    confirm(store, saved, deadline).await
+}
+
+/// Where a saved session stands once it is usable.
+enum Usable {
+    /// Verified by an earlier invocation and not about to expire.
+    Standing(Session),
+    /// Verified, after renewal if it was needed, during this call.
+    Confirmed(Session, Value),
+}
+
+/// Brings `saved` to a verified access token that is not about to expire,
+/// verifying a saved unverified one and renewing one about to expire.
+async fn usable(
+    store: &dyn Store,
+    mut saved: Session,
+    provider: &provider::Provider,
+) -> Result<Usable> {
+    let now = OffsetDateTime::now_utc();
+    if saved.state == RefreshState::LoginRequired || timestamp(&saved.refresh_expires_at)? <= now {
+        return Err(login_required());
+    }
+    let body = if timestamp(&saved.expires_at)? > now + RENEW_AHEAD {
+        if saved.state == RefreshState::Verified {
+            return Ok(Usable::Standing(saved));
         }
-        _ => Err(unknown()),
+        confirm(store, &mut saved, Instant::now() + RENEWAL_DEADLINE).await?
+    } else {
+        renew(store, &mut saved, provider).await?
+    };
+    Ok(Usable::Confirmed(saved, body))
+}
+
+/// The session with an access token the API verified for its identity during
+/// this call, renewing it first when needed; the one verification a
+/// selection or a login needs, never repeated after a renewal.
+pub(super) async fn verified(
+    store: &dyn Store,
+    saved: Session,
+    provider: &provider::Provider,
+) -> Result<(Session, Value)> {
+    match usable(store, saved, provider).await? {
+        Usable::Confirmed(saved, body) => Ok((saved, body)),
+        Usable::Standing(saved) => {
+            let (identity, _, output) = verify(
+                &saved.origin,
+                &saved.config,
+                &saved.access_token,
+                None,
+                Source::Saved,
+                Instant::now() + RENEWAL_DEADLINE,
+            )
+            .await?;
+            if identity != saved.identity {
+                return Err(Failure::refused(
+                    "session_identity_mismatch",
+                    "the verified sign-in identity changed",
+                ));
+            }
+            let body = receipt(output, &saved);
+            Ok((saved, body))
+        }
     }
 }
 
@@ -905,33 +1147,33 @@ pub(super) async fn credential_selected(
         .access_token)
 }
 
-pub(super) async fn credential_loaded(
+/// A session whose access token may be sent. While the provider or the API
+/// cannot complete a renewal, a verified token that has not expired keeps
+/// serving; a refusal, an identity change or a keychain failure does not.
+async fn credential_loaded(
     store: &dyn Store,
-    mut saved: Session,
+    saved: Session,
     provider: &provider::Provider,
 ) -> Result<Session> {
-    let now = OffsetDateTime::now_utc();
-    if saved.state == RefreshState::LoginRequired || timestamp(&saved.refresh_expires_at)? <= now {
-        return Err(login_required());
-    }
-    if timestamp(&saved.expires_at)? > now + time::Duration::seconds(30) {
-        return Ok(saved);
-    }
-    if saved.state == RefreshState::Pending {
-        return if timestamp(&saved.expires_at)? > now {
-            Ok(saved)
-        } else {
-            Err(unknown())
-        };
-    }
-    match refresh(store, &mut saved, provider).await {
-        Ok(()) => Ok(saved),
+    let standing = (saved.state == RefreshState::Verified).then(|| saved.clone());
+    match usable(store, saved, provider).await {
+        Ok(Usable::Standing(saved) | Usable::Confirmed(saved, _)) => Ok(saved),
         Err(error)
-            if error.body["type"] == "refresh_outcome_unknown"
-                && saved.state != RefreshState::LoginRequired
-                && timestamp(&saved.expires_at)? > OffsetDateTime::now_utc() =>
+            if matches!(
+                error.body["type"].as_str(),
+                Some(
+                    "refresh_outcome_unknown"
+                        | "identity_provider_unavailable"
+                        | "identity_verification_unavailable"
+                )
+            ) =>
         {
-            Ok(saved)
+            match standing {
+                Some(standing) if timestamp(&standing.expires_at)? > OffsetDateTime::now_utc() => {
+                    Ok(standing)
+                }
+                _ => Err(error),
+            }
         }
         Err(error) => Err(error),
     }

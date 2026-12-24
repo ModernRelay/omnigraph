@@ -69,11 +69,24 @@ credential, refuses without falling back to another inventory.
 
 New human sessions can renew for 30 days from login. Refresh and repeated login
 preserve saved deadlines, including older shorter sessions; provider inactivity
-or revocation can end them sooner. Rotation stays in OS custody. Access JWTs
-last at most 15 minutes, independently of graph credentials. Transient renewal
-and identity-verification failures receive bounded retries; exhausted recovery
-or a secure-store failure may still require explicit login. No graph operation
-is replayed to repair authentication.
+or revocation can end them sooner. Rotation stays in OS custody: the CLI saves
+each refresh token the identity provider returns before the API verifies the
+new access token, and authorizes no operation with a new access token until the
+API verifies it for the profile's principal. Access JWTs last at most 15
+minutes, independently of graph credentials. No graph operation is replayed to
+repair authentication.
+
+Transient renewal and identity-verification failures receive bounded retries
+within one command. A renewal that still cannot finish keeps the saved sign-in,
+and the next command continues it: it verifies a saved new access token, or
+retries the exchange with the newest saved refresh token, which the provider
+either accepts or refuses. Only a refusal (`login_required`), an elapsed sign-in
+deadline, or a changed verified identity needs `login` again. The
+`refresh_outcome_unknown` and `identity_verification_unavailable` failures carry
+a `renewal` member that names the `stage` (`exchange` or `verify`), the last
+HTTP `status`, the `attempts` made and, for the provider, its request ID; it
+never contains a credential. A secure-store failure is reported as such, and the
+saved sign-in keeps the newest tokens the store accepted.
 
 Use an upgraded CLI consistently for a profile. Older binaries reject a new
 30-day cache; before deliberately downgrading, log out using the newer binary,
