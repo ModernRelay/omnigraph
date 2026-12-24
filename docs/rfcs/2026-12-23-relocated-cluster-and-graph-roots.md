@@ -12,8 +12,7 @@ updated: 2026-12-24
 discussion: "https://github.com/ModernRelay/omnigraph/issues/1233"
 supersedes: []
 superseded_by: []
-blocked_on:
-  - "A cluster moved to a second S3 bucket, with the first one emptied, is served, written, deployed to and cleaned in CI on the implementation pull request"
+blocked_on: []
 ---
 
 # RFC: Relocated cluster and graph roots
@@ -477,7 +476,14 @@ Required of the implementation, extending existing owners:
   and the served inventory checks on both sides of shutdown. Refuse a move
   without the source inventory.
 
-Not tested yet: Azure, and S3 with KMS encryption.
+The implementation, #1794, runs the moved cluster in CI on two RustFS buckets, after
+a clean stop and after a killed server, and on two Azurite containers
+([run of `bbc3c0d96`](https://github.com/ModernRelay/omnigraph/actions/runs/51665593236)).
+Three items above are not tested as written. Interrupted branches move with one graph,
+not with a cluster. No code refuses an incomplete inventory: the comparison is an
+operator step in the guide. The Azurite move does not use the admission wrapper.
+
+Not tested yet: live Azure, and S3 with KMS encryption.
 
 Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 `io/commit.rs` and its conflict resolver, `dataset/optimize`, and `BasePath` and
