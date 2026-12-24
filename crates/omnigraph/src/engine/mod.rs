@@ -83,8 +83,8 @@ use lower::Lowering;
 use plan_source::{ExplainedQuery, QuerySource, accept_query, explain_query};
 pub(crate) use plan_source::{accept_replay, engine_bounds, replay_refused};
 pub(crate) use planned_scans::PlannedScans;
+use report::ExecutionReport;
 pub(crate) use report::{Executed, PlanRun};
-use report::{ExecutionReport, ReportRow};
 use run::{pass_rows, run_plan};
 #[cfg(test)]
 pub(crate) use scan::lance_filter_support;
@@ -251,20 +251,16 @@ pub(crate) fn plan_edge_types(
         .collect()
 }
 
-/// One pass of the tree under `pass`: lower it, run it under `ctx`, and read
-/// the pass's report rows back as rung `rung`. `execute` reruns it under a
+/// One pass of the tree under `pass`: lower it, run it under `ctx`, and record
+/// the pass's report rows and run-time choices as rung `rung`. `execute` reruns it under a
 /// widened pass when a capped search under-fills.
 async fn run_once(
     lowering: &Lowering<'_>,
     ctx: &QueryContext,
     pass: &Pass,
     rung: usize,
-) -> Result<(
-    RecordBatch,
-    ScanReports,
-    Vec<ReportRow>,
-    HashMap<NodeId, usize>,
-)> {
+    executed: &mut ExecutionReport,
+) -> Result<(RecordBatch, ScanReports, HashMap<NodeId, usize>)> {
     let lowered = lowering.lower_query(pass)?;
     lowered.record_in_memory_filters();
     let batch = run_plan(&lowered, lowering.plan, ctx).await?;
@@ -273,7 +269,8 @@ async fn run_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let rows = pass_rows(&lowered, lowering.plan, rung)?;
+    executed.record(pass_rows(&lowered, lowering.plan, rung)?);
+    executed.choose(rung, lowered.choices.made());
     // The targets each window's cut kept this pass, which the ladder fills.
     let selected = lowering
         .plan
@@ -288,7 +285,7 @@ async fn run_once(
             Some((id, kept.as_usize()))
         })
         .collect();
-    Ok((batch, report, rows, selected))
+    Ok((batch, report, selected))
 }
 
 /// A `nearest` scan of the plan: what it declares for its pre-pass and its
@@ -662,9 +659,8 @@ async fn execute_with_context(
         pass = next;
     }
 
-    let (mut result_batch, mut reports, rows, mut selected) =
-        Box::pin(run_once(&lowering, ctx, &pass, 0)).await?;
-    executed.record(rows);
+    let (mut result_batch, mut reports, mut selected) =
+        Box::pin(run_once(&lowering, ctx, &pass, 0, &mut executed)).await?;
     for scan in &nearest {
         executed.record_probes(
             scan.id,
@@ -762,10 +758,9 @@ async fn execute_with_context(
             .max(label + 1);
         pass = wider;
         let rows_before = result_batch.num_rows();
-        let (retried, retried_reports, rows, retried_selected) =
-            Box::pin(run_once(&lowering, ctx, &pass, label)).await?;
+        let (retried, retried_reports, retried_selected) =
+            Box::pin(run_once(&lowering, ctx, &pass, label, &mut executed)).await?;
         selected = retried_selected;
-        executed.record(rows);
         for scan in &nearest {
             executed.record_probes(
                 scan.id,

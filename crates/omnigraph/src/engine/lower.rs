@@ -44,12 +44,12 @@ use super::exact_aggregate::{
     EXACT_CARRIER, ExactFloatUdaf, ExactIntegerAvgUdaf, ExactIntegerUdaf,
 };
 use super::operators::{
-    AntiJoinMaskExec, CatalogueExec, ContainsJoinExec, CorrelateExec, CorrelateGroup,
+    AntiJoinMaskExec, CatalogueExec, Choices, ContainsJoinExec, CorrelateExec, CorrelateGroup,
     CorrelateOuter, CorrelateRead, CrossJoinExec, CsvSourceExec, ExpandExec, ExpandExecution,
     ExpandStep, FilterExec, FuseExec, FuseMethod, GraphEnv, HashJoinExec, HydrateExec, KeptByKeys,
     LanceFragmentSink, LetExec, LimitExec, LookupSpec, MetadataCountExec, OptionalJoinExec,
-    OuterReferenceExec, OuterSlot, ProjectionExec, RuntimeFilterSlot, ScanExec, ScanSource,
-    ScoreExec, SortExec, SortKey, TargetCutExec, TypeOrder, UnionExec, ValidateExec,
+    OuterReferenceExec, OuterSlot, PassChoices, ProjectionExec, RuntimeFilterSlot, ScanExec,
+    ScanSource, ScoreExec, SortExec, SortKey, TargetCutExec, TypeOrder, UnionExec, ValidateExec,
     fresh_tag_column, tagged_schema,
 };
 use super::*;
@@ -86,6 +86,9 @@ pub(super) struct Lowered {
     /// What each nearest scan reported in this pass, by plan node: the
     /// overfetch ladder's input and the run's probe decisions.
     pub(super) report: Arc<Mutex<ScanReports>>,
+    /// The run-time choices the pass's operators made at their declared
+    /// switches.
+    pub(super) choices: Arc<PassChoices>,
     /// The in-memory filter applications of the tree, one per conjunct.
     in_memory_filters: usize,
 }
@@ -230,6 +233,7 @@ impl<'a> Lowering<'a> {
             root,
             operators: walk.operators,
             report: walk.report,
+            choices: walk.choices,
             in_memory_filters: walk.in_memory_filters,
         })
     }
@@ -520,6 +524,7 @@ struct Walk<'l, 'a> {
     pass: &'l Pass,
     scope: Scope,
     report: Arc<Mutex<ScanReports>>,
+    choices: Arc<PassChoices>,
     outers: Vec<OuterScope>,
     operators: HashMap<NodeId, Plan>,
     in_memory_filters: usize,
@@ -548,6 +553,7 @@ impl<'l, 'a> Walk<'l, 'a> {
                 ctx: Arc::new(ProjectionContext::for_plan(lowering.catalog, lowering.plan)),
             },
             report: Arc::new(Mutex::new(ScanReports::new())),
+            choices: Arc::default(),
             outers: Vec::new(),
             operators: HashMap::new(),
             in_memory_filters: 0,
@@ -931,7 +937,8 @@ impl Lower for Walk<'_, '_> {
             ))
             .into());
         }
-        let join = HashJoinExec::try_new(probe, build, fields.fallback, lookup)?;
+        let choices = Choices::of(id, &self.choices);
+        let join = HashJoinExec::try_new(probe, build, fields.fallback, lookup, choices)?;
         self.built(id, join)
     }
 
@@ -1190,7 +1197,7 @@ impl Lower for Walk<'_, '_> {
             frontier_estimate: fields.frontier_estimate,
         };
         let env = self.scope.env("a traversal")?;
-        let expand = ExpandExec::try_new(input, step, env)?;
+        let expand = ExpandExec::try_new(input, step, env, Choices::of(id, &self.choices))?;
         self.built(id, expand)
     }
 
@@ -1268,6 +1275,7 @@ impl Lower for Walk<'_, '_> {
             kept_by_keys,
             Arc::clone(self.lowering.catalog),
             Arc::clone(self.lowering.graph_index),
+            Choices::of(id, &self.choices),
         );
         self.built(id, mask)
     }

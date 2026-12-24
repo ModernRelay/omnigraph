@@ -2,11 +2,14 @@
 //! every live node of the plan, read from that operator's own metrics after
 //! the tree ran. A rerun appends an [`Attempt`] to every row.
 
-use omnigraph_planner::{BoundPlan, CostChoice, CostDecision, Evidence, Explain, NodeId};
+use omnigraph_planner::{
+    BoundPlan, CostChoice, CostDecision, Evidence, ExpandCostInputs, Explain, NodeId, PhysicalNode,
+    expand_mode_margin, switch_margin, switch_margin_between_batches,
+};
 use serde::{Deserialize, Serialize};
 
 use super::explain::ExplainRows;
-use super::operators::Switch;
+use super::operators::{RunChoice, Switch};
 use crate::error::{OmniError, Result};
 
 /// The `tree` value of a profile row: the report written back onto the
@@ -199,6 +202,56 @@ pub(crate) struct SearchDecision {
     pub(crate) taken: Taken,
 }
 
+/// One run-time choice of the run: the node whose operator made it, the
+/// overfetch pass `rung`, and what the operator had counted when it chose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct SwitchRecord {
+    pub(crate) id: NodeId,
+    pub(crate) rung: usize,
+    #[serde(flatten)]
+    pub(crate) choice: RunChoice,
+}
+
+impl SwitchRecord {
+    /// The comparison the choice's rule made, asked of the planner again with
+    /// the record's numbers and `inputs`, the cost inputs of the record's
+    /// `Expand`; `None` where the record is the whole comparison.
+    fn margin(&self, inputs: Option<&ExpandCostInputs>) -> Option<serde_json::Value> {
+        let inputs = inputs?;
+        match self.choice {
+            RunChoice::ExpandStart {
+                observed_frontier,
+                csr_ready,
+                ..
+            } => Some(serde_json::json!(expand_mode_margin(
+                &inputs.at_start(observed_frontier, csr_ready)
+            ))),
+            RunChoice::ExpandHop {
+                observed_frontier,
+                prev_frontier,
+                remaining_hops,
+                csr_ready,
+                ..
+            } => Some(serde_json::json!(switch_margin(
+                observed_frontier,
+                prev_frontier,
+                remaining_hops,
+                csr_ready,
+                inputs
+            ))),
+            RunChoice::ExpandBatch {
+                observed_rows,
+                csr_ready,
+            } => Some(serde_json::json!(switch_margin_between_batches(
+                observed_rows,
+                csr_ready,
+                inputs
+            ))),
+            RunChoice::OuterRead { .. } | RunChoice::BuildRefused { .. } => None,
+        }
+    }
+}
+
 /// Diagnostics for one native nearest attempt, independent of search decisions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct AnnMetrics {
@@ -256,6 +309,10 @@ pub struct ExecutionReport {
     /// The adaptive search decisions of the run, in the order taken.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     search: Vec<SearchDecision>,
+    /// The run-time choices of the run at its declared switches: pass by
+    /// pass, by node, each node's in the order it made them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    switches: Vec<SwitchRecord>,
     /// Optional native measurements. Timings vary between equivalent replays.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ann_metrics: Vec<AnnMetrics>,
@@ -325,6 +382,18 @@ impl ExecutionReport {
         self.search.push(SearchDecision { id, rung, taken });
     }
 
+    /// Fold in the run-time choices pass `rung` made: by node, each node's
+    /// in the order it made them, so operators that ran side by side leave
+    /// one list whatever their interleaving.
+    pub(super) fn choose(&mut self, rung: usize, mut made: Vec<(NodeId, RunChoice)>) {
+        made.sort_by_key(|(id, _)| *id);
+        self.switches
+            .extend(
+                made.into_iter()
+                    .map(|(id, choice)| SwitchRecord { id, rung, choice }),
+            );
+    }
+
     /// Keep a scan's deterministic probe decisions and its optional diagnostics
     /// in separate report surfaces, joined by node, rung and attempt position.
     pub(super) fn record_probes(
@@ -375,7 +444,8 @@ impl ExecutionReport {
 
 /// What executing a bound plan alone produced: its rows, the plan, and what
 /// each node of the plan did. The serialized report carries operator `rows`,
-/// adaptive `search` decisions and optional native `ann_metrics` diagnostics.
+/// adaptive `search` decisions, the run-time choices at declared `switches`
+/// and optional native `ann_metrics` diagnostics.
 pub struct PlanRun {
     pub result: omnigraph_compiler::result::QueryResult,
     pub plan: BoundPlan,
@@ -415,7 +485,9 @@ impl Executed {
     /// `profile`, no `depth`, `node` the plan node's kind, `detail` the row's
     /// own fields (`id`, `operator`, `status`, `attempts`), then one row per
     /// search decision (`node` `gate` or `probes`), measured nearest attempt
-    /// (`node` `ann_metrics`), operator pass that spilled (`node` `spill`)
+    /// (`node` `ann_metrics`), operator pass that spilled (`node` `spill`),
+    /// run-time choice at a declared switch (`node` `switch`, a
+    /// [`SwitchRecord`] with the `margin` its rule makes of it)
     /// and cost decision made again from the rows the run counted (`node`
     /// `decision`, [`DecisionAgain`]). A node row also carries `estimate`,
     /// the planner's row estimate of the node as the plan's properties hold
@@ -473,6 +545,22 @@ impl Executed {
                 ))
             })?;
             rows.push(PROFILE_TREE, None, "spill", detail.to_string());
+        }
+        for record in &self.report.switches {
+            let mut detail = serde_json::to_value(record).map_err(|error| {
+                OmniError::manifest_internal(format!(
+                    "a run-time choice of node {} cannot serialize: {error}",
+                    record.id
+                ))
+            })?;
+            let inputs = match self.plan.plan.node(record.id) {
+                Some(PhysicalNode::Expand { policy, .. }) => policy.cost(),
+                _ => None,
+            };
+            if let Some(margin) = record.margin(inputs) {
+                detail["margin"] = margin;
+            }
+            rows.push(PROFILE_TREE, None, "switch", detail.to_string());
         }
         for again in self
             .explain

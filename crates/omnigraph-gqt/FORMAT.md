@@ -509,11 +509,11 @@ scan <Type>[ as $var]: no runtime filter
 scan <Type>[ as $var]: sent <= <n>
 scan <Type>[ as $var]: rows <n> <exact|at_most|estimate>
 filter reads [a.x, b.y]
-expand $src[ <Edge>] $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]
+expand $src[ <Edge>] $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>[, at <start|hop <n>|batch> from <n> rows]]
 expand $src $dst: selection <named|alternation|wildcard> [<Edge> <out|in|both>, …]
 expand $src <Edge> $dst: rows <n> <exact|at_most|estimate>
-hash join $var[ ran <hash_join|id_lookup>]
-anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]
+hash join $var[ ran <hash_join|id_lookup>[, refused under <n> bytes]]
+anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>[, from <n> keys]]
 contains join $h.x contains $n.y
 cross join $h.x contains $n.y
 hydrate $var: columns [a, b]
@@ -543,6 +543,25 @@ The join and runtime filter lines claim this:
 | `scan …: no runtime filter` | No selected scan is marked with one |
 | `contains join` | A `ContainsJoin` node pairs the two columns |
 | `cross join` | A `CrossJoin` node holds the `contains` comparison as a filter |
+
+The tail of a `ran` clause claims where the run took that side, and the number
+it had counted there:
+
+| Tail | Claim |
+|---|---|
+| `, at start from <n> rows` | The traversal counted a first frontier of `<n>` rows before the first hop, asked its cost rule, and started on the mode it ran |
+| `, at hop <n> from <n> rows` | It switched to the CSR at the top of that hop, from a frontier of that many nodes |
+| `, at batch from <n> rows` | A one-hop traversal switched to the CSR before walking an input batch, the first included, with that many input rows read |
+| `, from <n> keys` | The block weighed that many distinct keys of its pattern and took the side it ran |
+| `, refused under <n> bytes` | The join ran `id_lookup` because the query's memory pool of `<n>` bytes refused its build |
+
+A tail follows `ran <side>` only, and `refused under` only `ran id_lookup`. It
+fails on a node whose run made no such choice: a pinned traversal asks no rule.
+A refused build's tail names the pool, since the bytes at which the pool
+refused follow what else the query held at that instant. On a one-hop
+traversal the rows of a tail are a batch's. Where another traversal of the
+query builds the CSR while this one runs, the place and the rows of its tail
+follow the schedule: claim such a tail under a DST environment.
 
 A mutation, `load csv` or `branch merge` step accepts these lines:
 

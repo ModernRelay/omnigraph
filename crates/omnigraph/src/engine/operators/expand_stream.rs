@@ -9,7 +9,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
+use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::streaming::{PartitionStream, StreamingTableExec};
 use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream};
@@ -20,7 +20,7 @@ use omnigraph_compiler::traversal::EDGE_TYPE_COLUMN;
 use super::expand::{ExpandExecution, ExpandShape, ExpandStep, GraphEnv};
 use super::memory::WorkMemory;
 use super::shape::{BatchSender, Flow, Source, Streamed, work};
-use super::{Switch, drain_one, external};
+use super::{Choices, Switch, SwitchSite, drain_one, external};
 use crate::engine::graph::{
     ExpandedPairs, PreparedEdge, bound_edge_pair_schema, execute_expand, prepare_selected_edges,
     produce_bound_edge_pairs,
@@ -45,6 +45,7 @@ pub(super) fn execute(
     input: Arc<dyn ExecutionPlan>,
     step: ExpandStep,
     env: Arc<GraphEnv>,
+    choices: Choices,
     ctx: Arc<TaskContext>,
     metrics: &ExecutionPlanMetricsSet,
 ) -> Result<SendableRecordBatchStream> {
@@ -58,11 +59,16 @@ pub(super) fn execute(
     ) {
         let memory = work(Arc::clone(&ctx), "ExpandExec", metrics)?;
         memory.metric("input_rows", 0);
-        let body =
-            super::single_hop::SingleHop::new(schema, step.clone(), named.clone(), env, metrics);
+        let body = super::single_hop::SingleHop::new(
+            schema,
+            step.clone(),
+            named.clone(),
+            env,
+            choices.on(metrics),
+        );
         return Ok(streaming.produce(memory, metrics, move || input.execute(0, ctx), body));
     }
-    let switch = Switch::gauge(metrics);
+    let site = choices.on(metrics);
     let clamped = Arc::new(TaskContext::new(
         ctx.task_id(),
         ctx.session_id(),
@@ -94,7 +100,7 @@ pub(super) fn execute(
                         return Ok(());
                     }
                     emit_unbound(
-                        &wide, &emit_step, &emit_env, None, &switch, &memory, &sender, &declared,
+                        &wide, &emit_step, &emit_env, None, &site, &memory, &sender, &declared,
                     )
                     .await
                 },
@@ -106,7 +112,7 @@ pub(super) fn execute(
                 input_schema,
                 step,
                 env,
-                switch,
+                site,
                 windows: None,
                 prepared: None,
             };
@@ -123,7 +129,7 @@ struct Batches {
     input_schema: SchemaRef,
     step: ExpandStep,
     env: Arc<GraphEnv>,
-    switch: Gauge,
+    site: SwitchSite,
     /// The window cutter of a budgeted step, opened before the input runs.
     windows: Option<SourceWindows>,
     prepared: Option<Arc<Vec<PreparedEdge>>>,
@@ -142,7 +148,7 @@ impl Batches {
             declared,
             step,
             env,
-            switch,
+            site,
             prepared,
             ..
         } = self;
@@ -170,7 +176,7 @@ impl Batches {
                 step,
                 env,
                 prepared.as_deref().map(Vec::as_slice),
-                switch,
+                site,
                 memory,
                 sender,
                 declared,
@@ -191,7 +197,7 @@ impl Streamed for Batches {
                     "budgeted expansion has no traversal work limit",
                 )));
             }
-            Switch::IndexedScan.record(&self.switch);
+            self.site.took(Switch::IndexedScan);
             record_expand_path(true);
             memory.metric("expand_indexed", 1);
             self.windows = Some(SourceWindows::new(
@@ -465,7 +471,7 @@ async fn emit_unbound(
     step: &ExpandStep,
     env: &GraphEnv,
     prepared: Option<&[PreparedEdge]>,
-    switch: &Gauge,
+    site: &SwitchSite,
     memory: &Arc<WorkMemory>,
     sender: &BatchSender,
     schema: &SchemaRef,
@@ -475,7 +481,7 @@ async fn emit_unbound(
         env,
         step,
         prepared,
-        switch,
+        site,
         memory,
         move |pairs| async move {
             emit_pairs(wide, &pairs, memory, sender, schema)
