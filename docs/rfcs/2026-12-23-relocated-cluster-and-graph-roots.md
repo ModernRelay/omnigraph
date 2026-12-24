@@ -14,7 +14,6 @@ supersedes: []
 superseded_by: []
 blocked_on:
   - "A cluster moved to a second S3 bucket, with the first one emptied, is served, written, deployed to and cleaned in CI on the implementation pull request"
-  - "A read-only scan of the maintainers' clusters finds no base that this design refuses, and no linear table pin that holds rows"
 ---
 
 # RFC: Relocated cluster and graph roots
@@ -90,6 +89,9 @@ destination. For a cluster that includes `__cluster/` and `graphs/`.
 | A copy into a destination that still holds other objects | Unsupported, unless it is made an exact mirror first |
 | A shallow clone's own root, without its base | Unsupported: it is not a whole root |
 
+This targets 0.19. Every cluster that uses it runs that release or a later one, so
+the design has no rule for earlier releases or storage formats.
+
 The same kind of backend means local to local, S3 to S3 or Azure to Azure,
 under any path, prefix, bucket or container that does not overlap an applied
 external Blob base ([step 1](#moving-a-cluster)). Azure writes remain a preview.
@@ -122,10 +124,10 @@ It needs no access to the old location and never uses it.
 5. **Copy the whole root.** If an earlier attempt left objects at the destination,
    delete them first, or prove that the result is an exact mirror: the same keys
    and checksums, and no extra key.
-6. **Compare before any write.** Read the same list at the new root, with a release
-   that has this rule. Stop if a graph, a branch or a head differs. This reads one
-   head for each branch and scans no history. On Azure, read them from the new
-   server after step 9, before it gets client traffic.
+6. **Compare before any write.** Read the same list at the new root. Stop if a
+   graph, a branch or a head differs. This reads one head for each branch and
+   scans no history. On Azure, read them from the new server after step 9, before
+   it gets client traffic.
 7. **Issue new trust files.** The server refuses to start when the
    `canonical_root` of a `--data-token-trust` or `--oidc-identity-trust` file is
    not the new root. Write new files for the same access policy. Do not reuse a
@@ -133,7 +135,7 @@ It needs no access to the old location and never uses it.
    process.
 8. **Keep the original stopped.** Both copies have the same cluster and graph
    identities, and nothing detects that both are running.
-9. **Start the server** at the new root, with a release that has this rule.
+9. **Start the server** at the new root.
 10. **Update `storage:`** in `cluster.yaml`, if it is set, before the next
     deployment. A deployment that names another root is refused, as today.
 
@@ -181,19 +183,6 @@ the original root, then copy.
   The message names the dataset and the base, says that Omnigraph refused it,
   and does not carry Lance's request to report a Lance bug.
 
-### Older releases
-
-**Open a moved root only with a release that has this rule, read-only tools
-included.** While the original is reachable, an older release can return rows from
-it with no error. A successful read therefore does not prove that the copy is
-complete or that it was read. Once the original is gone, those reads fail.
-
-**Above all, never run `cleanup` there with an older release.** While the original
-is reachable and the path has changed, it can permanently delete files a live
-branch needs, and this rule cannot bring them back. With the original gone it
-stopped with an error before deleting. A move that changed only the bucket kept
-the files, because the comparison leaves out the bucket. Do not rely on either.
-
 ## Design
 
 ### What records a location
@@ -204,12 +193,12 @@ it with an owner.
 | Stored location | Written by | At a new root |
 |---|---|---|
 | `BasePath` in a branch's `__manifest` | Lance `create_branch`, `create_branch_tree` | **Derived from the opened root (this RFC)** |
-| `BasePath` in a table | A table fork from before storage format v11, or another tool | Refused, or kept by `cleanup`; see below |
+| `BasePath` in a table | Another tool. Omnigraph never branches a table | Refused in a table the graph reads; [kept by `cleanup`](#cleanup) in a branch it does not own |
 | `manifest_path` of a table pin | Omnigraph | Already rebuilt from the opened root (`full_manifest_object_store_path`) |
 | Applied graph roots in the ledger | Omnigraph | Already names, resolved under the ledger's root (#1600) |
 | Input of an outstanding deployment | Omnigraph | Keeps its root and is refused elsewhere |
 | `storage:` in `cluster.yaml` | The operator | Compared with the selected root; a mismatch is refused |
-| Stored ETags | Omnigraph and Lance | A copy can change them. Ordinary reads do not compare them, but three checks do: see [Linear table pins](#linear-table-pins) |
+| Stored ETags | Omnigraph and Lance | A copy can change them. Ordinary reads do not compare them, but two checks do: see [Tables that were never written](#tables-that-were-never-written) |
 | `canonical_root` in the server's trust files | The operator | Compared with the opened root; a mismatch stops the server |
 | `canonical_root` in a bootstrap receipt | Omnigraph | Refused elsewhere; only the first process uses it |
 | Azure admission lease | The admission wrapper | Outside the root, one for each root address; not copied |
@@ -247,9 +236,8 @@ After every open and checkout of a dataset the graph reads:
    unchanged.
 2. Refuse the handle if any other base remains.
 
-A table is never rebound. A table whose bases already name the opened root opens
-as today, and any other table base is refused
-([why](#table-forks-from-before-storage-format-v11)).
+Only `__manifest` can have an internal base. Omnigraph never branches a table, so
+a table the graph reads has no base, and one that has a base is refused.
 
 Before the comparison a recorded path loses its query string and trailing `/`,
 and on Windows `\` reads as `/`.
@@ -309,49 +297,28 @@ most:
   versions but frees no table data files until the branch is removed. The
   maintenance guide already says this for a local link.
 
-### Linear table pins
+### Tables that were never written
 
-A table version is recorded in one of two ways. A ***staged pin*** holds the
-UUID of the transaction that wrote it, which a copy keeps. A ***linear pin***
-holds only a version and an ETag. Local files, Azure and S3 with KMS encryption
-give a copied object a new ETag.
+The catalog records a table version with the UUID of the transaction that wrote
+it, and a copy keeps that UUID. One version has none: the empty version 1 that
+creating a type makes. It is recorded with its ETag. Local files, Azure and S3
+with KMS encryption give a copied object a new ETag.
 
-Ordinary reads ignore it. Three checks compare it and refuse the table when it
-differs: `fingerprint`, a managed Blob read, and the change feed when it reads a
-table fork. A moved graph with one type that was never written therefore reads
-correctly but cannot be fingerprinted.
+Ordinary reads ignore the ETag, but `fingerprint` and a managed Blob read compare
+it. A moved graph with one type that was never written therefore reads correctly
+but cannot be fingerprinted.
 
-Current releases write a linear pin only for the empty table they create, at
-version 1. Every later write is staged. For that pin the manifest can prove
-itself. When the ETag differs, the checks accept it if all of this holds:
+Both checks will verify that version by its content instead of its ETag:
 
 - it is version 1 at the table's own path, which contains the table's
   incarnation;
-- the pin records no rows, and the manifest has no fragments and no bases;
+- the catalog records no rows for it, and the manifest has no fragments and no
+  bases;
 - its columns are the ones the accepted schema declares, compared by their
   stable property IDs.
 
-A manifest that passes has nothing else a read could return. Any other manifest
-is still refused.
-
-A linear pin that holds rows can exist only in a graph upgraded in place from
-before storage format v11, whose upgrade step made the last such pins. Nothing in
-it proves a copied manifest, so after a move with a changed ETag these three
-checks keep refusing that table. Ordinary reads work, and the next write or
-`optimize` that rewrites the table gives its head a staged pin. The scan in
-`blocked_on` looks for such pins.
-
-### Table forks from before storage format v11
-
-Current releases never fork a table. A graph that was upgraded in place may
-still have a table fork, and that table has bases. At the location the fork
-records, nothing changes. At any other location the table is refused, and
-`cleanup` with it, so nothing is deleted.
-
-Rebinding these tables would serve reads. It would not cover writes: Lance's
-conflict resolution, compaction and index code reopen a table by version and
-would use the recorded address again. `__manifest` does not take those paths,
-because its publishes are strict and never rebased.
+A manifest that passes has nothing else a read could return. Any other version
+without a UUID is refused.
 
 ### What new versions record
 
@@ -382,12 +349,8 @@ cluster has its own ledger and adopts nothing. No deny-list item applies.
 - **Stored bytes and formats** do not change. Reverting needs no migration and
   brings back today's failures, the cleanup loss included.
 - **At the original location** nothing changes for a graph whose bases have the
-  expected shape. A graph with another base would stop opening. No known writer
-  makes one, and the scan in `blocked_on` checks that before the release.
-- **Mixed releases.** A root that moved and was then written has both old and
-  new addresses. An older release reads some of its branches correctly. On the
-  others it fails, or, while the old location is reachable, returns that
-  location's rows with no error.
+  expected shape. A graph with another base would stop opening, with an error that
+  names the base. No known writer makes one.
 
 ## Alternatives
 
@@ -397,12 +360,12 @@ cluster has its own ledger and adopts nothing. No deny-list item applies.
 | Support a single graph only, as #1234 proposes | The ledger already moves. Excluding clusters leaves out the supported way to run Omnigraph |
 | Refuse to open a moved graph that has named branches | Safe, but recovery then loses branches or waits for a rewrite |
 | A `relocate` command that rewrites addresses | Retained history keeps the old ones, so the reader rule is needed anyway. It adds a commit per branch and a step that can be interrupted |
-| Store relative addresses | Lance defines the field as absolute. It needs a Lance format change, and existing graphs still need the rule |
-| Wait for Lance | Their fix was closed on 2026-12-11: the stored fields are ambiguous for Lance, so it needs a format change, and existing graphs would still need this rule |
+| Store relative addresses | Lance defines the field as absolute. It needs a Lance format change |
+| Wait for Lance | Their fix was closed on 2026-12-11: the stored fields are ambiguous for Lance, so it needs a format change |
 | Redirect in the object-store layer | Local reads bypass it, and two copies in one process need opposite redirects |
 | Let a copy finish an outstanding deployment | It would rebind accepted create and delete effects to another root while the original might still run them. That belongs to the deployment protocol, in its own RFC |
 | Record the expected heads in the cluster and check them at start | The ledger does not see graph commits, so every commit would need a second write there. The operator can compare the heads once, at the move |
-| Accept any copied manifest whose ETag changed | Hides a manifest that really was replaced |
+| Ignore a changed ETag without checking the content | Hides a manifest that really was replaced |
 | Give a copy a new cluster identity | Breaks clients, receipts and links that name the cluster, and does not stop the original |
 
 ## Evidence and tests
@@ -432,13 +395,16 @@ A second round on 2026-12-24 tested three gaps that the review of this RFC found
 | Backup at N copied over a destination that held N+1 | opened N+1, no error | the heads differ |
 | Copy without the newest version of each branch | opened N−1, no error | the heads differ |
 
-On RustFS the copy kept its ETags, so `fingerprint` already worked there. With
-both changes on, the engine suites passed again (570 and 731 tests), and so did
-the move of one graph on local disk and to another bucket.
+On RustFS the copy kept its ETags, so `fingerprint` already worked there.
 
-A deployment that still named the old bucket was refused. The existing suites
-passed with the rule on: engine unit 570, engine integration 731, catalog 265 and
-cluster 208 tests.
+The suites ran once more with the final rules on, including the refusal of every
+table that has a base. All 731 engine integration tests and 208 cluster tests
+passed, and so did the move of one graph on local disk. Of the unit tests, 567 of
+570 passed in the engine and 260 of 265 in the catalog. The other eight build by
+hand what no current writer makes: seven a table branch, one a written table
+version without its UUID. The implementation removes or changes them.
+
+A deployment that still named the old bucket was refused.
 
 Required of the implementation, extending existing owners:
 
@@ -454,9 +420,10 @@ Required of the implementation, extending existing owners:
   root with the original present; a tagged table branch from another tool with an
   unfamiliar base; and one whose base ends like its own table, with the name
   `main`, but is a link to another table, with the old root inaccessible.
-- **Linear pins**: after a move that changes ETags, `fingerprint` of a graph with an
-  unwritten type equals the original at the head and at a retained snapshot, on a
-  cold open. Another table's version 1 in its place is refused.
+- **Tables that were never written**: after a move that changes ETags,
+  `fingerprint` of a graph with an unwritten type equals the original at the
+  head and at a retained snapshot, on a cold open. Another table's version 1 in
+  its place is refused.
 - **The wrong copy**: a leftover newer version and a missing newest version, on
   `main` and on a named branch, both show up in the head comparison.
 - **Startup at the new root**: a graph whose external Blob base overlaps the new
@@ -464,13 +431,11 @@ Required of the implementation, extending existing owners:
   refused; new files admit an authenticated read.
 - **The store cache**: a handle that opened a base at the old bucket does not
   read through it after the rule.
-- **A moved table fork** is refused, and `cleanup` deletes nothing.
+- **A table with a base** is refused.
 - **Guards**: `forbidden_apis.rs` and `lance_surface_guards.rs`, as above.
 - **Azurite**: another prefix and another container.
 
-Not tested yet: Azure, S3 with KMS encryption, a graph written by the released
-0.18.0 binary, a table fork from before v11, and the refusal that replaces the
-current table behavior.
+Not tested yet: Azure, and S3 with KMS encryption.
 
 Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 `io/commit.rs` and its conflict resolver, `dataset/optimize`, and `BasePath` and
@@ -482,12 +447,11 @@ Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 2. **Update and merge the implementation**, draft
    [#1235](https://github.com/ModernRelay/omnigraph/pull/1235). Its
    `branch_base` module works unchanged on Lance 15; the callers need porting,
-   and the table, cleanup and linear-pin rules above are new. The same pull
-   request changes the Copies statement in `docs/dev/contract.md`, adds the row
-   to `docs/dev/lance-fences.md`, corrects `docs/dev/control-plane.md`, and adds
-   the move steps and the warnings about older releases to the storage, cluster,
-   deployment and maintenance guides.
-3. **Run the scan** over the maintainers' clusters, then release.
+   and the rules above for tables and `cleanup` are new. The same pull request
+   changes the Copies statement in `docs/dev/contract.md`, adds the row to
+   `docs/dev/lance-fences.md`, corrects `docs/dev/control-plane.md`, and adds
+   the move steps to the storage, cluster, deployment and maintenance guides.
+3. **Release it in 0.19.**
 4. **Replace this RFC with its ADR** when the work is finished. No accepted
    decision has to change: ADR 0006 already calls moving a cluster a migration
    with writers stopped, and this RFC defines that migration.
@@ -495,8 +459,8 @@ Reviewed in Lance 15.0.0: `dataset.rs`, `dataset/branch_location.rs`,
 The lance-fences row, for the next Lance update: a branch records its source's
 absolute URI, inherited files are read through it, and a used base keeps its
 store. A `lance_surface_guards.rs` test pins the stock behavior and fails when
-Lance changes it. When Lance records relative addresses, drop the rule for new
-bytes and keep it for existing ones.
+Lance changes it. Drop the rule with the storage format that adopts relative
+addresses.
 
 ## Unresolved questions
 
@@ -509,20 +473,20 @@ None block acceptance.
   what new versions write come from that proposal. The differences:
   - A whole cluster root is supported. #1234 calls a cluster root at a new
     location adoption; here only placing one graph under another cluster is.
-  - An older release's `cleanup` can delete needed files at a new location, so
-    the text warns against it. #1234 says older binaries fail as today.
   - `cleanup` keeps table branches the graph does not own when it meets an
     unfamiliar base. #1234 refuses every such base.
-  - A moved table fork from before v11 is refused. #1234 rebinds it.
-  - The gates are a scan of real clusters and a second-bucket cluster test.
-    #1234 names the predecessor journey, whose jobs were removed with #1735.
+  - A table with a base is refused. #1234 rebinds it.
+  - The gate is a second-bucket cluster test. #1234 names the predecessor journey,
+    whose jobs were removed with #1735.
 - 2026-12-24: Changed after review:
   - A destination must be empty or an exact mirror, and the branch heads are
     compared before the first write.
   - `cleanup` no longer follows a base of a table branch the graph does not own,
     whatever its suffix. The first text resolved it under the opened root, which
     could delete a borrowed file.
-  - A linear pin whose ETag changed is accepted only when the empty manifest
-    proves itself. The first text said that no read depends on an ETag.
-  - The move steps cover external Blob bases, trust files and Azure admission,
-    and the warning about older releases covers every read.
+  - The empty first version of a table is verified by its content and not by its
+    ETag. The first text said that no read depends on an ETag.
+  - The move steps cover external Blob bases, trust files and Azure admission.
+  - The design targets 0.19 only. The rules for table versions from before storage
+    format v11, the warning about earlier releases and the scan of existing
+    clusters are gone.
