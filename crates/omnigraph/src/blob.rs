@@ -1530,7 +1530,7 @@ impl Omnigraph {
                 )));
             }
         }
-        if !entry.version_metadata.witnesses(&dataset) {
+        if !entry.witnesses(&dataset) {
             return Err(OmniError::blob_integrity(format!(
                 "selected dataset for {} type '{}' opened a different Lance manifest incarnation at published dataset version {}",
                 entity_label(cell.entity),

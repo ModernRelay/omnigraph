@@ -15337,3 +15337,76 @@ async fn branch_row_cleanup_keeps_a_live_grandchilds_deleted_ancestors() {
     assert_eq!(manifest_cleanup(&db).await, (3, 3));
     assert!(natives.iter().all(|native| !tree_exists(&dir, native)));
 }
+
+/// A branch whose create or delete was interrupted moves with its graph in the state it
+/// was in. At the new root a delete settles it.
+async fn interrupted_branches_move_with_their_graph(source: &str, copy: &str) {
+    let db = helpers::init_and_load_at(source, helpers::TEST_SCHEMA).await;
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("no-ref").await.unwrap_err();
+    }
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_REF.fire_always();
+        db.branch_create("no-tree").await.unwrap_err();
+    }
+    db.branch_create("retiring").await.unwrap();
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
+        db.branch_delete("retiring").await.unwrap_err();
+    }
+    db.branch_create("ready").await.unwrap();
+    drop(db);
+    let states = async |uri: &str| {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+        let state = |detail: &omnigraph::db::BranchDetail| {
+            let head = detail
+                .head
+                .as_ref()
+                .map(|head| head.graph_commit_id.clone());
+            (detail.name.clone(), head, detail.retirement_pending)
+        };
+        listing.details.iter().map(state).collect::<Vec<_>>()
+    };
+    let before = states(source).await;
+    let unfinished: Vec<_> = before
+        .iter()
+        .filter(|(_, head, _)| head.is_none())
+        .map(|(name, _, pending)| (name.as_str(), *pending))
+        .collect();
+    assert_eq!(
+        unfinished,
+        [("no-ref", false), ("no-tree", false), ("retiring", true)]
+    );
+
+    helpers::moved_root::copy_root(source, copy).await;
+    helpers::moved_root::empty_root(source).await;
+    assert_eq!(states(copy).await, before);
+    let db = Omnigraph::open(copy).await.unwrap();
+    for name in ["no-ref", "no-tree", "retiring"] {
+        db.branch_delete(name).await.unwrap();
+    }
+    assert_eq!(db.branch_list().await.unwrap(), ["main", "ready"]);
+    assert_eq!(count_rows_branch(&db, "ready", "node:Person").await, 4);
+}
+
+#[tokio::test]
+#[serial]
+async fn interrupted_branches_move_with_their_graph_issue_1233() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    interrupted_branches_move_with_their_graph(&at("a.omni"), &at("b.omni")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn s3_interrupted_branches_move_with_their_graph_issue_1233() {
+    let _scenario = FailScenario::setup();
+    let Some(source) = helpers::s3_test_graph_uri("interrupted-move") else {
+        eprintln!("skipping s3 move of interrupted branches: OMNIGRAPH_S3_TEST_BUCKET is not set");
+        return;
+    };
+    interrupted_branches_move_with_their_graph(&source, &format!("{source}-moved")).await;
+}

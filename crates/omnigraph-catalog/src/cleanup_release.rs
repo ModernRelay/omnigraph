@@ -420,8 +420,7 @@ impl ReleaseHead {
         let (cut, rows) = if main.version().version == reference.version {
             (main, current_rows)
         } else {
-            historical = main
-                .checkout_version(reference.version)
+            historical = crate::branch_base::checkout(main, reference.version)
                 .await
                 .map_err(OmniError::storage)?;
             cut_rows = BranchRows::decode(historical.manifest())?;

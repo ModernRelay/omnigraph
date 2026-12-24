@@ -68,6 +68,27 @@ impl DatasetEntry {
             && self.native_dataset_branch == other.native_dataset_branch
             && self.version_metadata == other.version_metadata
     }
+
+    /// Whether `dataset`, opened at this registration's path, is the version it names.
+    ///
+    /// A written version is known by its transaction. Only the empty version 1 that
+    /// creating a type makes has none. Copying a graph can change that version's ETag,
+    /// so it is known by its content: without a row, a fragment or a base there is
+    /// nothing else a read could return. The caller still compares the columns with the
+    /// accepted schema by their stable property ids.
+    pub fn witnesses(&self, dataset: &Dataset) -> bool {
+        if self.version_metadata.transaction_uuid().is_some() {
+            return self.version_metadata.witnesses(dataset);
+        }
+        let pinned = self
+            .version_metadata
+            .pinned_version(self.published_dataset_version);
+        matches!(pinned, Ok(1))
+            && self.entity_count == 0
+            && dataset.version_id() == 1
+            && dataset.manifest().fragments.is_empty()
+            && crate::branch_base::bases(dataset).is_empty()
+    }
 }
 
 #[derive(Debug, Clone)]

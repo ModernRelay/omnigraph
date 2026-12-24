@@ -3,7 +3,7 @@ rfc: "2026-12-23-relocated-cluster-and-graph-roots"
 title: "Relocated cluster and graph roots"
 track: maintainer
 status: accepted
-implementation: not-started
+implementation: in-progress
 authors:
   - Andrew Altshuler (@aaltshuler)
   - Ragnor Comerford (@ragnorc)

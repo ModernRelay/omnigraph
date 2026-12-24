@@ -16,6 +16,7 @@ use omnigraph::db::{
 };
 use omnigraph::error::{
     BranchStartRefusal, CompletionEvidence, ManifestErrorKind, MergeConflictKind, OmniError,
+    StorageFailureKind,
 };
 use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
 use omnigraph::loader::LoadMode;
@@ -5650,4 +5651,150 @@ async fn branch_merge_reports_divergent_insert_for_keyed_edge() {
         }
         other => panic!("expected merge conflicts, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_moved_graph_serves_every_branch_from_its_own_files_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    moved_root::assert_a_moved_graph_is_whole(&at("original.omni"), &at("moved.omni")).await;
+}
+
+/// A file that the copy lacks is missing, although the original still has it.
+#[tokio::test]
+async fn a_moved_graph_does_not_read_a_missing_file_at_the_original_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (original, moved) = (at("original.omni"), at("moved.omni"));
+    let db = init_and_load_at(&original, TEST_SCHEMA).await;
+    db.branch_create("retained").await.unwrap();
+    // `main` moves on, so only the branch needs the files it had until here.
+    moved_root::insert_person_on(&db, "main", "Mia").await;
+    drop(db);
+    moved_root::copy_root(&original, &moved).await;
+    let head = open_dataset_head(&format!("{moved}/__manifest"), None).await;
+    let used: Vec<_> = head
+        .manifest()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+        .collect();
+    let mut removed = 0;
+    for entry in fs::read_dir(format!("{moved}/__manifest/data")).unwrap() {
+        let entry = entry.unwrap();
+        if !used.contains(&entry.file_name().into_string().unwrap()) {
+            fs::remove_file(entry.path()).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(removed > 0);
+
+    let db = Omnigraph::open(&moved).await.unwrap();
+    assert_eq!(count_rows(&db, "node:Person").await, 5);
+    let error = snapshot_branch(&db, "retained").await.unwrap_err();
+    let kind = error.storage_failure().map(|failure| failure.kind);
+    assert_eq!(kind, Some(StorageFailureKind::NotFound), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("moved.omni/__manifest/data/") && !message.contains("original.omni"),
+        "{message}"
+    );
+}
+
+/// `fingerprint` knows a type's empty first version by its content. The one of another
+/// type is not it.
+#[tokio::test]
+async fn another_types_empty_version_is_refused_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema =
+        "node Unused { name: String @key }\nnode Other { name: String @key note: String? }";
+    let db = Omnigraph::init(uri, schema).await.unwrap();
+    let snapshot = snapshot_main(&db).await.unwrap();
+    let [unused, other] = ["node:Unused", "node:Other"].map(|table| {
+        let path = &snapshot.dataset(table).unwrap().dataset_path;
+        let versions = dir.path().join(path).join("_versions");
+        let name = |entry: std::io::Result<fs::DirEntry>| entry.unwrap().path();
+        let mut manifests = fs::read_dir(versions).unwrap().map(name);
+        manifests
+            .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+            .unwrap()
+    });
+    drop((snapshot, db));
+    let read = async || {
+        let db = Omnigraph::open(uri).await.unwrap();
+        db.fingerprint(ReadTarget::branch("main")).await
+    };
+    let whole = read().await.unwrap();
+    let bytes = fs::read(&unused).unwrap();
+    fs::remove_file(&unused).unwrap();
+    fs::write(&unused, &bytes).unwrap();
+    assert_eq!(read().await.unwrap(), whole);
+    fs::write(&unused, fs::read(&other).unwrap()).unwrap();
+    read().await.unwrap_err();
+}
+
+/// The two checks of a finished copy. A version too many or too few that moves a branch
+/// shows in its head commit. A missing writer claim does not, and shows in the files.
+#[tokio::test]
+async fn a_wrong_copy_shows_in_a_head_or_in_the_files_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (live, backup) = (at("live.omni"), at("backup.omni"));
+    let heads = async |uri: &str| {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let details = detailed_branches(&db).await;
+        let head = |detail: BranchDetail| detail.head.unwrap().graph_commit_id;
+        ["main", "side"].map(|name| head(details[name].clone()))
+    };
+    let db = init_and_load_at(&live, TEST_SCHEMA).await;
+    db.branch_create("side").await.unwrap();
+    moved_root::copy_root(&live, &backup).await;
+    let then = heads(&live).await;
+    for branch in ["main", "side"] {
+        moved_root::insert_person_on(&db, branch, "Later").await;
+    }
+    drop(db);
+    let now = heads(&live).await;
+    let before = moved_root::root_objects(&backup).await;
+    let newer = |after: &BTreeMap<String, u64>| -> Vec<String> {
+        let manifest = |key: &&String| key.starts_with("__manifest/") && key.ends_with(".manifest");
+        let added = after.keys().filter(|key| !before.contains_key(*key));
+        added.filter(manifest).cloned().collect()
+    };
+
+    // The backup, copied over a destination that an earlier restore had used.
+    let leftover = at("leftover.omni");
+    moved_root::copy_root(&live, &leftover).await;
+    moved_root::copy_root(&backup, &leftover).await;
+    let got = heads(&leftover).await;
+    assert!(got[0] != then[0] && got[1] != then[1], "{got:?}");
+
+    // The live graph, copied without its newest manifests.
+    let short = at("short.omni");
+    moved_root::copy_root(&live, &short).await;
+    for key in newer(&moved_root::root_objects(&live).await) {
+        fs::remove_file(std::path::Path::new(&short).join(key)).unwrap();
+    }
+    let got = heads(&short).await;
+    assert!(got[0] != now[0] && got[1] != now[1], "{got:?}");
+
+    // The backup point, then a claim and nothing else.
+    let claimed = at("claimed.omni");
+    moved_root::copy_root(&backup, &claimed).await;
+    let db = Omnigraph::open(&claimed).await.unwrap();
+    db.claim_branch_writer("main").await.unwrap();
+    drop(db);
+    let claims = newer(&moved_root::root_objects(&claimed).await);
+    assert!(!claims.is_empty());
+    let unclaimed = at("unclaimed.omni");
+    moved_root::copy_root(&claimed, &unclaimed).await;
+    for key in &claims {
+        fs::remove_file(std::path::Path::new(&unclaimed).join(key)).unwrap();
+    }
+    assert_eq!(heads(&unclaimed).await, heads(&claimed).await);
+    let files = async |uri: &str| -> Vec<String> {
+        moved_root::root_objects(uri).await.into_keys().collect()
+    };
+    assert_ne!(files(&unclaimed).await, files(&claimed).await);
 }

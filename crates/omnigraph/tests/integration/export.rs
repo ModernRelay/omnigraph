@@ -1138,6 +1138,7 @@ node Document {
     .await
     .unwrap();
     helpers::seed_ranged_external_blob_row(&db, uri).await;
+    db.ensure_indices_as(None).await.unwrap();
     // Fingerprinting can encode the complete descriptor without widening it.
     assert_eq!(checked_fingerprint(&db, "main").await.types[0].row_count, 1);
 

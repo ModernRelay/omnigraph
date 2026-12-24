@@ -812,8 +812,13 @@ says so in its contract line.
   encoding `D26` ([versioning](versioning.md)).
 - **Copies.** `export` followed by `load` reproduces the ids, values and
   edges of one branch at one commit. It keeps no history, no other branch
-  and no schema identity. The supported backup is a copy of the root taken
-  with writers stopped.
+  and no schema identity. The supported backup is a copy of the whole root
+  taken with writers stopped. It opens at another path, prefix, bucket or
+  container of the same kind of backend, with every branch, tag and retained
+  snapshot, and it reads only objects under the root that was opened. An
+  outstanding deployment settles only at the root that accepted it. Nothing
+  detects that a copy and its original both run
+  ([moving a root](../user/operations/move-a-root.md)).
 - **Outside the commit.** Stored vectors are computed by `embed` or by the
   client. A `nearest` given text calls the embedding provider during the
   read. An external Blob names an object outside the root, which a commit

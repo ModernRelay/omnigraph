@@ -1231,6 +1231,16 @@ async fn test_directory_namespace_direct_publish_cannot_replace_native_omnigraph
     );
 }
 
+/// A table with a base is another tool's work: the graph reads no file through it.
+fn assert_refuses_table_base(error: &OmniError) {
+    let failure = error.storage_failure().unwrap();
+    assert_eq!(failure.kind, StorageFailureKind::Permanent, "{error}");
+    assert!(
+        failure.message.contains("Omnigraph refused dataset"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn test_snapshot_at_reads_branch_pinned_historical_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -1287,16 +1297,9 @@ async fn test_snapshot_at_reads_branch_pinned_historical_state() {
         feature_entry.native_dataset_branch.as_deref(),
         Some("feature")
     );
-    assert_eq!(
-        feature_snapshot
-            .open_dataset("node:Person")
-            .await
-            .unwrap()
-            .count_rows(None)
-            .await
-            .unwrap(),
-        1
-    );
+    // The graph never makes a branch of a table, and it reads none.
+    let refused = feature_snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
 
     let main_snapshot = ManifestCoordinator::snapshot_at(uri, None, main_manifest_version)
         .await
@@ -1441,10 +1444,10 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
         .await
         .unwrap()
         .snapshot();
-    for (key, rows) in [("node:Company", 0), ("node:Person", 1)] {
-        let table = snapshot.open_dataset(key).await.unwrap();
-        assert_eq!(table.count_rows(None).await.unwrap(), rows, "{key}");
-    }
+    let table = snapshot.open_dataset("node:Company").await.unwrap();
+    assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    let refused = snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
     assert_eq!(
         company_entry.native_dataset_branch, None,
         "sanity check: company table stays inherited on feature"
