@@ -28,9 +28,9 @@ snapshot. A standalone graph root does the same. The process reads only
 objects under the root it opened. When an object that the opened version needs
 is missing it refuses, and it never reads the object at the old location.
 
-Opening a copy does not prove that it is the intended copy: a leftover or
-missing newest version opens without an error. The move therefore compares the
-branch heads before the first write.
+Opening a copy can silently select the wrong version. The copy or restore job
+must account for every object. Before admitting traffic or graph writes, the
+operator also checks that every branch opens at its expected commit.
 
 One stored fact prevents this today. Lance records the absolute address of the
 source branch in every named branch, and reads inherited files there.
@@ -114,20 +114,23 @@ It needs no access to the old location and never uses it.
    the root `s3://b/files/db/`. At such a root the server quarantines the graph
    although the copy is complete.
 2. **Finish any outstanding deployment.**
-3. **Stop the server and every other writer.** On Azure, also settle the old
-   root's lease.
-4. **Record what must arrive:** the graphs of the cluster, and for each graph the
-   branches and their head commits (`branch list --detailed`). Read them from the
-   stopped source. Azure has no direct read, so there read them from the server
-   after the last write, before it stops. For a backup, record them when it is
-   taken and keep them with it.
-5. **Copy the whole root.** If an earlier attempt left objects at the destination,
-   delete them first, or prove that the result is an exact mirror: the same keys
-   and checksums, and no extra key.
-6. **Compare before any write.** Read the same list at the new root. Stop if a
-   graph, a branch or a head differs. This reads one head for each branch and
-   scans no history. On Azure, read them from the new server after step 9, before
-   it gets client traffic.
+3. **Stop the server and every other writer.** On Azure only the server can
+   list branches. Block new writes, drain outstanding writes and perform step 4
+   before stopping the server and settling the old root's lease.
+4. **Record the source heads.** For every graph in the applied cluster ledger,
+   run `branch list --detailed --json` and check [the inventory](#checking-the-move).
+   For a backup, save it at the backup point. Stop if the inventory is missing,
+   including after an Azure crash without a record of the final heads.
+5. **Copy the whole root.** Before unlocking or starting the copy, check that
+   the copy or restore job transferred every relative key listed in the source
+   or backup inventory. If a previous attempt left files behind, start with an
+   empty destination or verify an exact mirror with the same keys and content
+   checksums and no extra key. Use checksums collected in transit to avoid a
+   second read.
+6. **Compare the heads.** Check the destination inventory independently. Require
+   the same graphs, branch names and head commit IDs. On Azure, do this through
+   the new server after step 9, with client traffic and graph writes still
+   blocked. A standalone graph uses the same checks for that one graph.
 7. **Issue new trust files.** The server refuses to start when the
    `canonical_root` of a `--data-token-trust` or `--oidc-identity-trust` file is
    not the new root. Write new files for the same access policy. Do not reuse a
@@ -142,10 +145,20 @@ It needs no access to the old location and never uses it.
 Keeping the original stopped is the operator's duty. Omnigraph cannot see a
 second root, and this RFC adds no fence between them.
 
-**Why compare heads.** Opening a branch selects the newest version it finds. Say
-the backup ends at version N. If an earlier restore left N+1 at the destination,
-copying every object still opens N+1. If the copy lacks N, it opens N−1. Neither
-is an error, because every object the opened version needs is there.
+### Checking the move
+
+Validate both listings independently. Each must include `main`. The names in
+`branches` and `details` must match exactly, without duplicates. Require a
+nonempty `head.graph_commit_id` for each branch. Stop on a pending retirement
+or a branch that is not ready. A server can list a branch while withholding its
+head under policy. Use an identity with read access to every branch of every
+graph. Two equally incomplete listings must fail.
+
+Opening a branch selects the newest manifest it finds. A leftover or missing
+manifest that changes the visible commit shows up in the head comparison.
+A writer claim publishes a new manifest without moving the head. If the copy
+omits that manifest, the heads still match. Step 5 must catch the missing key
+before the new server claims `main`. Neither check walks commit history.
 
 **The copied lock.** `__cluster/lock.json` is copied too, and today's rules apply
 to the copy:
@@ -176,8 +189,8 @@ the original root, then copy.
 
 - A missing object that the opened version needs fails with the existing
   `NotFound` storage failure. The message names the path under the opened root.
-  A missing newest version is not such an object; only the head comparison finds
-  it.
+  If the newest manifest is missing, an older version can still open. Apply
+  [both move checks](#checking-the-move) even when opening succeeds.
 - A dataset the graph reads that has an address this design does not recognize
   fails with a `Permanent` storage failure, before any file is read through it.
   The message names the dataset and the base, says that Omnigraph refused it,
@@ -392,8 +405,8 @@ A second round on 2026-12-24 tested three gaps that the review of this RFC found
 | `fingerprint` of a graph with an unwritten type, copied on local disk: head and a retained snapshot | refused, while reads worked | equal to the original |
 | The same, with another table's empty version 1 put in its place | refused | refused |
 | `cleanup` with a table branch whose base is a link that ends like its own table but points to another | file deleted by this RFC's first text, kept on main | kept |
-| Backup at N copied over a destination that held N+1 | opened N+1, no error | the heads differ |
-| Copy without the newest version of each branch | opened N−1, no error | the heads differ |
+| Backup at N copied over a destination with a later commit at N+1 | opened N+1, no error | the heads differ |
+| Copy missing the newest commit on each branch | opened N−1, no error | the heads differ |
 
 On RustFS the copy kept its ETags, so `fingerprint` already worked there.
 
@@ -424,8 +437,13 @@ Required of the implementation, extending existing owners:
   `fingerprint` of a graph with an unwritten type equals the original at the
   head and at a retained snapshot, on a cold open. Another table's version 1 in
   its place is refused.
-- **The wrong copy**: a leftover newer version and a missing newest version, on
-  `main` and on a named branch, both show up in the head comparison.
+- **Incomplete inventories.** Refuse a policy-hidden head, a branch mid-create
+  or mid-retirement, a missing `main` and duplicate details on either side.
+  Include identical listings that both omit the same head.
+- **The wrong copy.** On `main` and a named branch, add or omit a version that
+  moves the head and verify that the head comparison fails. Then omit a manifest
+  that only claimed the writer epoch. The heads still match and the transfer
+  check must fail before startup.
 - **Startup at the new root**: a graph whose external Blob base overlaps the new
   root is quarantined and the others are served; the source's trust files are
   refused; new files admit an authenticated read.
@@ -433,7 +451,9 @@ Required of the implementation, extending existing owners:
   read through it after the rule.
 - **A table with a base** is refused.
 - **Guards**: `forbidden_apis.rs` and `lance_surface_guards.rs`, as above.
-- **Azurite**: another prefix and another container.
+- **Azurite**: another prefix and another container. Exercise the wrapped unlock
+  and the served inventory checks on both sides of shutdown. Refuse a move
+  without the source inventory.
 
 Not tested yet: Azure, and S3 with KMS encryption.
 
@@ -479,8 +499,8 @@ None block acceptance.
   - The gate is a second-bucket cluster test. #1234 names the predecessor journey,
     whose jobs were removed with #1735.
 - 2026-12-24: Changed after review:
-  - A destination must be empty or an exact mirror, and the branch heads are
-    compared before the first write.
+  - Verify the whole copy before startup. Compare complete branch inventories
+    before opening to clients. A writer claim leaves the head unchanged.
   - `cleanup` no longer follows a base of a table branch the graph does not own,
     whatever its suffix. The first text resolved it under the opened root, which
     could delete a borrowed file.
