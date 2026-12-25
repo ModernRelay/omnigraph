@@ -356,7 +356,7 @@ impl Upstream {
             return match contract.http_status {
                 // The probe's own message leads with its typed cause.
                 None => not_sent(
-                    ErrorCode::ServiceUnavailable,
+                    contract.code,
                     format!(
                         "could not reach the server at {} ({}); nothing was sent, and \
                          `omnigraph mcp` starts no server",

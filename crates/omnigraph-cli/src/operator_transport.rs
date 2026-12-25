@@ -14,6 +14,7 @@ pub(crate) struct CapturedTransport {
     endpoint: Url,
     proxy: Option<Url>,
     certificates: Vec<Certificate>,
+    ca_file: Option<String>,
     replace_roots: bool,
 }
 
@@ -32,6 +33,7 @@ impl CapturedTransport {
             Proxy::Environment => environment_proxy(&endpoint, environment)?,
         };
         let mut certificates = Vec::new();
+        let mut ca_file = None;
         let mut replace_roots = false;
         if let Some(ca) = transport.tls.as_ref().and_then(|tls| tls.ca.as_ref()) {
             if proxy.as_ref().is_some_and(|url| url.scheme() == "https") {
@@ -63,13 +65,19 @@ impl CapturedTransport {
                 bail!("configured CA bundle contains no certificates");
             }
             replace_roots = ca.mode == CaMode::Replace;
+            ca_file = Some(ca.file.display().to_string());
         }
         Ok(Self {
             endpoint,
             proxy,
             certificates,
+            ca_file,
             replace_roots,
         })
+    }
+
+    pub(crate) fn ca_file(&self) -> Option<&str> {
+        self.ca_file.as_deref()
     }
 
     pub(crate) fn apply(&self, builder: ClientBuilder) -> Result<ClientBuilder> {
