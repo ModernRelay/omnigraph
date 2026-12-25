@@ -51,8 +51,7 @@ See [server logs and traces](observability.md) for JSON logs, OTLP export and W3
 
 Upgrade the CLI, server and integrations together for contract `1`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
 Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
-requires exactly one `Omnigraph-Http-Api: 1`. Use the exact value `1`.
-Missing, duplicate, combined or unsupported values such as `1.0` and `v1` return
+requires exactly one `Omnigraph-Http-Api: 1`. Missing, duplicate, combined or unsupported values such as `1.0` and `v1` return
 `400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution.
 The header grants no permission and identifies neither package nor storage version.
 
