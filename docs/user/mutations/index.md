@@ -224,7 +224,7 @@ omnigraph mutate --target dev -e 'load csv "s3://imports/knows.csv" into edge:Kn
 ```
 
 The CLI uses `--branch`; HTTP uses the request `branch`, with `main` as the
-omitted default. The statement accepts no `name`, `params` or commit
+omitted default. The statement accepts no `name`, `params`, base (`--from` or `from`) or commit
 precondition (`--if-commit` or `Omnigraph-If-Graph-Commit`). It requires
 `change` on the branch. A source that holds no records is refused. The
 response is a mutation's `ChangeOutput`: the
@@ -347,4 +347,4 @@ loading them, and its [limits](../blobs.md#limits) for the bounds that apply.
 ## Conditional mutations
 
 A mutation can be made to apply only to the graph state the caller read, with
-`--if-commit`; see [conditional mutations](conditional.md).
+`--if-commit`; see [conditional mutations](conditional.md). With `--from <base>` it creates a missing branch before it writes; see [create the branch with the first write](conditional.md#create-the-branch-with-the-first-write).

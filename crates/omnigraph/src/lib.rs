@@ -87,6 +87,10 @@ pub struct MutationReceipt {
     /// The planner's document per table the write validated, in table order;
     /// empty when the mutation staged nothing.
     pub plans: Vec<omnigraph_planner::explain::Explain>,
+    /// The base the request named for `branch`, whether or not it was read.
+    pub base_branch: Option<String>,
+    /// True when this mutation created `branch` from `base_branch`.
+    pub branch_created: bool,
 }
 
 // DST seam: registry access for the harness's Lance-realm fault injector.

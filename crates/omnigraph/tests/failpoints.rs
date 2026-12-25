@@ -3162,6 +3162,317 @@ async fn conditional_edge_insert_loses_the_race(branch: &str) {
     }
 }
 
+/// One insert on the branch `review` that names `main` as its base.
+async fn insert_on_review_from_main(
+    db: &omnigraph::Session,
+    name: &str,
+    expected_head: Option<&str>,
+) -> omnigraph::error::Result<omnigraph::MutationReceipt> {
+    db.mutate_as_with_base_receipt(
+        Some("review"),
+        "main",
+        MUTATION_QUERIES,
+        "insert_person",
+        &helpers::mixed_params(&[("$name", name)], &[("$age", 30)]),
+        None,
+        expected_head,
+    )
+    .await
+}
+
+/// Two mutations name one missing branch, one base and one commit. The one
+/// that creates the branch is held before its first attempt on it, the other
+/// lands, and the creator's failed named head reports the create before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_that_created_its_branch_can_lose_it_to_a_second_writer() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let people = count_rows(&db, "node:Person").await;
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_BRANCH_CREATE_PRE_STAGE);
+    let creator = {
+        let db = Arc::clone(&db);
+        let main_head = main_head.clone();
+        tokio::spawn(
+            async move { insert_on_review_from_main(&db, "creator", Some(&main_head)).await },
+        )
+    };
+    rendezvous.wait_until_reached().await;
+    let winner = insert_on_review_from_main(&db, "winner", Some(&main_head))
+        .await
+        .expect("the branch exists at the named head, so the second write lands");
+    assert_eq!(winner.base_branch.as_deref(), Some("main"));
+    assert!(!winner.branch_created, "the held mutation created it");
+    let winner_head = branch_head_commit_id(dir.path(), "review").await.unwrap();
+    rendezvous.release();
+
+    let error = creator
+        .await
+        .unwrap()
+        .expect_err("the creator's named head no longer holds on its branch");
+    assert!(!rendezvous.timed_out(), "the creator stayed parked");
+    let (cause, evidence) = error.into_completion_evidence();
+    assert!(
+        matches!(evidence, Some(CompletionEvidence::PartlyPublished { .. })),
+        "the failure follows the create: {evidence:?}"
+    );
+    match cause {
+        OmniError::PreconditionFailed {
+            branch,
+            expected,
+            actual,
+        } => {
+            assert_eq!(branch, "review");
+            assert_eq!(expected, main_head);
+            assert_eq!(actual.as_deref(), Some(winner_head.as_str()));
+        }
+        other => panic!("the creator must fail its named head, got: {other}"),
+    }
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "review").await.unwrap(),
+        winner_head,
+        "one write landed"
+    );
+    assert_eq!(
+        count_rows_branch(&db, "review", "node:Person").await,
+        people + 1
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        main_head
+    );
+}
+
+/// A mutation held on its way into the create loses the name to another
+/// creator and goes on as a write to a branch that exists: a named head then
+/// decides, with no effect left, and with the base alone both writes land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_whose_create_loses_the_name_goes_on_as_a_write() {
+    for named_head in [true, false] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(helpers::init_and_load(&dir).await);
+        let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        let expected = named_head.then(|| main_head.clone());
+        let people = count_rows(&db, "node:Person").await;
+
+        let rendezvous =
+            helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CONTROL_PRE_GATES);
+        let late = {
+            let db = Arc::clone(&db);
+            let expected = expected.clone();
+            tokio::spawn(async move {
+                insert_on_review_from_main(&db, "late", expected.as_deref()).await
+            })
+        };
+        rendezvous.wait_until_reached().await;
+        let first = insert_on_review_from_main(&db, "first", expected.as_deref())
+            .await
+            .unwrap_or_else(|err| panic!("named_head={named_head}: the first write lands: {err}"));
+        assert!(first.branch_created, "named_head={named_head}");
+        let first_head = branch_head_commit_id(dir.path(), "review").await.unwrap();
+        rendezvous.release();
+
+        let outcome = late.await.unwrap();
+        assert!(!rendezvous.timed_out(), "named_head={named_head}");
+        if named_head {
+            let error = outcome.expect_err("the branch moved past the named head");
+            assert_eq!(
+                error.completion_evidence(),
+                None,
+                "a mutation that created nothing left no effect"
+            );
+            assert!(
+                matches!(
+                    &error,
+                    OmniError::PreconditionFailed { branch, actual, .. }
+                        if branch == "review" && actual.as_deref() == Some(first_head.as_str())
+                ),
+                "{error}"
+            );
+            assert_eq!(
+                count_rows_branch(&db, "review", "node:Person").await,
+                people + 1
+            );
+        } else {
+            let receipt = outcome.expect("with the base alone the branch is one that exists");
+            assert!(!receipt.branch_created);
+            assert_eq!(receipt.base_branch.as_deref(), Some("main"));
+            assert_eq!(
+                count_rows_branch(&db, "review", "node:Person").await,
+                people + 2
+            );
+        }
+    }
+}
+
+/// A mutation held on its way into the create loses the name to another
+/// creator while its base also moves. The create compares the base first, so
+/// the refusal names the base and leaves no effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_that_loses_the_name_beside_a_moved_base_answers_the_base() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let people = count_rows(&db, "node:Person").await;
+
+    let rendezvous = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CONTROL_PRE_GATES);
+    let late = {
+        let db = Arc::clone(&db);
+        let main_head = main_head.clone();
+        tokio::spawn(async move { insert_on_review_from_main(&db, "late", Some(&main_head)).await })
+    };
+    rendezvous.wait_until_reached().await;
+    insert_on_review_from_main(&db, "first", Some(&main_head))
+        .await
+        .expect("the first write creates the branch and lands");
+    db.mutate(
+        "main",
+        MUTATION_QUERIES,
+        "insert_person",
+        &helpers::mixed_params(&[("$name", "moved")], &[("$age", 30)]),
+    )
+    .await
+    .unwrap();
+    let moved_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    rendezvous.release();
+
+    let error = late
+        .await
+        .unwrap()
+        .expect_err("the base moved past the named head");
+    assert!(!rendezvous.timed_out(), "the late mutation stayed parked");
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect),
+        "a create refused for its base's head left no effect"
+    );
+    let (cause, _) = error.into_completion_evidence();
+    assert!(
+        matches!(
+            &cause,
+            OmniError::PreconditionFailed { branch, expected, actual }
+                if branch == "main"
+                    && expected == &main_head
+                    && actual.as_deref() == Some(moved_head.as_str())
+        ),
+        "{cause}"
+    );
+    assert_eq!(
+        count_rows_branch(&db, "review", "node:Person").await,
+        people + 1,
+        "the first write alone is on the branch"
+    );
+}
+
+/// A branch deleted between a mutation's create and its restart is not
+/// created again: the request answers what the second open answers, marked
+/// as following its create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_branch_deleted_after_a_mutation_created_it_is_not_created_again() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_BRANCH_CREATE_PRE_STAGE);
+    let creator = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move { insert_on_review_from_main(&db, "creator", None).await })
+    };
+    rendezvous.wait_until_reached().await;
+    db.branch_delete("review").await.unwrap();
+    rendezvous.release();
+
+    let error = creator
+        .await
+        .unwrap()
+        .expect_err("the branch is gone when the attempts restart");
+    assert!(!rendezvous.timed_out(), "the creator stayed parked");
+    assert_eq!(error.missing_branch(), Some("review"), "{error}");
+    assert!(
+        matches!(
+            error.completion_evidence(),
+            Some(CompletionEvidence::PartlyPublished { .. })
+        ),
+        "the failure follows the create: {:?}",
+        error.completion_evidence()
+    );
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
+}
+
+/// A branch deleted under a mutation that had opened it is not created again
+/// from the mutation's base: only the first open of a request can find the
+/// branch missing with no effect behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_branch_deleted_under_a_mutation_that_had_opened_it_is_not_created_again() {
+    for (written, named_head) in [(false, false), (false, true), (true, true)] {
+        let case = format!("written={written} named_head={named_head}");
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(helpers::init_and_load(&dir).await);
+        let head = if written {
+            insert_on_review_from_main(&db, "seed", None).await.unwrap();
+            branch_head_commit_id(dir.path(), "review").await.unwrap()
+        } else {
+            db.branch_create("review").await.unwrap();
+            branch_head_commit_id(dir.path(), "main").await.unwrap()
+        };
+        let expected = named_head.then_some(head);
+
+        let rendezvous = helpers::failpoint::Rendezvous::park_first(
+            &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
+        );
+        let held = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move {
+                insert_on_review_from_main(&db, "held", expected.as_deref()).await
+            })
+        };
+        rendezvous.wait_until_reached().await;
+        db.branch_delete("review").await.unwrap();
+        rendezvous.release();
+
+        let error = match held.await.unwrap() {
+            Ok(receipt) => panic!(
+                "{case}: the write landed, branch_created={} commit={}",
+                receipt.branch_created,
+                receipt.commit.is_some()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            !rendezvous.timed_out(),
+            "{case}: the mutation stayed parked"
+        );
+        assert_eq!(
+            error.missing_branch(),
+            Some("review"),
+            "{case}: {error} ({:?})",
+            error.completion_evidence()
+        );
+        assert_ne!(
+            error.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: a later open cannot say the request had no effect"
+        );
+        assert_eq!(
+            db.branch_list().await.unwrap(),
+            vec!["main".to_string()],
+            "{case}: {error}"
+        );
+    }
+}
+
 /// A fresh named branch needs its inherited lineage fallback because it has no
 /// exact branch-head row. If that second read fails after opening the
 /// replacement manifest, the warm handle must keep its previous manifest and

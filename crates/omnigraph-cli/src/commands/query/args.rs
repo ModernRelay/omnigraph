@@ -79,7 +79,7 @@ pub(crate) struct MutateArgs {
     pub(crate) query: Option<PathBuf>,
     /// Inline ad-hoc GQ source — alternative to `--query <path>`. May be
     /// one `branch create`/`branch delete`/`branch merge` statement, which
-    /// takes no name, params, --branch or --if-commit.
+    /// takes no name, params, --branch, --from or --if-commit.
     #[arg(
         short = 'e',
         long = "query-string",
@@ -91,6 +91,12 @@ pub(crate) struct MutateArgs {
     pub(crate) params: ParamsArgs,
     #[arg(long)]
     pub(crate) branch: Option<String>,
+    /// Base branch to create --branch from when it doesn't exist yet, before the
+    /// mutation runs on it. Without this flag a missing branch is an error, never a
+    /// new branch. With --if-commit, a missing branch is created only while this
+    /// base's head is that commit.
+    #[arg(long)]
+    pub(crate) from: Option<String>,
     /// Compare-and-swap: run only while the branch head still equals this commit id
     /// (from `omnigraph query --json` or `omnigraph commit list`). In both embedded
     /// and served modes, a verified mismatch exits 4 only if the command had no
