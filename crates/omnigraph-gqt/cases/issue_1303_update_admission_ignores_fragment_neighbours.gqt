@@ -231,7 +231,7 @@ set write_max_bytes = 2048;
 query retitle_apart_doc_in_two_statements() {
     match { $x: ApartDocTwice, $x.slug = "row000" }
     update $x set { title: "twice" }
-    match { $n: Shared, $n.slug = "nobody" }
+    match { false }
     replace ApartDocTwice { slug: "never", title: "never" }
 }
 
@@ -242,7 +242,7 @@ set write_max_bytes = 2048;
 query retitle_shared_doc_in_two_statements() {
     match { $x: SharedDocTwice, $x.slug = "row000" }
     update $x set { title: "twice" }
-    match { $n: Shared, $n.slug = "nobody" }
+    match { false }
     replace SharedDocTwice { slug: "never", title: "never" }
 }
 

@@ -226,7 +226,8 @@ A query runs against one resolved `ReadTarget`:
    (`PlannedScans`, one per query) and the scan takes it once instead of
    building it again. It takes it only under an identical key: the table
    version the query pinned, the filter, the projection, the index choice,
-   the batch size and any limit Lance applies. A scan with another key, a
+   the batch size, the materialization choice and any limit Lance applies.
+   A scan with another key, a
    full-text read, a ranked read and a replayed plan build their own.
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
@@ -1231,34 +1232,33 @@ retains its complete property projection.
 
 ### Store requests GQ 3 adds over GQ 2
 
-The cross-version job measures every step both versions run under the
-simulation (`scripts/cross-version.py --measure`). After the dropped end scans
-above, three mechanisms still make some steps issue more store requests than
-GQ 2's text did, all on the simulation's one-fragment tables, where a
-fixed per-read cost is not repaid; none adds stored state, and fixing any of
-them would choose an access path by table size, a statistic the planner does
-not read (invariants deny-list), or change Lance:
+The [cross-version job](test-ownership.md#cross-version-comparison)
+compares requests per step on a fixed simulation. Its table states the
+reason and ceiling for each increase. Two sources of extra reads matter
+even when the answers agree.
 
-- An index probe where GQ 2 scanned. A key equality, `in` list or
-  String `@index` predicate probes its BTREE (or NGRAM) whatever the table's
-  size, a fixed rule; GQ 2 could not use a String key's index there. The
-  probe reads the index's root and one page (two requests), which exceeds the
-  one data file GQ 2's scan read. At more than a few fragments the probe
-  reads fewer objects than the scan, and its cost grows with the index depth,
-  not the table.
-- A page reread by concurrent index searches. Several searches of one filter
-  (the arms of an `or`, an `in` list's values, an NGRAM's trigrams) run at
-  once and each misses the same uncached page, since Lance 13's
-  `search_missing_pages` reads outside its cache's loader; each search reads
-  it once. The rereads are bounded by the number of searches, not by rows.
-- A filter pushed where GQ 2 filtered in memory. A respelled read that
-  tests a key equality at the top level pushes it into the scan, and Lance's
-  heuristic late materialization reads the filter column, then fetches the
-  other projected columns (`__id`) of the matching rows: on a one-fragment
-  file that is a second request for it.
+- A scalar index probe can cost more than a scan of a small fragment.
+  A key equality, an `in` list or a String predicate can read a BTREE root
+  and page where the scan read one file. Concurrent searches of a cold
+  page can also fetch it more than once. In Lance 15,
+  `BTreeIndex::evaluate_missing_pages` reads the record batches before
+  inserting the pages in the cache.
+- A pushed filter can read the predicate columns first and take the
+  projected values of matching rows later. This saves bytes for a
+  selective predicate but can read a file again for every matching batch.
+  The same cost applies when a write selects its targets.
 
-Writes respelled for the one-snapshot rule (a group selecting on another
-type) read that type's table too, which GQ 2's sequential text did not.
+For a filtered, pipelined node scan, `NodeRead::scan_batch` asks Lance to
+read projected columns together when a fragment spans more rows than a
+batch **and** all encoded data files together fit the batch byte target.
+The sizes come from the pinned fragments. The check stops at an unknown
+size or when the total exceeds the target. No size probe is issued. In
+every other case Lance keeps its own heuristic, including for a table of
+small fragments where an early projection could read files with no
+matches. This is an I/O choice. Encoded size does not bound decoded memory.
+The projection, filter, row and byte targets, readahead and memory
+accounting stay the same. Planning and execution use the same batch
+settings in the scan key.
 
 ### A `limit` without `order`
 

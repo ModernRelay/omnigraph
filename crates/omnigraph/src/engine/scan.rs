@@ -4,7 +4,7 @@
 use super::*;
 
 use super::operators::memory::WorkMemory;
-use super::planned_scans::{PlannedScans, ScanPlanKey};
+use super::planned_scans::{PlannedScans, ScanBatch, ScanPlanKey};
 use crate::instrumentation::record_node_scan_projection;
 use crate::table_store::{PlannedScan, ScanTuning, TableStore};
 use arrow_schema::SchemaRef;
@@ -177,10 +177,29 @@ impl<'n> NodeRead<'n> {
         })
     }
 
+    fn scan_batch(&self, (rows, bytes): (usize, usize)) -> ScanBatch {
+        // A late take can fetch one file per matching batch. Trade that for
+        // reading the projection up front only if a fragment spans batches
+        // and all encoded data fits the byte target. Capture the choice once:
+        // Lance may learn an unknown file size while planning.
+        let materialize_early = self.filter_expr.is_some()
+            && TableStore::data_file_bytes(&self.ds, bytes as u64).is_some()
+            && self
+                .ds
+                .fragments()
+                .iter()
+                .any(|fragment| fragment.physical_rows.is_some_and(|count| count > rows));
+        ScanBatch {
+            rows,
+            bytes,
+            materialize_early,
+        }
+    }
+
     fn configure(
         &self,
         scanner: &mut ScanTuning<'_>,
-        pipelined_batch: Option<(usize, usize)>,
+        pipelined_batch: Option<ScanBatch>,
     ) -> Result<()> {
         if let Some(enabled) = self.scalar_index {
             scanner.use_scalar_index(enabled);
@@ -189,9 +208,12 @@ impl<'n> NodeRead<'n> {
             scanner.filter_expr(expr.clone());
             scanner.prefilter(true);
         }
-        if let Some((rows, bytes)) = pipelined_batch {
-            scanner.batch_size(rows);
-            scanner.batch_size_bytes(bytes as u64);
+        if let Some(batch) = pipelined_batch {
+            if batch.materialize_early {
+                scanner.materialize_early();
+            }
+            scanner.batch_size(batch.rows);
+            scanner.batch_size_bytes(batch.bytes as u64);
             scanner.pipelined();
         }
         Ok(())
@@ -209,7 +231,7 @@ impl<'n> NodeRead<'n> {
     /// stand for (a read proven empty, which builds no plan). Every setting
     /// `configure` applies to such a read, and the recheck the plan applies
     /// above it, is a member of the key.
-    fn plan_key(&self, batch: (usize, usize), limit: Option<i64>) -> Option<ScanPlanKey> {
+    fn plan_key(&self, batch: ScanBatch, limit: Option<i64>) -> Option<ScanPlanKey> {
         if self.proven_empty {
             return None;
         }
@@ -239,6 +261,7 @@ impl<'n> NodeRead<'n> {
         'static,
         Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>>,
     > {
+        let batch = self.scan_batch(batch);
         if let Some(plan) = self
             .plan_key(batch, limit)
             .and_then(|key| planned.take(&key))
@@ -262,6 +285,7 @@ impl<'n> NodeRead<'n> {
         planned: &PlannedScans,
     ) -> futures::future::BoxFuture<'static, Result<PlannedScan>> {
         let (projection, added) = self.lance_projection();
+        let batch = self.scan_batch(batch);
         let key = self.plan_key(batch, None);
         let planned = planned.clone();
         let built = TableStore::scan_plan_with_filter(&self.ds, projection.as_deref(), |scanner| {
@@ -311,11 +335,11 @@ impl<'n> NodeRead<'n> {
     }
 
     /// The Lance plan of this read: the projection, the pushed filter as a
-    /// prefilter, the `(rows, bytes)` batch override, bounded readahead and
+    /// prefilter, the batch size and materialization choice, bounded readahead and
     /// I/O buffer of a pipelined read, then `configure` (nearest).
     pub(super) fn plan(
         &self,
-        pipelined_batch: Option<(usize, usize)>,
+        pipelined_batch: Option<ScanBatch>,
         configure: impl FnOnce(&mut ScanTuning<'_>) -> Result<()>,
     ) -> futures::future::BoxFuture<
         'static,

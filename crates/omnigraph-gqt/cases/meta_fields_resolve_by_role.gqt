@@ -317,6 +317,18 @@ query bare_id_is_not_the_identity() {
 
 --- expect error: T6: type `Person` has no property `id`; the system identity is `$p.@id`
 
+--- query
+query aggregate_identity_without_order() {
+    match { $p: Person }
+    return { count($p.@id) }
+}
+
+--- expect unordered
+{"p.@id":2}
+
+--- expect shape
+p.@id: I64
+
 --- mutate
 query unlink($who: String) {
     match { $x: Knows, $x.@src = $who }

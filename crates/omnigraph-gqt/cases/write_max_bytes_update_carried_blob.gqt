@@ -409,7 +409,7 @@ set write_max_bytes = 2047;
 query retitle_one_byte_short() {
     match { $x: Doc, $x.slug = "big" }
     update $x set { title: "new" }
-    match { $n: Shared, $n.slug = "nobody" }
+    match { false }
     replace Doc { slug: "never", title: "never" }
 }
 
@@ -433,7 +433,7 @@ set write_max_bytes = 2048;
 query retitle_exact() {
     match { $x: Doc, $x.slug = "big" }
     update $x set { title: "new" }
-    match { $n: Shared, $n.slug = "nobody" }
+    match { false }
     replace Doc { slug: "never", title: "never" }
 }
 
@@ -479,7 +479,7 @@ set write_max_bytes = 2047;
 query carry_after_patch_still_counts_the_payload() {
     match { $x: Doc, $x.slug = "big" }
     update $x set { title: "new" }
-    match { $n: Shared, $n.slug = "nobody" }
+    match { false }
     replace Doc { slug: "never", title: "never" }
 }
 

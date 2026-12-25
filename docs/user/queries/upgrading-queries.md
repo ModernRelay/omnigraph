@@ -98,7 +98,9 @@ the fix.
 | `--mode merge`, `mode merge` | `replace` | the same |
 | a quoted edge name, `$d "knows" $x` | the bare name, `$d knows $x` | `Q012` |
 | a bare return alias, `return { $p.name as n } order { n }` | the alias written as the name it binds, `as $n`, and read as `$n` in `order`; the result column is still `n` | `Q026`; `Q024` for the `order` key |
-| a bare return alias with a binding's or parameter's name, `return { $q.name as p }` beside `$p` | another alias | `Q026`, then `T68` |
+| a return alias that collides with a binding, as in `count($n.name) as n` | Rename the binding everywhere to keep the result column, as in `count($node.name) as $n`. Changing the alias changes the output name. | `Q026`, then `T68` |
+| `[] as empty` without an element type | Declare `$empty: [String]`, pass `[]` and return `$empty` to preserve the old list type. | `T7` |
+| `order { $p.@id }` after `return { count($p.@id) }` | Remove the order for a single row. For multiple groups, order by a returned key when the order matters. | `T42` |
 | an edge declared `In`, `And`, `Or`, `Not`, `Is` or `Null`, read as `$d in $x` | the edge renamed in the schema under `@rename_from`, its identity and data kept; until then, an edge binding `$k: In` reaches it, and `$d in $x` is membership | refused when the schema is admitted; `T7` for the triple |
 | a read named after a registry function or an element keyword, `query count()`; a read named `search`, `match_text` or `fuzzy` whose body makes that call | the read renamed to the first `<name>_<n>` from 2 no declaration uses, `count_2`, printed for review since a caller invokes a read by its name; renamed, the call is the older function again and prints its own fix | `T74`; `T69` for the call |
 
