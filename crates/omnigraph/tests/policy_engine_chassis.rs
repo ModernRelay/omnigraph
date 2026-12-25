@@ -408,8 +408,8 @@ async fn mutate_as_allows_when_policy_permits_actor() {
     .expect("act-allowed should be able to Change on main");
 }
 
-/// `act-allowed` holds `change` alone; `act-reader-writer` holds `read` and
-/// `change` on every branch.
+/// Both actors may change data and create an unprotected branch. Only
+/// `act-reader-writer` may select rows.
 const READ_GATE_POLICY_YAML: &str = r#"
 version: 1
 groups:
@@ -426,6 +426,12 @@ rules:
       actors: { group: readers }
       actions: [read]
       branch_scope: any
+  - id: writers-create
+    allow:
+      actors: { group: writers }
+      actions: [branch_create]
+      branch_scope: any
+      target_branch_scope: unprotected
 "#;
 
 /// A write with a `match` reads stored data to select its rows, and its
@@ -467,6 +473,22 @@ async fn a_write_with_a_match_needs_read_as_well_as_change() {
             other => panic!("{query}: expected a read denial, got {other:?}"),
         }
     }
+    let first_write = async |actor| {
+        db.mutate_as_with_base_receipt(
+            Some("review"),
+            "main",
+            MUTATION_QUERIES,
+            "set_age",
+            &set_age,
+            Some(actor),
+            None,
+        )
+        .await
+    };
+    assert_denied(
+        first_write("act-allowed").await,
+        "match on a missing branch",
+    );
     assert_eq!(
         db.list_commits(None).await.unwrap()[0].graph_commit_id,
         before_head,
@@ -479,6 +501,12 @@ async fn a_write_with_a_match_needs_read_as_well_as_change() {
         "a refused match write writes nothing: no table version, no staged file"
     );
 
+    assert!(
+        first_write("act-reader-writer")
+            .await
+            .unwrap()
+            .branch_created
+    );
     db.mutate_as(
         "main",
         MUTATION_QUERIES,
@@ -607,6 +635,45 @@ async fn forked_loads_check_both_branches_before_validation_or_publication() {
         ));
     }
     assert_eq!(physical_tree(dir.path()), before);
+}
+
+/// contract: E6. A mutation that names a base needs the creation grant whether
+/// or not its branch exists, and is refused before any effect without it.
+#[tokio::test]
+async fn a_mutation_that_names_a_base_needs_the_creation_grant_whatever_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = init_with_policy_and_feature_branch(&dir, "team").await;
+    let before = physical_tree(dir.path());
+    let mutate = async |target: &str, actor: &str| {
+        db.mutate_as_with_base_receipt(
+            Some(target),
+            "main",
+            MUTATION_QUERIES,
+            "insert_person",
+            &helpers::mixed_params(&[("$name", "Eve")], &[("$age", 30)]),
+            Some(actor),
+            None,
+        )
+        .await
+    };
+    for target in ["new", "team"] {
+        assert_denied(
+            mutate(target, "act-edit").await,
+            "a mutation with a base by an actor who may change both branches and create neither",
+        );
+        assert_denied(
+            db.mutation_claim_branch(target, "main", Some("act-edit"))
+                .await,
+            "claim",
+        );
+    }
+    assert_eq!(physical_tree(dir.path()), before);
+
+    let created = mutate("new", "act-seed").await.unwrap();
+    assert!(created.branch_created);
+    let written = mutate("team", "act-seed").await.unwrap();
+    assert!(!written.branch_created);
+    assert_eq!(written.base_branch.as_deref(), Some("main"));
 }
 
 #[tokio::test]

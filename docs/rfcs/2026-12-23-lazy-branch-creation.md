@@ -3,7 +3,7 @@ rfc: "2026-12-23-lazy-branch-creation"
 title: "Lazy branch creation"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: in-progress
 authors:
   - azimafroozeh
 created: 2026-12-23
@@ -59,7 +59,9 @@ branch; `load --from`; the named head on a branch that exists; GQ syntax. A
 caller that names a base on its first write and never calls `branch create`
 stores nothing for the branch before that write. A branch that is written
 costs today's create and write, and one open of the missing branch before
-them.
+them. From a base other than `main`, that open can also cost the create one
+more read of the base, as it does today for a refused write followed by
+`branch create`.
 
 Contract: keeps `E2`, `E4`, `branch:1`, `D4`; changes `write:3`, `E6`, `G7`,
 `branch+branch` and the two-step list of Kinds (`D14`)
@@ -141,7 +143,10 @@ name the detail.
   is compared by the commit a read of it returns. With a named head, a name
   another branch holds is refused, with that branch's head as `actual`. A
   retry after a lost answer is refused when the first attempt published a
-  commit: the branch's head is now that commit, and `actual` names it.
+  commit: the branch's head is now that commit, and `actual` names it. One
+  order is fixed: the create compares the base before it tries the name. So
+  when another request creates the target and the base also moves, both
+  after this request's first open, the answer names the base.
 - **Of two requests that name one missing branch, one base and one commit,
   one write lands.** The other answers `precondition_failure` with the
   first's commit. The request that created the branch can be the one that
@@ -169,32 +174,37 @@ name the detail.
   `effects: partial`, and an opaque failure reports `unknown`, as after a
   load's fork. The same request sent again runs on that branch. A mutation
   that stages nothing still creates the branch: its answer has
-  `branch_created: true` and no commit. The create runs at most once in a
-  request.
+  `branch_created: true` and no commit. So does a mutation that does not
+  typecheck: the attempt checks it on its branch, after the create, and its
+  refusal follows the create. The create runs at most once in a request.
 - **Some requests are refused before any effect.** A base on a statement
-  sent through `mutate` (`branch …`, `commit …`, `load csv`), on a write
-  `as commit` or `as unattached branch`, on a stored read, or equal to a
-  target other than `main`. Each answers `bad_request` (400), as a stored
-  mutation that names a snapshot does, and the CLI refuses a statement with a
-  base as it refuses one with `--if-commit` today. When the target is
-  missing: a base that does not exist is `not_found` naming the base, and
-  every refusal `branch create <target> --from <base>` has today applies,
+  sent through `mutate` (`branch …`, `commit …`, `load csv`), on a read
+  declaration, on a write `as commit` or `as unattached branch`, on a stored
+  read, or equal to a target other than `main`. Each answers `bad_request`
+  (400), as a stored mutation that names a snapshot does, and the CLI refuses
+  a statement with a base as it refuses one with `--if-commit` today. When
+  the target is missing: a base that does not exist is `not_found` naming the
+  base, and every refusal `branch create <target> --from <base>` has today
+  applies,
   among them a name above or below a live branch's, such as `team/a/x`
   beside `team/a` (`branch_exists`), an export in progress, and a schema
   state that does not validate. When the target exists the base is not read,
-  as a load does not read it.
+  as a load does not read it. Its name is still checked, as beside `main`.
 - **With target `main` the base is ignored at every door.** No equality
   refusal and no `branch_create` check, as a load ignores a base beside
   `main`. The route refusals above still apply, and `base_branch` echoes the
-  base, as a load's report does.
+  base, as a load's report does. One check remains: a base whose name no
+  branch can have is refused, as a load refuses it.
 - **A branch that is not ready or pending retirement is not missing.** A
   not-ready branch answers `branch_not_ready` to every request until
   `branch delete` removes it, and the same request then creates it. A
   retirement-pending branch answers `branch_deleted` until the next
-  `branch delete` finishes it. So does a target deleted under an attempt that
-  had opened it. A branch deleted between this request's create and its
-  restart answers what that open answers, marked as following the create,
-  and the create does not run again.
+  `branch delete` finishes it. A target deleted under an attempt that had
+  opened it answers `not_found` from a later open, which cannot say that the
+  request had no effect, so the create does not run for it. The same request
+  sent again is a first write to a missing branch. A branch deleted between
+  this request's create and its restart answers what that open answers,
+  marked as following the create, and the create does not run again.
 - **A missing branch with no base stays refused.** `not_found`, HTTP 404: a
   missing branch can be a typo, so it must not become a fork that holds the
   data. Over HTTP and MCP the mutation handlers end this 404 with "; pass
@@ -213,13 +223,18 @@ name the detail.
 - **Under `--claim` a direct command reads the branch list first.** A direct
   mutation that names a base claims `main` when it will create its branch,
   where the branch's row is published, and the target otherwise, as
-  `claim_for_load` does. The refusals above and both grants are checked
-  before the claim, as `load_claim_branch` asks a load's grants. This is the
-  one path that looks.
+  `claim_for_load` does. Four checks come before the claim: the route
+  refusals above, a base equal to the target, a base that does not exist,
+  and both grants, as `load_claim_branch` asks a load's grants. A refusal the
+  create itself makes follows the claim, as a load's does: a name the create
+  cannot take, an export in progress, a schema state that does not validate,
+  and a named head the base does not hold. The command then reports
+  `effects: partial` and exits 2. This is the one path that looks.
 - **For operators, the create inside a mutation is today's create.** It
   takes the schema gate's exclusive side, and creates contend for a version
   on `main`. Both costs now fall inside a write call, for the first write of
-  a branch.
+  a branch. A first write refused for a moved base takes the gate too: the
+  comparison is made under it.
 
 ## Design
 
@@ -267,7 +282,13 @@ needed: the open is the authority on whether the branch exists, and a look
 can be stale by the time of the open. A write whose branch exists reads
 nothing more than it reads today, except a direct command under `--claim`.
 The price is on the path that creates: one open of a branch that does not
-exist, before the create.
+exist, before the create. That open has one side cost. A handle keeps the
+view of one branch besides the branch it is bound to, and the open of
+another branch discards it (`validated_cached_coordinator`,
+`crates/omnigraph/src/db/omnigraph.rs`). When that view was the base's, the
+create reads the base again. A handle bound to `main` creates from `main`
+with no such read, and a refused write followed by `branch create` costs the
+same today.
 
 ### The create
 
@@ -296,10 +317,11 @@ exist, before the create.
   `BranchExists` with the target itself as the live name lost it to another
   creator. The mutation goes on: with a named head the head decides, and with
   the base alone the branch is one that exists. Any other `BranchExists` is
-  an overlapping name and is returned.
+  an overlapping name and is returned. A create refused for its base's head
+  has not tried the name.
 - **One seam follows the create.** A ***seam***, a named point where a test
   stops or fails an operation, sits after the create:
-  `mutate.post_branch_create_pre_stage`, the twin of
+  `mutation.post_branch_create_pre_stage`, the twin of
   `load.post_branch_create_pre_stage`.
 
 ### Entry point
@@ -349,8 +371,10 @@ The pull request that implements the behaviour changes these in
   unless its branch was deleted after its commit reached a branch other than
   its base, by a merge elsewhere or by a branch started from it. The second
   send then creates the branch again and applies.
-- **`branch+branch`.** A mutation that loses the name to another creator is
-  not refused: it goes on as a write to a branch that exists.
+- **`branch+branch`.** A mutation whose create loses the name to another
+  creator is not refused for it: it goes on as a write to a branch that
+  exists. Its create compares a named head with the base first, so a base
+  that also moved refuses the mutation, naming the base.
 
 `D4` is kept and made no easier to reach. The condition stays the whole head,
 and it now also covers the base of a branch that does not exist yet: any
@@ -478,13 +502,14 @@ cannot express it.
   deleted and written again with the base alone, and refused with the named
   head; a failed write after the create, then the same request succeeding; a
   not-ready target before and after `branch delete`; a retirement-pending
-  target; a fault at the seam after the create, on the host that runs
-  `--- seam`; a mutation with a base on a branch that exists and the same
+  target; a fault at the seam after the create, a create whose publication
+  is in doubt or whose acknowledgement is lost, and a write in doubt after
+  the create, each followed by the same request, on the host that runs
+  `--- seam`; the same request after its branch was merged and deleted; a
+  mutation with a base on a branch that exists and the same
   mutation without one, under equal `--- expect requests` lines, on the host
   that runs them.
-- **Engine (`crates/omnigraph/tests/`):** the head start that names its
-  head, equal heads creating and unequal heads refusing before any effect,
-  beside the branch-create tests; two sessions that name one missing branch,
+- **Engine (`crates/omnigraph/tests/`):** two sessions that name one missing branch,
   one base and one commit, one write landing, and the creator losing while
   held at the seam after its create, in `failpoints.rs` (reason:
   concurrency; a session line of a concurrent block takes no base and no
@@ -500,17 +525,19 @@ cannot express it.
 - **CLI (`crates/omnigraph-cli/tests/`):** the flag on both forms; a direct
   command with a base and a stale head on a missing branch exiting 4 with
   `branch` the base, and one whose write fails after its create exiting 2;
-  the look, the refusals and the claim on `main` under `--claim`; a newer
-  client against an older server, beside
-  `remote_if_commit_fails_closed_against_an_older_server`.
+  the look, the refusals and the claim on `main` under `--claim`; the request
+  a newer client sends, which carries `from` only when the command names a
+  base, so an older server accepts every other mutation.
 - **`forbidden_apis.rs`:** the new entry point's line.
-- **Cost (`crates/omnigraph-dst/cost_table.txt`):** three new rows from one
-  scenario: a mutation with no base on a missing branch, one that creates its
-  branch, and the same one on a branch that exists.
+- **Cost (`crates/omnigraph-dst/cost_table.txt`):** six new rows from one
+  scenario run twice on a fresh handle. With a base: a mutation with no base
+  on a missing branch, one that creates its branch, and the same one on the
+  branch that exists. Without one: `branch create`, then the same two writes.
 
 Acceptance: every test green; no existing line of the golden moves; the
-creating row is explained against the `BranchCreate` row and the other two
-new rows, each differing line with its cause.
+creating row equals the refused row, the `branch create` row and the first
+write after it added together, and the write with a base on a branch that
+exists equals the second write after a `branch create`.
 
 ## Rollout
 
@@ -558,3 +585,56 @@ None that acceptance waits on.
     that instant.
   - **Whose head a failed named head reports.** The detail names the branch.
     Rejected: leaving the caller to infer it.
+- 2026-12-24: Implemented, both rollout steps in one pull request.
+  `implementation` is `in-progress` and not `complete` while this RFC is a
+  draft: `complete` follows the maintainer decision that accepts it. Three
+  sentences are added: a first write refused for a moved base takes the
+  create's gate; a mutation that does not typecheck still creates its
+  branch; the seam joins the hunt's window list as one no workload crosses.
+  Seven sentences of the body are superseded and rewritten:
+  - **A lost name beside a moved base.** The guide and the contract line said
+    a mutation that loses the name is never refused for it. The create
+    compares the base before it tries the name, so when both happen after the
+    request's first open, the request is refused naming the base. Both orders
+    refuse or land safely; this one keeps the comparison where the decision
+    of 2026-12-23 put it.
+  - **A read declaration with a base.** The refusals before any effect did
+    not list it. A read parses as a declaration that publishes to its branch,
+    so it reached the create and was refused only by the attempt after it. It
+    is refused with the other shapes, and under `--claim` before the claim.
+  - **A target deleted under an attempt that had opened it.** The guide said
+    it answers `branch_deleted`. It answers `not_found` from the open of the
+    next attempt, and no create follows: only a request's first open can find
+    the branch missing with no effect behind it.
+  - **The cost rows.** Evidence listed three new rows, explained against the
+    golden's `BranchCreate` row, which sums every create of another scenario.
+    The scenario now also runs without a base, so the creating row is read
+    against a `branch create` and a write measured on the same handle state.
+  - **The seam's name.** Design said `mutate.post_branch_create_pre_stage`. It
+    is `mutation.post_branch_create_pre_stage`: every seam a mutation crosses
+    carries that family word, and the seam tooling selects by it.
+  - **The head start's evidence.** Evidence listed an engine test of the head
+    start that names its head, beside the branch-create tests. The start is
+    reached only through the new entry point, which keeps that entry point
+    the one new one, so its two outcomes are held by the GQT cells of the
+    table.
+  - **The older server's evidence.** Evidence listed a test beside
+    `remote_if_commit_fails_closed_against_an_older_server`, which stops at
+    contract discovery before any body is sent. The property is the request a
+    newer client sends, and the test pins that.
+- 2026-12-24: Review of the implementation. Three statements of the body are
+  narrowed, with no change of behaviour:
+  - **What precedes the claim.** The body said the refusals and both grants
+    are checked before the claim. A direct command checks the route, the
+    base's identity and existence, and the grants. A refusal the create
+    itself makes follows the claim, as a load's does.
+  - **A base beside `main` or beside a branch that exists.** The body said
+    the base is ignored there, and not read. Its name is still checked at
+    every door, as a load's is.
+  - **The price of the creating path.** The body said one open of the missing
+    branch. From a base other than `main` that open can cost the create one
+    more read of the base.
+
+  Evidence gains four cases: the same request after its branch was merged
+  and deleted (`G7`), a create left in doubt, a create whose acknowledgement
+  is lost, and a write in doubt after the create.

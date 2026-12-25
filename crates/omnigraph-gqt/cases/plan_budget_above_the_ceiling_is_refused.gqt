@@ -47,6 +47,21 @@ query rename() @budget(plan: 11) { match { $p: Person, $p.handle = "ada" } updat
 
 --- expect error: type error: T89: `rename` declares `@budget(plan: 11)`, above this session's ceiling `plan_budget_limit` = 10
 
+--- mutate branch: review from: main
+set plan_budget_limit = 10;
+query create_branch() @budget(plan: 11) { insert Person { handle: "bob", name: "Bob" } }
+
+--- expect error: type error: T89: `create_branch` declares `@budget(plan: 11)`, above this session's ceiling `plan_budget_limit` = 10
+
+--- query
+branch list
+
+--- expect unordered
+{"name":"main"}
+
+--- expect shape
+name: String
+
 --- query
 query names() { match { $p: Person } return { $p.name } }
 

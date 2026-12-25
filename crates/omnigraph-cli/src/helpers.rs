@@ -346,12 +346,16 @@ impl std::error::Error for ContradictoryReply {}
 /// the wording never drifts from the source variant.
 pub(crate) fn precondition_failed_cli(
     message: String,
+    branch: String,
     expected: String,
     actual: Option<String>,
 ) -> PreconditionFailedCli {
     let mut output = ErrorOutput::message(message);
-    output.precondition_failure =
-        Some(omnigraph_api_types::PreconditionFailureOutput { expected, actual });
+    output.precondition_failure = Some(omnigraph_api_types::PreconditionFailureOutput {
+        expected,
+        actual,
+        branch: Some(branch),
+    });
     PreconditionFailedCli {
         output,
         http_status: None,
@@ -628,7 +632,7 @@ pub(crate) fn resolve_query_path(
 pub(crate) fn select_named_query(
     query_file: QueryFile,
     requested_name: Option<&str>,
-) -> Result<(String, Vec<omnigraph_compiler::query::file::Param>)> {
+) -> Result<omnigraph_compiler::query::file::QueryDecl> {
     let queries = match query_file.body.into_read_declarations() {
         Ok(queries) => queries,
         Err(message) => bail!("{message}"),
@@ -646,7 +650,7 @@ pub(crate) fn select_named_query(
         bail!("query file contains multiple queries; pass --name");
     };
 
-    Ok((query.name, query.params))
+    Ok(query)
 }
 
 pub(crate) fn query_params_from_json(
@@ -678,6 +682,7 @@ pub(crate) fn branch_statement_change_request(query_source: &str) -> ChangeReque
         name: None,
         params: None,
         branch: None,
+        from: None,
         settings: None,
     }
 }

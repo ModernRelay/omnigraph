@@ -199,5 +199,5 @@ then dated RFCs by date.
 | [2026-12-01](2026-12-01-lean-harness-for-the-gq-core.md) | A Lean harness for the GQ core | maintainer | draft | in-progress |
 | [2026-12-02](2026-12-02-infrastructure-for-specialized-storage-formats.md) | Infrastructure for specialized storage formats: the catalog writer | maintainer | draft | partial |
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
-| [2026-12-23](2026-12-23-lazy-branch-creation.md) | Lazy branch creation | maintainer | draft | not-started |
+| [2026-12-23](2026-12-23-lazy-branch-creation.md) | Lazy branch creation | maintainer | draft | in-progress |
 | [2026-12-23](2026-12-23-relocated-cluster-and-graph-roots.md) | Relocated cluster and graph roots | maintainer | accepted | in-progress |

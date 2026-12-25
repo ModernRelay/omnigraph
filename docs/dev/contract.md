@@ -221,9 +221,11 @@ Operation names are those of the shared inventory in
 | `maintain` | `optimize`, `index build`, `index rebuild` |
 | `reclaim` | `cleanup`; removing a graph from a cluster deployment |
 
-Two operations are two steps:
+Three operations are two steps:
 
 - `load` onto a branch that does not exist yet: `branch`, then `write` `D14`.
+- `mutate`, or `query invoke` of a stored mutation, with a base onto a branch
+  that does not exist yet: `branch`, then `write` `D14`.
 - `branch merge` that also deletes its source: `merge`, then `branch`. The
   delete applies only while the source's head is the commit the merge read.
 
@@ -296,7 +298,9 @@ denied write changes nothing. A rule for branch creation or merge can
 constrain both the source and destination. Both must match the same rule.
 A fork from a commit uses its authoring branch as the source. A load that
 would fork, including a check, needs the same creation grant as an explicit
-fork as well as permission to change the target.
+fork as well as permission to change the target. A mutation that names a
+base and a target other than `main` needs that grant too, whether or not it
+forks.
 A direct CLI write to a cluster graph uses
 that cluster's policy. Reads through the engine or the
 direct CLI are not checked `D9`, and a direct or embedded caller states its
@@ -378,7 +382,7 @@ and where a wait is long today is in `D7` and `D8`.
 | `write+reclaim` | `main` moved before `cleanup` began: the `cleanup` is refused |
 | `schema+branch` | Another branch is live: the apply is refused `D6` |
 | `schema+maintain` | A schema apply lands first: the maintenance may be refused |
-| `branch+branch` | Both create the same name: one wins |
+| `branch+branch` | Both create the same name: one wins. A mutation whose create loses the name to another creator is not refused for it: it goes on as a write to a branch that exists. Its create compares a named head with the base first, so a base that also moved refuses the mutation, naming the base |
 | `maintain+maintain` | A second `optimize` or `index build` is started without the server |
 | `maintain+reclaim` | `optimize` published first: the `cleanup` is refused |
 | `reclaim+reclaim` | Two removals of one graph: one wins |
@@ -532,8 +536,13 @@ Full rules: [queries](../user/queries/index.md),
    between (a lost update), which cannot happen inside one mutation.
    `blob put` and `blob clear` can require the cell's ETag instead, and
    `commit publish` always requires the commit the proposal was built on.
+   On a branch that does not exist yet, a write that names a base and a
+   head creates the branch only if that commit is the base's head when the
+   create registers it `G2`. The branch starts there, and the write then
+   applies under the first sentence.
    *Named:* compare-and-set on the branch head [K17, ch. 7]: the caller's
-   read and write become one transaction, or nothing is written.
+   read and write become one transaction, or no data is written. A write
+   refused after it created its branch leaves that branch `D14`.
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.
@@ -759,7 +768,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [#1749](https://github.com/ModernRelay/omnigraph/issues/1749): the live-Azure qualification tests |
 | `G5` | `read+reclaim` | Nothing coordinates `cleanup` with a running read. A read of a commit the keep rule drops is refused as reclaimed if the removal came first, and can fail with an untyped error if the removal lands while it runs. No test covers it | Invariant 3 |
 | `G6` | `write.changes` | A repeated `upsert`, `replace` or load row and an `update` assigning a Blob can publish a commit without changing a value. An empty load publishes a commit. A `skip` load that rejects every record publishes none (`write:8`) | [GQ 3](../rfcs/2026-11-07-gq-3.md) |
-| `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. Recorded operations do carry one | No design yet |
+| `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. A write that names a base and a head is safe to send again unless its branch was deleted after its commit reached a branch other than its base, by a merge elsewhere or by a branch started from it: the second send then creates the branch again and applies. Recorded operations do carry one | No design yet |
 | `G8` | `write:4` | There is no revert. Undo is a hand-written inverse commit, or a branch started at the earlier commit | No design yet |
 | `G9` | Definitions, Commit | A commit records its actor only | No design yet |
 | `G10` | `read:8` | The feed is polled. It filters by kind, type and operation, with no condition over the changed entities | No design yet |
@@ -792,7 +801,7 @@ says so in its contract line.
 | `D9` | `E6` | Reads are checked at the server only. Policy scope stops at the branch class. A write with no `match` needs no permission to read, so a refusal such as `key_conflict` can name an entity on a branch its caller cannot read. A denial is recorded in server logs only | Check reads at every door? Scope by type and property? Require read for a write with no `match` that can still reveal? Record denials where an operator can read them? |
 | `D11` | `reclaim:4` | `optimize` does not rewrite every file that holds a deleted value | An erasure path? |
 | `D12` | `E4`, Kinds | A stream that fails after its headers ends in a cut-off body. A merge that deletes its source can report success when the delete failed | Every failure typed? |
-| `D14` | Kinds | A load onto a new branch is two steps | One commit? |
+| `D14` | Kinds | A load or a mutation onto a new branch is two steps | One commit? |
 | `D15` | `E4` | The CLI's direct `schema apply` reports a version number and no commit id; the engine and a served deployment name the commit | Name the commit at every door? |
 | `D16` | `E5` | A served request can raise six resource settings (`traversal_work_limit`, `read_work_limit`, `plan_budget_limit`, `query_memory_bytes`, `write_max_bytes`, `load_source_max_bytes`) up to the larger of the server's value and the built-in default, so a budget an operator set below the default can be raised back to it | The server's value as the ceiling? |
 | `D17` | `maintain:3` | Maintenance runs only when asked, so at a steady write rate the debt grows until an operator acts, and `optimize` then makes writers on `main` wait | Who runs maintenance when the work never stops: a reconciler started by a threshold, or only the operator? |

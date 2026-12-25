@@ -4164,6 +4164,247 @@ fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
     assert_eq!(parse_stdout_json(&verify)["rows"][0]["p.age"], 31);
 }
 
+/// `mutate --from` creates a missing branch before the write, under the base's
+/// head when `--if-commit` names one: a stale head exits 4 and creates
+/// nothing, and a write that fails after its create exits 2.
+#[test]
+fn mutate_from_creates_a_missing_branch_embedded() {
+    const FIND_PERSON: &str =
+        "query find($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+    const ADD: &str =
+        "query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }";
+
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let mutate = |name: &str, branch: &str, extra: &[&str]| {
+        let mut command = cli();
+        command
+            .arg("mutate")
+            .arg("--target")
+            .arg(&graph)
+            .arg("-e")
+            .arg(ADD)
+            .arg("--params")
+            .arg(format!(r#"{{"name":"{name}","age":40}}"#))
+            .args(["--branch", branch])
+            .args(extra)
+            .arg("--json");
+        command
+    };
+    let read = output_success(
+        cli()
+            .arg("query")
+            .arg("--target")
+            .arg(&graph)
+            .arg("-e")
+            .arg(FIND_PERSON)
+            .arg("--params")
+            .arg(r#"{"name":"Alice"}"#)
+            .arg("--json"),
+    );
+    let main_head = parse_stdout_json(&read)["graph_commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let missing = mutate("Zoe", "review", &[]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&missing)["code"], "not_found");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("pass --from <BASE>"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    let read_missing = cli()
+        .arg("mutate")
+        .arg("--target")
+        .arg(&graph)
+        .arg("-e")
+        .arg(FIND_PERSON)
+        .arg("--params")
+        .arg(r#"{"name":"Alice"}"#)
+        .args(["--branch", "review", "--json"])
+        .output()
+        .unwrap();
+    assert!(!read_missing.status.success());
+    assert!(
+        !String::from_utf8_lossy(&read_missing.stderr).contains("pass --from"),
+        "a read is not told to pass a base it would be refused with: {}",
+        String::from_utf8_lossy(&read_missing.stderr)
+    );
+
+    let created = parse_stdout_json(&output_success(&mut mutate(
+        "Zoe",
+        "review",
+        &["--from", "main", "--if-commit", &main_head],
+    )));
+    assert_eq!(created["branch"], "review");
+    assert_eq!(created["branch_created"], true);
+    assert_eq!(created["base_branch"], "main");
+
+    output_success(&mut mutate("Yan", "main", &[]));
+    let stale = mutate(
+        "Xia",
+        "late",
+        &["--from", "main", "--if-commit", &main_head],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(
+        stale.status.code(),
+        Some(4),
+        "stderr: {}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    let body = parse_stdout_json(&stale);
+    assert_eq!(body["precondition_failure"]["branch"], "main");
+    assert_eq!(body["precondition_failure"]["expected"], main_head);
+    assert_eq!(
+        body["disposition"],
+        serde_json::json!({"effects":"none","action":"refresh"})
+    );
+
+    let partial = mutate("Alice", "partial", &["--from", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&partial.stderr)
+    );
+    let body = parse_stdout_json(&partial);
+    assert!(body["key_conflict"].is_object(), "{body}");
+    assert_eq!(body["disposition"]["effects"], "partial");
+
+    let listing = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "list", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(
+        listing["branches"],
+        serde_json::json!(["main", "partial", "review"])
+    );
+}
+
+/// Under `--claim`, a mutation that names a base claims `main` when it creates
+/// its branch and its own branch otherwise. A refusal for its route, its own
+/// base or a missing base precedes the claim. No base: `--from` is hinted.
+#[test]
+fn a_mutation_that_creates_its_branch_claims_main() {
+    const ADD: &str =
+        "query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }";
+    const FIND: &str =
+        "query find($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    );
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    let mutate_fork = |name: &str, claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["mutate", "-e", ADD, "--branch", "forked", "--from", "main"])
+            .arg("--params")
+            .arg(format!(r#"{{"name":"{name}","age":40}}"#))
+            .args(claim)
+            .arg("--json")
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    assert_eq!(epoch_of("main"), Some(1));
+
+    let fenced = output_failure(&mut mutate_fork("Zoe", &[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+
+    output_success(&mut mutate_fork("Zoe", &["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(2), Some(0)));
+
+    output_success(&mut mutate_fork("Yan", &["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(2), Some(1)));
+
+    for (query, params, branch, base, refusal) in [
+        (
+            ADD,
+            r#"{"name":"Xia","age":40}"#,
+            "other",
+            "nowhere",
+            "branch 'nowhere' not found",
+        ),
+        (
+            ADD,
+            r#"{"name":"Xia","age":40}"#,
+            "solo",
+            "solo",
+            "cannot be its own base",
+        ),
+        (
+            FIND,
+            r#"{"name":"Alice"}"#,
+            "reader",
+            "main",
+            "--claim requires a command that publishes",
+        ),
+    ] {
+        let refused = output_failure(
+            cli()
+                .args(["mutate", "-e", query, "--params", params])
+                .args(["--branch", branch, "--from", base, "--claim", "--json"])
+                .arg("--target")
+                .arg(&graph),
+        );
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(said.contains(refusal), "{branch} from {base}: {said}");
+        assert_eq!(
+            (epoch_of("main"), epoch_of(branch)),
+            (Some(2), None),
+            "{branch} from {base} is refused before a claim on `main` and creates nothing"
+        );
+    }
+
+    let unclaimed = output_failure(
+        cli()
+            .args(["mutate", "-e", ADD, "--params"])
+            .arg(r#"{"name":"Wim","age":40}"#)
+            .args(["--branch", "absent", "--claim", "--json"])
+            .arg("--target")
+            .arg(&graph),
+    );
+    assert!(
+        String::from_utf8_lossy(&unclaimed.stderr).contains("pass --from <BASE>"),
+        "a missing branch under --claim is told of --from: {}",
+        String::from_utf8_lossy(&unclaimed.stderr)
+    );
+    assert_eq!((epoch_of("main"), epoch_of("absent")), (Some(2), None));
+}
+
 /// An older server cannot establish the current HTTP contract. Discovery must
 /// stop even a conditional mutation before its data request is dispatched.
 #[test]

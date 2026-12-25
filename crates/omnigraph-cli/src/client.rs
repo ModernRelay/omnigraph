@@ -354,6 +354,28 @@ impl EngineRead {
     }
 }
 
+/// An embedded mutation's failure as the command reports it: a named head that
+/// did not hold is the typed precondition failure unless the command created
+/// its branch first, and every other error keeps the engine's evidence.
+fn embedded_mutation_error(error: omnigraph::error::OmniError) -> color_eyre::Report {
+    use omnigraph::error::{CompletionEvidence, OmniError};
+    let message = error.to_string();
+    match error.into_completion_evidence() {
+        (
+            OmniError::PreconditionFailed {
+                branch,
+                expected,
+                actual,
+            },
+            None | Some(CompletionEvidence::BeforeEffect),
+        ) => precondition_failed_cli(message, branch, expected, actual).into(),
+        (source, Some(evidence)) => {
+            EngineWriteError(source.with_completion_evidence(evidence)).into()
+        }
+        (source, None) => EngineWriteError(source).into(),
+    }
+}
+
 /// The refusal every verb outside the catalogue scope's reads answers.
 pub(crate) fn catalogue_scope_refusal(verb: &str) -> color_eyre::Report {
     eyre!(
@@ -1589,6 +1611,7 @@ impl GraphClient {
     pub(crate) async fn mutate(
         &self,
         branch: Option<&str>,
+        from: Option<&str>,
         query_source: &str,
         query_name: Option<&str>,
         params_json: Option<&Value>,
@@ -1615,6 +1638,7 @@ impl GraphClient {
                     name: query_name.map(ToOwned::to_owned),
                     params: params_json.cloned(),
                     branch: branch.map(str::to_string),
+                    from: from.map(str::to_string),
                     settings: Self::remote_settings(settings)?,
                 })?;
                 remote_json_bounded(
@@ -1634,43 +1658,67 @@ impl GraphClient {
                 binding,
                 base,
             } => {
-                let (selected_name, query_params) =
-                    select_named_query(parse_query(query_source)?, query_name)?;
+                let decl = select_named_query(parse_query(query_source)?, query_name)?;
+                let publishes = decl.publishes_to_branch();
+                let selected_name = decl.name;
+                let query_params = decl.params;
                 let params = query_params_from_json(&query_params, params_json)?;
-                refuse_noncanonical_branches([branch])?;
-                if crate::admission::explicit_claim() {
-                    let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
-                    crate::admission::require_publishing(matches!(
-                        decl.write_mode,
-                        omnigraph_compiler::query::file::MutationWriteMode::Publish
-                    ))?;
-                }
+                refuse_noncanonical_branches([branch, from])?;
+                crate::admission::require_publishing(publishes)?;
+                let hints_base = from.is_none() && publishes;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
-                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
-                    .await?;
-                let receipt = session
-                    .mutate_as_with_optional_branch_receipt(
-                        branch,
-                        query_source,
-                        &selected_name,
-                        &params,
-                        actor,
-                        expected_head,
-                    )
-                    .await
-                    .map_err(|err| {
-                        let message = err.to_string();
-                        match err {
-                            omnigraph::error::OmniError::PreconditionFailed {
-                                branch: _,
-                                expected,
-                                actual,
-                            } => precondition_failed_cli(message, expected, actual).into(),
-                            other => color_eyre::eyre::Report::from(EngineWriteError(other)),
-                        }
-                    })?;
+                if let Err(refusal) = crate::admission::claim_for_mutation(
+                    &session,
+                    branch.unwrap_or("main"),
+                    from,
+                    actor,
+                )
+                .await
+                {
+                    let missing = refusal
+                        .downcast_ref::<EngineWriteError>()
+                        .and_then(|error| error.0.missing_branch());
+                    if hints_base && let Some(missing) = missing {
+                        hint_base_for_missing_branch(stderr, missing);
+                    }
+                    return Err(refusal);
+                }
+                let outcome = match from {
+                    Some(base) => {
+                        session
+                            .mutate_as_with_base_receipt(
+                                branch,
+                                base,
+                                query_source,
+                                &selected_name,
+                                &params,
+                                actor,
+                                expected_head,
+                            )
+                            .await
+                    }
+                    None => {
+                        session
+                            .mutate_as_with_optional_branch_receipt(
+                                branch,
+                                query_source,
+                                &selected_name,
+                                &params,
+                                actor,
+                                expected_head,
+                            )
+                            .await
+                    }
+                };
+                if hints_base
+                    && let Err(error) = &outcome
+                    && let Some(missing) = error.missing_branch()
+                {
+                    hint_base_for_missing_branch(stderr, missing);
+                }
+                let receipt = outcome.map_err(embedded_mutation_error)?;
                 Ok(ChangeOutput {
                     branch: receipt.branch,
                     query_name: selected_name,
@@ -1678,6 +1726,8 @@ impl GraphClient {
                     affected_edges: receipt.result.affected_edges,
                     actor_id: actor.map(String::from),
                     commit: receipt.commit.as_ref().map(commit_output),
+                    base_branch: Some(receipt.base_branch),
+                    branch_created: Some(receipt.branch_created),
                     outcome: None,
                     executed: None,
                     indexes_not_current: None,
@@ -1842,6 +1892,8 @@ impl GraphClient {
                     affected_edges: 0,
                     actor_id: actor.clone(),
                     commit,
+                    base_branch: None,
+                    branch_created: None,
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
@@ -1951,6 +2003,8 @@ impl GraphClient {
                     affected_edges: 0,
                     actor_id: actor.clone(),
                     commit,
+                    base_branch: None,
+                    branch_created: None,
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
@@ -2034,6 +2088,8 @@ impl GraphClient {
                     affected_edges: receipt.result.edges_loaded.values().sum(),
                     actor_id: actor.clone(),
                     commit: Some(commit_output(&receipt.commit)),
+                    base_branch: None,
+                    branch_created: None,
                     outcome: None,
                     executed,
                     indexes_not_current,
@@ -2333,8 +2389,9 @@ impl GraphClient {
             GraphClient::Embedded {
                 uri, binding, base, ..
             } => {
-                let (selected_name, query_params) =
-                    select_named_query(parse_query(query_source)?, query_name)?;
+                let decl = select_named_query(parse_query(query_source)?, query_name)?;
+                let selected_name = decl.name;
+                let query_params = decl.params;
                 let params = query_params_from_json(&query_params, params_json)?;
                 let session =
                     Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
@@ -2356,8 +2413,9 @@ impl GraphClient {
                         omnigraph::catalogue::CATALOGUE_SCOPE
                     );
                 }
-                let (selected_name, query_params) =
-                    select_named_query(parse_query(query_source)?, query_name)?;
+                let decl = select_named_query(parse_query(query_source)?, query_name)?;
+                let selected_name = decl.name;
+                let query_params = decl.params;
                 let params = query_params_from_json(&query_params, params_json)?;
                 let scope = Self::catalogue_scope(settings)?;
                 let result = scope.query(query_source, &selected_name, &params).await?;
@@ -2448,6 +2506,7 @@ impl GraphClient {
         expect_mutation: bool,
         params_json: Option<&Value>,
         branch: Option<String>,
+        from: Option<String>,
         snapshot: Option<String>,
         expected_head: Option<&str>,
     ) -> Result<T> {
@@ -2462,6 +2521,7 @@ impl GraphClient {
                 let body = InvokeStoredQueryRequest {
                     params: params_json.cloned(),
                     branch,
+                    from,
                     snapshot,
                     expect_mutation,
                 };
@@ -3419,6 +3479,16 @@ fn refuse_noncanonical_branches<'a>(
     Ok(())
 }
 
+/// Tell the caller of a mutation with no base that `--from` creates the
+/// branch `missing`. A failed write of the hint is dropped, so the refusal
+/// it follows is the one reported.
+fn hint_base_for_missing_branch(stderr: &mut dyn Write, missing: &str) {
+    let _ = writeln!(
+        stderr,
+        "hint: pass --from <BASE> to create branch '{missing}' before the write"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3512,7 +3582,7 @@ mod tests {
                     .await
                     .unwrap();
                     let result = client
-                        .invoke_named::<Value>("write", true, None, None, None, None)
+                        .invoke_named::<Value>("write", true, None, None, None, None, None)
                         .await;
                     let requests = server.requests();
                     assert_eq!(
@@ -3745,7 +3815,7 @@ mod tests {
             .unwrap();
             for expected in [json!({"one":1}), json!({"two":2})] {
                 let value: Value = client
-                    .invoke_named("read", false, None, None, None, None)
+                    .invoke_named("read", false, None, None, None, None, None)
                     .await
                     .unwrap();
                 assert_eq!(value, expected);
@@ -3987,7 +4057,7 @@ mod tests {
                     let mut output = Vec::new();
                     let result = match form {
                         "json" => client
-                            .invoke_named::<Value>("write", true, None, None, None, None)
+                            .invoke_named::<Value>("write", true, None, None, None, None, None)
                             .await
                             .map(|_| ()),
                         "ndjson" => client
@@ -4299,6 +4369,7 @@ mod tests {
                                     None,
                                     Some("main".into()),
                                     None,
+                                    None,
                                     (form == "stored-conditional").then_some("head-before"),
                                 )
                                 .await,
@@ -4312,6 +4383,7 @@ mod tests {
                             client
                                 .mutate(
                                     Some("main"),
+                                    None,
                                     "mutation m() {}",
                                     Some("m"),
                                     None,
@@ -4437,6 +4509,7 @@ mod tests {
                                         Some("main".into()),
                                         None,
                                         None,
+                                        None,
                                     )
                                     .await
                                     .map(|output| serde_json::to_value(output).unwrap()),
@@ -4532,6 +4605,7 @@ mod tests {
                     client
                         .mutate(
                             Some("main"),
+                            None,
                             "mutation m() {}",
                             Some("m"),
                             None,
@@ -4628,6 +4702,8 @@ mod tests {
             IntentReply::json(200, change.clone()),
             IntentReply::json(200, change.clone()),
             IntentReply::json(200, merged),
+            IntentReply::json(200, change.clone()),
+            IntentReply::json(200, change.clone()),
             IntentReply::json(200, change),
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
@@ -4656,6 +4732,7 @@ mod tests {
             client
                 .mutate(
                     Some("main"),
+                    None,
                     "mutation m() {}",
                     Some("m"),
                     None,
@@ -4667,6 +4744,7 @@ mod tests {
                 .unwrap();
             client
                 .mutate(
+                    Some("review"),
                     Some("main"),
                     "mutation m() {}",
                     Some("m"),
@@ -4693,6 +4771,7 @@ mod tests {
             client
                 .mutate(
                     Some("main"),
+                    None,
                     "mutation m() {}",
                     Some("m"),
                     None,
@@ -4702,14 +4781,43 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            for from in [Some("main".to_string()), None] {
+                client
+                    .invoke_named::<ChangeOutput>(
+                        "m",
+                        true,
+                        None,
+                        Some("review".into()),
+                        from,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
             let requests = server.workflow_requests();
-            assert_eq!(requests.len(), 5);
+            assert_eq!(requests.len(), 7);
+            assert_eq!(requests[5].path, "/graphs/knowledge/queries/m");
+            assert_eq!(requests[5].body["branch"], "review");
+            assert_eq!(
+                requests[5].body["from"], "main",
+                "a stored mutation carries the base its command named"
+            );
             assert_eq!(requests[4].path, "/graphs/knowledge/mutate");
             assert_eq!(requests[4].body["query"], "mutation m() {}");
             assert_eq!(requests[4].body["name"], "m");
             assert!(requests[4].body.get("query_source").is_none());
             assert!(requests[4].body.get("query_name").is_none());
             assert!(requests[4].body.get("settings").is_none());
+            for plain in [1, 4, 6] {
+                assert!(
+                    requests[plain].body.get("from").is_none(),
+                    "a request that names no base sends no `from` key, so a server that \
+                     predates the field accepts it"
+                );
+            }
+            assert_eq!(requests[2].body["branch"], "review");
+            assert_eq!(requests[2].body["from"], "main");
             let field = json!({"merge_lineage": "off", "ann_nprobes": 1, "write_max_bytes": 4093});
             assert_eq!(requests[0].path, "/graphs/knowledge/query");
             assert_eq!(requests[0].body["settings"], field);

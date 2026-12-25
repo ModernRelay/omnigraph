@@ -6068,6 +6068,105 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+/// Two inserts on the branch `review` of a fresh handle, each run twice. With
+/// a base: refused while the request names none, created and written, then
+/// written. Without one: `branch create`, then the same two writes.
+fn mutation_base_cost_rows(replay: &str) -> String {
+    struct MutationBaseCost {
+        with_base: bool,
+    }
+    const WITH_BASE: [&str; 3] = [
+        "MutateMissingBranch",
+        "MutateCreatesBranch",
+        "MutateWithBaseOnLiveBranch",
+    ];
+    const WITHOUT: [&str; 3] = [
+        "BranchCreateBeforeWrite",
+        "WriteAfterBranchCreate",
+        "SecondWriteAfterBranchCreate",
+    ];
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for MutationBaseCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_mutation_base_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let person = |name: &str| mixed_params(&[("$name", name)], &[("$age", 30)]);
+            let labels = if self.with_base { WITH_BASE } else { WITHOUT };
+
+            omnigraph_dst::cost::set_label(labels[0]);
+            if self.with_base {
+                let refused = db
+                    .mutate("review", MUTATION_QUERIES, "insert_person", &person("Zoe"))
+                    .await;
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(refused.unwrap_err().missing_branch(), Some("review"));
+            } else {
+                db.branch_create_from(omnigraph::db::ReadTarget::branch("main"), "review")
+                    .await
+                    .unwrap();
+            }
+
+            for (label, name, first) in [(labels[1], "Zoe", true), (labels[2], "Yan", false)] {
+                omnigraph_dst::cost::set_label(label);
+                let written = if self.with_base {
+                    db.mutate_as_with_base_receipt(
+                        Some("review"),
+                        "main",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                        None,
+                        None,
+                    )
+                    .await
+                } else {
+                    db.mutate_with_receipt(
+                        "review",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                    )
+                    .await
+                };
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(
+                    written.unwrap().branch_created,
+                    self.with_base && first,
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    let mut rows = labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-base-cost-{replay}"),
+        &MutationBaseCost { with_base: true },
+        &WITH_BASE,
+    );
+    rows.push_str(&labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-without-base-cost-{replay}"),
+        &MutationBaseCost { with_base: false },
+        &WITHOUT,
+    ));
+    rows
+}
+
 fn direct_graph_admission_cost_rows(replay: &str) -> String {
     use omnigraph_cluster::{
         DeploymentCaller, DeploymentLookup, DirectGraphAdmissions, apply_deployment,
@@ -6258,6 +6357,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&analyzer_redeclaration_cost_rows("a"));
     table.push_str(&scalar_index_kind_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
+    table.push_str(&mutation_base_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -6286,6 +6386,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&analyzer_redeclaration_cost_rows("b"));
     table2.push_str(&scalar_index_kind_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
+    table2.push_str(&mutation_base_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

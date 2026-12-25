@@ -28,6 +28,7 @@ pub(super) struct Envelope<'a> {
     pub name: Option<&'a str>,
     pub has_params: bool,
     pub has_target: bool,
+    pub has_base: bool,
     pub has_expected_head: bool,
     pub has_settings: bool,
 }
@@ -285,10 +286,13 @@ fn read_at_write_door(statement_name: &str) -> String {
     )
 }
 
-/// Keep the server's envelope refusal order: target, name/params, precondition.
+/// Keep the server's envelope refusal order: target, base, name/params, precondition.
 pub(super) fn refuse_statement_envelope(envelope: &Envelope<'_>, has_target: bool) -> Result<()> {
     if has_target {
         bail!(branch_statement_refusals::REQUEST_TARGET);
+    }
+    if envelope.has_base {
+        bail!(branch_statement_refusals::REQUEST_BASE);
     }
     if envelope.name.is_some() || envelope.has_params {
         bail!(branch_statement_refusals::NAME_OR_PARAMS);
@@ -336,6 +340,7 @@ mod tests {
             name: None,
             has_params: false,
             has_target: false,
+            has_base: false,
             has_expected_head: false,
             has_settings: false,
         }

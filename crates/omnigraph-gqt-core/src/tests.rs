@@ -973,13 +973,72 @@ fn step_header_takes_only_a_branch_argument() {
         );
     }
     assert_eq!(
-        parse_step_branch("mutate", "branches: b0").unwrap_err(),
-        "`--- mutate` takes no arguments but `branch: <name>`, got `branches: b0`"
+        parse_step_branch("query", "branches: b0").unwrap_err(),
+        "`--- query` takes no arguments but `branch: <name>`, got `branches: b0`"
     );
     assert_eq!(
         parse_step_branch("query", "branch:").unwrap_err(),
         "`--- query branch:` needs a branch name"
     );
+}
+
+/// A `--- mutate` header takes `branch:`, `from:` and `if_commit:`, in any
+/// order and each once; a value may follow its key with or without a space.
+#[test]
+fn mutate_header_takes_a_branch_a_base_and_a_named_head() {
+    let target = |branch: Option<&str>, from: Option<&str>, if_commit: Option<&str>| MutateTarget {
+        branch: branch.map(str::to_string),
+        from: from.map(str::to_string),
+        if_commit: if_commit.map(str::to_string),
+    };
+    for (rest, want) in [
+        ("", target(None, None, None)),
+        ("branch: b0", target(Some("b0"), None, None)),
+        ("branch:b0", target(Some("b0"), None, None)),
+        (
+            "  branch:   review/x  ",
+            target(Some("review/x"), None, None),
+        ),
+        (
+            "branch: b0 from: main",
+            target(Some("b0"), Some("main"), None),
+        ),
+        ("from: main", target(None, Some("main"), None)),
+        (
+            "if_commit: $c from: main branch: b0",
+            target(Some("b0"), Some("main"), Some("c")),
+        ),
+        (
+            "branch: b0 if_commit:$c",
+            target(Some("b0"), None, Some("c")),
+        ),
+    ] {
+        assert_eq!(parse_mutate_target(rest).unwrap(), want, "{rest:?}");
+    }
+    for (rest, want) in [
+        (
+            "branches: b0",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `branches: b0`",
+        ),
+        (
+            "branch: b0 main",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `branch: b0 main`",
+        ),
+        ("branch:", "`--- mutate branch:` needs a branch name"),
+        ("branch: b0 from:", "`--- mutate from:` needs a branch name"),
+        (
+            "if_commit:",
+            "`--- mutate if_commit:` needs a bound name, `$name`",
+        ),
+        (
+            "if_commit: c",
+            "`--- mutate if_commit: c` must name a binding, $[a-z][a-z0-9_]*",
+        ),
+        ("branch: a branch: b", "`--- mutate` takes `branch:` once"),
+        ("from: a from: b", "`--- mutate` takes `from:` once"),
+    ] {
+        assert_eq!(parse_mutate_target(rest).unwrap_err(), want, "{rest:?}");
+    }
 }
 
 #[test]
@@ -1259,7 +1318,26 @@ fn bind_commit_refusals() {
                 "--- mutate snapshot: $c\n{}",
                 MUTATE.trim_start_matches("--- mutate\n")
             ),
-            "`--- mutate` takes no arguments but `branch: <name>`, got `snapshot: $c`",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `snapshot: $c`",
+        ),
+        (
+            format!(
+                "--- mutate if_commit: $c\n{}",
+                MUTATE.trim_start_matches("--- mutate\n")
+            ),
+            "`if_commit: $c` is not bound; `--- bind commit $c` must precede this step",
+        ),
+        (
+            format!("{PROPOSE}{BIND}--- mutate if_commit: $c\nbranch create b\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
+        ),
+        (
+            format!("--- mutate from: main\nbranch create b\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
+        ),
+        (
+            format!("--- mutate from: main\nset merge_lineage = off;\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
         ),
         (
             format!(
@@ -4409,6 +4487,7 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             "substitution_placement_outside_a_loop",
             &[(SubstitutionPlacement, 16)],
         ),
+        ("unbound_name_if_commit_never_bound", &[(UnboundName, 14)]),
         ("unbound_name_snapshot_never_bound", &[(UnboundName, 14)]),
         ("unknown_expect_mode_sorted", &[(UnknownExpectMode, 16)]),
         (

@@ -1,0 +1,74 @@
+# issue: none
+# notes: With the base alone, a write to a branch that was written and then deleted creates the branch
+# notes: again at the base's head with that one write in it. With the head the branch had beside the
+# notes: base, the same write is refused, because the base's head is another commit.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- mutate branch: review from: main
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $r
+
+--- mutate
+branch delete review
+
+--- expect ok
+
+--- mutate branch: review from: main if_commit: $r
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: precondition failed on branch 'main'
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "main"}
+
+--- expect shape
+name: String
+
+--- mutate branch: review from: main
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query branch: review
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "carol"}
+
+--- expect shape
+p.name: String

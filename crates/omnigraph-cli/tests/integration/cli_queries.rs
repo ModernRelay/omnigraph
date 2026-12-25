@@ -480,6 +480,7 @@ fn branch_statement_local_refusals_happen_before_any_round_trip() {
     const TARGET: &str = "a branch statement names its branches itself; drop the request target";
     const NAME_OR_PARAMS: &str = "a branch statement takes no name and no parameters";
     const PRECONDITION: &str = "a branch statement takes no commit precondition";
+    const BASE: &str = "a statement takes no base branch; `from` applies to a mutation declaration";
     const CONTROL_WRITE_AT_QUERY: &str =
         "statement 'branch create' is a control write; use POST /mutate";
     const READ_AT_MUTATE: &str = "statement 'branch list' is a read; use POST /query";
@@ -577,6 +578,24 @@ fn branch_statement_local_refusals_happen_before_any_round_trip() {
         (
             &["mutate", "-e", "branch create b0", "--if-commit", "01HEAD"],
             PRECONDITION,
+            MUTATE_ENVELOPE,
+        ),
+        (
+            &["mutate", "-e", "branch create b0", "--from", "main"],
+            BASE,
+            MUTATE_ENVELOPE,
+        ),
+        (
+            &[
+                "mutate",
+                "-e",
+                "branch create b0",
+                "--from",
+                "main",
+                "--if-commit",
+                "01HEAD",
+            ],
+            BASE,
             MUTATE_ENVELOPE,
         ),
         (
