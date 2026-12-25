@@ -366,8 +366,8 @@ impl Omnigraph {
             // A snapshot without attached read caches opens each exact pin
             // afresh, including historical pins that cleanup may have removed.
             let ds = cut.snapshot.open_lance_dataset(key).await?;
-            verify_pin(entry, &ds)?;
             let declared = schema_for_table_key(&catalog, key)?;
+            verify_pin(entry, &ds, &declared)?;
             crate::engine::check_stored_schema(
                 &ds,
                 &declared,
@@ -379,7 +379,7 @@ impl Omnigraph {
                 flat(&ty, entry, &ds, &mut stats).await?
             } else {
                 let tree = Box::pin(evaluate(
-                    &ty, entry, &ds, &cut, &mut bases, bytes, &mut stats,
+                    &ty, entry, &ds, &declared, &cut, &mut bases, bytes, &mut stats,
                 ))
                 .await?;
                 bytes += tree.bytes;
@@ -422,8 +422,8 @@ impl Omnigraph {
 }
 
 // A digest, and every later reuse of it, needs positive evidence of the exact manifest.
-fn verify_pin(entry: &DatasetEntry, ds: &Dataset) -> Result<()> {
-    if !entry.witnesses(ds) {
+fn verify_pin(entry: &DatasetEntry, ds: &Dataset, declared: &Schema) -> Result<()> {
+    if !entry.witnesses(ds, declared) {
         return Err(OmniError::manifest(
             "fingerprint table pin differs from its manifest",
         ));
@@ -435,6 +435,7 @@ async fn evaluate(
     ty: &Type<'_>,
     entry: &DatasetEntry,
     ds: &Dataset,
+    declared: &Schema,
     cut: &Cut,
     bases: &mut [Base],
     prior: u64,
@@ -459,7 +460,8 @@ async fn evaluate(
         }
         let source = match snapshot.open_lance_dataset(key).await {
             Ok(ds) => {
-                verify_pin(base, &ds)?;
+                // A base has the same accepted schema as `cut`.
+                verify_pin(base, &ds, declared)?;
                 Some(ds)
             }
             Err(OmniError::HistoricalVersionReclaimed { .. }) => None,
@@ -596,17 +598,19 @@ mod tests {
         );
         let cut = db.fingerprint_cut(head.clone()).await.unwrap();
         let ds = cut.snapshot.open_lance_dataset("node:A").await.unwrap();
+        let catalog = db.accepted_catalog_for_snapshot(&cut.snapshot).await;
+        let declared = schema_for_table_key(&catalog.unwrap().0, "node:A").unwrap();
         let mut entry = cut.snapshot.dataset("node:A").unwrap().clone();
         let mut pin = serde_json::to_value(&entry.version_metadata).unwrap();
         pin["e_tag"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        verify_pin(&entry, &ds).unwrap();
+        verify_pin(&entry, &ds, &declared).unwrap();
         pin["transaction_uuid"] = "foreign".into();
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        assert!(verify_pin(&entry, &ds).is_err());
+        assert!(verify_pin(&entry, &ds, &declared).is_err());
         pin["transaction_uuid"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin).unwrap();
-        assert!(verify_pin(&entry, &ds).is_err());
+        assert!(verify_pin(&entry, &ds, &declared).is_err());
 
         {
             let mut images = db.read_caches.fingerprints.0.lock().unwrap();

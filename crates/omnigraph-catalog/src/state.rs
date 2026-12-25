@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray};
+use arrow_schema::{Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance_table::format::Fragment;
@@ -27,7 +28,8 @@ use super::migrations::{guard_row_layout, guard_stamp};
 use super::{
     HistoryReleaseBytes, MAIN_BRANCH_HEAD_KEY, OBJECT_TYPE_GRAPH_COMMIT, OBJECT_TYPE_HISTORY_BLOCK,
     OBJECT_TYPE_HISTORY_MERGE, OBJECT_TYPE_REPLACED_TABLE, OBJECT_TYPE_SETTLED_COMMIT,
-    OBJECT_TYPE_TABLE, TAIL_MAX_COMMITS, TableIdentity, TableRegistration,
+    OBJECT_TYPE_TABLE, STABLE_PROPERTY_ID_METADATA_KEY, TAIL_MAX_COMMITS, TableIdentity,
+    TableRegistration,
 };
 use omnigraph_core::graph_commit_id::parse_history_block_id;
 use ulid::Ulid;
@@ -73,10 +75,10 @@ impl DatasetEntry {
     ///
     /// A written version is known by its transaction. Only the empty version 1 that
     /// creating a type makes has none. Copying a graph can change that version's ETag,
-    /// so it is known by its content: without a row, a fragment or a base there is
-    /// nothing else a read could return. The caller still compares the columns with the
-    /// accepted schema by their stable property ids.
-    pub fn witnesses(&self, dataset: &Dataset) -> bool {
+    /// so it is known by its content: no row, no fragment, no base, and exactly the
+    /// columns of `declared`, the type's schema at the commit this registration is read
+    /// at. Nothing else is left that a read could return.
+    pub fn witnesses(&self, dataset: &Dataset, declared: &Schema) -> bool {
         if self.version_metadata.transaction_uuid().is_some() {
             return self.version_metadata.witnesses(dataset);
         }
@@ -88,7 +90,28 @@ impl DatasetEntry {
             && dataset.version_id() == 1
             && dataset.manifest().fragments.is_empty()
             && crate::branch_base::bases(dataset).is_empty()
+            && has_exactly_the_columns_of(&Schema::from(dataset.schema()), declared)
     }
+}
+
+/// Whether `stored` has every column of `declared` and no other, each with the same type,
+/// nullability and stable property id, or with no id in both. The order is not compared:
+/// a read finds a column by its name.
+fn has_exactly_the_columns_of(stored: &Schema, declared: &Schema) -> bool {
+    let id = |field: &Field| {
+        field
+            .metadata()
+            .get(STABLE_PROPERTY_ID_METADATA_KEY)
+            .cloned()
+    };
+    stored.fields().len() == declared.fields().len()
+        && declared.fields().iter().all(|declared| {
+            stored.field_with_name(declared.name()).is_ok_and(|stored| {
+                stored.data_type() == declared.data_type()
+                    && stored.is_nullable() == declared.is_nullable()
+                    && id(stored) == id(declared)
+            })
+        })
 }
 
 #[derive(Debug, Clone)]

@@ -480,8 +480,9 @@ The implementation, #1794, runs the moved cluster in CI on two RustFS buckets, a
 a clean stop and after a killed server, and on two Azurite containers
 ([run of `bbc3c0d96`](https://github.com/ModernRelay/omnigraph/actions/runs/51665593236)).
 Three items above are not tested as written. Interrupted branches move with one graph,
-not with a cluster. No code refuses an incomplete inventory: the comparison is an
-operator step in the guide. The Azurite move does not use the admission wrapper.
+not with a cluster. No command refuses an incomplete inventory: the comparison is an
+operator step in the guide, and only the test of the moved cluster checks its own
+listings for it. The Azurite move does not use the admission wrapper.
 
 Not tested yet: live Azure, and S3 with KMS encryption.
 

@@ -60,16 +60,19 @@ prefix, bucket or container. These are not supported:
 ## Compare the branches
 
 Use an identity that can read every branch. Both listings must hold the same
-graphs, and in each graph the same branches, including `main`. The names in
-`branches` and in `details` must match. If the policy hides a branch, stop.
+graphs, and in each graph the same branches, including `main`. In each listing
+every branch must be once in `branches` and once in `details`. If the policy
+hides a branch, stop.
 
 Each branch must be in the same state on both sides:
 
-| State | In its `details` entry |
-|---|---|
-| Ready | The same `head.graph_commit_id`. `main` is always ready |
-| Not ready | No `head` |
-| Deletion pending | No `head`, and `retirement_pending` is true |
+| State | `head` | `retirement_pending` |
+|---|---|---|
+| Ready | The same nonempty `head.graph_commit_id` | Absent or false |
+| Unfinished create | Absent | Absent or false |
+| Pending delete | Absent | True |
+
+`main` must be ready. Any other combination is not a valid record.
 
 An interrupted branch create or delete keeps its state through the move. Finish
 or remove it at the new root with `omnigraph branch delete`.

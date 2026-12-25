@@ -24,7 +24,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use lance::Dataset;
-use lance::dataset::refs::Ref;
+use lance::dataset::refs::{Ref, check_valid_branch};
 use lance_table::format::{BasePath, Manifest};
 
 /// The directory of the graph's catalog dataset under a graph root.
@@ -111,8 +111,13 @@ fn bases_at_opened_root(dataset: &Dataset) -> lance::Result<Option<HashMap<u32, 
     let main = dataset.branch_location().find_main()?;
     let mut opened = recorded.clone();
     for base in opened.values_mut() {
-        // A name no branch can have selects no location.
-        let selected = main.find_branch(base.name.as_deref()).ok();
+        // `find_branch` only builds a path, also for a name that no branch can have.
+        // For the empty name that is main's.
+        let selected = match base.name.as_deref() {
+            None | Some("main") => Ok(main.clone()),
+            Some(name) => check_valid_branch(name).and_then(|()| main.find_branch(Some(name))),
+        }
+        .ok();
         match selected.filter(|selected| is_branch_of(&main.uri, &selected.uri, base)) {
             Some(selected) => base.path = selected.uri,
             None => {
@@ -213,7 +218,12 @@ mod tests {
             (MANIFEST_DIR, base("s3://key:secret@bucket/other", None)),
             (MANIFEST_DIR, base("/old/root/x__manifest", None)),
             (MANIFEST_DIR, data_only),
-            // A name that no branch can have.
+            // Names that no branch can have, each with the path it would select.
+            (MANIFEST_DIR, base("/old/__manifest", Some(""))),
+            (
+                MANIFEST_DIR,
+                base("/old/__manifest/tree/foo.lock", Some("foo.lock")),
+            ),
             (
                 MANIFEST_DIR,
                 base("/old/__manifest/tree/../a", Some("../a")),

@@ -16,7 +16,7 @@ pub async fn root_objects(uri: &str) -> BTreeMap<String, u64> {
     let relative = |path: &Path| Path::from_iter(path.prefix_match(&root).unwrap());
     objects
         .await
-        .unwrap_or_default()
+        .unwrap()
         .iter()
         .map(|object| (relative(&object.location).to_string(), object.size))
         .collect()

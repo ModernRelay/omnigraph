@@ -123,6 +123,11 @@ pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 =
     migrations::MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION;
 pub use migrations::is_served_stamp;
 
+/// Persisted graph-level property identity carried by each user property's
+/// physical Lance field. Historical consumers compare this authority rather
+/// than inferring property lifetime from a Lance field id or field position.
+pub const STABLE_PROPERTY_ID_METADATA_KEY: &str = "omnigraph.stable_property_id";
+
 /// One row per table identity: its registration and its current pin or drop.
 pub const OBJECT_TYPE_TABLE: &str = "table";
 pub const OBJECT_TYPE_SCHEMA_CONTRACT: &str = "schema_contract";

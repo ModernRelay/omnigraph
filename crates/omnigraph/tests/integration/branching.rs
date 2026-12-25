@@ -3,10 +3,16 @@ use crate::helpers;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::sync::Arc;
 
-use arrow_array::{Array, Int32Array, StringArray, StructArray, UInt64Array};
+use arrow_array::{
+    Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt64Array,
+};
+use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
+use lance::dataset::WriteParams;
+use lance_file::version::LanceFileVersion;
 use lance_index::is_system_index;
 
 use omnigraph::db::commit_graph::CommitGraph;
@@ -5701,37 +5707,157 @@ async fn a_moved_graph_does_not_read_a_missing_file_at_the_original_issue_1233()
     );
 }
 
-/// `fingerprint` knows a type's empty first version by its content. The one of another
-/// type is not it.
+/// `fingerprint` and a Blob read know a type's empty first version by its content. The
+/// one of another type is not it, and neither is one with other columns.
 #[tokio::test]
-async fn another_types_empty_version_is_refused_issue_1233() {
+async fn an_empty_version_with_other_columns_is_refused_issue_1233() {
+    const PROPERTY_ID: &str = "omnigraph.stable_property_id";
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
-    let schema =
-        "node Unused { name: String @key }\nnode Other { name: String @key note: String? }";
+    let schema = "node Unused { name: String @key file: Blob? }\n\
+                  node Other { name: String @key file: Blob? }";
     let db = Omnigraph::init(uri, schema).await.unwrap();
     let snapshot = snapshot_main(&db).await.unwrap();
     let [unused, other] = ["node:Unused", "node:Other"].map(|table| {
-        let path = &snapshot.dataset(table).unwrap().dataset_path;
-        let versions = dir.path().join(path).join("_versions");
-        let name = |entry: std::io::Result<fs::DirEntry>| entry.unwrap().path();
-        let mut manifests = fs::read_dir(versions).unwrap().map(name);
-        manifests
-            .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
-            .unwrap()
+        dir.path()
+            .join(&snapshot.dataset(table).unwrap().dataset_path)
     });
     drop((snapshot, db));
+    let first_manifest = |table: &std::path::Path| {
+        let versions = fs::read_dir(table.join("_versions")).unwrap();
+        let mut paths = versions.map(|entry| entry.unwrap().path());
+        paths
+            .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+            .unwrap()
+    };
+    // The first version of a new empty table with these columns.
+    let empty_version = async |fields: Vec<Field>| {
+        let table = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(fields));
+        let rows = RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema);
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let uri = table.path().to_str().unwrap();
+        Dataset::write(rows, uri, Some(params)).await.unwrap();
+        fs::read(first_manifest(table.path())).unwrap()
+    };
     let read = async || {
         let db = Omnigraph::open(uri).await.unwrap();
-        db.fingerprint(ReadTarget::branch("main")).await
+        let main = ReadTarget::branch("main");
+        let cell = node_blob_cell("Unused", "no such row", "file");
+        let blob = db.read_blob_at(main.clone(), cell).await.unwrap_err();
+        (db.fingerprint(main).await, blob.to_string())
     };
-    let whole = read().await.unwrap();
-    let bytes = fs::read(&unused).unwrap();
-    fs::remove_file(&unused).unwrap();
-    fs::write(&unused, &bytes).unwrap();
-    assert_eq!(read().await.unwrap(), whole);
-    fs::write(&unused, fs::read(&other).unwrap()).unwrap();
-    read().await.unwrap_err();
+    let whole = read().await.0.unwrap();
+
+    let manifest = first_manifest(&unused);
+    let original = fs::read(&manifest).unwrap();
+    let stored = open_dataset_head(unused.to_str().unwrap(), None).await;
+    let columns = Schema::from(stored.schema());
+    let columns: Vec<Field> = columns
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    let without_id = |name: &str| {
+        let strip = |field: &Field| {
+            let mut metadata = field.metadata().clone();
+            if field.name() == name {
+                metadata.remove(PROPERTY_ID).unwrap();
+            }
+            field.clone().with_metadata(metadata)
+        };
+        columns.iter().map(strip).collect::<Vec<_>>()
+    };
+    let note = Field::new("note", DataType::Utf8, true);
+    let known_note = note
+        .clone()
+        .with_metadata([(PROPERTY_ID.to_string(), "999".to_string())].into());
+    for (case, bytes, accepted) in [
+        ("the same bytes", original, true),
+        (
+            "the same columns",
+            empty_version(columns.clone()).await,
+            true,
+        ),
+        (
+            "another type",
+            fs::read(first_manifest(&other)).unwrap(),
+            false,
+        ),
+        (
+            "one more column",
+            empty_version([columns.clone(), vec![note]].concat()).await,
+            false,
+        ),
+        (
+            "one more property",
+            empty_version([columns.clone(), vec![known_note]].concat()).await,
+            false,
+        ),
+        (
+            "no id of the Blob",
+            empty_version(without_id("file")).await,
+            false,
+        ),
+        (
+            "no id of a property",
+            empty_version(without_id("name")).await,
+            false,
+        ),
+    ] {
+        // A new file, so its ETag is another one.
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, bytes).unwrap();
+        let (fingerprint, blob) = read().await;
+        if accepted {
+            assert_eq!(fingerprint.unwrap(), whole, "{case}");
+            assert!(blob.contains("no node 'Unused'"), "{case}: {blob}");
+        } else {
+            let error = fingerprint.expect_err(case).to_string();
+            assert!(error.contains("table pin differs"), "{case}: {error}");
+            assert!(blob.contains("different Lance manifest"), "{case}: {blob}");
+        }
+    }
+}
+
+/// An empty first version is compared with the schema of the commit that is read, which
+/// a later schema change does not alter.
+#[tokio::test]
+async fn an_empty_version_keeps_the_columns_of_its_commit_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (original, moved) = (at("original.omni"), at("moved.omni"));
+    let schema = "node Unused { name: String @key file: Blob? }";
+    let db = Omnigraph::init(&original, schema).await.unwrap();
+    let first = db.resolve_snapshot("main").await.unwrap();
+    // A type that is only renamed keeps its first version. A new property writes one.
+    let mut targets = vec![ReadTarget::snapshot(first)];
+    for schema in [
+        "node Renamed @rename_from(\"Unused\") { file: Blob? name: String @key }",
+        "node Renamed { file: Blob? name: String @key note: String? }",
+    ] {
+        db.apply_schema(schema).await.unwrap();
+        let commit = db.resolve_snapshot("main").await.unwrap();
+        targets.push(ReadTarget::snapshot(commit));
+    }
+    targets.push(ReadTarget::branch("main"));
+    drop(db);
+    moved_root::copy_root(&original, &moved).await;
+    let [original, moved] = [&original, &moved].map(|uri| Omnigraph::open(uri));
+    let (original, moved) = (original.await.unwrap(), moved.await.unwrap());
+    for target in targets {
+        let whole = original.fingerprint(target.clone()).await.unwrap();
+        let copy = moved.fingerprint(target.clone()).await.unwrap();
+        assert_eq!(copy, whole, "{target:?}");
+        let cell = node_blob_cell("Renamed", "no such row", "file");
+        let error = moved.read_blob_at(target.clone(), cell).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("no node 'Renamed'"), "{target:?}: {error}");
+    }
 }
 
 /// The two checks of a finished copy. A version too many or too few that moves a branch

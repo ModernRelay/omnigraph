@@ -2414,7 +2414,6 @@ fn a_cluster_moves(scheme: &str, first: &str, second: &str, clean_stop: bool) {
             assert_eq!(body["row_count"], *count, "{branch}: {body}");
         }
     };
-    // Per branch, its head commit and whether its retirement is pending.
     let inventory = |mut listing: assert_cmd::Command| {
         let args = [
             "branch",
@@ -2425,23 +2424,7 @@ fn a_cluster_moves(scheme: &str, first: &str, second: &str, clean_stop: bool) {
             "--json",
         ];
         let listing = parse_stdout_json(&output_success(listing.args(args)));
-        let details = listing["details"].as_array().unwrap();
-        let state = |detail: &serde_json::Value| {
-            let head = detail["head"]["graph_commit_id"]
-                .as_str()
-                .map(str::to_owned);
-            let pending = detail["retirement_pending"].as_bool().unwrap_or_default();
-            (detail["name"].as_str().unwrap().to_owned(), (head, pending))
-        };
-        let states: std::collections::BTreeMap<_, _> = details.iter().map(state).collect();
-        let listed = listing["branches"].as_array().unwrap();
-        assert_eq!((states.len(), listed.len()), (details.len(), details.len()));
-        assert!(
-            listed
-                .iter()
-                .all(|name| states.contains_key(name.as_str().unwrap()))
-        );
-        states
+        branch_inventory(&listing).unwrap_or_else(|error| panic!("{error}: {listing}"))
     };
 
     configure(&old_root, "people");
@@ -2538,6 +2521,142 @@ fn a_cluster_moves(scheme: &str, first: &str, second: &str, clean_stop: bool) {
     );
 }
 
+/// The state of every branch in one `branch list --detailed --json`: the commit of a ready
+/// branch, or whether the deletion of an unfinished one is pending. It refuses a listing
+/// that proves nothing about a copy, so that two of them cannot match.
+fn branch_inventory(
+    listing: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, Result<String, bool>>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let entries = |field: &str| listing[field].as_array().ok_or(format!("no `{field}`"));
+    let mut names = BTreeSet::new();
+    for name in entries("branches")? {
+        let name = name.as_str().ok_or("a branch without a name")?;
+        if !names.insert(name) {
+            return Err(format!("`{name}` is twice in `branches`"));
+        }
+    }
+    let mut states = BTreeMap::new();
+    for detail in entries("details")? {
+        let name = detail["name"].as_str().ok_or("a detail without a name")?;
+        let pending = match &detail["retirement_pending"] {
+            serde_json::Value::Null => false,
+            pending => pending.as_bool().ok_or("a malformed retirement")?,
+        };
+        let state = match (&detail["head"], pending) {
+            (serde_json::Value::Null, pending) => Err(pending),
+            (_, true) => return Err(format!("`{name}` has a head and a pending deletion")),
+            (head, false) => match head["graph_commit_id"].as_str() {
+                Some(commit) if !commit.is_empty() => Ok(commit.to_owned()),
+                _ => return Err(format!("the head of `{name}` has no commit")),
+            },
+        };
+        if states.insert(name.to_owned(), state).is_some() {
+            return Err(format!("`{name}` is twice in `details`"));
+        }
+    }
+    if !names.iter().copied().eq(states.keys().map(String::as_str)) {
+        return Err("`branches` and `details` name different branches".to_owned());
+    }
+    match states.get("main") {
+        Some(Ok(_)) => Ok(states),
+        _ => Err("`main` is missing or not ready".to_owned()),
+    }
+}
+
+#[test]
+fn a_branch_inventory_that_proves_nothing_is_refused_issue_1233() {
+    use serde_json::json;
+
+    let ready = |name: &str| json!({"name": name, "head": {"graph_commit_id": "01J"}});
+    let listing = |branches: &[&str], details: &[serde_json::Value]| {
+        branch_inventory(&json!({"branches": branches, "details": details}))
+    };
+    let unfinished = [
+        ready("main"),
+        json!({"name": "a", "retirement_pending": false}),
+        json!({"name": "b"}),
+        json!({"name": "c", "retirement_pending": true}),
+    ];
+    let states = listing(&["main", "a", "b", "c"], &unfinished).unwrap();
+    let states: Vec<_> = states.into_iter().collect();
+    let expected = [
+        ("a", Err(false)),
+        ("b", Err(false)),
+        ("c", Err(true)),
+        ("main", Ok("01J".to_owned())),
+    ];
+    assert_eq!(
+        states,
+        expected.map(|(name, state)| (name.to_owned(), state))
+    );
+
+    let both = ["main", "a"];
+    for (branches, details, reason) in [
+        (
+            &["main", "main"][..],
+            vec![ready("main"), ready("a")],
+            "twice in `branches`",
+        ),
+        (
+            &both,
+            vec![ready("main"), ready("main")],
+            "twice in `details`",
+        ),
+        (
+            &both,
+            vec![ready("main"), ready("a"), ready("a")],
+            "twice in `details`",
+        ),
+        (&both, vec![ready("main")], "different branches"),
+        (
+            &["main"],
+            vec![ready("main"), ready("a")],
+            "different branches",
+        ),
+        (&both, vec![ready("main"), ready("b")], "different branches"),
+        (&["a"], vec![ready("a")], "`main` is missing"),
+        (&[], vec![], "`main` is missing"),
+        (
+            &["main"],
+            vec![json!({"name": "main"})],
+            "`main` is missing",
+        ),
+        (
+            &["main"],
+            vec![json!({"name": "main", "retirement_pending": true})],
+            "`main` is missing",
+        ),
+        (
+            &["main"],
+            vec![json!({"name": "main", "head": {"graph_commit_id": ""}})],
+            "has no commit",
+        ),
+        (
+            &both,
+            vec![ready("main"), json!({"name": "a", "head": {}})],
+            "has no commit",
+        ),
+        (
+            &both,
+            vec![
+                ready("main"),
+                json!({
+                    "name": "a",
+                    "head": {"graph_commit_id": "01J"},
+                    "retirement_pending": true,
+                }),
+            ],
+            "a head and a pending deletion",
+        ),
+    ] {
+        let error = listing(branches, &details).expect_err(reason);
+        assert!(error.contains(reason), "{error} instead of {reason}");
+    }
+    branch_inventory(&json!({"branches": ["main"]})).expect_err("no details");
+}
+
 /// The size of every object under `root`, by its path in that root, after copying each
 /// one to the same path under `copy`, if any.
 fn stored_objects(root: &str, copy: Option<&str>) -> std::collections::BTreeMap<String, u64> {
@@ -2546,7 +2665,7 @@ fn stored_objects(root: &str, copy: Option<&str>) -> std::collections::BTreeMap<
         let (store, base) = lance::io::ObjectStore::from_uri(root).await.unwrap();
         let listing = store.read_dir_all(&base, None).try_collect::<Vec<_>>();
         let mut objects = std::collections::BTreeMap::new();
-        for object in listing.await.unwrap_or_default() {
+        for object in listing.await.unwrap() {
             if let Some(copy) = copy {
                 let (target, target_base) = lance::io::ObjectStore::from_uri(copy).await.unwrap();
                 let key = object.location.prefix_match(&base).unwrap();
