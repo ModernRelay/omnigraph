@@ -1027,17 +1027,18 @@ pub async fn enter_index_build_probe() -> Option<StageWriteProbeGuard> {
 
 async fn enter_probe(state: Arc<StageWriteProbeState>) -> StageWriteProbeGuard {
     let prior = state.entered.fetch_add(1, Ordering::Relaxed);
-    // Count only after every participant is released. The first staging call
-    // must then remain pending in its real storage future for a second call to
-    // raise the peak above one; parked rendezvous waiters do not count. Only
-    // the first group waits, so a call count that is not a multiple of the
-    // group never leaves a last participant parked.
-    if prior < state.release_after {
-        state.rendezvous.wait().await;
-    }
+    // Construct the guard before awaiting the rendezvous barrier so every
+    // participant that reaches the barrier is counted as in-flight together,
+    // and a cancelled waiter still decrements `active` on drop. Only the first
+    // group waits, so a call count that is not a multiple of the group never
+    // leaves a last participant parked.
     let active = state.active.fetch_add(1, Ordering::Relaxed) + 1;
     state.peak.fetch_max(active, Ordering::Relaxed);
-    StageWriteProbeGuard { state }
+    let guard = StageWriteProbeGuard { state };
+    if prior < guard.state.release_after {
+        guard.state.rendezvous.wait().await;
+    }
+    guard
 }
 
 /// The same rendezvous probe around each heavy step that holds permits of a
