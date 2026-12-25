@@ -35,11 +35,16 @@ derived facts · narrow types and closed vocabularies · constraints in the
 schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
 against, including an orphan check per required link (`@card` counts a node
 only when a write touches it) · compose around shared identities (modules add
-facets, never modify the core) from general primitives that combine · optimize
+facets, never modify the core) from general primitives that combine · keep one
+idiom per concern across the whole schema (templates, naming, units, scope) ·
+optimize
 retrieval: links for recall, specific edges, filters and answer-sized units for
 precision · write names, `@description` and `@instruction` for a reader without
-context · never repurpose a field · measure convergence with two independent
-encoders. Full text with Omnigraph
+context and keep them consistent with formal constraints · never repurpose a
+field · measure convergence with two independent
+encoders · audit an existing schema for consistency, completeness, conciseness,
+conceptual integrity and migration impact before extending or reusing it. Full
+text with Omnigraph
 mappings: [`references/schema-design.md`](schema-design.md).
 
 ## Contents
@@ -58,11 +63,13 @@ mappings: [`references/schema-design.md`](schema-design.md).
   8. [Use narrow types and close vocabularies](#8-use-narrow-types-and-close-vocabularies)
   9. [Enforce meaning, and keep the rules in the graph](#9-enforce-meaning-and-keep-the-rules-in-the-graph)
   10. [Compose around a shared core, from general primitives](#10-compose-around-a-shared-core-from-general-primitives)
-  11. [Optimize for retrieval: recall and precision](#11-optimize-for-retrieval-recall-and-precision)
-  12. [Let independence decide granularity](#12-let-independence-decide-granularity)
-  13. [Write the schema for a reader without context](#13-write-the-schema-for-a-reader-without-context)
-  14. [Keep meanings stable over time](#14-keep-meanings-stable-over-time)
-  15. [Measure convergence](#15-measure-convergence)
+  11. [Keep one idiom per concern](#11-keep-one-idiom-per-concern)
+  12. [Optimize for retrieval: recall and precision](#12-optimize-for-retrieval-recall-and-precision)
+  13. [Let independence decide granularity](#13-let-independence-decide-granularity)
+  14. [Write the schema for a reader without context](#14-write-the-schema-for-a-reader-without-context)
+  15. [Keep meanings stable over time](#15-keep-meanings-stable-over-time)
+  16. [Measure convergence](#16-measure-convergence)
+- [Auditing an existing schema](#auditing-an-existing-schema)
 
 ## Foundations: Gruber's five criteria
 
@@ -134,7 +141,7 @@ is the same enum with the missing value added.
 Measure the two failures separately. Looseness shows up as disagreement
 between independent writers given the same input. Tightness shows up as
 content they report they could not express, or both forced into the same
-awkward shape (see [principle 15](#15-measure-convergence)).
+awkward shape (see [principle 16](#16-measure-convergence)).
 
 **In Omnigraph:** only some loosening applies in place (enum widening,
 nullable additions, widening a `@card` range, drops); `T` → `T?` and removing
@@ -586,7 +593,59 @@ node SupportProfile {
 edge ProfileOf: SupportProfile -> Organization @card(1..1)
 ```
 
-### 11. Optimize for retrieval: recall and precision
+### 11. Keep one idiom per concern
+
+A schema has **conceptual integrity** when it solves each recurring concern
+(identity, provenance, roles, time, units, naming) one way across the whole
+graph. A schema can be logically consistent and still fail this test: one
+module models roles as edges and another as node types, one type uses `slug`
+and another `vendor_code`, one stores `amount_dollars: F64` and another
+`total_cents: I64`. Agents generalize by analogy from the types they read, so
+mixed idioms break convergence even when every type is valid on its own.
+
+The operational test is **predictability**: if an agent has read two types in
+the schema, it should be able to predict the key scheme, naming grammar, edge
+direction, unit convention and provenance pattern of the third.
+
+- **Uniform sibling templates**: sibling types (raw spans, extracted
+  assertions, module facets) follow the same structural shape.
+- **Consistent naming grammar**: pick one voice and direction for edges
+  (`AuthoredBy`, `AssertedBy`, not a mix of active and passive) and keep
+  property suffixes uniform (`*_at`, `*_ms`, `*_embedding`, `*_ref`).
+- **Canonical base units and shared vocabulary**: anchor each measurable
+  dimension to one canonical unit (`start_ms: I64`, minor currency units,
+  UTC `DateTime`) and reuse shared types or vocabularies instead of
+  re-expressing them ad hoc.
+- **Scope hygiene**: keep foreign helper concepts out of a domain schema;
+  reference external domains by slug
+  ([principle 10](#10-compose-around-a-shared-core-from-general-primitives))
+  rather than redefining their entities locally.
+
+**In Omnigraph:** pick one key property name (`slug`), one unit per dimension,
+one edge voice, and one provenance shape, and hold every new module to them.
+When a new domain genuinely needs a different pattern, generalize the shared
+idiom or isolate it explicitly rather than adding a second way to do the same
+thing.
+
+**Example:** two sibling commercial types should follow one idiom, not two.
+
+```pg
+// avoid: mixed key names, units and provenance idioms
+// node Deal    { slug: String @key, amount_cents: I64 }
+// node Invoice { invoice_code: String @key, amount_dollars: F64, source: String }
+
+// prefer: one key scheme, one currency unit, structural provenance via Claim
+node Deal {
+    slug: String @key
+    amount_cents: I64
+}
+node Invoice {
+    slug: String @key
+    amount_cents: I64
+}
+```
+
+### 12. Optimize for retrieval: recall and precision
 
 Agents answer from what they retrieve, and many agent failures are retrieval
 failures: they reason well over what they find but miss what they do not.
@@ -637,7 +696,7 @@ query customer_evidence($slug: String, $q: String) {
 }
 ```
 
-### 12. Let independence decide granularity
+### 13. Let independence decide granularity
 
 Split a node when its parts can be true, false, disputed, updated or cited
 independently; otherwise keep it whole. Too coarse, and agents cannot point at
@@ -653,13 +712,19 @@ property.
 linked to its contract; `Contract.signed_at` stays a property, because it
 never changes on its own.
 
-### 13. Write the schema for a reader without context
+### 14. Write the schema for a reader without context
 
 An agent reads the schema as instructions, and a human reviewer should
 understand the domain from it alone. One word should mean one thing,
-descriptions should say when to use a type and when not to, and nothing should
-rely on context the reader does not have. An ambiguous name is interpreted
-differently by each agent, and nothing reconciles them.
+descriptions should say when to use a type or value and when not to (never
+restating the identifier or leaving key fields undocumented), and nothing
+should rely on context the reader does not have. An ambiguous name is
+interpreted differently by each agent, and nothing reconciles them.
+
+Keep informal descriptions and formal constraints internally consistent:
+`@instruction` and `@description` must agree with `@card`, `@range`, `@check`,
+`enum` and `GraphPolicy`. When prose and constraints drift, agents follow the
+prose and collide with the engine.
 
 **In Omnigraph:** put `@description("...")` on properties and
 `@instruction("...")` on node and edge types; agents see them in
@@ -678,7 +743,7 @@ node Deal
 edge OwnedBy: Deal -> Person   // named for its meaning; never RelatedTo
 ```
 
-### 14. Keep meanings stable over time
+### 15. Keep meanings stable over time
 
 Never repurpose a field: deprecate it and add a new one, because agents built
 against the old meaning keep writing it. A meaning that shifts silently
@@ -700,7 +765,7 @@ node Deal {
 }
 ```
 
-### 15. Measure convergence
+### 16. Measure convergence
 
 Looseness is measurable, so measure it before committing. Give two independent
 agents the same input and compare what they write. Agreement shows where the
@@ -723,3 +788,30 @@ graph, and compare with the same aggregate queries you use in production.
 `enc-a` and `enc-b`. Where they disagree on `stage`, write a rule; if both
 send paused deals to `other`, add a `paused` value; if both squeeze clauses
 into a note, add a `Clause` type.
+
+## Auditing an existing schema
+
+Before extending, merging or reusing an existing graph, evaluate its schema
+against the questions it must answer (following Gómez-Pérez's *Evaluation of
+Ontologies*, Int. J. Intelligent Systems 16:391–409, adapted to property
+graphs):
+
+- **Consistency**: do `@instruction` and `@description` agree with `@card`,
+  `@range`, `@check`, `enum` and `GraphPolicy`? Do edge endpoints
+  (`src -> dst`) delimit the right types—neither overly broad (`RelatedTo`)
+  nor overly narrow?
+- **Completeness**: can every key question be written as a `.gq` query and
+  linted cleanly? Are enums and mutually exclusive roles disjoint and
+  exhaustive (or carrying a monitored `other`)?
+- **Conciseness**: are there unused types or properties, stored fields that
+  should be computed ([principle 7](#7-store-what-was-observed-or-decided-compute-the-rest)),
+  or two sibling types with identical formal shapes that differ only by name
+  (either add what distinguishes them or collapse them)?
+- **Conceptual integrity**: do sibling types share one template, naming
+  grammar, unit convention and provenance pattern
+  ([principle 11](#11-keep-one-idiom-per-concern))? Have foreign concepts
+  leaked into the schema?
+- **Expandability and sensitiveness**: run `omnigraph schema plan` to see
+  which planned changes apply in place and which force a rebuild, and check
+  whether editing an enum or `@instruction` silently shifts meaning for
+  existing writers ([principle 15](#15-keep-meanings-stable-over-time)).
