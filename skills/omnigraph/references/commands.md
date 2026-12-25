@@ -169,7 +169,7 @@ omnigraph query  -e 'branch list' --target <name> --graph <id>
 ```
 
 Quote names containing `/`, `-`, `.`, or a leading uppercase letter or digit.
-Statements take no name, `--params`, `--branch`, `--snapshot`, or
+Statements take no name, `--params`, `--branch`, `--snapshot`, `--from`, or
 `--if-commit`. Their `outcome` and optional `commit` have different meanings
 from data-mutation receipts; see [branch statements](changes.md#branch-statements).
 
@@ -623,6 +623,10 @@ managed targets alike: `actor_id` is the write's actor and `base_branch` is `nul
 without `--from`; it carries no `uri`. `query --json` includes `graph_commit_id` when the read snapshot has
 an effective graph head (a fresh pre-commit graph can omit it). When returned,
 use that position with `mutate --if-commit`; see [`changes.md`](changes.md).
+For a mutation declaration, `mutate --json` carries `base_branch` (`null`
+without `--from`) and `branch_created`; a statement's answer carries neither.
+`mutate --from <base>` creates a missing `--branch` before the write, see
+[a branch created by its first write](changes.md#a-branch-created-by-its-first-write).
 
 For admin commands that advertise it (branch, commit, schema): use `--json` for
 structured output, otherwise human text. Policy subcommands do not offer JSON.

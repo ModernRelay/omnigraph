@@ -485,6 +485,7 @@ impl ServerHost {
                         let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: None,
                             snapshot: args.snapshot,
                             expect_mutation: false,
                         });
@@ -756,6 +757,7 @@ impl ServerHost {
                         let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: args.from,
                             snapshot: None,
                             expect_mutation: true,
                         });
@@ -793,6 +795,7 @@ impl ServerHost {
                         "name": args.name,
                         "params": args.params,
                         "branch": args.branch,
+                        "from": args.from,
                     }))?);
                     let output = match precondition {
                         Some(headers) => {

@@ -77,7 +77,7 @@ send `"dry_run": true` in the JSON body. Unknown JSON request fields and
 branch selectors return `400`. Older servers can ignore them and write to `main`.
 
 Every request to a graph, registry or deployment route must carry exactly one
-`Omnigraph-Http-Api: 0.15` header; a missing, repeated or other value is
+`Omnigraph-Http-Api: 1` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry
 the same header. `/healthz`, `/readyz` and `/openapi.json` need none. Upgrade
 the CLI, server and HTTP clients together.
@@ -206,7 +206,9 @@ A stored read needs
 `change`. A denied and unknown stored-query name both appear as `404` to a
 caller lacking `invoke_query`. A load needs `change` on the destination. For
 a missing destination, `from` also requires `branch_create` from the base to
-the new branch, even for `--check`. A merge with `delete_branch` needs
+the new branch, even for `--check`. A mutation that names `from` requires
+`branch_create` from the base to its branch whether or not the branch exists,
+unless that branch is `main`. A merge with `delete_branch` needs
 `branch_delete` for cleanup (a denied deletion leaves the merge successful).
 
 ## Declare and test policy

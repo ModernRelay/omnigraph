@@ -179,6 +179,8 @@ uses the branch that wrote it. A denial there returns the same `404` as an unkno
 A load needs `change` on the destination. For a missing destination,
 `load --from` also needs `branch_create` from the named base to the new
 branch, including on [a dry run](../mutations/load-check-and-report.md#check-a-load-without-writing).
+A mutation that names a base, ad hoc or stored, needs `branch_create` from the
+base to its branch whether or not the branch exists, unless that branch is `main`.
 
 ## Validate and test
 
@@ -235,7 +237,7 @@ on a graph, so a client can show only the actions it is allowed instead of
 learning them from a refusal:
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Http-Api: 0.15" \
+curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Http-Api: 1" \
   "https://graph.example/graphs/knowledge/access?branch=feature&target_branch=main"
 ```
 

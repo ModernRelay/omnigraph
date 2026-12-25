@@ -761,7 +761,12 @@ async fn api_contract_refuses_before_graph_resolution_body_or_mutation() {
         vec![HeaderValue::from_static("0.12")],
         vec![HeaderValue::from_static("0.13")],
         vec![HeaderValue::from_static("0.14")],
+        vec![HeaderValue::from_static("0.15")],
         vec![HeaderValue::from_static("0.16")],
+        vec![HeaderValue::from_static("01")],
+        vec![HeaderValue::from_static("1.0")],
+        vec![HeaderValue::from_static("v1")],
+        vec![HeaderValue::from_static("2")],
         vec![HeaderValue::from_str(&format!("{HTTP_API_CONTRACT}, {HTTP_API_CONTRACT}")).unwrap()],
         vec![
             HeaderValue::from_static(HTTP_API_CONTRACT),
@@ -3100,6 +3105,7 @@ async fn policy_blocks_change_on_protected_main_but_allows_unprotected_branch() 
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Mina", "age": 28 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (main_status, main_body) = json_response(
@@ -3126,6 +3132,7 @@ async fn policy_blocks_change_on_protected_main_but_allows_unprotected_branch() 
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Mina", "age": 28 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (feature_status, feature_body) = json_response(
@@ -3612,6 +3619,7 @@ async fn authenticated_change_stamps_actor_on_commits() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Mina", "age": 28 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, change_body) = json_response(
@@ -3681,6 +3689,7 @@ async fn authenticated_branch_merge_stamps_merge_actor_on_head_commit() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Zoe", "age": 33 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, _) = json_response(
@@ -3972,6 +3981,7 @@ async fn default_deny_mode_rejects_change_with_forbidden() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "DefaultDeny", "age": 1 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (status, body) = json_response(

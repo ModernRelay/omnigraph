@@ -1,0 +1,1 @@
+- A diff whose `to` side names a published commit id reads only the changed rows when that commit descends from `from`, as naming its branch already did.

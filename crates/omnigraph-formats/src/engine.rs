@@ -23,7 +23,7 @@ formats! {
         V12 = 12 => ["load"], ["save"], [Specimen];
     }
     replay("plan.replay", "omnigraph-planner", Artifact("replay envelope"), Json("replay_version"), Immutable) {
-        V1 = 1 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     rules("plan.rules", "omnigraph-planner", Nested("plan.replay"), Json("rules_version"), Immutable) {
         V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];

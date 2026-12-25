@@ -1,0 +1,75 @@
+# issue: none
+# notes: A mutation that names a base and stops after it created its branch, before its first write
+# notes: on it, leaves the branch: it is listed and reads the base's rows. The same request then finds
+# notes: the branch and writes on it.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- seam
+at: mutation.post_branch_create_pre_stage
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: review from: main
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: injected failpoint triggered: mutation.post_branch_create_pre_stage
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "main"}
+{"name": "review"}
+
+--- expect shape
+name: String
+
+--- query branch: review
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+
+--- expect shape
+p.name: String
+
+--- mutate branch: review from: main
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query branch: review
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "bob"}
+
+--- expect shape
+p.name: String

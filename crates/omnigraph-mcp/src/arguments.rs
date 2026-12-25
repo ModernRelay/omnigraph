@@ -175,6 +175,8 @@ pub struct MutateArguments {
     #[serde(default)]
     pub branch: Option<String>,
     #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default)]
     pub if_graph_commit: Option<String>,
 }
 #[derive(Debug, Deserialize)]

@@ -31,8 +31,8 @@ pub enum Capability {
     /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
     Indices,
     CsvFixtures,
-    /// The engine knobs a header pins: `# traversal:`, `# csv_slice_bytes:`,
-    /// `# overwrite_chunk_rows:`, `# writer:`.
+    /// The engine knobs the header pins (`# traversal:`, `# csv_slice_bytes:`,
+    /// `# overwrite_chunk_rows:`, `# writer:`) and the `--- pin` section set.
     EngineKnobs,
     /// Files on the runner's own disk: a `load csv` source without a URI.
     LocalFiles,
@@ -187,6 +187,7 @@ pub const NEED_TABLE: &[(&str, Capability)] = &[
     ("--- expect requests", Capability::RequestLedger),
     ("search, fuzzy, nearest, rrf", Capability::Indices),
     ("--- csv", Capability::CsvFixtures),
+    ("--- pin", Capability::EngineKnobs),
     (
         "the # traversal:, # csv_slice_bytes:, # overwrite_chunk_rows: and # writer: pins",
         Capability::EngineKnobs,
@@ -254,6 +255,9 @@ impl Case {
         let mut needs = Vec::new();
         if self.seams.contains_key(&ordinal) {
             needs.push(Need::step(ordinal, "seam directives", Capability::Seams));
+        }
+        if self.pins.contains_key(&ordinal) {
+            needs.push(Need::step(ordinal, "pin", Capability::EngineKnobs));
         }
         match step {
             Step::Restart { .. } => needs.push(Need::step(ordinal, "restart", Capability::Reopen)),
