@@ -5544,6 +5544,7 @@ dependencies = [
  "predicates",
  "rcgen",
  "reqwest 0.12.28",
+ "rustls",
  "security-framework 3.7.0",
  "security-framework-sys",
  "serde",

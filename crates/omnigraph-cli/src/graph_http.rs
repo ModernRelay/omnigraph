@@ -242,27 +242,44 @@ impl ApiContractError {
         }
     }
 
-    fn discovery_transport(error: reqwest::Error, transport: &ServerTransport) -> Self {
+    fn discovery_transport(
+        error: reqwest::Error,
+        transport: &ServerTransport,
+        health_url: &Url,
+        ca_file: Option<&str>,
+    ) -> Self {
+        let endpoint = endpoint_label(health_url, transport);
+        if has_rustls_error(&error) {
+            let ca = ca_file
+                .map(|path| format!(" (CA file: {path})"))
+                .unwrap_or_default();
+            return Self {
+                error: format!(
+                    "TLS handshake or certificate verification failed at {endpoint}{ca}; this data request was not sent"
+                ),
+                code: ErrorCode::TlsFailed,
+                http_status: error.status().map(|status| status.as_u16()),
+                request_dispatched: false,
+            };
+        }
         // Classify the typed cause instead of rendering its source chain:
         // connector errors can contain URLs or reflected credentials.
         let cause = if error.is_timeout() {
-            "server discovery timed out"
+            format!("server discovery timed out at {endpoint}")
         } else if error.is_connect() {
             match transport {
-                ServerTransport::Tcp => {
-                    "server discovery connection failed (DNS, TCP, proxy, or TLS)"
-                }
+                ServerTransport::Tcp => format!("could not connect to {endpoint}"),
                 #[cfg(unix)]
-                ServerTransport::Unix { .. } => "server discovery connection failed (Unix socket)",
+                ServerTransport::Unix { .. } => {
+                    format!("could not connect to {endpoint} (Unix socket)")
+                }
             }
         } else {
-            "server discovery transport failed"
+            format!("server discovery transport failed at {endpoint}")
         };
         Self {
-            error: format!(
-                "{cause}; could not establish {HTTP_API_CONTRACT_HEADER}: {HTTP_API_CONTRACT}; this data request was not sent"
-            ),
-            code: ErrorCode::ApiContractMismatch,
+            error: format!("{cause}; this data request was not sent"),
+            code: ErrorCode::ConnectionFailed,
             http_status: error.status().map(|status| status.as_u16()),
             request_dispatched: false,
         }
@@ -578,7 +595,16 @@ impl GraphHttpClient {
             .timeout(DISCOVERY_TIMEOUT)
             .send()
             .await
-            .map_err(|error| ApiContractError::discovery_transport(error, &self.transport))?;
+            .map_err(|error| {
+                ApiContractError::discovery_transport(
+                    error,
+                    &self.transport,
+                    &self.health_url,
+                    self.operator_transport
+                        .as_ref()
+                        .and_then(|transport| transport.ca_file()),
+                )
+            })?;
         if !discovery.status().is_success() || !has_contract(&discovery) {
             return Err(ApiContractError::discovery(Some(discovery.status())).into());
         }
@@ -590,4 +616,77 @@ fn has_contract(response: &Response) -> bool {
     let mut values = response.headers().get_all(HTTP_API_CONTRACT_HEADER).iter();
     matches!(values.next(), Some(value) if value.as_bytes() == HTTP_API_CONTRACT.as_bytes())
         && values.next().is_none()
+}
+
+fn has_rustls_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.downcast_ref::<rustls::Error>().is_some() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
+}
+
+fn endpoint_label(health_url: &Url, transport: &ServerTransport) -> String {
+    match transport {
+        ServerTransport::Tcp => {
+            let host = health_url.host_str().unwrap_or("");
+            match health_url.port() {
+                Some(port) => format!("{}://{host}:{port}", health_url.scheme()),
+                None => format!("{}://{host}", health_url.scheme()),
+            }
+        }
+        #[cfg(unix)]
+        ServerTransport::Unix { root, .. } => root.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn discovery_transport_classifies_refused_port_as_connection_failed_issue_1227() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let base = format!("http://{addr}");
+        let client = GraphHttpClient::new(&base).unwrap();
+        let err = client
+            .send(
+                client
+                    .request(Method::GET, format!("{base}/access"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err();
+        let contract = err.downcast_ref::<ApiContractError>().unwrap();
+        assert_eq!(contract.code, ErrorCode::ConnectionFailed);
+        assert_eq!(contract.http_status, None);
+        assert!(!contract.request_dispatched);
+        assert!(contract.error.contains(&addr.to_string()));
+        assert!(!contract.error.contains(HTTP_API_CONTRACT_HEADER));
+    }
+
+    #[test]
+    fn has_rustls_error_walks_source_chain_issue_1227() {
+        #[derive(Debug)]
+        struct Outer(rustls::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "outer")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let tls = Outer(rustls::Error::General("untrusted".into()));
+        assert!(has_rustls_error(&tls));
+        let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused");
+        assert!(!has_rustls_error(&io_err));
+    }
 }

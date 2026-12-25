@@ -329,13 +329,18 @@ fn finish(
             1
         }));
     }
-    if let Some(contract) = error.downcast_ref::<graph_http::ApiContractError>() {
-        match machine {
-            Some(format) => write_machine(contract, format, stdout)?,
-            None => return Err(error),
-        }
+    if error
+        .downcast_ref::<graph_http::ApiContractError>()
+        .is_some()
+    {
+        let Some(format) = machine else {
+            return Err(error);
+        };
+        let failure =
+            command_outcome::Failure::classify(error, command_outcome::Evidence::default());
+        write_machine(&failure, format, stdout)?;
         stdout.flush()?;
-        return Ok(Completion::exit(1));
+        return Ok(Completion::exit(failure.exit));
     }
     // Unstructured transport errors keep their stderr-only diagnostic path.
     Err(error)

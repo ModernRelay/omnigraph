@@ -2921,6 +2921,13 @@ error_codes! {
     DeadlineExceeded = "deadline_exceeded", [];
     /// MCP only: a tool result exceeds the result limit. Narrow the read.
     ResultTooLarge = "result_too_large", [];
+    /// CLI only: no connection to the server could be opened (DNS, TCP,
+    /// proxy, or discovery timeout). Nothing was sent; retry once the
+    /// listener is reachable.
+    ConnectionFailed = "connection_failed", [];
+    /// CLI only: the TLS handshake or certificate verification failed before
+    /// a request was sent. Check the endpoint scheme and configured CA file.
+    TlsFailed = "tls_failed", [];
 }
 
 impl utoipa::PartialSchema for ErrorCode {
@@ -2968,7 +2975,8 @@ impl ErrorCode {
             Self::TooManyRequests
             | Self::ServiceUnavailable
             | Self::GraphUnavailable
-            | Self::StagedObjectExpired => DispositionAction::Retry,
+            | Self::StagedObjectExpired
+            | Self::ConnectionFailed => DispositionAction::Retry,
             Self::RecoveryRequired => DispositionAction::Recover,
             Self::OutcomeUnknown => DispositionAction::Reconcile,
             Self::RequestTimeout | Self::Cancelled | Self::DeadlineExceeded => {
@@ -2979,6 +2987,7 @@ impl ErrorCode {
             | Self::NotAdmitted
             | Self::BadRequest
             | Self::ApiContractMismatch
+            | Self::TlsFailed
             | Self::ActorMismatch
             | Self::NotFound
             | Self::MethodNotAllowed

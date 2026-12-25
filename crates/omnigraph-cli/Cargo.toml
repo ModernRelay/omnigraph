@@ -31,6 +31,7 @@ yaml_serde = { workspace = true }
 libyaml-rs = "0.3"
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process"] }
 reqwest = { workspace = true, features = ["blocking", "stream", "rustls-tls-native-roots"] }
+rustls = { version = "0.23.46", default-features = false }
 futures = { workspace = true }
 tempfile = { workspace = true }
 url = { workspace = true }

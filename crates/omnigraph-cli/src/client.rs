@@ -3802,17 +3802,16 @@ mod tests {
             .unwrap_err();
             let contract = error.downcast_ref::<ApiContractError>().unwrap();
             assert!(!contract.request_dispatched);
+            assert_eq!(
+                contract.code,
+                omnigraph_api_types::ErrorCode::ConnectionFailed
+            );
             assert_eq!(contract.http_status, None);
-            assert!(contract.error.contains("connection failed"), "{error:?}");
+            assert!(contract.error.contains("could not connect to"), "{error:?}");
             assert!(
-                contract
+                !contract
                     .error
                     .contains(omnigraph_api_types::HTTP_API_CONTRACT_HEADER)
-            );
-            assert!(
-                contract
-                    .error
-                    .contains(omnigraph_api_types::HTTP_API_CONTRACT)
             );
             assert!(!format!("{error:?}").contains("secret"));
             assert!(!serde_json::to_string(contract).unwrap().contains("secret"));
@@ -3902,8 +3901,13 @@ mod tests {
             .unwrap_err();
             let contract = error.downcast_ref::<ApiContractError>().unwrap();
             assert!(!contract.request_dispatched);
+            assert_eq!(
+                contract.code,
+                omnigraph_api_types::ErrorCode::ConnectionFailed
+            );
             assert!(
-                contract.error.contains("connection failed (Unix socket)"),
+                contract.error.contains("could not connect to")
+                    && contract.error.contains("(Unix socket)"),
                 "{error:?}"
             );
         })

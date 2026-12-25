@@ -86,10 +86,7 @@ the request it answered by the first row that matches:
 | Any other error after a write, one the engine cannot type as a refusal, which may follow its publication; `code` is kept | `unknown` | `reconcile`, or `recover` |
 
 A refusal's own action follows its code: `recover` for a recovery intent or a
-full-text index to build, `retry` for `too_many_requests`,
-`service_unavailable`, `graph_unavailable`, `request_timeout` and
-`staged_object_expired`, `fix` for
-`unauthorized`, `bad_request`, `api_contract_mismatch`, `actor_mismatch`,
+full-text index to build, `retry` for `too_many_requests`, `service_unavailable`, `graph_unavailable`, `request_timeout`, `staged_object_expired` and `connection_failed`, `fix` for `unauthorized`, `bad_request`, `api_contract_mismatch`, `tls_failed`, `actor_mismatch`,
 `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
 `branch_start_refusal`, `snapshot_released`, `payload_too_large`, `unsupported_media_type` and
 `range_not_satisfiable`, and
@@ -136,10 +133,12 @@ exit follows from the disposition:
 | 64 | The argument parser refused the command line before anything ran (`EX_USAGE`); an addressing refusal inside a command, such as two scope flags, exits 1. |
 
 Maintenance commands (`init`, `upgrade`, `optimize`, `index build`, `index rebuild`,
-`cleanup`, `schema upgrade-system-columns`), `cluster`, `policy`,
+`cleanup`, `schema upgrade-system-columns`), `policy`,
 `target`, `credentials`, `mcp`, `studio` and the managed commands keep their own exits for now:
 their exit 1 does not by itself say that nothing changed, so read their report;
-`mcp` answers each relayed request with its own disposition.
+`cluster` commands classify pre-dispatch discovery and contract failures (`connection_failed`,
+`tls_failed`, `api_contract_mismatch`) with `disposition` and exit 75 on `retry`, while other
+errors keep their existing exits; `mcp` answers each relayed request with its own disposition.
 
 A served write refused with `401` `unauthorized`, `403` `forbidden` or `400`
 `api_contract_mismatch` exits 1 with `effects: none`, and `action: refresh` for

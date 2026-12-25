@@ -708,6 +708,8 @@ mod tests {
     fn a_local_refusal_keeps_its_code_action() {
         for (code, action, exit) in [
             (ErrorCode::GraphUnavailable, "retry", crate::EXIT_RETRY),
+            (ErrorCode::ConnectionFailed, "retry", crate::EXIT_RETRY),
+            (ErrorCode::TlsFailed, "fix", 1),
             (ErrorCode::NotFound, "fix", 1),
             (ErrorCode::Internal, "refresh", 1),
         ] {
