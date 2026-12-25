@@ -357,6 +357,11 @@ impl ScanTuning<'_> {
         self.io_buffer_size(PIPELINED_IO_BUFFER_BYTES)
     }
 
+    pub(crate) fn materialize_early(&mut self) {
+        self.scanner
+            .materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
+    }
+
     pub(crate) fn prefilter(&mut self, should_prefilter: bool) -> &mut Self {
         self.scanner.prefilter(should_prefilter);
         self
@@ -2230,6 +2235,19 @@ decide_seam! {
 }
 
 impl TableStore {
+    /// Stop at the first unknown size or once the table exceeds the ceiling.
+    /// Never open a data file to make this decision.
+    pub(crate) fn data_file_bytes(ds: &Dataset, ceiling: u64) -> Option<u64> {
+        ds.fragments()
+            .iter()
+            .flat_map(|fragment| &fragment.files)
+            .try_fold(0u64, |total, file| {
+                total
+                    .checked_add(file.file_size_bytes.get()?.get())
+                    .filter(|size| *size <= ceiling)
+            })
+    }
+
     pub(crate) fn session(&self) -> Arc<lance::session::Session> {
         self.session.clone()
     }
@@ -7667,8 +7685,7 @@ impl PendingScanAccount {
                 left.checked_sub(fragment.physical_rows?)
             }) == Some(0)
         {
-            scan.scanner
-                .materialization_style(lance::dataset::scanner::MaterializationStyle::AllEarly);
+            scan.materialize_early();
         }
         // Batch sizes are approximate. Retention enforces both limits.
         scan.batch_size(self.next_scan_rows());

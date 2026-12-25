@@ -64,6 +64,21 @@ query empty_list_literal() {
 --- expect error: T7: nothing fixes the element type of this empty list
 
 --- query
+query typed_empty_list($empty: [String]) {
+    match { $p: Person, $p.name = "alice" }
+    return { $empty }
+}
+
+--- params
+{"empty":[]}
+
+--- expect unordered
+{"empty":[]}
+
+--- expect shape
+empty: [String]
+
+--- query
 query incompatible_list_literal() {
     match { $p: Person }
     return { [1, "x"] as $xs }

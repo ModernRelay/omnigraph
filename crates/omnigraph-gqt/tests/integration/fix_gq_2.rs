@@ -12,7 +12,9 @@
 //! [`fix_source`] with its case's schema and review fixes applied
 //! in memory. A text whose refusals all print fixes
 //! must converge to a compiling text; one stuck at a refusal with no fix is
-//! counted by code.
+//! counted by code. For these manual migrations, require a compiling
+//! counterpart in a successful step. GQT checks its expected behavior.
+//! A counterpart alone does not establish equivalence or count as a fix.
 //!
 //! Every declaration of a text that compiles, as written or fixed, is then
 //! paired with the hand-rewritten counterpart in this tree: the case of the
@@ -413,6 +415,46 @@ fn counterpart<'a>(path: &str, current: &'a BTreeMap<String, Unit>) -> Option<&'
     (same.len() == 1).then(|| same.remove(0))
 }
 
+/// Where a successful GQ 2 declaration became a refusal, the case keeps
+/// that name for the refusal and shows the supported form alongside it.
+const MANUAL_RENAMES: &[(&str, &str, &str)] = &[
+    (
+        "issue_1277_composed_and_wide_predicates_keep_null_rows_out.gqt",
+        "delete_after_disjoint_negated_statements",
+        "delete_disjoint_negated_disjuncts",
+    ),
+    (
+        "overlapping_delete_predicates_count_the_union.gqt",
+        "delete_three_overlapping",
+        "delete_overlapping",
+    ),
+    (
+        "issue_925_multi_update_reads_latest_pending_version.gqt",
+        "stale_pending_version_must_not_match_later_where",
+        "age_twice",
+    ),
+    (
+        "issue_955_aggregate_comparison.gqt",
+        "aggregate_metadata_name_still_orders",
+        "aggregate_metadata_without_order",
+    ),
+    (
+        "issue_955_aggregate_comparison.gqt",
+        "constant_edge_type_still_orders_groups",
+        "groups_without_constant_order",
+    ),
+    (
+        "meta_fields_resolve_by_role.gqt",
+        "aggregate_identity_order",
+        "aggregate_identity_without_order",
+    ),
+    (
+        "projection_returns_a_bare_node_and_typed_literals.gqt",
+        "empty_list_literal",
+        "typed_empty_list",
+    ),
+];
+
 /// A table row: case, declaration, occurrence, aspect, reason, why.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct Key {
@@ -512,6 +554,9 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
     let mut unlisted: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
     let mut counts = Counts::default();
+    let mut manual = 0;
+    let mut renamed = BTreeSet::new();
+    let mut missing = Vec::new();
     let mut paired_in_tree = 0;
     let mut comment_violations: Vec<String> = Vec::new();
     let mut plan_checks: Vec<PlanCheck> = Vec::new();
@@ -562,13 +607,18 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
                     let code = out.report.unfixed[0].code.to_string();
                     if std::env::var("OMNIGRAPH_FIX_GQ_2_SHOW").as_deref() == Ok("1") {
                         println!(
-                            "--- stuck {} at {code}: {}",
+                            "--- stuck {} at {code}: {}\n{step}",
                             unit.path, out.report.unfixed[0].message
                         );
                     }
                     *counts.stuck.entry(code).or_default() += 1;
                     counts.stuck_texts.insert(step.clone());
                     counts.stuck_files.insert(unit.path.clone());
+                    assert!(
+                        !declared_names(step).is_empty(),
+                        "{}: unnamed manual migration",
+                        unit.path
+                    );
                     // Keep the occurrences of later steps aligned.
                     respelled.push(String::new());
                 }
@@ -582,13 +632,24 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
             }
         }
         let in_tree = unit.path.starts_with(GQ_2_DIR);
+        let needs_rewrite = respelled.iter().any(String::is_empty);
         let Some(other) = counterpart(&unit.path, &current) else {
+            assert!(
+                !needs_rewrite,
+                "{}: missing manual migration case",
+                unit.path
+            );
             assert!(!in_tree, "{}: no hand rewrite under cases/", unit.path);
             counts.no_counterpart += respelled.iter().filter(|s| !s.is_empty()).count();
             continue;
         };
         paired_in_tree += usize::from(in_tree);
         let Some(other_catalog) = other.schema.as_deref().and_then(catalog_of) else {
+            assert!(
+                !needs_rewrite,
+                "{}: no schema for manual migration",
+                unit.path
+            );
             continue;
         };
         let theirs = declarations(
@@ -609,6 +670,28 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
                 .collect::<Vec<_>>(),
         );
         for ((name, occurrence), (ir, text)) in ours {
+            if text.is_empty() {
+                let replacement = MANUAL_RENAMES
+                    .iter()
+                    .find(|(case, old, _)| Path::new(&unit.path).ends_with(case) && *old == name)
+                    .map_or(name.as_str(), |row| {
+                        renamed.insert(row);
+                        row.2
+                    });
+                match theirs.get(&(replacement.to_owned(), occurrence)) {
+                    Some((Ok(_), source)) => {
+                        manual += 1;
+                        if std::env::var("OMNIGRAPH_FIX_GQ_2_SHOW").as_deref() == Ok("1") {
+                            println!(
+                                "--- manual {} {name} #{occurrence} -> {}\n{source}",
+                                unit.path, other.path
+                            );
+                        }
+                    }
+                    _ => missing.push(format!("{}: {name} #{occurrence}", unit.path)),
+                }
+                continue;
+            }
             let Ok(ir) = ir else { continue };
             counts.declarations += 1;
             let Some(hand) = theirs.get(&(name.clone(), occurrence)) else {
@@ -710,6 +793,17 @@ fn printed_fixes_respell_the_gq_2_corpus_into_its_hand_rewrite() {
         counts.does_not_converge.is_empty(),
         "printed fixes that do not converge:\n{}",
         counts.does_not_converge.join("\n")
+    );
+    if pinned.is_some() {
+        for row in MANUAL_RENAMES {
+            assert!(renamed.contains(row), "unused manual migration: {row:?}");
+        }
+    }
+    println!("Manual migrations with a compiling counterpart: {manual}");
+    assert!(
+        missing.is_empty(),
+        "manual migrations without a compiling counterpart in a successful step:\n{}",
+        missing.join("\n")
     );
     assert!(
         unlisted.is_empty(),

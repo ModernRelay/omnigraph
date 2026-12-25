@@ -55,6 +55,7 @@ from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES_DIR = "crates/omnigraph-gqt/cases"
@@ -111,6 +112,15 @@ COSTS = {
     "cost.key-string-btree": "RFC section 4, Scalar indexes: a String with `@key` and no `@index` gets a BTREE only, where GQ 2 built it a full-text index, so maintenance that catches a lagging index up rebuilds that BTREE whole too, reading the key column and writing the BTREE's files.",
     "cost.signed-zero": "Results: a delete that now matches zero publishes a change and the next write reads its deletion file.",
     "cost.accepted-refusal": "Compatibility, Language: a text GQ 2 refused is accepted, so the step runs a read where GQ 2 refused before reading.",
+    # Compatibility, Store requests. The ceiling belongs to the individual
+    # step in the table, including a refusal or a read after one.
+    "cost.scalar-probe": "Probing a scalar index can cost more than a scan on a small fragment.",
+    "cost.cold-index-page": "Concurrent searches of one filter can each fetch the same uncached index page.",
+    "cost.late-materialization": "A pushed filter can read matching identities separately.",
+    "cost.fusion-window-refill": "Refilling a filtered ranking can run every arm again.",
+    "cost.group-selection": "A group selects its targets before checking its sinks, even on refusal.",
+    "cost.cold-branch": "Another branch finishes last, leaving its coordinator warm instead.",
+    "cost.cold-version": "The load or input refusal leaves the next reader to open the table version.",
 }
 
 # Differences this branch makes that no Compatibility bullet names. A row may
@@ -118,15 +128,7 @@ COSTS = {
 # but it is not a sanction: the job prints every such row as a warning, and
 # the key leaves this list when the RFC's Compatibility section decides it
 # (adds a bullet, which a row then cites) or the branch reverts the change.
-OPEN = {
-    "open:concurrent-index-searches-reread-a-page": "Lance reads an index page or posting list that concurrent searches of one filter (an `or`, an `in` list, an NGRAM's trigrams) all find uncached once per search, since `search_missing_pages` reads it outside the cache's loader; GQ 2 read no such index for this text.",
-    "open:index-probe-where-gq-2-scanned": "The read probes a scalar index the GQ 2 plan for this text did not read (a String key or `@index` BTREE GQ 2 could not use, or one an earlier step no longer warms); on the simulation's one-fragment tables its requests exceed the data read GQ 2's scan shared.",
-    "open:write-groups-one-snapshot": "Rewriting sequential writes can change the inputs, the steps available for comparison and the requests for each step. The selection rule alone does not sanction those differences.",
-    "open:concurrent-writes-warm-a-different-branch": "After concurrent writes on several branches, the last publication leaves its branch coordinator cached. A different branch finishes last, so a later read must open the manifest that GQ 2 could probe from the cache.",
-    "open:gq-2-load-warms-its-version": "GQ 2's load at the merge base checks the declared indexes of the version it wrote (#1628) by opening that version, so the case's next read finds it warm and reads the table's data file once; GQ 3's load checks through the handle it already holds and opens nothing, so the read's index-fact probes each fetch the data file, as they did against the earlier merge base.",
-    "open:fusion-window-refill": "A filtered nearest window in a fusion can need more candidates even when the fused page is full. GQ 3 reruns the plan, including arms whose windows did not change. GQ 2 stopped after one pass.",
-    "open:pushed-filter-late-materializes": "The respelled text tests a key equality at the top level, where it is pushed into the scan, and Lance's heuristic late materialization reads the filter column, then fetches the scan's other projected columns (`__id`) for the matching rows: on the simulation's one-fragment tables, a second request for the same small data file; GQ 2's text tested the equality inside a nested block, in memory over the one read.",
-}
+OPEN: dict[str, str] = {}
 
 # A failed step's label is its kind followed by a prefix of its text, cut at
 # a fixed length, and the respelling changes the text (for example,
@@ -380,10 +382,12 @@ class Sanction:
     bullet: str
     why: str
     line: int
+    request_limit: int | None
 
 
 def read_table(path: Path) -> list[Sanction]:
-    """Rows of `case<TAB>step<TAB>aspect<TAB>bullet<TAB>why`; `#` comments and
+    """Rows of case, step, aspect, bullet and why. Only request rows add
+    a maximum total, measured across all iterations. `#` comments and
     blank lines are ignored; `step` is an ordinal or `*` for every step."""
     rows: list[Sanction] = []
     errors: list[str] = []
@@ -391,10 +395,21 @@ def read_table(path: Path) -> list[Sanction]:
         if not raw.strip() or raw.startswith("#"):
             continue
         parts = raw.split("\t")
-        if len(parts) != 5:
-            errors.append(f"{path.name}:{number}: expected 5 tab-separated fields, found {len(parts)}")
+        if len(parts) < 5:
+            errors.append(f"{path.name}:{number}: expected at least 5 tab-separated fields")
             continue
-        case, step, aspect, bullet, why = (p.strip() for p in parts)
+        case, step, aspect, bullet, why, *extra = (p.strip() for p in parts)
+        limit = None
+        if aspect == "requests":
+            if not re.fullmatch(r"[1-9][0-9]*", step):
+                errors.append(f"{path.name}:{number}: a request budget needs one current step")
+                continue
+            if len(extra) != 1 or not re.fullmatch(r"[1-9][0-9]*", extra[0]):
+                errors.append(f"{path.name}:{number}: a request row needs a positive maximum total")
+                continue
+            limit = int(extra[0])
+        elif extra:
+            errors.append(f"{path.name}:{number}: only requests take a maximum total")
         if not (step == "*" or step.isdigit() or (step.startswith("gq2:") and step[4:].isdigit())):
             errors.append(
                 f"{path.name}:{number}: step `{step}` is not a current ordinal, `gq2:<ordinal>` or `*`"
@@ -408,7 +423,7 @@ def read_table(path: Path) -> list[Sanction]:
             errors.append(f"{path.name}:{number}: bullet `{bullet}` names no Compatibility bullet")
         if len(why) < 20:
             errors.append(f"{path.name}:{number}: the reason is missing or too short to review")
-        rows.append(Sanction(case, step, aspect, bullet, why, number))
+        rows.append(Sanction(case, step, aspect, bullet, why, number, limit))
     keys = Counter((r.case, r.step, r.aspect) for r in rows)
     for key, count in keys.items():
         if count > 1:
@@ -423,6 +438,22 @@ def sanctioned(rows: list[Sanction], case: str, step: str, aspect: str) -> Sanct
         if row.case == case and row.aspect == aspect and row.step in (step, "*"):
             return row
     return None
+
+
+def classify(rows: list[Sanction], findings: list[dict]) -> set[int]:
+    """Track a matched row even when the finding exceeds its budget.
+    Telling the author to remove that row as stale would hide the regression."""
+    used: set[int] = set()
+    for finding in findings:
+        row = sanctioned(rows, finding["case"], finding["step"], finding["aspect"])
+        if row is None:
+            continue
+        used.add(row.line)
+        if row.request_limit is not None and finding["requests"] > row.request_limit:
+            finding["detail"] += f" (maximum {row.request_limit})"
+        else:
+            finding["bullet"] = row.bullet
+    return used
 
 
 # --------------------------------------------------------------------------
@@ -679,7 +710,6 @@ def run(args: argparse.Namespace) -> int:
         return relative, old, new
 
     findings: list[dict] = []
-    used: set[int] = set()
     unrunnable: list[str] = []
     shared_failures: list[str] = []
     costs: list[dict] = []
@@ -739,6 +769,7 @@ def run(args: argparse.Namespace) -> int:
                                 "case": case,
                                 "step": str(step),
                                 "aspect": "requests",
+                                "requests": after["requests"],
                                 "detail": f"{before['requests']} store requests became {after['requests']}",
                             }
                         )
@@ -781,11 +812,7 @@ def run(args: argparse.Namespace) -> int:
                         }
                     )
 
-    for finding in findings:
-        row = sanctioned(table, finding["case"], finding["step"], finding["aspect"])
-        if row is not None:
-            used.add(row.line)
-            finding["bullet"] = row.bullet
+    used = classify(table, findings)
     compared = {current.removeprefix(CASES_DIR + "/") for _, current in cases}
     stale = [
         row
@@ -981,11 +1008,12 @@ class SelfTest(unittest.TestCase):
             ["affected"],
         )
 
+    @mock.patch.dict(OPEN, {"open:example": "An unresolved difference."})
     def test_open_and_unlisted_differences_are_never_counted_as_sanctioned(self):
         findings = [
             {"bullet": "results.letter-case"},
-            {"bullet": "open:write-groups-one-snapshot"},
-            {"bullet": "open:write-groups-one-snapshot"},
+            {"bullet": "open:example"},
+            {"bullet": "open:example"},
             {"case": "unlisted.gqt"},
         ]
         report = summarize(findings)
@@ -993,6 +1021,25 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(report["open"], 2)
         self.assertEqual(report["unsanctioned"], [findings[-1]])
         self.assertEqual(report["differences"], 4)
+
+    def test_request_reason_only_covers_its_measured_budget(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.tsv"
+            row = "a.gqt\t1\trequests\tcost.exact-lexical-scan\tRead a field for an exact score."
+            path.write_text(row + "\t12\n")
+            rows = read_table(path)
+            for total in (11, 12, 13):
+                finding = dict(case="a.gqt", step="1", aspect="requests", requests=total, detail="")
+                self.assertEqual(classify(rows, [finding]), {1})
+                self.assertEqual("bullet" in finding, total <= 12)
+            for step in ("*", "gq2:1", "0"):
+                path.write_text(row.replace("\t1\t", f"\t{step}\t") + "\t12\n")
+                with self.assertRaises(SystemExit):
+                    read_table(path)
+            for invalid in ("", "\t0", "\t-1", "\t1.5", "\tunknown"):
+                path.write_text(row + invalid + "\n")
+                with self.assertRaises(SystemExit):
+                    read_table(path)
 
     def test_table_refuses_unknown_bullets_aspects_and_duplicates(self):
         with tempfile.TemporaryDirectory() as tmp:

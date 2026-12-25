@@ -323,6 +323,31 @@ query constant_edge_type_still_orders_groups() {
 --- expect error: T42
 
 --- query
+query groups_without_constant_order() {
+    match { $f: Forum, $f $e:hasMember $p }
+    return { $f.title as $title, count($p) > 0 as $present }
+}
+
+--- expect unordered
+{"title":"graph club","present":true}
+{"title":"chess","present":true}
+--- expect shape
+title: String
+present: Bool?
+
+--- query
+query aggregate_metadata_without_order() {
+    match { $p: Person }
+    return { count($p.@id), count($p) > 0 as $present }
+}
+
+--- expect unordered
+{"p.@id":3,"present":true}
+--- expect shape
+p.@id: I64
+present: Bool?
+
+--- query
 query grouped_arithmetic() {
     match { $p: Person }
     return { $p.age, count($p) + $p.age as $next_age }

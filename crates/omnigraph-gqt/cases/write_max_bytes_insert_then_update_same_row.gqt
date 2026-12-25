@@ -1,12 +1,10 @@
 # issue: none
-# notes: An update of a row whose Blob an earlier statement of the same write assigned holds two copies of it while its scan runs: the pending row, and the matched copy the update rewrites. Both count as `materialized blob payload bytes`.
-# notes: The 2,115-byte payload reaches 4,230 at write_max_bytes = 4093 and is refused before any write; the row keeps its note and no Blob.
-# notes: That is the scan's working set, not the retained image: each rewrite replaces the pending version, so at 4230 a third statement again holds two copies, not three, and is admitted.
-# notes: The refused group stages a fresh key first. The same insert must still succeed afterwards.
-# notes: The insert_then_update_twice case starts from the seeded key because
-# notes: a match cannot select a key first inserted in that same write.
-# notes: Copying the Blob back to itself one byte below its size distinguishes
-# notes: rollback from admission even though a query cannot return a Blob.
+# notes: Both versions start empty. A match cannot select a row inserted by
+# notes: this write, so a second key exercises the two-copy input limit.
+# notes: The seeded write_max_bytes_update_same_row case separately checks
+# notes: materialization while rewriting a pending version at the same limits.
+# notes: After refusal, reuse both keys and verify that the Blob survived
+# notes: the two keyed patches on the admitted write.
 
 --- runner
 timeout_ms: 10000
@@ -25,21 +23,18 @@ node Doc {
 }
 
 --- seed
-{"type":"Doc","data":{"slug":"twice","note":"n"}}
 
 --- mutate
 set write_max_bytes = 4093;
-query assign_then_retitle($payload: Blob) {
-    match { $x: Doc, $x.slug = "twice" }
-    insert Doc { slug: "fresh", note: "f" }
-    update $x set { content: $payload }
-    update $x set { note: "u" }
+query insert_then_update($payload: Blob) {
+    insert Doc { slug: "twice", content: $payload, note: "n" }
+    insert Doc { slug: "fresh", content: $payload, note: "f" }
 }
 
 --- params
 {"payload": "base64:ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz01234567"}
 
---- expect error: materialized blob payload bytes
+--- expect error: decoded blob input bytes per operation: actual 4230, limit 4093
 
 --- query
 query docs() {
@@ -48,28 +43,17 @@ query docs() {
 }
 
 --- expect unordered
-{"d.slug":"twice","d.note":"n"}
 
 --- expect shape
 d.slug: String
 d.note: String
 
 --- mutate
-set write_max_bytes = 2114;
-query copy_after_refusal() {
-    match { $d: Doc }
-    update $d set { content: $d.content }
-}
-
---- expect affected: nodes=1 edges=0
-
---- mutate
 set write_max_bytes = 4230;
 query insert_then_update_twice($payload: Blob) {
-    match { $x: Doc, $x.slug = "twice" }
-    update $x set { content: $payload }
-    update $x set { note: "u" }
-    update $x set { note: "v" }
+    insert Doc { slug: "twice", content: $payload, note: "n" }
+    upsert Doc { slug: "twice", note: "u" }
+    upsert Doc { slug: "twice", note: "v" }
 }
 
 --- params
@@ -90,6 +74,7 @@ query docs_after_admission() {
 d.slug: String
 d.note: String
 
+
 --- mutate
 set write_max_bytes = 2114;
 query copy_after_admission() {
@@ -101,7 +86,6 @@ query copy_after_admission() {
 
 --- mutate
 query insert_after_rollback() {
-    match { $x: Doc, $x.slug = "twice" }
     insert Doc { slug: "fresh", note: "f" }
 }
 

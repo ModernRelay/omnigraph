@@ -843,17 +843,8 @@ async fn query_table_statistics(
         let base = snapshot
             .derived_from_table(&type_key, |dataset| async move {
                 crate::instrumentation::record_table_fact_derivation();
-                let size = dataset
-                    .get_fragments()
-                    .iter()
-                    .flat_map(|fragment| fragment.metadata().files.iter())
-                    .try_fold(0u64, |total, file| {
-                        file.file_size_bytes
-                            .get()
-                            .map(|size| total.saturating_add(size.get()))
-                    });
                 Ok(PinnedTableFacts {
-                    file_bytes: size,
+                    file_bytes: crate::table_store::TableStore::data_file_bytes(&dataset, u64::MAX),
                     index_facts: indexes::gather(&dataset).await?,
                 })
             })

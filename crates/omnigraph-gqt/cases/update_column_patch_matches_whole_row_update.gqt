@@ -74,7 +74,7 @@ query patch_scores() {
 query rewrite_scores() {
     match { $x: Doc, $x.age >= 2 }
     update $x set { score: 5 }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 
@@ -232,7 +232,7 @@ query patch_out_of_range() {
 query rewrite_out_of_range() {
     match { $x: Doc, $x.age = 0 }
     update $x set { score: 500 }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 
@@ -250,7 +250,7 @@ query patch_duplicate_code() {
 query rewrite_duplicate_code() {
     match { $x: Doc, $x.age = 0 }
     update $x set { code: "c-03" }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 
@@ -284,7 +284,7 @@ query patch_again() {
 query rewrite_again() {
     match { $x: Doc, $x.age < 4 }
     update $x set { score: 7 }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 
@@ -361,7 +361,7 @@ branch create feature_rows from rows
 query rewrite_on_feature() {
     match { $x: Doc, $x.age = 5 }
     update $x set { score: 9 }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 
@@ -371,7 +371,7 @@ query rewrite_on_feature() {
 query rewrite_on_rows() {
     match { $x: Doc, $x.age = 0 }
     update $x set { score: 8 }
-    match { $m: Marker, $m.name = "nobody" }
+    match { false }
     replace Doc { slug: "never", age: 0 }
 }
 

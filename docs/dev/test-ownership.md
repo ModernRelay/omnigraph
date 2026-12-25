@@ -610,8 +610,12 @@ python3 scripts/cross-version.py run --gq-2-runner /tmp/gq2-target/debug/omnigra
 
 With `--measure`, each side also runs under `--measure`, and an aligned
 step whose store requests (seed 0, deterministic under the simulation) rose
-is a difference of aspect `requests`, which a row passes by naming the
-reason (`COSTS` in the script, or an `open:` key); CI runs it as its own
+is a difference of aspect `requests`. Only these rows take a sixth field,
+the maximum total requests for one current step. A wildcard cannot cover
+several steps or a later insertion. A reason covers a rise
+only through that ceiling. A larger total fails even if the cause stays
+the same. A step that no longer costs more makes its row stale.
+CI runs measurement as its own
 pass, since the measure ledger moves a concurrent block's park points. A
 case whose two simulation runs of seed 0 measure different requests
 (`replay_mismatch`, seen on 4-CPU runners for a CSV load and a concurrent
@@ -647,6 +651,13 @@ enforces create-only `insert`, so changing it to `replace` changes the IR
 and fails the comparison. The in-tree
 cases run on every run; without the pinned tree it skips that corpus and says
 so, and `OMNIGRAPH_REQUIRE_GQ_2=1` fails instead.
+
+When the compiler has no complete suggestion, the replay requires a
+successful step with a compiling GQ 3 counterpart for each declaration.
+If the original name tests a refusal, `MANUAL_RENAMES` names the successful
+example in the same case. This checks coverage of manual migrations.
+The case checks behavior on its seed. Neither establishes equivalence
+on arbitrary inputs, and manual examples never count as automatic fixes.
 
 Fix coverage over GQ 2 text is an instrument beside it,
 `fix_coverage::fix_coverage_over_gq_2_text` in `omnigraph-gqt`'s
