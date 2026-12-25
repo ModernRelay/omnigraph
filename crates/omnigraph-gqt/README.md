@@ -1388,7 +1388,15 @@ by one tick between two runs of one seed (in the seed load and in a step), a
 determinism gap of the write path under DST, not of the counting; bytes and
 the uuid-redacted request log (each request with its start tick, so requests
 sharing a tick ran together) go to a `measurements` field the replay
-comparison skips. The invocation prints one ASCII table per environment, a
+comparison skips. Redaction gives every data file of a table one `path`, so
+a request on a redacted name also carries `object`: the ordinal, from 1, of
+its object among the objects of that `path`, in the order the run first
+logged a request on each (a request is logged when it returns, a streamed
+`list` when it is first asked for). Two requests of one run are on the same
+object when `path` and `object` both agree; an ordinal names nothing across
+two runs. A `path` with no `object` is the object's whole name, and
+`dataset` (`control` for a control object) tells the two realms' objects of
+one name apart. The invocation prints one ASCII table per environment, a
 row per step and per gap and a row per phase, and writes the long-form TSV
 under `target/gqt-artifacts/cost/` (phase rows as `phase.<name>.<field>`).
 `--measure` requires at least one selected DST environment and refuses a
