@@ -1,4 +1,5 @@
 # issue: none
+# catalog: chain
 # notes: On a branch that exists, a mutation that names a base makes the store requests of the same
 # notes: mutation without one: the base is not read and no branch list is read. Both inserts run after a
 # notes: first write warmed the process, under the same request lines.

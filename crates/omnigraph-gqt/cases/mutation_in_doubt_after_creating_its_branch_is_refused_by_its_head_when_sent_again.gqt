@@ -1,8 +1,10 @@
 # issue: none
+# catalog: chain
 # notes: A mutation that names a base creates its branch, and its own publication then lands while
 # notes: the acknowledgement and the read back both fail: it answers in doubt, and the branch holds
 # notes: the write. The same request sent again is refused by that branch's head, so the write is
-# notes: not applied twice.
+# notes: not applied twice. The seam's occurrence counts the chain's publications: the create is
+# notes: the first and the write the second.
 
 --- runner
 timeout_ms: 10000
