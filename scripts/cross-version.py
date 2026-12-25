@@ -20,7 +20,10 @@ unordered), a write's affected counts, and every error. Nothing else of the
 case changes, and both sides get the same rewrite, so a difference is the
 engines', not the environment's.
 
-Steps pair by ordinal (and loop binding and session). For each pair the script
+Steps pair by operation signature in sequence order. Results are compared per
+binding and session. The ledger sums store requests across loop iterations
+for each numbered step. Concurrent workers have separate ledger slots.
+For each result pair the script
 compares the column names, the Arrow column types, the rows (as an unordered
 multiset unless both steps' rows are ordered), the affected counts, and the
 error: whether the step failed, and its diagnostic code (`T7`, `Q018`, ...)
@@ -49,6 +52,7 @@ import sys
 import tempfile
 import unittest
 from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -586,6 +590,24 @@ def step_costs(artifacts: Path) -> dict[int, dict[str, int]]:
     return costs
 
 
+def paired_costs(
+    old: SideResult, new: SideResult, pairs: dict[tuple, tuple]
+) -> Iterator[tuple[int, str, dict, dict]]:
+    """The ledger groups by step number, even when results have many bindings."""
+    old_counts = Counter(key[0] for key, _ in old.order)
+    new_counts = Counter(key[0] for key, _ in new.order)
+    counts = Counter((key[0], prior[0]) for key, prior in pairs.items())
+    names = {key[0]: name for key, name in new.order}
+    for (step, prior), count in counts.items():
+        if count != new_counts[step] or count != old_counts[prior]:
+            raise ValueError(f"step {step} and GQ 2 step {prior} only partly align; cannot compare request totals")
+        before = old.costs.get(prior, {})
+        after = new.costs.get(step, {})
+        if "requests" not in before or "requests" not in after:
+            raise ValueError(f"missing request count for step {step} or GQ 2 step {prior}")
+        yield step, names[step], before, after
+
+
 def failed_assertion(trace: Path, csv_names: frozenset[str]) -> tuple | None:
     """The (signature, message) of the step whose assertion failed, if any."""
     names: dict = {}
@@ -663,6 +685,7 @@ def run(args: argparse.Namespace) -> int:
     costs: list[dict] = []
     nondeterministic: set[str] = set()
     compared_steps = 0
+    request_steps = 0
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for relative, old, new in pool.map(compare_case, cases):
             case = relative.removeprefix(CASES_DIR + "/")
@@ -702,38 +725,32 @@ def run(args: argparse.Namespace) -> int:
                             "detail": f"GQ 2 step {key[0]} ({sig}) has no current counterpart",
                         }
                     )
-            names = dict(new.order)
-            for key in sorted(new.steps):
-                op = key[:2]
-                if op not in pairs:
-                    continue
-                old_key = pairs[op] + key[2:]
-                if (
-                    args.measure
-                    and key[2] == ""
-                    and key[1] == ""
-                    and old_key[0] in old.costs
-                    and key[0] in new.costs
-                ):
-                    before, after = old.costs[old_key[0]], new.costs[key[0]]
-                    if after.get("requests", 0) > before.get("requests", 0):
+            if args.measure:
+                try:
+                    measured = list(paired_costs(old, new, pairs))
+                except ValueError as error:
+                    unrunnable.append(f"{case}: {error}")
+                    measured = []
+                request_steps += len(measured)
+                for step, name, before, after in measured:
+                    if after["requests"] > before["requests"]:
                         findings.append(
                             {
                                 "case": case,
-                                "step": str(key[0]),
+                                "step": str(step),
                                 "aspect": "requests",
-                                "detail": f"{before.get('requests', 0)} store requests became {after.get('requests', 0)}",
+                                "detail": f"{before['requests']} store requests became {after['requests']}",
                             }
                         )
-                    if before.get("requests") != after.get("requests"):
+                    if before["requests"] != after["requests"]:
                         classes = sorted(set(before) | set(after))
                         costs.append(
                             {
                                 "case": case,
-                                "step": key[0],
-                                "signature": names.get(op, ""),
-                                "edition_2": before.get("requests", 0),
-                                "current": after.get("requests", 0),
+                                "step": step,
+                                "signature": name,
+                                "edition_2": before["requests"],
+                                "current": after["requests"],
                                 "classes": {
                                     c: after.get(c, 0) - before.get(c, 0)
                                     for c in classes
@@ -741,6 +758,12 @@ def run(args: argparse.Namespace) -> int:
                                 },
                             }
                         )
+            names = dict(new.order)
+            for key in sorted(new.steps):
+                op = key[:2]
+                if op not in pairs:
+                    continue
+                old_key = pairs[op] + key[2:]
                 if old_key not in old.steps:
                     continue
                 compared_steps += 1
@@ -777,6 +800,7 @@ def run(args: argparse.Namespace) -> int:
         "base_ref": args.base_ref,
         "cases": len(cases),
         "steps_compared": compared_steps,
+        "request_steps_compared": request_steps,
         **summarize(findings),
         "shared_failures": shared_failures,
         "stale_rows": [row.__dict__ for row in stale],
@@ -790,6 +814,8 @@ def run(args: argparse.Namespace) -> int:
         f"{report['differences']} differences, {report['sanctioned']} sanctioned, "
         f"{report['open']} open, {len(report['unsanctioned'])} unlisted"
     )
+    if args.measure:
+        print(f"store requests: {request_steps} step totals compared")
     for bullet, count in sorted(report["by_bullet"].items()):
         print(f"  {count:4} {bullet}")
     failed = False
@@ -847,6 +873,32 @@ class SelfTest(unittest.TestCase):
         self.assertEqual(align(old, new), {(1, ""): (1, ""), (3, ""): (2, ""), (4, ""): (3, "")})
         renamed = [((1, ""), "Query:a"), ((2, ""), "Query:b2"), ((3, ""), "Mutate:c")]
         self.assertEqual(align(old, renamed)[(2, "")], (2, ""))
+
+    def test_requests_pair_once_per_step_across_a_loop_and_an_inserted_step(self):
+        old = SideResult(
+            "passed", {}, [((1, x), "Query:a") for x in ("a", "b")],
+            costs={1: {"requests": 0}},
+        )
+        new = SideResult(
+            "passed", {}, [((1, ""), "Query:added"), ((2, "a"), "Query:a"), ((2, "b"), "Query:a")],
+            costs={1: {"requests": 9}, 2: {"requests": 1}},
+        )
+        pairs = align(old.order, new.order)
+        self.assertEqual(
+            list(paired_costs(old, new, pairs)),
+            [(2, "Query:a", old.costs[1], new.costs[2])],
+        )
+        del new.costs[2]
+        with self.assertRaisesRegex(ValueError, "missing request count"):
+            list(paired_costs(old, new, pairs))
+
+    def test_loop_totals_require_a_complete_one_to_one_step_match(self):
+        loop = SideResult("passed", {}, [((1, x), "Query:a") for x in ("a", "b")])
+        for order in (loop.order[:1], [((1, ""), "Query:a"), ((2, ""), "Query:a")]):
+            other = SideResult("passed", {}, order)
+            for old, new in ((loop, other), (other, loop)):
+                with self.assertRaisesRegex(ValueError, "only partly align"):
+                    list(paired_costs(old, new, align(old.order, new.order)))
 
     def test_an_in_tree_gq_2_case_pairs_with_its_hand_rewrite(self):
         with tempfile.TemporaryDirectory() as d:

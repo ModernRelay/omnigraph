@@ -616,6 +616,15 @@ case whose two simulation runs of seed 0 measure different requests
 (`replay_mismatch`, seen on 4-CPU runners for a CSV load and a concurrent
 block) is a warning, and its requests are not compared. The report lists
 every changed step's requests and class deltas under `costs`.
+
+`request_steps_compared` counts aligned, numbered steps in the ledger's
+`step` slot. A loop has one request total per step across all bindings, even
+though each binding has its own result. The comparison counts that total
+once and fails if only part of the loop aligns, if one step maps to several,
+or if an aligned step lacks a request count. A measured zero is valid.
+In a concurrent block this slot covers the controller. Each worker has a
+separate slot outside this comparison.
+
 `--case <path>` (repeatable) selects cases; `--reuse` compares the traces an
 earlier run left under `--work`.
 
