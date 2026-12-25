@@ -20,7 +20,7 @@ use lance::Dataset;
 use lance_core::is_system_column;
 use lance_table::format::Fragment;
 
-use omnigraph_compiler::{SYSTEM_COLUMNS_META, SystemColumns};
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
 use super::model::COMMIT_CHANGES_MAX_BYTES;
 use crate::blob::{BlobDescriptor, BlobDescriptorDecoder};
@@ -28,21 +28,15 @@ use crate::db::{
     LogicalBlobValue, RangedExternalBlobs, STABLE_PROPERTY_ID_METADATA_KEY, row_blob_values,
 };
 use crate::error::{OmniError, Result};
-use crate::ordered_cursor::{KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
+use crate::ordered_cursor::{HydratedRow, KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
 
 /// Fingerprint of one table's user-visible schema for the schema-compatibility
 /// proof both change surfaces rely on: per field, its Arrow type, nullability,
 /// stable property identity marker, and whether it is a Blob. Name-keyed map
 /// comparison is order-insensitive, so a physical column reorder is not a false
-/// boundary. The system roles are keyed by role (`@id`, `@src`, `@dst`), not
-/// by the spelling `system_columns` resolved for this image, so the two
-/// vintages of one table fingerprint equal. The upgrade belongs to RFC 0040
-/// Rollout step 3. Shared by the per-commit enumerator (parent→child
-/// gate) and the cross-branch net diff so the two cannot drift.
+/// boundary. Both images must have passed the system column checks.
 pub(crate) fn user_schema_fingerprint(
     dataset: &Dataset,
-    system_columns: SystemColumns,
-    is_edge: bool,
 ) -> HashMap<String, (String, bool, Option<String>, bool)> {
     dataset
         .schema()
@@ -51,8 +45,7 @@ pub(crate) fn user_schema_fingerprint(
         .filter(|field| !is_system_column(&field.name))
         .map(|field| {
             (
-                column_name_at_vintage(&field.name, system_columns, SYSTEM_COLUMNS_META, is_edge)
-                    .to_string(),
+                field.name.clone(),
                 (
                     format!("{:?}", field.data_type()),
                     field.nullable,
@@ -327,39 +320,26 @@ pub(crate) struct OrderedRows {
     /// `(chunk, batch_index)` and prepared once for every row it holds.
     batch: Option<((u64, usize), BatchCursor)>,
     pending: Option<RawRow>,
-    id_col: &'static str,
 }
 
 impl OrderedRows {
-    pub(crate) async fn open(
-        dataset: Dataset,
-        after_id: Option<&str>,
-        id_col: &'static str,
-    ) -> Result<Self> {
-        Self::open_scan(
-            dataset,
-            after_id,
-            None,
-            None,
-            ScanTargets::default(),
-            id_col,
-        )
-        .await
+    pub(crate) async fn open(dataset: Dataset, after_id: Option<&str>) -> Result<Self> {
+        Self::open_scan(dataset, after_id, None, None, ScanTargets::default()).await
     }
 
     /// The full scan surface. `fragments` scopes the scan to exactly those
     /// physical fragments — the candidate path passes only the transaction's
-    /// new or touched fragments, while the version-window `extra_filter` drops
-    /// carried-over rows a fragment rewrite pulled along.
+    /// new or touched fragments. `extra_filter` limits rows by the recorded
+    /// deleted ids or by the row-identity candidates.
     pub(crate) async fn open_scan(
         dataset: Dataset,
         after_id: Option<&str>,
         extra_filter: Option<Expr>,
         fragments: Option<Vec<Fragment>>,
         targets: ScanTargets,
-        id_col: &'static str,
     ) -> Result<Self> {
-        let resume = after_id.map(|after_id| col(id_col).gt(lit(after_id.to_string())));
+        let resume =
+            after_id.map(|after_id| col(SYSTEM_COLUMNS_V3.id).gt(lit(after_id.to_string())));
         let filter = match (resume, extra_filter) {
             (Some(resume), Some(extra)) => Some(resume.and(extra)),
             (Some(resume), None) => Some(resume),
@@ -385,7 +365,7 @@ impl OrderedRows {
                 table: dataset.uri().to_string(),
                 role: "change",
             },
-            id_col,
+            SYSTEM_COLUMNS_V3.id,
         )
         .await?;
         Ok(Self {
@@ -393,8 +373,30 @@ impl OrderedRows {
             rows,
             batch: None,
             pending: None,
-            id_col,
         })
+    }
+
+    /// Match the row the other walk just popped, batching any subsequent
+    /// matches already visible in its current chunk.
+    pub(crate) async fn pop_matching(
+        &mut self,
+        target: &str,
+        following: &mut Self,
+    ) -> Result<Option<RawRow>> {
+        if let Some(row) = &self.pending {
+            if row.id.as_str() >= target {
+                return Ok(self.pending.take_if(|row| row.id == target));
+            }
+            self.pending = None;
+        }
+        let Some(row) = self
+            .rows
+            .next_matching(target, following.rows.remaining_ids())
+            .await?
+        else {
+            return Ok(None);
+        };
+        self.prepare(row)
     }
 
     pub(crate) async fn peek(&mut self) -> Result<Option<&RawRow>> {
@@ -414,17 +416,21 @@ impl OrderedRows {
         let Some(row) = self.rows.next().await? else {
             return Ok(());
         };
+        self.pending = self.prepare(row)?;
+        Ok(())
+    }
+
+    fn prepare(&mut self, row: HydratedRow) -> Result<Option<RawRow>> {
         let key = (row.chunk, row.batch_index);
         let cursor = match &mut self.batch {
             Some((prepared, cursor)) if *prepared == key => cursor,
             slot => {
-                let cursor = BatchCursor::try_new(&self.dataset, row.batch, self.id_col)?;
+                let cursor = BatchCursor::try_new(&self.dataset, row.batch, SYSTEM_COLUMNS_V3.id)?;
                 &mut slot.insert((key, cursor)).1
             }
         };
         cursor.next_row = row.row_index;
-        self.pending = cursor.next(&self.dataset)?;
-        Ok(())
+        cursor.next(&self.dataset)
     }
 
     pub(crate) fn dataset(&self) -> &Dataset {
@@ -491,48 +497,6 @@ pub(crate) async fn rows_equal(
     to_dataset: &Dataset,
     right: &RawRow,
 ) -> Result<bool> {
-    rows_equal_by_column(from_dataset, left, to_dataset, right, |name| name).await
-}
-
-pub(crate) async fn rows_equal_across_vintages(
-    from_dataset: &Dataset,
-    left: &RawRow,
-    to_dataset: &Dataset,
-    right: &RawRow,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
-) -> Result<bool> {
-    rows_equal_by_column(from_dataset, left, to_dataset, right, |name| {
-        column_name_at_vintage(name, from_columns, to_columns, is_edge)
-    })
-    .await
-}
-
-pub(crate) fn column_name_at_vintage(
-    name: &str,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
-) -> &str {
-    if name == from_columns.id {
-        to_columns.id
-    } else if is_edge && name == from_columns.src {
-        to_columns.src
-    } else if is_edge && name == from_columns.dst {
-        to_columns.dst
-    } else {
-        name
-    }
-}
-
-async fn rows_equal_by_column(
-    from_dataset: &Dataset,
-    left: &RawRow,
-    to_dataset: &Dataset,
-    right: &RawRow,
-    right_name: impl Fn(&str) -> &str,
-) -> Result<bool> {
     let blob_columns: HashSet<&str> = left
         .blob_signatures
         .iter()
@@ -549,14 +513,11 @@ async fn rows_equal_by_column(
         if is_system_column(name) || blob_columns.contains(name.as_str()) {
             continue;
         }
-        let other = right
-            .slice
-            .column_by_name(right_name(name))
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "schema-gated change row is missing column '{name}'"
-                ))
-            })?;
+        let other = right.slice.column_by_name(name).ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "schema-gated change row is missing column '{name}'"
+            ))
+        })?;
         if column.to_data() != other.to_data() {
             return Ok(false);
         }
@@ -601,7 +562,7 @@ async fn rows_equal_by_column(
 /// Managed Blob bytes for one row's selected columns, read through the same
 /// batched reader export uses. Only columns managed on both sides reach this:
 /// external and null cells are decided by descriptor identity in
-/// [`rows_equal_by_column`].
+/// [`rows_equal`].
 async fn blob_values_for(
     dataset: &Dataset,
     slice: &RecordBatch,

@@ -42,8 +42,7 @@ it with a `table version … already exists` error.
   history: a target merged again from a branch it fast-forwarded before, with
   no write in between, fast-forwards again. One exception: when a
   fast-forward into `main` carried a table whose changes cancel out on the
-  branch, or a table on a fork left by a branch created before storage format
-  v11, `main` ends on its own version of that table, so a later merge from
+  branch, `main` ends on its own version of that table, so a later merge from
   that branch can report **Merged**. The merged data is the same.
 - **Merged**: both branches changed, so Omnigraph performs a three-way,
   entity-level merge and creates a commit with two parents.
@@ -87,7 +86,10 @@ omnigraph branch merge review/2026-04-25 --into main --delete-branch \
 ```
 
 Deletion happens after a successful merge and has its own authorization check.
-If deletion is denied or the source still has descendants, the merge remains
+It applies only while the source's head is the commit that was merged. A write
+to the source during the merge is not in the merge, so the branch stays and the
+answer says `precondition_failed`. Merge again to take the write, then delete.
+If deletion is refused or denied, the merge remains
 successful and durable. The CLI exits 0 and warns in human output; HTTP and CLI
 JSON preserve `commit`, report `branch_deleted: false` and include the structured
 `branch_delete_error_details` (`error`, plus typed `code` and details where available).
@@ -173,8 +175,7 @@ type's declared identity:
   derived id as the entity id (for `@key(@src, @dst)` a JSON array such as
   `["Alice","Bob"]`; the elements are the endpoint node ids, so they are
   generated ids when the endpoint type declares no key). Reconcile it like any divergent insert: align the
-  property on one branch (insert the same key again with the agreed
-  values; the insert upserts), then merge again.
+  property on one branch (`upsert` the same key with the agreed values), then merge again.
 
 ## Merge classification mode
 

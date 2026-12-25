@@ -1,0 +1,16 @@
+# issue: none
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+--- seed
+{"type":"Person","data":{"name":"alice","age":1}}
+--- mutate branch: review from: main if_commit: $c
+query add_bob() { insert Person { name: "bob", age: 2 } }
+--- expect ok

@@ -732,6 +732,23 @@ async fn mcp_tool_list_describes_every_tool() {
             if let Some(output) = tool.get("outputSchema") {
                 assert_eq!(output["type"], "object");
                 assert_eq!(output["anyOf"].as_array().unwrap().len(), 2);
+                if tool["name"] == "schema" {
+                    let success = output["anyOf"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|schema| schema["properties"].get("schema_source").is_some())
+                        .expect("schema advertises its successful result");
+                    for field in ["schema_source", "system_columns", "catalogue_source"] {
+                        assert!(
+                            success["required"]
+                                .as_array()
+                                .unwrap()
+                                .contains(&json!(field))
+                        );
+                        assert!(success["properties"].get(field).is_some());
+                    }
+                }
                 if tool["name"] == "access" {
                     let success = output["anyOf"]
                         .as_array()
@@ -1607,12 +1624,30 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         after_first
     );
 
+    let retired = call(
+        &app,
+        "secret",
+        "load",
+        json!({"graph":"default","mode":"merge","data":r#"{"type":"Person","data":{"name":"Eve"}}"#}),
+    ).await;
+    let refusal = &retired["result"]["structuredContent"];
+    assert_eq!(refusal["status"], 400, "{retired}");
+    let message = refusal["error"]["error"].as_str().unwrap();
+    assert!(
+        message.contains("replace") && message.contains("upsert"),
+        "{retired}"
+    );
+    assert_eq!(
+        manifest_dataset_version(&graph_path(temp.path())).await,
+        after_first
+    );
+
     // Load, then a branch round trip: create, write, merge, delete.
     let loaded = call(
         &app,
         "secret",
         "load",
-        json!({"graph":"default","mode":"merge","data":"{\"type\":\"Person\",\"data\":{\"name\":\"Gina\",\"age\":50}}"}),
+        json!({"graph":"default","mode":"replace","data":"{\"type\":\"Person\",\"data\":{\"name\":\"Gina\",\"age\":50}}"}),
     )
     .await;
     assert_eq!(loaded["result"]["isError"], false, "{loaded}");
@@ -1623,7 +1658,7 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
         &app,
         "secret",
         "load",
-        json!({"graph":"default","mode":"merge","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
+        json!({"graph":"default","mode":"upsert","check":true,"data":"{\"type\":\"Person\",\"data\":{\"name\":\"Zara\",\"age\":61}}"}),
     )
     .await;
     assert_eq!(checked["result"]["isError"], false, "{checked}");
@@ -1702,6 +1737,50 @@ async fn mcp_write_tools_are_conditional_and_policy_gated() {
     assert_eq!(
         branches["result"]["structuredContent"]["branches"],
         json!(["forked", "main"])
+    );
+
+    let read = call(
+        &app,
+        "secret",
+        "query",
+        json!({"graph":"default","query":"query n() { match { $p: Person } return { $p.name } }"}),
+    )
+    .await;
+    let head = read["result"]["structuredContent"]["graph_commit_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let created = call(
+        &app,
+        "secret",
+        "mutate",
+        json!({"graph":"default","query":insert,"params":{"name":"Gus"},"branch":"lazy","from":"main","if_graph_commit":head}),
+    )
+    .await;
+    assert_eq!(created["result"]["isError"], false, "{created}");
+    let receipt = &created["result"]["structuredContent"];
+    assert_eq!(
+        (&receipt["branch_created"], &receipt["base_branch"]),
+        (&json!(true), &json!("main")),
+        "`mutate` takes `from` as `load` does, and the base's head covers the create: {created}"
+    );
+    let stale = call(
+        &app,
+        "secret",
+        "mutate",
+        json!({"graph":"default","query":insert,"params":{"name":"Hal"},"branch":"lazy","from":"main","if_graph_commit":head}),
+    )
+    .await;
+    let refusal = &stale["result"]["structuredContent"];
+    assert_eq!(refusal["status"], 412, "{stale}");
+    assert_eq!(
+        refusal["error"]["precondition_failure"]["branch"], "lazy",
+        "once the branch exists, the head compared is its own: {stale}"
+    );
+    let branches = call(&app, "secret", "branches_list", json!({"graph":"default"})).await;
+    assert_eq!(
+        branches["result"]["structuredContent"]["branches"],
+        json!(["forked", "lazy", "main"])
     );
 
     // Each write keeps its route's policy action: `change` without

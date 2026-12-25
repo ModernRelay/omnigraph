@@ -850,11 +850,7 @@ fn emit_gqt_engine_digest(root: &Path) {
     use sha2::{Digest, Sha256};
     fn collect(path: &Path, files: &mut Vec<PathBuf>) {
         if path.file_name().is_some_and(|n| {
-            n == "tests"
-                || n == "tests.rs"
-                || n == "gqt_tests.rs"
-                || n == "gqt_served_tests.rs"
-                || n == "branch_merge_oracle.rs"
+            n == "tests" || n == "tests.rs" || n == "gqt_tests.rs" || n == "gqt_served_tests.rs"
         }) {
             return;
         }
@@ -886,10 +882,7 @@ fn emit_gqt_engine_digest(root: &Path) {
     for entry in std::fs::read_dir(root.join("crates")).expect("read workspace crates") {
         let path = entry.expect("read crate entry").path();
         let name = path.file_name().unwrap().to_string_lossy();
-        if matches!(
-            name.as_ref(),
-            "omnigraph-gqt" | "omnigraph-dst" | "omnigraph-reference-engine"
-        ) {
+        if matches!(name.as_ref(), "omnigraph-gqt" | "omnigraph-dst") {
             continue;
         }
         for leaf in ["Cargo.toml", "build.rs", "src"] {

@@ -165,7 +165,7 @@ impl Predicate {
 /// One projected value a GQ query reads through a binding: `$v.prop` names a
 /// property, a bare `$v` (`property: None`) the whole projected node object,
 /// and `$v.@id` the identity alone (`count($v)`; `@id` is the object member
-/// name of the identity in RFC 0040). Rendered `v.prop` / `v`; GQ
+/// name of the identity in ADR 0040). Rendered `v.prop` / `v`; GQ
 /// identifiers carry no `.`, so the first `.` splits exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColumnRef {
@@ -500,7 +500,7 @@ impl FragmentWriteSpec {
         match self.mode {
             LoadStmtMode::Overwrite => "fragments",
             LoadStmtMode::Append => "strict_insert",
-            LoadStmtMode::Merge => "upsert",
+            LoadStmtMode::Replace | LoadStmtMode::Upsert => "upsert",
         }
     }
 }

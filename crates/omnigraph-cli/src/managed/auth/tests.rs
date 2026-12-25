@@ -356,6 +356,19 @@ impl Store for PromptingStore<'_> {
     }
 }
 
+pub(in crate::managed) fn specimen_selection() -> Selection {
+    let identity: renewal::Identity = serde_json::from_value(json!({
+        "principal_id":"principal_one", "account_id":"org_test",
+        "subject":"user_one", "session_id":"session_one"
+    }))
+    .unwrap();
+    Selection {
+        account_id: identity.account_id.clone(),
+        principal_id: identity.principal_id.clone(),
+        source: Source::Human(identity),
+    }
+}
+
 pub(super) fn config() -> provider::Config {
     provider::Config {
         version: 2,
@@ -370,8 +383,11 @@ pub(super) fn config() -> provider::Config {
 }
 
 pub(super) fn jwt(seconds: i64, user: &str) -> String {
+    jwt_at(OffsetDateTime::now_utc().unix_timestamp() + seconds, user)
+}
+
+pub(super) fn jwt_at(expires: i64, user: &str) -> String {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let expires = OffsetDateTime::now_utc().unix_timestamp() + seconds;
     let claims = json!({"iss":"https://issuer.example","sub":user,"sid":"session_one","org_id":"org_test","client_id":"client_test","iat":expires-300,"exp":expires});
     format!(
         "{}.{}.signature",
@@ -1735,6 +1751,39 @@ async fn fresh_device_selection_refuses_substitutions_without_changing_cached_cu
         })
         .await;
     }
+}
+
+/// The new profile is written from the types this CLI knows, so a file with a
+/// field it does not know refuses before the sign-in starts, not after the
+/// session exists.
+#[tokio::test]
+async fn profile_registration_refuses_a_file_it_cannot_rewrite_before_signing_in() {
+    let home = tempfile::tempdir().unwrap();
+    let input = crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None);
+    let api = IntentApiFixture::new(vec![]);
+    let config = input.config_path().unwrap();
+    let document = "version: 1\nstudio: {theme: dark}\n";
+    std::fs::write(&config, document).unwrap();
+    let registration = crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        crate::commands::targets::onboard(
+            &input,
+            "work",
+            &api.origin,
+            Some("org_test"),
+            OrganizationChoice::Refuse,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .await
+    });
+    let refusal = coordination::TEST_LOCK_DIRECTORY
+        .scope(home.path().join("locks"), registration)
+        .await
+        .unwrap_err();
+    assert!(refusal.to_string().contains("studio"), "{refusal}");
+    assert!(api.requests().is_empty(), "a request was sent");
+    assert_eq!(std::fs::read_to_string(config).unwrap(), document);
+    api.assert_complete();
 }
 
 #[tokio::test]

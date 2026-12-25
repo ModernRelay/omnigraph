@@ -1,45 +1,26 @@
-//! concurrent multi-writer universes (reach: the interleaving
-//! dimension).
+//! Universes in which several writers race on one store.
 //!
-//! ENVELOPE (declared): **bite + oracles-hold**. N writer sessions
-//! race on ONE shared store root from separate OS threads — the interleaving
-//! is real scheduling, NOT seed-determined, so these universes carry NO
-//! replay-identity claim (the lance-realm fault contract's precedent). Each
-//! writer's OWN op stream is fully seed-determined: the `dst_ids`/`dst_clock`
-//! seams are thread-local, so every writer thread installs its own with a
-//! per-writer derived seed. A failure therefore yields the claim logs plus
-//! the attributed serialization — a log, not a seed replay (#473-style
-//! instrumented tracing is the minimization fallback). When the Lance
-//! deterministic-mode PR closes the concurrent residual, this instrument
-//! upgrades to strict replay without redesign.
+//! Each writer is an OS thread with its own runtime, handle and seeded op stream. The
+//! interleaving comes from the real scheduler, so a run cannot be replayed from its
+//! seed: a failure leaves the claim logs and the order of commits read back from
+//! history. With `ConcurrentScenario::seam_schedule` the storage calls get a seeded
+//! order instead (see [`SeamScheduler`]).
 //!
-//! ORACLES — judgment without prediction. The model cannot foresee the
-//! interleaving, so per-op equality is replaced by invariants that hold
-//! under EVERY legal interleaving:
+//! A model cannot foresee the interleaving, so the oracles are invariants that hold
+//! under every legal one:
 //!
-//! 1. **Legality en route**: in a zero-fault universe the only legal write
-//!    rejection is an OCC conflict (`kind: Conflict`); anything else reds
-//!    inside the writer thread immediately.
-//! 2. **OCC commit-id uniqueness** on main (world-level, unchanged).
-//! 3. **The attributed serialization**: every write's value encodes
-//!    `(writer, op)`, so re-reading every commit through the history
-//!    surface (`ReadTarget::snapshot`) and
-//!    diffing adjacent commits attributes each commit to exactly one
-//!    claimed write. From that single reconstruction: no lost update
-//!    (every claim-committed write appears exactly once), no phantom
-//!    (a visible-but-unclaimed value is red; so is a double-apply),
-//!    per-writer program order is preserved, and the EXACT final-state
-//!    check — replaying the attributed order over the fixture base must
-//!    reproduce the engine's final state. Strictly stronger than the
-//!    originally specified contract "final state ∈ legal serialization outcomes":
-//!    the history channel recovers THE serialization, so the legal set
-//!    collapses to one predicted state.
-//! 4. **Two-channel final audit**: the full read path (query channel) and
-//!    the snapshot scan must agree on the final person rows.
+//! 1. Without faults, the only legal rejection of a write is an OCC conflict
+//!    (`kind: Conflict`). Anything else panics in the writer.
+//! 2. Commit ids on main are unique.
+//! 3. Every written value encodes its writer and op. Comparing adjacent commits in the
+//!    history therefore names the write behind each one, which recovers the order the
+//!    engine chose. In that order no claimed write is missing, no unclaimed or repeated
+//!    write appears, each writer's ops keep their order, and applying the writes to the
+//!    fixture gives exactly the final state.
+//! 4. At the end a query and a snapshot scan return the same persons.
 //!
-//! The judge (`judge_concurrent`) is a PURE function over recorded inputs,
-//! so the seeded-blindness proofs feed it doctored logs (unit tests below),
-//! each required to go red on its own check.
+//! `judge_concurrent` is a pure function, so the tests below can give it damaged logs
+//! and check that each one fails for its own reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -48,7 +29,7 @@ use omnigraph::Session;
 use omnigraph::db::{CleanupPolicyOptions, InitOptions, Omnigraph, ReadTarget, SnapshotId};
 use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
-use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter};
+use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter, StorageError, StorageResult};
 
 use crate::fixtures::{
     MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, mixed_params, mutate_on, person_rows_target,
@@ -56,17 +37,15 @@ use crate::fixtures::{
 };
 use crate::rand::SplitMix64;
 
-/// Shared keys for the overlapping phase — the fixture's Person rows.
+/// The fixture's persons, written by every writer in the second half of its ops.
 const SHARED_KEYS: [&str; 4] = ["Alice", "Bob", "Charlie", "Diana"];
 
-/// Value encoding: age = (writer+1) * 100_000 + op#. Self-identifying, unique
-/// across the universe, decodable from any channel. Fits I32 comfortably.
+/// A value that names its writer and op, unique in the universe. It fits an I32.
 pub fn encode_value(writer: usize, op: usize) -> i64 {
     ((writer + 1) * 100_000 + op) as i64
 }
 
-/// Decode an encoded age back to (writer, op). Returns None for values that
-/// are not writer-encoded (fixture ages).
+/// The (writer, op) of an encoded value, `None` for a fixture age.
 pub fn decode_value(value: i64) -> Option<(usize, usize)> {
     if value < 100_000 {
         return None;
@@ -78,30 +57,27 @@ pub fn decode_value(value: i64) -> Option<(usize, usize)> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClaimOutcome {
-    /// The write path asserted success (possibly after legal OCC retries).
     Committed,
-    /// ARM 2 — the op was in flight when its writer died: an INDEFINITE
-    /// error (Jepsen sense — the operation may or may not have taken
-    /// effect). The judge lets it appear in the serialization exactly once
-    /// or not at all; nothing in between.
+    /// The op was in flight when its writer died, so it may or may not have applied.
+    /// The judge accepts it once or not at all.
     Indeterminate,
 }
 
-/// One entry in a writer's claim log — the claim channel for this universe.
+/// One entry in a writer's claim log.
 #[derive(Debug, Clone)]
 pub struct ClaimedWrite {
     pub writer: usize,
-    /// Program-order index within the writer.
     pub op: usize,
     pub key: String,
     pub value: i64,
     pub outcome: ClaimOutcome,
-    /// Legal OCC conflicts absorbed before the claim landed.
+    /// Failed attempts before this one: conflicts, injected faults and recovery
+    /// reopens.
     pub occ_retries: usize,
 }
 
-/// One writer-era commit, attributed to the claimed write that produced it.
-/// Ordered oldest→newest = the true serialization.
+/// A commit made during the race, with the claimed write behind it. A list of them runs
+/// from oldest to newest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AttributedCommit {
     pub commit_id: String,
@@ -111,183 +87,131 @@ pub struct AttributedCommit {
     pub value: i64,
 }
 
+/// What races in one universe. The seeds of an optional actor are drawn only if the
+/// actor is there, and after those of the actors before it, so adding one does not
+/// change the draws of a scenario without it.
 #[derive(Debug, Clone)]
 pub struct ConcurrentScenario {
     pub seed: u64,
     pub writers: usize,
     pub ops_per_writer: usize,
-    /// ARM 1 — maintenance as a writer role: number of maintenance ops the
-    /// dedicated maintenance actor draws (0 = no maintenance actor; its seed
-    /// triple is drawn only when nonzero, so zero-knob scenarios keep their
-    /// exact draw sequences). The actor races Optimize / Cleanup(keep=1) /
-    /// ensure_indices against the data writers — the SQLite
-    /// writer×checkpointer topology (Breaking-the-WAL prioritization
-    /// signal).
+    /// Ops of a maintenance actor that runs Optimize, Cleanup with `keep_versions: 1`
+    /// and `ensure_indices` against the writers; 0 for no actor.
     pub maintenance_ops: usize,
-    /// ARM 2 — crash one writer mid-op: `(writer index, k)` kills that
-    /// writer's adapter-realm storage at its k-th write-class call
-    /// (mechanism: `WriterKillStorage`). Its in-flight op becomes an
-    /// Indeterminate claim; the SURVIVORS keep racing and may now legally
-    /// hit the recovery barrier (typed `RecoveryRequired` → reopen +
-    /// retry). Envelope note: the kill is adapter-realm only — the dying
-    /// op's Lance-realm writes may land (declared, not a hole: that IS a
-    /// torn state for recovery to judge).
+    /// `(writer, k)` kills this writer's storage at its k-th write-class call
+    /// ([`WriterKillStorage`]). Its op in flight becomes an `Indeterminate` claim, and
+    /// the others go on. Only the adapter realm dies, so what the dying op already sent
+    /// through Lance may still land: that is the torn state recovery has to judge.
     pub kill_writer: Option<(usize, usize)>,
-    /// ARM — schema apply as the EXCLUSIVE gate's writer role (RFC
-    /// 2026-09-18-shared-schema-gate): a dedicated schema actor (scheduler
-    /// id = `writers + 2`) performs this many monotone additive applies
-    /// (`schema_with_extras(1..=n)`) against main while the data writers
-    /// race under their SHARED permits. Seed triple drawn only when
-    /// nonzero, after every existing draw, so all existing scenarios keep
-    /// their exact draw sequences. Refused together with `branch_cycles`
-    /// (apply's mono-branch refusal would make every cycle a vacuous
-    /// conflict). This is the deterministic coverage of the
-    /// shared/exclusive boundary: writers-racing-apply had none before. In
-    /// plain mode the `SchemaContention` handshake guarantees the first
-    /// apply lands between two writer commits.
+    /// Applies of a schema actor that adds optional properties on main while the
+    /// writers race (RFC 2026-09-18-shared-schema-gate). An apply takes the exclusive
+    /// side of the schema gate and the writers the shared side. Refused together with
+    /// `branch_cycles`: the engine refuses an apply while another branch exists, so
+    /// every apply would conflict.
     pub schema_ops: usize,
-    /// ARM 3 — branch verbs under concurrency: a dedicated BRANCH ACTOR
-    /// (writer id = `writers`, one past the data writers) runs this many
-    /// fork→write→merge→delete cycles against main while the writers race —
-    /// the verbs where the sequential suite's real findings live (#473's
-    /// merge-publisher collision, the born-on-both fork-then-merge duplication,
-    /// the read-corruption class's first-branch-write). Each cycle: `branch_create(cb<c>)`,
-    /// 3 encoded person inserts ON the branch, `branch_merge(cb<c>, main)`,
-    /// `branch_delete(cb<c>)`. Its writes are ordinary Committed claims:
-    /// a merge that drops one is a LOST UPDATE red with no judge changes.
+    /// Cycles of a branch actor that forks main, inserts `BRANCH_WRITES_PER_CYCLE`
+    /// persons on the branch, merges it and deletes it while the writers race. Its
+    /// writer id is `writers`. Its inserts are ordinary claims, so a merge that drops
+    /// one is a lost update.
     pub branch_cycles: usize,
-    /// READER ACTORS — nobody-reads-during-the-storm was a known blind spot:
-    /// wrong-RESULT bugs that self-heal by quiesce (the schema-add poisoned
-    /// reads, born-on-both path-dependent duplicates) are invisible to a
-    /// final-audit-only judge. Each reader runs 2×ops_per_writer rounds of
-    /// live reads; the four en-route oracles are documented on `reader_life`.
+    /// Reader actors, each running `2 * ops_per_writer` rounds of `reader_life`. The
+    /// final audit cannot see a wrong result that is right again by the end.
     pub readers: usize,
-    /// FAULTS IN THE RACE (another known blind spot): that percentage of every
-    /// NON-dying writer's storage calls (reads and writes — whole-call
-    /// faults at the seam) fail with the fault marker, per-writer
-    /// seeded streams. Writers retry marked faults like conflicts; a fault
-    /// mid-op may arm recovery, so the barrier (`RecoveryRequired` →
-    /// reopen-then-retry) is legal whenever this knob is on. The dying writer keeps
-    /// its kill wrapper only, so death semantics stay clean.
+    /// The percentage of storage calls, reads and writes, that fail for every writer
+    /// but the dying one, whose death stays its only fault. A writer retries a marked
+    /// fault like a conflict.
     pub writer_fault_pct: u64,
-    /// seam-granularity deterministic scheduling: route every MUTATING
-    /// actor's storage calls — adapter realm, plus thread-attributed
-    /// Lance-realm calls via the `lance_faults` shim — through ONE seeded
-    /// serialization point (`SeamScheduler`), so the storage-visible
-    /// interleaving becomes a function of the seed. Reader actors and
-    /// unattributed Lance pool threads run ungated (counted:
-    /// `sched_unattributed`). Scheduler seed = `seed ^ SEAM_SCHED_SALT`.
-    /// The strict-replay claim holds iff the report's `sched_escapes == 0`.
+    /// Order the storage calls of every mutating actor by the seed ([`SeamScheduler`]),
+    /// in the adapter and, by thread name, in Lance. Readers and Lance's pool threads
+    /// take no turn. The universe replays exactly only if
+    /// `ConcurrentReport::sched_escapes` is 0.
     pub seam_schedule: bool,
-    /// The DIRECTED HOLD, park-the-deleter form (the optimize-race recipe;
-    /// requires `seam_schedule` and a branch actor): park the branch
-    /// actor's ref-DELETE, spring it as the very next grant after a
-    /// writer's listing of the branches dir (the TOCTOU sandwich).
-    /// Protocol: `SchedState::hold_beneficiary`.
+    /// With `seam_schedule` and a branch actor, hold the actor's branch deletes back so
+    /// that each lands between a writer's listing of the branches and its reads of them
+    /// (`SchedState::hold_beneficiary`).
     pub park_deleter_hold: bool,
 }
 
-/// Writes per branch cycle (arm 3).
 const BRANCH_WRITES_PER_CYCLE: usize = 3;
 
 #[derive(Debug)]
 pub struct ConcurrentReport {
-    /// Claim-channel totals across writers.
     pub committed: usize,
-    /// Legal OCC conflicts absorbed across all writers.
+    /// Failed attempts of all writers, for any reason ([`ClaimedWrite::occ_retries`]).
     pub occ_retries: usize,
-    /// ARM 1 — maintenance actor's completed ops / its legal-conflict
-    /// retries / how many of its ops were Cleanup (the horizon-mover).
+    /// Totals of the maintenance actor: ops done, conflicts retried, and Cleanups among
+    /// the ops.
     pub maintenance_committed: usize,
     pub maintenance_retries: usize,
     pub maintenance_cleanups: usize,
-    /// Era commits whose person-diff is EMPTY — legal only with a
-    /// maintenance actor, a dying/faulted writer's recovery pass, or a
-    /// branch actor (none of these writes a writer-encoded person value).
+    /// Commits of the race that changed no person. Only maintenance, recovery after a
+    /// death or fault, a schema apply or a branch create or delete may make one.
     pub maintenance_commits: usize,
-    /// Empty person-diff commits (maintenance, schema applies) that landed
-    /// with a writer's data commit both before and after them in main's
-    /// lineage: evidence that such a commit interleaved with the writers
-    /// rather than running entirely before or after them. With a schema
-    /// actor in plain mode, `>= 1` by construction (`SchemaContention`).
+    /// Commits that changed no person and lie between two data commits on main, which
+    /// shows that they ran among the writers and not before or after them. With a
+    /// schema actor and no `seam_schedule` there is at least one
+    /// ([`SchemaContention`]).
     pub era_commits_between_data: usize,
-    /// Era commits legally unreadable at final audit because a concurrent
-    /// Cleanup retired their versions (the retention horizon, live). The
-    /// prefix-membership judge covers the claims that landed there.
+    /// Commits that could not be read at the final audit because a concurrent Cleanup
+    /// retired their versions. `judge_prefix_membership` covers their claims.
     pub below_horizon: usize,
-    /// ARM 3 — branch actor's totals: branch writes claimed committed,
-    /// merges completed, legal-conflict retries across its verbs.
+    /// Totals of the branch actor: writes, merges and conflicts retried.
     pub branch_committed: usize,
     pub branch_merges: usize,
     pub branch_retries: usize,
-    /// Schema actor totals: applies committed / legal-conflict retries.
+    /// Totals of the schema actor: applies and conflicts retried.
     pub schema_committed: usize,
     pub schema_retries: usize,
-    /// Reader-actor rounds completed (their oracles red by panic en route).
+    /// Rounds the reader actors completed.
     pub reader_rounds: usize,
-    /// Marked storage faults actually delivered to writers (bite evidence
-    /// for the faults-in-the-race arm) and the retries they cost.
+    /// Faults delivered to the writers, and the retries they cost.
     pub writer_faults_injected: usize,
     pub fault_retries: usize,
-    /// ISLANDS: contiguous readable runs the history walk saw (1 = the
-    /// whole chain was readable; >1 = concurrent Cleanup carved gaps).
+    /// Runs of adjacent commits that could be read. More than 1 means a concurrent
+    /// Cleanup left gaps between them.
     pub islands: usize,
-    /// ARM 2 — did the per-writer kill actually fire, and at which call;
-    /// how many claims ended Indeterminate; how many survivor ops crossed
-    /// the recovery barrier (typed RecoveryRequired → reopen + retry).
+    /// Whether the kill fired and at which call, the claims left `Indeterminate`, and
+    /// the reopens after `RecoveryRequired`.
     pub dead_writer_hit: bool,
     pub dead_writer_label: Option<String>,
     pub indeterminate: usize,
     pub recovery_reopens: usize,
-    /// INTERLEAVING EVIDENCE: adjacent attributed commits from different
-    /// writers. 0 = the universe degenerated to sequential (threads never
-    /// overlapped) — a vacuous green for the concurrency claim, so pins
-    /// must demand ≥1 somewhere in their seed budget.
+    /// Adjacent commits by different writers. 0 means the threads never overlapped and
+    /// the universe showed nothing about concurrency, so a pin must ask for at least 1
+    /// somewhere among its seeds.
     pub alternations: usize,
-    /// turns the arbiter granted / stall re-draws (the
-    /// nondeterminism meter: 0 escapes = the storage-visible interleaving
-    /// was fully seed-ordered, strict replay claimable) / the grant
-    /// sequence itself (actor id per turn — the replay-diff artifact).
-    /// All zero/empty when `seam_schedule` is off.
+    /// Turns granted, escapes, and the actor of each turn. All are empty without
+    /// `seam_schedule`.
     pub sched_turns: usize,
     pub sched_escapes: usize,
     pub grant_log: Vec<usize>,
-    /// Lance-realm gating: turns granted to
-    /// attributed Lance-realm calls (they also appear in `grant_log`) /
-    /// ungated calls from threads no actor owns (Lance pool threads) —
-    /// the measured coverage gap of the thread-name attribution.
+    /// Turns granted to Lance calls, also in `grant_log`, and Lance calls from threads
+    /// that belong to no actor, which ran without a turn.
     pub sched_lance_turns: usize,
     pub sched_unattributed: usize,
-    /// Directed-hold telemetry (all zero when `park_deleter_hold` is off): deletes
-    /// parked / aligned springs delivered (each = one assembled
-    /// list→delete→gets sandwich) / parks starved (no listing arrived).
+    /// Deletes parked by `park_deleter_hold`, those released right after a listing, and
+    /// those released because no listing came.
     pub sched_holds: usize,
     pub sched_hold_released: usize,
     pub sched_hold_starved: usize,
-    /// Writer-era commits on main, attributed oldest→newest.
+    /// The commits of the race on main, oldest first.
     pub attributed: Vec<AttributedCommit>,
-    /// Final (name, age) rows, sorted.
     pub end_state: Vec<(String, i64)>,
 }
 
-/// The pure judge. `base` is the person map at the last setup commit;
-/// `attributed` is oldest→newest; `final_engine` is the engine's final
-/// person map. Returns the first violated invariant as an error string.
+/// Check the claims against the order read from history. `base` is the person map
+/// before the race, `attributed` runs from oldest to newest, and `final_engine` is the
+/// engine's final person map. The error names the first broken invariant.
 pub fn judge_concurrent(
     claims: &[ClaimedWrite],
     attributed: &[AttributedCommit],
     base: &BTreeMap<String, i64>,
     final_engine: &BTreeMap<String, i64>,
 ) -> Result<(), String> {
-    // (a)+(c) + the duplicate-claim guard: the standalone
-    // attribution-consistency judge is the ONE home for those checks
-    // (island universes run it alone; this judge adds (b) and (d)).
     judge_attribution_consistency(claims, attributed)?;
     let seen: BTreeSet<(usize, usize)> = attributed.iter().map(|a| (a.writer, a.op)).collect();
 
-    // (b) no lost update: every COMMITTED claim must appear in the history
-    //     (an Indeterminate claim is free to be absent — that is what
-    //     indefinite means).
+    // An `Indeterminate` claim may be absent.
     for claim in claims {
         if claim.outcome == ClaimOutcome::Committed && !seen.contains(&(claim.writer, claim.op)) {
             return Err(format!(
@@ -298,7 +222,6 @@ pub fn judge_concurrent(
         }
     }
 
-    // (d) exact final state: replay the attributed serialization over base.
     let mut replay = base.clone();
     for a in attributed {
         replay.insert(a.key.clone(), a.value);
@@ -312,29 +235,25 @@ pub fn judge_concurrent(
     Ok(())
 }
 
-/// ARM 1 — the WEAKER judge for claims whose commits fell below the
-/// retention horizon (a concurrent Cleanup retired their versions, so the
-/// attributed-serialization walk cannot see them). This is exactly the
-/// filed contract's original membership check, applied only where the
-/// strong reconstruction is structurally blind. `s0` = the first readable
-/// state after the horizon; `base` = the fixture state before any writer.
+/// The weaker judge for a history with gaps: checks one later state `s0` against all
+/// claims, without the order between writers. `base` is the fixture state before the
+/// race.
 pub fn judge_prefix_membership(
     prefix_claims: &[ClaimedWrite],
     s0: &BTreeMap<String, i64>,
     base: &BTreeMap<String, i64>,
 ) -> Result<(), String> {
-    // Index the prefix claims per key. Two candidate ledgers: each writer's
-    // LAST committed value on the key, and its last value counting the
-    // Indeterminate dying op too (which MAY have applied — indefinite).
+    // Per key, each writer's last committed value, and its last value with the
+    // `Indeterminate` op of a dying writer counted too.
     let mut all_values: BTreeSet<i64> = BTreeSet::new();
     let mut last_committed: BTreeMap<&str, BTreeMap<usize, i64>> = BTreeMap::new();
     let mut last_any: BTreeMap<&str, BTreeMap<usize, i64>> = BTreeMap::new();
     for c in prefix_claims {
-        all_values.insert(c.value); // Indeterminate values MAY be visible
+        all_values.insert(c.value);
         last_any
             .entry(c.key.as_str())
             .or_default()
-            .insert(c.writer, c.value); // ops iterate in program order per writer
+            .insert(c.writer, c.value); // claims come in each writer's order
         if c.outcome == ClaimOutcome::Committed {
             last_committed
                 .entry(c.key.as_str())
@@ -343,8 +262,6 @@ pub fn judge_prefix_membership(
         }
     }
 
-    // (a) no phantom: every writer-encoded value visible at the horizon
-    //     must be one of the prefix claims' values.
     for (key, value) in s0 {
         if decode_value(*value).is_some() && !all_values.contains(value) {
             return Err(format!(
@@ -357,7 +274,7 @@ pub fn judge_prefix_membership(
         let committed_candidates = last_committed.get(key);
         match s0.get(*key) {
             None => {
-                // Key absence is legal only if nothing DEFINITE created it.
+                // Only a committed claim must have created the key.
                 if committed_candidates.is_some() {
                     return Err(format!(
                         "PREFIX LOST KEY: {key} had pre-horizon committed writes but \
@@ -368,9 +285,7 @@ pub fn judge_prefix_membership(
             Some(v) => {
                 let base_v = base.get(*key);
                 if decode_value(*v).is_some() {
-                    // (b) last-candidate membership: the surviving value must be
-                    //     some writer's LAST pre-horizon write on the key —
-                    //     committed for sure, or the indefinite dying op.
+                    // The value must be some writer's last write on the key.
                     let legal = committed_candidates
                         .map(|m| m.values().any(|c| c == v))
                         .unwrap_or(false)
@@ -383,9 +298,8 @@ pub fn judge_prefix_membership(
                         ));
                     }
                 } else if base_v == Some(v) && committed_candidates.is_some() {
-                    // (c) lost update: COMMITTED pre-horizon writes exist on the
-                    //     key, yet the horizon still shows the fixture value.
-                    //     (Indeterminate-only traffic showing base is legal.)
+                    // The key still shows the fixture value although a committed write
+                    // exists. With only an `Indeterminate` write that would be legal.
                     return Err(format!(
                         "PREFIX LOST UPDATE: {key} shows its base value {v} at the \
                          horizon despite pre-horizon committed writes \
@@ -398,14 +312,9 @@ pub fn judge_prefix_membership(
     Ok(())
 }
 
-/// The attribution-consistency half of `judge_concurrent`, standalone for
-/// ISLAND universes (concurrent Cleanup makes history readability
-/// non-contiguous — readable islands between horizons — so the full judge's
-/// lost-update and replay checks can't run per-commit; those move to the
-/// head-membership judge, which is `judge_prefix_membership` applied to the
-/// FINAL state). Checks: every attributed commit is owned by a claim and
-/// matches it, no double-apply, per-writer program order along the
-/// serialization.
+/// The part of `judge_concurrent` that also holds for a history with gaps: every commit
+/// belongs to a claim and matches it, no write is applied twice, and each writer's ops
+/// keep their order. A lost update and the final state need the whole history.
 pub fn judge_attribution_consistency(
     claims: &[ClaimedWrite],
     attributed: &[AttributedCommit],
@@ -472,10 +381,8 @@ fn person_map(rows: &[(String, i64, i64)]) -> BTreeMap<String, i64> {
     rows.iter().map(|(n, a, _)| (n.clone(), *a)).collect()
 }
 
-/// Fallible history read — like `person_rows_target` but returns the error
-/// instead of panicking, because below the retention horizon a commit's
-/// snapshot is LEGALLY unreadable (the retention-horizon finding, now live under a
-/// concurrent Cleanup).
+/// The persons at a commit. Returns an error where `person_rows_target` panics, because
+/// a concurrent Cleanup can make a commit unreadable.
 async fn try_person_map(db: &Omnigraph, commit_id: &str) -> Result<BTreeMap<String, i64>, String> {
     use arrow_array::{Array, Int32Array, StringArray};
     use futures::TryStreamExt;
@@ -525,12 +432,9 @@ async fn try_person_map(db: &Omnigraph, commit_id: &str) -> Result<BTreeMap<Stri
     Ok(map)
 }
 
-/// ARM 2 — per-writer kill-at-kth-write storage: wraps ONE writer's view of
-/// the shared adapter; at that writer's k-th write-class call the wrapper
-/// goes DEAD — the call and every later call (reads included) fail with the
-/// kill marker, no revive. The one-participant process-death analog: peers'
-/// storage is untouched, and whatever the dying op had already landed stays
-/// as residue for the survivors and recovery to meet.
+/// One writer's view of the shared store, which dies at its k-th write-class call: that
+/// call and every later one, reads included, fail with the kill marker. The others are
+/// not affected, and what the dying op already stored stays for them and for recovery.
 #[derive(Debug)]
 pub struct WriterKillStorage {
     inner: Arc<dyn StorageAdapter>,
@@ -556,12 +460,10 @@ impl WriterKillStorage {
     pub fn killed_label(&self) -> Option<String> {
         self.killed_label.lock().unwrap().clone()
     }
-    /// Post-mortem refusal on every call; death fires on the k-th write.
-    fn gate(&self, op: &str, uri: &str, is_write: bool) -> omnigraph::error::Result<()> {
-        use omnigraph::error::OmniError;
+    fn gate(&self, op: &str, uri: &str, is_write: bool) -> StorageResult<()> {
         let marker = crate::harness::KILL_MARKER;
         if self.dead() {
-            return Err(OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{marker}: post-mortem {op} {uri}"
             )));
         }
@@ -573,7 +475,7 @@ impl WriterKillStorage {
             if n == self.die_at {
                 self.dead.store(true, std::sync::atomic::Ordering::SeqCst);
                 *self.killed_label.lock().unwrap() = Some(format!("{op} {uri}"));
-                return Err(OmniError::manifest(format!(
+                return Err(StorageError::Internal(format!(
                     "{marker}: write #{n} {op} {uri}"
                 )));
             }
@@ -584,11 +486,11 @@ impl WriterKillStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for WriterKillStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.gate("read_text", uri, false)?;
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.gate("read_text_if_exists", uri, false)?;
         self.inner.read_text_if_exists(uri).await
     }
@@ -596,49 +498,55 @@ impl StorageAdapter for WriterKillStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.gate("read_text_if_exists_bounded", uri, false)?;
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.gate("read_text_versioned_if_exists_bounded", uri, false)?;
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.gate("read_bytes_if_exists_bounded", uri, false)?;
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         self.gate("write_text", uri, true)?;
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         self.gate("write_bytes", uri, true)?;
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         self.gate("write_text_if_absent", uri, true)?;
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.gate("exists", uri, false)?;
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         self.gate("rename_text", from_uri, true)?;
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         self.gate("delete", uri, true)?;
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.gate("list_dir", dir_uri, false)?;
         self.inner.list_dir(dir_uri).await
     }
@@ -647,13 +555,13 @@ impl StorageAdapter for WriterKillStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.gate("list_dir_bounded", dir_uri, false)?;
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.gate("read_text_versioned", uri, false)?;
         self.inner.read_text_versioned(uri).await
     }
@@ -662,34 +570,29 @@ impl StorageAdapter for WriterKillStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.gate("write_text_if_match", uri, true)?;
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         self.gate("delete_prefix", prefix_uri, true)?;
         self.inner.delete_prefix(prefix_uri).await
     }
 }
 
-/// FAULTS IN THE RACE — per-writer whole-call fault wrapper: a seeded
-/// percentage of this writer's storage calls (reads AND writes) fail with
-/// the fault marker before delegation. Per-writer streams keep each
-/// writer's fault weather its own; the interleaving stays the universe's.
+/// One writer's view of the shared store, in which a seeded percentage of calls fails
+/// before it reaches the store.
 #[derive(Debug)]
 pub struct WriterFaultStorage {
     inner: Arc<dyn StorageAdapter>,
     rng: std::sync::Mutex<SplitMix64>,
     error_pct: u64,
     injected: std::sync::atomic::AtomicUsize,
-    /// Faults roll only once ARMED — the writer arms after its handle opens
-    /// and the start barrier releases. A fault during the OPEN panics that
-    /// writer thread BEFORE the barrier and deadlocks every other
-    /// participant on it (measured: the first storm-arm run hung the whole
-    /// fleet test); FailingStorage's `enabled` flag exists for exactly this
-    /// reason, and this mirrors it.
+    /// Off until the writer has opened its handle and passed the start barrier. A fault
+    /// during the open would panic the thread before the barrier, and every other
+    /// participant would wait there forever.
     armed: std::sync::atomic::AtomicBool,
 }
 
@@ -698,7 +601,7 @@ impl WriterFaultStorage {
         Self {
             inner,
             rng: std::sync::Mutex::new(SplitMix64(seed)),
-            error_pct: error_pct.min(95), // progress must stay possible
+            error_pct: error_pct.min(95), // a retry must be able to succeed
             injected: std::sync::atomic::AtomicUsize::new(0),
             armed: std::sync::atomic::AtomicBool::new(false),
         }
@@ -709,7 +612,7 @@ impl WriterFaultStorage {
     pub fn injected(&self) -> usize {
         self.injected.load(std::sync::atomic::Ordering::SeqCst)
     }
-    fn roll(&self, op: &str, uri: &str) -> omnigraph::error::Result<()> {
+    fn roll(&self, op: &str, uri: &str) -> StorageResult<()> {
         if !self.armed.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -717,7 +620,7 @@ impl WriterFaultStorage {
         if draw < self.error_pct {
             self.injected
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Err(omnigraph::error::OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{}: {op} {uri}",
                 crate::harness::FAULT_MARKER
             )));
@@ -728,11 +631,11 @@ impl WriterFaultStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for WriterFaultStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.roll("read_text", uri)?;
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.roll("read_text_if_exists", uri)?;
         self.inner.read_text_if_exists(uri).await
     }
@@ -740,49 +643,55 @@ impl StorageAdapter for WriterFaultStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.roll("read_text_if_exists_bounded", uri)?;
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.roll("read_text_versioned_if_exists_bounded", uri)?;
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.roll("read_bytes_if_exists_bounded", uri)?;
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         self.roll("write_text", uri)?;
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         self.roll("write_bytes", uri)?;
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         self.roll("write_text_if_absent", uri)?;
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.roll("exists", uri)?;
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         self.roll("rename_text", from_uri)?;
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         self.roll("delete", uri)?;
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.roll("list_dir", dir_uri)?;
         self.inner.list_dir(dir_uri).await
     }
@@ -791,13 +700,13 @@ impl StorageAdapter for WriterFaultStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.roll("list_dir_bounded", dir_uri)?;
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.roll("read_text_versioned", uri)?;
         self.inner.read_text_versioned(uri).await
     }
@@ -806,116 +715,91 @@ impl StorageAdapter for WriterFaultStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.roll("write_text_if_match", uri)?;
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         self.roll("delete_prefix", prefix_uri)?;
         self.inner.delete_prefix(prefix_uri).await
     }
 }
 
-/// the seam-granularity deterministic scheduler: ONE seeded
-/// serialization point (the arbiter) behind every mutating actor's storage
-/// wrapper.
+/// Gives the storage calls of every mutating actor one seeded order.
 ///
-/// Turns name ACTORS, not calls: a seeded draw picks which LIVE actor's
-/// next pending storage call executes now. You cannot pre-name an actor's
-/// k-th call (its future calls depend on what the schedule lets it
-/// observe), and you don't need to — determinism follows by INDUCTION on
-/// the grant prefix: same seed ⇒ same actor sequence; given an identical
-/// prefix every actor has observed identical history, sits in an identical
-/// state, and presents the SAME next call. The total order over turns
-/// generates the total order over calls.
+/// A seeded draw names a live actor, and that actor's next call runs alone. Naming
+/// actors is enough for determinism, by induction over the turns: after equal turns
+/// every actor has seen the same history, is in the same state and presents the same
+/// next call.
 ///
-/// The draw is NEVER over the arrival set — "whoever happens to be waiting"
-/// is OS timing, and choosing among arrivals would re-import the
-/// nondeterminism through the choice set (the lance-realm fault decisions'
-/// global-arrival-order bug, one level up). The arbiter draws from the
-/// LIVE set (registered, not finished — both prefix-deterministic) and
-/// WAITS for the drawn actor. Only a real-time stall (drawn actor parked
-/// on an in-process lock, or off in ungated Lance-realm compute) re-draws
-/// over the pending set — deliberately nondeterministic, deliberately
-/// counted: `escapes` is the declared nondeterminism meter, and the
-/// STRICT-REPLAY CLAIM HOLDS IFF escapes == 0. Any escape degrades that
-/// universe to bite+oracles-hold — recorded, never silent.
+/// The draw is over the live actors, those registered and not finished, which depends
+/// only on the earlier turns. It is never over the actors that happen to wait, since
+/// that is OS timing. So the scheduler waits for the drawn actor. If the actor stays
+/// away for `GRANT_STALL_BUDGET`, blocked on a lock in the process or busy in Lance
+/// work that takes no turn, the scheduler draws among the waiting ones instead. This is
+/// an escape. It is counted, and a universe replays exactly only with none.
 ///
-/// Armed only after the start barrier (a gated call during a handle OPEN
-/// would deadlock the barrier — `WriterFaultStorage::arm`'s measured
-/// lesson); setup and the final audit run on the raw adapter, ungated.
+/// It is armed after the start barrier, for the same reason as [`WriterFaultStorage`].
+/// Setup and the final audit use the raw adapter.
 pub struct SeamScheduler {
     state: std::sync::Mutex<SchedState>,
     cv: std::sync::Condvar,
-    /// Lance-realm gating telemetry: turns granted to
-    /// attributed Lance-realm calls / calls that arrived on threads no
-    /// actor owns (Lance pool threads, the setup/audit thread) and ran
-    /// UNGATED. Unattributed calls consume no draws, so they cannot
-    /// perturb the seeded schedule — they are the measured coverage gap.
+    /// Turns granted to Lance calls, and Lance calls from threads that belong to no
+    /// actor. The latter draw nothing, so they do not disturb the seeded order.
     lance_turns: std::sync::atomic::AtomicUsize,
     unattributed: std::sync::atomic::AtomicUsize,
 }
 
 struct SchedState {
     rng: SplitMix64,
-    /// Registered actors that have not finished — the draw domain.
     live: BTreeSet<usize>,
-    /// Actors currently waiting at the gate (arrival set — escape-only).
+    /// Actors waiting for a turn. Only an escape draws from them.
     pending: BTreeSet<usize>,
-    /// A granted call is in flight; the turn is the critical section.
+    /// A granted call is running.
     executing: bool,
-    /// The drawn actor the arbiter is waiting for (None = draw on wake).
+    /// The drawn actor; `None` draws again on the next wake.
     scheduled: Option<usize>,
     grant_log: Vec<usize>,
     escapes: usize,
     enabled: bool,
     last_progress: std::time::Instant,
-    /// DIRECTED HOLD, park-the-deleter form (supersedes park-the-writer
-    /// — release on any beneficiary refs call — which measured 150
-    /// releases / 0 sandwiches because deletes are ~6 of the
-    /// beneficiary's ~2,000 refs calls). When armed with the
-    /// beneficiary's id (the branch actor): the beneficiary's ref-DELETE
-    /// (`op=delete`, `_refs/branches/…json`) is PARKED at the gate —
-    /// excluded from draws — until any writer's LISTING of the branches
-    /// dir completes; the delete is then SPRUNG as the very next grant,
-    /// landing exactly between that writer's list and its per-branch gets.
-    /// A park that no listing rescues within the starve budget is released
-    /// uncounted-as-aligned (starved).
+    /// The actor whose branch deletes are held back, the branch actor; `None` turns the
+    /// hold off.
+    ///
+    /// Its delete of `_refs/branches/<name>.json` is parked and left out of the draws.
+    /// When a writer's listing of that directory completes, the delete gets the very
+    /// next turn and so lands between the writer's listing and its reads of the listed
+    /// branches. If no listing comes within `HOLD_STARVE_BUDGET`, the delete goes on
+    /// without one.
     hold_beneficiary: Option<usize>,
-    /// The parked deleter (the beneficiary, while its delete waits).
+    /// The held-back actor while its delete waits.
     parked: Option<usize>,
     park_start: std::time::Instant,
-    /// Set at a victim list's GRANT while a deleter is parked; its guard
-    /// drop performs the spring.
+    /// Set when a listing is granted while a delete is parked. The end of that turn
+    /// releases the delete.
     spring_on_drop: bool,
-    /// The parked delete may proceed (set by the spring or by starvation).
+    /// The delete may run: a listing completed or the wait was too long.
     spring: bool,
     parks: usize,
     aligned: usize,
     park_starved: usize,
 }
 
-/// Salted off the universe seed (`seed ^ SEAM_SCHED_SALT`) so enabling the
-/// scheduler never shifts the main stream's draw sequences (the
-/// lance-realm-salt pattern).
+/// Derives the scheduler's seed from the universe's, so that enabling it changes no
+/// other draw.
 pub const SEAM_SCHED_SALT: u64 = 0x5EAA_5C4E_D001_0032;
-/// How long the arbiter waits for the drawn actor before an escape re-draw.
-/// With the `dst_gate` seam, engine-gate contenders spin at the arbiter, so
-/// a drawn actor is always pending or microseconds away and escapes are 0
-/// by construction; the budget prices only true wedges and rare OS
-/// preemption pauses. Generous on purpose — a 5 ms budget once fired a
-/// spurious escape under full-suite load.
+/// How long the scheduler waits for the drawn actor before an escape. Actors that
+/// contend for an engine gate wait at the scheduler (`omnigraph::dst_gate`), so the
+/// drawn actor is there or almost there, and only a real hang or a long OS pause uses
+/// this up. A budget of 5 ms caused a false escape when the whole suite ran.
 const GRANT_STALL_BUDGET: std::time::Duration = std::time::Duration::from_millis(400);
-/// Condvar wake tick while waiting for a turn.
+/// How often a waiting actor looks again.
 const GRANT_WAIT_TICK: std::time::Duration = std::time::Duration::from_millis(5);
-/// Directed hold: how long a victim stays parked waiting for the
-/// beneficiary before the hold is released as STARVED (the measured
-/// verdict that the beneficiary cannot reach its refs call while the
-/// victim is mid-window — engine-gate masking).
+/// How long a delete stays parked without a listing.
 const HOLD_STARVE_BUDGET: std::time::Duration = std::time::Duration::from_millis(300);
-/// Directed hold: cap per universe (bounds worst-case wall time).
+/// The most deletes parked in one universe, which bounds its wall time.
 const DIRECTED_HOLD_CAP: usize = 40;
 
 impl SeamScheduler {
@@ -956,14 +840,14 @@ impl SeamScheduler {
         self.unattributed
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    /// (Lance-realm turns granted, unattributed ungated calls).
+    /// (Turns granted to Lance calls, Lance calls without a turn).
     pub fn lance_stats(&self) -> (usize, usize) {
         (
             self.lance_turns.load(std::sync::atomic::Ordering::SeqCst),
             self.unattributed.load(std::sync::atomic::Ordering::SeqCst),
         )
     }
-    /// Idempotent; every participant calls it right after the start barrier.
+    /// Every participant calls it right after the start barrier.
     pub fn arm(&self) {
         let mut st = self.state.lock().unwrap();
         if !st.enabled {
@@ -973,18 +857,17 @@ impl SeamScheduler {
         drop(st);
         self.cv.notify_all();
     }
-    /// The actor's life is over: it will never present another call.
-    /// Leaving the live set is prefix-deterministic (the actor's whole
-    /// behavior is), so draws skip it without breaking the induction.
+    /// The actor will present no more calls. Leaving the live set depends only on the
+    /// earlier turns, so the order stays deterministic.
     pub fn finish(&self, actor: usize) {
         let mut st = self.state.lock().unwrap();
         st.live.remove(&actor);
         st.pending.remove(&actor);
         if st.scheduled == Some(actor) {
-            st.scheduled = None; // re-draw on the next wake
+            st.scheduled = None;
         }
         if st.parked == Some(actor) {
-            st.parked = None; // a finished actor cannot stay parked
+            st.parked = None;
         }
         drop(st);
         self.cv.notify_all();
@@ -994,33 +877,26 @@ impl SeamScheduler {
         (st.grant_log.clone(), st.escapes)
     }
 
-    /// RAII `finish` for an actor life: dropping the guard (normal exit OR
-    /// a panicking oracle red) removes the actor from the draw domain and
-    /// uninstalls its gate hook. Without the panic path, a dead gated
-    /// actor stays drawable and every later draw naming it stalls into a
-    /// counted escape — polluting exactly the failing universe's
-    /// evidence. Declare AFTER the actor's `db` handle so finish runs
-    /// before the handle drop (drop order is reverse declaration).
+    /// Calls `finish` and removes the gate hook when dropped, also when an oracle
+    /// panics. An actor that died and stayed live would be drawn again and again, and
+    /// each draw would end as an escape in the very universe that failed. Declare it
+    /// after the actor's `db`, so that it is dropped first.
     pub fn finish_on_drop(self: &Arc<Self>, actor: usize) -> FinishOnDrop {
         FinishOnDrop {
             sched: Arc::clone(self),
             actor,
         }
     }
-    /// Arm the DIRECTED HOLD (the park-the-deleter recipe): `beneficiary` = the branch
-    /// actor's scheduler id. See `SchedState`'s field doc for the protocol.
+    /// Turn on the hold (`SchedState::hold_beneficiary`).
     pub fn arm_directed_hold(&self, beneficiary: usize) {
         self.state.lock().unwrap().hold_beneficiary = Some(beneficiary);
     }
-    /// (deletes parked, aligned springs delivered, parks starved).
+    /// (Deletes parked, released after a listing, released without one).
     pub fn hold_stats(&self) -> (usize, usize, usize) {
         let st = self.state.lock().unwrap();
         (st.parks, st.aligned, st.park_starved)
     }
     fn draw(st: &mut SchedState) -> Option<usize> {
-        // The parked deleter is excluded from the draw domain until sprung
-        // (draw-count divergence vs hold-off runs is fine — the hold IS a
-        // different schedule regime, declared by the knob).
         let candidates: Vec<usize> = st
             .live
             .iter()
@@ -1033,18 +909,14 @@ impl SeamScheduler {
         let n = (st.rng.next_u64() % candidates.len() as u64) as usize;
         Some(candidates[n])
     }
-    /// Metadata-free turn acquisition (the adapter realm's path).
+    /// A turn for an adapter call.
     pub(crate) fn enter(self: &Arc<Self>, actor: usize) -> Option<SeamGuard> {
         self.enter_call(actor, "", "")
     }
-    /// Blocking turn acquisition (std sync is fine: each actor's
-    /// current_thread runtime runs nothing else — the start-barrier
-    /// precedent at `writer_life`). Returns `None` while unarmed
-    /// (setup/audit run ungated); otherwise a guard holding the turn for
-    /// exactly one delegated call. `pub(crate)`: the Lance-realm shim
-    /// (`lance_faults`) takes turns through the same arbiter, passing the
-    /// call's (op, location) so the directed hold can pattern-match refs
-    /// traffic.
+    /// Wait for a turn, which the returned guard holds for one call. `None` while the
+    /// scheduler is not armed. Blocking the thread is fine, since each actor's runtime
+    /// runs nothing else. The Lance realm passes the call's operation and location, by
+    /// which the hold recognizes a branch listing and delete.
     pub(crate) fn enter_call(
         self: &Arc<Self>,
         actor: usize,
@@ -1057,17 +929,13 @@ impl SeamScheduler {
         }
         st.pending.insert(actor);
         loop {
-            // Park starvation: no writer listing arrived to spring the
-            // parked delete — let it through unsprung and count (any
-            // waiter's loop performs this check on its wake tick, the
-            // parked deleter included).
+            // No listing came. Whichever actor wakes first does this check.
             if st.parked.is_some() && st.park_start.elapsed() >= HOLD_STARVE_BUDGET {
                 st.parked = None;
-                st.spring = true; // proceed without the sandwich
+                st.spring = true;
                 st.park_starved += 1;
                 self.cv.notify_all();
             }
-            // A scheduled actor that just got parked must be re-drawn.
             if st.scheduled.is_some() && st.scheduled == st.parked {
                 st.scheduled = None;
             }
@@ -1077,9 +945,7 @@ impl SeamScheduler {
                 self.cv.notify_all();
             }
             if st.scheduled == Some(actor) && !st.executing && st.parked != Some(actor) {
-                // PARK-THE-DELETER: the beneficiary's ref-delete announces
-                // itself here — park it instead of granting, until a
-                // writer's listing springs it (or starvation).
+                // Park the delete instead of granting it.
                 if !st.spring
                     && st.hold_beneficiary == Some(actor)
                     && _op == "delete"
@@ -1089,7 +955,7 @@ impl SeamScheduler {
                     st.parked = Some(actor);
                     st.park_start = std::time::Instant::now();
                     st.parks += 1;
-                    st.scheduled = None; // the turn goes to someone else
+                    st.scheduled = None;
                     self.cv.notify_all();
                     let (guard, _) = self.cv.wait_timeout(st, GRANT_WAIT_TICK).unwrap();
                     st = guard;
@@ -1101,13 +967,10 @@ impl SeamScheduler {
                 st.grant_log.push(actor);
                 st.last_progress = std::time::Instant::now();
                 if st.spring && st.hold_beneficiary == Some(actor) {
-                    // The sprung delete is being granted — the sandwich is
-                    // assembled; further deletes may park again.
                     st.spring = false;
                 }
-                // A writer's LISTING of the branches dir completing while a
-                // delete is parked = the spring trigger (fired at this
-                // turn's release, so the delete lands right AFTER the list).
+                // The delete must land right after this listing, so it is released at
+                // the end of the turn.
                 if st.parked.is_some()
                     && st.hold_beneficiary != Some(actor)
                     && _op == "list_with_delimiter"
@@ -1127,10 +990,7 @@ impl SeamScheduler {
                 && !st.pending.contains(&s)
                 && st.last_progress.elapsed() >= GRANT_STALL_BUDGET
             {
-                // ESCAPE: the drawn actor is stalled outside the gate.
-                // Re-draw over the ARRIVAL set (the parked deleter
-                // excluded) — deliberately nondeterministic, deliberately
-                // counted.
+                // An escape: draw among the waiting actors.
                 let pool: Vec<usize> = st
                     .pending
                     .iter()
@@ -1149,8 +1009,7 @@ impl SeamScheduler {
     }
 }
 
-/// Holds the turn for exactly one delegated call; dropping it releases the
-/// serialization point and wakes the waiters.
+/// Holds the turn for one call.
 pub struct SeamGuard {
     sched: Arc<SeamScheduler>,
 }
@@ -1159,9 +1018,6 @@ impl Drop for SeamGuard {
         let mut st = self.sched.state.lock().unwrap();
         st.executing = false;
         st.last_progress = std::time::Instant::now();
-        // The SPRING happens at the victim list's RELEASE: the parked
-        // delete becomes the very next grant, landing exactly between the
-        // completed list and the walk's per-branch gets.
         if st.spring_on_drop {
             st.spring_on_drop = false;
             if let Some(deleter) = st.parked.take() {
@@ -1175,8 +1031,8 @@ impl Drop for SeamGuard {
     }
 }
 
-/// The gate a mutating actor's storage view passes through: OUTERMOST
-/// wrapper (over kill/fault wrappers), one delegated call per granted turn.
+/// Takes a turn for each call. It is the outermost wrapper, so a fault or a kill
+/// happens inside the turn.
 pub struct ScheduledStorage {
     inner: Arc<dyn StorageAdapter>,
     sched: Arc<SeamScheduler>,
@@ -1199,11 +1055,11 @@ impl ScheduledStorage {
 
 #[async_trait::async_trait]
 impl StorageAdapter for ScheduledStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text(uri).await
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_if_exists(uri).await
     }
@@ -1211,49 +1067,55 @@ impl StorageAdapter for ScheduledStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_if_exists_bounded(uri, max_bytes).await
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        let _turn = self.sched.enter(self.actor);
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
     async fn read_bytes_if_exists_bounded(
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         let _turn = self.sched.enter(self.actor);
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         let _turn = self.sched.enter(self.actor);
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner.list_dir(dir_uri).await
     }
@@ -1262,13 +1124,13 @@ impl StorageAdapter for ScheduledStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         let _turn = self.sched.enter(self.actor);
         self.inner.read_text_versioned(uri).await
     }
@@ -1277,21 +1139,20 @@ impl StorageAdapter for ScheduledStorage {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let _turn = self.sched.enter(self.actor);
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         let _turn = self.sched.enter(self.actor);
         self.inner.delete_prefix(prefix_uri).await
     }
 }
 
-/// Per-writer context: (own kill wrapper if dying, RecoveryRequired-is-legal
-/// — true when any peer can die or faults are injected, own fault wrapper to
-/// ARM after the barrier, the universe's arbiter, the schema handshake).
+/// One writer's kill wrapper if it is the dying one, whether `RecoveryRequired` is
+/// legal, its fault wrapper, the scheduler and the schema handshake.
 type WriterCtx = (
     Option<Arc<WriterKillStorage>>,
     bool,
@@ -1300,18 +1161,13 @@ type WriterCtx = (
     Option<Arc<SchemaContention>>,
 );
 
-/// Plain-mode handshake between the schema actor and the data writers. It
-/// makes "an apply landed between two writer commits" a fact of the
-/// universe instead of a wall-clock outcome: the first apply waits for the
-/// first data commit, and every writer holds its LAST op until that apply
-/// committed, so the apply has a data commit on both sides in main's
-/// lineage (`era_commits_between_data >= 1` by construction). Every other
-/// op and every later apply race freely, so the interleaving dimension is
-/// still explored. Plain mode only: under the seam scheduler a waiting
-/// actor is a drawn actor that never arrives at the gate — a stall-budget
-/// hit and a counted escape, which the hunt forbids. Before it, the
-/// first-contact pin's per-seed `>= 1` was a timing claim: a loaded CI
-/// runner saw seed 24303 land all three applies outside the writers' span.
+/// Makes a schema apply land between two data commits. The first apply waits for the
+/// first data commit, and every writer holds its last op back until that apply has
+/// committed. All other ops and applies race freely. Without this it depends on the
+/// load of the machine whether the applies fall among the writers at all.
+///
+/// Not used with the seam scheduler: an actor that waits here and is drawn never
+/// reaches its turn, which ends as an escape.
 pub struct SchemaContention {
     data_commits: std::sync::atomic::AtomicUsize,
     applies: std::sync::atomic::AtomicUsize,
@@ -1334,13 +1190,11 @@ impl SchemaContention {
         self.applies
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    /// The schema actor's wait before its first apply.
     pub async fn wait_first_data_commit(&self) {
         while self.data_commits.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::time::sleep(Self::POLL).await;
         }
     }
-    /// A writer's wait before its last op.
     pub async fn wait_first_apply(&self) {
         while self.applies.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             tokio::time::sleep(Self::POLL).await;
@@ -1348,42 +1202,39 @@ impl SchemaContention {
     }
 }
 
-/// One writer's whole life: its own OS thread, runtime, seams, handle, and
-/// seeded op stream against the shared root. Returns (claim log, recovery
-/// reopens, fault retries). `kill_ctx`: see `WriterCtx`.
+/// One writer's whole life on its own thread. Returns its claim log, recovery reopens
+/// and fault retries.
 fn writer_life(
     root: &str,
     storage: Arc<dyn StorageAdapter>,
     writer: usize,
     ops: usize,
-    // (runtime, ulid, workload) — this writer's derived seed triple.
+    // The runtime, id and workload seeds.
     seeds3: (u64, u64, u64),
     start: Arc<std::sync::Barrier>,
     kill_ctx: WriterCtx,
 ) -> (Vec<ClaimedWrite>, usize, usize) {
     let (runtime_seed, ulid_seed, workload_seed) = seeds3;
     let (kill, recovery_legal, fault, sched, contention) = kill_ctx;
-    // ThreadRng is thread-local: reseed inside this thread.
+    // `rand::rng()` is per thread, so each actor reseeds its own.
     let _ = rand::rng().reseed();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
-        // REAL time: two runtimes cannot share one virtual clock, and this
-        // universe holds no replay claim anyway (envelope above).
+        // Real time, for every actor: several runtimes cannot share one virtual clock.
         .rng_seed(tokio::runtime::RngSeed::from_bytes(
             &runtime_seed.to_le_bytes(),
         ))
         .build_local(Default::default())
         .expect("writer runtime");
     runtime.block_on(Box::pin(async move {
-        // Thread-local seams: this writer's ULIDs/timestamps are its own
-        // seeded stream — deterministic per writer, interleaving aside.
+        // These seams are thread-local, so each writer's ids and times are
+        // deterministic whatever the interleaving.
         let _ids = omnigraph::dst_ids::IDS
             .install(Arc::new(omnigraph::dst_ids::SeededUlids::new(ulid_seed)));
         let _clock = omnigraph::dst_clock::CLOCK
             .install(Arc::new(omnigraph::dst_clock::LogicalClock::default()));
-        // The write-gate seam (`omnigraph::dst_gate`'s doc has the why):
-        // gate acquisition takes turns through the same arbiter; unarmed,
-        // the hook returns None (plain blocking locks).
+        // Waiting for an engine gate takes turns too (`omnigraph::dst_gate`). Until the
+        // scheduler is armed the hook returns `None` and the gates block as usual.
         let _gate = sched.as_ref().map(|s| {
             let hook_sched = s.clone();
             omnigraph::dst_gate::GATE.install(Arc::new(omnigraph::dst_gate::TurnFn(move || {
@@ -1393,7 +1244,6 @@ fn writer_life(
             })))
         });
 
-        // Survivors reopen with their own storage view on RecoveryRequired.
         let storage_for_reopen = storage.clone();
         let mut db = Session::from_defaults(
             Arc::new(
@@ -1404,18 +1254,13 @@ fn writer_life(
             SessionSettings::default(),
         );
         let _finish = sched.as_ref().map(|s| s.finish_on_drop(writer));
-        // Start barrier: handles open at each thread's own pace, but the op
-        // races begin TOGETHER — without this, thread-start skew lets a fast
-        // writer finish before a slow one begins and the universe silently
-        // degenerates to sequential. (Blocking the thread is fine: this
-        // current_thread runtime runs nothing else.)
+        // Without it a fast writer finishes before a slow one has opened its handle,
+        // and the universe runs in sequence.
         start.wait();
-        // Weather starts only once everyone is past the barrier.
+        // Only after the barrier: see `WriterFaultStorage::armed`.
         if let Some(f) = &fault {
             f.arm();
         }
-        // the arbiter too — a gated call during the OPEN above
-        // would deadlock the barrier (WriterFaultStorage's lesson).
         if let Some(s) = &sched {
             s.arm();
         }
@@ -1432,9 +1277,8 @@ fn writer_life(
             {
                 handshake.wait_first_apply().await;
             }
-            // Disjoint-then-overlapping key ranges (the originally specified shape):
-            // op 0 births the writer's private key; the first half stays on
-            // it; the second half contends on the shared fixture keys.
+            // Op 0 creates the writer's own key, the first half stays on it, and the
+            // second half contends for the shared keys.
             let (query, key) = if op == 0 {
                 ("insert_person", own_key.clone())
             } else if op < ops / 2 {
@@ -1449,17 +1293,12 @@ fn writer_life(
             let mut occ_retries = 0usize;
             loop {
                 let result = mutate_on(&db, "main", MUTATION_QUERIES, query, &params).await;
-                // ARM 2, dead-flag-is-authority: the
-                // kill wrapper's flag decides death, not the op's result —
-                // an op can return Ok when death landed on a best-effort
-                // write after its commit point.
+                // The wrapper decides whether the writer died, not the result: an op
+                // can succeed when the call that died was a best-effort write after its
+                // commit.
                 if kill.as_ref().is_some_and(|k| k.dead()) {
                     let outcome = match &result {
-                        // Claimed success with storage dead: the claim
-                        // stands, the judge verifies it like any other.
                         Ok(_) => ClaimOutcome::Committed,
-                        // In flight when death hit: INDEFINITE — may or may
-                        // not have applied; the judge allows either.
                         Err(_) => ClaimOutcome::Indeterminate,
                     };
                     claims.push(ClaimedWrite {
@@ -1477,13 +1316,8 @@ fn writer_life(
                     Ok(_) => break,
                     Err(err) => {
                         let rendered = format!("{err:?}");
-                        // ARM 2 / faults: residue (a peer's death OR an
-                        // injected fault mid-op) may trip the recovery
-                        // barrier for a LIVE writer. Remedy = the
-                        // recovery-barrier prescription (reopen read-write,
-                        // then retry). The reopen itself must succeed — a
-                        // failing recovery reopen is the failing-reopen class (#473
-                        // blast radius) shape.
+                        // Legal after a peer's death or an injected fault. The remedy
+                        // is a read-write reopen, which must itself succeed.
                         if recovery_legal && rendered.contains("RecoveryRequired") {
                             match Omnigraph::open_with_storage(root, storage_for_reopen.clone())
                                 .await
@@ -1496,10 +1330,8 @@ fn writer_life(
                                 }
                                 Err(e) => {
                                     let re = format!("{e:?}");
-                                    // An injected fault DURING the reopen is
-                                    // our own weather, not a failing-reopen-class failure
-                                    // — retry the whole op (the barrier will
-                                    // re-prescribe the reopen).
+                                    // The reopen met an injected fault, so try the
+                                    // whole op again.
                                     if re.contains(crate::harness::FAULT_MARKER) {
                                         fault_retries += 1;
                                         occ_retries += 1;
@@ -1527,8 +1359,6 @@ fn writer_life(
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        // FAULTS IN THE RACE: our own injected whole-call
-                        // fault — retryable by definition (transient).
                         if rendered.contains(crate::harness::FAULT_MARKER) {
                             fault_retries += 1;
                             occ_retries += 1;
@@ -1540,8 +1370,6 @@ fn writer_life(
                             tokio::task::yield_now().await;
                             continue;
                         }
-                        // Otherwise: the ONLY legal rejection is an OCC
-                        // conflict. Anything else is a finding.
                         assert!(
                             rendered.contains("kind: Conflict"),
                             "writer {writer} op {op} ({query} {key}): illegal rejection \
@@ -1558,7 +1386,7 @@ fn writer_life(
                 }
             }
             if died {
-                break; // a dead process issues nothing further
+                break;
             }
             claims.push(ClaimedWrite {
                 writer,
@@ -1571,21 +1399,14 @@ fn writer_life(
             if let Some(handshake) = &contention {
                 handshake.note_data_commit();
             }
-            // Seeded think-time. Without it, the writers serialize WHOLESALE
-            // (measured on first contact: alternations == writers-1 in every
-            // universe — each writer streaks its whole life; unfair-lock
-            // barging shape: the hot writer re-enters the shared write path
-            // before any waiter wakes). A short seeded pause releases the
-            // path between ops so the interleaving dimension actually gets
-            // explored. REAL time — this universe holds no virtual clock.
+            // A short seeded pause in real time. Without it a writer that just finished
+            // re-enters the write path before any waiter wakes, and each writer runs
+            // all its ops in one streak.
             let think_us = stream.next_u64() % 500;
             tokio::time::sleep(std::time::Duration::from_micros(think_us)).await;
         }
-        // `_finish` leaves the draw domain BEFORE the handle drop, on
-        // BOTH exit paths — this explicit drop pair on the normal path,
-        // reverse declaration order on a panicking oracle red. (Drop is
-        // synchronous and the adapter surface is async, so the drops
-        // issue no gated calls.)
+        // The scheduler must forget this actor before the handle goes
+        // ([`SeamScheduler::finish_on_drop`]). The drops make no storage call.
         drop(_finish);
         drop(_gate);
         drop(db);
@@ -1593,13 +1414,9 @@ fn writer_life(
     }))
 }
 
-/// The schema actor (RFC 2026-09-18-shared-schema-gate): monotone
-/// additive applies racing the data writers. Each apply takes the schema
-/// gate's EXCLUSIVE side inside the engine, so it drains every writer's
-/// shared permit and blocks new ones — the boundary this actor exists to
-/// exercise deterministically. Legal outcomes en route: success, or a
-/// typed `kind: Conflict` retry (a moved graph head between capture and
-/// publish). Anything else reds naming the apply.
+/// The schema actor: each apply adds an optional property while the writers race.
+/// Returns (applies, conflicts retried). Only a conflict is legal, when the graph head
+/// moved between capture and publish.
 fn schema_life(
     root: &str,
     storage: Arc<dyn StorageAdapter>,
@@ -1648,11 +1465,9 @@ fn schema_life(
         }
         let mut committed = 0usize;
         let mut retries = 0usize;
-        // Seeded pauses spread the applies across the writers' lifetime. A
-        // back-to-back burst queues the exclusive side the moment the barrier
-        // opens and, the lock being write-preferring, runs every apply before
-        // the first writer commit — no contention at all. REAL time, like the
-        // writers' think time: this universe holds no virtual clock.
+        // Pauses spread the applies over the writers' life. The gate's lock prefers the
+        // exclusive side, so a burst would run every apply before the first data
+        // commit.
         let mut stream = SplitMix64(workload_seed);
         for count in 1..=ops {
             let pause_ms = 2 + stream.next_u64() % 30;
@@ -1692,19 +1507,15 @@ fn schema_life(
     }))
 }
 
-/// ARM 1 — the maintenance actor's life: races Optimize / Cleanup(keep=1) /
-/// ensure_indices against the data writers from its own thread + handle.
-/// Returns (committed, legal retries, cleanups run). STRICT first-contact
-/// error surface: only `kind: Conflict` is legal; anything else panics
-/// naming the op — this arm's whole point is learning what a live peer's
-/// maintenance actually surfaces.
+/// The maintenance actor. Returns (ops, conflicts retried, Cleanups). Only a conflict
+/// is legal.
 fn maintenance_life(
     root: &str,
     storage: Arc<dyn StorageAdapter>,
     ops: usize,
     seeds3: (u64, u64, u64),
     start: Arc<std::sync::Barrier>,
-    // (arbiter, this actor's scheduler id) when gating is on.
+    // The scheduler and this actor's id in it.
     sched_ctx: Option<(Arc<SeamScheduler>, usize)>,
 ) -> (usize, usize, usize) {
     let (runtime_seed, ulid_seed, workload_seed) = seeds3;
@@ -1798,12 +1609,8 @@ fn maintenance_life(
     }))
 }
 
-/// ARM 3 — the branch actor's life: fork→write→merge→delete cycles racing
-/// the main writers. Returns (its claim log, merges completed, legal
-/// retries). STRICT surface: only `kind: Conflict` is legal on any verb;
-/// a merge that fails any other way — including #473's permanent
-/// version-collision shape — reds naming the verb (first contact wants to
-/// SEE it, carve-outs come after triage).
+/// The branch actor. Returns (claims, merges, conflicts retried). Only a conflict is
+/// legal on any verb.
 fn branch_life(
     root: &str,
     storage: Arc<dyn StorageAdapter>,
@@ -1811,7 +1618,6 @@ fn branch_life(
     cycles: usize,
     seeds3: (u64, u64, u64),
     start: Arc<std::sync::Barrier>,
-    // the arbiter when gating is on (scheduler id = `actor`).
     sched: Option<Arc<SeamScheduler>>,
 ) -> (Vec<ClaimedWrite>, usize, usize) {
     let (runtime_seed, ulid_seed, workload_seed) = seeds3;
@@ -1854,7 +1660,7 @@ fn branch_life(
         let mut merges = 0usize;
         let mut retries = 0usize;
 
-        // One verb attempt with the strict legal set; returns retries spent.
+        // Retry a verb until it succeeds; returns the conflicts met.
         macro_rules! attempt {
             ($what:expr, $call:expr) => {{
                 let mut occ = 0usize;
@@ -1922,17 +1728,13 @@ fn branch_life(
     }))
 }
 
-/// READER ACTOR — live reads during the storm. Every round opens a FRESH
-/// read-only handle (bystander style) and reads through BOTH
-/// query-channel surfaces. Oracles en route, all red-by-panic:
-/// 1. reads NEVER error while writers race (the schema-add class: a read
-///    path poisoned by a concurrent structural change);
-/// 2. no duplicate person names in the raw scan (the born-on-both class: one
-///    logical row, two physical rows);
-/// 3. every writer-encoded value decodes to a legal (writer, op) shape;
-/// 4. per-key monotonicity: a key owned by one writer must never show an
-///    op index moving BACKWARD between successive reads (a later read
-///    seeing an earlier value = a time-travel anomaly on the live head).
+/// A reader actor: reads main while the writers race, through a new read-only handle
+/// each round. Each check panics on failure.
+///
+/// 1. No open or read fails.
+/// 2. A scan returns no person twice.
+/// 3. A person last written by the same writer as before does not go back to an earlier
+///    op of that writer.
 fn reader_life(
     root: &str,
     storage: Arc<dyn StorageAdapter>,
@@ -1951,7 +1753,7 @@ fn reader_life(
         .expect("build the reader actor's current-thread runtime");
     runtime.block_on(Box::pin(async move {
         start.wait();
-        // last seen (writer, op) per key — monotonicity memory.
+        // The last (writer, op) seen per person.
         let mut seen: BTreeMap<String, (usize, usize)> = BTreeMap::new();
         let mut completed = 0usize;
         for round in 0..rounds {
@@ -1970,8 +1772,6 @@ fn reader_life(
                 ),
                 SessionSettings::default(),
             );
-            // Surface 1: the raw snapshot scan — duplicate detection needs
-            // the row list, not the map.
             let rows = person_rows_target(&db, ReadTarget::branch("main")).await;
             for pair in rows.windows(2) {
                 assert!(
@@ -1981,7 +1781,6 @@ fn reader_life(
                     pair[0].0
                 );
             }
-            // Surface 2: the full query path must not error mid-storm.
             let q = query_main(&db, MUTATION_QUERIES, "all_persons", &Default::default())
                 .await
                 .unwrap_or_else(|e| {
@@ -2020,7 +1819,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
         "a concurrent universe needs at least two writers"
     );
     assert!(sc.ops_per_writer >= 2, "each writer needs at least two ops");
-    // Birth certificate. NOTE the envelope: this line does NOT promise replay.
     println!(
         "dst concurrent universe [root={root} seed={} writers={} ops_per_writer={} \
          maintenance_ops={} schema_ops={} kill_writer={:?} branch_cycles={}] \
@@ -2041,7 +1839,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
     let writer_seeds: Vec<(u64, u64, u64)> = (0..sc.writers)
         .map(|_| (seeds.next_u64(), seeds.next_u64(), seeds.next_u64()))
         .collect();
-    // Drawn ONLY when the knob is on (see the `maintenance_ops` field doc).
     let maintenance_seeds =
         (sc.maintenance_ops > 0).then(|| (seeds.next_u64(), seeds.next_u64(), seeds.next_u64()));
     let branch_seeds =
@@ -2057,7 +1854,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
         "schema_ops races the mono-branch refusal: a branch actor makes every \
          apply a vacuous legal conflict — arm one or the other"
     );
-    // Drawn last so every existing scenario keeps its exact draw sequence.
     let schema_seeds =
         (sc.schema_ops > 0).then(|| (seeds.next_u64(), seeds.next_u64(), seeds.next_u64()));
     let contention = (sc.schema_ops > 0 && !sc.seam_schedule).then(SchemaContention::new);
@@ -2087,7 +1883,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
 
                 let storage: Arc<dyn StorageAdapter> = Arc::new(ObjectStorageAdapter::in_memory());
 
-                // ---- setup (sequential, this thread's seams) ----
                 let _setup_ids = omnigraph::dst_ids::IDS.install(Arc::new(
                     omnigraph::dst_ids::SeededUlids::new(setup_ulid_seed),
                 ));
@@ -2123,28 +1918,19 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     (ids, base)
                 }));
 
-                // ---- the race: one OS thread per participant ----
-                // Every actor that calls `start.wait()` must be counted: the
-                // barrier is cyclic, so an undercount lets the first N pass and
-                // parks the last arrival forever.
+                // Count every actor that waits at the barrier. It is cyclic, so with a
+                // count too low the first ones pass and the last one waits forever.
                 let participants = sc.writers
                     + usize::from(maintenance_seeds.is_some())
                     + usize::from(branch_seeds.is_some())
                     + usize::from(schema_seeds.is_some())
                     + sc.readers;
                 let start = Arc::new(std::sync::Barrier::new(participants));
-                // ARM 2: the dying writer gets its own kill wrapper over the
-                // shared adapter; peers keep the raw view.
                 let kill_storage: Option<Arc<WriterKillStorage>> = sc
                     .kill_writer
                     .map(|(_, k)| Arc::new(WriterKillStorage::new(storage.clone(), k)));
-                // Residue that arms recovery can come from a peer's death OR
-                // from an injected fault mid-op — either makes a writer's
-                // RecoveryRequired legal.
+                // Only these can make a writer's `RecoveryRequired` legal.
                 let recovery_legal = sc.kill_writer.is_some() || sc.writer_fault_pct > 0;
-                // FAULTS IN THE RACE: per-writer fault wrappers (the dying
-                // writer keeps its kill wrapper only — death semantics stay
-                // clean).
                 let fault_storages: Vec<Option<Arc<WriterFaultStorage>>> = (0..sc.writers)
                     .map(|w| {
                         let is_dying = sc.kill_writer.is_some_and(|(kw, _)| kw == w);
@@ -2157,10 +1943,9 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         })
                     })
                     .collect();
-                // the universe's arbiter. Scheduler ids: writers 0..N,
-                // branch actor N (its claim id), maintenance N+1, schema
-                // actor N+2. Readers stay ungated (read-only; initial
-                // scope).
+                // The ids here must match `lance_faults::actor_from_thread`: the
+                // writers from 0, then the branch actor, whose claims carry the same
+                // id, then maintenance, then schema.
                 let scheduler: Option<Arc<SeamScheduler>> = sc
                     .seam_schedule
                     .then(|| SeamScheduler::new(sc.seed ^ SEAM_SCHED_SALT));
@@ -2177,21 +1962,14 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     if maintenance_seeds.is_some() {
                         s.register(sc.writers + 1);
                     }
-                    // Lance-realm gating: the LANCE realm takes turns through
-                    // the same arbiter — interpose the provider shim
-                    // (idempotent, process-permanent).
                     crate::lance_faults::install();
-                    // The park-the-deleter recipe: beneficiary = the branch actor.
                     if sc.park_deleter_hold && branch_seeds.is_some() {
                         s.arm_directed_hold(sc.writers);
                     }
                 }
-                // Slot set UNCONDITIONALLY (None when the knob is off) — a
-                // panicked prior universe must never leak its arbiter into
-                // this one (the ACTIVE slot's own first-run lesson).
                 crate::lance_faults::set_seam_scheduler(scheduler.clone().map(|s| (s, sc.writers)));
                 type BranchStats = (Vec<ClaimedWrite>, usize, usize);
-                #[allow(clippy::type_complexity)] // scoped result tuple of the race
+                #[allow(clippy::type_complexity)]
                 let (results, maintenance_stats, branch_stats, reader_rounds, schema_stats): (
                     Vec<(Vec<ClaimedWrite>, usize, usize)>,
                     (usize, usize, usize),
@@ -2316,7 +2094,7 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                                 branch_life(
                                     root,
                                     storage,
-                                    sc.writers, // actor id = one past the data writers
+                                    sc.writers,
                                     sc.branch_cycles,
                                     seeds3,
                                     start,
@@ -2378,9 +2156,8 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     }
                     (all, m, b, r_total, schema_stats)
                 });
-                // The race is over: clear the Lance-realm arbiter slot so
-                // the final audit's reads run ungated (and never count as
-                // unattributed noise).
+                // The final audit takes no turns and must not count as unattributed
+                // calls.
                 crate::lance_faults::set_seam_scheduler(None);
                 let (maintenance_committed, maintenance_retries, maintenance_cleanups) =
                     maintenance_stats;
@@ -2396,12 +2173,9 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     .sum();
                 let mut claims: Vec<ClaimedWrite> =
                     results.into_iter().flat_map(|(c, _, _)| c).collect();
-                // Branch claims join the ONE claim log: ordinary Committed
-                // claims, so a merge that drops one reds as LOST UPDATE with
-                // no special judge arm.
+                // A merge that drops one of these is a lost update like any other.
                 claims.extend(branch_claims);
 
-                // ---- final audit (fresh handle, this thread) ----
                 let report = runtime.block_on(Box::pin(async {
                     let db = Session::from_defaults(
                         Arc::new(
@@ -2412,7 +2186,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         SessionSettings::default(),
                     );
 
-                    // OCC commit-id uniqueness + the ascending lineage.
                     let commits = db.list_commits(Some("main")).await.expect("list commits");
                     let mut ids: Vec<String> =
                         commits.iter().map(|c| c.graph_commit_id.clone()).collect();
@@ -2428,9 +2201,8 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                              under concurrent writers"
                         );
                     }
-                    ids.reverse(); // list_commits is newest-first; we walk oldest-first.
+                    ids.reverse(); // newest first as listed
 
-                    // Setup commits must form a prefix of the lineage.
                     let era_start = setup_ids.len();
                     assert!(
                         ids.len() >= era_start
@@ -2438,20 +2210,15 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         "setup commits are not a prefix of main's lineage"
                     );
 
-                    // Walk the chain (setup tip + era) attributing by adjacent
-                    // history diffs (the history-channel surface). Under a concurrent
-                    // Cleanup a PREFIX may be legally unreadable — the live
-                    // retention horizon; those claims get the weaker
-                    // membership judge. A hole (unreadable AFTER readable) is
-                    // always red.
+                    // Compare adjacent commits from the setup tip on, to name the write
+                    // behind each one.
                     let maintenance_active = sc.maintenance_ops > 0;
                     let branch_active = sc.branch_cycles > 0;
                     let schema_active = sc.schema_ops > 0;
                     let mut below_horizon = 0usize;
                     let mut islands = 0usize;
                     let mut maintenance_commit_count = 0usize;
-                    // `true` for a data commit, `false` for an empty-diff
-                    // commit, in lineage order.
+                    // In lineage order, `true` for a commit that changed a person.
                     let mut era_sequence: Vec<bool> = Vec::new();
                     let mut attributed: Vec<AttributedCommit> = Vec::new();
                     let mut prev: Option<BTreeMap<String, i64>> = None;
@@ -2460,15 +2227,11 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     for (idx, id) in ids[era_start - 1..].iter().enumerate() {
                         match try_person_map(&db, id).await {
                             Err(e) => {
-                                // Readability under a concurrent Cleanup is
-                                // NON-CONTIGUOUS by mechanism (a 25,000-seed
-                                // concurrent fleet's finding): merges REWRITE the
-                                // table's version lineage and each Cleanup
-                                // retires ranges between rewrites — readable
-                                // ISLANDS, not one prefix. An unreadable
-                                // commit anywhere is below-horizon, legal
-                                // only when Cleanup can run; attribution
-                                // simply cannot span the gap (prev resets).
+                                // Legal only if Cleanup can run, and then anywhere, not
+                                // only at the start: a merge rewrites a table's version
+                                // lineage, and each Cleanup retires ranges between
+                                // rewrites. The commit after the gap has nothing to be
+                                // compared with.
                                 assert!(
                                     maintenance_active,
                                     "commit {id}: unreadable history with no \
@@ -2477,14 +2240,12 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                                 if idx > 0 {
                                     below_horizon += 1;
                                 }
-                                prev = None; // entering (or continuing) a gap
+                                prev = None;
                                 continue;
                             }
                             Ok(map) => {
                                 match prev {
                                     None => {
-                                        // Island start — no attribution diff
-                                        // across the gap.
                                         islands += 1;
                                         if idx == 0 {
                                             tip_readable = true;
@@ -2514,11 +2275,9 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                                              universe"
                                         );
                                         if changes.is_empty() {
-                                            // Maintenance commits carry no
-                                            // writer-encoded person change; a
-                                            // recovery pass after a writer death or
-                                            // a branch create/delete may legally do
-                                            // the same.
+                                            // Maintenance, recovery, a schema apply and
+                                            // a branch create or delete write no
+                                            // encoded value.
                                             assert!(
                                                 maintenance_active
                                                     || recovery_legal
@@ -2533,12 +2292,9 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                                             era_sequence.push(false);
                                         } else {
                                             era_sequence.push(true);
-                                            // Decode every change; ARM 3: a commit
-                                            // whose changes ALL belong to the branch
-                                            // actor is a MERGE commit folding a whole
-                                            // cycle — attribute each write, sorted by
-                                            // the actor's program order. Any other
-                                            // multi-key commit is a violation.
+                                            // A merge of the branch actor carries its
+                                            // whole cycle. Every other data commit
+                                            // writes one key.
                                             let mut decoded: Vec<AttributedCommit> = changes
                                                 .iter()
                                                 .map(|(key, value)| {
@@ -2583,10 +2339,8 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     }
                     let s0 = s0.expect("at least the head commit must be readable");
 
-                    // Two-channel final audit: full read path vs snapshot scan.
                     let head_rows = person_rows_target(&db, ReadTarget::branch("main")).await;
-                    // Born-on-both tripwire: one logical person, two
-                    // physical rows (the raw scan sees both; maps collapse).
+                    // A map would hide a person stored twice.
                     for pair in head_rows.windows(2) {
                         assert!(
                             pair[0].0 != pair[1].0,
@@ -2610,8 +2364,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                     let mut query_map: BTreeMap<String, i64> = BTreeMap::new();
                     if let serde_json::Value::Array(rows) = via_query {
                         for row in rows {
-                            // Projection columns carry the binder prefix:
-                            // `return { $p.name, $p.age }` → "p.name"/"p.age".
                             let name = row["p.name"].as_str().unwrap_or_default().to_string();
                             let age = row["p.age"].as_i64().unwrap_or(i64::MIN);
                             query_map.insert(name, age);
@@ -2622,13 +2374,9 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         "query channel disagrees with the snapshot scan at final audit"
                     );
 
-                    // THE judge. Full strength (exact replay + per-claim
-                    // lost-update) when the whole chain was readable — one
-                    // island. Otherwise: attribution consistency over what
-                    // WAS readable + `judge_prefix_membership` aimed at the
-                    // FINAL state (island-independent; per-check semantics
-                    // on its doc).
-                    let _ = &s0; // only the readability expect above uses it
+                    // With the whole history readable the full judge applies. Otherwise
+                    // check what could be read, and the claims against the final state.
+                    let _ = &s0; // used only by the `expect` above
                     let verdict = if below_horizon == 0 && tip_readable {
                         judge_concurrent(&claims, &attributed, &base_map, &head)
                     } else {
@@ -2639,10 +2387,8 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         panic!("dst concurrent VIOLATION [seed={}]: {violation}", sc.seed);
                     }
 
-                    // The recovery obligation, live form: after the
-                    // audit's fresh reopen (which runs recovery), NO residue
-                    // may remain — a dead writer's armed sidecar must have
-                    // been healed by exactly that reopen.
+                    // No universe may end with work left for recovery
+                    // (`harness::recovery_residue`).
                     let residue = crate::harness::recovery_residue(&storage, root).await;
                     assert!(
                         residue.is_empty(),
@@ -2653,8 +2399,6 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
                         .windows(2)
                         .filter(|p| p[0].writer != p[1].writer)
                         .count();
-                    // the arbiter's ledger: grant sequence +
-                    // the nondeterminism meter + attribution telemetry.
                     let (grant_log, sched_escapes) =
                         scheduler.as_ref().map(|s| s.snapshot()).unwrap_or_default();
                     let (sched_lance_turns, sched_unattributed) = scheduler
@@ -2725,10 +2469,7 @@ pub fn run_concurrent_universe(root: &str, sc: &ConcurrentScenario) -> Concurren
     })
 }
 
-// ------------------------------------------------------------------ tests --
-// Seeded-blindness proofs for the pure judge: each doctored input must red
-// on ITS check (the original verification demands the lost-update one; the
-// other four came free from the same reconstruction).
+// Every damaged input must fail its own check.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2815,9 +2556,7 @@ mod tests {
     #[test]
     fn dropped_commit_reds_as_lost_update() {
         let (claims, mut attributed, base, mut final_map) = fixture();
-        // Writer 1's committed op vanishes from history AND the final state —
-        // exactly the specified blindness proof: drop one writer's committed op
-        // from the merged log, the judge must go red.
+        // Writer 1's op is missing from the history and from the final state.
         attributed.retain(|a| !(a.writer == 1 && a.op == 0));
         final_map.insert("Alice".into(), encode_value(0, 1));
         let err = judge_concurrent(&claims, &attributed, &base, &final_map).unwrap_err();
@@ -2839,7 +2578,7 @@ mod tests {
     #[test]
     fn reordered_writer_ops_red_as_program_order() {
         let (claims, mut attributed, base, final_map) = fixture();
-        attributed.swap(0, 2); // writer 0's op 1 now serializes before its op 0
+        attributed.swap(0, 2);
         let err = judge_concurrent(&claims, &attributed, &base, &final_map).unwrap_err();
         assert!(err.contains("PROGRAM ORDER"), "wrong red: {err}");
     }
@@ -2851,8 +2590,6 @@ mod tests {
         let err = judge_concurrent(&claims, &attributed, &base, &final_map).unwrap_err();
         assert!(err.contains("FINAL STATE"), "wrong red: {err}");
     }
-
-    // ---- arm 1: the prefix-membership judge's own blindness proofs ----
 
     fn prefix_fixture() -> (
         Vec<ClaimedWrite>,
@@ -2868,14 +2605,13 @@ mod tests {
             outcome: ClaimOutcome::Committed,
             occ_retries: 0,
         };
-        // w0 births cw0 then writes Alice twice; w1 writes Alice once.
         let claims = vec![
             claim(0, 0, "cw0"),
             claim(0, 1, "Alice"),
             claim(0, 2, "Alice"),
             claim(1, 0, "Alice"),
         ];
-        // A legal horizon state: Alice holds w0's LAST write, cw0 exists.
+        // A legal state: Alice holds writer 0's last write.
         let s0: BTreeMap<String, i64> = [
             ("Alice".to_string(), encode_value(0, 2)),
             ("cw0".to_string(), encode_value(0, 0)),
@@ -2909,18 +2645,14 @@ mod tests {
     #[test]
     fn prefix_lost_update_is_red() {
         let (claims, mut s0, base) = prefix_fixture();
-        s0.insert("Alice".into(), 30); // base value despite committed writes
+        s0.insert("Alice".into(), 30);
         let err = judge_prefix_membership(&claims, &s0, &base).unwrap_err();
         assert!(err.contains("PREFIX LOST UPDATE"), "wrong red: {err}");
     }
 
-    // ---- arm 2: indeterminate (indefinite-error) handling ----
-
     #[test]
     fn indeterminate_claim_may_be_absent() {
         let (mut claims, mut attributed, base, mut final_map) = fixture();
-        // Writer 1 died mid-op: its Alice write becomes Indeterminate and
-        // never applied — history and final state agree it is absent.
         claims.iter_mut().find(|c| c.writer == 1).unwrap().outcome = ClaimOutcome::Indeterminate;
         attributed.retain(|a| a.writer != 1);
         final_map.insert("Alice".into(), encode_value(0, 1));
@@ -2931,8 +2663,6 @@ mod tests {
     #[test]
     fn indeterminate_claim_may_be_present() {
         let (mut claims, attributed, base, final_map) = fixture();
-        // Same death, but the dying op DID land before the commit point —
-        // present exactly once is equally legal.
         claims.iter_mut().find(|c| c.writer == 1).unwrap().outcome = ClaimOutcome::Indeterminate;
         judge_concurrent(&claims, &attributed, &base, &final_map)
             .expect("applied indeterminate is legal");
@@ -2941,8 +2671,6 @@ mod tests {
     #[test]
     fn prefix_indeterminate_only_key_may_be_absent() {
         let (mut claims, mut s0, base) = prefix_fixture();
-        // cw0's only write becomes the dying op; the key never appearing at
-        // the horizon is then legal (indefinite), unlike a committed birth.
         claims.iter_mut().find(|c| c.key == "cw0").unwrap().outcome = ClaimOutcome::Indeterminate;
         s0.remove("cw0");
         judge_prefix_membership(&claims, &s0, &base)
@@ -2952,21 +2680,14 @@ mod tests {
     #[test]
     fn prefix_intermediate_survivor_is_red() {
         let (claims, mut s0, base) = prefix_fixture();
-        // w0's op 1 on Alice is superseded by its op 2 in program order —
-        // an intermediate value surviving to the horizon is an ordering
-        // violation no serialization can produce.
+        // Writer 0 overwrote op 1 with op 2, so no order of the writers leaves op 1.
         s0.insert("Alice".into(), encode_value(0, 1));
         let err = judge_prefix_membership(&claims, &s0, &base).unwrap_err();
         assert!(err.contains("PREFIX ORDER"), "wrong red: {err}");
     }
 
-    // ---- the arbiter's own determinism + escape proofs ----
-
     #[test]
     fn seam_scheduler_draw_sequence_is_seed_deterministic() {
-        // Same seed + same live set ⇒ same draw sequence (the induction's
-        // base ingredient); a different seed must move it (non-vacuity —
-        // the arbiter is seed-driven, not arrival-driven).
         let seq = |seed: u64| -> Vec<usize> {
             let s = SeamScheduler::new(seed);
             for a in 0..3 {
@@ -2983,10 +2704,7 @@ mod tests {
 
     #[test]
     fn seam_scheduler_escape_is_counted_when_the_drawn_actor_never_arrives() {
-        // Only a stalled actor is drawable: every draw names actor 1, which
-        // never presents a call — the arbiter must ESCAPE (re-draw over the
-        // arrival set) rather than hang, and must COUNT it: the strict
-        // replay claim dies with the first escape, never silently.
+        // Only actor 1 can be drawn, and it never presents a call.
         let s = SeamScheduler::new(11);
         s.register(1);
         s.arm();
@@ -2999,8 +2717,6 @@ mod tests {
 
     #[test]
     fn seam_scheduler_is_a_no_op_until_armed() {
-        // Before the start barrier arms it, enter() must not gate anything
-        // (a gated call during a handle OPEN deadlocks the barrier).
         let s = SeamScheduler::new(11);
         s.register(0);
         assert!(s.enter(0).is_none(), "unarmed scheduler must not gate");

@@ -1,0 +1,2460 @@
+codec#BranchIdentifier [cluster.ledger, graph.candidate_property, graph.prepared_schema_apply]
+lance::dataset::refs::BranchIdentifier { version_mapping: Vec<(u64, String)> }
+
+codec#Value [cli.organization, cluster.ledger]
+serde_json::Value (opaque JSON, including preserved external request bodies)
+
+codec#WideInteger [plan.bound, plan.replay, plan.rules, plan.semantics]
+decimal i128 text (omnigraph-planner/src/mirror.rs)
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseDecision [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleaseDecision {
+  roots: ReleaseRoots,
+  pins: BTreeMap<String, ReleaseSnapshot>,
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseFloor [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleaseFloor {
+  commit: String,
+  version: u64,
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseHead [graph.catalog]
+#[serde(rename_all = "snake_case", deny_unknown_fields)] enum ReleaseHead {
+  Completed(
+    ReleaseRef,
+  ),
+  Preparing {
+    current: ReleaseRef,
+    completed: Option<ReleaseRef>,
+  },
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleasePreparation [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleasePreparation {
+  roots: ReleaseRoots,
+  inventory_sha256: String,
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseRef [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleaseRef {
+  version: u64,
+  id: String,
+  sha256: String,
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseRoots [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleaseRoots {
+  floors: BTreeMap<String, ReleaseFloor>,
+  bases: BTreeSet<ReleaseSnapshot>,
+  #[serde(skip)] eligible: BTreeSet<String>,
+}
+
+crates/omnigraph-catalog/src/cleanup_release.rs#ReleaseSnapshot [graph.catalog]
+#[serde(deny_unknown_fields)] struct ReleaseSnapshot {
+  native: String,
+  commit: String,
+  version: u64,
+}
+
+crates/omnigraph-catalog/src/commit_graph.rs#GraphCommit [cluster.ledger]
+struct GraphCommit {
+  graph_commit_id: String,
+  graph_branch: Option<String>,
+  #[serde(skip)] native_branch: Option<String>,
+  graph_manifest_version: u64,
+  generation: u64,
+  parent_commit_id: Option<String>,
+  merged_parent_commit_id: Option<String>,
+  actor_id: Option<String>,
+  created_at: i64,
+  #[serde(default = "published_by_default")] published: bool,
+  #[serde(default, skip_serializing_if = "kind_is_published")] kind: GraphCommitKind,
+  #[serde(default, skip_serializing_if = "Option::is_none")] root_commit_id: Option<String>,
+}
+
+crates/omnigraph-catalog/src/commit_graph.rs#GraphCommitKind [cluster.ledger]
+#[serde(rename_all = "lowercase")] enum GraphCommitKind {
+  Published,
+  Unpublished,
+  Unattached,
+}
+
+crates/omnigraph-catalog/src/graph.rs#GenesisManifestAttempt [cluster.ledger, graph.prepared_create]
+#[serde(deny_unknown_fields)] struct GenesisManifestAttempt {
+  lineage: GraphLineageRow,
+  stamp: u32,
+}
+
+crates/omnigraph-catalog/src/lib.rs#TableIdentity [graph.candidate_property]
+struct TableIdentity {
+  stable_table_id: u64,
+  table_incarnation_id: u64,
+}
+
+crates/omnigraph-catalog/src/publisher.rs#GraphHeadExpectation [cluster.ledger, graph.prepared_schema_apply]
+struct GraphHeadExpectation {
+  branch: Option<String>,
+  branch_identifier: lance::dataset::refs::BranchIdentifier,
+  head_commit_id: Option<String>,
+}
+
+crates/omnigraph-catalog/src/publisher.rs#LineageIntent [cluster.ledger, graph.prepared_schema_apply, graph.prepared_schema_settlement]
+struct LineageIntent {
+  graph_commit_id: String,
+  branch: Option<String>,
+  actor_id: Option<String>,
+  #[serde(rename = "merged_parent_commit_id", serialize_with = "serialize_merged_head", deserialize_with = "deserialize_no_merged_head")] merged_parent: Option<BranchRecords> -> Option<String> (only null decodes),
+  created_at: i64,
+  #[serde(skip, default)] history_release_bytes: HistoryReleaseBytes,
+}
+
+crates/omnigraph-catalog/src/state.rs#GraphLineageRow [cluster.ledger, graph.catalog, graph.prepared_create]
+#[serde(deny_unknown_fields)] struct GraphLineageRow {
+  graph_commit_id: String,
+  schema_contract: Option<SchemaContractHead>,
+  schema_content_hash: Option<String>,
+  graph_branch: Option<String>,
+  native_branch: Option<String>,
+  graph_manifest_version: u64,
+  generation: u64,
+  parent_commit_id: Option<String>,
+  merged_parent_commit_id: Option<String>,
+  actor_id: Option<String>,
+  created_at: i64,
+}
+
+crates/omnigraph-catalog/src/state.rs#SchemaContractHead [cluster.ledger, graph.catalog, graph.prepared_create, graph.schema_archive, graph.schema_identity]
+struct SchemaContractHead {
+  schema_ir_hash: String,
+  schema_identity_version: u32,
+  schema_identity_domain: String,
+}
+
+crates/omnigraph-catalog/src/state.rs#WriterEpochRow [graph.catalog]
+#[serde(deny_unknown_fields)] struct WriterEpochRow {
+  epoch: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")] admission: Option<u64>,
+  native: Option<String>,
+  attempt_id: String,
+}
+
+crates/omnigraph-catalog/src/unattached.rs#UnattachedCommitProperty [graph.candidate_property]
+#[serde(deny_unknown_fields)] struct UnattachedCommitProperty {
+  version: u32,
+  graph_commit_id: String,
+  root_commit_id: String,
+  parent_commit_id: String,
+  captured_head_commit_id: String,
+  graph_branch: Option<String>,
+  native_branch: Option<String>,
+  branch_identifier: BranchIdentifier,
+  inherited_head: bool,
+  actor_id: Option<String>,
+  created_at: i64,
+}
+
+crates/omnigraph-catalog/src/unpublished.rs#CandidateVersion [graph.candidate_property]
+struct CandidateVersion {
+  version: Option<u32>,
+}
+
+crates/omnigraph-catalog/src/unpublished.rs#ExpectedTableVersionRecord [graph.candidate_property]
+#[serde(deny_unknown_fields)] struct ExpectedTableVersionRecord {
+  identity: TableIdentity,
+  table_key: String,
+  table_version: u64,
+  native_ref: Option<Option<String>>,
+}
+
+crates/omnigraph-catalog/src/unpublished.rs#UnpublishedCommitProperty [graph.candidate_property]
+#[serde(deny_unknown_fields)] struct UnpublishedCommitProperty {
+  version: u32,
+  graph_commit_id: String,
+  intent_nonce: String,
+  graph_branch: Option<String>,
+  native_branch: Option<String>,
+  branch_identifier: BranchIdentifier,
+  parent_commit_id: String,
+  inherited_head: bool,
+  captured_manifest_version: u64,
+  actor_id: Option<String>,
+  created_at: i64,
+  history_release_bytes: usize,
+  expected_table_versions: Vec<ExpectedTableVersionRecord>,
+  merge: Option<UnpublishedMergeInputs>,
+}
+
+crates/omnigraph-catalog/src/unpublished.rs#UnpublishedMergeInputs [graph.candidate_property]
+#[serde(deny_unknown_fields)] struct UnpublishedMergeInputs {
+  source_branch: String,
+  source_native: Option<String>,
+  source_manifest_version: u64,
+  source_head_commit_id: String,
+  merge_base_commit_id: String,
+  input_tags: Vec<String>,
+}
+
+crates/omnigraph-cli/src/managed/auth/provider.rs#Config [cli.session]
+#[serde(deny_unknown_fields)] struct Config {
+  version: u8,
+  provider: String,
+  client_id: String,
+  issuer: String,
+  authorization_endpoint: String,
+  device_authorization_endpoint: String,
+  token_endpoint: String,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Identity [cli.session]
+#[serde(deny_unknown_fields)] struct Identity {
+  principal_id: String,
+  account_id: String,
+  subject: String,
+  session_id: String,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Index [cli.session_index]
+#[serde(deny_unknown_fields)] struct Index {
+  version: u8,
+  sessions: std::collections::BTreeMap<String, String>,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#RefreshState [cli.session]
+#[serde(rename_all = "snake_case")] enum RefreshState {
+  Ready,
+  Pending,
+  LoginRequired,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Session [cli.session]
+#[serde(deny_unknown_fields)] struct Session {
+  version: u8,
+  origin: String,
+  config: provider::Config,
+  identity: Identity,
+  access_token: String,
+  expires_at: String,
+  refresh_token: String,
+  refresh_expires_at: String,
+  state: RefreshState,
+}
+
+crates/omnigraph-cli/src/managed/data.rs#Credential [cli.credential]
+#[serde(deny_unknown_fields)] struct Credential {
+  version: u8,
+  api: String,
+  cluster_id: String,
+  endpoint: String,
+  token: String,
+  expires_at: String,
+  kid: String,
+  actor: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")] cluster_incarnation: Option<String>,
+}
+
+crates/omnigraph-cli/src/managed/lifecycle.rs#Identity [cli.lifecycle]
+#[serde(deny_unknown_fields)] struct Identity {
+  cluster_id: String,
+  incarnation: String,
+  operation_id: String,
+  kind: String,
+}
+
+crates/omnigraph-cli/src/managed/lifecycle/pending.rs#Accepted [cli.lifecycle]
+#[serde(deny_unknown_fields)] struct Accepted {
+  request: Pending,
+  identity: Identity,
+}
+
+crates/omnigraph-cli/src/managed/lifecycle/pending.rs#Pending [cli.lifecycle]
+#[serde(deny_unknown_fields)] struct Pending {
+  version: u32,
+  api: String,
+  path: String,
+  request_digest: String,
+  principal_id: String,
+  account_id: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")] owner_profile: Option<String>,
+  idempotency_key: String,
+  #[serde(skip)] fresh: bool,
+}
+
+crates/omnigraph-cli/src/managed/organization.rs#Operation [cli.organization]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)] enum Operation {
+  Set {
+    selector: String,
+    roles: Vec<String>,
+  },
+  Offboard {
+    selector: String,
+    expected_membership: Option<String>,
+  },
+  Send {
+    email: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")] role: Option<String>,
+  },
+  Resend {
+    selector: String,
+  },
+  Revoke {
+    selector: String,
+  },
+}
+
+crates/omnigraph-cli/src/managed/organization/custody.rs#ExactRequest [cli.organization]
+#[serde(deny_unknown_fields)] struct ExactRequest {
+  path: String,
+  body: Value,
+}
+
+crates/omnigraph-cli/src/managed/organization/custody.rs#Record [cli.organization]
+#[serde(deny_unknown_fields)] struct Record {
+  version: u8,
+  api: String,
+  organization_id: String,
+  principal_id: String,
+  owner_profile: String,
+  idempotency_key: String,
+  operation: Operation,
+  request: ExactRequest,
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#Application [cli.m2m]
+struct Application {
+  client_id: String,
+  organization_id: String,
+  name: String,
+  permissions: Vec<String>,
+  actor_id: String,
+  created_at: String,
+  updated_at: String,
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#Delivered [cli.m2m]
+#[serde(deny_unknown_fields)] struct Delivered {
+  secret_id: String,
+  salt: String,
+  digest: String,
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#ProfileStep [cli.m2m]
+#[serde(rename_all = "snake_case")] enum ProfileStep {
+  Attempted,
+  Installed,
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#Progress [cli.m2m]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)] enum Progress {
+  Create {
+    token_endpoint: Option<String>,
+    application: Option<Application>,
+    profile: Option<ProfileStep>,
+    delivered: Option<Delivered>,
+  },
+  Rotate {
+    client_id: String,
+    token_endpoint: String,
+    client_secret_file: PathBuf,
+    revoke: Vec<String>,
+    delivered: Option<Delivered>,
+  },
+  Delete {
+    client_id: String,
+    actor_id: String,
+    name: String,
+  },
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#Record [cli.m2m]
+#[serde(deny_unknown_fields)] struct Record {
+  version: u8,
+  api: String,
+  organization_id: String,
+  principal_id: String,
+  owner_profile: String,
+  idempotency_key: String,
+  request: Request,
+  progress: Progress,
+}
+
+crates/omnigraph-cli/src/managed/organization/m2m_applications.rs#Request [cli.m2m]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)] enum Request {
+  Create {
+    name: String,
+    permissions: Vec<String>,
+    client_secret_file: PathBuf,
+    profile: Option<String>,
+  },
+  Rotate {
+    profile: String,
+    revoke: Vec<String>,
+  },
+  Delete {
+    selector: String,
+  },
+}
+
+crates/omnigraph-cli/src/operator_routing.rs#BindingState [cli.binding]
+#[serde(deny_unknown_fields)] struct BindingState {
+  version: u32,
+  owners: BTreeMap<String, OwnerRecord>,
+}
+
+crates/omnigraph-cli/src/operator_routing.rs#OwnerRecord [cli.binding]
+#[serde(deny_unknown_fields)] struct OwnerRecord {
+  id: String,
+  profiles: BTreeMap<String, ProfileRecord>,
+}
+
+crates/omnigraph-cli/src/operator_routing.rs#ProfileRecord [cli.binding]
+#[serde(deny_unknown_fields)] struct ProfileRecord {
+  id: String,
+  epoch: u64,
+}
+
+crates/omnigraph-cli/src/skill.rs#ExportHeader [cli.skill]
+struct ExportHeader {
+  format: u32,
+}
+
+crates/omnigraph-cli/src/skill.rs#ExportRecord [cli.skill]
+struct ExportRecord {
+  format: u32,
+  skill: String,
+  skill_version: String,
+  cli_version: String,
+  http_contract: String,
+  files: BTreeMap<String, String>,
+}
+
+crates/omnigraph-cluster/src/authorization.rs#AuthorizedEffect [cluster.deployment_authorization, cluster.ledger, cluster.plan_authorization]
+#[serde(deny_unknown_fields)] struct AuthorizedEffect {
+  resource: String,
+  operation: String,
+  before_digest: Option<String>,
+  after_digest: Option<String>,
+  binding_change: bool,
+  metadata_change: Option<String>,
+}
+
+crates/omnigraph-cluster/src/authorization.rs#PlanAuthorization [cluster.plan_authorization]
+#[serde(remote = "Self", deny_unknown_fields)] struct PlanAuthorization {
+  version: u8,
+  actor: String,
+  canonical_root: String,
+  state_revision: u64,
+  state_cas: Option<String>,
+  applied_config_digest: Option<String>,
+  desired_config_digest: String,
+  policy_digests: BTreeMap<String, String>,
+  effects: Vec<AuthorizedEffect>,
+  checks: Vec<PolicyAuthorizationCheck>,
+  bootstrap: bool,
+}
+
+crates/omnigraph-cluster/src/authorization.rs#PolicyAuthorizationCheck [cluster.plan_authorization]
+#[serde(deny_unknown_fields)] struct PolicyAuthorizationCheck {
+  resource: String,
+  action: String,
+  branch: Option<String>,
+  target_branch: Option<String>,
+}
+
+crates/omnigraph-cluster/src/config.rs#GraphObservationJson [cluster.ledger]
+struct GraphObservationJson {
+  address: &'a str,
+  graph_uri: Option<&'a str>,
+  observed_at: &'a str,
+  exists: bool,
+  graph_manifest_version: Option<u64>,
+  schema_digest: Option<&'a str>,
+  desired_schema_digest: &'a str,
+  schema_matches_desired: Option<bool>,
+  error: Option<&'a str>,
+}
+
+crates/omnigraph-cluster/src/config.rs#QueriesDecl [cluster.deployment_bundle]
+#[serde(untagged)] enum QueriesDecl {
+  Discover(
+    PathBuf,
+  ),
+  DiscoverMany(
+    Vec<PathBuf>,
+  ),
+  Explicit(
+    BTreeMap<String, QueryConfig>,
+  ),
+}
+
+crates/omnigraph-cluster/src/deployment.rs#AchievedDeploymentBase [cluster.deployment_authorization, cluster.ledger]
+#[serde(deny_unknown_fields)] struct AchievedDeploymentBase {
+  result_revision: u64,
+  resource_digests: BTreeMap<String, String>,
+  schema_contracts: BTreeMap<String, omnigraph::db::SchemaContractDigest>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] graph_roots: BTreeMap<String, String>,
+  capture_cas: String,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#AuthorityKind [cluster.deployment_authorization, cluster.ledger]
+#[serde(rename_all = "snake_case")] enum AuthorityKind {
+  StorageOwner,
+  AuthenticatedIdentity,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#CapturedDeployment [cluster.deployment_bundle]
+#[serde(remote = "Self", deny_unknown_fields)] struct CapturedDeployment {
+  version: u32,
+  canonical_root: String,
+  config_digest: String,
+  config_semantics: String,
+  resources: BTreeMap<String, StateResource>,
+  sources: BTreeMap<String, String>,
+}
+  config_semantics -> RawClusterConfig
+
+crates/omnigraph-cluster/src/deployment.rs#DeploymentAuthority [cluster.deployment_authorization, cluster.ledger]
+#[serde(deny_unknown_fields)] struct DeploymentAuthority {
+  kind: AuthorityKind,
+  actor: Option<String>,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#DeploymentAuthorization [cluster.deployment_authorization, cluster.ledger]
+#[serde(deny_unknown_fields)] struct DeploymentAuthorization {
+  version: u32,
+  ledger_id: String,
+  authority: DeploymentAuthority,
+  base: AchievedDeploymentBase,
+  input_digest: String,
+  policy_digests: BTreeMap<String, String>,
+  effects: Vec<AuthorizedEffect>,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#DeploymentResult [cluster.ledger]
+#[serde(deny_unknown_fields)] struct DeploymentResult {
+  id: String,
+  input_digest: String,
+  authority: DeploymentAuthority,
+  base: AchievedDeploymentBase,
+  result_revision: u64,
+  config_digest: Option<String>,
+  graphs: BTreeMap<String, GraphDeploymentResult>,
+  recovery_executors: BTreeMap<String, DeploymentAuthority>,
+  converged: bool,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#GraphDeletion [cluster.ledger]
+#[serde(deny_unknown_fields)] struct GraphDeletion {
+  root: String,
+  contract: omnigraph::db::SchemaContractDigest,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#GraphDeployment [cluster.ledger]
+#[serde(deny_unknown_fields)] struct GraphDeployment {
+  #[serde(default, skip_serializing_if = "Option::is_none")] create: Option<PreparedGraphCreate>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] delete: Option<GraphDeletion>,
+  intent: Option<PreparedSchemaApply>,
+  observed_manifest_version: u64,
+  state: GraphDeploymentState,
+  settlement: Option<PreparedSchemaSettlement>,
+  recovery_executor: Option<DeploymentAuthority>,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#GraphDeploymentResult [cluster.ledger]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)] enum GraphDeploymentResult {
+  Deleted {
+    contract: omnigraph::db::SchemaContractDigest,
+  },
+  Created {
+    graph_manifest_version: u64,
+    contract: omnigraph::db::SchemaContractDigest,
+  },
+  Schema {
+    result: SchemaApplySettlement,
+  },
+  QueryOnly {
+    graph_manifest_version: u64,
+    schema_digest: String,
+  },
+  Refused {
+    code: String,
+  },
+  NotAttempted,
+}
+
+crates/omnigraph-cluster/src/deployment.rs#GraphDeploymentState [cluster.ledger]
+#[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)] enum GraphDeploymentState {
+  NotStarted,
+  Started,
+  Settled {
+    result: Box<GraphDeploymentResult>,
+  },
+}
+
+crates/omnigraph-cluster/src/deployment.rs#OutstandingDeployment [cluster.ledger]
+#[serde(deny_unknown_fields)] struct OutstandingDeployment {
+  id: String,
+  input_digest: String,
+  authorization: DeploymentAuthorization,
+  graphs: BTreeMap<String, GraphDeployment>,
+  reserved_ledger_bytes: usize,
+  reserved_result_bytes: usize,
+}
+
+crates/omnigraph-cluster/src/deployment/bootstrap.rs#BootstrapServingReceipt [cluster.bootstrap_receipt]
+#[serde(remote = "Self", deny_unknown_fields)] struct BootstrapServingReceipt {
+  version: u32,
+  canonical_root: String,
+  bootstrap_lock_id: String,
+  bootstrap_lock_version: String,
+  ledger_id: String,
+  state_revision: u64,
+  state_cas: String,
+  deployment_id: String,
+  input_digest: String,
+  config_digest: String,
+  result_revision: u64,
+}
+
+crates/omnigraph-cluster/src/operations.rs#AdmissionScope [cluster.operations]
+#[serde(rename_all = "snake_case")] enum AdmissionScope {
+  Maintenance,
+}
+
+crates/omnigraph-cluster/src/operations.rs#CancellationRequest [cluster.operations]
+#[serde(deny_unknown_fields)] struct CancellationRequest {
+  by: String,
+  at: String,
+}
+
+crates/omnigraph-cluster/src/operations.rs#KindStates [cluster.operations]
+#[serde(deny_unknown_fields)] struct KindStates {
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] optimize: BTreeMap<String, OptimizeState>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#Operation [cluster.operations]
+#[serde(deny_unknown_fields)] struct Operation {
+  operation_id: String,
+  request_digest: String,
+  graph: String,
+  schema_identity_domain: String,
+  settlement_branch: String,
+  request: OperationRequest,
+  principal: String,
+  accepted_at: String,
+  state: OperationState,
+  #[serde(default, skip_serializing_if = "Option::is_none")] nonce: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] input_commit: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] input_manifest_version: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] published_commit: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] resolution: Option<ResolutionProgress>,
+  outcome: OperationOutcome,
+  #[serde(default)] timings: OperationTimings,
+  #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] cancellation_request: Option<CancellationRequest>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OperationOutcome [cluster.operations]
+#[serde(tag = "kind", rename_all = "snake_case")] enum OperationOutcome {
+  Optimize(
+    OptimizeOutcome,
+  ),
+}
+
+crates/omnigraph-cluster/src/operations.rs#OperationRecord [cluster.operations]
+#[serde(deny_unknown_fields)] struct OperationRecord {
+  version: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")] admission_stamp: Option<crate::types::AdmissionStamp>,
+  ledger_id: String,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] active: BTreeMap<AdmissionScope, Operation>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")] unresolved: Vec<Operation>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")] terminal: Vec<Operation>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] eviction_mark_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "KindStates::is_empty")] kind_state: KindStates,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OperationRequest [cluster.operations]
+#[serde(tag = "kind", rename_all = "snake_case")] enum OperationRequest {
+  Optimize(
+    OptimizeOptions,
+  ),
+}
+
+crates/omnigraph-cluster/src/operations.rs#OperationState [cluster.operations]
+#[serde(rename_all = "snake_case")] enum OperationState {
+  Accepted,
+  Running,
+  Publishing,
+  Succeeded,
+  Failed,
+  Cancelled,
+  Interrupted,
+  Unsettled,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OperationTimings [cluster.operations]
+#[serde(deny_unknown_fields)] struct OperationTimings {
+  #[serde(default, skip_serializing_if = "Option::is_none")] queued_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] gate_hold_ms: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] compute_ms: Option<u64>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OptimizeOptions [cluster.operations]
+#[serde(deny_unknown_fields)] struct OptimizeOptions {
+  #[serde(default, skip_serializing_if = "Option::is_none")] datasets: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] max_gate_hold_ms: Option<u64>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OptimizeOutcome [cluster.operations]
+#[serde(deny_unknown_fields)] struct OptimizeOutcome {
+  #[serde(default, skip_serializing_if = "Option::is_none")] start_at: Option<String>,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")] datasets: Vec<TableOutcome>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] more_datasets: BTreeMap<String, u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] resume_at: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] configuration_clear: Option<TailOutcome>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] artifact: Option<TailOutcome>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#OptimizeState [cluster.operations]
+#[serde(deny_unknown_fields)] struct OptimizeState {
+  resume_at: String,
+}
+
+crates/omnigraph-cluster/src/operations.rs#ResolutionProgress [cluster.operations]
+#[serde(deny_unknown_fields)] struct ResolutionProgress {
+  #[serde(default, skip_serializing_if = "Option::is_none")] cursor: Option<String>,
+  visited: u64,
+}
+
+crates/omnigraph-cluster/src/operations.rs#TableOutcome [cluster.operations]
+#[serde(deny_unknown_fields)] struct TableOutcome {
+  type_key: String,
+  outcome: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")] reason: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] detail: Option<String>,
+  fragments_removed: u64,
+  fragments_added: u64,
+  duration_ms: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")] source_bytes: Option<u64>,
+}
+
+crates/omnigraph-cluster/src/operations.rs#TailOutcome [cluster.operations]
+#[serde(deny_unknown_fields)] struct TailOutcome {
+  outcome: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")] detail: Option<String>,
+}
+
+crates/omnigraph-cluster/src/state_lock.rs#LockHeader [cluster.lock]
+struct LockHeader {
+  version: u32,
+}
+
+crates/omnigraph-cluster/src/state_lock.rs#StateLockFile [cluster.lock]
+#[serde(deny_unknown_fields)] struct StateLockFile {
+  version: u32,
+  lock_id: String,
+  operation: String,
+  created_at: String,
+  pid: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")] release_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] lease_seconds: Option<u32>,
+}
+
+crates/omnigraph-cluster/src/types.rs#AdmissionStamp [cluster.ledger, cluster.operations]
+#[serde(deny_unknown_fields)] struct AdmissionStamp {
+  lock_id: String,
+  generation: u64,
+}
+
+crates/omnigraph-cluster/src/types.rs#AppliedRevisionState [cluster.ledger]
+#[serde(deny_unknown_fields)] struct AppliedRevisionState {
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] graph_roots: BTreeMap<String, String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] schema_contracts: Option<BTreeMap<String, omnigraph::db::SchemaContractDigest>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] result_revision: Option<u64>,
+  #[serde(default)] config_digest: Option<String>,
+  #[serde(default)] resources: BTreeMap<String, StateResource>,
+}
+
+crates/omnigraph-cluster/src/types.rs#ClusterState [cluster.ledger]
+#[serde(deny_unknown_fields)] struct ClusterState {
+  version: u32,
+  #[serde(default, skip_serializing_if = "Option::is_none")] admission_stamp: Option<AdmissionStamp>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] ledger_id: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] next_sequence: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] outstanding: Option<crate::deployment::OutstandingDeployment>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
+  state_revision: u64,
+  applied_revision: AppliedRevisionState,
+  #[serde(default)] resource_statuses: BTreeMap<String, ResourceStatusRecord>,
+  #[serde(default)] approval_records: BTreeMap<String, serde_json::Value>,
+  #[serde(default)] recovery_records: BTreeMap<String, serde_json::Value>,
+  #[serde(default)] observations: BTreeMap<String, serde_json::Value>,
+}
+
+crates/omnigraph-cluster/src/types.rs#EmbeddingProviderConfig [cluster.deployment_bundle, cluster.ledger]
+#[serde(deny_unknown_fields)] struct EmbeddingProviderConfig {
+  #[serde(default, skip_serializing_if = "Option::is_none")] kind: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] base_url: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] api_key: Option<String>,
+}
+
+crates/omnigraph-cluster/src/types.rs#ExternalBlobBaseConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct ExternalBlobBaseConfig {
+  base: String,
+  scope: ExternalBlobScopeConfig,
+}
+
+crates/omnigraph-cluster/src/types.rs#ExternalBlobScopeConfig [cluster.deployment_bundle]
+#[serde(rename_all = "snake_case")] enum ExternalBlobScopeConfig {
+  ServerSafe,
+  EmbeddedOnly,
+}
+
+crates/omnigraph-cluster/src/types.rs#ExternalBlobsConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct ExternalBlobsConfig {
+  #[serde(default)] allow: Vec<ExternalBlobBaseConfig>,
+}
+
+crates/omnigraph-cluster/src/types.rs#GraphConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct GraphConfig {
+  schema: PathBuf,
+  #[serde(default)] queries: QueriesDecl,
+  #[serde(default)] embedding_provider: Option<String>,
+  #[serde(default, skip_serializing_if = "ExternalBlobsConfig::is_deny")] external_blobs: ExternalBlobsConfig,
+}
+
+crates/omnigraph-cluster/src/types.rs#Metadata [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct Metadata {
+  name: Option<String>,
+}
+
+crates/omnigraph-cluster/src/types.rs#PolicyConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct PolicyConfig {
+  file: PathBuf,
+  applies_to: Vec<String>,
+}
+
+crates/omnigraph-cluster/src/types.rs#ProvidersConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct ProvidersConfig {
+  #[serde(default)] embedding: BTreeMap<String, EmbeddingProviderConfig>,
+}
+
+crates/omnigraph-cluster/src/types.rs#QueryConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct QueryConfig {
+  file: PathBuf,
+}
+
+crates/omnigraph-cluster/src/types.rs#RawClusterConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct RawClusterConfig {
+  version: u32,
+  #[serde(default)] metadata: Metadata,
+  #[serde(default)] storage: Option<String>,
+  #[serde(default)] state: StateConfig,
+  #[serde(default)] providers: ProvidersConfig,
+  #[serde(default)] graphs: BTreeMap<String, GraphConfig>,
+  #[serde(default)] policies: BTreeMap<String, PolicyConfig>,
+}
+
+crates/omnigraph-cluster/src/types.rs#ResourceLifecycleStatus [cluster.ledger]
+#[serde(rename_all = "snake_case")] enum ResourceLifecycleStatus {
+  Pending,
+  Planned,
+  Applying,
+  Applied,
+  Drifted,
+  Blocked,
+  Error,
+}
+
+crates/omnigraph-cluster/src/types.rs#ResourceStatusRecord [cluster.ledger]
+#[serde(deny_unknown_fields)] struct ResourceStatusRecord {
+  status: ResourceLifecycleStatus,
+  #[serde(default, skip_serializing_if = "Vec::is_empty")] conditions: Vec<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] message: Option<String>,
+}
+
+crates/omnigraph-cluster/src/types.rs#StateConfig [cluster.deployment_bundle]
+#[serde(deny_unknown_fields)] struct StateConfig {
+  backend: Option<String>,
+  lock: Option<bool>,
+}
+
+crates/omnigraph-cluster/src/types.rs#StateResource [cluster.deployment_bundle, cluster.ledger]
+#[serde(deny_unknown_fields)] struct StateResource {
+  digest: String,
+  #[serde(default, skip_serializing_if = "Option::is_none")] applies_to: Option<Vec<String>>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] embedding_provider: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] embedding_profile: Option<EmbeddingProviderConfig>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] external_blob_policy: Option<omnigraph::ExternalBlobPolicy>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#ConstraintIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(tag = "kind", rename_all = "snake_case")] enum ConstraintIR {
+  Key {
+    fields: Vec<FieldRefIR>,
+  },
+  Unique {
+    fields: Vec<FieldRefIR>,
+  },
+  Index {
+    fields: Vec<FieldRefIR>,
+  },
+  Range {
+    field: FieldRefIR,
+    min: Option<ConstraintBound>,
+    max: Option<ConstraintBound>,
+  },
+  Check {
+    field: FieldRefIR,
+    pattern: String,
+  },
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#EdgeIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct EdgeIR {
+  name: String,
+  type_id: StableTypeId,
+  table_incarnation_id: TableIncarnationId,
+  from_type: TypeRefIR,
+  to_type: TypeRefIR,
+  cardinality: Cardinality,
+  annotations: Vec<Annotation>,
+  properties: Vec<PropertyIR>,
+  constraints: Vec<ConstraintIR>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#EmbedSourceIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct EmbedSourceIR {
+  source: PropertyRefIR,
+  model: Option<String>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#FieldRefIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(tag = "kind", rename_all = "snake_case")] enum FieldRefIR {
+  Property(
+    PropertyRefIR,
+  ),
+  System(
+    SystemFieldRefIR,
+  ),
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#InterfaceIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct InterfaceIR {
+  name: String,
+  type_id: StableTypeId,
+  properties: Vec<PropertyIR>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#NodeIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct NodeIR {
+  name: String,
+  type_id: StableTypeId,
+  table_incarnation_id: TableIncarnationId,
+  annotations: Vec<Annotation>,
+  implements: Vec<TypeRefIR>,
+  properties: Vec<PropertyIR>,
+  constraints: Vec<ConstraintIR>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#PropertyIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct PropertyIR {
+  name: String,
+  property_id: StablePropertyId,
+  prop_type: PropType,
+  annotations: Vec<Annotation>,
+  property_constraints: Vec<PropertyConstraintShape>,
+  embed_source: Option<EmbedSourceIR>,
+  declared_directly: bool,
+  satisfies_interface_properties: Vec<PropertyRefIR>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#PropertyRefIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct PropertyRefIR {
+  owner_type_id: StableTypeId,
+  owner_type_name: String,
+  property_id: StablePropertyId,
+  property_name: String,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#SchemaIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct SchemaIR {
+  ir_version: u32,
+  features: BTreeSet<String>,
+  schema_identity_domain: SchemaIdentityDomain,
+  next_identity_id: u64,
+  interfaces: Vec<InterfaceIR>,
+  nodes: Vec<NodeIR>,
+  edges: Vec<EdgeIR>,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#SchemaIdentityDomain [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(transparent)] struct SchemaIdentityDomain(
+  String,
+)
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#StablePropertyId [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(transparent)] struct StablePropertyId(NonZeroU64) via identity_newtype!
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#StableTypeId [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(transparent)] struct StableTypeId(NonZeroU64) via identity_newtype!
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#SystemFieldRefIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct SystemFieldRefIR {
+  stable_table_id: StableTypeId,
+  table_type_name: String,
+  table_incarnation_id: TableIncarnationId,
+  role: SystemFieldRole,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#SystemFieldRole [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(rename_all = "snake_case")] enum SystemFieldRole {
+  Id,
+  Src,
+  Dst,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#TableIncarnationId [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(transparent)] struct TableIncarnationId(NonZeroU64) via identity_newtype!
+
+crates/omnigraph-compiler/src/catalog/schema_ir.rs#TypeRefIR [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct TypeRefIR {
+  type_id: StableTypeId,
+  type_name: String,
+}
+
+crates/omnigraph-compiler/src/catalog/schema_shape.rs#PropertyConstraintShape [graph.catalog, graph.schema_archive, graph.schema_ir]
+#[serde(rename_all = "snake_case")] enum PropertyConstraintShape {
+  Key,
+  Unique,
+  Index,
+}
+
+crates/omnigraph-compiler/src/ir/load.rs#Endpoint [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Endpoint {
+  From,
+  To,
+}
+
+crates/omnigraph-compiler/src/ir/load.rs#UniqueRole [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum UniqueRole {
+  Key,
+  Unique,
+}
+
+crates/omnigraph-compiler/src/ir/load.rs#ValidateCheck [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "check", rename_all = "snake_case")] enum ValidateCheck {
+  Value {
+    columns: Vec<String>,
+  },
+  Unique {
+    role: UniqueRole,
+    columns: Vec<String>,
+  },
+  EdgeRi {
+    endpoint: Endpoint,
+    node_type: String,
+  },
+  Cardinality {
+    endpoint: Endpoint,
+    node_type: String,
+    min: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] max: Option<u32>,
+  },
+  RetainedEdges {
+    edge_table: String,
+    endpoint: Endpoint,
+  },
+  SourceCardinality {
+    edge_table: String,
+    min: u32,
+    #[serde(skip_serializing_if = "Option::is_none")] max: Option<u32>,
+  },
+}
+
+crates/omnigraph-compiler/src/ir/write.rs#DeltaClass [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum DeltaClass {
+  Insert,
+  Upsert,
+  Replace,
+  Removal,
+}
+
+crates/omnigraph-compiler/src/query/ast.rs#LoadStmtMode [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case", try_from = "String")] enum LoadStmtMode {
+  Overwrite,
+  Append,
+  Replace,
+  Upsert,
+}
+
+crates/omnigraph-compiler/src/schema/ast.rs#Annotation [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct Annotation {
+  name: String,
+  value: Option<String>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] kwargs: BTreeMap<String, String>,
+}
+
+crates/omnigraph-compiler/src/schema/ast.rs#Cardinality [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct Cardinality {
+  min: u32,
+  max: Option<u32>,
+}
+
+crates/omnigraph-compiler/src/schema/ast.rs#ConstraintBound [graph.catalog, graph.schema_archive, graph.schema_ir]
+enum ConstraintBound {
+  Integer(
+    i64,
+  ),
+  Float(
+    f64,
+  ),
+}
+
+crates/omnigraph-compiler/src/types.rs#AggSignature [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct AggSignature {
+  arg: ExprType,
+  result: ExprType,
+}
+
+crates/omnigraph-compiler/src/types.rs#ExprType [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "kind", rename_all = "snake_case")] enum ExprType {
+  Value {
+    scalar: ScalarType,
+    list: bool,
+    nullable: bool,
+  },
+  Node {
+    type_name: String,
+  },
+  ExactInteger {
+    list: bool,
+    nullable: bool,
+  },
+}
+
+crates/omnigraph-compiler/src/types.rs#PropType [graph.catalog, graph.schema_archive, graph.schema_ir]
+struct PropType {
+  scalar: ScalarType,
+  nullable: bool,
+  list: bool,
+  enum_values: Option<Vec<String>>,
+}
+
+crates/omnigraph-compiler/src/types.rs#ScalarType [graph.catalog, graph.schema_archive, graph.schema_ir, plan.bound, plan.replay, plan.rules, plan.semantics]
+enum ScalarType {
+  String,
+  Bool,
+  I32,
+  I64,
+  U32,
+  U64,
+  F32,
+  F64,
+  Date,
+  DateTime,
+  Vector(
+    u32,
+  ),
+  Blob,
+}
+
+crates/omnigraph-core/src/fts_compat.rs#Certificate [graph.fts_compat]
+#[serde(deny_unknown_fields)] struct Certificate {
+  format_version: u32,
+  index_uuid: String,
+  analyzer_generation: String,
+  artifact_digest: String,
+}
+
+crates/omnigraph-core/src/fts_compat.rs#CertificateVersion [graph.fts_compat]
+struct CertificateVersion {
+  format_version: u32,
+}
+
+crates/omnigraph-core/src/metadata.rs#TableVersionMetadata [graph.catalog]
+struct TableVersionMetadata {
+  manifest_path: String,
+  manifest_size: Option<u64>,
+  e_tag: Option<String>,
+  naming_scheme: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] table_fork_owner: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] staged_version: Option<u64>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] transaction_uuid: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] last_linear_version: Option<u64>,
+}
+
+crates/omnigraph-planner/src/aggregate.rs#Accumulator [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Accumulator {
+  Count,
+  ExactInteger,
+  Float64,
+  Extremum,
+}
+
+crates/omnigraph-planner/src/aggregate.rs#AggregateSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct AggregateSpec {
+  accumulator: Accumulator,
+  overflow: Overflow,
+}
+
+crates/omnigraph-planner/src/aggregate.rs#Overflow [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Overflow {
+  RoundToNearest,
+  Error,
+}
+
+crates/omnigraph-planner/src/bound.rs#BoundPlanEnvelope [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct BoundPlanEnvelope {
+  bound_plan_version: u32,
+  body: BoundPlanMirror,
+}
+
+crates/omnigraph-planner/src/bound.rs#PlanHeader [plan.bound]
+struct PlanHeader {
+  bound_plan_version: u32,
+}
+
+crates/omnigraph-planner/src/cost.rs#AccessPath [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum AccessPath {
+  IdLookup,
+  HashJoin,
+}
+
+crates/omnigraph-planner/src/cost.rs#AntiJoinStrategy [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum AntiJoinStrategy {
+  Correlated,
+  KeySet,
+}
+
+crates/omnigraph-planner/src/cost.rs#CoverageProvenance [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum CoverageProvenance {
+  PinnedIndexFacts,
+}
+
+crates/omnigraph-planner/src/cost.rs#EndpointProbe [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum EndpointProbe {
+  Swept,
+  Judged,
+}
+
+crates/omnigraph-planner/src/cost.rs#EstimateKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum EstimateKind {
+  Exact,
+  AtMost,
+  Estimate,
+}
+
+crates/omnigraph-planner/src/cost.rs#EstimateRecord [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct EstimateRecord {
+  rows: u64,
+  rule: EstimateRule,
+}
+
+crates/omnigraph-planner/src/cost.rs#EstimateRule [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "rule", content = "inputs", rename_all = "snake_case")] enum EstimateRule {
+  Scan {
+    table_rows: u64,
+    key_bound: Option<u64>,
+    unique_bound: Option<u64>,
+    factors: Vec<SelectivityFactor>,
+    unbounded_filters: u64,
+  },
+  DependentFraction {
+    input_rows: u64,
+    bound: u64,
+    table_rows: u64,
+  },
+  Fanout {
+    input_rows: u64,
+    edge_count: u64,
+    src_node_count: u64,
+    dst_node_count: u64,
+    fanout: u64,
+    hops: u32,
+    ceiling: u64,
+  },
+  PassThrough {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    narrows: bool,
+  },
+  LimitCap {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    cap: u64,
+  },
+  NearestK {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    k: Option<u64>,
+  },
+  JoinProduct {
+    left_rows: u64,
+    right_rows: u64,
+  },
+  OuterRows {
+    rows: u64,
+  },
+  Constant {
+    rows: u64,
+  },
+  SourceBound {
+    source_bytes: u64,
+  },
+  DeltaRows {
+    rows: u64,
+  },
+}
+
+crates/omnigraph-planner/src/cost.rs#ExpandCostInputs [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ExpandCostInputs {
+  frontier_rows: u64,
+  edge_count: u64,
+  src_node_count: u64,
+  effective_max_hops: u32,
+  max_hops_cap: u32,
+  max_frontier_cap: u64,
+  coverage: IndexCoverage,
+  coverage_provenance: CoverageProvenance,
+  csr_cached: bool,
+  probe_factor: f64,
+}
+
+crates/omnigraph-planner/src/cost.rs#ExpandMode [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ExpandMode {
+  IndexedScan,
+  Csr,
+}
+
+crates/omnigraph-planner/src/cost.rs#ExpandPolicy [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "policy", rename_all = "snake_case")] enum ExpandPolicy {
+  Pinned,
+  Budgeted,
+  Uncosted,
+  Costed {
+    inputs: ExpandCostInputs,
+  },
+}
+
+crates/omnigraph-planner/src/cost.rs#IndexCoverage [plan.bound, plan.replay, plan.rules, plan.semantics]
+enum IndexCoverage {
+  Indexed,
+  Degraded,
+}
+
+crates/omnigraph-planner/src/cost.rs#SelectivityFactor [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct SelectivityFactor {
+  property: String,
+  values: u64,
+  distinct: u64,
+  defaulted: bool,
+}
+
+crates/omnigraph-planner/src/cost.rs#ValidateAccess [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ValidateAccess {
+  Delta,
+  Probe,
+  Scan,
+}
+
+crates/omnigraph-planner/src/cost.rs#ValidateRemoval [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ValidateRemoval {
+  Scan,
+  None,
+}
+
+crates/omnigraph-planner/src/logical.rs#ColumnRef [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ColumnRef {
+  binding: String,
+  property: Option<String>,
+}
+
+crates/omnigraph-planner/src/logical.rs#ConsultedImage [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ConsultedImage {
+  table: String,
+  version: Option<u64>,
+}
+
+crates/omnigraph-planner/src/logical.rs#CsvSourceSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct CsvSourceSpec {
+  source: String,
+  source_bytes: u64,
+  estimated_rows: u64,
+  delimiter: u8,
+  header: bool,
+  columns: Option<Vec<String>>,
+  table: String,
+  version: Option<u64>,
+}
+
+crates/omnigraph-planner/src/logical.rs#DeltaSourceSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct DeltaSourceSpec {
+  table: String,
+  version: Option<u64>,
+  rows: u64,
+  delta: DeltaClass,
+  deletes: bool,
+}
+
+crates/omnigraph-planner/src/logical.rs#FragmentWriteSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct FragmentWriteSpec {
+  table: String,
+  version: Option<u64>,
+  mode: LoadStmtMode,
+}
+
+crates/omnigraph-planner/src/logical.rs#IndexQuery [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "kind", rename_all = "snake_case")] enum IndexQuery {
+  Search {
+    index: String,
+    column: String,
+    search: String,
+  },
+  And {
+    left: Box<Self>,
+    right: Box<Self>,
+  },
+  Or {
+    left: Box<Self>,
+    right: Box<Self>,
+  },
+  Not {
+    input: Box<Self>,
+  },
+}
+
+crates/omnigraph-planner/src/logical.rs#KeyJoinKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+enum KeyJoinKind {
+  FullOuter,
+  LeftOuter,
+}
+
+crates/omnigraph-planner/src/logical.rs#RuntimeFilterKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum RuntimeFilterKind {
+  TextContainsAny,
+}
+
+crates/omnigraph-planner/src/logical.rs#RuntimeFilterSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct RuntimeFilterSpec {
+  column: String,
+  needle: (String, String),
+  kind: RuntimeFilterKind,
+}
+
+crates/omnigraph-planner/src/logical.rs#RuntimeInput [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum RuntimeInput {
+  Nearest,
+  FullText,
+  EligibleIds,
+  SearchFilter,
+  JoinFilter,
+  DynamicExpression,
+}
+
+crates/omnigraph-planner/src/logical.rs#ScanAccess [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "access", rename_all = "snake_case")] enum ScanAccess {
+  Sequential,
+  IndexProbe {
+    query: IndexQuery,
+    residual: Option<String>,
+  },
+  Runtime {
+    input: RuntimeInput,
+  },
+  IdLookup {
+    index: Option<String>,
+  },
+}
+
+crates/omnigraph-planner/src/logical.rs#ValidateSpec [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ValidateSpec {
+  check: ValidateCheck,
+  consults: Option<ConsultedImage>,
+  access: Option<crate::cost::ValidateAccess>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] probe: Option<crate::cost::EndpointProbe>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#AggFuncMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum AggFuncMirror {
+  Count,
+  Sum,
+  Avg,
+  Min,
+  Max,
+}
+
+crates/omnigraph-planner/src/mirror.rs#BinaryOpMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum BinaryOpMirror {
+  Compare(
+    CompOpMirror,
+  ),
+  And,
+  Or,
+}
+
+crates/omnigraph-planner/src/mirror.rs#BlockAggregateExprMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "kind", rename_all = "snake_case")] enum BlockAggregateExprMirror {
+  CountRows {
+    ty: ExprType,
+  },
+  Aggregate {
+    func: AggFuncMirror,
+    arg: Box<ExprMirror>,
+    signature: AggSignature,
+  },
+  Cast {
+    expr: Box<BlockAggregateExprMirror>,
+    ty: ExprType,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#BoundPlanMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct BoundPlanMirror {
+  plan: PlanMirror,
+  values: ValueTableMirror,
+}
+
+crates/omnigraph-planner/src/mirror.rs#CompOpMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum CompOpMirror {
+  Eq,
+  Ne,
+  Gt,
+  Lt,
+  Ge,
+  Le,
+  Contains,
+  StartsWith,
+  StringContains,
+}
+
+crates/omnigraph-planner/src/mirror.rs#DataTypeMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "type", rename_all = "snake_case")] enum DataTypeMirror {
+  Null,
+  Boolean,
+  Int8,
+  Int32,
+  Int64,
+  UInt32,
+  UInt64,
+  Float32,
+  Float64,
+  Utf8,
+  LargeUtf8,
+  Binary,
+  LargeBinary,
+  FixedSizeBinary {
+    width: i32,
+  },
+  Date32,
+  Date64,
+  List {
+    item: Box<FieldMirror>,
+  },
+  LargeList {
+    item: Box<FieldMirror>,
+  },
+  FixedSizeList {
+    item: Box<FieldMirror>,
+    length: i32,
+  },
+  Struct {
+    fields: Vec<FieldMirror>,
+  },
+  Other {
+    text: String,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#DirectionMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum DirectionMirror {
+  Out,
+  In,
+  Both,
+}
+
+crates/omnigraph-planner/src/mirror.rs#EdgeMemberMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct EdgeMemberMirror {
+  edge_type: String,
+  direction: DirectionMirror,
+}
+
+crates/omnigraph-planner/src/mirror.rs#EdgeSelectionKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum EdgeSelectionKind {
+  Named,
+  Alternation,
+  Wildcard,
+}
+
+crates/omnigraph-planner/src/mirror.rs#EdgeSelectionMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct EdgeSelectionMirror {
+  kind: EdgeSelectionKind,
+  members: Vec<EdgeMemberMirror>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ExprMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "expr", rename_all = "snake_case")] enum ExprMirror {
+  PropAccess {
+    variable: String,
+    property: String,
+    ty: ExprType,
+  },
+  Nearest {
+    variable: String,
+    property: String,
+    query: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Search {
+    field: Box<ExprMirror>,
+    query: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Fuzzy {
+    field: Box<ExprMirror>,
+    query: Box<ExprMirror>,
+    max_edits: Option<Box<ExprMirror>>,
+    ty: ExprType,
+  },
+  MatchText {
+    field: Box<ExprMirror>,
+    query: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Bm25 {
+    field: Box<ExprMirror>,
+    query: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Rrf {
+    primary: Box<ExprMirror>,
+    secondary: Box<ExprMirror>,
+    k: Option<Box<ExprMirror>>,
+    ty: ExprType,
+  },
+  Variable {
+    name: String,
+    ty: ExprType,
+  },
+  Param {
+    name: String,
+    ty: ExprType,
+  },
+  Literal {
+    value: LiteralMirror,
+    ty: ExprType,
+  },
+  Aggregate {
+    func: AggFuncMirror,
+    distinct: bool,
+    arg: Box<ExprMirror>,
+    signature: AggSignature,
+  },
+  AliasRef {
+    alias: String,
+    ty: ExprType,
+  },
+  Binary {
+    left: Box<ExprMirror>,
+    op: BinaryOpMirror,
+    right: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  Not {
+    operand: Box<ExprMirror>,
+    ty: ExprType,
+  },
+  IsNull {
+    operand: Box<ExprMirror>,
+    negated: bool,
+    ty: ExprType,
+  },
+  Cast {
+    operand: Box<ExprMirror>,
+    ty: ExprType,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#FieldMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct FieldMirror {
+  name: String,
+  data_type: DataTypeMirror,
+  nullable: bool,
+  metadata: BTreeMap<String, String>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#HopMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct HopMirror {
+  edge_type: String,
+  direction: DirectionMirror,
+  #[serde(default, skip_serializing_if = "Option::is_none")] far: Option<NodeId>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#LiteralMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "literal", content = "value", rename_all = "snake_case")] enum LiteralMirror {
+  Null,
+  String(
+    String,
+  ),
+  Integer(
+    i64,
+  ),
+  WideInteger(
+    WideInteger,
+  ),
+  Float(
+    f64,
+  ),
+  Bool(
+    bool,
+  ),
+  Date(
+    String,
+  ),
+  DateTime(
+    String,
+  ),
+  List(
+    Vec<LiteralMirror>,
+  ),
+}
+
+crates/omnigraph-planner/src/mirror.rs#NodeMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "node")] enum NodeMirror {
+  MetadataCount {
+    spec: ScanSpecMirror,
+    return_exprs: Vec<ProjectionMirror>,
+  },
+  Scan {
+    source: ScanInputMirror,
+    spec: ScanSpecMirror,
+    ordered: bool,
+    keys_only: bool,
+    ranked: Option<Box<RankedMirror>>,
+  },
+  SortMergeJoin {
+    left: NodeId,
+    right: NodeId,
+    kind: KeyJoinKind,
+    on: String,
+    build: bool,
+    drop_equal_addresses: bool,
+  },
+  HashJoin {
+    probe: NodeId,
+    build: NodeId,
+    binding: String,
+    fallback: Option<AccessPath>,
+  },
+  HydrateByAddress {
+    input: NodeId,
+    side: SideId,
+  },
+  HydrateColumns {
+    input: NodeId,
+    bindings: Vec<HydratedBinding>,
+  },
+  RowCompare {
+    input: NodeId,
+  },
+  ClassifyThreeWay {
+    input: NodeId,
+  },
+  Limit {
+    input: NodeId,
+    rows: usize,
+  },
+  Page {
+    input: NodeId,
+    rows: usize,
+    bytes: u64,
+    resume: Option<String>,
+  },
+  CrossJoin {
+    left: NodeId,
+    right: NodeId,
+  },
+  FilteredCrossJoin {
+    left: NodeId,
+    right: NodeId,
+    filters: Vec<ExprMirror>,
+  },
+  ContainsJoin {
+    left: NodeId,
+    right: NodeId,
+    haystack: (String, String),
+    needle: (String, String),
+    conjunct: ExprMirror,
+    residual: Vec<ExprMirror>,
+  },
+  Filter {
+    input: NodeId,
+    filters: Vec<ExprMirror>,
+  },
+  Expand {
+    input: NodeId,
+    src: String,
+    dst: String,
+    edges: EdgeSelectionMirror,
+    src_type: String,
+    dst_type: String,
+    min_hops: u32,
+    max_hops: Option<u32>,
+    edge_binding: Option<String>,
+    mode: ExpandMode,
+    frontier_estimate: Option<u64>,
+    policy: ExpandPolicy,
+    versions: BTreeMap<String, Option<u64>>,
+  },
+  AntiJoin {
+    input: NodeId,
+    inner: NodeId,
+    outer_var: String,
+    predicate: SubqueryPredicateMirror,
+    aggregate: Option<AggregateSpec>,
+    strategy: AntiJoinStrategy,
+    #[serde(default)] fallback: Option<AccessPath>,
+  },
+  OuterReference {
+    outer_var: String,
+  },
+  #[serde(rename = "RankFuseWithTiebreak")] RankFuse {
+    arms: [RankArm ; 2],
+    k: Option<ExprMirror>,
+    limit: Option<usize>,
+    prefilter: PrefilterMirror,
+    row_tiebreak: Vec<ColumnRef>,
+  },
+  Projection {
+    input: NodeId,
+    return_exprs: Vec<ProjectionMirror>,
+    node_objects: Vec<NodeObjectTypeMirror>,
+  },
+  Aggregate {
+    input: NodeId,
+    return_exprs: Vec<ProjectionMirror>,
+    aggregates: Vec<Option<AggregateSpec>>,
+    node_objects: Vec<NodeObjectTypeMirror>,
+  },
+  Sort {
+    input: NodeId,
+    order_by: Vec<OrderingMirror>,
+    fetch: Option<usize>,
+    tiebreak: Vec<ColumnRef>,
+  },
+  CsvSource {
+    spec: CsvSourceSpec,
+    max_partitions: u32,
+    max_workers: u32,
+  },
+  DeltaSource {
+    spec: DeltaSourceSpec,
+  },
+  Validate {
+    input: NodeId,
+    table: String,
+    checks: Vec<ValidateSpec>,
+    removal: ValidateRemoval,
+    max_workers: u32,
+  },
+  FragmentWrite {
+    input: NodeId,
+    spec: FragmentWriteSpec,
+    max_input_bytes: u64,
+    max_workers: u32,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#NodeObjectTypeMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct NodeObjectTypeMirror {
+  type_name: String,
+  fields: Vec<FieldMirror>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#OrderKeyMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "key", rename_all = "snake_case")] enum OrderKeyMirror {
+  Column {
+    name: String,
+  },
+  Expr {
+    expr: ExprMirror,
+    descending: bool,
+    nulls_first: bool,
+  },
+  Identity {
+    column: ColumnRef,
+  },
+  Fused {
+    bindings: Vec<String>,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#OrderingMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct OrderingMirror {
+  expr: ExprMirror,
+  descending: bool,
+}
+
+crates/omnigraph-planner/src/mirror.rs#PlanMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct PlanMirror {
+  slots: Vec<Option<NodeMirror>>,
+  properties: Vec<Option<PropertiesMirror>>,
+  root: NodeId,
+  assumptions: Assumptions,
+}
+
+crates/omnigraph-planner/src/mirror.rs#PredicateMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "kind", rename_all = "snake_case")] enum PredicateMirror {
+  IdAfter {
+    id: String,
+  },
+  VersionWindow {
+    from: u64,
+    to: u64,
+  },
+  And {
+    left: Box<PredicateMirror>,
+    right: Box<PredicateMirror>,
+  },
+  Gq {
+    reads: Vec<ColumnRef>,
+    text: String,
+    filter: ExprMirror,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#PrefilterMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct PrefilterMirror {
+  ranked_type: String,
+  hops: Vec<HopMirror>,
+  feeds: Vec<NodeId>,
+  on_empty: EmptyEligible,
+  coverage_admits: bool,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ProjectionMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ProjectionMirror {
+  expr: ExprMirror,
+  alias: Option<String>,
+  column: String,
+  ty: ExprType,
+}
+
+crates/omnigraph-planner/src/mirror.rs#PropertiesMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct PropertiesMirror {
+  schema: Vec<FieldMirror>,
+  schema_metadata: HashMap<String, String>,
+  ordering: Option<Vec<OrderKeyMirror>>,
+  rows: Estimate,
+  work_bytes: Estimate,
+  retained_limit: Option<u64>,
+  sources: Vec<StatisticSourceMirror>,
+  estimate: Option<EstimateRecord>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#RankedMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct RankedMirror {
+  kind: RankKind,
+  property: String,
+  query: ExprMirror,
+  score: ExprMirror,
+  fetch: Option<usize>,
+  nprobes: Option<usize>,
+  scope: RankScope,
+  overfetch: Vec<OverfetchRung>,
+  prefilter: Option<PrefilterMirror>,
+  eligibility: Eligibility,
+  policy: Option<NearestPolicy>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ScanInputMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "kind", rename_all = "snake_case")] enum ScanInputMirror {
+  Table,
+  Dependent {
+    input: NodeId,
+  },
+}
+
+crates/omnigraph-planner/src/mirror.rs#ScanSpecMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ScanSpecMirror {
+  #[serde(default, skip_serializing_if = "Option::is_none")] access: Option<ScanAccess>,
+  side: SideId,
+  table: TableRef,
+  version: Option<u64>,
+  columns: SystemColumnsMirror,
+  fragments: Option<Vec<u64>>,
+  projection: Option<Vec<String>>,
+  filter: Option<PredicateMirror>,
+  binding: Option<String>,
+  #[serde(default)] runtime_filter: Option<RuntimeFilterSpec>,
+}
+
+crates/omnigraph-planner/src/mirror.rs#StatisticSourceMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct StatisticSourceMirror {
+  statistic: String,
+  value: String,
+  origin: String,
+}
+
+crates/omnigraph-planner/src/mirror.rs#SubqueryPredicateMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct SubqueryPredicateMirror {
+  left: BlockAggregateExprMirror,
+  op: CompOpMirror,
+  right: ExprMirror,
+}
+
+crates/omnigraph-planner/src/mirror.rs#SystemColumnsMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct SystemColumnsMirror {
+  id: String,
+  src: String,
+  dst: String,
+}
+
+crates/omnigraph-planner/src/mirror.rs#ValueTableMirror [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct ValueTableMirror {
+  params: BTreeMap<String, LiteralMirror>,
+  vectors: BTreeMap<NodeId, Vec<f32>>,
+}
+
+crates/omnigraph-planner/src/operation.rs#TableRef [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct TableRef {
+  type_key: String,
+  #[serde(flatten)] source: TableSource,
+}
+
+crates/omnigraph-planner/src/operation.rs#TableSource [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "source", rename_all = "snake_case")] enum TableSource {
+  Dataset {
+    dataset_path: String,
+    native_branch: Option<String>,
+  },
+  Catalogue,
+}
+
+crates/omnigraph-planner/src/physical.rs#Assumptions [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct Assumptions {
+  params: BTreeSet<String>,
+  settings: BTreeMap<String, String>,
+  env: BTreeMap<String, String>,
+  datasets: BTreeMap<String, Option<DatasetPin>>,
+  gate_policy: GatePolicy,
+  memory_limit: u64,
+  #[serde(default, skip_serializing_if = "Option::is_none")] traversal_work_limit: Option<u64>,
+  #[serde(default, skip_serializing_if = "is_false")] has_wildcard_traversal: bool,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] full_text: BTreeMap<String, FullTextCoverage>,
+  #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] catalogue: BTreeMap<String, String>,
+}
+
+crates/omnigraph-planner/src/physical.rs#DatasetPin [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct DatasetPin {
+  dataset_path: String,
+  native_branch: Option<String>,
+  version: u64,
+}
+
+crates/omnigraph-planner/src/physical.rs#Eligibility [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Eligibility {
+  BeforeScoring,
+  AfterScoring,
+}
+
+crates/omnigraph-planner/src/physical.rs#EmptyEligible [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum EmptyEligible {
+  ProvenEmpty,
+  Postfilter,
+}
+
+crates/omnigraph-planner/src/physical.rs#Estimate [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum Estimate {
+  Known(
+    u64,
+  ),
+  Unknown,
+}
+
+crates/omnigraph-planner/src/physical.rs#GatePolicy [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct GatePolicy {
+  mode: PrefilterMode,
+  ratio: f64,
+  max_ids: u64,
+}
+
+crates/omnigraph-planner/src/physical.rs#HydratedBinding [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct HydratedBinding {
+  binding: String,
+  table: TableRef,
+  columns: Vec<HydratedColumn>,
+}
+
+crates/omnigraph-planner/src/physical.rs#HydratedColumn [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct HydratedColumn {
+  position: usize,
+  output: String,
+  property: String,
+}
+
+crates/omnigraph-planner/src/physical.rs#NearestPolicy [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct NearestPolicy {
+  probe_factor: usize,
+  flat_rescan_on_unreached: bool,
+  uncapped_on_missing_counters: bool,
+  flat_when_eligible_within_fetch: bool,
+}
+
+crates/omnigraph-planner/src/physical.rs#NodeId [plan.bound, plan.replay, plan.rules, plan.semantics]
+type NodeId = usize
+
+crates/omnigraph-planner/src/physical.rs#OverfetchRung [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "step", rename_all = "snake_case")] enum OverfetchRung {
+  Wider {
+    factor: usize,
+    k: usize,
+  },
+  Exact,
+}
+
+crates/omnigraph-planner/src/physical.rs#PrefilterMode [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum PrefilterMode {
+  Auto,
+  ForcePrefilter,
+  ForcePostfilter,
+}
+
+crates/omnigraph-planner/src/physical.rs#RankArm [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct RankArm {
+  input: NodeId,
+  binding: String,
+  kind: RankKind,
+}
+
+crates/omnigraph-planner/src/physical.rs#RankKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum RankKind {
+  Nearest,
+  Bm25,
+}
+
+crates/omnigraph-planner/src/physical.rs#RankScope [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum RankScope {
+  Order,
+  Primary,
+  Secondary,
+}
+
+crates/omnigraph-planner/src/source.rs#FullTextCoverage [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum FullTextCoverage {
+  Full,
+  Partial,
+  Absent,
+}
+
+crates/omnigraph-planner/src/source.rs#SideId [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum SideId {
+  Base,
+  Parent,
+  Child,
+  Binding(
+    u16,
+  ),
+}
+
+crates/omnigraph-planner/src/validate/mod.rs#ValidationScope [plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum ValidationScope {
+  ExactSubset,
+  InvariantsOnly,
+}
+
+crates/omnigraph-planner/src/validate/replay.rs#Header [plan.replay]
+struct Header {
+  replay_version: u32,
+}
+
+crates/omnigraph-planner/src/validate/replay.rs#ReplayEnvelope [plan.replay, plan.rules, plan.semantics]
+struct ReplayEnvelope {
+  replay_version: u32,
+  rules_version: u32,
+  semantics_version: u32,
+  query: ReplayQuery,
+  scope: ValidationScope,
+  catalog: Option<String>,
+  plan: BoundPlan,
+  #[serde(default, skip_serializing_if = "Option::is_none")] derivation: Option<Derivation>,
+}
+
+crates/omnigraph-planner/src/validate/replay.rs#ReplayQuery [plan.replay, plan.rules, plan.semantics]
+struct ReplayQuery {
+  source: String,
+  name: String,
+}
+
+crates/omnigraph-planner/src/validate/replay.rs#RuleHeader [plan.rules, plan.semantics]
+struct RuleHeader {
+  rules_version: u32,
+  semantics_version: u32,
+}
+
+crates/omnigraph-planner/src/validate/subset.rs#Derivation [plan.replay, plan.rules, plan.semantics]
+struct Derivation {
+  steps: Vec<Step>,
+}
+
+crates/omnigraph-planner/src/validate/subset.rs#Rule [plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "rule", rename_all = "snake_case")] enum Rule {
+  AbsorbScanFilter {
+    conjunct: ExprMirror,
+  },
+  PruneScanColumns {
+    columns: Vec<String>,
+  },
+  Lower,
+  RankBm25Scan {
+    eligibility: Eligibility,
+  },
+  HydrateReturnColumns {
+    columns: Vec<HydratedColumn>,
+  },
+  NarrowKey {
+    conjunct: ExprMirror,
+  },
+}
+
+crates/omnigraph-planner/src/validate/subset.rs#Step [plan.replay, plan.rules, plan.semantics]
+struct Step {
+  at: Vec<usize>,
+  #[serde(flatten)] rule: Rule,
+}
+
+crates/omnigraph/src/blob.rs#ExternalBlobBase [cluster.deployment_bundle, cluster.ledger]
+#[serde(deny_unknown_fields)] struct ExternalBlobBase {
+  uri: String,
+  scope: ExternalBlobExecutionScope,
+  #[serde(skip)] canonical_uri: Option<String>,
+}
+
+crates/omnigraph/src/blob.rs#ExternalBlobExecutionScope [cluster.deployment_bundle, cluster.ledger]
+#[serde(rename_all = "snake_case")] enum ExternalBlobExecutionScope {
+  ServerSafe,
+  EmbeddedOnly,
+}
+
+crates/omnigraph/src/blob.rs#ExternalBlobPolicy [cluster.deployment_bundle, cluster.ledger]
+#[serde(tag = "mode", rename_all = "snake_case", deny_unknown_fields)] enum ExternalBlobPolicy {
+  Deny,
+  Allow {
+    bases: Vec<ExternalBlobBase>,
+  },
+}
+
+crates/omnigraph/src/changes/token.rs#BranchScopeV1 [changes.token]
+#[serde(transparent)] struct BranchScopeV1(
+  String,
+)
+
+crates/omnigraph/src/changes/token.rs#CommitListPageTokenV1 [changes.token]
+struct CommitListPageTokenV1 {
+  version: u8,
+  kind: String,
+  graph_identity: String,
+  branch: BranchScopeV1,
+  head_commit_id: String,
+  next_commit_id: String,
+  below_generation: u64,
+}
+
+crates/omnigraph/src/changes/token.rs#CommitPageTokenV1 [changes.token]
+struct CommitPageTokenV1 {
+  version: u8,
+  kind: String,
+  graph_identity: String,
+  commit_id: String,
+  filter_digest: String,
+  type_id: String,
+  position: IdPositionV1,
+  operation_rank: u8,
+  change_index: usize,
+}
+
+crates/omnigraph/src/changes/token.rs#DiffPageTokenV1 [changes.token]
+struct DiffPageTokenV1 {
+  version: u8,
+  kind: String,
+  graph_identity: String,
+  sides: String,
+  from_commit_id: String,
+  to_commit_id: String,
+  base_commit_id: Option<String>,
+  filter_digest: String,
+  type_id: String,
+  position: IdPositionV1,
+  operation_rank: u8,
+  change_index: usize,
+}
+
+crates/omnigraph/src/changes/token.rs#FeedCursorV1 [changes.token]
+struct FeedCursorV1 {
+  version: u8,
+  kind: String,
+  graph_identity: String,
+  genesis_commit_id: String,
+  purpose: String,
+  branch: BranchScopeV1,
+  branch_witness: String,
+  filter_digest: String,
+  after_commit_id: String,
+}
+
+crates/omnigraph/src/changes/token.rs#FeedPageTokenV1 [changes.token]
+struct FeedPageTokenV1 {
+  version: u8,
+  kind: String,
+  graph_identity: String,
+  genesis_commit_id: String,
+  purpose: String,
+  branch: BranchScopeV1,
+  branch_witness: String,
+  filter_digest: String,
+  cut_commit_id: String,
+  after_commit_id: String,
+  current_commit_id: String,
+  type_id: String,
+  position: IdPositionV1,
+  operation_rank: u8,
+  change_index: usize,
+}
+
+crates/omnigraph/src/changes/token.rs#IdPositionV1 [changes.token]
+#[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)] enum IdPositionV1 {
+  Exact {
+    id: String,
+  },
+  Digest {
+    prefix: String,
+    sha256: String,
+  },
+}
+
+crates/omnigraph/src/changes/token.rs#TokenEnvelope [changes.token]
+struct TokenEnvelope {
+  kind: String,
+  version: u32,
+}
+
+crates/omnigraph/src/db/omnigraph/prepared_create.rs#ClaimVersion [graph.init_claim]
+struct ClaimVersion {
+  version: u32,
+}
+
+crates/omnigraph/src/db/omnigraph/prepared_create.rs#PreparedClaim [graph.init_claim]
+#[serde(deny_unknown_fields)] struct PreparedClaim {
+  version: u32,
+  prepared_digest: String,
+  graph_commit_id: String,
+  root: String,
+  attempt_id: String,
+}
+
+crates/omnigraph/src/db/omnigraph/prepared_create.rs#PreparedGraphCreate [cluster.ledger, graph.prepared_create]
+#[serde(deny_unknown_fields)] struct PreparedGraphCreate {
+  version: u32,
+  root: String,
+  source: String,
+  contract: SchemaContractDigest,
+  genesis: GenesisManifestAttempt,
+}
+
+crates/omnigraph/src/db/omnigraph/schema_apply/prepared.rs#PreparedSchemaApply [cluster.ledger, graph.prepared_schema_apply]
+#[serde(deny_unknown_fields)] struct PreparedSchemaApply {
+  version: u32,
+  root: String,
+  authority: GraphHeadExpectation,
+  base_manifest_version: u64,
+  base_contract: SchemaContractDigest,
+  desired_source: String,
+  desired_contract: SchemaContractDigest,
+  actor: Option<String>,
+  lineage: Option<LineageIntent>,
+}
+
+crates/omnigraph/src/db/omnigraph/schema_apply/prepared.rs#SchemaContractDigest [cluster.deployment_authorization, cluster.ledger, graph.prepared_create, graph.prepared_schema_apply, graph.schema_identity]
+#[serde(deny_unknown_fields)] struct SchemaContractDigest {
+  source_hash: String,
+  schema_ir_hash: String,
+  schema_identity_domain: String,
+  schema_identity_version: u32,
+}
+
+crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs#PreparedSchemaSettlement [cluster.ledger, graph.prepared_schema_settlement]
+#[serde(deny_unknown_fields)] struct PreparedSchemaSettlement {
+  version: u32,
+  original_digest: String,
+  lineage: Option<LineageIntent>,
+}
+
+crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs#SchemaApplySettlement [cluster.ledger]
+enum SchemaApplySettlement {
+  Committed {
+    commit: GraphCommit,
+    contract: SchemaContractDigest,
+  },
+  NoOp {
+    graph_manifest_version: u64,
+    head_commit_id: Option<String>,
+    contract: SchemaContractDigest,
+  },
+  NotPublished {
+    proof: SchemaNonPublicationProof,
+  },
+  NoOpRefused,
+  Unknown,
+}
+
+crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs#SchemaNonPublicationProof [cluster.ledger]
+enum SchemaNonPublicationProof {
+  Fence {
+    commit: GraphCommit,
+    contract: SchemaContractDigest,
+  },
+  Occupied {
+    graph_manifest_version: u64,
+    head_commit_id: Option<String>,
+    contract: SchemaContractDigest,
+  },
+}
+
+crates/omnigraph/src/db/schema_state.rs#VersionEnvelope [graph.schema_ir]
+struct VersionEnvelope {
+  ir_version: u32,
+}
+
+crates/omnigraph/src/graph_index/persist.rs#AdjMeta [graph.traversal_index]
+struct AdjMeta {
+  edge_name: String,
+  lens: [u64 ; 4],
+}
+
+crates/omnigraph/src/graph_index/persist.rs#DictMeta [graph.traversal_index]
+struct DictMeta {
+  type_name: String,
+  count: u64,
+  len: u64,
+}
+
+crates/omnigraph/src/graph_index/persist.rs#Header [graph.traversal_index]
+struct Header {
+  tables: Vec<TableStamp>,
+  payload_sha256_b64: String,
+  dicts: Vec<DictMeta>,
+  adjacencies: Vec<AdjMeta>,
+}
+
+crates/omnigraph/src/graph_index/persist.rs#TableStamp [graph.traversal_index]
+struct TableStamp {
+  edge_name: String,
+  identity: String,
+  table_version: u64,
+  staged_version: Option<u64>,
+  table_branch: Option<String>,
+  e_tag: Option<String>,
+  from_type: String,
+  to_type: String,
+}

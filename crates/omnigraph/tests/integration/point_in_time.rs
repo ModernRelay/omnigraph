@@ -8,6 +8,69 @@ use omnigraph::loader::LoadMode;
 use omnigraph_compiler::ir::ParamMap;
 
 #[tokio::test]
+async fn fingerprint_uses_the_schema_and_inventory_of_the_selected_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let original_id = snapshot_id(&db, "main").await.unwrap();
+    let mut original = checked_fingerprint(&db, "main").await;
+
+    let indexed_schema = TEST_SCHEMA.replace("age: I32?", "age: I32? @index");
+    assert!(db.apply_schema(&indexed_schema).await.unwrap().applied);
+    let indexed_id = snapshot_id(&db, "main").await.unwrap();
+    let mut indexed = checked_fingerprint(&db, "main").await;
+    assert_eq!(original.types, indexed.types);
+    assert_ne!(original.schema_digest, indexed.schema_digest);
+    assert_ne!(original.graph_digest, indexed.graph_digest);
+
+    let expanded_schema = format!("{indexed_schema}\nnode Empty {{ name: String @key }}");
+    assert!(db.apply_schema(&expanded_schema).await.unwrap().applied);
+    let expanded = checked_fingerprint(&db, "main").await;
+    assert_ne!(indexed.schema_digest, expanded.schema_digest);
+    assert_ne!(indexed.graph_digest, expanded.graph_digest);
+    assert_eq!(expanded.types.len(), indexed.types.len() + 1);
+    assert_eq!(expanded.types[1].name, "Empty");
+    assert_eq!(expanded.types[1].row_count, 0);
+
+    let cold = Omnigraph::open(db.uri()).await.unwrap();
+    original.branch = None;
+    indexed.branch = None;
+    for (id, expected) in [(original_id, original), (indexed_id, indexed)] {
+        let target = ReadTarget::snapshot(id);
+        assert_eq!(db.fingerprint(target.clone()).await.unwrap(), expected);
+        assert_eq!(cold.fingerprint(target).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn fingerprint_during_a_cascade_matches_one_named_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let before = snapshot_id(&db, "main").await.unwrap();
+    let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    let args = params(&[("$name", "Alice")]);
+    let (read, write) = tokio::join!(
+        db.fingerprint(ReadTarget::branch("main")),
+        mutate_main(&writer, MUTATION_QUERIES, "remove_person", &args)
+    );
+    write.unwrap();
+    let after = snapshot_id(&db, "main").await.unwrap();
+    assert_ne!(before, after);
+    let mut report = read.unwrap();
+    assert_eq!(report.branch.take().unwrap().name, "main");
+    let selected = [before, after]
+        .into_iter()
+        .find(|id| id.as_str() == report.commit_id)
+        .unwrap();
+    let cold = Omnigraph::open(db.uri()).await.unwrap();
+    assert_eq!(
+        report,
+        cold.fingerprint(ReadTarget::snapshot(selected))
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn wildcard_reads_refuse_historical_targets_issue_659() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
@@ -305,7 +368,7 @@ async fn historical_query_resolves_rename_by_identity_but_rejects_reincarnation(
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"Alice"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -425,7 +488,7 @@ async fn historical_query_binds_properties_by_identity_not_name() {
             "\n",
             r#"{"edge":"Knows","from":"Alice","to":"Bob","data":{"since":2020}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -762,8 +825,6 @@ async fn run_query_at_multiple_versions_sees_correct_state() {
     assert!(cur_names.contains(&"Frank".to_string()));
 }
 
-// ─── Tabular × Delete node ─────────────────────────────────────────────────
-
 #[tokio::test]
 async fn tabular_delete_node_invisible_at_historical_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -797,8 +858,6 @@ async fn tabular_delete_node_invisible_at_historical_version() {
     assert_eq!(current.num_rows(), 3);
     assert!(!cur_names.contains(&"Charlie".to_string()));
 }
-
-// ─── Traversal × Delete edge ───────────────────────────────────────────────
 
 #[tokio::test]
 async fn traversal_delete_edge_invisible_at_historical_version() {
@@ -848,8 +907,6 @@ async fn traversal_delete_edge_invisible_at_historical_version() {
     );
 }
 
-// ─── Negation (AntiJoin) × Insert ──────────────────────────────────────────
-
 #[tokio::test]
 async fn negation_insert_shrinks_antijoin_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -892,8 +949,6 @@ query hire($from: String, $to: String) {
     assert!(!cur_names.contains(&"Charlie".to_string()));
 }
 
-// ─── Negation (AntiJoin) × Delete edge ─────────────────────────────────────
-
 #[tokio::test]
 async fn negation_delete_edge_grows_antijoin_result() {
     let dir = tempfile::tempdir().unwrap();
@@ -933,8 +988,6 @@ query fire($from: String) {
     let cur_names = collect_column_strings(current.batches(), "p.name");
     assert!(cur_names.contains(&"Alice".to_string()));
 }
-
-// ─── Filtered × Update (value enters/exits filter) ─────────────────────────
 
 #[tokio::test]
 async fn filtered_update_entity_crosses_filter_boundary() {
@@ -982,8 +1035,6 @@ async fn filtered_update_entity_crosses_filter_boundary() {
     assert!(cur_names.contains(&"Bob".to_string()));
     assert!(cur_names.contains(&"Charlie".to_string()));
 }
-
-// ─── Multi-hop traversal × Insert ──────────────────────────────────────────
 
 #[tokio::test]
 async fn multi_hop_traversal_historical_version() {
@@ -1043,8 +1094,6 @@ query fof($name: String) {
     assert!(cur_names.contains(&"Eve".to_string()));
 }
 
-// ─── Traversal × Delete node (cascade removes edges) ───────────────────────
-
 #[tokio::test]
 async fn traversal_delete_node_cascade_removes_edges() {
     let dir = tempfile::tempdir().unwrap();
@@ -1090,8 +1139,6 @@ async fn traversal_delete_node_cascade_removes_edges() {
     let cur_names = collect_column_strings(current.batches(), "f.name");
     assert_eq!(cur_names, vec!["Charlie"]);
 }
-
-// ─── Branch isolation for point-in-time ────────────────────────────────────
 
 #[tokio::test]
 async fn branch_point_in_time_isolated_from_main() {
@@ -1163,8 +1210,6 @@ async fn branch_point_in_time_isolated_from_main() {
     assert!(feat_names.contains(&"Frank".to_string()));
     assert!(!feat_names.contains(&"Eve".to_string()));
 }
-
-// ─── Multi-step version chain: insert → update → delete ────────────────────
 
 #[tokio::test]
 async fn four_version_chain_insert_update_delete() {
@@ -1277,6 +1322,8 @@ async fn historical_read_of_reclaimed_version_is_typed() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let v1 = version_main(&db).await.unwrap();
+    let target = ReadTarget::snapshot(snapshot_id(&db, "main").await.unwrap());
+    db.fingerprint(target.clone()).await.unwrap();
 
     // Sanity: the historical entity read works while the version is retained.
     let alice = db.entity_at("node:Person", "Alice", v1).await.unwrap();
@@ -1311,4 +1358,10 @@ async fn historical_read_of_reclaimed_version_is_typed() {
         matches!(err, OmniError::HistoricalVersionReclaimed { .. }),
         "expected the typed reclaimed-version error, got: {err:?}"
     );
+    let err = db.fingerprint(target).await.unwrap_err();
+    assert!(
+        matches!(err, OmniError::HistoricalVersionReclaimed { .. }),
+        "{err:?}"
+    );
+    checked_fingerprint(&db, "main").await;
 }

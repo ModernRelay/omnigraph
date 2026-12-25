@@ -547,6 +547,8 @@ fn handlers_document_internal_failures() {
         "commit changes",
         "diff",
         "export",
+        "load check",
+        "load ndjson check",
         "queries list",
         "query",
         "schema show",

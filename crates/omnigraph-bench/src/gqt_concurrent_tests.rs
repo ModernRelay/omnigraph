@@ -192,7 +192,7 @@ async fn measured_block_loops_every_worker_for_its_duration_and_reports_each_lab
     assert_eq!(suite.runs.len(), 2, "one run per swept worker count");
     let mut points = std::collections::BTreeSet::new();
     for (run, (workers, warmup)) in suite.runs.iter().zip([(1u64, 0u32), (3, 1)]) {
-        let plan = run.case.gqt().unwrap();
+        let plan = &run.case;
         assert!(points.insert(plan.planned_sha256.clone()));
         let plan = plan.clone().with_block_run(Some(warmup), None).unwrap();
         let (sample, _) = run_sample(&plan)
@@ -246,7 +246,7 @@ async fn concurrent_record_round_trips_and_refuses_what_its_samples_do_not_show(
     let suite = short_catalog(directory.path())
         .resolve_in(Some("writers"), None, &recorded_environment())
         .unwrap();
-    let inner = authority_record(suite.runs[1].case.gqt().unwrap().clone()).await;
+    let inner = authority_record(suite.runs[1].case.clone()).await;
     assert!(
         validate(&inner).is_err(),
         "a block's samples are refused outside the concurrent record"
@@ -388,7 +388,7 @@ fn concurrent_writes_plans_one_point_per_swept_worker_count() {
     let mut points = std::collections::BTreeSet::new();
     let mut swept = Vec::new();
     for run in &suite.runs {
-        let plan = run.case.gqt().unwrap();
+        let plan = &run.case;
         assert_eq!(plan.definition.id, "concurrent-writes");
         let measured = &plan.definition.workload.measured_step;
         assert_eq!(measured.ordinal, 1);
@@ -409,13 +409,7 @@ async fn concurrent_writes_runs_at_its_first_and_last_swept_worker_count() {
         .unwrap();
     let runs = [suite.runs.first().unwrap(), suite.runs.last().unwrap()];
     for (run, workers) in runs.into_iter().zip([1u64, 16]) {
-        let plan = run
-            .case
-            .gqt()
-            .unwrap()
-            .clone()
-            .with_block_run(Some(0), Some(2))
-            .unwrap();
+        let plan = run.case.clone().with_block_run(Some(0), Some(2)).unwrap();
         let (sample, _) = run_sample(&plan)
             .await
             .unwrap_or_else(|error| panic!("W = {workers}: {error}"));
@@ -630,7 +624,7 @@ reader: ok
 
 #[test]
 fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
-    use crate::gqt_case::{explicit_pair_in_environment, load_with_root, override_sources};
+    use crate::gqt_case::{explicit_pair_in_environment, load_with_root};
     let directory = tempfile::tempdir().unwrap();
     let swept = short_catalog(directory.path())
         .plan_in("writers", &recorded_environment())
@@ -639,7 +633,6 @@ fn a_route_that_plans_one_point_refuses_a_workload_swept_over_several_values() {
     let workload = directory.path().join("workloads/writers.gqt");
     let refusals = [
         load_with_root(&config, swept.definition.clone(), directory.path()),
-        override_sources(swept.clone(), None, Some(&workload)),
         explicit_pair_in_environment(
             &directory.path().join("fixtures/chunks.gqt"),
             &workload,
@@ -682,8 +675,8 @@ mod supervised {
         ChildFrameV2, RepetitionInputV2, WORKER_PROTOCOL_VERSION, digest_worker_executable,
         write_frame,
     };
+    use crate::gqt_supervisor::test_support::{machine_identity, worker_build, worker_script};
     use crate::gqt_supervisor::{SupervisionInput, supervise_repetition};
-    use crate::supervisor::tests::{machine_identity, worker_build, worker_script};
     use std::time::{Duration, Instant};
 
     const EXCHANGE: &str = r#"

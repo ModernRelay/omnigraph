@@ -610,17 +610,7 @@ async fn served_records_preserve_absence_and_reject_mixed_evidence() {
 }
 
 #[tokio::test]
-async fn a_deployment_receipt_does_not_validate_under_reset_rebuild() {
-    let mut r = served_record().await;
-    r.run.run_spec.protocol.reset = ResetMode::Rebuild;
-    r.run.run_spec.cache_condition.process = ProcessLifecycle::FreshPerRepetition;
-    r.run.run_spec.cache_condition.engine = EnginePreparation::PreparationOnly;
-    rehash_record(&mut r);
-    let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
-    assert!(
-        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
-        "{refusal}"
-    );
+async fn a_deployment_receipt_does_not_validate_under_reset_clone() {
     let mut r = served_record().await;
     r.run.run_spec.protocol.reset = ResetMode::Clone;
     r.run.run_spec.cache_condition.process = ProcessLifecycle::FreshPerRepetition;
@@ -628,7 +618,9 @@ async fn a_deployment_receipt_does_not_validate_under_reset_rebuild() {
     rehash_record(&mut r);
     let refusal = crate::gqt_record::validate(&r).unwrap_err().message;
     assert!(
-        refusal.contains("a deployment receipt") && refusal.contains("a server the run starts"),
+        refusal.contains("a deployment receipt")
+            && refusal.contains("reset: none")
+            && refusal.contains("reset: clone"),
         "a clone-level server point names a server the run starts: {refusal}"
     );
 }
@@ -729,7 +721,6 @@ async fn mixed_archive_projects_declared_server_and_missing_counters() {
     let archive = directory.path().join("archive");
     let projection = directory.path().join("projection");
     crate::archive::preflight_archive_publication(&archive).unwrap();
-    let legacy = crate::record::tests::valid_record_fixture();
     let embedded = authority_fixture().await;
     let mut served = served_record().await;
     served.invocation.invocation_id.replace_range(25..26, "D");
@@ -741,15 +732,14 @@ async fn mixed_archive_projects_declared_server_and_missing_counters() {
     if let GqtSutIdentityV1::Served(sut) = &mut other_client.sut {
         sut.client_build.source_commit = "e".repeat(40);
     }
-    crate::archive::publish_record(&archive, &legacy).unwrap();
     crate::archive::publish_record(&archive, &embedded).unwrap();
     crate::archive::publish_record(&archive, &served).unwrap();
     crate::archive::publish_record(&archive, &other_client).unwrap();
     let built = crate::projection::rebuild_projection(&archive, &projection)
         .await
         .unwrap();
-    assert_eq!(built.record_count, 4);
-    assert_eq!(built.point_count, 3);
+    assert_eq!(built.record_count, 3);
+    assert_eq!(built.point_count, 2);
     let runs =
         crate::projection::list_runs_for_point_page(&projection, &served.run.point_id, 10, None)
             .await
@@ -844,7 +834,7 @@ mod measured_http {
 
     const TOKEN: &str = "served-token-must-not-be-retained";
     const CONTRACT_HEADER: &str = "omnigraph-http-api";
-    const CONTRACT: &str = "0.14";
+    const CONTRACT: &str = "1";
     type Events = Arc<Mutex<Vec<String>>>;
 
     #[derive(Clone, Copy)]
@@ -1648,8 +1638,8 @@ mod process_supervision {
     };
     use crate::gqt_runner::{GqtRepObservation, GqtStepObservation, GqtVerification};
     use crate::gqt_served::ServedInput;
+    use crate::gqt_supervisor::test_support::{machine_identity, worker_build, worker_script};
     use crate::gqt_supervisor::{SupervisedRepetition, SupervisionInput, supervise_repetition};
-    use crate::supervisor::tests::{machine_identity, worker_build, worker_script};
     use omnigraph_gqt_core::ServerTarget;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
@@ -1938,5 +1928,79 @@ exit 0
         assert!(child.direct_child_reaped && child.process_group_gone);
         assert!(!sidecar(&worker, "begun").exists());
         assert!(error.context.gqt_settled_elapsed_us.is_none());
+    }
+
+    fn assert_protocol_refusal(input: SupervisionInput, stage: &str) {
+        let begun = sidecar(&input.worker_executable, "begun");
+        let error = supervise_repetition(input).unwrap_err();
+        assert_eq!(error.code, "worker_protocol_error", "{error}");
+        let child = error.context.child_process.as_ref().unwrap();
+        assert_eq!(child.stage, stage, "{error}");
+        assert!(child.direct_child_reaped && child.process_group_gone);
+        assert_eq!(begun.exists(), stage != "prepare-protocol");
+        assert!(error.context.gqt_settled_sample.is_none());
+    }
+
+    #[test]
+    fn served_supervisor_rejects_forged_evidence_at_each_stage() {
+        for (suffix, stage) in [
+            ("ready", "prepare-protocol"),
+            ("settled", "measure-protocol"),
+            ("complete", "finalize-protocol"),
+        ] {
+            let (_guard, directory, worker) = worker_script(EXCHANGE);
+            let input = input(&worker, directory.path());
+            prepare_frames(&input, input.execution.proof().unwrap());
+            let path = sidecar(&worker, suffix);
+            let mut frame: ChildFrameV2 =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            match &mut frame {
+                ChildFrameV2::Ready { worker_build, .. } => {
+                    worker_build.executable_sha256 = "0".repeat(64);
+                }
+                ChildFrameV2::Settled { elapsed_us, .. } => *elapsed_us = u64::MAX,
+                ChildFrameV2::Complete { sample, .. } => sample.repetition += 1,
+                ChildFrameV2::Failed { .. } => panic!("expected a successful exchange"),
+            }
+            write_json_frame(&path, &frame);
+            assert_protocol_refusal(input, stage);
+        }
+    }
+
+    #[test]
+    fn served_supervisor_never_accepts_a_successful_sample_in_a_failure() {
+        use crate::gqt_protocol::WorkerStageV1;
+
+        for (suffix, stage, expected) in [
+            ("ready", WorkerStageV1::Prepare, "prepare-protocol"),
+            ("settled", WorkerStageV1::Measure, "measure-protocol"),
+            ("complete", WorkerStageV1::Verify, "verify-protocol"),
+        ] {
+            let (_guard, directory, worker) = worker_script(EXCHANGE);
+            let input = input(&worker, directory.path());
+            prepare_frames(&input, input.execution.proof().unwrap());
+            write_json_frame(
+                &sidecar(&worker, suffix),
+                &ChildFrameV2::Failed {
+                    protocol_version: WORKER_PROTOCOL_VERSION,
+                    stage,
+                    code: "worker_failed".into(),
+                    message: "failure with inconsistent evidence".into(),
+                    settled_sample: Some(Box::new(sample(&input))),
+                },
+            );
+            assert_protocol_refusal(input, expected);
+        }
+    }
+
+    #[test]
+    fn served_supervisor_rejects_a_duplicate_completion_or_malformed_trailing_output() {
+        for trailing in [r#"printf '%s\n' "$frame""#, "printf 'not-json\\n'"] {
+            let body = EXCHANGE.replace("exit 0", trailing);
+            let (_guard, directory, worker) = worker_script(&body);
+            let input = input(&worker, directory.path());
+            prepare_frames(&input, input.execution.proof().unwrap());
+            assert_protocol_refusal(input, "finalize-protocol");
+        }
     }
 }

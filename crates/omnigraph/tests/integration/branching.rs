@@ -3,10 +3,16 @@ use crate::helpers;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::sync::Arc;
 
-use arrow_array::{Array, Int32Array, StringArray, StructArray, UInt64Array};
+use arrow_array::{
+    Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt64Array,
+};
+use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
+use lance::dataset::WriteParams;
+use lance_file::version::LanceFileVersion;
 use lance_index::is_system_index;
 
 use omnigraph::db::commit_graph::CommitGraph;
@@ -16,6 +22,7 @@ use omnigraph::db::{
 };
 use omnigraph::error::{
     BranchStartRefusal, CompletionEvidence, ManifestErrorKind, MergeConflictKind, OmniError,
+    StorageFailureKind,
 };
 use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
 use omnigraph::loader::LoadMode;
@@ -379,7 +386,6 @@ async fn a_branch_keeps_every_file_under_a_root_whose_name_a_url_would_escape_is
     }
 }
 
-/// The newest commit `list_commits` reports for `branch`.
 async fn newest_commit(db: &Omnigraph, branch: &str) -> GraphCommit {
     db.list_commits(Some(branch)).await.unwrap().remove(0)
 }
@@ -440,8 +446,11 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let main = &details["main"];
     assert_eq!(main.head.as_ref(), Some(&loaded));
     assert_eq!((started(main), main.created_at), ((None, None), None));
+    assert!(main.lifetime_id.is_none() && main.from_lifetime_id.is_none());
     assert_eq!(main.updated_at, Some(loaded.created_at));
     let unwritten = &details["feature"];
+    let original_id = unwritten.lifetime_id.as_deref().unwrap();
+    assert!(unwritten.from_lifetime_id.is_none());
     assert_eq!(
         unwritten.head.as_ref(),
         Some(&loaded),
@@ -508,6 +517,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     let details = detailed_branches(&db).await;
     let feature = &details["feature"];
     assert_eq!(feature.head.as_ref(), Some(&written));
+    assert_eq!(feature.lifetime_id.as_deref(), Some(original_id));
     assert_eq!(feature.updated_at, Some(written.created_at));
     assert_eq!(
         started(feature),
@@ -520,6 +530,8 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
         Some(&newest_commit(&db, "child").await)
     );
     assert_eq!(started(child), receipt(&child_created));
+    assert_eq!(child.from_lifetime_id.as_deref(), Some(original_id));
+    assert_ne!(child.lifetime_id.as_deref().unwrap(), original_id);
     let at_load_detail = &details["at_load"];
     assert_eq!(
         at_load_detail.head.as_ref(),
@@ -539,6 +551,7 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(base, main_head, "the merge moved the merge base");
     let details = detailed_branches(&db).await;
     assert_eq!(details["feature"].head.as_ref(), Some(&merged));
+    assert_eq!(details["feature"].lifetime_id.as_deref(), Some(original_id));
     assert_eq!(
         started(&details["feature"]),
         receipt(&created),
@@ -560,11 +573,26 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     assert_eq!(started(recreated), receipt(&recreated_receipt));
     assert_eq!(recreated.head.as_ref(), Some(&main_head));
     assert!(recreated.created_at.unwrap() >= created_at);
+    let recreated_id = recreated.lifetime_id.as_deref().unwrap();
+    assert_ne!(recreated_id, original_id);
     assert_eq!(
         started(&details["child"]),
         receipt(&child_created),
         "`from` names the source as it was named then"
     );
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
+
+    // Even an immediate recreation at the very same commit has a fresh
+    // identity. The child still points at the first lifetime after cleanup.
+    db.branch_delete("feature").await.unwrap();
+    let repeated = db
+        .branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    assert_eq!(receipt(&repeated), receipt(&recreated_receipt));
 
     mutate_branch(
         &db,
@@ -586,6 +614,13 @@ async fn branch_list_detailed_reports_head_start_and_lifetime() {
     .unwrap();
     let details = detailed_branches(&db).await;
     assert_eq!(started(&details["feature"]), receipt(&recreated_receipt));
+    let latest_id = details["feature"].lifetime_id.as_deref().unwrap();
+    assert_ne!(latest_id, recreated_id);
+    assert_ne!(latest_id, original_id);
+    assert_eq!(
+        details["child"].from_lifetime_id.as_deref(),
+        Some(original_id)
+    );
     assert_eq!(started(&details["child"]), receipt(&child_created));
     assert_eq!(started(&details["at_load"]), receipt(&at_load));
 
@@ -970,7 +1005,7 @@ async fn branch_merge_with_blob_columns_preserves_blob_data() {
     main.load(
         "main",
         r#"{"type":"Document","data":{"title":"readme","content":"base64:V29ybGQ=","note":"head advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1248,7 +1283,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:T2xk","note":"old"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1303,7 +1338,7 @@ async fn blob_named_branch_delete_recreate_never_retargets_cached_or_snapshot_re
     aba.load(
         "feature",
         r#"{"type":"Document","data":{"title":"aba","content":"base64:TmV3","note":"new"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1411,7 +1446,7 @@ node Marker {
         db.load(
             "feature",
             &format!(r#"{{"type":"Marker","data":{{"name":"{marker}"}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1448,7 +1483,7 @@ node Marker {
     db.load(
         "feature",
         r#"{"type":"Marker","data":{"name":"ordinary-advance"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1467,7 +1502,7 @@ node Marker {
     db.load(
         "main",
         r#"{"type":"Document","data":{"title":"doc","content":"base64:TmV3"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2684,7 +2719,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"BorrowedCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2709,7 +2744,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "main",
         None,
         r#"{"type":"Company","data":{"name":"MainCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2730,7 +2765,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"NewCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2764,7 +2799,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "replacement",
         None,
         r#"{"type":"Company","data":{"name":"ReplacementCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2807,7 +2842,7 @@ async fn branch_write_after_adoption_keeps_borrowers_and_stages_fresh_pins() {
         "feature",
         None,
         r#"{"type":"Company","data":{"name":"AfterAdoptCo"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
         None,
     )
     .await
@@ -2945,7 +2980,7 @@ async fn branch_merge_records_single_latest_commit_with_two_parents() {
 // true current head. These two tests are RED before that fix, GREEN after.
 
 /// Non-strict insert: the fork is pre-existing (commit_all rebases the manifest
-/// regardless of the stale head), independent of Fix 1.
+/// regardless of the stale head).
 #[tokio::test]
 async fn same_branch_insert_after_external_commit_is_linear() {
     let dir = tempfile::tempdir().unwrap();
@@ -3329,7 +3364,7 @@ async fn branch_merge_detects_nested_list_value_change() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Doc","data":{"slug":"x","tags":["a","b"]}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3339,7 +3374,7 @@ async fn branch_merge_detects_nested_list_value_change() {
     main.load_with_receipt(
         "main",
         r#"{"type":"Doc","data":{"slug":"y","tags":["z"]}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4300,7 +4335,7 @@ async fn branch_merge_reports_unique_violation_conflict() {
     }
 }
 
-/// Regression for the MR-983 follow-up: branch merge must enforce an edge
+/// Branch merge must enforce an edge
 /// composite `@unique(@src, @dst)` as a true composite key, like intake, so two
 /// branches inserting the same `(__src, __dst)` pair conflict on merge.
 #[tokio::test]
@@ -4514,6 +4549,90 @@ async fn branch_api_rejects_reserved_main_and_same_source_target_merge() {
     db.sync_branch("feature").await.unwrap();
     let err = db.branch_delete("feature").await.unwrap_err();
     assert!(err.to_string().contains("currently active branch"));
+}
+
+/// A merge releases its source once it has captured it, so a delete bound to the merge
+/// keeps a source that took a write since, or that was deleted and created again. The HTTP
+/// half is `branch_merge_keeps_a_source_written_during_the_merge_issue_1723`.
+#[tokio::test]
+async fn branch_delete_merged_deletes_only_what_the_merge_read_issue_1723() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    let insert = async |branch: &str, name: &str| {
+        mutate_branch(
+            &db,
+            branch,
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", name)], &[("$age", 22)]),
+        )
+        .await
+        .unwrap();
+    };
+
+    for (since, outcome) in [
+        ("nothing", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::FastForward),
+        ("a write", MergeOutcome::AlreadyUpToDate),
+        ("a recreate", MergeOutcome::FastForward),
+    ] {
+        let case = format!("{outcome:?}, then {since}");
+        db.branch_create("feature").await.unwrap();
+        if outcome != MergeOutcome::AlreadyUpToDate {
+            insert("feature", &format!("merged {case}")).await;
+        }
+        let merge = db.branch_merge_as("feature", "main", None).await.unwrap();
+        assert_eq!(merge.outcome, outcome, "{case}");
+        match since {
+            "a write" => insert("feature", &format!("late {case}")).await,
+            "a recreate" => {
+                db.branch_delete("feature").await.unwrap();
+                db.branch_create("feature").await.unwrap();
+            }
+            _ => {}
+        }
+        let before = count_rows_branch(&db, "main", "node:Person").await;
+        let deleted = db.branch_delete_merged_as(&merge, None).await;
+        let live = db.branch_list().await.unwrap();
+        if since == "nothing" {
+            deleted.unwrap();
+            assert_eq!(live, vec!["main"], "{case}");
+            continue;
+        }
+        let refused = deleted.expect_err(&case);
+        assert_eq!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: {refused:?}"
+        );
+        let (refused, _) = refused.into_completion_evidence();
+        assert_eq!(
+            matches!(refused, OmniError::PreconditionFailed { .. }),
+            since == "a write",
+            "{case}: {refused:?}"
+        );
+        assert_eq!(live, vec!["main", "feature"], "{case}");
+        assert_eq!(
+            count_rows_branch(&db, "feature", "node:Person").await,
+            before + usize::from(since == "a write"),
+            "{case}: the branch keeps its rows"
+        );
+        db.branch_delete("feature").await.unwrap();
+    }
+
+    db.branch_create("feature").await.unwrap();
+    insert("feature", "proposed").await;
+    for unpublished in [
+        db.branch_merge_dry_run("feature", "main").await.unwrap(),
+        db.branch_merge_as_with_options("feature", "main", None, true)
+            .await
+            .unwrap(),
+    ] {
+        db.branch_delete_merged_as(&unpublished, None)
+            .await
+            .expect_err("main does not hold the source");
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
 }
 
 #[tokio::test]
@@ -5538,4 +5657,270 @@ async fn branch_merge_reports_divergent_insert_for_keyed_edge() {
         }
         other => panic!("expected merge conflicts, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn a_moved_graph_serves_every_branch_from_its_own_files_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    moved_root::assert_a_moved_graph_is_whole(&at("original.omni"), &at("moved.omni")).await;
+}
+
+/// A file that the copy lacks is missing, although the original still has it.
+#[tokio::test]
+async fn a_moved_graph_does_not_read_a_missing_file_at_the_original_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (original, moved) = (at("original.omni"), at("moved.omni"));
+    let db = init_and_load_at(&original, TEST_SCHEMA).await;
+    db.branch_create("retained").await.unwrap();
+    // `main` moves on, so only the branch needs the files it had until here.
+    moved_root::insert_person_on(&db, "main", "Mia").await;
+    drop(db);
+    moved_root::copy_root(&original, &moved).await;
+    let head = open_dataset_head(&format!("{moved}/__manifest"), None).await;
+    let used: Vec<_> = head
+        .manifest()
+        .fragments
+        .iter()
+        .flat_map(|fragment| fragment.files.iter().map(|file| file.path.clone()))
+        .collect();
+    let mut removed = 0;
+    for entry in fs::read_dir(format!("{moved}/__manifest/data")).unwrap() {
+        let entry = entry.unwrap();
+        if !used.contains(&entry.file_name().into_string().unwrap()) {
+            fs::remove_file(entry.path()).unwrap();
+            removed += 1;
+        }
+    }
+    assert!(removed > 0);
+
+    let db = Omnigraph::open(&moved).await.unwrap();
+    assert_eq!(count_rows(&db, "node:Person").await, 5);
+    let error = snapshot_branch(&db, "retained").await.unwrap_err();
+    let kind = error.storage_failure().map(|failure| failure.kind);
+    assert_eq!(kind, Some(StorageFailureKind::NotFound), "{error}");
+    let message = error.to_string();
+    assert!(
+        message.contains("moved.omni/__manifest/data/") && !message.contains("original.omni"),
+        "{message}"
+    );
+}
+
+/// `fingerprint` and a Blob read know a type's empty first version by its content. The
+/// one of another type is not it, and neither is one with other columns.
+#[tokio::test]
+async fn an_empty_version_with_other_columns_is_refused_issue_1233() {
+    const PROPERTY_ID: &str = "omnigraph.stable_property_id";
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let schema = "node Unused { name: String @key file: Blob? }\n\
+                  node Other { name: String @key file: Blob? }";
+    let db = Omnigraph::init(uri, schema).await.unwrap();
+    let snapshot = snapshot_main(&db).await.unwrap();
+    let [unused, other] = ["node:Unused", "node:Other"].map(|table| {
+        dir.path()
+            .join(&snapshot.dataset(table).unwrap().dataset_path)
+    });
+    drop((snapshot, db));
+    let first_manifest = |table: &std::path::Path| {
+        let versions = fs::read_dir(table.join("_versions")).unwrap();
+        let mut paths = versions.map(|entry| entry.unwrap().path());
+        paths
+            .find(|path| path.extension().is_some_and(|ext| ext == "manifest"))
+            .unwrap()
+    };
+    // The first version of a new empty table with these columns.
+    let empty_version = async |fields: Vec<Field>| {
+        let table = tempfile::tempdir().unwrap();
+        let schema = Arc::new(Schema::new(fields));
+        let rows = RecordBatchIterator::new([Ok(RecordBatch::new_empty(schema.clone()))], schema);
+        let params = WriteParams {
+            enable_stable_row_ids: true,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        let uri = table.path().to_str().unwrap();
+        Dataset::write(rows, uri, Some(params)).await.unwrap();
+        fs::read(first_manifest(table.path())).unwrap()
+    };
+    let read = async || {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let main = ReadTarget::branch("main");
+        let cell = node_blob_cell("Unused", "no such row", "file");
+        let blob = db.read_blob_at(main.clone(), cell).await.unwrap_err();
+        (db.fingerprint(main).await, blob.to_string())
+    };
+    let whole = read().await.0.unwrap();
+
+    let manifest = first_manifest(&unused);
+    let original = fs::read(&manifest).unwrap();
+    let stored = open_dataset_head(unused.to_str().unwrap(), None).await;
+    let columns = Schema::from(stored.schema());
+    let columns: Vec<Field> = columns
+        .fields()
+        .iter()
+        .map(|f| f.as_ref().clone())
+        .collect();
+    let without_id = |name: &str| {
+        let strip = |field: &Field| {
+            let mut metadata = field.metadata().clone();
+            if field.name() == name {
+                metadata.remove(PROPERTY_ID).unwrap();
+            }
+            field.clone().with_metadata(metadata)
+        };
+        columns.iter().map(strip).collect::<Vec<_>>()
+    };
+    let note = Field::new("note", DataType::Utf8, true);
+    let known_note = note
+        .clone()
+        .with_metadata([(PROPERTY_ID.to_string(), "999".to_string())].into());
+    for (case, bytes, accepted) in [
+        ("the same bytes", original, true),
+        (
+            "the same columns",
+            empty_version(columns.clone()).await,
+            true,
+        ),
+        (
+            "another type",
+            fs::read(first_manifest(&other)).unwrap(),
+            false,
+        ),
+        (
+            "one more column",
+            empty_version([columns.clone(), vec![note]].concat()).await,
+            false,
+        ),
+        (
+            "one more property",
+            empty_version([columns.clone(), vec![known_note]].concat()).await,
+            false,
+        ),
+        (
+            "no id of the Blob",
+            empty_version(without_id("file")).await,
+            false,
+        ),
+        (
+            "no id of a property",
+            empty_version(without_id("name")).await,
+            false,
+        ),
+    ] {
+        // A new file, so its ETag is another one.
+        fs::remove_file(&manifest).unwrap();
+        fs::write(&manifest, bytes).unwrap();
+        let (fingerprint, blob) = read().await;
+        if accepted {
+            assert_eq!(fingerprint.unwrap(), whole, "{case}");
+            assert!(blob.contains("no node 'Unused'"), "{case}: {blob}");
+        } else {
+            let error = fingerprint.expect_err(case).to_string();
+            assert!(error.contains("table pin differs"), "{case}: {error}");
+            assert!(blob.contains("different Lance manifest"), "{case}: {blob}");
+        }
+    }
+}
+
+/// An empty first version is compared with the schema of the commit that is read, which
+/// a later schema change does not alter.
+#[tokio::test]
+async fn an_empty_version_keeps_the_columns_of_its_commit_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (original, moved) = (at("original.omni"), at("moved.omni"));
+    let schema = "node Unused { name: String @key file: Blob? }";
+    let db = Omnigraph::init(&original, schema).await.unwrap();
+    let first = db.resolve_snapshot("main").await.unwrap();
+    // A type that is only renamed keeps its first version. A new property writes one.
+    let mut targets = vec![ReadTarget::snapshot(first)];
+    for schema in [
+        "node Renamed @rename_from(\"Unused\") { file: Blob? name: String @key }",
+        "node Renamed { file: Blob? name: String @key note: String? }",
+    ] {
+        db.apply_schema(schema).await.unwrap();
+        let commit = db.resolve_snapshot("main").await.unwrap();
+        targets.push(ReadTarget::snapshot(commit));
+    }
+    targets.push(ReadTarget::branch("main"));
+    drop(db);
+    moved_root::copy_root(&original, &moved).await;
+    let [original, moved] = [&original, &moved].map(|uri| Omnigraph::open(uri));
+    let (original, moved) = (original.await.unwrap(), moved.await.unwrap());
+    for target in targets {
+        let whole = original.fingerprint(target.clone()).await.unwrap();
+        let copy = moved.fingerprint(target.clone()).await.unwrap();
+        assert_eq!(copy, whole, "{target:?}");
+        let cell = node_blob_cell("Renamed", "no such row", "file");
+        let error = moved.read_blob_at(target.clone(), cell).await.unwrap_err();
+        let error = error.to_string();
+        assert!(error.contains("no node 'Renamed'"), "{target:?}: {error}");
+    }
+}
+
+/// The two checks of a finished copy. A version too many or too few that moves a branch
+/// shows in its head commit. A missing writer claim does not, and shows in the files.
+#[tokio::test]
+async fn a_wrong_copy_shows_in_a_head_or_in_the_files_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (live, backup) = (at("live.omni"), at("backup.omni"));
+    let heads = async |uri: &str| {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let details = detailed_branches(&db).await;
+        let head = |detail: BranchDetail| detail.head.unwrap().graph_commit_id;
+        ["main", "side"].map(|name| head(details[name].clone()))
+    };
+    let db = init_and_load_at(&live, TEST_SCHEMA).await;
+    db.branch_create("side").await.unwrap();
+    moved_root::copy_root(&live, &backup).await;
+    let then = heads(&live).await;
+    for branch in ["main", "side"] {
+        moved_root::insert_person_on(&db, branch, "Later").await;
+    }
+    drop(db);
+    let now = heads(&live).await;
+    let before = moved_root::root_objects(&backup).await;
+    let newer = |after: &BTreeMap<String, u64>| -> Vec<String> {
+        let manifest = |key: &&String| key.starts_with("__manifest/") && key.ends_with(".manifest");
+        let added = after.keys().filter(|key| !before.contains_key(*key));
+        added.filter(manifest).cloned().collect()
+    };
+
+    // The backup, copied over a destination that an earlier restore had used.
+    let leftover = at("leftover.omni");
+    moved_root::copy_root(&live, &leftover).await;
+    moved_root::copy_root(&backup, &leftover).await;
+    let got = heads(&leftover).await;
+    assert!(got[0] != then[0] && got[1] != then[1], "{got:?}");
+
+    // The live graph, copied without its newest manifests.
+    let short = at("short.omni");
+    moved_root::copy_root(&live, &short).await;
+    for key in newer(&moved_root::root_objects(&live).await) {
+        fs::remove_file(std::path::Path::new(&short).join(key)).unwrap();
+    }
+    let got = heads(&short).await;
+    assert!(got[0] != now[0] && got[1] != now[1], "{got:?}");
+
+    // The backup point, then a claim and nothing else.
+    let claimed = at("claimed.omni");
+    moved_root::copy_root(&backup, &claimed).await;
+    let db = Omnigraph::open(&claimed).await.unwrap();
+    db.claim_branch_writer("main").await.unwrap();
+    drop(db);
+    let claims = newer(&moved_root::root_objects(&claimed).await);
+    assert!(!claims.is_empty());
+    let unclaimed = at("unclaimed.omni");
+    moved_root::copy_root(&claimed, &unclaimed).await;
+    for key in &claims {
+        fs::remove_file(std::path::Path::new(&unclaimed).join(key)).unwrap();
+    }
+    assert_eq!(heads(&unclaimed).await, heads(&claimed).await);
+    let files = async |uri: &str| -> Vec<String> {
+        moved_root::root_objects(uri).await.into_keys().collect()
+    };
+    assert_ne!(files(&unclaimed).await, files(&claimed).await);
 }

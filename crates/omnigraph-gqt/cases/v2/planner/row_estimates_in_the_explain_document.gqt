@@ -1,0 +1,252 @@
+# issue: none
+# traversal: auto
+# red_on: a544031e: refused as an invalid case, `rows <n> <kind>` is no scan claim; the explain document held no `properties.estimate`. cbe496b0: a hash join's build scan and the nodes of a correlated block carried none.
+# notes: Twenty docs ranked 1 to 20; d20 cites d01, d01 cites d02, d02 cites d03. Every
+# notes: physical node carries the planner's row estimate with its kind. A scan with no
+# notes: bound is the manifest count, exact; under a range filter the number stays and the
+# notes: kind drops to at most, since the filter only removes rows. A key equality bounds
+# notes: the scan to one row, a two-member key list to two, at most. An expand multiplies
+# notes: by the edge type's fanout per hop, ceil(3 edges / 20 sources) = 1, an estimate; a
+# notes: traversal's destination keeps its input scaled by its own bound over the table, an
+# notes: estimate too. A key-set anti block's own scan and expand carry the records the
+# notes: block was costed with, one row at most and one estimated, never the outer scan's.
+# notes: A hash join's build scan carries the record of its own table read, the manifest
+# notes: count, exact: the join above it keeps the destination's fraction. A block the
+# notes: planner keeps correlated is estimated under the rows of its input: two outer rows
+# notes: reach two rows over the hop, and the eight listed docs keep 2 * 8 / 20 of them,
+# notes: rounded up to one. Those three numbers sum to the decision's `correlated_rows`.
+# notes: A block nested in a correlated one is estimated under its own input: four outer
+# notes: rows keep 4 * 8 / 20 of the listed docs, rounded up to two, and each of the two
+# notes: nested blocks starts from those two, the second one too, after the first is lowered.
+# notes: A build scan under a filter of its own carries that filter's estimate, never the
+# notes: table's count: one title in a hundred of twenty docs, rounded up to one.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    rank: I64
+    title: String
+}
+
+edge Cites: Doc -> Doc
+
+--- seed
+{"type":"Doc","data":{"slug":"d01","rank":1,"title":"t-01"}}
+{"type":"Doc","data":{"slug":"d02","rank":2,"title":"t-02"}}
+{"type":"Doc","data":{"slug":"d03","rank":3,"title":"t-03"}}
+{"type":"Doc","data":{"slug":"d04","rank":4,"title":"t-04"}}
+{"type":"Doc","data":{"slug":"d05","rank":5,"title":"t-05"}}
+{"type":"Doc","data":{"slug":"d06","rank":6,"title":"t-06"}}
+{"type":"Doc","data":{"slug":"d07","rank":7,"title":"t-07"}}
+{"type":"Doc","data":{"slug":"d08","rank":8,"title":"t-08"}}
+{"type":"Doc","data":{"slug":"d09","rank":9,"title":"t-09"}}
+{"type":"Doc","data":{"slug":"d10","rank":10,"title":"t-10"}}
+{"type":"Doc","data":{"slug":"d11","rank":11,"title":"t-11"}}
+{"type":"Doc","data":{"slug":"d12","rank":12,"title":"t-12"}}
+{"type":"Doc","data":{"slug":"d13","rank":13,"title":"t-13"}}
+{"type":"Doc","data":{"slug":"d14","rank":14,"title":"t-14"}}
+{"type":"Doc","data":{"slug":"d15","rank":15,"title":"t-15"}}
+{"type":"Doc","data":{"slug":"d16","rank":16,"title":"t-16"}}
+{"type":"Doc","data":{"slug":"d17","rank":17,"title":"t-17"}}
+{"type":"Doc","data":{"slug":"d18","rank":18,"title":"t-18"}}
+{"type":"Doc","data":{"slug":"d19","rank":19,"title":"t-19"}}
+{"type":"Doc","data":{"slug":"d20","rank":20,"title":"t-20"}}
+{"edge":"Cites","from":"d20","to":"d01"}
+{"edge":"Cites","from":"d01","to":"d02"}
+{"edge":"Cites","from":"d02","to":"d03"}
+
+--- query
+query every_citation() {
+    match {
+        $a: Doc
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+{"a.slug":"d01","b.slug":"d02"}
+{"a.slug":"d02","b.slug":"d03"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+scan Doc as $a: rows 20 exact
+expand $a Cites $b: rows 20 estimate
+hash join $b
+scan Doc as $b: rows 20 exact
+
+--- query
+query cited_by_the_top_ranked() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+scan Doc as $a: rows 20 at_most
+expand $a Cites $b: rows 20 estimate
+
+--- query
+query cited_by_one_doc() {
+    match {
+        $a: Doc { slug: "d20" }
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+scan Doc as $a: rows 1 at_most
+expand $a Cites $b: rows 1 estimate
+scan Doc as $b: access id_lookup
+scan Doc as $b: rows 1 estimate
+
+--- query
+query cited_by_two_docs() {
+    match {
+        $a: Doc
+        $a.slug in ["d20", "d19"]
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+scan Doc as $a: rows 2 at_most
+expand $a Cites $b: rows 2 estimate
+
+--- query
+query not_cited_by_the_first() {
+    match {
+        $a: Doc
+        $a.rank < 3
+        not { $c: Doc { slug: "d01" } $c cites $a }
+    }
+    return { $a.slug }
+}
+
+--- expect unordered
+{"a.slug":"d01"}
+
+--- expect shape
+a.slug: String
+
+--- expect plan
+scan Doc as $a: rows 20 at_most
+scan Doc as $c: rows 1 at_most
+expand $c Cites $a: rows 1 estimate
+
+--- query
+query not_cited_by_a_listed_doc() {
+    match {
+        $a: Doc
+        $a.slug in ["d02", "d03"]
+        not {
+            $c: Doc
+            $c.slug in ["d01", "d04", "d05", "d06", "d07", "d08", "d09", "d10"]
+            $c cites $a
+        }
+    }
+    return { $a.slug }
+}
+
+--- expect unordered
+{"a.slug":"d03"}
+
+--- expect shape
+a.slug: String
+
+--- expect plan
+decision anti_join_strategy $a: correlated
+anti join $a: correlated
+scan Doc as $a: rows 2 at_most
+expand $a Cites $c: rows 2 estimate
+scan Doc as $c: rows 1 estimate
+
+--- query
+query not_cited_by_a_listed_doc_the_last_two_docs_do_not_cite() {
+    match {
+        $a: Doc
+        $a.slug in ["d01", "d02", "d03", "d04"]
+        not {
+            $c: Doc
+            $c.slug in ["d01", "d02", "d05", "d06", "d07", "d08", "d09", "d20"]
+            $c cites $a
+            not { $e: Doc { slug: "d20" } $e cites $c }
+            not { $f: Doc { slug: "d19" } $f cites $c }
+        }
+    }
+    return { $a.slug }
+}
+
+--- expect unordered
+{"a.slug":"d02"}
+{"a.slug":"d04"}
+
+--- expect shape
+a.slug: String
+
+--- expect plan
+anti join $a: correlated
+anti join $c: correlated
+expand $a Cites $c: rows 4 estimate
+scan Doc as $c: rows 2 estimate
+expand $c Cites $e: rows 2 estimate
+scan Doc as $e: rows 1 estimate
+expand $c Cites $f: rows 2 estimate
+scan Doc as $f: rows 1 estimate
+
+--- query
+query cites_the_doc_of_one_title() {
+    match {
+        $a: Doc
+        $a cites $b
+        $b.title = "t-02"
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d01","b.slug":"d02"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+hash join $b
+scan Doc as $b: rows 1 estimate

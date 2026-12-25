@@ -64,10 +64,9 @@ omnigraph export --target production --graph knowledge \
 
 For `load --from <base> --branch <review>`, inspect the review branch rather
 than assuming branch creation means the load landed. Strict inserts of unkeyed
-nodes and edges can duplicate on a blind retry. Mutation `insert` and
-`load --mode merge` upsert keyed nodes and keyed edges (`@key(@src, @dst, …)`)
-by their derived logical IDs;
-`load --mode append` remains strict and reports an ID collision. Verification
+nodes and edges can duplicate on a blind retry. A repeated keyed `insert` or `load --mode append` refuses an existing id.
+Use `upsert` for partial edits and `replace` for complete rows.
+Verification
 is still safer when the requested value matters.
 
 ## Conditional mutations
@@ -82,17 +81,20 @@ omnigraph mutate update_person --target production --graph knowledge \
 ```
 
 An intervening branch commit makes the condition fail. HTTP returns `412` with
-`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+`precondition_failure: {expected, actual?, branch}`. The CLI exits `4` if the command
 had no earlier effects. A direct command whose `--claim` advanced the writer
-epoch before the mismatch exits `2`. Re-read the data before choosing a new
-condition. Fetching a head id after the read does not close the race.
+epoch before the mismatch exits `2`, and so does a mutation that created its
+branch with `--from` before the mismatch. Re-read the `branch` the failure
+names before choosing a new condition. Fetching a head id after the read does
+not close the race. With `--from`, a missing branch is created by the write;
+see [a branch created by its first write](changes.md#a-branch-created-by-its-first-write).
 
-Over HTTP, beside the `Omnigraph-Http-Api: 0.14` header every graph request
+Over HTTP, beside the `Omnigraph-Http-Api: 1` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
 `POST /graphs/{graph_id}/mutate/if-graph-commit` or
-`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that
-header; an older server answers `404`, so never fall back to the unconditional
-route.
+`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. For a stored mutation,
+include `"expect_mutation": true` in the JSON body. The plain routes reject the
+header. Never fall back to the unconditional route after a refusal.
 
 ## Typed failures and recovery
 
@@ -102,7 +104,7 @@ route.
 - A managed NDJSON `load` automatically retries a native HTTP `408`
   `request_timeout` up to twice when the server confirms `effects: none`,
   `action: retry`. If uploads routinely exceed the server's 30-second default
-  body deadline, use smaller append or merge batches. After a lost response,
+  body deadline, use smaller incremental batches. After a lost response,
   inspect the target branch before resubmitting a batch.
 - Structured `read_set_conflict` means the branch was recreated or its schema
   changed while the write prepared, or another process kept overtaking it. A
@@ -138,7 +140,9 @@ route.
   retry. A process another one replaced can answer reads from before the
   claim until a write of its own is refused.
 - `branch_exists` (HTTP `409`): `branch create` named a branch that exists, a
-  not-ready one included. Pick another name, or `branch delete` the holder.
+  not-ready one included, or a name that is a `/`-path ancestor or descendant
+  of a live or not yet retired branch (`review` blocks `review/x`, and
+  `review/x` blocks `review`). Pick another name, or `branch delete` the holder.
 - `branch_deleted` (HTTP `409`): the branch was deleted under the operation,
   or its retirement is pending after an interrupted delete. Nothing was
   written; `branch list --detailed` shows `deleted (retirement pending)`, and
@@ -147,7 +151,7 @@ route.
   writes refuse until `branch delete` removes it; a new `branch create` then
   starts the name again.
 - `recovery_required` (HTTP `503` with `recovery_required.operation_id`):
-  when it identifies an already published schema apply or system-column upgrade,
+  when it identifies an already published schema apply,
   the table pins and accepted schema contract are durable together; only the
   process view may still need refresh. Reopen the graph read-write or restart
   its server rather than replaying the change. Follow the error message's

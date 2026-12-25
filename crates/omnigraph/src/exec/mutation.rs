@@ -1,4 +1,5 @@
 use super::*;
+use omnigraph_compiler::query::ast::InsertMode;
 
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::engine::{
@@ -174,6 +175,9 @@ fn typed_list_literal_to_array(
     item_type: &DataType,
     num_rows: usize,
 ) -> Result<ArrayRef> {
+    // A numeric parameter may have a different element type from its
+    // destination. Only an actual null may become a null element.
+    let wrong_item = || OmniError::manifest(format!("list element does not match {item_type:?}"));
     match item_type {
         DataType::Utf8 => {
             let mut builder = ListBuilder::new(StringBuilder::new());
@@ -181,7 +185,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::String(value) => builder.values().append_value(value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -194,7 +199,8 @@ fn typed_list_literal_to_array(
                 for item in items {
                     match item {
                         Literal::Bool(value) => builder.values().append_value(*value),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -215,7 +221,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -236,7 +243,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -257,7 +265,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -278,7 +287,8 @@ fn typed_list_literal_to_array(
                             })?;
                             builder.values().append_value(value);
                         }
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -296,7 +306,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f32(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -312,7 +323,8 @@ fn typed_list_literal_to_array(
                         Literal::Float(value) => builder
                             .values()
                             .append_value(checked_f64(*value, "list value")?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -327,7 +339,8 @@ fn typed_list_literal_to_array(
                         Literal::Date(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date32_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -342,7 +355,8 @@ fn typed_list_literal_to_array(
                         Literal::DateTime(value) => builder
                             .values()
                             .append_value(crate::loader::parse_date64_literal(value)?),
-                        _ => builder.values().append_null(),
+                        Literal::Null => builder.values().append_null(),
+                        _ => return Err(wrong_item()),
                     }
                 }
                 builder.append(true);
@@ -363,7 +377,6 @@ fn build_blob_array_from_value(value: &str, write_budget: WriteBudget) -> Result
     builder.finish().map_err(OmniError::lance_internal)
 }
 
-/// Build a null blob array with `num_rows` elements.
 pub(super) fn build_null_blob_array(num_rows: usize) -> Result<ArrayRef> {
     let mut builder = BlobArrayBuilder::new(num_rows);
     for _ in 0..num_rows {
@@ -409,6 +422,21 @@ fn build_insert_batch(
     write_budget: WriteBudget,
 ) -> Result<RecordBatch> {
     preflight_blob_assignments(assignments, blob_properties, 1, write_budget)?;
+    // A null FixedSizeList still allocates its full child array. Bound all
+    // placeholders together before building any, including required vectors
+    // temporarily made nullable for a sparse upsert.
+    let mut vector_bytes = 0_u64;
+    for field in schema.fields() {
+        if field.is_nullable()
+            && let Some(width) = crate::table_store::fixed_width_row_bytes(field.data_type())
+            && matches!(assignments.get(field.name()), None | Some(Literal::Null))
+        {
+            vector_bytes = vector_bytes.checked_add(width).ok_or_else(|| {
+                OmniError::manifest_internal("vector placeholder byte count overflow")
+            })?;
+        }
+    }
+    write_budget.check("vector placeholder bytes", vector_bytes)?;
     let mut columns: Vec<ArrayRef> = Vec::with_capacity(schema.fields().len());
 
     for field in schema.fields() {
@@ -759,64 +787,14 @@ fn unattached_base_id(
     }
 }
 
-/// Open a sub-table dataset for read or staged write within the current
-/// mutation query, capturing pre-write metadata in `staging` on first touch.
-/// The captured table version is the physical staging baseline. The publisher's
-/// logical CAS fence is the enclosing `WriteTxn` authority: native branch
-/// identity, exact optional graph head, and accepted schema identity.
-///
-/// On first touch, resolves the table from the transaction's pinned base.
-/// Strict read-modify-write operations open that exact version and retain the
-/// early HEAD-vs-pin drift guard; Insert/Merge may skip the physical open and
-/// carry only a reclaimable stage plan. Neither path substitutes for the final
-/// branch-wide token check under the effect gates.
-///
-/// On subsequent touches *within the same query*, Lance HEAD has not moved
-/// since first touch — inserts, updates AND deletes all stage their work and
-/// defer every HEAD advance to the end-of-query commit, so no op inline-commits
-/// between touches. A fresh `open_for_mutation_on_branch` therefore still
-/// matches the manifest pinned version; we go through it again and `ensure_path`
-/// is a no-op (idempotent on the captured `expected_version`). This holds for a
-/// delete cascade or multiple delete statements hitting the same table: each
-/// touch records another predicate (`record_delete`), and `stage_all` combines
-/// them into one staged delete — there is no post-inline-commit reopen to
-/// special-case anymore.
 pub(super) async fn open_table_for_mutation(
     db: &Omnigraph,
     staging: &mut MutationStaging,
-    branch: Option<&str>,
     table_key: &str,
-    op_kind: crate::db::MutationOpKind,
-    txn: Option<&crate::db::WriteTxn>,
-) -> Result<(Option<SnapshotHandle>, String, Option<String>)> {
+    txn: &crate::db::WriteTxn,
+) -> Result<SnapshotHandle> {
     record_mutation_table_open();
-    // `open_for_mutation_on_branch` returns the expected version even when it
-    // skips the open (collapse #1, the non-strict insert/merge path): the version
-    // is the pinned base's, identical to the opened handle's `.version()`. Use it
-    // directly for `ensure_path` so the no-open path retains its exact physical
-    // staging baseline; the branch-wide WriteTxn is the publisher CAS fence.
-    let opened = db
-        .open_for_mutation_on_branch(branch, table_key, op_kind, txn)
-        .await?;
-    // Pin the open-skip contract (collapse #1): a missing handle is legal ONLY on
-    // the non-strict `txn` path. A future change that returns `None` elsewhere
-    // (e.g. a new strict arm) trips this in debug builds rather than silently
-    // handing a `None` to a `require_handle` consumer.
-    debug_assert!(
-        opened.handle.is_some() || (txn.is_some() && !op_kind.strict_pre_stage_version_check()),
-        "open_for_mutation_on_branch returned no handle outside the non-strict txn open-skip path",
-    );
-    staging.ensure_path(
-        table_key,
-        opened.identity,
-        opened.full_path.clone(),
-        opened.table_branch.clone(),
-        opened.pinned_native_ref.clone(),
-        opened.entry.clone(),
-        opened.expected_version,
-        op_kind,
-    )?;
-    Ok((opened.handle, opened.full_path, opened.table_branch))
+    staging.open_table(db, txn, table_key).await
 }
 
 /// The rows earlier delete statements of this query already scheduled on
@@ -880,11 +858,9 @@ fn enforce_no_mixed_destructive_constructive(
     }
     if has_constructive && has_delete {
         return Err(OmniError::manifest(format!(
-            "mutation '{}' on the same query mixes inserts/updates and deletes; \
-             split into separate mutations: (1) inserts and updates, then (2) deletes. \
-             A query is deliberately constructive or destructive, not both, so its \
-             read-your-writes stays unambiguous; run the two on a branch and merge \
-             if you need them in one atomic commit.",
+            "mutation '{}' mixes deletes with inserts, upserts, replacements or updates. \
+             Each query must be constructive or destructive. Please split into separate mutations \
+             and run deletes last. To publish them together, run both on a branch and merge it.",
             ir.name
         )));
     }
@@ -921,6 +897,38 @@ decide_seam! {
     /// before it acquires the branch gate and revalidates the caller's graph
     /// head. This pins the linearization point for successful no-op CAS calls.
     pub static MUTATION_POST_NO_EFFECT_PRE_GATE = ("mutation.post_no_effect_pre_gate", Mutation, [Fail]);
+}
+
+decide_seam! {
+    /// The branch a mutation created for itself is durable, before the
+    /// mutation's first attempt on it. The write "never happened" yet its
+    /// target branch exists.
+    pub static MUTATION_POST_BRANCH_CREATE_PRE_STAGE = ("mutation.post_branch_create_pre_stage", Mutation, [Fail]);
+}
+
+/// The refusal of a base that is the branch it would create.
+fn own_base(target: &str) -> OmniError {
+    OmniError::manifest(format!(
+        "branch '{target}' cannot be its own base; name the branch it starts from, or remove \
+         the base"
+    ))
+}
+
+fn read_at_a_mutation_entry_point() -> OmniError {
+    OmniError::manifest("mutation execution called on a read query; use query instead")
+}
+
+/// Whether a create of `target` was refused because `target` itself is live,
+/// so the branch the write needs exists.
+fn lost_the_name_to_another_creator(error: &OmniError, target: &str) -> bool {
+    error.branch_holding_name() == Some(target)
+}
+
+/// Whether `error` says the write stopped before any effect because `target`
+/// does not exist.
+fn missing_before_effect(error: &OmniError, target: &str) -> bool {
+    error.missing_branch() == Some(target)
+        && error.completion_evidence() == Some(crate::error::CompletionEvidence::BeforeEffect)
 }
 
 impl Session {
@@ -1102,6 +1110,120 @@ impl Session {
         .await
     }
 
+    /// [`Self::mutate_as_with_optional_branch_receipt`] for a request that
+    /// names `base`, the branch its target starts from. A target that does
+    /// not exist is created from `base`, and the mutation then runs on it; a
+    /// target that exists is written as it is and `base` is not read. Beside
+    /// the target `main`, `base` is ignored. Its name is checked in every case.
+    ///
+    /// With `expected_head`, a missing target is created only while the head
+    /// of `base` is that commit, and the write then applies under the same
+    /// precondition on the new branch.
+    ///
+    /// The create and the write are two steps. The create runs at most once,
+    /// between two attempts, and a failure after it leaves the branch and
+    /// reports the earlier publication.
+    ///
+    /// # Errors
+    ///
+    /// Refused before any effect: a read declaration, a declaration that does
+    /// not publish to its branch, a `base` equal to a target other than `main`,
+    /// and a caller without `branch_create` from `base` to that target, whether
+    /// or not it exists. A missing target adds every refusal of
+    /// [`Omnigraph::branch_create_from_as`], and with `expected_head`
+    /// [`OmniError::PreconditionFailed`] naming `base`.
+    pub async fn mutate_as_with_base_receipt(
+        &self,
+        branch: Option<&str>,
+        base: &str,
+        query_source: &str,
+        query_name: &str,
+        params: &ParamMap,
+        actor_id: Option<&str>,
+        expected_head: Option<&str>,
+    ) -> Result<crate::MutationReceipt> {
+        let decl = omnigraph_compiler::find_named_query(query_source, query_name)
+            .map_err(query_lookup_error)?;
+        let (route, branch) = self
+            .resolve_write_route(&decl.write_mode, branch, params, actor_id)
+            .await?;
+        if !matches!(route, WriteRoute::Publish) {
+            return Err(OmniError::manifest(
+                "a base branch applies only to a mutation that publishes to its branch; \
+                 remove the base, or the `as commit` or `as unattached branch` clause",
+            ));
+        }
+        if decl.mutations.is_empty() {
+            return Err(read_at_a_mutation_entry_point());
+        }
+        let base = Omnigraph::normalize_branch_name(base)?.unwrap_or_else(|| "main".to_string());
+        let target = Omnigraph::normalize_branch_name(&branch)?;
+        let settings = self.effective(query_source)?;
+        let attempts = || {
+            self.mutate_with_current_actor(
+                &branch,
+                query_source,
+                query_name,
+                params,
+                actor_id,
+                expected_head,
+                settings.stage_write_concurrency(),
+                HistoryReleaseBytes(settings.history_release_bytes()),
+                WriteBudget::from_settings(&settings),
+                &route,
+            )
+        };
+        let Some(target) = target else {
+            let mut receipt = attempts().await?;
+            receipt.base_branch = Some(base);
+            return Ok(receipt);
+        };
+        if base == target {
+            return Err(own_base(&target));
+        }
+        self.enforce_branch_create_from(&base, &target, actor_id)?;
+        let mut branch_created = false;
+        let outcome = match attempts().await {
+            Err(error) if missing_before_effect(&error, &target) => {
+                let created = match expected_head {
+                    Some(expected) => {
+                        self.branch_create_from_expected_head_as(&base, expected, &target, actor_id)
+                            .await
+                    }
+                    None => {
+                        self.branch_create_from_as(
+                            crate::db::ReadTarget::branch(&base),
+                            &target,
+                            actor_id,
+                        )
+                        .await
+                    }
+                };
+                match created {
+                    Ok(_) => {
+                        branch_created = true;
+                        fail(&MUTATION_POST_BRANCH_CREATE_PRE_STAGE)
+                            .map_err(OmniError::after_earlier_publication)?;
+                    }
+                    Err(error) if lost_the_name_to_another_creator(&error, &target) => {}
+                    Err(error) => return Err(error),
+                }
+                attempts().await.map_err(|error| {
+                    if branch_created {
+                        error.after_earlier_publication()
+                    } else {
+                        error
+                    }
+                })
+            }
+            outcome => outcome,
+        };
+        let mut receipt = outcome?;
+        receipt.base_branch = Some(base);
+        receipt.branch_created = branch_created;
+        Ok(receipt)
+    }
+
     /// The route of a declaration's write and the branch it addresses, after
     /// the engine-layer `change` gate on that branch; a child unattached
     /// write addresses its base's recorded target, a denial masked as not found.
@@ -1175,6 +1297,45 @@ impl Session {
 }
 
 impl Omnigraph {
+    /// Authorize a direct mutation that names `base` before its explicit
+    /// writer claim can displace another writer, under the rules of
+    /// [`Session::mutate_as_with_base_receipt`], and name the branch to
+    /// claim: `main`, where a new branch's row is published, when the
+    /// mutation will create `branch`, and `branch` otherwise. A missing
+    /// `branch` with a `base` that does not exist is refused here, before the
+    /// claim. A refusal the create itself makes (a name it cannot take, a
+    /// named head its base does not hold) follows the claim, as a load's does.
+    pub async fn mutation_claim_branch<'a>(
+        &self,
+        branch: &'a str,
+        base: &str,
+        actor: Option<&str>,
+    ) -> Result<&'a str> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::Change,
+            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
+            actor,
+        )?;
+        if branch == "main" {
+            return Ok(branch);
+        }
+        if base == branch {
+            return Err(own_base(branch));
+        }
+        self.enforce_branch_create_from(base, branch, actor)?;
+        let branches = self.branch_list().await.map_err(OmniError::before_effect)?;
+        if branches.iter().any(|name| name == branch) {
+            return Ok(branch);
+        }
+        if !branches.iter().any(|name| name == base) {
+            return Err(OmniError::BranchNotFound {
+                branch: base.to_string(),
+            }
+            .before_effect());
+        }
+        Ok("main")
+    }
+
     /// End-of-query validation of a mutation: every staged table planned as an
     /// upsert and every deleted-from table as a removal, judged against the
     /// pinned base and, for `@card` (#298), the live branch; documents for the receipt.
@@ -1188,6 +1349,29 @@ impl Omnigraph {
         use omnigraph_compiler::ir::{DeltaClass, WriteKind};
         use omnigraph_planner::CommittedSide;
 
+        // A mixed table stages a single whole-row upsert. Its strict inserts
+        // must still be absent from the base, even if a later update replaced
+        // every one of their pending rows. Pure inserts already get this
+        // batched probe in the storage adapter.
+        for (table, keys) in &staging.strict_keys {
+            if staging.pending[table].mode == PendingMode::Upsert {
+                let path = &staging.paths[table];
+                let pinned = self
+                    .open_pinned_for_write(&path.full_path, &path.entry)
+                    .await?;
+                if let Some(id) = self
+                    .storage()
+                    .first_existing_id(
+                        &pinned,
+                        &keys.iter().cloned().collect::<Vec<_>>(),
+                        txn.catalog.system_columns,
+                    )
+                    .await?
+                {
+                    return Err(OmniError::key_conflict(table, id));
+                }
+            }
+        }
         let mut tables: Vec<WriteTable> = staging
             .pending
             .iter()
@@ -1378,7 +1562,7 @@ impl Omnigraph {
         // `pending`; deletes push predicates into `delete_predicates`. At the
         // boundary, `stage_all` prepares one exact transaction per touched table
         // and `commit_all` commits each as a detached version of its pinned
-        // base (RFC 0067). The publisher then makes the complete result
+        // base (ADR 0067). The publisher then makes the complete result
         // graph-visible in one manifest CAS. Branch is threaded explicitly — no
         // coordinator swap.
         let mut staging = MutationStaging::new(write_budget);
@@ -1386,15 +1570,21 @@ impl Omnigraph {
         // Lower + validate up front so the touched-dataset set is known before
         // execution. A lowering/validation error returns exactly as it did
         // when this happened inside execute_named_mutation.
-        // An update or delete selects existing rows; an insert-only mutation
-        // only adds them (`WriteAttempt::admit`). A query that no longer
+        // Sparse upserts, updates and deletes depend on the captured rows.
+        // Only pure creates and replacements can cross an identity change. A query that no longer
         // lowers is judged as one that selects rows, so a schema changed under
         // a later attempt is reported as that change.
         let lowered = self.lower_named_mutation(&txn.catalog, query_source, query_name);
         let selects_rows = lowered.as_ref().map_or(true, |ir| {
-            !ir.ops
-                .iter()
-                .all(|op| matches!(op, MutationOpIR::Insert { .. }))
+            !ir.ops.iter().all(|op| {
+                matches!(
+                    op,
+                    MutationOpIR::Insert {
+                        mode: InsertMode::Insert | InsertMode::Replace,
+                        ..
+                    }
+                )
+            })
         });
         attempt.admit(&txn, selects_rows)?;
         let ir = lowered?;
@@ -1407,13 +1597,7 @@ impl Omnigraph {
         validate_params(&resolved_params, &ir.params)?;
 
         let exec_result = self
-            .execute_named_mutation(
-                &ir,
-                &resolved_params,
-                requested.as_deref(),
-                &mut staging,
-                &txn,
-            )
+            .execute_named_mutation(&ir, &resolved_params, &mut staging, &txn)
             .await;
 
         match exec_result {
@@ -1449,6 +1633,8 @@ impl Omnigraph {
                     commit: None,
                     branch: addressed,
                     plans: Vec::new(),
+                    base_branch: None,
+                    branch_created: false,
                 })
             }
             Ok(total) => {
@@ -1473,6 +1659,8 @@ impl Omnigraph {
                     commit: Some(commit),
                     branch: addressed,
                     plans,
+                    base_branch: None,
+                    branch_created: false,
                 })
             }
         }
@@ -1499,7 +1687,7 @@ impl Omnigraph {
         // failure here is definite (`Unpublished`), whatever its cause, and a
         // server must not treat it as an outcome it cannot establish.
         let (staged, early) = futures::join!(
-            staging.stage_all_with_concurrency(self, requested, stage_write_concurrency),
+            staging.stage_all_with_concurrency(self, stage_write_concurrency),
             self.early_revalidation(txn),
         );
         let staged = staged.map_err(OmniError::unpublished)?;
@@ -1555,7 +1743,7 @@ impl Omnigraph {
         // reclaimable garbage. See
         // `tests/failpoints.rs::finalize_publisher_residual_does_not_drift_untouched_tables`.
         fail(&MUTATION_POST_FINALIZE_PRE_PUBLISHER).map_err(OmniError::unpublished)?;
-        // RFC 0067: every effect is a detached commit of its pinned base, so a
+        // ADR 0067: every effect is a detached commit of its pinned base, so a
         // publish failure leaves the graph unchanged; the error is returned as
         // is (a moved head is `ReadSetChanged`). The publisher alone decides
         // between a definite loss and an outcome it could not read back.
@@ -1591,11 +1779,7 @@ impl Omnigraph {
         let checked = typecheck_query_decl(catalog, &query_decl)?;
         let mutation_ctx = match checked {
             CheckedQuery::Mutation(ctx) => ctx,
-            CheckedQuery::Read(_) => {
-                return Err(OmniError::manifest(
-                    "mutation execution called on a read query; use query instead".to_string(),
-                ));
-            }
+            CheckedQuery::Read(_) => return Err(read_at_a_mutation_entry_point()),
         };
 
         let ir = lower_mutation_query(catalog, &mutation_ctx)?;
@@ -1608,13 +1792,12 @@ impl Omnigraph {
         &self,
         ir: &omnigraph_compiler::ir::MutationIR,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
         let mut total = MutationResult::default();
         // The node tables exactly one statement of this mutation writes. Only
-        // there may an `update` stage a column patch: its pending batch omits
+        // there may an `update` or `upsert` stage a column patch. Its batch omits
         // the unassigned Blob and vector columns, so no other write to the
         // table can join it in the one keyed write the table stages.
         let mut writes_per_node_type: HashMap<&str, usize> = HashMap::new();
@@ -1638,11 +1821,23 @@ impl Omnigraph {
         for op in &ir.ops {
             let result = match op {
                 MutationOpIR::Insert {
+                    mode,
                     target,
                     assignments,
                 } => {
-                    self.execute_insert(target, assignments, params, branch, staging, txn)
-                        .await?
+                    let sole_node_write = matches!(target,
+                        MutationTarget::Node { type_name }
+                            if writes_per_node_type.get(type_name.as_str()) == Some(&1));
+                    Box::pin(self.execute_insert(
+                        *mode,
+                        target,
+                        assignments,
+                        params,
+                        staging,
+                        txn,
+                        sole_node_write,
+                    ))
+                    .await?
                 }
                 MutationOpIR::Update {
                     target,
@@ -1663,7 +1858,6 @@ impl Omnigraph {
                         assignments,
                         predicate,
                         params,
-                        branch,
                         staging,
                         txn,
                         sole_write,
@@ -1672,7 +1866,7 @@ impl Omnigraph {
                     .await?
                 }
                 MutationOpIR::Delete { target, predicate } => {
-                    self.execute_delete(target, predicate, params, branch, staging, txn)
+                    self.execute_delete(target, predicate, params, staging, txn)
                         .await?
                 }
             };
@@ -1684,15 +1878,17 @@ impl Omnigraph {
 
     async fn execute_insert(
         &self,
+        mode: InsertMode,
         target: &MutationTarget,
         assignments: &[IRAssignment],
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
+        sole_node_write: bool,
     ) -> Result<MutationResult> {
         let catalog = &txn.catalog;
-        match target {
+        let verb = mode.as_str();
+        let (table_key, schema, resolved, blob_props, id, keyed, result) = match target {
             MutationTarget::Node { type_name } => {
                 let node_type = catalog.node_types.get(type_name).ok_or_else(|| {
                     OmniError::manifest_internal(format!(
@@ -1707,7 +1903,7 @@ impl Omnigraph {
                     for key_prop in key_properties {
                         let key_literal = resolved.get(key_prop).ok_or_else(|| {
                             OmniError::manifest(format!(
-                                "insert missing @key property '{}'",
+                                "{verb} missing @key property '{}'",
                                 key_prop
                             ))
                         })?;
@@ -1728,53 +1924,24 @@ impl Omnigraph {
                             [key] => format!("@key property '{key}'"),
                             _ => format!("@key properties ({})", key_properties.join(", ")),
                         };
-                        OmniError::manifest(format!("insert {key_description} cannot contain null"))
+                        OmniError::manifest(format!("{verb} {key_description} cannot contain null"))
                     })?
                 } else {
                     crate::dst_ids::new_ulid().to_string()
                 };
 
-                let batch = build_insert_batch(
-                    &schema,
-                    &id,
-                    &resolved,
-                    &blob_props,
-                    catalog.system_columns,
-                    staging.write_budget(),
-                )?;
-                let has_key = node_type.key.is_some();
-                let table_key = format!("node:{}", type_name);
-                let insert_kind = if has_key {
-                    crate::db::MutationOpKind::Merge
-                } else {
-                    crate::db::MutationOpKind::Insert
-                };
-                let (_ds, _full_path, _table_branch) = open_table_for_mutation(
-                    self,
-                    staging,
-                    branch,
-                    &table_key,
-                    insert_kind,
-                    Some(txn),
-                )
-                .await?;
-                let mode = if has_key {
-                    PendingMode::Upsert
-                } else {
-                    PendingMode::StrictInsert
-                };
-                staging.upsert_statement_batch(
-                    &table_key,
+                (
+                    format!("node:{type_name}"),
                     schema,
-                    mode,
-                    batch,
-                    catalog.system_columns,
-                )?;
-
-                Ok(MutationResult {
-                    affected_nodes: 1,
-                    affected_edges: 0,
-                })
+                    resolved,
+                    blob_props,
+                    id,
+                    node_type.key.is_some(),
+                    MutationResult {
+                        affected_nodes: 1,
+                        affected_edges: 0,
+                    },
+                )
             }
             MutationTarget::Edge { type_name } => {
                 let edge_type = catalog.edge_types.get(type_name).ok_or_else(|| {
@@ -1802,7 +1969,7 @@ impl Omnigraph {
                                 ))
                             } else {
                                 OmniError::manifest(format!(
-                                    "insert missing @key property '{}'",
+                                    "{verb} missing @key property '{}'",
                                     assignment
                                 ))
                             }
@@ -1821,7 +1988,7 @@ impl Omnigraph {
                     }
                     crate::loader::canonical_key_id(&typed_keys, 0)?.ok_or_else(|| {
                         OmniError::manifest(format!(
-                            "insert @key properties ({}) cannot contain null",
+                            "{verb} @key properties ({}) cannot contain null",
                             key_columns.join(", ")
                         ))
                     })?
@@ -1829,51 +1996,190 @@ impl Omnigraph {
                     crate::dst_ids::new_ulid().to_string()
                 };
 
-                let batch = build_insert_batch(
-                    &schema,
-                    &id,
-                    &resolved,
-                    &blob_props,
-                    catalog.system_columns,
-                    staging.write_budget(),
-                )?;
-                let has_key = edge_type.key.is_some();
-                let table_key = format!("edge:{}", type_name);
-                let insert_kind = if has_key {
-                    crate::db::MutationOpKind::Merge
-                } else {
-                    crate::db::MutationOpKind::Insert
-                };
-                let (_handle, _full_path, _table_branch) = open_table_for_mutation(
-                    self,
-                    staging,
-                    branch,
-                    &table_key,
-                    insert_kind,
-                    Some(txn),
-                )
-                .await?;
-                let mode = if has_key {
-                    PendingMode::Upsert
-                } else {
-                    PendingMode::StrictInsert
-                };
-                staging.upsert_statement_batch(
-                    &table_key,
+                (
+                    format!("edge:{type_name}"),
                     schema,
-                    mode,
-                    batch,
-                    catalog.system_columns,
-                )?;
-
-                self.invalidate_graph_index_for([table_key.as_str()]).await;
-
-                Ok(MutationResult {
-                    affected_nodes: 0,
-                    affected_edges: 1,
-                })
+                    resolved,
+                    blob_props,
+                    id,
+                    edge_type.key.is_some(),
+                    MutationResult {
+                        affected_nodes: 0,
+                        affected_edges: 1,
+                    },
+                )
+            }
+        };
+        let system = catalog.system_columns;
+        let pending = match mode {
+            InsertMode::Insert => PendingMode::StrictInsert,
+            InsertMode::Upsert | InsertMode::Replace => PendingMode::Upsert,
+        };
+        record_mutation_table_open();
+        staging.register_table(self, txn, &table_key)?;
+        if keyed && mode == InsertMode::Insert {
+            // For pure inserts the set is the entire pending key space.
+            // Only a mixed table can also contain a non-strict pending row.
+            if !staging
+                .strict_keys
+                .entry(table_key.clone())
+                .or_default()
+                .insert(id.clone())
+                || (staging
+                    .pending
+                    .get(&table_key)
+                    .is_some_and(|p| p.mode == PendingMode::Upsert)
+                    && super::upsert::pending_row(
+                        staging.pending_batches(&table_key),
+                        system.id,
+                        &id,
+                    )?
+                    .is_some())
+            {
+                return Err(OmniError::key_conflict(&table_key, id));
             }
         }
+
+        // A single statement against a matched node can use exactly the
+        // column patch a targeted update uses. In particular a narrow write
+        // need never fetch a carried Blob or rewrite a stored reference.
+        if mode == InsertMode::Upsert
+            && sole_node_write
+            && let MutationTarget::Node { type_name } = target
+            && let Some(plan) = column_patch_plan(
+                &catalog.node_types[type_name],
+                &schema,
+                &resolved,
+                system.id,
+                false,
+            )?
+        {
+            let path = &staging.paths[&table_key];
+            let pinned = self
+                .open_pinned_for_write(&path.full_path, &path.entry)
+                .await?;
+            let budget = PendingScanBudget::new(
+                &table_key,
+                staging.pending_resource_usage(&table_key)?,
+                staging.write_budget(),
+            );
+            let matches = self
+                .storage()
+                .scan_update_matches(
+                    &pinned,
+                    &plan.request,
+                    id_in_list_expr(std::slice::from_ref(&id), system.id),
+                    budget,
+                )
+                .await?;
+            if matches.batches.iter().any(|b| b.num_rows() != 0) {
+                let patch = matches.mode == crate::table_store::UpdateWriteMode::ColumnPatch;
+                let carried = if patch { &plan.carried } else { &schema };
+                let matched = concat_match_batches_to_schema(
+                    carried,
+                    rebind_by_name(carried, matches.batches)?,
+                )?;
+                let updated = apply_assignments(
+                    carried,
+                    &matched,
+                    &resolved,
+                    &blob_props,
+                    staging.write_budget(),
+                )?;
+                if patch {
+                    staging.append_column_patch(&table_key, updated, plan.patch_columns)?;
+                } else {
+                    staging.upsert_statement_batch(&table_key, schema, pending, updated, system)?;
+                }
+                return Ok(result);
+            }
+            // A miss needs an ordinary complete insert, including required
+            // checks. It never takes a second probe to resolve omissions.
+            let batch = build_insert_batch(
+                &schema,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?;
+            staging.upsert_statement_batch(&table_key, schema, pending, batch, system)?;
+            return Ok(result);
+        }
+
+        let batch = if mode == InsertMode::Upsert {
+            let supplied = schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let name = field.name();
+                    let provided = name == system.id
+                        || (matches!(target, MutationTarget::Edge { .. })
+                            && (name == system.src || name == system.dst))
+                        || resolved.contains_key(name);
+                    BooleanArray::from(vec![provided])
+                })
+                .collect::<Vec<_>>();
+            let fields = schema
+                .fields()
+                .iter()
+                .zip(&supplied)
+                .map(|(field, mask)| {
+                    if mask.value(0) || field.is_nullable() {
+                        field.clone()
+                    } else {
+                        Arc::new(field.as_ref().clone().with_nullable(true))
+                    }
+                })
+                .collect::<Vec<_>>();
+            let input = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
+            let batch = build_insert_batch(
+                &input,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?;
+            let filled = if supplied.iter().all(|mask| mask.value(0)) {
+                batch
+            } else if let Some(row) =
+                super::upsert::pending_row(staging.pending_batches(&table_key), system.id, &id)?
+            {
+                super::upsert::overlay(batch, &supplied, system.id, &[row])?
+            } else {
+                let budget = PendingScanBudget::new(
+                    &table_key,
+                    staging.pending_resource_usage(&table_key)?,
+                    staging.write_budget(),
+                );
+                super::upsert::fill_rows(self, txn, &table_key, batch, &supplied, budget).await?
+            };
+            for (field, column) in schema.fields().iter().zip(filled.columns()) {
+                if !field.is_nullable() && column.null_count() != 0 {
+                    return Err(OmniError::manifest(format!(
+                        "missing required property '{}' on new {table_key}",
+                        field.name()
+                    )));
+                }
+            }
+            RecordBatch::try_new(schema.clone(), filled.columns().to_vec())
+                .map_err(OmniError::arrow_internal)?
+        } else {
+            build_insert_batch(
+                &schema,
+                &id,
+                &resolved,
+                &blob_props,
+                system,
+                staging.write_budget(),
+            )?
+        };
+        staging.upsert_statement_batch(&table_key, schema, pending, batch, system)?;
+        if matches!(target, MutationTarget::Edge { .. }) {
+            self.invalidate_graph_index_for([table_key.as_str()]).await;
+        }
+        Ok(result)
     }
 
     async fn execute_update(
@@ -1882,7 +2188,6 @@ impl Omnigraph {
         assignments: &[IRAssignment],
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
         sole_write: bool,
@@ -1953,18 +2258,7 @@ impl Omnigraph {
         };
 
         let table_key = format!("node:{}", type_name);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Update,
-            Some(txn),
-        )
-        .await?;
-        // Update is a STRICT op, so collapse #1 never skips its open — the
-        // handle is always `Some` (and it's needed for the committed scan below).
-        let ds = handle.expect("strict Update op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
         // As for a delete: a `<key> = v` conjunct also selects the derived
         // `id = v`, so with an id BTREE the match scan narrows through the
         // index instead of reading the key column of every fragment.
@@ -2126,7 +2420,7 @@ impl Omnigraph {
                     pending_schema,
                     Some(pred_expr),
                     Some(catalog.system_columns.id),
-                    &assigned_blobs,
+                    crate::storage_layer::PendingProjection::ReplaceBlobs(&assigned_blobs),
                     scan_budget,
                 )
                 .await?
@@ -2175,17 +2469,16 @@ impl Omnigraph {
         target: &MutationTarget,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
         match target {
             MutationTarget::Node { type_name } => {
-                self.execute_delete_node(type_name, predicate, params, branch, staging, txn)
+                self.execute_delete_node(type_name, predicate, params, staging, txn)
                     .await
             }
             MutationTarget::Edge { type_name } => {
-                self.execute_delete_edge(type_name, predicate, params, branch, staging, txn)
+                self.execute_delete_edge(type_name, predicate, params, staging, txn)
                     .await
             }
         }
@@ -2196,7 +2489,6 @@ impl Omnigraph {
         type_name: &str,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
@@ -2208,17 +2500,7 @@ impl Omnigraph {
         let pred_expr = mutation_predicate_expr(predicate, params, &node_type.arrow_schema)?;
 
         let table_key = format!("node:{}", type_name);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Delete,
-            Some(txn),
-        )
-        .await?;
-        // Delete is a STRICT op, so collapse #1 never skips its open.
-        let ds = handle.expect("strict Delete op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
 
         // A `<key> = v` conjunct on a single String key also selects the
         // derived `id = v`, so with an id BTREE the scan narrows through
@@ -2254,13 +2536,6 @@ impl Omnigraph {
 
         let affected_nodes = deleted_ids.len();
 
-        // Record the node delete as a staged predicate. D₂ keeps inserts and
-        // deletes from coexisting in one query, so this table carries no
-        // pending write batches; `stage_all` turns the predicate into one
-        // `stage_delete` (a deletion-vector transaction) that advances Lance
-        // HEAD only at the unified end-of-query commit — no inline residual.
-        // `open_table_for_mutation` above already captured the table's
-        // path/version/op-kind via `ensure_path`.
         fail(&MUTATION_DELETE_NODE_PRE_PRIMARY_DELETE)?;
         staging.record_delete(&table_key, pred_expr.clone());
         staging.record_deleted_row_addrs(&table_key, ds.version(), deleted_addrs)?;
@@ -2295,17 +2570,7 @@ impl Omnigraph {
             };
 
             let edge_table_key = format!("edge:{}", edge_name);
-            let (edge_handle, _edge_full_path, _edge_table_branch) = open_table_for_mutation(
-                self,
-                staging,
-                branch,
-                &edge_table_key,
-                crate::db::MutationOpKind::Delete,
-                Some(txn),
-            )
-            .await?;
-            // Delete is a STRICT op, so collapse #1 never skips its open.
-            let edge_ds = edge_handle.expect("strict Delete op always opens its dataset");
+            let edge_ds = open_table_for_mutation(self, staging, &edge_table_key, txn).await?;
 
             // `affected_edges` counts the committed edges the cascade removes;
             // the staged delete removes them at end-of-query. Exact under D₂
@@ -2408,7 +2673,6 @@ impl Omnigraph {
         type_name: &str,
         predicate: &IRExpr,
         params: &ParamMap,
-        branch: Option<&str>,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
     ) -> Result<MutationResult> {
@@ -2420,17 +2684,7 @@ impl Omnigraph {
         let pred_expr = mutation_predicate_expr(predicate, params, &edge_type.arrow_schema)?;
 
         let table_key = format!("edge:{}", type_name);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            staging,
-            branch,
-            &table_key,
-            crate::db::MutationOpKind::Delete,
-            Some(txn),
-        )
-        .await?;
-        // Delete is a STRICT op, so collapse #1 never skips its open.
-        let ds = handle.expect("strict Delete op always opens its dataset");
+        let ds = open_table_for_mutation(self, staging, &table_key, txn).await?;
 
         // Count matching committed edges now (the staged delete won't remove
         // them until end-of-query). Exact under D₂; exclude edges a prior delete
@@ -2797,6 +3051,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         for (ir, is_insert) in [
             (
                 mutation(MutationOpIR::Insert {
+                    mode: InsertMode::Insert,
                     target: target.clone(),
                     assignments: vec![
                         assignment("from", "a"),
@@ -2821,7 +3076,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
             assert_eq!(retained, &target);
             let mut staging = MutationStaging::default();
             let result = db
-                .execute_named_mutation(&ir, &ParamMap::new(), None, &mut staging, &txn)
+                .execute_named_mutation(&ir, &ParamMap::new(), &mut staging, &txn)
                 .await
                 .unwrap();
             assert_eq!((result.affected_nodes, result.affected_edges), (0, 1));
@@ -2859,7 +3114,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         assert_eq!(retained, &target);
         let mut staging = MutationStaging::default();
         let error = db
-            .execute_named_mutation(&ir, &ParamMap::new(), None, &mut staging, &txn)
+            .execute_named_mutation(&ir, &ParamMap::new(), &mut staging, &txn)
             .await
             .unwrap_err();
         assert!(

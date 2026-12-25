@@ -10,37 +10,14 @@ use super::{
 };
 use crate::operator_schema::ClientSecretSource;
 
+/// The grant's form, by the operator file's rule
+/// ([`omnigraph_config::is_client_credentials`]).
 pub(crate) fn validate_client_credentials(
     endpoint: &str,
     client_id: &str,
     scope: Option<&str>,
 ) -> Result<()> {
-    let url = url::Url::parse(endpoint).map_err(|_| CredentialError::InvalidClientCredentials)?;
-    if endpoint.len() > 4096
-        || url.scheme() != "https"
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.query().is_some()
-        || url.fragment().is_some()
-        || endpoint.contains('\\')
-        || endpoint
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control())
-        || client_id.is_empty()
-        || client_id.len() > 512
-        || !client_id.bytes().all(|c| (0x21..=0x7e).contains(&c))
-        || scope.is_some_and(|s| {
-            s.is_empty()
-                || s.len() > 4096
-                || s.split(' ').any(|part| {
-                    part.is_empty()
-                        || !part.bytes().all(|b| {
-                            b == 0x21 || (0x23..=0x5b).contains(&b) || (0x5d..=0x7e).contains(&b)
-                        })
-                })
-        })
-    {
+    if !omnigraph_config::is_client_credentials(endpoint, client_id, scope) {
         return Err(CredentialError::InvalidClientCredentials);
     }
     Ok(())

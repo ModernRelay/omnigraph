@@ -5,8 +5,8 @@ use std::path::PathBuf;
 pub(crate) struct InitArgs {
     #[arg(long)]
     pub(crate) schema: PathBuf,
-    /// Local graph path or `file://` URI. Inline access supports local
-    /// storage only; a graph in a cluster is created by `cluster apply`.
+    /// Local graph path, `file://` URI or inline `s3://` graph address; a
+    /// graph in a cluster is created by `cluster apply`.
     pub(crate) uri: Option<String>,
     /// Replace orphan schema artifacts only after proving that the URI
     /// has no `__manifest`. Without this flag, init refuses a URI that
@@ -50,16 +50,6 @@ pub(crate) enum SchemaCommand {
     },
     /// Show the current accepted schema source
     Show {
-        #[arg(long)]
-        json: bool,
-    },
-    /// Respell a legacy graph's system columns in place (`id`/`src`/`dst` to
-    /// `__id`/`__src`/`__dst`); the storage layout is unchanged (RFC 0040)
-    #[command(name = "upgrade-system-columns")]
-    UpgradeSystemColumns {
-        /// Run the preflight only; write nothing
-        #[arg(long)]
-        check: bool,
         #[arg(long)]
         json: bool,
     },

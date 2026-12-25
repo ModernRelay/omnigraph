@@ -244,10 +244,10 @@ told you or from files they point you to. Nodes and edges can share a file:
 ```
 
 ```bash
-omnigraph load --data seed.jsonl --mode merge --target ./graph.omni
+omnigraph load --data seed.jsonl --mode replace --target ./graph.omni
 ```
 
-`--mode` is required; `merge` upserts by key. See [data changes](data.md) for
+Use `replace` for complete rows or `upsert` for partial keyed edits. See [data changes](data.md) for
 the other modes and for `mutate`.
 
 ## 6. Query it
@@ -269,7 +269,7 @@ positional argument, so they address the graph with `--target`:
 
 ```bash
 omnigraph load --data more.jsonl --from main --branch review/first-change \
-  --mode merge --target ./graph.omni
+  --mode replace --target ./graph.omni
 omnigraph branch diff review/first-change --into main --target ./graph.omni
 omnigraph branch merge review/first-change --into main --target ./graph.omni
 ```
@@ -437,7 +437,7 @@ release that lock with the `lock_id` from
 ```bash
 mkdir served
 omnigraph cluster apply --target ./served --config . --json
-omnigraph load --data seed.jsonl --mode merge --target ./served --graph knowledge
+omnigraph load --data seed.jsonl --mode replace --target ./served --graph knowledge
 omnigraph cluster status --target ./served --json   # note lock_id
 omnigraph cluster force-unlock <LOCK_ID> --target ./served
 ```
@@ -463,8 +463,8 @@ echo '{"kind":"server","endpoint":"http://127.0.0.1:8080","auth":{"provider":"an
 omnigraph studio --target local --graph knowledge
 ```
 
-`--graph` is required: a server without a cluster policy refuses to list its
-graphs. Without Studio installed, `omnigraph studio` prints the link and fails
+`--graph` names the graph the link opens; without it the command uses the
+target's `default_graph`, and with neither it refuses. Without Studio installed, `omnigraph studio` prints the link and fails
 with `studio_unavailable`. `./served` is a second graph, so writes through
 `--target local` land there, not in `./graph.omni`; if the user keeps it, use
 `local` instead of `brain` in both agent files and add `served/` to

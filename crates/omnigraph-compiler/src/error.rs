@@ -168,15 +168,10 @@ impl CompilerError {
     }
 }
 
-#[deprecated(note = "use CompilerError")]
-pub type NanoError = CompilerError;
-
 pub type Result<T> = std::result::Result<T, CompilerError>;
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use super::{CompilerError, SourceSpan, decode_string_literal, render_span};
 
     #[test]
@@ -219,72 +214,5 @@ mod tests {
             "@unique constraint violation on Person.email: duplicate value \
              'same@example.com' in input entities at positions 3 and 7"
         );
-    }
-
-    #[allow(deprecated)]
-    #[test]
-    fn legacy_nano_error_alias_constructs_variants() {
-        let err = super::NanoError::Parse("bad token".to_string());
-        assert_eq!(err.to_string(), "parse error: bad token");
-    }
-
-    #[test]
-    fn legacy_name_is_confined_to_alias_and_compatibility_test() {
-        let legacy_name = ["Nano", "Error"].concat();
-        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("compiler crate should live under crates/");
-        let allowed_file = workspace_root.join("crates/omnigraph-compiler/src/error.rs");
-        let mut offenders = Vec::new();
-
-        visit_rs_files(workspace_root, &mut |path| {
-            let text = std::fs::read_to_string(path).expect("source file should be readable");
-            let count = text.matches(&legacy_name).count();
-            if path == allowed_file {
-                if count != 2 {
-                    offenders.push(format!(
-                        "{} contains {count} legacy-name occurrences; expected exactly 2",
-                        display_path(workspace_root, path)
-                    ));
-                }
-            } else if count > 0 {
-                offenders.push(format!(
-                    "{} contains {count} legacy-name occurrence(s)",
-                    display_path(workspace_root, path)
-                ));
-            }
-        });
-
-        assert!(
-            offenders.is_empty(),
-            "legacy compiler error name should stay compatibility-only:\n{}",
-            offenders.join("\n")
-        );
-    }
-
-    fn visit_rs_files(dir: &Path, visit: &mut impl FnMut(&Path)) {
-        for entry in std::fs::read_dir(dir).expect("source directory should be readable") {
-            let entry = entry.expect("source entry should be readable");
-            let path = entry.path();
-            if path.is_dir() {
-                if matches!(
-                    path.file_name().and_then(|name| name.to_str()),
-                    Some(".git" | "target")
-                ) {
-                    continue;
-                }
-                visit_rs_files(&path, visit);
-            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
-                visit(&path);
-            }
-        }
-    }
-
-    fn display_path(root: &Path, path: &Path) -> String {
-        path.strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
     }
 }

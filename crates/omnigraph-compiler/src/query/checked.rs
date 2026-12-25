@@ -1,6 +1,6 @@
 //! A read declaration the type checker accepted, kept beside its checked
 //! query so a later stage derives what the query requires from what it
-//! wrote (RFC 0047, "Requirements come from the checked query"). The checked
+//! wrote (ADR 0047, "Requirements come from the checked query"). The checked
 //! query retains every typed expression; the declaration keeps the written
 //! spelling of the score calls a projection or the leading order key names.
 

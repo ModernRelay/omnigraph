@@ -192,7 +192,7 @@ pub(super) fn kept_rows(mask: &BooleanArray) -> BooleanArray {
 /// non-finite floats), and so are the type and cast checks `evaluate_expr`
 /// runs on the rows it evaluates. An operand that can fail must not be
 /// evaluated on unselected rows at any share: the rule of
-/// `docs/rfcs/2026-09-24-shared-expression-model.md` that keeps a fallible
+/// `docs/adr/2026-09-24-shared-expression-model.md` that keeps a fallible
 /// conjunct behind the conjuncts guarding it. The change that adds such an
 /// operand takes the gather path for it whatever the share.
 pub(super) fn evaluate_filter_where(
@@ -385,8 +385,7 @@ pub(super) fn evaluate_expr(
             Arc::new(evaluate_boolean(batch, expr, params)?)
         }
         IRExpr::Cast { expr: child, ty } => {
-            let values = evaluate_expr(batch, child, params)?;
-            super::typed_value::cast_array(&values, child, ty)?
+            super::typed_value::evaluate_cast(batch, child, ty, params)?
         }
         IRExpr::PropAccess {
             variable, property, ..

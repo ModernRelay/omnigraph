@@ -38,6 +38,7 @@ pub(crate) mod merge;
 pub(crate) mod mutation;
 mod query_doors;
 pub(crate) mod staging;
+pub(crate) mod upsert;
 
 /// A failure to find a named statement in query text, as an engine error: a
 /// compile refusal keeps its diagnostic (code, position, fix) on the read and

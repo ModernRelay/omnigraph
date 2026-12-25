@@ -9,7 +9,7 @@ use omnigraph_core::graph_commit_id::{commit_id_answers, is_valid_graph_commit_i
 use crate::commit_graph::{GraphCommit, graph_commit_from_manifest_row};
 use crate::error::{OmniError, Result};
 use crate::instrumentation::{VersionResolution, open_dataset};
-use crate::state::{ManifestRows, read_manifest_rows_with_contract};
+use crate::state::ManifestRows;
 use crate::{GraphLineageRow, SchemaContractRow, manifest_uri};
 
 /// Publication evidence read from the commit's own immutable main manifest.
@@ -77,15 +77,20 @@ pub async fn read_schema_publication_candidate_with_session(
             "schema publication lookup requires a positive version and distinct canonical commit IDs",
         ));
     }
-    let dataset = match open_dataset(
-        &manifest_uri(root_uri),
-        VersionResolution::At(version),
-        Some(session),
-        crate::instrumentation::manifest_wrapper(),
-    )
-    .await
-    {
-        Ok(dataset) => dataset,
+    let uri = manifest_uri(root_uri);
+    let reader = crate::reader_seam::reader(root_uri, session);
+    let resolved = reader
+        .resolve_with(None, version, || {
+            open_dataset(
+                &uri,
+                VersionResolution::At(version),
+                Some(session),
+                crate::instrumentation::manifest_wrapper(),
+            )
+        })
+        .await;
+    let crate::reader_seam::Resolved { dataset, at } = match resolved {
+        Ok(resolved) => resolved,
         Err(OmniError::HistoricalVersionReclaimed { .. }) => return Ok(None),
         Err(error) => return Err(error),
     };
@@ -95,7 +100,7 @@ pub async fn read_schema_publication_candidate_with_session(
             "main schema publication lookup opened a named native branch",
         ));
     }
-    let (rows, contract) = read_manifest_rows_with_contract(&dataset).await?;
+    let (rows, contract) = reader.rows_with_contract(&dataset, at).await?;
     if rows.head.graph_branch.is_some() || rows.head.native_branch.is_some() {
         return Err(OmniError::manifest_internal(
             "schema publication evidence has no main contract/head binding",

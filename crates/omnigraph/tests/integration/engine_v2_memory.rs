@@ -904,7 +904,8 @@ async fn hash_join_output_is_the_refusing_reservation() {
 }
 
 /// Compressed destination bytes can fit the estimate while decoded strings do not.
-/// GQT cannot set the pool or prove that the rejected build retried by ID.
+/// Rust for the scale (the rule itself plans this join, over 16 MiB) and the pool's
+/// probes; `run_time_choices_in_the_profile.gqt` claims the retry on a pinned join.
 #[tokio::test]
 #[serial]
 async fn underestimated_hash_build_retries_id_lookup() {
@@ -1027,10 +1028,21 @@ async fn underestimated_hash_build_retries_id_lookup() {
         .iter()
         .filter(|decision| decision.rows_of().is_some())
         .count();
+    let switches = report["switches"].as_array().unwrap();
+    let refused: Vec<&serde_json::Value> = switches
+        .iter()
+        .filter(|choice| choice["switch"] == "build_refused")
+        .collect();
+    assert_eq!(refused.len(), 1, "the one refused build: {switches:?}");
+    assert_eq!(refused[0]["limit_bytes"], limit, "{switches:?}");
+    assert!(
+        refused[0]["refused_bytes"].as_u64().unwrap() > limit,
+        "the demand the pool refused is above its limit: {switches:?}"
+    );
     assert_eq!(
         profile.num_rows(),
-        report["rows"].as_array().unwrap().len() + made_again,
-        "one profile row per report row, then one per cost decision made again from its rows"
+        report["rows"].as_array().unwrap().len() + switches.len() + made_again,
+        "one profile row per report row, then one per run-time choice and one per cost decision made again from its rows"
     );
 }
 
@@ -1044,7 +1056,7 @@ async fn wide_source_fanout_stays_within_the_query_pool() {
     v2.load_jsonl(
         &serde_json::json!({"type":"Person","data":{"name":"hub","payload":"x".repeat(16 * 1024)}})
             .to_string(),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();

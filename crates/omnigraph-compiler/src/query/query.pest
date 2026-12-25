@@ -44,7 +44,7 @@ load_target    = { load_kind ~ ":" ~ type_name }
 load_kind      = @{ ("node" | "edge") ~ !(ASCII_ALPHANUMERIC | "_") }
 load_option    = { load_mode | load_delimiter | load_header | load_columns }
 load_mode      = { kw_mode ~ load_mode_name }
-load_mode_name = @{ ("overwrite" | "append" | "merge") ~ !(ASCII_ALPHANUMERIC | "_") }
+load_mode_name = @{ ident }
 load_delimiter = { kw_delimiter ~ string_lit }
 load_header    = { kw_header }
 load_columns   = { kw_columns ~ "(" ~ ident ~ ("," ~ ident)* ~ ")" }
@@ -61,7 +61,7 @@ create_from_commit = { kw_commit ~ string_lit }
 branch_delete = { kw_delete ~ branch_name }
 branch_merge  = { kw_merge ~ branch_name ~ (kw_into ~ branch_name)? ~ (as_commit_clause | dry_run_clause)? }
 branch_list   = { kw_list }
-// Control reads (RFC 0030 §8): the merge base of a merge, a branch's net
+// Control reads (ADR 0030): the merge base of a merge, a branch's net
 // change since that base (`into`), or the net change between two points,
 // each a branch or a quoted commit id (`to`). `merge-base` is tried before
 // `merge`, which would otherwise take `merge` and fail on `-base`.
@@ -129,7 +129,8 @@ read_query_body = {
 }
 
 mutation_stmt = { insert_stmt | update_stmt | delete_stmt }
-insert_stmt = { "insert" ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_stmt = { insert_mode ~ type_name ~ "{" ~ mutation_assignment+ ~ "}" }
+insert_mode = @{ ("insert" | "upsert" | "replace") ~ !(ASCII_ALPHANUMERIC | "_") }
 update_stmt = { "update" ~ type_name ~ "set" ~ "{" ~ mutation_assignment+ ~ "}" ~ "where" ~ mutation_predicate }
 delete_stmt = { "delete" ~ type_name ~ "where" ~ mutation_predicate }
 mutation_assignment = { ident ~ ":" ~ expr ~ ","? }
@@ -146,7 +147,7 @@ base_type = { "String" | "Blob" | "Bool" | "I32" | "I64" | "U32" | "U64" | "F32"
 match_clause = { "match" ~ "{" ~ clause+ ~ "}" }
 
 clause = { negation | subquery_predicate | exists_block | binding | traversal | filter }
-// Deprecated and unreferenced, kept for one release (compatibility surfaces RFC, deprecate before remove).
+// Deprecated in v0.12. See compat/gq_language.deprecated.txt.
 text_search_clause = { search_call | fuzzy_call | match_text_call }
 
 // Binding: $p: Person { name: "Alice" }
@@ -154,7 +155,7 @@ binding = { variable ~ ":" ~ type_name ~ ("{" ~ prop_match_list ~ "}")? }
 
 prop_match_list = { prop_match ~ ("," ~ prop_match)* ~ ","? }
 prop_match = { ident ~ ":" ~ expr }
-// Deprecated and unreferenced, kept for one release (compatibility surfaces RFC, deprecate before remove).
+// Deprecated in v0.12. See compat/gq_language.deprecated.txt.
 match_value = { literal | variable | now_call }
 
 // Traversal: $p knows $f (directional) or $p <knows> $f (undirected —

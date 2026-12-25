@@ -25,7 +25,6 @@ mod gcs_storage;
 #[path = "../helpers/mod.rs"]
 mod helpers;
 mod lance_version_columns;
-mod legacy_columns;
 mod lifecycle;
 mod lineage_projection;
 mod literal_filters;

@@ -1,7 +1,7 @@
 # issue: none
 # red_on: 2026-10-10, upstream 58f1fcc6: pass 6 skipped every plan with a RankFuse and every ranked scan, so both arms read `body` and `title` for all twelve docs and no `HydrateColumns` was placed.
 # notes: Twelve docs, query vector [0,0], needle count falling from d00 to d03. The nearest arm's window is the limit (d00, d01); bm25 ranks d00 > d01 > d02 > d03 on term frequency at equal length. Fused: d00 1/61 + 1/61, d01 1/62 + 1/62, d02 1/63, d03 1/64, so the limit keeps d00 and d01 in that order.
-# notes: Pass 6 rewrites both arm scans together (12 rows > 4 x 2): the arms carry ids, scores and the row address into the fusion, the Sort above cuts, and `HydrateColumns` fetches `body` and `title` for the two kept rows (RFC 0047 §Total order).
+# notes: Pass 6 rewrites both arm scans together (12 rows > 4 x 2): the arms carry ids, scores and the row address into the fusion, the Sort above cuts, and `HydrateColumns` fetches `body` and `title` for the two kept rows (ADR 0047 §Total order).
 # notes: Step 2 keeps a standalone BM25 scan unhydrated.
 
 --- runner

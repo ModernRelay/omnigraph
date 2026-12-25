@@ -18,7 +18,6 @@ use crate::types::{Diagnostic, StateResource};
 /// The binding that names the cluster scope.
 pub(crate) const CLUSTER_SCOPE: &str = "cluster";
 
-/// The prefix of a graph scope's binding, `graph.<id>`.
 const GRAPH_SCOPE_PREFIX: &str = "graph.";
 
 /// One scope a bundle binds.
@@ -71,7 +70,7 @@ impl PolicyBindings {
                     Diagnostic::error(
                         "policy_bindings_missing",
                         address.clone(),
-                        "no applied applies_to bindings recorded (ledger predates binding metadata); re-run `cluster apply` to backfill",
+                        "no applied `applies_to` bindings recorded. Restore the cluster ledger from a trusted copy.",
                     )
                 })?;
             let (mut cluster, mut graph) = (false, false);

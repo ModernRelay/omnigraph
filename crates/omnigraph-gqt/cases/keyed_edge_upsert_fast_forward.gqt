@@ -1,5 +1,5 @@
 # issue: none
-# notes: Re-inserting a keyed pair upserts: fast-forward and restart keep one copy of that pair.
+# notes: Upserting a keyed pair is idempotent: fast-forward and restart keep one copy of that pair.
 # notes: Compare unkeyed_edge_dup_fast_forward.gqt, which keeps two copies.
 
 --- runner
@@ -31,7 +31,7 @@ branch create b0
 --- expect ok
 
 --- mutate branch: b0
-query upsert_inherited_edge() { insert Knows { from: "Bob", to: "Diana" } }
+query upsert_inherited_edge() { upsert Knows { from: "Bob", to: "Diana" } }
 
 --- expect affected: nodes=0 edges=1
 

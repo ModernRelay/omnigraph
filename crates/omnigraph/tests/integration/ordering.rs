@@ -53,7 +53,6 @@ query q() {
 }
 "#;
     let got = names_in_order(&query_main(&db, q, "q", &ParamMap::new()).await.unwrap());
-    // Charlie(35), Alice(30), Diana(28), Bob(25)
     assert_eq!(got, vec!["Charlie", "Alice", "Diana", "Bob"]);
 }
 
@@ -123,7 +122,7 @@ async fn ordering_parallel_edge_tie_breaks_by_physical_edge_id() {
     .unwrap();
     db.load_jsonl(
         r#"{"edge":"Knows","id":"edge-a","from":"Alice","to":"Bob","data":{"label":"id-first"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -149,7 +148,6 @@ query q() {
 #[tokio::test]
 async fn ordering_nulls_placement_asc_and_desc() {
     let dir = tempfile::tempdir().unwrap();
-    // Bob has a NULL age.
     let data = r#"{"type":"Person","data":{"name":"Alice","age":30}}
 {"type":"Person","data":{"name":"Bob","age":null}}
 {"type":"Person","data":{"name":"Charlie","age":25}}"#;

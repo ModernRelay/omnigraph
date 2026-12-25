@@ -103,7 +103,7 @@ const TOOLS: &[ToolSpec] = &[
             Text("Run a read: source you write in `query` in GQ, the Omnigraph query language"),
             Guide("docs/user/queries/index.md"),
             Text(
-                ", or a stored read by `name` (see `queries`), with `params` keyed by the declared parameter names. Call `schema` before writing source. Declare every value as a typed parameter (`query people($min: I32) { match { $p: Person $p.age >= $min } return { $p.name } }`) and pass the values in `params`; with source, `name` picks one declared query when it declares several. Reads `branch` (default `main`) or a `snapshot`, never both. Search operators (`nearest`, `bm25`, `rrf`) need a trailing `limit`. Source may also be `branch list`, `branch diff <source> [into <target>]`, `branch merge-base …`, `branch merge … dry run` or `explain query …`, sent without `branch`, `snapshot`, `name` or `params`; or `explain load csv …`, which requires `change` permission before probing source metadata and answers the accepted load plan without reading payload bytes or publishing (`branch` allowed, never `snapshot`). Mutations, stored mutations and branch writes are refused here; `mutate` runs them. Returns `rows`, `row_count` and `graph_commit_id`, plus `ranking` for a search order: `exhaustive: false` means the vector search left index partitions unsearched, so a nearer row may exist.",
+                ", or a stored read by `name` (see `queries`), with `params` keyed by the declared parameter names. Call `schema` before writing source. Declare every value as a typed parameter (`query people($min: I32) { match { $p: Person $p.age >= $min } return { $p.name } }`) and pass the values in `params`; with source, `name` picks one declared query when it declares several. Reads `branch` (default `main`) or a `snapshot`, never both. Search operators (`nearest`, `bm25`, `rrf`) need a trailing `limit`. Source may also be `branch list`, `branch diff <source> [into <target>]`, `branch merge-base …`, `branch merge … dry run` or `explain query …`, sent without `branch`, `snapshot`, `name` or `params`; or `explain load csv …`, which requires `change` permission before probing source metadata and answers the accepted load plan without reading payload bytes or publishing (`branch` allowed, never `snapshot`). Mutations, stored mutations and branch writes are refused here; `mutate` runs them. Returns `columns` in projection order, `rows`, `row_count` and the pinned `graph_commit_id` when available, plus `ranking` for a search order: `exhaustive: false` means the vector search left index partitions unsearched, so a nearer row may exist.",
             ),
         ],
         input: query_schema,
@@ -225,7 +225,7 @@ const TOOLS: &[ToolSpec] = &[
             Text("Run a mutation in GQ, the Omnigraph query language"),
             Guide("docs/user/mutations/index.md"),
             Text(
-                ": `insert`, `update` or `delete` on `branch` (default `main`) as one atomic commit, with every value passed as a declared, typed parameter in `params`. To run a stored mutation from `queries` instead, pass its `name` and `params` without `query`. For read-modify-write, pass the `graph_commit_id` of your read as `if_graph_commit`: if the branch moved, the call fails with 412 and nothing is written; read again and reconsider, never retry without it. Returns affected counts and the exact `commit` (null for a successful no-op). Also runs `branch create`, `branch delete` and `branch merge` statements, sent without `branch`, `name` or `params`.",
+                " on `branch` (default `main`) as one atomic commit. `insert` only creates. On a type with `@key`, `replace` writes the whole row and `upsert` keeps omitted properties on a match. Both create missing rows. Use `update` or `delete` for selected rows, with every value passed as a declared, typed parameter in `params`. To run a stored mutation from `queries` instead, pass its `name` and `params` without `query`. Without `from` the branch must exist; with `from` a missing branch is created from it first, as a step of its own, and the call needs the grant to create that branch even when it exists. For read-modify-write, pass the `graph_commit_id` of your read as `if_graph_commit`: if the branch moved, the call fails with 412 and the mutation writes nothing; read again and reconsider, never retry without it. With `from` beside it, a missing branch is created only while the head of `from` is that commit; on a 412, read the `branch` its `precondition_failure` names. Returns affected counts, the exact `commit` (null for a successful no-op), `base_branch` and `branch_created`. Also runs `branch create`, `branch delete` and `branch merge` statements, sent without `branch`, `name` or `params`.",
             ),
         ],
         input: mutate_schema,
@@ -236,7 +236,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "load",
         title: "Load NDJSON",
         description: &[Text(
-            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. `mode`: `merge` upserts by key, `append` refuses an existing key, `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
+            "Load NDJSON records (`{\"type\": \"<Type>\", \"data\": {...}}` per line) into `branch` (default `main`) as one commit. Choose a `mode` even for checks. `append` refuses existing IDs. `replace` writes whole rows and clears omitted nullable properties. `upsert` requires `@key` and preserves omitted properties on a match. `overwrite` replaces the supplied types. Without `from` the branch must exist; with `from` a missing branch is created from it. The whole call must fit in 64 KiB; split larger loads into separate commits. Pass `check: true` to validate without writing.",
         )],
         input: load_schema,
         output: None,
@@ -315,7 +315,7 @@ const INSTRUCTIONS_HEAD: &str = concat!(
     "2. Call `schema` for the graph (or read `omnigraph://graphs/{graph}/schema`) before writing a query: it declares the types, properties, keys and edges a query may name.\n",
     "3. Prefer a stored read: `queries` lists stored queries with typed parameters, and `query` runs one by `name`.\n",
     "4. Otherwise write a GQ read and pass it to `query` as `query`, with every value passed as a declared, typed parameter. `query` refuses mutations.\n",
-    "Writes: `mutate`, `load`, `blobs_clear`, `branches_create`, `branches_delete`, `branches_merge`, `commits_publish` and `commits_drop` each publish at most one commit. `mutate` with `name` and no `query` runs a stored mutation from `queries`. For read-modify-write, pass your read's `graph_commit_id` to `mutate` as `if_graph_commit`; a 412 means nothing was written. The server never retries a write. A result with `outcome_unknown`, or no response at all (a client timeout, a cancellation or a dropped connection), means the write may or may not have happened: read the target or list its commits and reconcile before replaying, and replay a `mutate` with `if_graph_commit`. Schema and deployment changes are operator-owned and not available here.\n",
+    "Writes: `mutate`, `load`, `blobs_clear`, `branches_create`, `branches_delete`, `branches_merge`, `commits_publish` and `commits_drop` each publish at most one commit. `mutate` with `name` and no `query` runs a stored mutation from `queries`. For read-modify-write, pass your read's `graph_commit_id` to `mutate` as `if_graph_commit`; a 412 means the mutation wrote nothing, and with `from` its `disposition` says whether the branch was created. The server never retries a write. A result with `outcome_unknown`, or no response at all (a client timeout, a cancellation or a dropped connection), means the write may or may not have happened: read the target or list its commits and reconcile before replaying, and replay a `mutate` with `if_graph_commit`. Schema and deployment changes are operator-owned and not available here.\n",
 );
 
 /// The instructions every MCP session receives, built once at boot from the
@@ -585,8 +585,9 @@ pub(super) fn mutate_schema() -> Value {
             "query": text_schema("GQ source declaring one or more mutations, or one branch write statement. Omit it to run the stored mutation `name`."),
             "name": text_schema("With `query`, which declared mutation to run when it declares several. Without `query`, the stored mutation to run, from `queries`."),
             "params": {"type": "object", "description": "Values keyed by the mutation's declared parameter names, without `$`."},
-            "branch": text_schema("Branch to write. Defaults to `main`."),
-            "if_graph_commit": text_schema("Write only while the branch head is still this `graph_commit_id`."),
+            "branch": text_schema("Branch to write. Defaults to `main`. Without `from` it must exist."),
+            "from": text_schema("Create `branch` from this branch when it does not exist, before the mutation runs."),
+            "if_graph_commit": text_schema("Write only while the branch head is still this `graph_commit_id`. For a branch that `from` creates, the head compared is that of `from`."),
         }),
         &[],
     )
@@ -597,9 +598,9 @@ pub(super) fn load_schema() -> Value {
         json!({
             "branch": text_schema("Branch to load into. Defaults to `main`."),
             "from": text_schema("Create `branch` from this branch when it does not exist."),
-            "mode": {"type": "string", "enum": ["merge", "append", "overwrite"], "description": "How existing keys are handled."},
+            "mode": {"type": "string", "enum": ["append", "replace", "upsert", "overwrite"], "description": "How existing keys are handled."},
             "data": text_schema("NDJSON: one `{\"type\": \"<Type>\", \"data\": {...}}` record per line."),
-            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`check: true`, `commit: null`). Defaults to false."},
+            "check": {"type": "boolean", "description": "Run every validation the load would, write nothing, and report what it would load (`status: checked`, `commit: null`). Defaults to false."},
         }),
         &["mode", "data"],
     )
@@ -738,13 +739,14 @@ pub(super) fn schema_output_schema() -> Value {
         "type": "object",
         "properties": {
             "schema_source": {"type": "string"},
+            "catalogue_source": {"type": "string"},
             "system_columns": {
                 "type": "object",
                 "properties": {"id": {"type": "string"}, "src": {"type": "string"}, "dst": {"type": "string"}},
                 "required": ["id", "src", "dst"],
             },
         },
-        "required": ["schema_source"],
+        "required": ["schema_source", "system_columns", "catalogue_source"],
     })
 }
 

@@ -60,7 +60,7 @@ async fn fixture(dir: &tempfile::TempDir, removed: usize, fragments: usize) -> S
         .map(|slug| serde_json::json!({"type": "Doc", "data": {"slug": slug}}).to_string())
         .collect();
     for chunk in docs.chunks(8_000) {
-        db.load_jsonl(&chunk.join("\n"), LoadMode::Merge)
+        db.load_jsonl(&chunk.join("\n"), LoadMode::Replace)
             .await
             .unwrap();
     }

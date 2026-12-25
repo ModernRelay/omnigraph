@@ -62,6 +62,57 @@ Missing sources and absent cache entries remain distinct. See `help config`,
 `help cache`, or the versioned `help --json` schema. Inspection/help do not need
 a release build or a dataset cache.
 
+## Logical graph fingerprints
+
+The [fingerprint instrument](examples/fingerprints.rs) compares two independently
+loaded local roots through the embedded SDK. GQT cannot hold both roots or
+invoke this read. Run the small correctness check first. The full matrix
+can write tens of GiB under the system temporary directory. Set `TMPDIR`
+to select a filesystem with enough free space.
+
+```bash
+cargo run --locked -p omnigraph-bench --example fingerprints -- --smoke
+RUSTFLAGS= cargo run --release --locked -p omnigraph-bench --example fingerprints
+```
+
+Use `--case five`, `one`, `fifty`, `changed-blobs` or `unrelated` to select
+one workload. Each root holds one million nodes and one million edges with
+1 KiB of text each, plus 50 managed Blobs of 12 MiB. Node and edge IDs are
+deterministic 36-byte UUIDs on both roots. The main branch has five forks.
+Seed 1709 scatters the changed rows across files. Nodes are
+paired with reciprocal edges. Half the changes replace pairs and their
+edges under fresh IDs, and the other half update values. Each fork changes
+5%, 1% or 50% of each type. The changed-Blob case changes 5% including all
+Blobs. Unrelated branches fork before any data is loaded and have disjoint
+IDs. Smoke runs use 400 rows per type and two 12 KiB Blobs.
+
+Each workload emits one JSON line. The fixture writers capture the six
+commit IDs on each root once, following the [fixed-view read contract](../../docs/dev/contract.md)
+(`read:2`, `read:3`, `read:6`). Five repetitions rotate the order of four modes.
+Every sample opens both fixtures in a fresh process. The clock covers
+resolution of each pinned commit, change discovery, reads, hashing and
+comparison. Fixture generation, branch inventory capture and opening the
+two handles are outside the timed interval.
+
+The full mode scans each commit independently. The flat mode uses an
+ordered walk and a sequential digest. Cold reuse builds the base on each
+side inside the measurement. Warm reuse primes only the two bases before
+measuring all pinned commits again. The instrument reports priming
+separately. It checks commit IDs, row counts and paired digests on every
+run and checks both reuse modes against the full tree on each commit.
+At 1% and 5% churn the smoke run also requires incremental reads for both
+types on all five forks of both roots.
+
+Medians include wall time in microseconds, logical store read calls (get,
+head, list and control reads), decoded Arrow and managed Blob bytes,
+process peak RSS including priming, bytes spilled by ordered scans and
+counts of reused types, incremental reads and scan fallbacks. Cold and warm
+speedups divide the faster full-scan median by the respective median.
+Only the 5% workload evaluates the 10× goal that
+[ADR: Logical graph fingerprints](../../docs/adr/2026-12-15-logical-graph-fingerprints.md)
+records.
+Smoke runs omit speedups. Timing never determines success.
+
 ## Architecture
 
 The harness is this crate and its binary. It contains a host, and the host
@@ -115,10 +166,14 @@ the record.
 
 ## Execution and identity boundaries
 
-A scenario is one selected operation on a fixture. Groups select scenario
-IDs, while the config's explicit `run` list supplies default selections. The
-runner expands these into the existing validated-case representation before
-execution; legacy case/suite file readers remain supported. File paths and source text are resolved/frozen before workers start.
+A scenario is one selected operation on a fixture. `run NAME` resolves a
+scenario or suite in the catalog, even if a local file has the same name.
+With no name, the config's `run` list supplies the selection. Use
+[`run --config FILE`](../../benchmarks/README.md#configuration) for custom sources.
+The `case` and `suite` subcommands accept standalone GQT files in version 1
+of the case and suite formats. See [upgrading benchmark archives](#upgrading-benchmark-archives)
+for changes to JSON output.
+The runner resolves paths and freezes source text before workers start.
 Workers receive bounded immutable text and never reread authored files.
 Selected ordinals must have matching exact echoes and cannot occur in loops.
 Generated selected loads must make one loader call. Prefix writes are refused,
@@ -216,13 +271,6 @@ versions are excluded. Explicit IDs authored in a recipe remain bound by its
 text digest. Historical row images are not attested. Both parent links must
 resolve within bounded traversal, and parent generations must be smaller.
 
-Historical `branch-merge-v1` records retain their original field ordering and
-canonical bytes and remain readable beside GQT records. Their old authored
-execution and Rust fixture builder are retired; the legacy builder is a test
-oracle only. D50 fixture parity covers construction equivalence. Its new warm
-prefix consists of 24 authored aggregate queries and is not comparable as the
-same cache program to the retired Rust scans.
-
 Children use a cleared environment, fixed locale, and protocol-owned scratch
 siblings for `TMPDIR`; measured workers also use that scratch for
 `OMNIGRAPH_MERGE_STAGING_DIR`. Only modeled canonical `LANCE_MEM_POOL_SIZE`
@@ -306,8 +354,8 @@ run their different fixture recipes in separate invocations against matching
 provisioned graphs. The served environment is the run's: the receipt's backend
 and `--network-position` (`same-host` unless given; `same-region` or `remote`
 for another deployment). These declarations enter point identity and are never
-inferred from the client. Explicit `--dataset`/`--queries` pairs are embedded
-only and refuse `--server`.
+inferred from the client. Explicit pairs with `suite run --dataset … --queries …`
+are embedded only and refuse `--server`.
 
 The entire schema-less query program must be read-only, including loop bodies
 and verification suffixes, or write only unpublished commits: a mutation
@@ -453,7 +501,7 @@ target/release/omnigraph-bench fixture verify fixture-source.json \
 Success returns the canonical typed `source_descriptor_sha256`, the canonical
 local path, and the observed physical identity. The local path and descriptor
 digest are transport/audit evidence, not the harness's stamped logical fixture
-manifest and, per RFC 0039, must not become `point_id` input.
+manifest and, per ADR 0039, must not become `point_id` input.
 
 Exercise the same-invocation binding and copy seam with a repeatable
 `ID=BUNDLE` mapping:
@@ -495,7 +543,6 @@ unkeyed nodes and named source branches are explicit scope refusals. An
 identity-aware export digest binds the fixed source's original IDs before
 preparation. Prepared generated edge IDs use the documented logical-equivalence
 domain. See the [registered FinBench recipe](../../benchmarks/README.md#registered-finbench-merge).
-The former `fixture run-graph` command and run YAML are retired.
 
 The local source namespace is a trusted-input boundary: the operator must keep
 it quiescent for the command. Digest/copy verification detects ordinary drift
@@ -610,9 +657,36 @@ Every repetition worker captures this identity immediately before `Ready`;
 the parent refuses a run if any repetition differs, and record finalization
 uses that worker-attested identity rather than a long-lived CLI snapshot.
 
+## Upgrading benchmark archives
+
+The harness accepts GQT operations and concurrent blocks. Supported
+records keep their encoding and point IDs. The harness rejects Rust
+`branch-merge-v1` cases, suites and records, and server cases and records
+with `reset: rebuild`. For a server started per repetition, use
+`reset: clone` with a frozen cluster root. Keep the timing series separate.
+
+- Keep older archives intact and use the harness that wrote them for
+  verification and queries. If an archive contains a retired record,
+  `archive verify` and `projection rebuild` fail on the unsupported record.
+  A failed rebuild leaves `CURRENT` unchanged. Start new runs with a fresh
+  `--archive` directory.
+- For an archive of supported records, [rebuild the projection](#rebuildable-query-projection)
+  in a new root. Transform 6 rejects older generations. Restart
+  pagination from the first page.
+- Replace old case definitions with `gqt-v1` fixture and workload pairs.
+  See the [catalog guide](../../benchmarks/README.md#configuration).
+  For `case list`, read `planned_sha256` in place of the empty `point_id`.
+  A final point ID requires a bound dataset. In `suite plan` JSON,
+  `plan_version` is 2. Planned cases in validation and plan output no
+  longer include the `state` tag.
+- For store exports, count unsupported records in
+  `unparsed_records_skipped`. The separate `legacy_records_skipped`
+  field is gone. A store report rejects unsupported or invalid records
+  even when the file hash matches.
+
 ## Rebuildable query projection
 
-The team-facing query database is an OmniGraph read model generated from the
+The team-facing query database is an Omnigraph read model generated from the
 complete archive. It is never written in a measured window and has no
 incremental mutation API:
 
@@ -663,7 +737,7 @@ omnigraph init s3://bucket/bench/main/graph --schema schema.pg
 target/release/omnigraph-bench projection export \
   --store s3://bucket/bench/main \
   --catalog benchmarks --catalog catalogs/private \
-  | omnigraph load --target s3://bucket/bench/main/graph --mode merge --data /dev/stdin
+  | omnigraph load --target s3://bucket/bench/main/graph --mode replace --data /dev/stdin
 omnigraph query --target s3://bucket/bench/main/graph \
   --query projection/queries/series_for_scenario.gq series_for_scenario \
   --params '{"scenario": "branch-merge-d50-process-cold"}'
@@ -691,8 +765,8 @@ them fixed: `points_at` answers a scenario's points at one level, and
 records hold and no catalog declares is still a `Scenario`, with no
 declaration, so its runs stay in the series. Each run `ran` the scenario its
 record names, so two case names that measure one point keep their own runs.
-A second export of the same store under `--mode merge` changes nothing. A
-merge load replaces a row and deletes none: a scenario taken out of a suite
+A second export of the same store under `--mode replace` changes nothing. A
+`replace` load replaces a row and deletes none: a scenario taken out of a suite
 stays in it, and a scenario the last export did not declare keeps the
 workload and fixture of its last declaration. Its facts are empty when the
 records still hold its name, since the export writes that name's row with no
@@ -707,10 +781,10 @@ a run `ran` its `Scenario`, is `built` from a `Revision`, `measuredBy` the
 harness's, and a `Machine` `hosted` it. `Campaign` and `Produced` are a lab's to load
 beside these rows; the harness emits none. A scenario's `repetitions` are the
 ones the harness runs when the command line names none: the entry's, else its
-workload's `--- bench` section's, else the catalog's default. A legacy record
-is skipped and counted, and so is a record no format of this harness parses,
-such as one an older harness wrote; a record whose bytes do not hash to its
-name stops the export, and so do two records of one invocation
+workload's `--- bench` section's, else the catalog's default. The export
+skips and counts records it cannot parse or validate.
+A record whose bytes do not hash to its name stops the export, as do two
+records of one invocation
 (`export_invocation_conflict`, which names both objects, since the graph
 keys a run by its invocation); an export that stops writes no row. A run whose record names no product commit (a product
 binary that states none, measured without `--at`) has no `Built` edge, so
@@ -775,7 +849,8 @@ repetition: a restored working copy opened on Lance's direct local file path.
 `object-store` opens the same restored copy with every read and write through
 the object store, as a handle opened with an I/O scope does. `read-through`
 opens an empty clone root over the frozen fixture through read-through storage
-(the graph shallow clone RFC), under the same I/O scope; nothing is restored.
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md))
+under the same I/O scope. Nothing is restored.
 The frozen fixture's metadata is checked before every repetition, as on every
 route, and after the last repetition of a successful run every byte of it is
 read again: a change caught before a repetition fails as `template metadata
@@ -897,8 +972,7 @@ scenario (commit, version, repetitions, min, p50, max, the measured step's
 Lance calls at p50, records put). When a run fails, the failure document
 carries the failing ref's completed runs, and the records put before it are
 printed first, per ref (the table, or one line per ref under `--json`), since
-they are already in the store. `--at` runs catalog scenarios only, never
-a legacy case file, and conflicts with `--archive` and `--product`.
+they are already in the store. `--at` conflicts with `--archive` and `--product`.
 
 `--catalog <dir | file>`, repeatable on `run`, `report`, `show`, `check`, `list`
 and `cache status`, reads several catalogs in one call (a directory means its
@@ -944,10 +1018,9 @@ the planned hash, so every value is a point of its own. A workload that
 sweeps nothing serializes and hashes as it did, so no existing point id
 moved. The block's warmup and duration are `PlannedGqt.block`, a run setting
 outside both hashes. Repetitions come from `--repetitions`, else the entry,
-else the section, else the defaults. A route that plans one point (a legacy
-case file, its `--dataset` and `--queries` overrides, an explicit pair)
-refuses a workload that sweeps more than one value and names the catalog
-route.
+else the section, else the defaults. A standalone case file or explicit
+pair plans one point. A workload that sweeps more than one value requires a
+catalog scenario.
 
 The worker runs the block between the two protocol signals: `Ready` before
 the warmup's first statement and `Settled` once the last worker returned its
@@ -1013,10 +1086,7 @@ keeps `reset: none` and its refusals; the one flag takes its value after an
 equals sign, since the bare form is a spelling of its own. `validate_run_options` requires a store
 of the declared backend's kind (an `s3://` store declares an S3 backend, a
 local store a local one), `--bases` locations of that kind and the direct
-route, and refuses the flag on an engine point. `rebuild`, the level under
-which a server the run started loaded the fixture per repetition, is the
-level of the records written before this one: it parses and its records
-validate, and a run that plans it is refused by name.
+route, and refuses the flag on an engine point.
 
 `ProductBinary.server` is the server binary's canonical path and file digest:
 the path the flag gives, or `omnigraph-server` beside the product. The record
@@ -1118,9 +1188,8 @@ backend (probed for a local store, the run's declaration with
 frozen cluster root: its key, the declaration's digest, the commit and the
 two digests of the build that loaded it, the listing's size and the
 manifest's digest. A product record names a server binary exactly when its
-target is the server, and a server record under `clone` names its frozen
-cluster root where one under `rebuild` names none. Validation requires the
-server's peak on every sample, and the projection leaves the logical-call
+target is the server. Validation requires the frozen cluster root and the
+server's peak on every sample. The projection leaves the logical-call
 columns absent. `report` names such a row `product-server`.
 
 A worker error gets the stop's error and the last 4 KiB of each of the

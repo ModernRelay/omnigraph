@@ -1,0 +1,125 @@
+# issue: none
+# notes: On a named branch, four publications around its sixteenth each meet contention at the load and then lose their
+# notes: acknowledgement, and so does the merge into main. Every row lands once and survives a restart.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- mutate
+branch create b
+--- expect ok
+
+--- loop $i 1 14
+--- mutate branch: b
+query bump($n: I32) { update Person set { age: $n } where name = "alice" }
+--- params
+{"n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.load_state
+occurrence: 1
+action: contention
+scope: next_step
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: b
+query w1() { insert Person { name: "w1", age: 101 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.load_state
+occurrence: 1
+action: contention
+scope: next_step
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: b
+query w2() { insert Person { name: "w2", age: 102 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.load_state
+occurrence: 1
+action: contention
+scope: next_step
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: b
+query w3() { insert Person { name: "w3", age: 103 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.load_state
+occurrence: 1
+action: contention
+scope: next_step
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: b
+query w4() { insert Person { name: "w4", age: 104 } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query on_main() { insert Person { name: "m", age: 1 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.load_state
+occurrence: 1
+action: contention
+scope: next_step
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch merge b into main
+--- expect outcome: merged
+
+--- restart
+
+--- query
+query main_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 13}
+{"p.name": "m", "p.age": 1}
+{"p.name": "w1", "p.age": 101}
+{"p.name": "w2", "p.age": 102}
+{"p.name": "w3", "p.age": 103}
+{"p.name": "w4", "p.age": 104}
+--- expect shape
+p.name: String
+p.age: I32

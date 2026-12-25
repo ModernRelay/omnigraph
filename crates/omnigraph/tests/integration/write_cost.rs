@@ -34,7 +34,7 @@ use crate::helpers::{
 // ── (A) The internal-table LOCK — the acceptance test for step 2 (compaction) ──
 //
 // The `__manifest` scan on a write must be O(1) in commit-history depth **on a
-// compacted graph**. Graph lineage lives in `__manifest` (RFC-013 Phase 7 — the
+// compacted graph**. Graph lineage lives in `__manifest` (RFC-013 — the
 // `_graph_commits`/`_graph_commit_actors` tables are retired), so the manifest scan
 // also covers the lineage and actor rows the authenticated write path appends.
 // Without internal-table compaction these scans are O(fragments) and grow forever;
@@ -129,7 +129,7 @@ async fn ensure_indices_manifest_reads_are_flat_in_history() {
     .await;
 }
 
-/// RFC 0067: the index writer arms no recovery sidecar either. A pass with
+/// ADR 0067: the index writer arms no recovery sidecar either. A pass with
 /// work on one table writes and deletes no control object.
 #[tokio::test]
 async fn ensure_indices_writes_no_control_object() {
@@ -206,7 +206,7 @@ async fn schema_apply_writes_no_control_object() {
     );
 }
 
-/// RFC 0067: a branch merge arms no recovery sidecar either. A fast-forward
+/// ADR 0067: a branch merge arms no recovery sidecar either. A fast-forward
 /// merge with one table effect writes and deletes no control object.
 #[tokio::test]
 async fn branch_merge_writes_no_control_object() {
@@ -247,7 +247,7 @@ async fn branch_merge_writes_no_control_object() {
     );
 }
 
-/// RFC 0067: Optimize with compaction work on one table stages the rewrite
+/// ADR 0067: Optimize with compaction work on one table stages the rewrite
 /// detached, publishes its pin, and writes or deletes no control object (the
 /// adjacency artifact is written only when an edge table advances).
 #[tokio::test]
@@ -425,7 +425,7 @@ async fn data_table_reads_split_into_flat_opener_and_scan_flat_with_session() {
         curve.push((d, io));
     }
 
-    // RFC 0067: a write on a warm handle opens nothing. The writer stages on
+    // ADR 0067: a write on a warm handle opens nothing. The writer stages on
     // the handle the previous write landed in the read-handle cache, so the
     // opener term is zero at every depth; the flat assertion below therefore
     // pins zero, and a non-zero opener read here means a write-side open
@@ -485,7 +485,7 @@ async fn branch_claim_adds_no_request_to_a_write() {
 /// documented ceiling. Fails the moment a change *adds* a round-trip on the write
 /// path — the "no new round-trip" guard.
 ///
-/// Two folds keep the count low: RFC-013 Phase 7 put the `graph_commit` +
+/// Two folds keep the count low: RFC-013 put the `graph_commit` +
 /// `graph_head` rows in the same publish merge-insert (no extra `__manifest`
 /// write/scan per commit), and RFC-013 P2 collapsed the publish path's FOUR
 /// `__manifest` scans (table locations + version entries + tombstones + a
@@ -674,7 +674,7 @@ async fn write_schema_io_is_bounded_to_capture_fence_and_effect_gate() {
     assert_eq!(exists_delta, 0, "a write probes no schema contract file",);
     assert_eq!(
         write_text_delta, 0,
-        "a detached write arms no recovery sidecar (RFC 0067): no control-object write",
+        "a detached write arms no recovery sidecar (ADR 0067): no control-object write",
     );
     assert_eq!(
         delete_delta, 0,
@@ -917,7 +917,7 @@ async fn load_csv_reuses_endpoint_reads_and_falls_back_under_a_small_pool() {
         let source_dir = tempfile::tempdir().unwrap();
         let csv_path = source_dir.path().join("knows.csv");
         std::fs::write(&csv_path, "from,to\nAlice,Bob\nBob,Alice\n").unwrap();
-        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Merge] {
+        for mode in [LoadMode::Overwrite, LoadMode::Append, LoadMode::Replace] {
             let mut counts = Vec::new();
             for budget in [3 * 1024 * 1024, 150 * 1024 * 1024] {
                 let policy = ExternalBlobPolicy::allow(vec![

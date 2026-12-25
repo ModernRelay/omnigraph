@@ -1882,11 +1882,7 @@ mod tests {
                 table: table.to_string(),
                 checks,
                 removal,
-                delta: match mode {
-                    LoadStmtMode::Overwrite => DeltaClass::Replace,
-                    LoadStmtMode::Append => DeltaClass::Insert,
-                    LoadStmtMode::Merge => DeltaClass::Upsert,
-                },
+                delta: mode.delta(),
                 deleted_ids: Vec::new(),
             }],
             committed: JudgedSide::Base(db.snapshot().await),

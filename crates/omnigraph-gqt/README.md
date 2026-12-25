@@ -4,13 +4,9 @@ GQ describes operations; GQT describes the scenario and expectations; DST
 controls execution. This private test package is not shipped in release builds.
 Every `.gqt` file under `cases/`, including subdirectories, is one test
 in the complete corpus. Test names retain the path relative to `cases/`.
-Shared cases live directly under `cases/`; v2-specific cases live under
-`cases/v2/`, with plan assertions under `cases/v2/planner/`.
-These directories organize the corpus. Every case runs on engine v2, the one
-engine; a case's `set engine = v2;` line changes nothing, and discovery never
-selects an engine.
-The format contract and future extensions live in
-[RFC 0045](../../docs/rfcs/0045-gq-logic-tests.md).
+All cases run on engine v2. For examples of plan assertions, see
+[`cases/v2/planner/`](cases/v2/planner/). The syntax is in
+[FORMAT.md](FORMAT.md).
 
 ## Slow cases
 
@@ -83,28 +79,81 @@ the run by name, so nothing outside the root is ever read; a foreign file
 (a stray dotfile, say) is ignored. Each run of the replay pair starts from the
 root again, and the report's observations name the root; a saved report of
 such a run still does not replay, since the root is not frozen by the report.
-`--store` refuses files with schema and seed and server targets everywhere.
+`--store` refuses server targets everywhere. For a case with schema and seed it
+names a fixture store, described below.
 Direct-engine memory storage and cloud fixture initialization fail admission
 explicitly.
 
 `--base <URI>` beside `--store` opens the store root as a shallow clone of the
-graph at the base (`Omnigraph::open_clone`, the graph shallow clone RFC): the
+graph at the base with `Omnigraph::open_clone`
+([Graph shallow clone](../../docs/adr/2026-11-10-graph-shallow-clone.md)). The
 root starts empty, or as the clone an earlier run left there, every read of an
 object it does not hold falls through to the base, every write and every
 delete marker lands under the root, and the base is never written. Both are
 roots of one backend, `file://` directories or `s3://` prefixes of one
 endpoint. The root is the caller's to get right: a root that holds another
-graph, or a clone root built over another base, is not detected (the RFC,
-What a caller observes) and answers from what it holds. It is admitted on the
+graph, or a clone root built over another base, goes undetected and answers
+from what it holds. It is admitted on the
 direct engine only: `--base` without `--store`,
 beside `--server`, or with a DST environment selected is refused. A
 `--- restart` reopens the root over the same base. The cases under
-`tests/fixtures/runner/clone/` are the RFC's first four observations run with
-both options over a base that holds a branch beside `main` (the first case,
+`tests/fixtures/runner/clone/` exercise both options over a base that holds
+a branch beside `main` (the first case,
 run with `--store` alone, gives it that branch): a clone reads the branch,
 deletes it, and after a restart still lacks it, while the base and a second
 clone keep it; `runner_dispatch` runs them over a local base and, with
 `OMNIGRAPH_S3_TEST_BUCKET`, against a bucket.
+
+For a case with schema and seed, `--store <dir>` or
+`--store s3://bucket/prefix` names a fixture store, which keeps the graph the
+case declares. The first run builds that graph once, as a frozen base; every
+later run opens the base and seeds nothing. The store is the benchmark's
+([benchmarks](../../benchmarks/README.md)), with its layout, key, lease,
+manifest and checks: a base lies at `bases/format-<n>/<key>/root/`, its
+`base-manifest.json` beside it. The key covers the schema, the seed, the
+branches, whether the graph is indexed, the catalog it is born on, the storage
+format and the location, and nothing else of the case, so an edited
+expectation finds the same base and two cases with one fixture share it. The
+run prints `GQT base: built <root> key=<key>`, or `found` in place of `built`,
+and the report keeps the same facts under `fixture_base`. The printed root is
+a graph, which a case without schema and seed opens with `--store`.
+
+A fixture store is a directory path or an `s3://` prefix, never a `file://`
+URI, and a location that is itself a graph is refused. An S3 store needs a
+declared `s3-compatible` environment of the direct engine.
+`--bases <dir | s3://bucket/prefix>`, repeatable, names other locations to
+find a base in, in order; one that is in none of them is built in the last.
+The store and the locations are all directories or all S3 prefixes.
+`--no-build` refuses a base that no location holds (`dataset_store_miss`).
+Both options need `--store` and a case with schema and seed, and `--base` is
+refused for such a case.
+
+On the direct engine each pass of the case runs on an empty clone root under
+`clones/` in the store, opened over the base as `--base` opens one. The run
+deletes its clone roots whether it passed or failed, unless a worker could not
+be stopped, then checks that the base's objects are unchanged. Under
+`omnigraph-engine-dst` every execution reads the base through, as it reads a
+`--store` root, and takes no clone; that check is skipped there, since the
+store that reads the base has no write path. A DST environment takes a local
+store only. Such a run does not replay.
+
+A worker of its own finds or builds the base, for at most an hour and outside
+the case's `timeout_ms`. Finding one reads every object of a local base (an S3
+base is listed) and digests the graph's content, once per case. A base that
+another run is building is waited for up to the case's `timeout_ms` and then
+refused (`dataset_store_busy`). A build that fails leaves its lease,
+`building.json`, and the message names it: delete the entry before building
+again. The base's manifest is limited to 4 MiB and lists every object of the
+graph, so a fixture of several thousand commits can exceed it. That is known
+only after the build; the run then refuses the case, names both sizes and
+deletes what it built.
+
+Refused before anything is built: `# writer: held`, a node type without
+`@key`, a node type with a composite index, a fixture above the benchmark's
+source limits (512 KiB of text, 256 KiB as a plan), and an S3 store under
+`OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`. `--- expect requests` counts from a
+handle that has just opened the base, not from the one that seeded, so a case
+meant to count alike both ways starts with `--- restart`.
 
 With `--server <URL> --graph <ID>` (plus `--token <TOKEN>` on a
 token-protected deployment), the declared `omnigraph-server` environments run
@@ -129,7 +178,7 @@ capability tables `omnigraph-gqt --grammar` prints (each route offers a set of
 capabilities, each section, pin and flag needs one; the server offers none
 beyond the statements it serves): `--- restart`,
 `--- concurrent`, seam directives, settings steps and settings prefixes on a
-control or `show` step, `--- expect plan`, `--- expect requests`, `--- expect same as v1`, the
+control or `show` step, `--- expect plan`, `--- expect requests`, `--- pin`, the
 `# traversal:` pin, the `# writer:` pin, and queries that need indices (`search`, `fuzzy`,
 `nearest`, `rrf`). The `--- expect shape` section is not judged under a
 server target: it holds the executor's Arrow schema against the compiler's,
@@ -151,7 +200,7 @@ store argument and refuses a file without schema and seed.
 
 One engine instance survives ordinary steps and expected errors. Only
 `--- restart` drops the engine and reopens the same storage. A case owns one
-session ([Session settings](../../docs/rfcs/2026-09-16-session-settings.md)) for
+session ([Session settings](../../docs/user/queries/settings.md)) for
 its lifetime: a `--- mutate` step of only `set` and
 `reset` lines expects `ok` and changes that session for the steps that follow,
 across a restart; a `set` prefix before any other body applies to that step
@@ -188,8 +237,9 @@ cluster-backed server by
 fixture recipe may end in the step: the optimized store is then a fixture of
 its own ([benchmarks](../../benchmarks/README.md)).
 
-A write's commit id can be bound for the rest of the case (RFC "Unpublished
-graph commits"): `--- bind commit $name`, an empty section directly after the
+A write's commit id can be bound for the rest of the case
+([Unpublished graph commits](../../docs/adr/2026-10-10-unpublished-graph-commits.md)).
+`--- bind commit $name`, an empty section directly after the
 `--- expect` of a mutation declaration, a `branch merge` or a `commit publish`
 expected to succeed, binds the receipt's commit id to `$name`
 (`$[a-z][a-z0-9_]*`); a write that published no commit fails the step. A
@@ -199,7 +249,8 @@ and a commit statement whose whole quoted operand is the name,
 bound id, as is a `branch create <branch> from commit "${name}"` whose
 commit is the whole quoted operand; these are the places `${` may appear in a statement
 body, and the engine receives an ordinary literal. A mutation declaration
-`as unattached branch on "${name}"` (RFC "Unattached graph branches") is
+`as unattached branch on "${name}"`
+([Unattached graph branches](../../docs/adr/2026-10-11-unattached-graph-branches.md)) is
 substituted the same way, and a `--- params` body may spell a bound name,
 `{"base": "${name}"}`, beside the loop variable; a `--- mutate` header without
 `branch:` sends no request branch on the served path, so a child write
@@ -207,7 +258,17 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
-A `--- query` step may hold a branch control read (RFC 0030 §8.5):
+A `--- mutate` header that holds a mutation declaration takes two more
+arguments beside `branch:`, in any order. `from: <base>` names the branch a missing `branch:` is created from before
+the mutation runs on it. `if_commit: $name` names a bound commit as the head
+the write requires: the head of `branch:` when that branch exists, and the
+head of `from:` when it does not. The engine targets call the entry point
+that takes a base when the header names one; the served target sends `from`
+in the body and takes the conditional route when the header names a head. A
+statement, a `load csv` and a settings step take neither argument.
+
+A `--- query` step may hold a [branch control read](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L787-L807)
+from ADR 0030. The supported forms are
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,
 `branch merge-base <source> [into <target>]` or
 `branch merge <source> [into <target>] dry run`. It takes `unordered`,
@@ -283,7 +344,7 @@ edge_ri <edge> <from|to> <Node>: access <delta|probe|scan>`; `load validate
 cardinality <edge> <from|to> <Node>`; `load validate retained_edges <node>
 <edge> <from|to>: access <delta|probe|scan>`; `load validate source_cardinality
 <node> <edge>: access <delta|probe|scan>`; `load write: <overwrite fragments|append strict_insert|
-merge upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
+replace upsert|upsert upsert>`; `load executed: partitions <n> rows <m>`. The validate lines
 are the one `Validate` node's checks. Tables are qualified (`node:Person`, `edge:Knows`);
 an endpoint's referenced type is bare. A served environment refuses the
 section at admission, since the wire answer carries no plan.
@@ -303,7 +364,7 @@ An ordinary `--- seed` contains JSONL and loads with overwrite semantics.
 one table batch per commit in recipe order. Later steps reuse that recipe:
 
 ```yaml
---- load generate: v1 seed: 42 mode: merge branch: work
+--- load generate: v1 seed: 42 mode: replace branch: work
 tables:
   - kind: node
     name: Person
@@ -319,8 +380,8 @@ tables:
 --- expect ok
 ```
 
-The schema declares the types and keys. A load requires `mode: append` or
-`mode: merge`; `branch:` defaults to `main` and must already exist. Its expect
+The schema declares the types and keys. A load requires `mode: append`, `mode: upsert` or
+`mode: replace`; `branch:` defaults to `main` and must already exist. Its expect
 is `ok` or `error: <substring>`, with no params, affected-count, row or shape
 section. Table batches publish independently; a later failure does not undo
 earlier batches. A node batch therefore carries no edges, and a node type that
@@ -478,9 +539,9 @@ scope: next_step
 
 The four fields `at`, `occurrence`, `action` and `scope` are required, and
 `subject` is optional. `at` names a decision seam in the engine's catalog
-(`omnigraph::seams::catalog`, RFC 0066) or a store place in `STORE_PLACES`
+(`omnigraph::seams::catalog`, ADR 0066) or a store place in `STORE_PLACES`
 (`omnigraph-dst`); a store place requires `subject`, a glob over the object's
-root-relative name (RFC 0066 §Design Subjects), and a block whose catalog
+root-relative name (`Subject` in `crates/omnigraph-core/src/seams/store.rs`), and a block whose catalog
 entry or row declares no subject refuses it; a decision seam that declares a
 store effect carries its own subject, which a case does not restate. Quote a
 subject that begins with
@@ -527,8 +588,8 @@ with `seam_unobserved`. Text in data or an error cannot satisfy this check.
 There is no `--- fault` section: a fault injected at the object store is a
 `--- seam` naming a store place or a decision seam that declares a store
 effect, and a `--- fault` section is refused with a pointer to `--- seam`.
-The store places, their methods and the actions each honors are RFC 0066's
-table; a place-and-action pair outside it, or listed but not implemented, is
+The store places, their methods and the actions each honors are the
+`STORE_PLACES` table in `crates/omnigraph-dst/src/store_places.rs`; a place-and-action pair outside it, or listed but not implemented, is
 refused at admission naming the table row. An old `--- fault` block
 converts by renaming the section and its `return_error` action to
 `action: fail`; `at`, `occurrence` and `scope` keep their names. The DST runner
@@ -562,7 +623,7 @@ r1: ok
 A session is `<label>[ x<n>][ on <branch>]: <statement>` at column 0,
 continued on the lines that follow: one query or mutation declaration with
 no parameters, a `branch merge <source> into <target>`, or a `load
-generate: v1 seed: <u64> mode: <append|merge>` recipe on the indented lines
+generate: v1 seed: <u64> mode: <append|replace|upsert>` recipe on the indented lines
 after it, on `main` unless `on <branch>` says otherwise. A block declares
 at most four labels. `x<n>` declares `n` workers `<label>.0` to
 `<label>.<n-1>` with the same statement (a scripted host admits at most 8
@@ -579,7 +640,7 @@ block's pass count, a smaller block cycling its own orders. A session's authorit
 times its write prepared again after `ReadSetChanged`, the engine's
 pre-effect reprepares plus the host's own retries (up to 32): a measurement
 in the block's detail beside the grants and wall times, not replay-compared
-(two replays of one DST seed can differ) and named by no expect line.
+and named by no expect line.
 Every session is a `Session` over the case handle, so the
 sessions share its in-process locks the way a server's requests do.
 `order:` closes a scripted block: comma-separated entries,
@@ -605,13 +666,18 @@ For replay, session observations and result evidence are grouped in declaration
 order. Each session's event order and values are preserved; completion timing
 does not determine report order.
 
-Nothing drives the paused clock while a session waits on the script (RFC
-0045 §Concurrent block says why): the runtime idles and tokio moves the
+Nothing drives the paused clock while a session waits on the script: the runtime idles and tokio moves the
 clock only to the earliest pending timer, never while a task of its own
-blocking pool runs, so a session's work on a foreign thread takes no
-virtual time; Lance's CPU pool is a second runtime the paused clock does
-not see, so a hop onto it that overlaps another session's modeled sleep
-wakes before or after that one jump, a one-tick window Lance owns. A
+blocking pool runs. Lance's CPU pool is a second runtime that rule does
+not cover, so the universe covers it itself (`omnigraph-dst`,
+`environment/lance_cpu.rs`): the runner's worker is alone in its process,
+so its universe keeps a job of its own on each thread of that pool, so a
+job of Lance's can only queue, runs the queue only while its own thread is
+stopped (before it parks and around every poll, once its own blocking pool,
+where a query operator's body is polled, is quiet), and polls a session a
+job woke again at once. A call onto the pool is therefore
+atomic under the paused clock: it takes no virtual time, and its caller
+goes on before any other session is polled. A
 timer farther than the block's work fires the moment a session parks with
 nothing nearer pending, so the engine's commits run without Lance's commit
 timeout under simulation (`lance_commit::commit_builder`) and any other
@@ -811,6 +877,10 @@ The optional `# traversal: auto` header prepares indexes while leaving mode
 selection to the cost model. Without a traversal header or another index
 requirement, a fixture does not build indexes. `indexed` and `csr` prepare
 indexes and force their respective paths.
+A `--- pin` section fixes one cost decision of one query step to a choice
+(`access_path $e: id_lookup`), so a case runs the choice the cost rule does
+not make on its fixture; a pin the plan did not take fails the step
+([FORMAT.md](FORMAT.md#pins)).
 
 The optional `# csv_slice_bytes: <n>` header sets the source bytes one
 `load csv` parse partition owns and the slice it reads at once, 8 MiB without
@@ -824,6 +894,19 @@ overwrite chunk holds before a Lance writer takes it, Lance's file target
 fragments before its last record is judged and pins what a late refusal leaves
 behind. An in-process pin: a server target refuses it.
 
+The optional `# catalog: chain` or `# catalog: log` header states the catalog
+implementation the case's expectations hold under: `chain` for a case whose
+expectations name `__manifest` versions (a scripted `put` or `head` of
+`__manifest/_versions/`), `log` for one that names log entries. It is a
+requirement and selects nothing: which implementation a run uses is the
+runner's second-publisher input alone. A run on the other implementation plans
+the case's executions, runs none of them, prints a `GQT not run:` line and
+passes, and its report lists each execution under `not_run` as `unselected`.
+A case with no header runs under both. A served run installs no second
+publisher, so a case that requires `log` never runs through a server; a case
+run in process is on the first implementation, so one that requires `log`
+prints the same line there and is not run.
+
 The optional `# writer: held` header makes the case's process the writer of
 `main`: the runner claims the branch's writer epoch through
 `Omnigraph::claim_branch_writer` once the fixture has loaded and before the
@@ -833,7 +916,7 @@ claim is one `__manifest` version outside every step: it moves no head and
 no measured step carries its requests; under `--measure` they are the `setup`
 label's. The pin runs on the case's own schema and seed only: `--store`
 refuses it, and so do a bench dataset recipe and a bench workload file,
-because the claim would stay in a store the case does not own and no command
+because the claim would stay in a store that outlives the case and no command
 claims a branch back in this release. An in-process pin: no route claims, so a
 server target refuses it.
 
@@ -861,7 +944,27 @@ indexed_scan ran csr`, `anti join $p: key_set ran id_lookup`, whose sides are
 the block's keys fetched by id): the side of the node's declared switch the
 run took, read from the execution report of the same run (the last attempt of
 the node's row, joined to the explain row by the node's `id`); it fails when
-the run recorded no side on that node or another side. A `scan <Type>[ as $var]: sent <=
+the run recorded no side on that node or another side. A `ran <side>` takes a
+tail that claims where the run took that side and the number it had counted
+there, read from the same report's `switches`, the
+[run-time choices](../../docs/user/queries/cost-decisions.md#run-time-choices)
+of the node in the pass of its last attempt. On an `expand` line: `, at start
+from <n> rows` (the traversal counted a first frontier of `<n>` rows before the
+first hop, asked its cost rule, and started on the mode it ran), `, at hop <h>
+from <n> rows` (it switched to the CSR at the top of hop `<h>`, from `<n>`
+frontier nodes) or `, at batch from <n> rows` (a one-hop traversal switched
+before walking an input batch, the first included, with `<n>` input rows
+read). On an `anti join` line: `, from
+<n> keys` (the block weighed `<n>` distinct keys of its pattern against its
+outer table and took the side it ran). After `hash join $var ran id_lookup`:
+`, refused under <n> bytes` (the query's memory pool of `<n>` bytes refused the
+join's build, which is why it looked ids up; the bytes at which it refused are
+in the profile and follow what else the query held). Every `<n>` is digits
+alone. A tail fails when the run made no such choice, as on a pinned traversal,
+which asks no rule, or when it counted another number; the failing directions
+live in the crate's unit test. Where another traversal of the query builds the
+CSR while this one runs, the place and the rows of its tail follow the
+schedule, so such a tail is claimed under a DST environment. A `scan <Type>[ as $var]: sent <=
 <n>` line claims the work the selected scans did: the rows each sent in the
 run, summed over its attempts, read from the same execution report by the
 node's `id`, at most `n` (an attempt that never polled the scan sent no
@@ -872,7 +975,14 @@ not say (a consumer that stopped early leaves a floor, not a count). A line
 that fails is the step's failure, which no `expect` form pins, so the failing
 directions live in the crate's unit test. It is the one line that
 sees a scan reading a whole type for an answer that needed a few rows, which
-the rows and the plan shape both hide. A `scan <Type>[ as $var]: ranked
+the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
+<exact|at_most|estimate>` or `expand $src <Edge> $dst: rows <n> <kind>` line
+claims the planner's own row estimate of the node, read from the explain
+document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
+digits alone, no sign); it fails when the node carries none or states another
+number or kind. On a hash join's destination the selected scan is the build
+scan, whose record is its own table read; the join's own estimate has no
+line. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -908,8 +1018,9 @@ Every successful inspected query also holds the document's `decisions` to its
 own physical plan, without a plan section: every `HashJoin`, every `Expand`
 that lists an alternative, every hydrated binding and every `key_set` block
 has a record with its choice (an `Expand`'s also with its
-`frontier_estimate`), and no more records than nodes; every record stands on
-such a node, on an id-lookup scan or on a `correlated` block, with that
+`frontier_estimate`), and no more records than nodes; a decision the plan's
+settings list as pinned has no record, and a record of it fails the step;
+every record stands on such a node, on an id-lookup scan or on a `correlated` block, with that
 node's input as its `rows_of`, an `early` one on the scan of its binding; and
 every `rows_of` has a row in the execution report. The second arm of an `rrf`
 plan is a copy of the first, so one record stands for both arms' nodes and
@@ -923,6 +1034,13 @@ nearest arms must report both, while a BM25 sibling is not selected. A missing
 scan, missing report, or missing diagnostic fails the assertion. Other attempts
 may have no metrics, and their positions are never renumbered. The clause is
 refused on BM25 and takes no duration or counter value.
+
+Every successful inspected query also holds its physical plan to the places a
+row estimate is left out, without a plan section: a node prints no
+`properties.estimate` only over an edge selection, on a type the snapshot
+holds no count for (a scan whose rows are unknown, an expand whose `versions`
+hold a `null`), in the second arm of an `rrf`, or where a node it is estimated
+from prints none; any other node without one fails the step.
 
 Every successful inspected query also validates any ANN diagnostics without
 requiring a plan section: known counter/timing names with unsigned integer
@@ -963,7 +1081,7 @@ load validate source_cardinality <node-table> <edge-table>: access delta|probe|s
 load validate removal <table>: scan|none
 load write: overwrite fragments
 load write: append strict_insert
-load write: merge upsert
+load write: replace upsert
 load pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ partitions <n>][ after <n>[, <m>]]
 load executed: partitions <n> rows <m>
 load executed <Node>: rows <m>
@@ -982,7 +1100,7 @@ one `I32`, `I64` or `U32` `@key`; `judged`, after the drain, otherwise.
 `load validate removal` claims the node's `removal`: `scan` when the plan
 finds the committed ids an overwrite removes, `none` when no planned check
 reads them (an empty committed table, a node target no edge type references,
-an edge target, append and merge).
+an edge target, append, upsert or replace).
 `load write` claims the `FragmentWrite` node's mode and adapter.
 `load pipeline` claims one entry of the document's `pipelines` by position:
 its source node, its streaming operators in run order, the sink it drains
@@ -1053,30 +1171,14 @@ table_data.put = 1
 manifest_* <= 8
 ```
 
-## Reference comparison
+## Updating cases to format 2
 
-A query step may end with `--- expect same as v1`, directly after its
-`--- expect shape` or `--- expect plan`; the section has no body. The runner
-runs the step's query again on a copy of the case session carrying the frozen
-engine v1 (`omnigraph_reference_engine::ReferenceEngine`, the crate
-`omnigraph-reference-engine`, installed through `Session::with_read_executor`)
-and compares its rows with v2's, ordered or unordered as the step's
-`--- expect` says. The step's own rows expect still applies; the comparison is
-added to it.
-
-```text
---- expect unordered
---- expect shape
-p.name: String
---- expect same as v1
-```
-
-A v1 error, a v1 gate refusal included, or a row difference fails the step.
-The section is refused on a mutate step, an error expect, `show` and
-`branch list`. The DST runner skips the comparison. The reference answers
-`not { ... }` blocks only among the correlated blocks, and refuses count
-predicates and a string `nearest` argument, so a step using those carries no
-`expect same as v1`.
+Format 2 removes the comparison with the retired engine. Delete the
+`--- expect same as v1` line from each affected query step. Keep the expected rows,
+their ordering mode, `--- expect shape` and any `--- expect plan` or
+`--- expect requests` sections. Run `omnigraph-gqt --check <path>` to
+validate the file, then run the case to check the results. Generated
+fixtures still use `generate: v1`.
 
 ## Run and reproduce
 
@@ -1096,6 +1198,7 @@ cargo run --bin omnigraph-gqt -- --replay ../../target/gqt-artifacts/invocation-
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure
 cargo run --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --trace
 cargo run --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run --bin omnigraph-gqt -- --store /path/to/fixtures cases/dst_restart_preserves_rows.gqt --target omnigraph-engine
 cargo run --bin omnigraph-gqt -- --check cases/dst_restart_preserves_rows.gqt
 cargo run --bin omnigraph-gqt -- --check --json cases/
 cargo run --bin omnigraph-gqt -- --explain missing_expect
@@ -1140,7 +1243,8 @@ reads, and every `--check --json` object carries the latter as
 
 `--store` may precede or follow the case paths. External-store reports retain
 the URI and step evidence, but cannot replay: the report does not freeze the
-store contents. `--- restart` reopens that same root.
+store contents. `--- restart` reopens that same root. Both hold for a run on a
+fixture store.
 
 `--trace` saves diagnostic JSONL for each selected DST attempt, including
 both runs of every seed. It requires at least one selected DST environment;
@@ -1161,7 +1265,9 @@ attempt, the step's explain document and the same run's profile rows as one
 JSON file, `<dir>/documents/<stem>/attempt-<n>/<seq>-step-<ordinal>.json`,
 with the keys `step`, `query`, `explain` and `profile`; the sequence counts
 the attempt's documents in run order, so a looped step's generations stay
-apart. The file is written before the step's expectations are read, so a
+apart. The document of a step with a `--- pin` section, and of no other, also
+has the key `pins`: the section's pins in order, each as its `pass`, its
+`bindings` and its `choice`. The file is written before the step's expectations are read, so a
 failing step leaves one too, and the attempt names its directory in the
 invocation report (`documents`). Without `--artifacts` no document is
 written. A document the worker could not write is a `documents_failed` line,
@@ -1400,7 +1506,9 @@ every seed's two executions together.
 The supervisor freezes the case bytes and selection before graph setup. Workers
 consume that input rather than reopening the case. The executable digest and a
 build-time source revision/content digest bind reproduction to the tested build.
-Each worker verifies those identities. Workers start with a cleared environment
+Each worker verifies those identities. The supervisor hashes the executable once and
+names the file it read to its workers, so a worker hashes it again only when it runs
+from another file. Workers start with a cleared environment
 and explicit pool/entropy settings, preserving no inherited fault configuration.
 
 Every file invocation retains a JSON summary under workspace
@@ -1430,36 +1538,67 @@ unset, empty, or `0` leaves it disabled. Other values, including non-UTF-8
 values, produce an `invalid_case` report before execution or rewriting.
 Replay ignores this variable and refuses saved blessing invocations.
 
-`OMNIGRAPH_GQ_ENGINE` names the initial `engine` setting for direct and
-DST case sessions, the baseline `reset engine` restores. It accepts only `v2`,
-empty or unset, all three meaning engine v2, the setting's one value; engine
-v1 is reached only through `--- expect same as v1`, never through this
-variable.
+`OMNIGRAPH_GQ_ENGINE` sets the initial `engine` for direct and DST case
+sessions. Leave it unset or empty, or set it to `v2`. All three select
+the same plan runner, including after `reset engine`.
 
-Invocation reports freeze the engine in the worker input before clearing the
-worker environment, and replay uses the recorded value. An input without the
-field means `v2`. Engine input is covered by the report's input digest, and
-the executable and source identity checks still apply. Any other value, `v1`
-and non-UTF-8 values included, produces an `invalid_case` report before
-workers start, including on replay.
+Invocation reports capture the engine in the worker input and its digest.
+Replay uses the recorded value. A missing field means `v2`. Any other
+value, including non-UTF-8 input, produces an `invalid_case` report before
+workers start, including on replay. Executable and source identity checks
+still apply.
 
-`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the second publisher a direct or DST
-worker installs on the engine's publisher seam before it opens a graph: `off`,
-empty or unset for none, so every coordinator holds the `__manifest` publisher
-alone; `forwarder` for a publisher in front of it that hands every call on, so
-the store is written exactly as under `off`. It is an input of the runner and
-not a setting: a case cannot `set` it.
+`OMNIGRAPH_GQ_SECOND_PUBLISHER` names the catalog implementation the graphs a
+direct or DST worker creates are born on: `off`, empty or unset for the
+binary's own stamp, the `__manifest` chain; `graph_log` for the graph log,
+which the worker selects by configuring the process's catalog format as the
+log before it opens a graph, so every publication of a graph it creates is one entry under
+`__log/entries/` below the graph root, committed through the first writer's
+loop in place of a `__manifest` version, and every read of the catalog is the
+log reader's. The log's writes and reads go through the engine's own store, so
+a case's request counts and its `--- expect requests` rows are the log's under
+`graph_log` and the chain's under `off`; a case whose counts differ between the
+two names the implementation it counts (`# catalog:`, above) and is not run
+under the other. It is an input of the runner and not a setting: a case cannot
+`set` it or choose it.
 
 Invocation reports freeze a value other than `off` in the worker input, and
 replay uses the recorded value; an input without the field means `off`, so the
-input digest of an `off` run is unchanged. Under `forwarder` each worker report
-carries one `second_publisher` evidence row with the value and the count of
-graph publications made through the forwarder, and a case whose inline seed
-loaded rows fails with `environment_changed` when that count is zero. A served
-case is refused: its executions reach the engine through a server's routes,
-and no count is defined for them. So is a case run in process. Any other
-value, non-UTF-8 values included, produces an `invalid_case` report before
-workers start, including on replay.
+input digest of an `off` run is unchanged. Under `graph_log` a worker also
+installs a forwarding reader on the engine's reader seam, the one place the
+coordinator's reads of catalog rows get their reader, so every such read and
+every freshness probe is counted; a case whose rows all come from the
+publisher's acknowledged image reads no row through it, so the count is
+evidence and not a verdict, and it rides the report's measurements, outside
+the replay comparison, since how many scans the coordinators of a free-running
+block make follows their interleaving. Each worker report carries one
+`second_publisher` evidence row with the value, the count of log entries the
+worker's publications appended and saw acknowledged (the genesis entry of
+every graph it created among them; an entry whose acknowledgement was lost and
+not read back is not counted) and the number of failures, then one
+`second_publisher_finding`
+row per failure with its code and its detail. The one failure: a case whose
+inline seed loaded rows and appended no entry, `environment_changed`, so the
+job cannot pass with the variable unread. It names the result of a case that
+was otherwise green; a case that already failed for another reason keeps that
+result, and the failure stays in its evidence. A served case is refused: its
+executions reach the engine through a server's routes, and no count is defined
+for them. So is a case run in process. Any other value, non-UTF-8 values
+included, produces an `invalid_case` report before workers start, including on
+replay.
+
+A graph's catalog is fixed when it is created and no stamp in the store names
+it, so the runner looks before any worker starts: a local root with an entry
+under `__log/entries/` was born on the graph log. Under `graph_log`, `--store`
+takes such a root, on the direct engine or read through under
+`omnigraph-engine-dst`, and with `--base` the base must be one; every other
+root is `invalid_case`, a bucket root included, since the runner looks in a
+`file://` directory alone. Under `off` a local `--store` or `--base` root born
+on the log is `invalid_case` too, and the message names the input to run it
+under; a bucket root is not looked at, so one born on the log fails when its
+graph is opened. A fixture store holds bases of both catalogs: the catalog is a
+term of a base's key, and the runner checks that the base it acquired holds log
+entries exactly when the worker runs on the log.
 
 `OMNIGRAPH_GQ_BLESS=1` is supported only for a case declaring one direct-engine
 environment. A subset selection cannot bless a multi-environment case. It rewrites a failing row or shape expectation and still returns
@@ -1483,8 +1622,7 @@ retired name from lingering. A case that must run one value writes it in a
 `omnigraph-gqt-core` owns the format, ordinary execution and expectation checks.
 It runs over a supplied `Session` and uses an explicit host for observations
 and operation boundaries. The GQT runner owns process isolation, discovery,
-DST scheduling, reference comparisons and measurement reports. Core has no
-build script or engine `test-util` dependency.
+DST scheduling and measurement reports.
 
 Run both packages to include the shared format and executor tests:
 

@@ -1,13 +1,13 @@
-//! Engine-layer policy enforcement (MR-722 chassis core, PR #2 + PR #3).
+//! Engine-layer policy enforcement.
 //!
 //! These tests exercise `Omnigraph::with_policy()` + every `_as` writer
 //! via the SDK directly — *no HTTP layer involved*. They're the proof
 //! that engine-layer enforcement works for embedded callers and CLI
 //! direct-engine writes, not just server requests.
 //!
-//! PR #2 wired `apply_schema_as`. PR #3 fans the same `enforce()` call
-//! out to the remaining six writers — `mutate_as`, `load_as`,
-//! `ingest_as`, `branch_create_as` / `branch_create_from_as`,
+//! The same `enforce()` call guards `apply_schema_as` and the other
+//! writers — `mutate_as`, `load_as`,
+//! `branch_create_as` / `branch_create_from_as`,
 //! `branch_delete_as`, `branch_merge_as`. The maintenance entry points —
 //! `optimize_as`, `ensure_indices_as` / `ensure_indices_on_as`,
 //! `rebuild_full_text_indices_on_as` (`maintain`) and `cleanup_as`
@@ -18,6 +18,7 @@
 //! actor — and both together pin the action × scope shape to match the
 //! HTTP-layer authorize_request convention so engine and HTTP fire the
 //! same Cedar decision.
+#![recursion_limit = "512"]
 
 mod helpers;
 
@@ -38,15 +39,15 @@ use helpers::*;
 /// reject as unknown) but has no permit rule and is therefore implicitly
 /// denied for every action.
 ///
-/// The rule split mirrors the per-action scope convention: Change uses
-/// `branch_scope`; SchemaApply, BranchCreate, BranchDelete, BranchMerge
-/// use `target_branch_scope` (see `PolicyAction::uses_branch_scope` and
-/// `uses_target_branch_scope` in `omnigraph-policy`).
+/// A seeder may also copy from a protected branch into an unprotected
+/// branch. Both the seeder and the editor may write unprotected branches.
 const POLICY_YAML: &str = r#"
 version: 1
 groups:
   writers: [act-allowed]
   readers: [act-denied]
+  seeders: [act-seed]
+  editors: [act-seed, act-edit]
 protected_branches: [main]
 rules:
   - id: writers-data
@@ -59,6 +60,14 @@ rules:
       actors: { group: writers }
       actions: [schema_apply, branch_create, branch_delete, branch_merge]
       target_branch_scope: any
+  - id: seed
+    allow:
+      actors: { group: seeders }
+      actions: [branch_create, branch_merge]
+      branch_scope: protected
+      target_branch_scope: unprotected
+  - id: edit
+    allow: { actors: { group: editors }, actions: [change], branch_scope: unprotected }
 "#;
 
 fn additive_schema() -> String {
@@ -111,7 +120,7 @@ async fn init_with_policy_and_feature_branch(
 // — reuse it rather than redefining one here, so this test exercises the
 // same surface the engine integration tests do.
 
-/// One JSONL record for `load_as` / `ingest_as` exercises.
+/// One JSONL record for `load_as` exercises.
 const ONE_PERSON_JSONL: &str = r#"{"type": "Person", "data": {"name": "Eve"}}"#;
 
 /// Every directory and file under `root`, with file bytes: what a refused
@@ -313,7 +322,7 @@ async fn runtime_binding_views_share_engine_authority_and_keep_policy_immutable(
 
 #[tokio::test]
 async fn apply_schema_without_actor_when_policy_is_installed_denies() {
-    // MR-722 footgun guard: if a PolicyChecker is installed AND the
+    // Footgun guard: if a PolicyChecker is installed AND the
     // call site forgets to pass an actor, enforce() fails hard. Silent
     // bypass via "I forgot the actor" is exactly what the gate is
     // here to prevent.
@@ -342,7 +351,7 @@ async fn apply_schema_without_policy_still_works() {
     // Baseline: when no policy is installed (the embedded/dev default),
     // apply_schema and apply_schema_as both work regardless of whether
     // an actor is passed. The enforce() gate is a strict no-op in this
-    // shape — proves PR #2 doesn't regress the no-policy path.
+    // shape.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -353,9 +362,9 @@ async fn apply_schema_without_policy_still_works() {
         .expect("no policy → no enforcement → apply succeeds");
 }
 
-// ─── PR #3 writer fan-out ─────────────────────────────────────────────────
+// ─── Writer fan-out ───────────────────────────────────────────────────────
 //
-// One allow + one deny test per newly-wired writer. The allow case
+// One allow + one deny test per writer. The allow case
 // proves the enforce scope is correctly shaped (i.e. doesn't reject a
 // legit actor whose policy permit matches the engine-side scope). The
 // deny case proves the gate actually fires for an unauthorized actor.
@@ -462,11 +471,90 @@ async fn load_as_denies_when_policy_rejects_actor() {
             "main",
             None,
             ONE_PERSON_JSONL,
-            LoadMode::Merge,
+            LoadMode::Replace,
             Some("act-denied"),
         )
         .await;
     assert_denied(result, "load_as");
+}
+
+// contract: E6, write:8. Checking a load on a missing target uses the
+// same source as publishing it. Neither may consult an unauthorized base.
+#[tokio::test]
+async fn forked_loads_check_both_branches_before_validation_or_publication() {
+    use omnigraph::loader::{LoadOptions, LoadOutcome};
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = init_with_policy_and_feature_branch(&dir, "team").await;
+    let before = physical_tree(dir.path());
+    let load = async |target: &str, base: &str, actor: &str, check: bool| {
+        db.load_graph_batch_with_options_as(
+            target,
+            Some(base),
+            ONE_PERSON_JSONL,
+            LoadMode::Replace,
+            Some(actor),
+            LoadOptions {
+                check,
+                ..LoadOptions::default()
+            },
+        )
+        .await
+    };
+    for (actor, base) in [("act-edit", "main"), ("act-seed", "team")] {
+        assert_denied(
+            db.load_claim_branch("new", Some(base), Some(actor)).await,
+            "claim",
+        );
+        for check in [false, true] {
+            assert_denied(load("new", base, actor, check).await, "forked load");
+        }
+    }
+    for (target, actor) in [("new", "act-seed"), ("team", "act-edit")] {
+        assert!(matches!(
+            load(target, "main", actor, true).await.unwrap(),
+            LoadOutcome::Checked(_)
+        ));
+    }
+    assert_eq!(physical_tree(dir.path()), before);
+}
+
+/// contract: E6. A mutation that names a base needs the creation grant whether
+/// or not its branch exists, and is refused before any effect without it.
+#[tokio::test]
+async fn a_mutation_that_names_a_base_needs_the_creation_grant_whatever_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = init_with_policy_and_feature_branch(&dir, "team").await;
+    let before = physical_tree(dir.path());
+    let mutate = async |target: &str, actor: &str| {
+        db.mutate_as_with_base_receipt(
+            Some(target),
+            "main",
+            MUTATION_QUERIES,
+            "insert_person",
+            &helpers::mixed_params(&[("$name", "Eve")], &[("$age", 30)]),
+            Some(actor),
+            None,
+        )
+        .await
+    };
+    for target in ["new", "team"] {
+        assert_denied(
+            mutate(target, "act-edit").await,
+            "a mutation with a base by an actor who may change both branches and create neither",
+        );
+        assert_denied(
+            db.mutation_claim_branch(target, "main", Some("act-edit"))
+                .await,
+            "claim",
+        );
+    }
+    assert_eq!(physical_tree(dir.path()), before);
+
+    let created = mutate("new", "act-seed").await.unwrap();
+    assert!(created.branch_created);
+    let written = mutate("team", "act-seed").await.unwrap();
+    assert!(!written.branch_created);
+    assert_eq!(written.base_branch.as_deref(), Some("main"));
 }
 
 #[tokio::test]
@@ -478,7 +566,7 @@ async fn load_as_allows_when_policy_permits_actor() {
         "main",
         None,
         ONE_PERSON_JSONL,
-        LoadMode::Merge,
+        LoadMode::Replace,
         Some("act-allowed"),
     )
     .await
@@ -502,7 +590,7 @@ async fn load_file_as_denies_when_policy_rejects_actor() {
             "main",
             None,
             data_path.to_str().unwrap(),
-            LoadMode::Merge,
+            LoadMode::Replace,
             Some("act-denied"),
         )
         .await;
@@ -520,46 +608,11 @@ async fn load_file_as_allows_when_policy_permits_actor() {
         "main",
         None,
         data_path.to_str().unwrap(),
-        LoadMode::Merge,
+        LoadMode::Replace,
         Some("act-allowed"),
     )
     .await
     .expect("act-allowed should be able to load_file_as on main");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_denies_when_policy_rejects_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    let result = db
-        .ingest_as(
-            "main",
-            Some("main"),
-            ONE_PERSON_JSONL,
-            LoadMode::Merge,
-            Some("act-denied"),
-        )
-        .await;
-    assert_denied(result, "ingest_as");
-}
-
-#[tokio::test]
-#[allow(deprecated)]
-async fn ingest_as_allows_when_policy_permits_actor() {
-    let dir = tempfile::tempdir().unwrap();
-    let (db, _engine) = init_with_policy(&dir).await;
-
-    db.ingest_as(
-        "main",
-        Some("main"),
-        ONE_PERSON_JSONL,
-        LoadMode::Merge,
-        Some("act-allowed"),
-    )
-    .await
-    .expect("act-allowed should be able to ingest on main");
 }
 
 #[tokio::test]
@@ -579,6 +632,28 @@ async fn branch_create_as_allows_when_policy_permits_actor() {
     db.branch_create_as("feature", Some("act-allowed"))
         .await
         .expect("act-allowed should be able to BranchCreate");
+
+    // The implicit source is the bound branch, here main. The seeder
+    // needs no read grant. Switching to a named unprotected source denies
+    // both forms of transfer, even though the target still matches.
+    let actor = Some("act-seed");
+    db.branch_create_as("seeded", actor).await.unwrap();
+    db.sync_branch("feature").await.unwrap();
+    let before = physical_tree(dir.path());
+    assert_denied(
+        db.branch_create_as("another", actor).await,
+        "create from the bound unprotected branch",
+    );
+    assert_denied(
+        db.branch_create_from_as(ReadTarget::branch("feature"), "another", actor)
+            .await,
+        "create from an unprotected source",
+    );
+    assert_denied(
+        db.branch_merge_as("feature", "seeded", actor).await,
+        "merge from an unprotected source",
+    );
+    assert_eq!(physical_tree(dir.path()), before);
 }
 
 #[tokio::test]
@@ -817,7 +892,7 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
             protected_state(&db).await,
         );
         let result = db
-            .load_as(main, None, ONE_PERSON_JSONL, LoadMode::Merge, actor)
+            .load_as(main, None, ONE_PERSON_JSONL, LoadMode::Replace, actor)
             .await
             .map(drop);
         check(
@@ -845,7 +920,7 @@ async fn non_canonical_branch_names_cannot_reach_a_protected_branch() {
                 "fresh",
                 Some(main),
                 ONE_PERSON_JSONL,
-                LoadMode::Merge,
+                LoadMode::Replace,
                 actor,
             )
             .await
@@ -1010,7 +1085,7 @@ rules:
 async fn init_with_maintenance_policy(dir: &tempfile::TempDir) -> Session {
     let db = init_and_load(dir).await;
     db.branch_create("feature").await.unwrap();
-    db.load("feature", ONE_PERSON_JSONL, LoadMode::Merge)
+    db.load("feature", ONE_PERSON_JSONL, LoadMode::Replace)
         .await
         .unwrap();
     for (name, age) in [("Eve", 40), ("Frank", 41)] {
@@ -1138,8 +1213,6 @@ async fn maintenance_entry_points_enforce_maintain_on_their_branch_before_effect
     assert_eq!(main_after[0].actor_id.as_deref(), Some("act-maintainer"));
 }
 
-/// Cleanup requires `reclaim`, which no other grant implies, before any
-/// effect.
 #[tokio::test]
 async fn cleanup_as_enforces_reclaim_before_effects() {
     let dir = tempfile::tempdir().unwrap();
