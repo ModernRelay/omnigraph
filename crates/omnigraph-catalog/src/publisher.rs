@@ -1789,7 +1789,7 @@ impl ChainCommit {
             ));
         }
         let attempted_version = dataset.version().version + 1;
-        let attempted = match dataset.checkout_version(attempted_version).await {
+        let attempted = match crate::branch_base::checkout(dataset, attempted_version).await {
             Ok(attempted) => attempted,
             Err(readback_err) => {
                 return Err(publish_outcome_in_doubt(
@@ -1871,13 +1871,11 @@ impl ChainCommit {
         if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
             return in_doubt(&readback_err);
         }
-        let attempted = match dataset
-            .checkout_version(dataset.version().version + 1)
-            .await
-        {
-            Ok(attempted) => attempted,
-            Err(readback_err) => return in_doubt(&readback_err),
-        };
+        let attempted =
+            match crate::branch_base::checkout(dataset, dataset.version().version + 1).await {
+                Ok(attempted) => attempted,
+                Err(readback_err) => return in_doubt(&readback_err),
+            };
         let rows = match read_manifest_rows(&attempted).await {
             Ok(rows) => rows,
             Err(scan_err) => return in_doubt(&scan_err),
@@ -1921,13 +1919,11 @@ impl ChainCommit {
         if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
             return in_doubt(&readback_err);
         }
-        let attempted = match dataset
-            .checkout_version(dataset.version().version + 1)
-            .await
-        {
-            Ok(attempted) => attempted,
-            Err(readback_err) => return in_doubt(&readback_err),
-        };
+        let attempted =
+            match crate::branch_base::checkout(dataset, dataset.version().version + 1).await {
+                Ok(attempted) => attempted,
+                Err(readback_err) => return in_doubt(&readback_err),
+            };
         let landed = entries_landed_in(entries, &attempted.manifest().config);
         match settle_unanswered(landed, after_ack) {
             UnansweredPublication::Landed => {
@@ -3489,7 +3485,6 @@ impl GraphNamespacePublisher {
         base: &UnattachedWriteBase,
     ) -> Result<StagedUnattached> {
         use super::unattached::{UNATTACHED_PROPERTY_VERSION, UnattachedCommitProperty};
-        use lance::dataset::refs::Ref;
 
         let LoadedPublishState {
             dataset,
@@ -3537,10 +3532,12 @@ impl GraphNamespacePublisher {
                          '{captured_head_commit_id}'"
                     )));
                 }
-                let detached = dataset
-                    .checkout_version(Ref::Version(native_branch.clone(), Some(*detached_version)))
-                    .await
-                    .map_err(OmniError::storage)?;
+                let detached = crate::branch_base::checkout(
+                    &dataset,
+                    (native_branch.as_deref(), Some(*detached_version)),
+                )
+                .await
+                .map_err(OmniError::storage)?;
                 let rows = read_manifest_rows(&detached).await?;
                 if rows.head.graph_commit_id != *base_commit_id {
                     return Err(OmniError::manifest_internal(format!(

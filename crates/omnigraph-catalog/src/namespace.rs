@@ -125,7 +125,7 @@ impl StagedTableNamespace {
         if ds.version().version == version {
             Ok(ds)
         } else {
-            ds.checkout_version(version)
+            crate::branch_base::checkout(&ds, version)
                 .await
                 .map_err(OmniError::storage)
         }
@@ -412,7 +412,7 @@ impl LanceNamespace for StagedTableNamespace {
             let dataset = if version.version == head.version().version {
                 head.clone()
             } else {
-                head.checkout_version(version.version)
+                crate::branch_base::checkout(&head, version.version)
                     .await
                     .map_err(|e| namespace_internal_error(e.to_string()))?
             };

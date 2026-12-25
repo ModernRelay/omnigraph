@@ -98,7 +98,7 @@ execution. CLI and MCP derive the boolean from the caller's verb.
 The server rejects misplaced URL parameters before it dispatches a JSON
 operation. See [request fields](../user/operations/server.md#request-fields).
 
-HTTP 0.15 requires an explicit load mode and makes keyed `insert` create-only.
+HTTP contract 1 requires an explicit load mode and makes keyed `insert` create-only.
 An older server could silently replace an existing row. Upgrade both peers
 together. See [keyed write migration](../../changelog.d/explicit-keyed-writes.breaking.md).
 Clients that sent extra keys must also remove them.
