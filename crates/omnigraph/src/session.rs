@@ -12,8 +12,8 @@ use omnigraph_compiler::query::codes::Q003;
 use omnigraph_compiler::query::diagnostic::QueryDiagnostic;
 use omnigraph_compiler::query::parser::{has_settings_prefix, parse_query};
 use omnigraph_compiler::settings::{
-    DEFINITIONS, SessionSettings, SessionSettingsError, SettingId, SettingRow, SettingValue,
-    Source, Sources,
+    DEFINITIONS, DecisionPin, SessionSettings, SessionSettingsError, SettingId, SettingRow,
+    SettingValue, Source, Sources,
 };
 
 use crate::db::Omnigraph;
@@ -301,6 +301,16 @@ impl Session {
             scoped.apply(stmt)?;
         }
         Ok(scoped)
+    }
+
+    /// A copy of this session whose planner takes `pins` in place of the cost
+    /// rules they name; this session is unchanged. A harness knob: see
+    /// [`SessionSettings::with_pins`].
+    pub fn with_pins(&self, pins: Vec<DecisionPin>) -> Session {
+        Session {
+            settings: self.settings.clone().with_pins(pins),
+            ..self.clone()
+        }
     }
 }
 

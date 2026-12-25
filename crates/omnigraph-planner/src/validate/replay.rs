@@ -24,9 +24,13 @@ use super::{
 use crate::bound::BoundPlan;
 
 /// The replay envelope's format. A change to its fields or their meaning
-/// bumps it; an old envelope is then refused as replan-required, never
-/// reinterpreted.
-pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V1;
+/// bumps it, and so does a field of the plan it nests that changes meaning
+/// while `BOUND_PLAN_VERSION` stays; an old envelope is then refused as
+/// replan-required, never reinterpreted. Version 2: in the nested plan's
+/// `fanout` estimate of an `Expand`, `fanout` and `ceiling` count an
+/// undirected hop's edges at both of their ends, and `ceiling` multiplies
+/// them by the input's rows per source.
+pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V2;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
 /// keeps its meaning within one version.
@@ -304,6 +308,7 @@ mod tests {
             ("replay_version", u32::MAX),
             ("rules_version", u32::MAX),
             ("semantics_version", u32::MAX),
+            ("replay_version", 1),
             // A v2 plan may have rounded a list member before narrowing (#1650).
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.

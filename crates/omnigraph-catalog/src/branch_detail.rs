@@ -10,6 +10,7 @@ use crate::instrumentation::VersionResolution;
 use crate::layout::{
     branch_open_error, checkout_manifest_branch, open_manifest_dataset_with_session,
 };
+use crate::reader_seam::ManifestRowsReader;
 use crate::retention::incarnation_digest;
 use crate::staging::StagingWitness;
 use crate::state::{GraphLineageRow, exact_head};
@@ -163,8 +164,9 @@ pub async fn list_graph_branches_detailed_for_admission(
         .chain(named.iter().map(|branch| branch.name.clone()))
         .collect();
     let mut details = Vec::with_capacity(named.len() + 1);
+    let reader = crate::reader_seam::reader(root, &main.session());
+    let reader = reader.as_ref();
     if can_read("main") {
-        let reader = crate::reader_seam::reader_for(&main);
         let at = reader.opened_at(&main).await?;
         let rows = reader.rows_projected(&main, at).await?;
         let (writer_epoch, held) =
@@ -189,7 +191,7 @@ pub async fn list_graph_branches_detailed_for_admission(
         .filter(|branch| can_read(&branch.name))
         .collect();
     let mut reads = futures::stream::iter(admitted)
-        .map(|branch| branch_detail(root, &main, branch, admission))
+        .map(|branch| branch_detail(root, &main, branch, admission, reader))
         .buffered(BRANCH_DETAIL_READ_CONCURRENCY);
     while let Some(detail) = reads.next().await {
         details.extend(detail?);
@@ -202,13 +204,15 @@ async fn branch_detail(
     main: &Dataset,
     branch: LiveBranch,
     admission: Option<u64>,
+    reader: &dyn ManifestRowsReader,
 ) -> Result<Option<GraphBranchDetail>> {
+    let tree = read_branch(root, main, &branch, admission, reader).await;
     let LiveBranch {
         name: logical,
         native,
         lifetime,
     } = branch;
-    match read_branch(root, main, &logical, &native, &lifetime, admission).await {
+    match tree {
         Ok(TreeRead::NotReady) if lifetime_is_gone(main, &native).await? => Ok(None),
         Ok(tree) => detail_of(logical, lifetime, tree).map(Some),
         Err(error) => match lifetime_is_gone(main, &native).await {
@@ -287,8 +291,7 @@ fn detail_of(name: String, lifetime: BranchLifetime, tree: TreeRead) -> Result<G
 /// check the latest rows of main.
 async fn lifetime_is_gone(main: &Dataset, native: &str) -> Result<bool> {
     let latest = main.latest_version_id().await.map_err(OmniError::storage)?;
-    let latest = main
-        .checkout_version(latest)
+    let latest = crate::branch_base::checkout(main, latest)
         .await
         .map_err(OmniError::storage)?;
     Ok(crate::BranchRows::decode(latest.manifest())?
@@ -302,11 +305,15 @@ async fn lifetime_is_gone(main: &Dataset, native: &str) -> Result<bool> {
 async fn read_branch(
     root: &str,
     main: &Dataset,
-    logical: &str,
-    native: &str,
-    lifetime: &BranchLifetime,
+    branch: &LiveBranch,
     admission: Option<u64>,
+    reader: &dyn ManifestRowsReader,
 ) -> Result<TreeRead> {
+    let (logical, native, lifetime) = (
+        branch.name.as_str(),
+        branch.native.as_str(),
+        &branch.lifetime,
+    );
     let branch = match checkout_manifest_branch(main, native, VersionResolution::Latest).await {
         Ok(branch) => branch,
         Err(error) => {
@@ -322,7 +329,6 @@ async fn read_branch(
     {
         return Ok(TreeRead::RetirementPending);
     }
-    let reader = crate::reader_seam::reader_for(&branch);
     let at = reader.opened_at(&branch).await?;
     let rows = reader.rows_projected(&branch, at).await?;
     let (writer_epoch, held) = current_claim(
@@ -343,14 +349,13 @@ async fn read_branch(
             started_at,
         })));
     }
-    let created = branch
-        .checkout_version(lifetime.parent_version)
-        .await
-        .map_err(OmniError::storage)?;
-    let started_at = crate::reader_seam::reader_for(&created)
-        .rows_projected(&created, lifetime.parent_version)
-        .await?
-        .head;
+    let crate::reader_seam::Resolved {
+        dataset: created,
+        at,
+    } = reader
+        .resolve_from(&branch, lifetime.parent_version, lifetime.parent_version)
+        .await?;
+    let started_at = reader.rows_projected(&created, at).await?.head;
     Ok(TreeRead::Ready(Box::new(ReadyTree {
         writer_epoch,
         held,

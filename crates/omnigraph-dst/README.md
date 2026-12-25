@@ -103,7 +103,7 @@ Three distinct instruments, complementary — none subsumes another:
    each verb needs a workload that reaches its supported methods. Seeded
    engine-effect failures use existing pre-publication decision seams.
    Lance-call weather retains the semantic oracles but is outside strict replay.
-2. **Crash-window hunt**: a named failpoint (53 in `catalog::CRASH_WINDOWS`)
+2. **Crash-window hunt**: a named failpoint (54 in `catalog::CRASH_WINDOWS`)
    armed at a seeded op index. Aimed — guarantees a specific dangerous
    moment is exercised.
 3. **Crash-state enumeration** (ALICE-style): kill at completion #k for
@@ -121,7 +121,7 @@ and `tests/integration/lane_b.rs`.
 
 - **Crash windows**: `Scenario::crash_at` arms a named engine failpoint at a
   seeded op index. The ignored `dst_hunt_crash_window_sweep` test sweeps the
-  53 windows in `catalog::CRASH_WINDOWS`. A window
+  54 windows in `catalog::CRASH_WINDOWS`. A window
   inside `cleanup`'s per-table pass defers that table instead of failing the
   op; the universe records `deferred:<window>@op<i>` and runs the obligation
   pass a crashed cleanup gets. A window whose precondition is an earlier

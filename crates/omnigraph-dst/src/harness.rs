@@ -744,6 +744,11 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
          the workload sends none",
     ),
     (
+        "mutation.post_branch_create_pre_stage",
+        "crossed only by a mutation that names a base and creates its branch; \
+         the workload sends none",
+    ),
+    (
         "branch_merge.between_delete_chunks",
         "needs a merge that deletes more than one chunk of rows",
     ),

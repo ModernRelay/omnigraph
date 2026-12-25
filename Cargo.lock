@@ -5764,6 +5764,7 @@ dependencies = [
  "datatest-stable",
  "futures",
  "object_store 0.14.2",
+ "omnigraph-bench",
  "omnigraph-compiler",
  "omnigraph-dst",
  "omnigraph-engine",

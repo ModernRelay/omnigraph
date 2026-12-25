@@ -518,6 +518,45 @@ async fn forked_loads_check_both_branches_before_validation_or_publication() {
     assert_eq!(physical_tree(dir.path()), before);
 }
 
+/// contract: E6. A mutation that names a base needs the creation grant whether
+/// or not its branch exists, and is refused before any effect without it.
+#[tokio::test]
+async fn a_mutation_that_names_a_base_needs_the_creation_grant_whatever_its_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, _) = init_with_policy_and_feature_branch(&dir, "team").await;
+    let before = physical_tree(dir.path());
+    let mutate = async |target: &str, actor: &str| {
+        db.mutate_as_with_base_receipt(
+            Some(target),
+            "main",
+            MUTATION_QUERIES,
+            "insert_person",
+            &helpers::mixed_params(&[("$name", "Eve")], &[("$age", 30)]),
+            Some(actor),
+            None,
+        )
+        .await
+    };
+    for target in ["new", "team"] {
+        assert_denied(
+            mutate(target, "act-edit").await,
+            "a mutation with a base by an actor who may change both branches and create neither",
+        );
+        assert_denied(
+            db.mutation_claim_branch(target, "main", Some("act-edit"))
+                .await,
+            "claim",
+        );
+    }
+    assert_eq!(physical_tree(dir.path()), before);
+
+    let created = mutate("new", "act-seed").await.unwrap();
+    assert!(created.branch_created);
+    let written = mutate("team", "act-seed").await.unwrap();
+    assert!(!written.branch_created);
+    assert_eq!(written.base_branch.as_deref(), Some("main"));
+}
+
 #[tokio::test]
 async fn load_as_allows_when_policy_permits_actor() {
     let dir = tempfile::tempdir().unwrap();

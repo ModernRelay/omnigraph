@@ -2,7 +2,7 @@
 name: omnigraph
 description: Operate Omnigraph graphs and deployments. Use for first-time setup and onboarding, `.pg` schemas, `.gq` queries, Omnigraph CLI commands, `file://`/`s3://`/`az://`/`gs://` graph URIs, `cluster.yaml`, operator config, bearer-authenticated servers, graph-backed knowledge or memory, Blob values, embeddings, branches, commits, and change feeds. Apply especially before schema changes, bulk loads, and retries after uncertain remote outcomes.
 license: MIT (see LICENSE at repo root)
-compatibility: Covers the current CLI and server with HTTP contract 0.15, graph storage v20, schema IR v5 and cluster ledger v5. Upgrade the CLI, server and HTTP integrations together.
+compatibility: Covers the current CLI and server with HTTP contract 1, graph storage v20, schema IR v5 and cluster ledger v5. Upgrade the CLI, server and HTTP integrations together.
 metadata:
   author: ModernRelay
   version: "0.18.2"
@@ -257,6 +257,9 @@ omnigraph branch delete review/x --target ./graph.omni
 
 - Reads and writes take `--branch`; merging leaves the branch in place until
   deleted.
+- `load` and `mutate` take `--from <base>` to create a missing `--branch`
+  with the write, so a task that never writes creates no branch
+  (`references/changes.md`).
 - History: `omnigraph commit list --target ./graph.omni --json` lists commits
   newest first; `omnigraph query … --snapshot <graph_commit_id>` reads the graph
   as of one. `omnigraph diff` compares two branches or commits.
@@ -308,7 +311,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 
 ## CLI Reference (condensed)
 
-`omnigraph version` prints the CLI version, the HTTP contract (`0.15`) and the
+`omnigraph version` prints the CLI version, the HTTP contract (`1`) and the
 storage format, `internal-schema 20 (serves v20 to v20)`. This build requires
 schema IR v5 and cluster ledger v5. For incompatible data, see
 `references/migrations.md` before switching binaries.
