@@ -5841,7 +5841,7 @@ async fn an_empty_version_keeps_the_columns_of_its_commit_issue_1233() {
     // A type that is only renamed keeps its first version. A new property writes one.
     let mut targets = vec![ReadTarget::snapshot(first)];
     for schema in [
-        "node Renamed @rename_from(\"Unused\") { file: Blob? name: String @key }",
+        "node Renamed @rename_from(Unused) { file: Blob? name: String @key }",
         "node Renamed { file: Blob? name: String @key note: String? }",
     ] {
         db.apply_schema(schema).await.unwrap();
