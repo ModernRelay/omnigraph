@@ -14,14 +14,6 @@ use std::sync::{Arc, Mutex};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::prelude::Expr;
 
-/// A pipelined scan uses the same settings to key and build the plan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ScanBatch {
-    pub(super) rows: usize,
-    pub(super) bytes: usize,
-    pub(super) materialize_early: bool,
-}
-
 /// Everything that shapes the Lance plan of an unranked table read.
 ///
 /// `NodeRead::plan_key` is the only constructor and sits beside
@@ -37,7 +29,8 @@ pub(crate) struct ScanPlanKey {
     pub(super) recheck: Option<Expr>,
     pub(super) projection: Option<Vec<String>>,
     pub(super) scalar_index: Option<bool>,
-    pub(super) batch: ScanBatch,
+    /// Rows and bytes per Lance batch.
+    pub(super) batch: (usize, usize),
     /// A limit Lance applies itself.
     pub(super) limit: Option<i64>,
 }
@@ -77,11 +70,7 @@ mod tests {
             recheck: None,
             projection: Some(vec!["age".to_string()]),
             scalar_index: Some(true),
-            batch: ScanBatch {
-                rows: 8192,
-                bytes: 1 << 20,
-                materialize_early: false,
-            },
+            batch: (8192, 1 << 20),
             limit: None,
         }
     }
@@ -99,19 +88,17 @@ mod tests {
     }
 
     /// Each member of the key separates plans: a plan built for another pin,
-    /// filter, projection, index choice, materialization, batch or limit is never handed over.
+    /// filter, projection, index choice, batch or limit is never handed over.
     #[test]
     fn every_member_of_the_key_separates_plans() {
-        let variants: [fn(&mut ScanPlanKey); 10] = [
+        let variants: [fn(&mut ScanPlanKey); 8] = [
             |k| k.dataset_uri = "memory://other".to_string(),
             |k| k.dataset_version += 1,
             |k| k.filter = Some(col("age").eq(lit(31))),
             |k| k.filter = None,
             |k| k.projection = None,
             |k| k.scalar_index = Some(false),
-            |k| k.batch.materialize_early = true,
-            |k| k.batch.rows = 4096,
-            |k| k.batch.bytes /= 2,
+            |k| k.batch = (4096, 1 << 20),
             |k| k.limit = Some(10),
         ];
         for vary in variants {

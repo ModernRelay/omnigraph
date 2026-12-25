@@ -226,8 +226,7 @@ A query runs against one resolved `ReadTarget`:
    (`PlannedScans`, one per query) and the scan takes it once instead of
    building it again. It takes it only under an identical key: the table
    version the query pinned, the filter, the projection, the index choice,
-   the batch size, the materialization choice and any limit Lance applies.
-   A scan with another key, a
+   the batch size and any limit Lance applies. A scan with another key, a
    full-text read, a ranked read and a replayed plan build their own.
 6. Bind the accepted plan's values and execute it against the same snapshot.
 7. Serialize result batches at the calling boundary.
@@ -1248,17 +1247,13 @@ even when the answers agree.
   selective predicate but can read a file again for every matching batch.
   The same cost applies when a write selects its targets.
 
-For a filtered, pipelined node scan, `NodeRead::scan_batch` asks Lance to
-read projected columns together when a fragment spans more rows than a
-batch **and** all encoded data files together fit the batch byte target.
-The sizes come from the pinned fragments. The check stops at an unknown
-size or when the total exceeds the target. No size probe is issued. In
-every other case Lance keeps its own heuristic, including for a table of
-small fragments where an early projection could read files with no
-matches. This is an I/O choice. Encoded size does not bound decoded memory.
-The projection, filter, row and byte targets, readahead and memory
-accounting stay the same. Planning and execution use the same batch
-settings in the scan key.
+Keep Lance's materialization heuristic when selecting rows. File size and
+batch count cannot tell us how many rows will match. Even a key can be
+wide enough for one match to read almost the whole file if we force early
+materialization. When a write rereads its selected targets,
+`PendingScanAccount::configure_scan` can instead use the actual selection.
+It asks Lance to read the projection with the filter when the selection
+covers every physical row. The filter and shadow checks still apply.
 
 ### A `limit` without `order`
 
