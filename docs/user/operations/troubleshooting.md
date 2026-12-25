@@ -89,9 +89,9 @@ the request it answered by the first row that matches:
 A refusal's own action follows its code: `recover` for a recovery intent or a
 full-text index to build, `retry` for `too_many_requests`,
 `service_unavailable`, `graph_unavailable`, `request_timeout`,
-`staged_object_expired`, `cancelled` and `deadline_exceeded`, `fix` for
+`staged_object_expired`, `connection_failed`, `cancelled` and `deadline_exceeded`, `fix` for
 `unauthorized`, `not_admitted`, `bad_request`, `api_contract_mismatch`,
-`actor_mismatch`, `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
+`tls_failed`, `actor_mismatch`, `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
 `branch_start_refusal`, `snapshot_released`, `payload_too_large`,
 `unsupported_media_type`, `range_not_satisfiable` and `result_too_large`, and
 `refresh` for the rest: `forbidden`, `precondition_failed`, `conflict`,
@@ -141,7 +141,9 @@ Maintenance commands (`init`, `optimize`, `index build`, `index rebuild`,
 `cleanup`), `cluster`, `policy`,
 `target`, `credentials`, `mcp`, `studio` and the managed commands keep their own exits for now:
 their exit 1 does not by itself say that nothing changed, so read their report;
-`mcp` answers each relayed request with its own disposition.
+`cluster` commands classify pre-dispatch discovery and contract failures (`connection_failed`,
+`tls_failed`, `api_contract_mismatch`) with `disposition` and exit 75 on `retry`, while other
+errors keep their existing exits; `mcp` answers each relayed request with its own disposition.
 
 A served write refused with `401` `unauthorized`, `403` `forbidden` or `400`
 `api_contract_mismatch` exits 1 with `effects: none`, and `action: refresh` for

@@ -1,0 +1,1 @@
+- CLI server discovery reports `connection_failed` (action `retry`, exit `75`) and `tls_failed` (action `fix`), including `disposition` on `cluster` pre-dispatch errors, instead of `api_contract_mismatch`.
