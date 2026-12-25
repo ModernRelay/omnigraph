@@ -82,10 +82,13 @@ omnigraph mutate update_person --target production --graph knowledge \
 ```
 
 An intervening branch commit makes the condition fail. HTTP returns `412` with
-`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+`precondition_failure: {expected, actual?, branch}`. The CLI exits `4` if the command
 had no earlier effects. A direct command whose `--claim` advanced the writer
-epoch before the mismatch exits `2`. Re-read the data before choosing a new
-condition. Fetching a head id after the read does not close the race.
+epoch before the mismatch exits `2`, and so does a mutation that created its
+branch with `--from` before the mismatch. Re-read the `branch` the failure
+names before choosing a new condition. Fetching a head id after the read does
+not close the race. With `--from`, a missing branch is created by the write;
+see [a branch created by its first write](changes.md#a-branch-created-by-its-first-write).
 
 Over HTTP, beside the `Omnigraph-Http-Api: 1` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to

@@ -187,7 +187,7 @@ impl CaseErrorCode {
                 "`--- bind commit $name` follows a write expected to succeed, once per name, with no body"
             }
             CaseErrorCode::UnboundName => {
-                "a `${name}` operand, a `snapshot: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
+                "a `${name}` operand, a `snapshot: $name`, an `if_commit: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
             }
             CaseErrorCode::SubstitutionPlacement => {
                 "`${...}` appears only in a params or expect body and names the enclosing loop's variable or a bound commit, or is `${branch}` in a branches recipe; a `${` in the branches header is refused as on any section header; a `# <key>: <value>` header before the first section is outside this rule; the name a `--- bench` section sweeps is replaced by its value before anything is parsed"

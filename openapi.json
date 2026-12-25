@@ -11203,7 +11203,7 @@
           "mutations"
         ],
         "summary": "Apply a GQ mutation to a branch (canonical mutation endpoint).",
-        "description": "Writes to the named `branch` (defaults to `main`). Mutations are atomic\nper call and produce a new commit. Returns counts of nodes and edges\naffected. **Destructive**: on success the branch is updated; rejected\nmutations may still acquire locks briefly. Returns 409 when the prepared\nwrite authority changes before effects.\n\nConditional callers use `POST /mutate/if-graph-commit`, which requires and\nvalidates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.\n\nPairs with `POST /query` (read-only).\n\nThe GQ statements `branch create`, `branch delete`, and `branch merge`\n(grammar: `BranchStmt` in `omnigraph-compiler`) are also served\nhere, with no `branch`, `name`, or `params`: each runs the handler body\nof its `/branches` route (same Cedar action, admission check, and errors,\nincluding the 409 of a conflicting merge) and answers a `ChangeOutput`\nwhose `outcome` names the effect. `branch list` and the branch control\nreads (`branch diff`, `branch merge-base`, `branch merge … dry run`) are\nrejected with 400; send them to `POST /query`.",
+        "description": "Writes to the named `branch` (defaults to `main`). Mutations are atomic\nper call and produce a new commit. Returns counts of nodes and edges\naffected. **Destructive**: on success the branch is updated; rejected\nmutations may still acquire locks briefly. Returns 409 when the prepared\nwrite authority changes before effects.\n\nConditional callers use `POST /mutate/if-graph-commit`, which requires and\nvalidates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.\n\n`from` names the branch a missing `branch` is created from before the\nmutation runs on it. The create and the write are two steps: the answer's\n`branch_created` says whether this request created the branch. After the\ncreate a typed refusal reports `effects: partial` and any other failure\n`unknown`. A request that names `from` and a `branch` other than `main`\nneeds `branch_create` from it to `branch`, whether or not `branch` exists.\nWithout `from`, a missing `branch` is a 404, which for a mutation that\npublishes to its branch ends with a hint to pass `from`.\n\nPairs with `POST /query` (read-only).\n\nThe GQ statements `branch create`, `branch delete`, and `branch merge`\n(grammar: `BranchStmt` in `omnigraph-compiler`) are also served\nhere, with no `branch`, `name`, or `params`: each runs the handler body\nof its `/branches` route (same Cedar action, admission check, and errors,\nincluding the 409 of a conflicting merge) and answers a `ChangeOutput`\nwhose `outcome` names the effect. `branch list` and the branch control\nreads (`branch diff`, `branch merge-base`, `branch merge … dry run`) are\nrejected with 400; send them to `POST /query`.",
         "operationId": "mutate",
         "parameters": [
           {
@@ -11270,7 +11270,7 @@
             }
           },
           "400": {
-            "description": "Bad request - also returned when `branch list` or a branch control read (`branch diff`, `branch merge-base`, `branch merge … dry run`) arrives here instead of POST /query, when a request target accompanies a branch statement, when a name or parameters accompany a branch statement, and when a commit precondition accompanies a branch statement; api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
+            "description": "Bad request - also returned when `branch list` or a branch control read (`branch diff`, `branch merge-base`, `branch merge … dry run`) arrives here instead of POST /query, when a request target accompanies a branch statement, when a name or parameters accompany a branch statement, when a commit precondition accompanies a branch statement, and when `from` accompanies a statement, a mutation that does not publish to its branch (`as commit`, `as unattached branch`) or a `branch` of the same name; api_contract_mismatch when the required API contract header is missing, duplicated or unsupported",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11339,7 +11339,7 @@
             }
           },
           "404": {
-            "description": "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "description": "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers; a mutation whose `branch` does not exist when it names no `from`; or a `from` that names no branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11408,7 +11408,7 @@
             }
           },
           "409": {
-            "description": "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "description": "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11601,7 +11601,7 @@
           "mutations"
         ],
         "summary": "Apply a mutation only while the branch still has the required graph head.",
-        "description": "This explicit conditional route requires `Omnigraph-If-Graph-Commit` and\nvalidates its precondition before mutation effects. `/mutate` rejects the\nprecondition header; conditional callers must use this route.",
+        "description": "This explicit conditional route requires `Omnigraph-If-Graph-Commit` and\nvalidates its precondition before mutation effects. `/mutate` rejects the\nprecondition header; conditional callers must use this route.\n\nWith `from`, a `branch` that does not exist is created only while the head\nof `from` is the named commit, and it starts there; the mutation then runs\nunder the same precondition on the new branch.",
         "operationId": "mutateIfGraphCommit",
         "parameters": [
           {
@@ -11616,7 +11616,7 @@
           {
             "name": "Omnigraph-If-Graph-Commit",
             "in": "header",
-            "description": "Required raw graph-head commit id. The mutation runs only while the branch's effective head still equals it.",
+            "description": "Required raw graph-head commit id. The mutation runs only while the effective head of `branch` still equals it, or the head of `from` while `branch` does not exist.",
             "required": true,
             "schema": {
               "type": "string"
@@ -11746,7 +11746,7 @@
             }
           },
           "404": {
-            "description": "not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "description": "The `branch` does not exist and the request names no `from`, or `from` names no branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11815,7 +11815,7 @@
             }
           },
           "409": {
-            "description": "Write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "description": "Write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11836,7 +11836,7 @@
             }
           },
           "412": {
-            "description": "Graph-commit precondition failed; the write had no effect; actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
+            "description": "Graph-commit precondition failed; the mutation wrote nothing. `precondition_failure.branch` names the branch whose head was compared: `branch`, or `from` while `branch` does not exist. A request that created its branch before the comparison failed reports `effects: partial`; actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13291,7 +13291,7 @@
           "queries"
         ],
         "summary": "Invoke a curated, server-side stored query by name.",
-        "description": "Send `expect_mutation` as `false` for a read or `true` for a mutation.\nThe graph's `queries:` registry supplies the source. Callers may supply\n`params`, `branch` or `snapshot`. The boundary checks `invoke_query` and\na stored *mutation* additionally passes the engine's `change` gate\n(double-gated). An actor **without** `invoke_query` cannot tell a denied\nquery from a missing one — both return the same 404, so the catalog\ncan't be probed without the grant. Once `invoke_query` is held, the\ninner `read`/`change` gate may surface a 403 for an existing query the\nactor can't run (the intended double-gate signal).",
+        "description": "Send `expect_mutation` as `false` for a read or `true` for a mutation.\nThe graph's `queries:` registry supplies the source. Callers may supply\n`params`, `branch` or `snapshot`, and for a stored mutation `from`, the\nbranch a missing `branch` is created from, under the rules of\n`POST /mutate`. The boundary checks `invoke_query` and\na stored *mutation* additionally passes the engine's `change` gate\n(double-gated). An actor **without** `invoke_query` cannot tell a denied\nquery from a missing one — both return the same 404, so the catalog\ncan't be probed without the grant. Once `invoke_query` is held, the\ninner `read`/`change` gate may surface a 403 for an existing query the\nactor can't run (the intended double-gate signal).",
         "operationId": "queryInvoke",
         "parameters": [
           {
@@ -13415,7 +13415,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (the inner `change` gate for a stored mutation)",
+            "description": "Forbidden (the inner `change` gate for a stored mutation, and `branch_create` when the request names `from`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13436,7 +13436,7 @@
             }
           },
           "404": {
-            "description": "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "description": "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant; or a stored mutation whose `branch` does not exist when the request names no `from`, or whose `from` names no branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13505,7 +13505,7 @@
             }
           },
           "409": {
-            "description": "Stored mutation write-authority conflict, a full-text index requires explicit rebuilding (full_text_index_rebuild_required), which retrying does not clear, the stored query fails to compile under this release (stored_query_unavailable, with its diagnostic), or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "description": "Stored mutation write-authority conflict, a full-text index requires explicit rebuilding (full_text_index_rebuild_required), which retrying does not clear, the stored query fails to compile under this release (stored_query_unavailable, with its diagnostic), or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can also return a branch creation conflict (`branch_exists`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13722,7 +13722,7 @@
           {
             "name": "Omnigraph-If-Graph-Commit",
             "in": "header",
-            "description": "Required raw graph-head commit id. The stored mutation runs only while the branch's effective head still equals it.",
+            "description": "Required raw graph-head commit id. The stored mutation runs only while the effective head of `branch` still equals it, or the head of `from` while `branch` does not exist.",
             "required": true,
             "schema": {
               "type": "string"
@@ -13831,7 +13831,7 @@
             }
           },
           "403": {
-            "description": "Forbidden (the inner `change` gate)",
+            "description": "Forbidden (the inner `change` gate, and `branch_create` when the request names `from`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13852,7 +13852,7 @@
             }
           },
           "404": {
-            "description": "Unknown stored mutation, or `invoke_query` denied; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
+            "description": "Unknown stored mutation, or `invoke_query` denied; or a `branch` that does not exist when the request names no `from`, or a `from` that names no branch; not_found when no graph `graph_id` is served or the caller may not see it, or when no route serves the path",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13921,7 +13921,7 @@
             }
           },
           "409": {
-            "description": "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "description": "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13942,7 +13942,7 @@
             }
           },
           "412": {
-            "description": "Stored mutation graph-commit precondition failed; the write had no effect; actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
+            "description": "Stored mutation graph-commit precondition failed; the mutation wrote nothing. `precondition_failure.branch` names the branch whose head was compared: `branch`, or `from` while `branch` does not exist. A request that created its branch before the comparison failed reports `effects: partial`; actor_mismatch when Omnigraph-If-Actor names another actor than the credential resolves to",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -16193,9 +16193,23 @@
             "description": "Nodes the mutation touched. Not reported for a branch statement,\nwhich moves refs, not nodes or edges: `0` whenever `outcome` is present.",
             "minimum": 0
           },
+          "base_branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The base the request named for `branch` (its `from`), echoed even\nwhen the branch existed; `null` when the request named none. On a\nmutation's answer always, on a statement's answer never."
+          },
           "branch": {
             "type": "string",
             "description": "The branch that received the effect, or the recorded target of an\nunattached write (a child inherits its base's target whatever the\nrequest named). For a branch statement: the created branch, the\ndeleted branch (gone by the time this is read), or the merge target."
+          },
+          "branch_created": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this mutation created `branch` from `base_branch` before it\nwrote. On a mutation's answer always, on a statement's answer never."
           },
           "commit": {
             "oneOf": [
@@ -16264,7 +16278,14 @@
               "string",
               "null"
             ],
-            "description": "Target branch. Defaults to `main`."
+            "description": "Target branch. Defaults to `main`. Without `from`, the branch must\nalready exist: a missing branch is a 404, never a new branch."
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base branch `branch` is created from when it does not exist, before\nthe mutation runs on it. Beside `Omnigraph-If-Graph-Commit`, a missing\nbranch is created only while this base's head is that commit. Needs\n`branch_create` from it to `branch`, whether or not `branch` exists.\nBeside the target `main` only its name is checked; refused on a statement."
           },
           "name": {
             "type": [
@@ -16709,7 +16730,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Http-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: the branch head moved past `Omnigraph-If-Graph-Commit` (see `precondition_failure`), or a Blob's `If-Match` names a value the cell no longer holds (a write's `blob_precondition_failure` names the current one). Nothing was written.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `snapshot_released` (410): A completed cleanup release excludes the requested graph snapshot. Select a retained commit or branch head.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal` for the reason.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `stored_query_unavailable` (409): The stored query's source fails to compile under this server's release, so the server does not serve it; see `diagnostic`. Nothing ran. The operator applies a rewritten registry.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
+        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Http-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: `Omnigraph-If-Graph-Commit` (see `precondition_failure`) or a Blob's `If-Match` (see `blob_precondition_failure`). The write wrote nothing; a mutation that named `from` may have created its branch.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `snapshot_released` (410): A completed cleanup release excludes the requested graph snapshot. Select a retained commit or branch head.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal` for the reason.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `stored_query_unavailable` (409): The stored query's source fails to compile under this server's release, so the server does not serve it; see `diagnostic`. Nothing ran. The operator applies a rewritten registry.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
         "enum": [
           "unauthorized",
           "forbidden",
@@ -17379,6 +17400,13 @@
             "type": "boolean",
             "description": "Required even for a parameterless query. Use `false` for a read or\n`true` for a mutation. A mismatch returns 400 before execution."
           },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Base branch `branch` is created from when it does not exist, before\na stored mutation runs on it (stored mutations only: rejected for a\nread query). The rules are those of `from` on `POST /mutate`."
+          },
           "params": {
             "description": "JSON object keyed by declared parameter name. Unknown names are\nrejected even when the omitted parameter is nullable."
           },
@@ -17955,7 +17983,7 @@
       },
       "PreconditionFailureOutput": {
         "type": "object",
-        "description": "Structured details for a caller write-precondition failure: HTTP 412, a\nmutation carried `Omnigraph-If-Graph-Commit: <commit_id>`, and the branch\nhead no longer matches that id. The write had no effect; the caller re-reads\nthe branch and decides again. `actual` is `None` on a branch with no commits.",
+        "description": "Structured details for a caller write-precondition failure: HTTP 412, a\nmutation carried `Omnigraph-If-Graph-Commit: <commit_id>`, and the head\ncompared no longer matches that id. The mutation wrote nothing; the caller\nreads `branch` again and decides again. A request that named `from` may\nhave created its branch before the comparison failed: the `disposition`\nthen reports `effects: partial`. `actual` is `None` on a branch with no\ncommits.",
         "required": [
           "expected"
         ],
@@ -17965,6 +17993,13 @@
               "string",
               "null"
             ]
+          },
+          "branch": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch whose head is `actual`: the write's branch when it exists,\nthe base it named when its branch does not exist yet. Absent from a\nserver that predates the field."
           },
           "expected": {
             "type": "string"

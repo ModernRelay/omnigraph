@@ -552,6 +552,18 @@ impl QueryDecl {
     pub fn is_mutation(&self) -> bool {
         self.syntax.is_write()
     }
+
+    /// A match in any write group requires read permission on the target
+    /// before it can be created, when there is no target catalog to type check.
+    pub fn has_write_selection(&self) -> bool {
+        matches!(&self.syntax.decl().body, super::syntax::DeclBody::Write(body)
+            if body.groups.iter().any(|group| !group.pattern.elements.is_empty()))
+    }
+
+    /// Whether this declaration writes to the selected branch itself.
+    pub fn publishes_to_branch(&self) -> bool {
+        self.is_mutation() && self.write_mode == MutationWriteMode::Publish
+    }
 }
 
 /// One declaration and the file that declares it: a call resolves

@@ -272,6 +272,9 @@ omnigraph branch delete review/x --target ./graph.omni
 
 - Reads and writes take `--branch`; merging leaves the branch in place until
   deleted.
+- `load` and `mutate` take `--from <base>` to create a missing `--branch`
+  with the write, so a task that never writes creates no branch
+  (`references/changes.md`).
 - History: `omnigraph commit list --target ./graph.omni --json` lists commits
   newest first; `omnigraph query … --snapshot <graph_commit_id>` reads the graph
   as of one. `omnigraph diff` compares two branches or commits.

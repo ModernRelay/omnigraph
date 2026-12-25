@@ -1548,6 +1548,7 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
             client
                 .mutate(
                     None,
+                    None,
                     "query add() { replace Person { slug: \"one\" } }",
                     None,
                     None,
@@ -1930,6 +1931,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
             let error = crate::admission::scope(
                 false,
                 graph.mutate(
+                    None,
                     None,
                     "query add() { replace Person { slug: \"never-written\" } }",
                     None,

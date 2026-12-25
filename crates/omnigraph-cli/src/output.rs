@@ -1366,11 +1366,18 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
             "dropped commit {graph_commit_id} on {}",
             output.branch
         )?,
-        None => writeln!(
-            writer,
-            "changed {} via {}: {} nodes, {} edges",
-            output.branch, output.query_name, output.affected_nodes, output.affected_edges
-        )?,
+        None => {
+            if output.branch_created == Some(true)
+                && let Some(Some(base)) = &output.base_branch
+            {
+                writeln!(writer, "branch {} created from {}", output.branch, base)?;
+            }
+            writeln!(
+                writer,
+                "changed {} via {}: {} nodes, {} edges",
+                output.branch, output.query_name, output.affected_nodes, output.affected_edges
+            )?;
+        }
     }
     if let Some(actor_id) = &output.actor_id {
         writeln!(writer, "actor_id: {}", actor_id)?;

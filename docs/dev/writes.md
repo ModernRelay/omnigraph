@@ -540,6 +540,30 @@ The bound is the process's: another process's publication is refused
 by the publisher's CAS and prepares the write again, within
 `MAX_PRE_EFFECT_REPREPARES` (32).
 
+A mutation that names a base composes two protocols
+(`Session::mutate_as_with_base_receipt`): an optional branch create, then the
+mutation. The create cannot run inside an attempt, which takes no gate, so it
+runs between two: when the first attempt's open reports the branch missing
+before any effect, the entry point creates the branch under the create's own
+gates and starts the attempts again, once. A later attempt's open carries no
+such mark, so a branch deleted under a request that had opened it is not
+created again. With a named head the create
+compares the base's effective head under those gates
+(`Omnigraph::branch_create_from_expected_head_as`) and refuses a mismatch
+before any effect, so within one writing process the branch starts at the
+commit the caller named. The comparison holds the schema gate's exclusive
+side, so a first write refused for a moved base makes the process's other
+writers wait once, as a branch create does. A create that loses the name to
+another creator is not an error: the attempts run on the branch that exists.
+The comparison comes before the name, so a base that also moved answers
+first. The mutation is lowered inside an attempt, on its branch, so one that
+does not typecheck is refused after the create. Every failure after
+a create that registered the branch is marked as following an earlier
+publication (`OmniError::after_earlier_publication`), as a load's is after
+its fork. The open, not a look at the branch list, decides whether the branch
+exists, so a write whose branch exists reads nothing more than one without a
+base.
+
 The gated attempt costs other writers more than its own branch. Writers on the
 branch wait for its one preparation. The shared schema permit it holds also
 makes every request for the exclusive side wait (a branch create, a schema

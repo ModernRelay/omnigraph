@@ -9,8 +9,8 @@ use omnigraph::db::MergeOutcome;
 use omnigraph::loader::LoadMode;
 use omnigraph_api_types::{
     BranchMergeOutcome, BranchOutcomeOutput, ChangeOutput, ChangeRequest, EntityKind,
-    HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IngestRequest, QueryRequest, ReadOutput,
-    SchemaOutput, SnapshotOutput,
+    GRAPH_COMMIT_PRECONDITION_HEADER, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IngestRequest,
+    QueryRequest, ReadOutput, SchemaOutput, SnapshotOutput,
 };
 use omnigraph_compiler::query::file::{BranchCreateFrom, show_statement_name};
 use serde::de::DeserializeOwned;
@@ -24,7 +24,7 @@ use crate::{
     Bindings, BranchReadStep, Case, ControlStep, ControlWrite, ExecutionHost, Fixture, Item,
     ListStep, LoadStep, MAIN_BRANCH, MergeExpect, MutateExpect, MutateStep, Observer, ParamsInput,
     PlainHost, QueryExpect, QueryStep, ReadDoor, Seed, SessionExpect, SessionKind, SessionOp,
-    SessionReport, ShowStep, Step, StepFail, WriteExpect, bound_snapshot, bound_source,
+    SessionReport, ShowStep, Step, StepFail, WriteExpect, bound_head, bound_snapshot, bound_source,
     check_error_expect, check_rows_json, expectation_evidence, merge_outcome_word, operation,
     record_binding, resolve_operand, step_kind, step_label, substitute_all, substitute_bound,
 };
@@ -415,6 +415,24 @@ impl ServerClient {
         .await
     }
 
+    /// `POST /mutate`, or its conditional route when the write names a head.
+    async fn mutate(
+        &self,
+        request: &ChangeRequest,
+        head: Option<&str>,
+    ) -> Result<Result<ChangeOutput, String>, String> {
+        let Some(head) = head else {
+            return self.post("/mutate", request).await;
+        };
+        self.send(
+            self.http
+                .post(format!("{}/mutate/if-graph-commit", self.graph_base))
+                .header(GRAPH_COMMIT_PRECONDITION_HEADER, head)
+                .json(request),
+        )
+        .await
+    }
+
     async fn post_typed<Req: Serialize, Res: DeserializeOwned>(
         &self,
         route: &str,
@@ -570,6 +588,7 @@ async fn seed(client: &ServerClient, fixture: &Fixture) -> Result<(), String> {
             name: None,
             params: None,
             branch: None,
+            from: None,
             settings: None,
         };
         client
@@ -784,6 +803,7 @@ impl ServedSession {
             name,
             params: None,
             branch,
+            from: None,
             settings: None,
         };
         match &op.kind {
@@ -1055,17 +1075,19 @@ async fn mutate(
             };
         }
     };
+    let expected_head = bound_head(step, bindings).map_err(&fail)?;
     let request = ChangeRequest {
         query: source.into_owned(),
         name: Some(step.name.clone()),
         params,
         branch: step.branch_spelled.then(|| step.branch.clone()),
+        from: step.base().map(str::to_string),
         settings: None,
     };
     let outcome = operation(
         observer,
         step.ordinal,
-        client.post::<_, ChangeOutput>("/mutate", &request),
+        client.mutate(&request, expected_head.as_deref()),
     )
     .await
     .map_err(&fail)?
@@ -1271,6 +1293,7 @@ async fn control(
             ControlWrite::Load { branch, .. } => branch.clone(),
             _ => None,
         },
+        from: None,
         settings: None,
     };
     let outcome = operation(

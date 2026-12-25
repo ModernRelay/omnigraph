@@ -300,6 +300,15 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
+A `--- mutate` header that holds a mutation declaration takes two more
+arguments beside `branch:`, in any order. `from: <base>` names the branch a missing `branch:` is created from before
+the mutation runs on it. `if_commit: $name` names a bound commit as the head
+the write requires: the head of `branch:` when that branch exists, and the
+head of `from:` when it does not. The engine targets call the entry point
+that takes a base when the header names one; the served target sends `from`
+in the body and takes the conditional route when the header names a head. A
+statement, a `load csv` and a settings step take neither argument.
+
 A `--- query` step may hold a [branch control read](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L787-L807)
 from ADR 0030. The supported forms are
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,

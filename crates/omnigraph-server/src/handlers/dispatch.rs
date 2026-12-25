@@ -195,6 +195,8 @@ pub(super) async fn run_load_statement(
             affected_edges: receipt.result.edges_loaded.values().sum(),
             actor_id,
             commit: Some(api::commit_output(&receipt.commit)),
+            base_branch: None,
+            branch_created: None,
             outcome: None,
             executed,
             indexes_not_current,
@@ -316,15 +318,19 @@ pub(super) fn explain_at_write_door() -> ApiError {
 }
 
 /// A branch statement names every branch it acts on, so a request target, a
-/// query name or parameters, or an expected head beside one is refused: two
-/// sources for one fact are never reconciled.
+/// base branch, a query name or parameters, or an expected head beside one is
+/// refused: two sources for one fact are never reconciled.
 pub(super) fn refuse_statement_envelope(
     has_target: bool,
+    has_base: bool,
     has_name_or_params: bool,
     has_expected_head: bool,
 ) -> std::result::Result<(), ApiError> {
     if has_target {
         return Err(ApiError::bad_request(refusals::REQUEST_TARGET));
+    }
+    if has_base {
+        return Err(ApiError::bad_request(refusals::REQUEST_BASE));
     }
     if has_name_or_params {
         return Err(ApiError::bad_request(refusals::NAME_OR_PARAMS));
@@ -406,6 +412,8 @@ pub(super) async fn run_branch_statement(
         affected_edges: 0,
         actor_id,
         commit,
+        base_branch: None,
+        branch_created: None,
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,
@@ -438,6 +446,8 @@ pub(super) async fn run_commit_statement(
         affected_edges: 0,
         actor_id,
         commit,
+        base_branch: None,
+        branch_created: None,
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,

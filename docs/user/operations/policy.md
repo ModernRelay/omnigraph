@@ -45,15 +45,12 @@ use `deploy`, adding `policy_manage` for graph policy changes and
 and graph deletions also need `read` and `schema_apply` on `main`.
 The reserved graph `admin` action does not grant cluster management.
 
-A stored mutation requires both `invoke_query` and `change`, and `read` too
-when it has a `match`. A stored read requires `invoke_query` and `read`.
-
-A mutation with a `match` needs `read` on its branch as well as `change`:
-its selection reads stored data, and its affected counts and data-dependent
-failures would otherwise show that data to an actor who may only change it.
-An `insert` with no `match` reads nothing and needs `change` alone. Every
-writer is held to it, embedded, CLI, HTTP and MCP alike, and the refusal is
-the same `403 forbidden` as a missing `change`, before any effect.
+Stored reads and mutations also need `invoke_query`. A read needs `read`.
+A mutation needs `change` and, if any group has a `match`, `read` on its
+target branch. Counts and failures can reveal what the selection read.
+The engine checks both grants before it can create a missing branch.
+Embedded, CLI, HTTP and MCP writes follow the same rule. The server
+returns `403 forbidden` for either missing grant.
 
 `maintain` lets an automation account compact a graph without the right to
 write data (`change`) or delete history (`reclaim`). The engine checks
@@ -185,6 +182,8 @@ uses the branch that wrote it. A denial there returns the same `404` as an unkno
 A load needs `change` on the destination. For a missing destination,
 `load --from` also needs `branch_create` from the named base to the new
 branch, including on [a dry run](../mutations/load-check-and-report.md#check-a-load-without-writing).
+A mutation that names a base, ad hoc or stored, needs `branch_create` from the
+base to its branch whether or not the branch exists, unless that branch is `main`.
 
 ## Validate and test
 

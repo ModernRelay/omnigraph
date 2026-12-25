@@ -1295,6 +1295,13 @@ impl ApiError {
         self
     }
 
+    /// Append guidance to the message; the code, details and completion
+    /// facts stay.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        self.message = format!("{}{hint}", self.message).into_boxed_str();
+        self
+    }
+
     /// HTTP 401, recording whether a bearer credential was presented so the
     /// response's challenge says which (RFC 6750 §3.1).
     pub(crate) fn unauthorized(
@@ -2005,7 +2012,11 @@ impl ApiError {
                     "precondition failed on branch '{branch}': expected head '{expected}' but current is {}",
                     actual.as_deref().unwrap_or("<absent>")
                 ),
-                api::PreconditionFailureOutput { expected, actual },
+                api::PreconditionFailureOutput {
+                    expected,
+                    actual,
+                    branch: Some(branch),
+                },
             ),
             OmniError::BlobWritePreconditionFailed { current_etag } => {
                 Self::blob_write_precondition_failed(current_etag)
