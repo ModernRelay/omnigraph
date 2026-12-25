@@ -49,9 +49,9 @@ See [server logs and traces](observability.md) for JSON logs, OTLP export and W3
 
 ## HTTP contract
 
-Upgrade the CLI, server and integrations together for contract `0.15`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
+Upgrade the CLI, server and integrations together for contract `1`. Review [keyed writes](../mutations/index.md#insert-and-update-identity).
 Every protected graph, registry and deployment request, including `/graphs/discovery`, streams and Blob GET/HEAD,
-requires exactly one `Omnigraph-Http-Api: 0.15`. Missing, duplicate, combined or unsupported values return
+requires exactly one `Omnigraph-Http-Api: 1`. Missing, duplicate, combined or unsupported values such as `1.0` and `v1` return
 `400 api_contract_mismatch` after authentication and before graph lookup, decoding or execution.
 The header grants no permission and identifies neither package nor storage version.
 
@@ -251,7 +251,7 @@ parameter; see [Session settings](../queries/index.md#session-settings).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/query \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{
@@ -270,7 +270,7 @@ writes go to `/mutate` and may select a target `branch`.
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/queries/find_person \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{"expect_mutation":false,"params":{"name":"Ada"}}'
@@ -287,7 +287,7 @@ acting on:
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate/if-graph-commit \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -H 'Omnigraph-If-Graph-Commit: <graph_commit_id>' \

@@ -3613,13 +3613,18 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 11] = [
+            let cases: [(u16, Vec<(String, String)>); _] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
                 (200, vec![(HEADER.into(), "0.13".into())]),
                 (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.15".into())]),
                 (200, vec![(HEADER.into(), "0.16".into())]),
+                (200, vec![(HEADER.into(), "01".into())]),
+                (200, vec![(HEADER.into(), "1.0".into())]),
+                (200, vec![(HEADER.into(), "v1".into())]),
+                (200, vec![(HEADER.into(), "2".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
