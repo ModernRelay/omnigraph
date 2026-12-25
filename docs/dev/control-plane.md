@@ -171,7 +171,7 @@ from desired configuration deletes its exact managed root, including all branche
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
 repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
-requires HTTP contract 0.15.
+requires HTTP contract 1.
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured at graph creation and
@@ -580,7 +580,7 @@ revision alone. Old-ID submission validates immutable input and returns the
 original record before graph closure; it cannot reinstall an old view. Boot
 digests remain boot facts. Explicit OIDC public-admission refresh is separate below.
 
-Protected graph and registry HTTP calls require the v0.15 contract header after
+Protected graph and registry HTTP calls require `Omnigraph-Http-Api: 1` after
 authentication and before graph resolution. CLI discovery and response validation
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.

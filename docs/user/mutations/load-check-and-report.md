@@ -33,7 +33,7 @@ refuse those requests. The CLI never falls back to a write route.
 
 ```bash
 curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=upsert" \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/x-ndjson' \
   --data-binary @people.jsonl
