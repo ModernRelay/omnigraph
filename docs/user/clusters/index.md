@@ -202,7 +202,7 @@ Direct apply requires the serving owner to stop and hand off its lock. Start the
 server after apply settles to activate the applied revision.
 
 The ledger names each graph's root. Reusing a removed ID creates a new graph with its own files
-and history. Select it by cluster and graph ID. Named branches read inherited data at their original absolute path.
+and history. Select it by cluster and graph ID. A whole root can [move to another location](../operations/move-a-root.md).
 
 On `deployment_root_mismatch`, run `cluster status --deployment-id ID` at the original root
 named in the error. Reconcile outstanding work there. If the root is missing, stop writers,

@@ -834,7 +834,7 @@ mod measured_http {
 
     const TOKEN: &str = "served-token-must-not-be-retained";
     const CONTRACT_HEADER: &str = "omnigraph-http-api";
-    const CONTRACT: &str = "0.15";
+    const CONTRACT: &str = "1";
     type Events = Arc<Mutex<Vec<String>>>;
 
     #[derive(Clone, Copy)]

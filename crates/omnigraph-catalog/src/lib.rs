@@ -6,7 +6,7 @@
 
 pub(crate) use omnigraph_core::dst_ids;
 pub(crate) use omnigraph_core::{
-    branch_control, branch_names, dataset_index, error, handle_cache, instrumentation,
+    branch_base, branch_control, branch_names, dataset_index, error, handle_cache, instrumentation,
     lance_access, lance_clone, lance_commit, manifest_request, metadata, seams, staging, storage,
 };
 pub mod branch_detail;
@@ -123,6 +123,11 @@ pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 =
     migrations::MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION;
 pub use migrations::is_served_stamp;
 
+/// Persisted graph-level property identity carried by each user property's
+/// physical Lance field. Historical consumers compare this authority rather
+/// than inferring property lifetime from a Lance field id or field position.
+pub const STABLE_PROPERTY_ID_METADATA_KEY: &str = "omnigraph.stable_property_id";
+
 /// One row per table identity: its registration and its current pin or drop.
 pub const OBJECT_TYPE_TABLE: &str = "table";
 pub const OBJECT_TYPE_SCHEMA_CONTRACT: &str = "schema_contract";
@@ -225,18 +230,18 @@ pub async fn manifest_has_external_base_paths(
     .await
 }
 
-/// Whether the manifest dataset depends on files outside its own root.
+/// Whether the manifest dataset depends on files outside the graph root.
 ///
-/// A directory copy is self-contained only when this dataset and every user dataset
-/// have no Lance `base_paths`. The paths themselves stay private, because they can hold
-/// credentials or deployment details.
+/// A copy of the whole root is self-contained only when this dataset and every user
+/// dataset answer `false`. A named branch reads the files it inherited under the opened
+/// root, so branches do not make a graph depend on another location.
 pub async fn manifest_has_external_base_paths_with_session(
     root_uri: &str,
     branch: Option<&str>,
     session: &Arc<lance::session::Session>,
 ) -> Result<bool> {
     let dataset = open_manifest_dataset_with_session(root_uri, branch, session).await?;
-    Ok(!dataset.manifest().base_paths.is_empty())
+    Ok(branch_base::has_external_bases(&dataset))
 }
 
 /// Where the text of a snapshot's schema contract is read.
@@ -466,11 +471,10 @@ impl SnapshotDataset {
         self.dataset.manifest().index_section.is_some()
     }
 
-    /// Whether this version depends on files outside its dataset root, through Lance's
-    /// `base_paths`. The paths stay private, as in
-    /// [`manifest_has_external_base_paths_with_session`].
+    /// Whether this version depends on files outside the graph root, as
+    /// [`manifest_has_external_base_paths_with_session`] says it of `__manifest`.
     pub fn has_external_base_paths(&self) -> bool {
-        !self.dataset.manifest().base_paths.is_empty()
+        branch_base::has_external_bases(&self.dataset)
     }
 
     /// The BTREE coverage of `column`.
@@ -1042,8 +1046,7 @@ pub(crate) async fn probe_latest_incarnation_by_rows(
         Err(error) => return Err(error),
     }
     let latest = main.latest_version_id().await.map_err(OmniError::storage)?;
-    let main = main
-        .checkout_version(latest)
+    let main = branch_base::checkout(main, latest)
         .await
         .map_err(OmniError::storage)?;
     let row = BranchRows::decode(main.manifest())?
@@ -2349,7 +2352,7 @@ impl ManifestCoordinator {
         if latest == main.version().version {
             return Ok(main.clone());
         }
-        main.checkout_version(latest)
+        branch_base::checkout(main, latest)
             .await
             .map_err(OmniError::storage)
     }
@@ -2921,7 +2924,7 @@ impl ManifestCoordinator {
         let main = open_manifest_dataset_with_session(&self.root_uri, None, &session).await?;
         let branch = match &native {
             None => main,
-            Some(native) => match main.checkout_branch(native).await {
+            Some(native) => match branch_base::checkout(&main, (native.as_str(), None)).await {
                 Ok(branch) => branch,
                 // `cleanup` reclaimed the retired tree and its ref, which it does only
                 // after the branch's commits reached `__history`.
@@ -3233,6 +3236,7 @@ impl ManifestCoordinator {
         .await
         .map_err(OmniError::storage)?;
         fail(&BRANCH_CREATE_POST_REF)?;
+        // The new branch is read through a later open, which finds its files.
         crate::lance_clone::create_branch_tree(&source, &native, fork_version, binding)
             .await
             .map_err(OmniError::storage)?;
@@ -3250,8 +3254,7 @@ impl ManifestCoordinator {
         if latest == main.version().version {
             return Ok(());
         }
-        let moved = main
-            .checkout_version(latest)
+        let moved = branch_base::checkout(main, latest)
             .await
             .map_err(OmniError::storage)?;
         if BranchRows::decode(moved.manifest())?

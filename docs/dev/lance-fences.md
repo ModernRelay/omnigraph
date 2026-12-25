@@ -827,6 +827,30 @@ retired branch that holds a protected merge base.
 **Owners:** `integration/branching.rs`, `branch_control.rs` tests,
 `integration/merge_cleanup.rs`
 
+### Branch bases
+
+Lance 15's `create_branch` and a shallow clone record the source branch's
+absolute URI as a `BasePath`, and an inherited file is read through it. A copied
+root would read its original. `omnigraph_core::branch_base` replaces each base of
+`__manifest` with the same branch under the opened root after every open and
+checkout, in memory, and refuses any other base. A table the graph reads has no
+base. A used base keeps its store in a cache that clones of the handle share, so
+the replaced handle starts with an empty one. Stored bytes do not change. A native
+branch on a table can carry any base; cleanup reads its version without this rule,
+never replaces the address, and keeps every table file unless the address is that
+table's own. Drop this rule with the storage format that adopts relative addresses.
+
+Historical reads use the same module to give a pinned handle the property
+names selected by the snapshot. Lance's `alter_columns` would commit a new
+version. The in-memory view changes only field names on the opened handle,
+preserving its field IDs, version and resolved bases.
+
+**Owners:** `omnigraph-core` `branch_base.rs` tests,
+`lance_surface_guards.rs::stock_branch_base_records_the_absolute_source_uri_issue_1233`,
+`forbidden_apis.rs::a_dataset_base_follows_the_opened_root_in_one_module_issue_1233`,
+`integration/branching.rs::a_moved_graph_serves_every_branch_from_its_own_files_issue_1233`,
+`collector.rs::borrowed_origin_tests`
+
 ### Branch ref reads
 
 Lance 15 reads a ref as `head` then `get_range(0..size)`, so a

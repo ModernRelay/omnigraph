@@ -124,7 +124,8 @@ binary. Check `omnigraph version` and the [release notes](../releases/).
 Upgrade the CLI, server and HTTP integrations together. Compare
 `omnigraph version` with the server's `GET /healthz` response. The
 [HTTP contract](operations/server.md#http-contract) must match exactly.
-This source tree uses contract `0.15`. Omnigraph 0.18.1 speaks contract `0.14`. Neither the header nor a
+This source tree uses contract `1`. Omnigraph 0.18.1 speaks contract `0.14`.
+If your edge build reports `0.15`, upgrade it too. Neither the header nor a
 health check guarantees that the backend handling the next request supports
 every option. The 0.18.0 and 0.18.1 CLIs can **write data** during a remote
 `load --check` against a pre-0.18 server. Upgrade both ends to use the
@@ -195,7 +196,7 @@ graph or contacting a server. A plain source build reports
 ```text
 omnigraph 0.19.0
 internal-schema 20 (serves v20 to v20)
-http-contract 0.15
+http-contract 1
 ```
 
 `omnigraph-server --version` prints the same report under its own name, so a
@@ -208,7 +209,7 @@ CLI and a server can be compared before either connects to the other.
   "version": "0.19.0",
   "channel": null,
   "commit": null,
-  "http_contract": "0.15",
+  "http_contract": "1",
   "protocols": { "studio": 2, "target": 2, "credential": 2, "access": 2 },
   "internal_schema": {
     "writes": 20,

@@ -454,7 +454,8 @@ terminal ledger acknowledgement, same-lifetime older manifest survivors,
 replacement refusal and corrective creation in empty local settlement residue;
 `tests/identity_recovery.rs` owns current-actor authorization and adoption of a
 persisted settlement without replacing its author. CLI
-`tests/integration/cli_cluster_e2e.rs` owns the root-only deployment round trip, and
+`tests/integration/cli_cluster_e2e.rs` owns the root-only deployment round trip and
+the move of a whole cluster to a second bucket or container, and
 `tests/integration/cli_cluster.rs` owns CLI admission. Engine `tests/schema_apply.rs` owns
 strict prepared publication and settlement proofs, with actor checks in
 `tests/policy_engine_chassis.rs`; catalog tests own numeric CAS. The storage

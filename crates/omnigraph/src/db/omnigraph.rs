@@ -3193,9 +3193,9 @@ impl Omnigraph {
         }
     }
 
-    /// Decide [`DiffEndpoints::linear_descent`] for a two-point diff, walking from `to`
-    /// in the lineage of the branch that `to_side` names. `false` for a `to` spelled as
-    /// a commit.
+    /// Decide [`DiffEndpoints::linear_descent`] for the page's pinned commits.
+    /// A published commit's first parents are fixed even if its branch moves.
+    /// If its lineage is unavailable, the exact merge needs only the snapshots.
     async fn diff_descends_linearly(
         &self,
         from: &str,
@@ -3203,20 +3203,31 @@ impl Omnigraph {
         to: &str,
         to_side: &DiffReadTarget,
     ) -> Result<bool> {
-        let DiffReadTarget::Branch(resolved) = to_side else {
-            return Ok(false);
+        let branch = match to_side {
+            DiffReadTarget::Branch(resolved) => resolved.branch.as_deref(),
+            DiffReadTarget::Commit(commit) if commit.published => commit.graph_branch.as_deref(),
+            DiffReadTarget::Commit(_) => return Ok(false),
         };
         if to == from {
             return Ok(true);
         }
-        let branch = resolved.branch.as_deref();
         {
             let coord = self.coordinator.load_full();
             if branch == coord.current_branch() {
                 return Self::descends_linearly_from(&coord, from, from_commit, to).await;
             }
         }
-        let cache = self.validated_cached_coordinator(branch).await?;
+        let cache = match self.validated_cached_coordinator(branch).await {
+            Ok(cache) => cache,
+            // The branch a published commit was written on was deleted since:
+            // no live lineage of that name holds it, so take the exact merge.
+            Err(OmniError::BranchNotFound { .. })
+                if matches!(to_side, DiffReadTarget::Commit(_)) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let (_, coord) = cache
             .as_ref()
             .expect("validated authority cache entry is present");

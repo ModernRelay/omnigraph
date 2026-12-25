@@ -668,10 +668,10 @@ impl ManifestCoordinator {
         let expected_id = unpublished_tag_commit_id(name)?.ok_or_else(|| {
             OmniError::manifest_internal(format!("native tag '{name}' is not a proposal tag"))
         })?;
-        let detached = main
-            .checkout_version(Ref::Version(tag.branch.clone(), Some(tag.version)))
-            .await
-            .map_err(OmniError::storage)?;
+        let detached =
+            crate::branch_base::checkout(main, (tag.branch.as_deref(), Some(tag.version)))
+                .await
+                .map_err(OmniError::storage)?;
         guard_stamp(&detached)?;
         let transaction = detached
             .read_transaction()

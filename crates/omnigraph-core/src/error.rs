@@ -1619,6 +1619,9 @@ fn classify_engine_storage_source<'a>(
     if source.is::<OmniError>() || source.is::<DataFusionStreamFailureCarrier>() {
         return Break(StorageFailureKind::Unknown);
     }
+    if source.is::<crate::branch_base::UnrecognizedBase>() {
+        return Break(StorageFailureKind::Permanent);
+    }
     Continue(None)
 }
 
