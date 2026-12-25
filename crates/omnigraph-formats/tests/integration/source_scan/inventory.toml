@@ -86,7 +86,6 @@ crates/omnigraph-cluster/src/deployment.rs valid_graph_creation::*graph_manifest
 crates/omnigraph-cluster/src/deployment.rs validate_state::*graph_manifest_version==0 validate_state::entry.observed_manifest_version==0
 crates/omnigraph-cluster/src/deployment/execution.rs prepare_graphs::GraphDeployment.observed_manifest_version:0
 crates/omnigraph-cluster/src/operations.rs Operation.input_manifest_version
-crates/omnigraph-core/src/instrumentation.rs open_dataset::OmniError::HistoricalVersionReclaimed.published_dataset_version:0
 crates/omnigraph-core/src/metadata.rs OMNIGRAPH_LAST_LINEAR_VERSION_KEY OMNIGRAPH_STAGED_VERSION_KEY TableVersionMetadata.last_linear_version TableVersionMetadata.staged_version
 crates/omnigraph-core/src/staging.rs StagedTransactionIdentity.read_version
 crates/omnigraph-planner/src/explain.rs TableSummary.version

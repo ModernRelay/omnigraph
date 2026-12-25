@@ -18,7 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use lance::Dataset;
-use lance::dataset::refs::{BranchIdentifier, Ref, TagContents};
+use lance::dataset::refs::{BranchIdentifier, TagContents};
 use lance::dataset::transaction::Transaction;
 pub use omnigraph_core::branch_names::{
     UNATTACHED_TAG_PREFIX, is_unattached_tag, unattached_tag_name, unattached_tag_parts,
@@ -732,10 +732,10 @@ impl ManifestCoordinator {
         let (expected_root, expected_id) = unattached_tag_parts(name)?.ok_or_else(|| {
             OmniError::manifest_internal(format!("native tag '{name}' is not a candidate tag"))
         })?;
-        let detached = main
-            .checkout_version(Ref::Version(tag.branch.clone(), Some(tag.version)))
-            .await
-            .map_err(OmniError::storage)?;
+        let detached =
+            crate::branch_base::checkout(main, (tag.branch.as_deref(), Some(tag.version)))
+                .await
+                .map_err(OmniError::storage)?;
         guard_stamp(&detached)?;
         let transaction = detached
             .read_transaction()

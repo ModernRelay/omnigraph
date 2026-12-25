@@ -288,8 +288,7 @@ impl<'r> dyn ManifestRowsReader + 'r {
         if let Some(resolved) = self.locate(OnBranch::Any, number).await? {
             return Ok(resolved);
         }
-        let dataset = dataset
-            .checkout_version(reference)
+        let dataset = crate::branch_base::checkout(dataset, reference)
             .await
             .map_err(OmniError::storage)?;
         Ok(Resolved {

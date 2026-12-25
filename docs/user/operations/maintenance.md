@@ -265,7 +265,7 @@ Before cleanup
 
 1. Stop readers in other processes on this graph, including direct CLI reads.
 2. Verify important branches and snapshots.
-3. Make or verify a backup or export.
+3. Make or verify a [backup](move-a-root.md) or export.
 4. Review the retention policy against the snapshots and branches you still need.
 5. Review the exact retention command and confirmation target.
 
@@ -303,9 +303,9 @@ those physical origins, including overlay and index files. An incomplete origin
 trace prevents physical-file deletion across the run. Cleanup leaves native Lance branches on individual
 tables intact, even after their last tag expires or a graph branch with the
 same name is deleted. These trees can retain extra files until their owner
-removes them and cleanup runs again. A local path alias can lead to any
-table through a symlink. While a native branch uses such a base, cleanup
-can remove old version manifests but keeps payload files across the graph.
+removes them and cleanup runs again. While such a branch borrows from an address that is not
+its own table's, such as a path alias or the old root of a [moved graph](move-a-root.md),
+cleanup can remove old version manifests but keeps payload files across the graph.
 
 Ordinary writes retain unpublished staging, because the branch head its commit recorded is still the
 branch's head. A write that publishes during the run either landed before

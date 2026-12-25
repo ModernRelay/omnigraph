@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changes::EntityKind;
 use crate::db::manifest::open_dataset_entry;
+use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, ReadTarget, ResolvedTarget};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
@@ -1530,7 +1531,17 @@ impl Omnigraph {
                 )));
             }
         }
-        if !entry.version_metadata.witnesses(&dataset) {
+        // The version that has no transaction is compared with the schema of its own
+        // commit. For a snapshot `catalog` is the current one, which can have other columns.
+        let declared = if entry.version_metadata.transaction_uuid().is_none() {
+            let (then, _) = self
+                .accepted_catalog_for_snapshot(&resolved_target.snapshot)
+                .await?;
+            schema_for_table_key(&then, &entry.type_key)?
+        } else {
+            schema_for_table_key(&catalog, &resolved_cell.table_key)?
+        };
+        if !entry.witnesses(&dataset, &declared) {
             return Err(OmniError::blob_integrity(format!(
                 "selected dataset for {} type '{}' opened a different Lance manifest incarnation at published dataset version {}",
                 entity_label(cell.entity),

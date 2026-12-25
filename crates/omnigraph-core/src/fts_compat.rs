@@ -224,9 +224,11 @@ pub fn certificate_path(dataset: &Dataset, index: &IndexMetadata) -> Result<Path
     let indices_dir = match index.base_id {
         None => dataset.indices_dir(),
         Some(base_id) => {
-            let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
-                rebuild_required(index, "index references an unknown storage base")
-            })?;
+            let base = crate::branch_base::bases(dataset)
+                .get(&base_id)
+                .ok_or_else(|| {
+                    rebuild_required(index, "index references an unknown storage base")
+                })?;
             let path = base
                 .extract_path(dataset.session().store_registry())
                 .map_err(OmniError::storage)?;
