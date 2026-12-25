@@ -77,7 +77,7 @@ send `"dry_run": true` in the JSON body. Unknown JSON request fields and
 branch selectors return `400`. Older servers can ignore them and write to `main`.
 
 Every request to a graph, registry or deployment route must carry exactly one
-`Omnigraph-Http-Api: 0.15` header; a missing, repeated or other value is
+`Omnigraph-Http-Api: 1` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry
 the same header. `/healthz`, `/readyz` and `/openapi.json` need none. Upgrade
 the CLI, server and HTTP clients together.
