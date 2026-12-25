@@ -291,8 +291,7 @@ fn detail_of(name: String, lifetime: BranchLifetime, tree: TreeRead) -> Result<G
 /// check the latest rows of main.
 async fn lifetime_is_gone(main: &Dataset, native: &str) -> Result<bool> {
     let latest = main.latest_version_id().await.map_err(OmniError::storage)?;
-    let latest = main
-        .checkout_version(latest)
+    let latest = crate::branch_base::checkout(main, latest)
         .await
         .map_err(OmniError::storage)?;
     Ok(crate::BranchRows::decode(latest.manifest())?

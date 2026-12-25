@@ -60,6 +60,7 @@ deployment.
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
+- [Move or restore a cluster](operations/move-a-root.md): a whole root at another path, bucket or container
 - [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
 - [Storage requirements, rebuild and cluster cutover](operations/upgrade.md)
 

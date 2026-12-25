@@ -200,8 +200,8 @@ docker run --rm -p 8080:8080 \
   docker.io/modernrelay/omnigraph-server:<tag>
 ```
 
-Mount the whole cluster at its original absolute path inside the container.
-Named branches read inherited data there, and outstanding deployments reconcile there.
+Mount the whole cluster. At a path other than its original one, follow
+[move or restore a cluster](operations/move-a-root.md).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -338,7 +338,7 @@ Policy bundles come from the applied cluster. See
 
 ## Upgrade and backup
 
-Back up the whole cluster root, not selected physical files. Before a release:
+Back up the [whole cluster root](operations/move-a-root.md) with writers stopped, not selected physical files. Before a release:
 
 1. read the release notes;
 2. quiesce writers;

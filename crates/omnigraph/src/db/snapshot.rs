@@ -244,32 +244,17 @@ impl SnapshotDataset {
 /// field id, which data files, deletion files and indexes reference, and its
 /// name is metadata of the manifest's schema. Nothing is written; the handle
 /// reads the same pinned version.
-fn viewed(mut dataset: Dataset, view: &std::collections::HashMap<String, String>) -> Dataset {
-    let renamed: Vec<(usize, String)> = dataset
-        .schema()
-        .fields
-        .iter()
-        .enumerate()
-        .filter_map(|(at, field)| {
-            let id = field
-                .metadata
-                .get(crate::db::STABLE_PROPERTY_ID_METADATA_KEY)?;
-            let name = match view.get(id) {
-                Some(name) => name.clone(),
-                None => format!("{HIDDEN_LIFETIME_PREFIX}{id}"),
-            };
-            (name != field.name).then_some((at, name))
-        })
-        .collect();
-    if renamed.is_empty() {
-        return dataset;
-    }
-    let mut manifest = dataset.manifest().clone();
-    for (at, name) in renamed {
-        manifest.schema.fields[at].name = name;
-    }
-    dataset.manifest = Arc::new(manifest);
-    dataset
+fn viewed(dataset: Dataset, view: &std::collections::HashMap<String, String>) -> Dataset {
+    omnigraph_core::branch_base::with_field_names(dataset, |field| {
+        let id = field
+            .metadata
+            .get(crate::db::STABLE_PROPERTY_ID_METADATA_KEY)?;
+        Some(
+            view.get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("{HIDDEN_LIFETIME_PREFIX}{id}")),
+        )
+    })
 }
 
 impl Snapshot {

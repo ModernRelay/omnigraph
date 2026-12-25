@@ -33,9 +33,9 @@ exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
 Recovery uses that root. The achieved revision keeps the root's name,
 `<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
 cluster root the ledger is read from, so the ledger records no location for an
-applied graph. That is all it settles about a cluster read from another path:
-a named branch still reads the data it inherited at the path where the branch
-was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+applied graph. A named branch records where it was created, and every reader
+replaces that address with the opened root ([lance-fences.md](lance-fences.md#branch-bases)),
+so a whole root [can move](../user/operations/move-a-root.md).
 Every outstanding deployment settles only under the canonical root that
 accepted it, whatever it changes: its stored input records that root, and an
 outstanding create or delete records its exact graph root. Storage-owner

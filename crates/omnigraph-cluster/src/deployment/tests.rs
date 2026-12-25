@@ -1249,13 +1249,29 @@ async fn graph_creation_preserves_foreign_roots_and_refuses_a_lost_ledger() {
 
 /// The achieved revision names each root and records no location, so the
 /// ledger resolves, serves and deploys each graph under the root it is read
-/// from. That is the ledger's part only: a named branch still reads the data
-/// it inherited at the path where the branch was created (#1233).
+/// from, and a named branch reads the data it inherited there too (#1233).
+/// `failpoints.rs::deployment_recovers_exact_input_at_every_acceptance_seam`
+/// refuses an outstanding deployment at a copy.
 #[tokio::test]
 async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     let dir = crate::tests::identity_fixture();
     bootstrap(dir.path()).await;
     unlock(dir.path().to_str().unwrap()).await;
+    let graph = applied_graph_path(dir.path(), "knowledge");
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    let db = omnigraph::Session::from_defaults(
+        Arc::new(db),
+        omnigraph::settings::SessionSettings::default(),
+    );
+    let row = r#"{"type":"Person","data":{"name":"Alice"}}"#;
+    db.load_jsonl(row, omnigraph::loader::LoadMode::Upsert)
+        .await
+        .unwrap();
+    db.branch_create("review").await.unwrap();
+    db.branch_create_from(ReadTarget::branch("review"), "child")
+        .await
+        .unwrap();
+    drop(db);
     let applied = graph_state(dir.path(), "knowledge").await;
     let name = applied_graph_path(dir.path(), "knowledge")
         .file_name()
@@ -1315,6 +1331,15 @@ async fn a_relocated_cluster_resolves_serves_and_deploys_at_its_new_root() {
     );
     assert_eq!(snapshot.graphs[0].root, knowledge);
     assert_eq!(graph_state(&moved, "knowledge").await, applied);
+    assert!(!dir.path().exists());
+    let served = Omnigraph::open_read_only(knowledge.to_str().unwrap())
+        .await
+        .unwrap();
+    for branch in ["main", "review", "child"] {
+        let exported = served.export_jsonl(branch, &[]).await.unwrap();
+        assert!(exported.contains("Alice"), "{branch}: {exported}");
+    }
+    drop(served);
 
     // A direct writer is admitted at the new root, and a deployment there
     // keeps the first graph and creates the second beside it.

@@ -10532,3 +10532,40 @@ async fn vector_index_build_without_trainable_vectors_is_unprocessable_lance_13(
         }
     }
 }
+
+/// Lance records the source branch's absolute URI as the base of a new branch and reads
+/// the inherited files there, so a copy of the dataset reads them at the original path.
+/// `omnigraph_core::branch_base` puts the opened root there instead. When this fails,
+/// Lance may record relative addresses: keep the rule for the branches made before that.
+#[tokio::test]
+async fn stock_branch_base_records_the_absolute_source_uri_issue_1233() {
+    let dir = tempfile::tempdir().unwrap();
+    let [original, copy] = ["original", "copy"].map(|name| dir.path().join(name));
+    let mut root = fresh_dataset(original.to_str().unwrap()).await;
+    let version = root.version().version;
+    let mut first = root.create_branch("first", version, None).await.unwrap();
+    first.create_branch("second", version, None).await.unwrap();
+    let recorded = async |name: &str| {
+        let branch = root.checkout_branch(name).await.unwrap();
+        let bases = branch.manifest().base_paths.values().cloned();
+        let mut bases: Vec<_> = bases.map(|base| (base.name, base.path)).collect();
+        bases.sort();
+        bases
+    };
+    let (main, tree) = (root.uri(), format!("{}/tree/first", root.uri()));
+    assert_eq!(recorded("first").await, [(None, main.to_owned())]);
+    assert_eq!(
+        recorded("second").await,
+        [(None, main.to_owned()), (Some("first".to_owned()), tree)]
+    );
+
+    std::fs::rename(&original, &copy).unwrap();
+    let moved = DatasetBuilder::from_uri(copy.to_str().unwrap())
+        .with_branch("second", None)
+        .with_session(Arc::new(Session::default()))
+        .load()
+        .await
+        .unwrap();
+    let error = moved.scan().try_into_batch().await.unwrap_err().to_string();
+    assert!(error.contains(original.to_str().unwrap()), "{error}");
+}

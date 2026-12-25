@@ -718,13 +718,16 @@ async fn fingerprint_never_probes_or_reads_external_blob_payloads() {
         .await
         .unwrap();
     helpers::seed_ranged_external_blob_row(&db, uri).await;
+    db.ensure_indices_as(None).await.unwrap();
     let probes = MergeWriteProbes::default();
     let read =
         || with_merge_write_probes(probes.clone(), helpers::checked_fingerprint(&db, "main"));
     let initial = read().await;
     helpers::replace_ranged_external_blob_range(&db, uri, 5, 8).await;
+    db.ensure_indices_as(None).await.unwrap();
     let shifted = read().await;
     helpers::replace_ranged_external_blob_range(&db, uri, 5, 9).await;
+    db.ensure_indices_as(None).await.unwrap();
     let longer = read().await;
     assert_ne!(initial.graph_digest, shifted.graph_digest);
     assert_ne!(shifted.graph_digest, longer.graph_digest);
