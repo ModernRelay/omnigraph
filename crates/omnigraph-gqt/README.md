@@ -650,7 +650,8 @@ before that), `<label>` (the session's completion, reported as `done`),
 verb whose key contains the suffix, run in turn; the cursor moves past the
 entry when the request completes: a multipart write when its upload
 completes or aborts, a listing when its first item or end arrives, a `copy`
-is named by its destination key) or `<label> park <verb> <key-suffix>` (the
+is named by its destination key, a listing by the prefix it lists, which
+carries no trailing slash: `list __log/entries`) or `<label> park <verb> <key-suffix>` (the
 session arrives at that request and is held there, inside whatever the
 engine holds at that point, until its next entry is due; arrival moves the
 cursor; the entry after a park for its label is that request without
@@ -1361,7 +1362,9 @@ control realm's limits below are the exceptions). Per group it reports:
   probe of the `__manifest` root, `other`); a request the store refused
   counts under `<verb>_failed`, for every verb (`get`, `head`, `put`,
   `put_part`, `put_multipart`, `put_complete`, `put_abort`, `copy`,
-  `delete`, `list`); a `list` counts one request per 1,000 keys, a multipart
+  `delete`, `list`); a `list` counts one request per 1,000 keys the store
+  returns, and a listing of the keys after an offset counts the keys after it
+  alone, one request when there are none (S3's `start-after`), a multipart
   upload the create, one request per part and the complete or abort, the
   shapes S3 bills;
 - the schedule in the work-span model: the measuring store sleeps the
