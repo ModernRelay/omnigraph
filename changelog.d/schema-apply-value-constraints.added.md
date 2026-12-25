@@ -1,0 +1,1 @@
+- Schema apply can add node `@check` and `@range` constraints in place. It reports the offending node ID if a stored row violates the rule.

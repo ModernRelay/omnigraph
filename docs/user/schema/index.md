@@ -263,6 +263,12 @@ deleted row keeps its value in storage, so a fragment whose deleted rows hold a
 null in the promoted property is rewritten without them. Making a property
 required also makes its storage column non-nullable.
 
+Adding a node `@check` or `@range` scans the constrained columns of live
+rows under the apply locks. If a row violates the rule, apply reports its
+node ID with `OG-MF-109` and leaves the graph unchanged. Repair the row and
+retry. A successful apply publishes schema metadata without changing the
+table version. Later writes enforce the new constraint.
+
 Applying changed schema text, including comments or formatting, records the new
 source in one graph commit even when no table changes are needed. Applying the
 same accepted source again leaves the graph unchanged.
@@ -271,7 +277,7 @@ Changes such as adding a required property to an existing type (add it nullable,
 then promote it), changing a property
 type (except enum widening and making a property required), changing edge endpoints, raising an edge's `@card` minimum or lowering its maximum, adding an
 edge type with a non-zero `@card` minimum from an existing node type, changing a
-node's implemented interfaces, adding a constraint other than `@index` and a node's `@unique`,
+node's implemented interfaces, adding a constraint other than `@index` or a node's `@unique`, `@check`, or `@range`,
 removing a constraint from a property that stays, and adding, removing or
 changing an existing type's `@key` are rejected. A drop is rejected when it
 would remove a constraint that also names a field that stays, such as
@@ -314,7 +320,8 @@ code rather than the message text.
 | `OG-MF-106` | Change a property's type, including enum narrowing or renaming. |
 | `OG-MF-107` | Add an edge type with a non-zero `@card` minimum from an existing node type. |
 | `OG-MF-108` | Add `@unique` to a node type while two stored rows share a key (reported by `schema apply`). |
+| `OG-MF-109` | Add `@check` or `@range` to a node type while a stored row violates the rule (reported by `schema apply`). |
 
 `omnigraph schema plan` includes these codes in human and JSON output, except
-`OG-MF-104` and `OG-MF-108`, which only `schema apply` can know from the stored
+`OG-MF-104`, `OG-MF-108`, and `OG-MF-109`, which only `schema apply` can know from the stored
 rows.
