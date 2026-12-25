@@ -38,8 +38,8 @@ Omitting `storage:` never sends writes to the source directory.
 
 Registered direct targets pin a local `file://` URI. Inline direct targets
 accept local paths and `file://` URIs and, with the server stopped, an inline
-`s3://` cluster root for `cluster plan`, `apply`, `status`, `force-unlock` and
-`upgrade-ledger` and for direct maintenance with `--graph` (region from
+`s3://` cluster root for `cluster plan`, `apply`, `status`, and `force-unlock`
+and for direct maintenance with `--graph` (region from
 `AWS_REGION` or `AWS_DEFAULT_REGION`; see
 [S3 cluster roots](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/s3-cluster-roots.md)); an
 inline `s3://` graph, without `--graph`, serves the direct reads and `init`,
@@ -51,7 +51,10 @@ If release is unconfirmed, compare the apply's admission ID with the current
 holder before taking any recovery action. Reading a recorded deployment ID
 leaves the lock unchanged. `cluster plan` and
 `cluster status` only observe the lock, and `cluster status --json` reports the
-current holder's `lock_id`. Before the next writer or the server starts,
+current holder's `lock_id`. If inspection reports `unsupported_state_lock_version`,
+leave the lock in place and find a compatible build. Treat `invalid_state_lock`
+as unreadable lock data. Neither result establishes that the owner stopped.
+Before the next writer or the server starts,
 establish that the holder has stopped and its I/O has settled, then release
 that exact ID with `cluster force-unlock`. Never release a lock you only
 observed. Every other command (`mutate`, `branch create|delete|merge`, `commit
@@ -103,9 +106,12 @@ inline URLs and Unix socket targets are unsupported.
 The server derives the actor from authentication;
 `--as` on a server `plan` or `apply` only asserts it, and another actor is
 refused with `actor_mismatch` and exit 4 before anything is submitted. The
-applied policy must grant `config_manage`, plus graph
+applied policy must grant `config_manage` or `deploy` with the appropriate
+extra grants for graph policies and infrastructure, plus graph
 permissions required by schema changes or deletion. Proposed permissions cannot
-authorize their own installation.
+authorize their own installation. Edits to `metadata.name` or local source
+paths alone need only `deploy` if contents, resource names and bindings stay
+the same.
 
 Live apply keeps the process and writer owner, drains affected requests, applies
 schemas and installs matching queries/policies/runtime bindings. Other graphs
@@ -118,7 +124,9 @@ source objects are not deleted; provider version retention may keep older bytes.
 Apply reports its original deployment ID before submission. It normally waits
 for convergence and activation; `--no-wait` returns after acceptance. A timeout
 (default 300 seconds, maximum 3600) stops local waiting, not execution. Observe
-the same ID instead of creating a new attempt. `active` describes this runtime;
+the same ID instead of creating a new attempt. A poll during preparation
+can return `not_recorded` with `in_progress: true`. Keep polling that ID.
+`active` describes this runtime;
 a durable completion receipt alone does not prove activation. Wait for
 `in_progress: false` before another deployment. An initiating actor can observe
 its retained receipt after losing management permission; aggregate status and
@@ -155,18 +163,28 @@ original root named in the error. Reconcile the same ID there if it is still
 outstanding. If the original root is missing, stop writers, settle prior I/O,
 and restore the backup at the original path before checking the ID.
 
-Create a fresh cluster root for ledger v5. Use the originating build to
-operate older roots. The current release stamps
+Cluster inspection, deployment and serving require ledger v5. On
+`unsupported_state_version`, preserve the root and use its originating build.
+There is no in-place conversion. Use a fresh root for a new deployment.
+If an existing ledger has a missing or zero `state_revision`, stop writers,
+settle prior I/O and restore the ledger from a trusted copy. Never guess the
+revision or use `apply` to repair it.
+Retired `__cluster/recoveries/*.json` evidence blocks serving and writer admission
+for the whole cluster. Resolve it with the original build. Never remove evidence
+to force startup.
+On `recovery_sidecar_read_error`, restore access to list `__cluster/recoveries/`
+and check again. Whether any records exist is still unknown.
+The current release stamps
 `state.json` for every writer admission and `operations.json` before serving.
-Managed claims require graph storage format 19 or later. The serving admission
+Managed graphs require storage v20 and schema IR v5. The serving admission
 claims each graph's `main` before accepting writes.
 To publish directly on a stopped cluster's claimed `main`, pass `--claim`
 to the direct command and supply an actor permitted `branch_claim` when
 policy is installed. A direct command reuses its admission on subsequent
 opens of that root. Use `--claim` with `commit publish` when taking ownership
 to publish a proposal. Creating a proposal with `as commit` refuses the flag.
-On a cluster graph the flag claims `main` only. For a `load --from` that
-creates a branch, the actor needs `change` on the destination and
+On a cluster graph the flag claims `main` only. For a `load --from` or a
+`mutate --from` that creates a branch, the actor needs `change` on the destination and
 `branch_create` from the source to the destination before the claim.
 A merge that retires a named source with `--delete-branch` also publishes on
 `main`. A command that writes only to a named branch refuses `--claim`,
@@ -206,10 +224,9 @@ changing any target or directory. Delete/undo require the selected cluster;
 Lifecycle pending and accepted identities live under the operator home's
 `lifecycle/`, partitioned by API and organization. Retry an uncertain request
 with the same principal, exact arguments and key. Accepted history is bounded;
-full custody refuses instead of evicting evidence. Preserve old journals and
-preserve matching legacy folder evidence explicitly with `config recover-operations
---source DIR --profile work`. This does not convert configuration or
-submit operations; resume with the original verified principal and original key.
+full custody refuses instead of evicting evidence. Preserve old journals.
+Reconcile unresolved requests with the original CLI, principal and key.
+This CLI does not import old folder records.
 
 Managed graph commands acquire missing identity credentials without replaying
 submitted mutations. Credential issuance grants connectivity, not graph

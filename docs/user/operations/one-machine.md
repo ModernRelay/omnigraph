@@ -135,7 +135,7 @@ Choose by what the data is, then follow the steps.
 | Case | Route |
 |---|---|
 | Whole types, first load or full replacement | `load csv … mode overwrite`, the fast path |
-| Increments of at most 8,192 rows per type | `load --mode append` or `merge`, or `load csv` in those modes |
+| Increments of at most 8,192 rows per type | `load --mode append`, `upsert` or `replace`, or `load csv` in those modes |
 | Larger increments | Split them, one commit per chunk |
 
 ### The fast path
@@ -160,7 +160,7 @@ endpoint exists. `explain load csv …` prints the plan and reads no payload
 
 ### The 8,192-row cap and why
 
-Append and merge, and every insert or update mutation, stage at most 8,192 rows
+Incremental loads and constructive mutations stage at most 8,192 rows
 per touched type in one commit, and at most `write_max_bytes` of row data. The
 engine fences each keyed chunk in both rows and materialized bytes: the byte
 bound limits the staging memory, and the row bound stops filter expressions over
@@ -173,13 +173,12 @@ is exempt from the row cap and takes its size from the settings below.
 ### What chunking costs
 
 Every chunk is one graph commit and re-reads the tables it validates against.
-The bulk-load RFC records, from a benchmark on a workstation, that each
+A benchmark on a workstation found that each
 additional fragment of a validated table costs about six more object reads per
 call, and that at sixteen fragments about half of a call's reads repeat bytes
-the same call already fetched. It also records that a chunked JSONL load of a
+the same call already fetched. In the same benchmark, a chunked JSONL load of a
 34 GB dataset (one commit per 8,192 rows) ran for over 24 hours, where the
-`load csv` route was estimated near an hour
-([RFC](../../rfcs/2026-10-15-bulk-load-as-a-query-plan.md)). Treat these as
+`load csv` route was estimated near an hour. Treat these as
 the shape of the cost. If you must chunk, run `optimize` between large batches
 to compact fragments.
 

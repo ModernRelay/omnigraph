@@ -1,4 +1,4 @@
-//! init/config scaffolding, schema plan/apply, graphs listing, version,
+//! init/config scaffolding, schema plan/apply, graphs listing, version, formats,
 //! and the built-in agent skill.
 //! Moved verbatim from tests/cli.rs in the modularization.
 
@@ -62,10 +62,100 @@ fn version_command_prints_cli_version_http_contract_and_storage_formats_issue_97
             "channel": channel,
             "commit": commit,
             "http_contract": HTTP_API_CONTRACT,
-            "protocols": {"studio": 1, "target": 2, "credential": 2, "access": 2},
+            "protocols": {"studio": 2, "target": 2, "credential": 2, "access": 2},
             "internal_schema": { "writes": WRITES, "serves": [LOWEST, WRITES] },
         }),
     );
+}
+
+#[test]
+fn formats_lists_the_binarys_exact_capabilities_offline() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    fs::write(&config, "invalid: [").unwrap();
+    let local = || {
+        let mut command = cli();
+        command
+            .env_clear()
+            .env("OMNIGRAPH_HOME", home.path())
+            .current_dir(home.path())
+            .arg("--operator-config")
+            .arg(&config);
+        command
+    };
+    let report = output_success(local().args(["formats", "--json"]));
+    assert!(report.stderr.is_empty(), "{report:?}");
+    let json = parse_stdout_json(&report);
+
+    // Start from the declarations, independently of the CLI's operation
+    // projection, including purposes that can only read or only write.
+    let mut expected = BTreeMap::new();
+    for format in omnigraph_formats::all() {
+        for version in format.versions {
+            for &purpose in version.read_by.iter().chain(version.written_by) {
+                expected.entry((format.id, purpose)).or_insert_with(|| {
+                    serde_json::json!({
+                        "format": format.id,
+                        "purpose": purpose.0,
+                        "reads": format.reads(purpose).collect::<Vec<_>>(),
+                        "writes": format.writes(purpose).collect::<Vec<_>>(),
+                    })
+                });
+            }
+        }
+    }
+    assert_eq!(
+        json,
+        serde_json::json!({"formats": expected.values().collect::<Vec<_>>() })
+    );
+
+    let text = output_success(local().arg("formats"));
+    assert!(text.stderr.is_empty(), "{text:?}");
+    let human = stdout_string(&text);
+    let mut lines = human
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "));
+    assert_eq!(lines.next().as_deref(), Some("FORMAT PURPOSE READS WRITES"));
+    let rows: Vec<_> = lines.collect();
+    assert_eq!(rows.len(), expected.len());
+    for (row, (id, purpose)) in rows.iter().zip(expected.keys()) {
+        assert!(row.starts_with(&format!("{id} {} ", purpose.0)), "{row}");
+    }
+    for example in [
+        "graph.catalog create - 20",
+        "graph.catalog publish 20 20",
+        "graph.schema_ir validate 5 -",
+        "cluster.ledger CLI status 5 -",
+        "cluster.lock acquire 1,2,3 1,3",
+    ] {
+        assert!(rows.iter().any(|row| row == example), "{human}");
+    }
+
+    // The engine catalogue continues to report the graph storage stamp.
+    let catalogue = parse_stdout_json(&output_success(local().args([
+        "catalogue", "-e",
+        "query engine() { match { $e: @Engine } return { $e.current_internal_schema_version, $e.min_supported_internal_schema_version } }",
+        "--json",
+    ])));
+    let engine = &catalogue["rows"][0];
+    let catalog = |purpose| &expected[&("graph.catalog", omnigraph_formats::Purpose(purpose))];
+    assert_eq!(
+        catalog("create")["writes"][0],
+        engine["e.current_internal_schema_version"]
+    );
+    assert_eq!(
+        catalog("open")["reads"][0],
+        engine["e.min_supported_internal_schema_version"]
+    );
+
+    for flag in ["--target", "--profile", "--graph", "--as"] {
+        let output = output_failure(local().args(["formats", flag, "unused", "--json"]));
+        let error = parse_stdout_json(&output);
+        assert_eq!(error["error"], format!("formats does not accept {flag}"));
+        assert_eq!(error["disposition"]["effects"], "none");
+    }
+    assert_eq!(fs::read_to_string(&config).unwrap(), "invalid: [");
+    assert_eq!(fs::read_dir(home.path()).unwrap().count(), 1);
 }
 
 #[cfg(unix)]
@@ -247,6 +337,44 @@ fn skill_export_writes_the_built_in_skill_byte_for_byte() {
     );
 }
 
+/// Every failed invocation ends stderr with one line naming `omnigraph skill
+/// show`, after its own report in whichever format it chose; a refused command
+/// line carries it too. `skill`'s own refusal lists the skill's files instead,
+/// and a success carries none.
+#[test]
+fn a_failure_ends_with_the_skill_hint() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    let graph = graph.to_str().unwrap();
+    let unknown_type = "query q() { match { $x: Nope } return { $x.name } }";
+    for (args, hinted) in [
+        (vec!["query", "--target", graph, "-e", unknown_type], true),
+        (
+            vec!["query", "--target", graph, "-e", unknown_type, "--json"],
+            true,
+        ),
+        (vec!["--unknown-option"], true),
+        (vec!["skill", "list"], true),
+        (vec!["skill", "show", "references/absent.md"], false),
+        (vec!["snapshot", "--target", graph], false),
+    ] {
+        let output = cli().args(&args).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if hinted {
+            assert!(!output.status.success(), "{args:?}: {output:?}");
+            assert_eq!(
+                stderr.lines().last(),
+                Some(SKILL_HINT),
+                "{args:?}: {stderr}"
+            );
+            assert_eq!(stderr.matches(SKILL_HINT).count(), 1, "{args:?}: {stderr}");
+        } else {
+            assert!(!stderr.contains(SKILL_HINT), "{args:?}: {stderr}");
+        }
+    }
+}
+
 #[test]
 fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded_files() {
     let temp = tempdir().unwrap();
@@ -335,6 +463,35 @@ fn skill_export_refuses_existing_files_and_force_removes_only_unchanged_recorded
     assert_eq!(fs::read_to_string(&skill_md).unwrap(), "edited again\n");
 }
 
+/// Top-level help opens with the commands that answer a question from a graph,
+/// and `export` presents itself as a copy. Agents read top-level help before
+/// their first data command, and without this they printed whole graphs to
+/// read them (ModernRelay/omnigraph-evals, results/cli-opus).
+#[test]
+fn help_opens_with_how_to_answer_a_question() {
+    let stdout = stdout_string(&output_success(cli().arg("--help")));
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines[0], "Answer a question from a graph:", "{stdout}");
+    for (line, command) in [
+        (1, "omnigraph schema show"),
+        (2, "omnigraph query"),
+        (3, "omnigraph skill show"),
+    ] {
+        assert!(lines[line].trim_start().starts_with(command), "{stdout}");
+    }
+
+    let export = "Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it";
+    assert!(
+        lines.iter().any(|line| line
+            .trim_start()
+            .strip_prefix("export")
+            .is_some_and(|rest| rest.trim() == export)),
+        "{stdout}"
+    );
+    let help = stdout_string(&output_success(cli().args(["export", "--help"])));
+    assert_eq!(help.lines().next(), Some(export), "{help}");
+}
+
 #[test]
 fn help_groups_commands_by_capability() {
     // Help keeps the family ordering and explains the one destination selector
@@ -382,6 +539,14 @@ fn help_groups_commands_by_capability() {
     assert!(
         pos("optimize") < pos("cluster"),
         "direct commands should be listed before the control command"
+    );
+
+    assert!(pos("formats") < pos("version"));
+    let formats = stdout_string(&output_success(cli().args(["formats", "--help"])));
+    assert!(formats.contains("Usage: omnigraph formats"), "{formats}");
+    assert!(
+        formats.contains("--json") && formats.contains("internal format versions"),
+        "{formats}"
     );
 
     // Help must exit before target lookup or deployment input validation.
@@ -434,20 +599,28 @@ fn graph_vocabulary_help_exposes_only_canonical_export_selection() {
         "{cleanup_help}"
     );
 
-    // Inline init addresses local storage only; cloud URIs refuse.
+    // Inline init addresses local storage or an inline `s3://` graph; other
+    // cloud URIs refuse.
     let init_help = stdout_string(&output_success(cli().arg("init").arg("--help")));
     let uri_help = init_help
         .lines()
         .find(|line| line.trim_start().starts_with("[URI]"))
         .unwrap_or_else(|| panic!("[URI] missing from init --help:\n{init_help}"));
     assert!(
-        uri_help.contains("Local graph path or `file://` URI"),
+        uri_help.contains("Local graph path, `file://` URI or inline `s3://` graph address"),
         "{uri_help}"
     );
+    assert!(!uri_help.contains("az://"), "{uri_help}");
+
+    // Exit 4 describes the whole command, including any earlier effects.
+    let mutate_help = stdout_string(&output_success(cli().arg("mutate").arg("--help")));
     assert!(
-        !uri_help.contains("s3://") && !uri_help.contains("az://"),
-        "{uri_help}"
+        mutate_help.contains(
+            "In both embedded and served modes, a verified mismatch exits 4 only if the command had no earlier effects."
+        ),
+        "{mutate_help}"
     );
+    assert!(!mutate_help.contains("1 embedded"), "{mutate_help}");
 
     // Members are the organization's active members; nothing enrolls them.
     let cluster_help = stdout_string(&output_success(cli().arg("cluster").arg("--help")));
@@ -839,12 +1012,12 @@ fn schema_apply_json_adds_index_for_existing_property() {
         let dataset = snapshot.open_dataset("node:Person").await.unwrap();
         dataset.load_indices().await.unwrap().len()
     });
-    // iss-848: `schema apply` records the `@index` intent but defers the physical
+    // `schema apply` records the `@index` intent but defers the physical
     // index build (materialized later by ensure_indices/optimize; on this empty
     // table nothing builds anyway). So the physical index count is unchanged.
     assert_eq!(
         after_index_count, before_index_count,
-        "schema apply records @index intent but defers the physical build (iss-848)"
+        "schema apply records @index intent but defers the physical build"
     );
 }
 
@@ -1404,6 +1577,92 @@ fn operator_config_clean_slate_refuses_legacy_and_ambiguous_documents() {
             .arg("--operator-config")
             .arg(home.path().join("missing.yaml"))
             .args(["config", "validate"]),
+    );
+}
+
+/// `version` is the operator file's contract. Commands read a file with
+/// fields this CLI does not know and ignore them; `config validate` refuses
+/// them, and so does every edit, which would otherwise drop them, leaving the
+/// file as it was. A file of another version refuses, naming the one read.
+#[test]
+fn operator_file_fields_this_cli_does_not_know_are_read_but_never_validated_or_edited() {
+    let home = tempdir().unwrap();
+    let config = home.path().join("config.yaml");
+    let source = "version: 1\nstudio: {theme: dark}\ntargets:\n  s:\n    kind: server\n    \
+                  endpoint: https://graph.example\n    auth: {provider: anonymous}\n    \
+                  colour: blue\n    default_graph: kb\n";
+    fs::write(&config, source).unwrap();
+    let invoke = |args: &[&str]| {
+        let mut command = cli();
+        command.env("OMNIGRAPH_HOME", home.path()).args(args);
+        command
+    };
+    let listed = parse_stdout_json(&output_success(&mut invoke(&["target", "list", "--json"])));
+    assert_eq!(
+        listed,
+        serde_json::json!({"s": {"kind": "server", "endpoint": "https://graph.example/",
+            "auth": {"provider": "anonymous"}, "default_graph": "kb"}})
+    );
+    let target =
+        r#"{"kind":"server","endpoint":"https://other.example","auth":{"provider":"anonymous"}}"#;
+    for (args, stdin) in [
+        (vec!["config", "validate"], None),
+        (vec!["config", "rename-target", "s", "t"], None),
+        (vec!["target", "add", "t"], Some(target)),
+    ] {
+        let output = invoke(&args)
+            .write_stdin(stdin.unwrap_or_default())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("studio, targets.s.colour"),
+            "{args:?}: {stderr}"
+        );
+        assert!(stderr.contains("Update omnigraph"), "{args:?}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), source, "{args:?}");
+    }
+
+    // A target piped to `target add` is written as read, so one with a field
+    // this CLI does not know refuses too.
+    fs::write(&config, "version: 1\n").unwrap();
+    let output = invoke(&["target", "add", "t"])
+        .write_stdin(target.replace(r#""kind""#, r#""colour":"blue","kind""#))
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("colour"));
+    assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+
+    // A key given twice is refused, at any depth, rather than read as its
+    // last value.
+    for duplicated in [
+        target.replace(
+            r#""endpoint""#,
+            r#""endpoint":"https://first.example","endpoint""#,
+        ),
+        target.replace(
+            r#""provider":"anonymous""#,
+            r#""provider":"anonymous","provider":"anonymous""#,
+        ),
+    ] {
+        let output = invoke(&["target", "add", "t"])
+            .write_stdin(duplicated.clone())
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{duplicated}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("duplicate field"), "{duplicated}: {stderr}");
+        assert_eq!(fs::read_to_string(&config).unwrap(), "version: 1\n");
+    }
+
+    fs::write(&config, "version: 2\ntargets: {s: {kind: satellite}}\n").unwrap();
+    let output = output_failure(&mut invoke(&["target", "list"]));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("the operator file is version 2, and this omnigraph reads version 1"),
+        "{stderr}"
     );
 }
 

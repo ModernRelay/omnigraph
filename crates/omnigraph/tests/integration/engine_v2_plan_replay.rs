@@ -664,6 +664,47 @@ fn search_decisions(report: &impl serde::Serialize) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The ids of the nodes whose every attempt both runs drained: an operator a
+/// consumer stopped early may have asked its rule fewer times.
+fn drained_by_both(first: &[Value], replay: &[Value]) -> Vec<Value> {
+    let drained = |row: &Value| {
+        row["attempts"]
+            .as_array()
+            .is_some_and(|attempts| attempts.iter().all(|attempt| attempt["drained"] == true))
+    };
+    first
+        .iter()
+        .zip(replay)
+        .filter(|(a, b)| drained(a) && drained(b))
+        .map(|(a, _)| a["id"].clone())
+        .collect()
+}
+
+/// The run-time choices of the nodes `ids` that a replay repeats: the bytes
+/// of a refused build follow what else the query held, and with `traversals`
+/// above one a traversal's readiness follows the one that builds the CSR.
+fn choices_of(report: &impl serde::Serialize, ids: &[Value], traversals: usize) -> Vec<Value> {
+    let of_a_traversal = |choice: &Value| {
+        choice["switch"]
+            .as_str()
+            .is_some_and(|place| place.starts_with("expand_"))
+    };
+    serde_json::to_value(report).unwrap()["switches"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|choice| ids.contains(&choice["id"]))
+        .filter(|choice| traversals <= 1 || !of_a_traversal(choice))
+        .cloned()
+        .map(|mut choice| {
+            if let Some(record) = choice.as_object_mut() {
+                record.remove("refused_bytes");
+            }
+            choice
+        })
+        .collect()
+}
+
 /// The rule a replay's trace is held to: `id`, `operator`, `status`, `rung`
 /// and `ran` repeat always; `actual_rows` repeats where both attempts were
 /// drained; `drained` itself is a scheduling fact and is not compared.
@@ -737,8 +778,19 @@ async fn replayed(db: &Session, source: &str, name: &str, params: &ParamMap) -> 
             run.result.ranking(),
             "the replayed plan reports the run's ranking"
         );
-        assert_same_trace(&rows, &report_rows(&replay.report));
+        let replayed = report_rows(&replay.report);
+        assert_same_trace(&rows, &replayed);
         assert_eq!(search_decisions(&replay.report), search);
+        let settled = drained_by_both(&rows, &replayed);
+        let traversals = rows
+            .iter()
+            .filter(|row| row["operator"] == "ExpandExec")
+            .count();
+        assert_eq!(
+            choices_of(&replay.report, &settled, traversals),
+            choices_of(&run.report, &settled, traversals),
+            "a replay repeats the run-time choices of the nodes both runs drained"
+        );
     }
     Replayed {
         result,
@@ -779,9 +831,9 @@ async fn a_hash_join_traversal_replays_with_its_switches() {
     );
 }
 
-/// Replay must correct assumed coverage even when the old plan chose indexed scans.
+/// A two-hop plan must carry the pinned facts used to choose its traversal.
 #[tokio::test]
-async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
+async fn two_hop_plan_refuses_missing_or_assumed_coverage_before_execution() {
     let dir = tempfile::tempdir().unwrap();
     let db = docs(&dir).await;
     let query = r#"query two_hops() {
@@ -800,16 +852,9 @@ async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
     let result = rows_of(&run.result);
     assert_eq!(result, vec![serde_json::json!({"b.slug":"d01"})]);
     let envelope = run.replay_envelope(query, "two_hops");
-    let mut plan = run.plan;
-    for id in plan.plan.post_order() {
-        if let Some(PhysicalNode::Expand { mode, policy, .. }) = plan.plan.node_mut(id) {
-            *mode = omnigraph_planner::ExpandMode::IndexedScan;
-            let omnigraph_planner::ExpandPolicy::Costed { inputs } = policy else {
-                panic!("automatic traversal must be costed")
-            };
-            inputs.coverage = omnigraph_planner::IndexCoverage::Indexed;
-        }
-    }
+    let replay = db.replay_bound_plan("main", &envelope).await.unwrap();
+    assert_eq!(rows_of(&replay.result), result);
+    let plan = run.plan;
     for legacy in [None, Some("legacy_assumed")] {
         let mut encoded = serde_json::to_value(&plan).unwrap();
         let mut changed = 0;
@@ -825,15 +870,15 @@ async fn legacy_two_hop_plan_corrects_assumed_coverage_before_execution() {
             }
         });
         assert_eq!(changed, 1);
-        let replay = db
+        let error = db
             .replay_bound_plan("main", &with_plan(&envelope, encoded))
             .await
-            .unwrap();
-        assert_eq!(rows_of(&replay.result), result);
+            .err()
+            .expect("retired coverage must not run");
+        let message = error.to_string();
         assert!(
-            sides(&report_rows(&replay.report))
-                .iter()
-                .any(|side| side == "csr")
+            message.contains(legacy.unwrap_or("coverage_provenance")),
+            "{message}"
         );
     }
 }
@@ -2204,22 +2249,25 @@ async fn an_envelope_of_another_version_asks_for_the_query_again() {
     let saved: Value =
         serde_json::from_slice(&run.replay_envelope(PEOPLE_QUERIES, "liked")).unwrap();
     for field in ["replay_version", "rules_version", "semantics_version"] {
-        let mut altered = saved.clone();
-        altered[field] = serde_json::json!(saved[field].as_u64().unwrap() + 1);
-        let error = db
-            .replay_bound_plan(
-                ReadTarget::branch("main"),
-                &serde_json::to_vec(&altered).unwrap(),
-            )
-            .await
-            .err()
-            .unwrap_or_else(|| panic!("{field}: the replay must be refused"));
-        assert!(
-            matches!(&error, OmniError::Manifest(manifest)
-                if manifest.kind == omnigraph::error::ManifestErrorKind::Conflict)
-                && error.to_string().contains(field),
-            "{field}: {error}"
-        );
+        let version = saved[field].as_u64().unwrap();
+        for other in [version - 1, version + 1] {
+            let mut altered = saved.clone();
+            altered[field] = serde_json::json!(other);
+            let error = db
+                .replay_bound_plan(
+                    ReadTarget::branch("main"),
+                    &serde_json::to_vec(&altered).unwrap(),
+                )
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{field} {other}: the replay must be refused"));
+            assert!(
+                matches!(&error, OmniError::Manifest(manifest)
+                    if manifest.kind == omnigraph::error::ManifestErrorKind::Conflict)
+                    && error.to_string().contains(field),
+                "{field} {other}: {error}"
+            );
+        }
     }
 }
 

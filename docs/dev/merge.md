@@ -18,7 +18,7 @@ may remain undetected until a history read reaches them.
 The inconclusive case walks the commit graph from both heads by generation
 (`commit_graph.rs`, `lazy_merge_base_search`), reading a commit it does not
 hold from its `__history` block. Each branch's `__manifest` also carries a
-block registry (`history_block` and `history_merge` rows, storage format 15):
+block registry (`history_block` and `history_merge` rows). It records
 one row per released first-parent run of a block, with its slot range, the
 generation and parent of its first slot, and one row per merge commit inside
 the run. The walk crosses a registered block from its last slot to its first
@@ -30,7 +30,7 @@ block without rows is walked from its records. Registry rows past
 reuses by reference. A registry push repacks smaller cold fragments; a merge
 caches them by data-file path and imports only rows absent from the target.
 `optimize` preserves this fragment layout; only the catalog publisher repacks it.
-See the [block registry RFC](../rfcs/2026-10-10-merge-base-block-registry.md).
+See the [block registry ADR](../adr/2026-10-10-merge-base-block-registry.md).
 
 ## Per-table decision
 
@@ -49,8 +49,9 @@ The table classifier chooses one of four routes:
 1. **No change:** source contributes nothing.
 2. **Pointer adoption:** target still equals the base and the exact source table
    state can become the target's visible pointer without copying rows.
-3. **Proven insertion replay** (main target, source table on a pre-v11 fork
-   only): the complete retained source interval proves a contiguous sequence of
+3. **Proven insertion replay** applies when the target is `main` and the
+   source table names a native dataset branch. The complete retained source
+   interval proves a contiguous sequence of
    exact-ID, insertion-only transactions, and main applies them on its own
    lineage. On every other adopt the same proof only feeds validation, and the
    publish is a pointer switch.
@@ -61,7 +62,8 @@ An optimization miss is not a merge failure. Missing transaction history,
 unknown certificate fields, or an unfamiliar Lance shape
 falls back to the general route.
 
-A dry run (`Session::branch_merge_dry_run`, RFC 0030 §8.4) takes the same
+A [dry run](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L769-L785)
+(`Session::branch_merge_dry_run`, ADR 0030) takes the same
 path through base resolution, classification and constraint validation, then
 returns before the queue guards and the first detached commit. It is a read:
 it takes neither the schema permit nor the branch gates, pins no merge-input
@@ -70,15 +72,15 @@ process-local scratch directory. The merge truth table runs it before every
 cell's merge and holds it to the merge's outcome and to zero object-store
 writes.
 
-On the adopt route, every target, main included, selects the source's exact
-table ref, version and pin: the target's registration takes the source's
-`staged_version` in the same dataset, with no fenced insert, keyed update or
-payload copy, and external blob descriptors stay external. Numeric table
-versions are not compared across refs: the publication's manifest version
-orders the registration within the graph branch (RFC 0062). Main is the
-exception twice: after an empty source delta it keeps its own registration
-(see Publication and recovery), and for a source table on a pre-v11 fork it
-applies the delta at a new version of its own lineage.
+A named target takes the source's exact registration. So does `main` when
+the source table has no native dataset branch. This pointer switch copies
+the pin without a fenced insert, keyed update or payload copy. External
+Blob descriptors stay external. The publication's manifest version orders
+registrations within the graph branch (ADR 0062).
+
+When the source table names a native dataset branch, `main` applies any
+delta to its own lineage. For an empty delta it keeps its own version
+(`adopt_advances_head` and `plan_adopted_source_state` in `exec/merge.rs`).
 
 The source's registration metadata stays with an adopted pointer. A later
 target write stages detached on that same dataset from the adopted pin; no
@@ -116,7 +118,7 @@ within a 1,024-version limit. Missing or unprovable history falls back.
 The route stages bounded immutable fragments, then commits the same certified
 filter-bearing Update shape. It performs no target MergeInsert join or target
 ID preflight. The marker is not a signature and raw Lance writers remain
-unsupported. RFC 0023 owns the detailed proof and performance evidence.
+unsupported.
 
 The effective `write_max_bytes` is captured once. It accompanies the exact
 planned chunk rows through staging and publication, so scanner batch choices
@@ -393,11 +395,10 @@ The route is chosen per table. A table the target changed since the merge base
 chains its chunks as detached commits on the target's pin, on main as on a
 named branch, and publishes one pin per table: the target's version plus the
 chain's link count as its `published_dataset_version` and the chain's tip as
-its `staged_version` (RFC 0067, detached-only). A table the target left at the
-base is a pointer switch and stages nothing: the target's registration takes
-the source's pin. Main keeps its own registration after an empty source delta,
-and for a source table on a pre-v11 fork it stages the delta on its own
-lineage.
+its `staged_version` (ADR 0067, detached-only). When the target still
+matches the base, it takes the source's pin without staging unless `main`
+is adopting a table from a native dataset branch. In that case `main`
+stages any delta on its own lineage and keeps its version for an empty delta.
 Pointer-only siblings ride the same manifest CAS, and no table fork is
 created. The pure-insert proof walks the source's commit chain by
 `read_version` links from the source pin to the base pin
@@ -426,10 +427,9 @@ The engine returns `MergeResult { outcome, commit, plans }`. `MergeOutcome` is o
   (`head_is_base`). Every publishing merge, a fast forward included, writes its
   own commit, so after a fast forward the target head is no longer the base of
   the next merge from the same source, and the state comparison decides it.
-  The comparison is by registration, so it can answer `Merged` when an earlier
-  fast forward left main on its own registration for a table: after an empty
-  source delta (see Publication and recovery), or for a source table on a
-  pre-v11 fork, whose delta main applies at a new version of its own lineage;
+  The comparison is by registration. It can answer `Merged` when a prior
+  fast forward applied a source table's delta to `main`'s own lineage or
+  kept its own version for an empty delta (see Publication and recovery).
 - `Merged` — a productive three-way merge publishes a new graph commit.
 
 Both publishing outcomes carry their own `GraphCommit`; `AlreadyUpToDate`
@@ -437,7 +437,7 @@ carries `None`, and a dry run reports its outcome with `commit: None`. Return th
 HEAD or history: a concurrent writer may have advanced the target already.
 Optional source deletion is a subsequent action with its own authorization and
 structured error; it cannot replace the successful merge receipt. See
-[Exact merge receipts](../rfcs/2026-09-30-exact-merge-receipts.md).
+[Exact merge receipts](../adr/2026-09-30-exact-merge-receipts.md).
 
 ## Owners
 
@@ -465,4 +465,4 @@ structured error; it cannot replace the successful merge receipt. See
 - `crates/omnigraph-core/src/instrumentation.rs` — route and timing probes.
 
 See [writes.md](writes.md), [recovery.md](recovery.md), and
-[RFC 0023](../rfcs/0023-key-conflict-fencing.md).
+[ADR 0023](../adr/0023-key-conflict-fencing.md).

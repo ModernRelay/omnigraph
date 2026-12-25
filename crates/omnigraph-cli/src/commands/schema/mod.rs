@@ -48,9 +48,6 @@ pub(crate) async fn run_schema(
                     .await?;
             apply_schema(&client, &schema, json, stdout, stderr).await?;
         }
-        SchemaCommand::UpgradeSystemColumns { check, json } => {
-            return crate::schema_upgrade::run(target, check, json, stdout).await;
-        }
         SchemaCommand::Show { json } => {
             let client =
                 GraphClient::from_target(scope.operator, target, scope.graph, None, stderr).await?;
@@ -139,13 +136,11 @@ pub(crate) async fn show_schema(
     if json {
         write_json(&output, stdout)?;
     } else if client.is_catalogue() {
-        if let Some(catalogue) = &output.catalogue_source {
-            writeln!(
-                stdout,
-                "// engine catalogue (read-only, derived from this binary)"
-            )?;
-            writeln!(stdout, "{catalogue}")?;
-        }
+        writeln!(
+            stdout,
+            "// engine catalogue (read-only, derived from this binary)"
+        )?;
+        writeln!(stdout, "{}", output.catalogue_source)?;
     } else {
         writeln!(stdout, "{}", output.schema_source)?;
     }

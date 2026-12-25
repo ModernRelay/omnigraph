@@ -161,7 +161,9 @@ fn hash_bearer_token(token: &str) -> BearerTokenHash {
         handlers::server_invoke_query_if_graph_commit,
         handlers::server_schema_get,
         handlers::server_load,
+        handlers::server_load_check,
         handlers::server_load_ndjson,
+        handlers::server_load_ndjson_check,
         handlers::server_branch_list,
         handlers::server_branch_create,
         handlers::server_branch_delete,
@@ -229,7 +231,7 @@ pub struct ServerConfig {
     /// routes.
     pub mode: ServerConfigMode,
     pub bind: String,
-    /// Operator opt-in for fully-unauthenticated dev mode (MR-723).
+    /// Operator opt-in for fully-unauthenticated dev mode.
     /// When no static tokens, signed-token trust, or policy are configured,
     /// `serve()` refuses to start unless this is true (set via
     /// `--unauthenticated` or `OMNIGRAPH_UNAUTHENTICATED=1`). The
@@ -248,11 +250,11 @@ pub struct ServerConfig {
     /// When true, any quarantined or failed graph aborts startup.
     pub require_all_graphs: bool,
     /// What `GET /readyz` and `GET /graphs` report about the revision this
-    /// process booted from (RFC 0049).
+    /// process booted from (ADR 0049).
     pub witness: BootWitness,
     /// The bound on graceful shutdown: readiness turns off at the signal,
     /// in-flight requests drain, and at this deadline the process exits 2
-    /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
+    /// (ADR 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
     /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
@@ -304,7 +306,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::fro
 pub const SHUTDOWN_GRACE_ENV: &str = "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS";
 
 /// The shutdown grace: the `--shutdown-grace-seconds` flag when given, else
-/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (RFC 0049). A
+/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (ADR 0049). A
 /// malformed environment value is an error only when the flag is absent.
 pub fn resolve_shutdown_grace(flag_seconds: Option<u64>) -> Result<std::time::Duration> {
     resolve_shutdown_grace_from(
@@ -333,7 +335,7 @@ fn resolve_shutdown_grace_from(
     }
 }
 
-/// The boot facts `GET /readyz` and `GET /graphs` report (RFC 0049), fixed
+/// The boot facts `GET /readyz` and `GET /graphs` report (ADR 0049), fixed
 /// for the life of the process.
 #[derive(Debug, Clone, Default)]
 pub struct BootWitness {
@@ -442,8 +444,7 @@ pub struct AppState {
     /// Middleware injects an admitted `serving::GraphRequest` or refuses a blocked
     /// graph before collecting its request body.
     routing: GraphRouting,
-    /// Per-actor admission control. Process-wide (not per-graph) —
-    /// see MR-668 decision Q6.
+    /// Per-actor admission control. Process-wide, not per graph.
     workload: Arc<workload::WorkloadController>,
     operations: operations::OperationRuntime,
     bearer_tokens: Arc<[(BearerTokenHash, Arc<str>)]>,
@@ -457,7 +458,7 @@ pub struct AppState {
     /// Bounded process-wide ownership for queued served-export bytes. The
     /// response body and detached producer jointly retain each reservation.
     export_transport: export_transport::ExportTransport,
-    /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
+    /// What `/readyz` and `/graphs` report about the boot (ADR 0049).
     witness: Arc<BootWitness>,
     /// The index-coverage figure `/readyz` reports (a derived view).
     index_coverage: Arc<index_coverage::IndexCoverageView>,
@@ -844,7 +845,7 @@ impl AppState {
     /// wraps the bare engine + per-graph policy in a `GraphHandle` keyed
     /// by `default`, then builds a one-graph registry so the deployment
     /// serves the same `/graphs/{graph_id}/...` cluster routes as any
-    /// other. Per-graph policy enforcement on the engine (MR-722) is
+    /// other. Per-graph policy enforcement on the engine is
     /// re-applied via `Omnigraph::with_policy` so HTTP and engine layers
     /// can never diverge.
     fn build_single_mode(
@@ -855,7 +856,7 @@ impl AppState {
         workload: Arc<workload::WorkloadController>,
         queries: Option<Arc<QueryRegistry>>,
     ) -> Self {
-        // Engine-layer policy gate (MR-722). With a per-graph policy
+        // Engine-layer policy gate. With a per-graph policy
         // installed, every `_as` writer on `Omnigraph` calls into the
         // PolicyChecker. Handlers retain an HTTP-layer first gate so served
         // requests fail before their write bodies are interpreted; the engine
@@ -937,11 +938,30 @@ impl AppState {
         workload: workload::WorkloadController,
         config_path: Option<PathBuf>,
     ) -> std::result::Result<Self, InsertError> {
+        validate_embedded_policy(server_policy.as_ref())?;
+        Self::new_multi_entries_admitted(
+            entries,
+            bearer_tokens,
+            server_policy,
+            workload,
+            config_path,
+            None,
+        )
+    }
+
+    fn new_multi_entries_admitted(
+        entries: Vec<GraphEntry>,
+        bearer_tokens: Vec<(String, String)>,
+        server_policy: Option<PolicyEngine>,
+        workload: workload::WorkloadController,
+        config_path: Option<PathBuf>,
+        cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
+    ) -> std::result::Result<Self, InsertError> {
         let bearer_tokens = hash_bearer_tokens(bearer_tokens);
         let registry = Arc::new(GraphRegistry::from_entries(entries)?);
         registry.initialize_server_policy(server_policy.map(Arc::new));
         Ok(Self {
-            cluster_admission: None,
+            cluster_admission,
             deployments: Arc::new(deployment::DeploymentRuntime::default()),
             recorded: Arc::new(recorded_operations::RecordedOperations::default()),
             routing: GraphRouting {
@@ -981,7 +1001,7 @@ impl AppState {
     }
 
     /// Attach the boot witness `/readyz` reports and the flag shutdown sets
-    /// (RFC 0049). `serve` calls this; a test may build its own.
+    /// (ADR 0049). `serve` calls this; a test may build its own.
     #[must_use]
     pub fn with_boot_witness(
         mut self,
@@ -1260,6 +1280,13 @@ impl ApiError {
 
     fn with_details(mut self, details: ApiErrorDetails) -> Self {
         self.details = Some(Box::new(details));
+        self
+    }
+
+    /// Append guidance to the message; the code, details and completion
+    /// facts stay.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        self.message = format!("{}{hint}", self.message).into_boxed_str();
         self
     }
 
@@ -1893,9 +1920,6 @@ impl ApiError {
                     BranchStartRefusal::SchemaChanged => {
                         (api::BranchStartRefusalReason::SchemaChanged, None)
                     }
-                    BranchStartRefusal::EarlierStorageFormat => {
-                        (api::BranchStartRefusalReason::EarlierStorageFormat, None)
-                    }
                     BranchStartRefusal::BranchDeleted { branch } => {
                         (api::BranchStartRefusalReason::BranchDeleted, Some(branch))
                     }
@@ -1965,7 +1989,11 @@ impl ApiError {
                     "precondition failed on branch '{branch}': expected head '{expected}' but current is {}",
                     actual.as_deref().unwrap_or("<absent>")
                 ),
-                api::PreconditionFailureOutput { expected, actual },
+                api::PreconditionFailureOutput {
+                    expected,
+                    actual,
+                    branch: Some(branch),
+                },
             ),
             OmniError::BlobWritePreconditionFailed { current_etag } => {
                 Self::blob_write_precondition_failed(current_etag)
@@ -1984,7 +2012,7 @@ impl ApiError {
                 Self::conflict(format!("retryable storage commit conflict: {message}"))
             }
             OmniError::Io(err) => Self::internal(format!("io: {err}")),
-            // Engine-layer policy enforcement (MR-722). Authentication
+            // Engine-layer policy enforcement. Authentication
             // middleware has already distinguished a missing/invalid bearer
             // (401); policy denials and evaluation failures surface as 403.
             // Most handlers also perform an HTTP-layer policy check. Clients
@@ -3156,10 +3184,6 @@ mod api_error_tests {
                 api::BranchStartRefusalReason::SchemaChanged,
             ),
             (
-                BranchStartRefusal::EarlierStorageFormat,
-                api::BranchStartRefusalReason::EarlierStorageFormat,
-            ),
-            (
                 BranchStartRefusal::BranchDeleted {
                     branch: "gone".to_string(),
                 },
@@ -4028,7 +4052,7 @@ mod log_filter_tests {
                         super::api::HTTP_API_CONTRACT,
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(r#"{"expect_mutation":false}"#))
                     .unwrap(),
             )
             .await
@@ -4245,7 +4269,7 @@ async fn serve_config(
     oidc_identity_trust: Option<Arc<oidc_identity::OidcIdentityTrust>>,
     mcp: McpSettings,
 ) -> Result<()> {
-    // RFC 0049: the signal listener is installed before anything else, so
+    // ADR 0049: the signal listener is installed before anything else, so
     // the shutdown bound covers startup. On the signal it sets `draining`,
     // arms the watchdog thread, and releases the graceful shutdown.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -4491,6 +4515,9 @@ pub(crate) fn load_catalogue_policy(source: Option<&PolicySource>) -> Result<Opt
 /// one graph opens. An empty configuration opens none; the cluster settings
 /// loader verifies its applied revision before calling this function.
 ///
+/// Caller-supplied policies cannot declare deployment invariants. Use
+/// `load_server_settings` and `serve` for an applied cluster policy.
+///
 /// The bound 4 is a rule-of-thumb for I/O-bound work. At N ≤ 10 this
 /// trades startup latency for a small amount of concurrent S3 / Lance
 /// open pressure.
@@ -4618,6 +4645,13 @@ async fn open_multi_graph_state_admitted(
     Ok(state)
 }
 
+fn validate_embedded_policy(policy: Option<&PolicyEngine>) -> std::result::Result<(), InsertError> {
+    if policy.is_some_and(|p| !p.invariants().is_empty()) {
+        return Err(InsertError::UnmanagedPolicyInvariants);
+    }
+    Ok(())
+}
+
 /// Capture every fixed binding before exposing the startup inventory. Policy
 /// files are never re-read by a later graph-open completion.
 async fn prepare_multi_graph_state(
@@ -4627,6 +4661,17 @@ async fn prepare_multi_graph_state(
     config_path: PathBuf,
     admission: Option<omnigraph_cluster::ClusterAdmission>,
 ) -> Result<(AppState, PendingStartup)> {
+    // Only the applied snapshot captured under a serving admission
+    // carries deployment constraints. Later lock discovery does not bind
+    // a caller-supplied policy to that cluster's deployment ledger.
+    let server_policy = match server_policy_source {
+        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
+        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
+        None => None,
+    };
+    if admission.is_none() || matches!(server_policy_source, Some(PolicySource::File(_))) {
+        validate_embedded_policy(server_policy.as_ref())?;
+    }
     let mut admission = match admission {
         Some(admission) => Some(admission),
         None => omnigraph_cluster::acquire_serving_admission(&config_path.to_string_lossy())
@@ -4660,16 +4705,6 @@ async fn prepare_multi_graph_state(
                 .map_err(ClusterRefusal)?;
         }
     }
-
-    // Initial server-level policy, replaced atomically by deployment activation.
-    // The placeholder graph_id `"server"` is the sentinel the Cedar
-    // resource-model refactor maps to the singleton
-    // `Omnigraph::Server::"root"` entity at evaluation time.
-    let server_policy = match server_policy_source {
-        Some(PolicySource::File(path)) => Some(PolicyEngine::load_cluster(path)?),
-        Some(PolicySource::Inline(source)) => Some(PolicyEngine::load_cluster_from_source(source)?),
-        None => None,
-    };
 
     // Validate the whole identity map before any graph is opened. A failed
     // graph still occupies its configured key and root; duplicate or malformed
@@ -4714,10 +4749,15 @@ async fn prepare_multi_graph_state(
         }
     }
     let workload = workload::WorkloadController::from_env();
-    let mut state =
-        AppState::new_multi_entries(entries, tokens, server_policy, workload, Some(config_path))
-            .map_err(|err| eyre!("multi-graph registry: {err}"))?;
-    state.cluster_admission = admission;
+    let state = AppState::new_multi_entries_admitted(
+        entries,
+        tokens,
+        server_policy,
+        workload,
+        Some(config_path),
+        admission,
+    )
+    .map_err(|err| eyre!("multi-graph registry: {err}"))?;
     Ok((state, prepared))
 }
 
@@ -5097,7 +5137,7 @@ async fn shutdown_signal() {
     info!("shutdown signal received");
 }
 
-/// One absolute deadline on graceful shutdown (RFC 0049): in-flight work
+/// One absolute deadline on graceful shutdown (ADR 0049): in-flight work
 /// may finish until `grace` after the signal; then the process exits 2
 /// without claiming success. A zero grace is an immediate cutoff. The
 /// watchdog is an operating-system thread, not a task: a blocked executor,

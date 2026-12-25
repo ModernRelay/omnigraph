@@ -1,0 +1,146 @@
+# Each line names a workspace file, followed by exact symbols in that file.
+# A symbol is a constant, Type.field, Enum.Variant.field or a literal use
+# qualified by its containing function. No file or field-name wildcards.
+# Entries must be present exactly once. New sites need an id or a reason.
+[owned]
+"graph.catalog" = """
+crates/omnigraph-api-types/src/lib.rs HealthOutput.internal_schema_version SnapshotOutput.internal_schema_version
+crates/omnigraph-catalog/src/graph.rs GenesisManifestAttempt.stamp
+crates/omnigraph-catalog/src/lib.rs INTERNAL_MANIFEST_SCHEMA_VERSION MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION
+crates/omnigraph-catalog/src/migrations.rs INTERNAL_MANIFEST_SCHEMA_VERSION MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION INTERNAL_SCHEMA_VERSION_KEY
+crates/omnigraph-server/src/lib.rs SERVER_INTERNAL_SCHEMA_VERSION
+"""
+"graph.schema_archive" = "crates/omnigraph-catalog/src/history.rs SCHEMA_MAGIC"
+"graph.branch_entry" = "crates/omnigraph-catalog/src/branch_rows.rs ENTRY_VERSION"
+"graph.candidate_property" = """
+crates/omnigraph-catalog/src/unattached.rs UNATTACHED_PROPERTY_VERSION UnattachedCommitProperty.version
+crates/omnigraph-catalog/src/unpublished.rs UNPUBLISHED_PROPERTY_VERSION UnpublishedCommitProperty.version CandidateVersion.version
+"""
+"graph.merge_input_tag" = "crates/omnigraph-core/src/branch_names.rs MERGE_INPUT_PREFIX"
+"graph.insert_absence" = "crates/omnigraph/src/table_store.rs INSERT_ABSENCE_V1"
+"graph.no_by_source_delete" = "crates/omnigraph/src/table_store.rs NO_BY_SOURCE_DELETE_V1"
+"graph.fts_compat" = "crates/omnigraph-core/src/fts_compat.rs FORMAT_VERSION Certificate.format_version CertificateVersion.format_version"
+
+"graph.schema_ir" = """
+crates/omnigraph-compiler/src/catalog/schema_ir.rs SCHEMA_IR_VERSION_FEATURES SchemaIR.ir_version
+crates/omnigraph/src/db/schema_state.rs VersionEnvelope.ir_version
+"""
+"graph.schema_identity" = """
+crates/omnigraph-catalog/src/state.rs SchemaContractHead.schema_identity_version
+crates/omnigraph/src/db/omnigraph/schema_apply/prepared.rs SchemaContractDigest.schema_identity_version
+crates/omnigraph/src/db/schema_state.rs SCHEMA_IDENTITY_VERSION
+"""
+"graph.traversal_index" = "crates/omnigraph/src/graph_index/persist.rs FORMAT_VERSION MAGIC"
+"changes.token" = """
+crates/omnigraph/src/changes/token.rs TOKEN_VERSION CommitListPageTokenV1.version CommitPageTokenV1.version
+crates/omnigraph/src/changes/token.rs DiffPageTokenV1.version FeedCursorV1.version FeedPageTokenV1.version TokenEnvelope.version
+"""
+"plan.bound" = "crates/omnigraph-planner/src/bound.rs BOUND_PLAN_VERSION BoundPlanEnvelope.bound_plan_version PlanHeader.bound_plan_version"
+"plan.replay" = "crates/omnigraph-planner/src/validate/replay.rs REPLAY_VERSION Header.replay_version ReplayEnvelope.replay_version"
+"plan.rules" = "crates/omnigraph-planner/src/validate/replay.rs RULES_VERSION RuleHeader.rules_version ReplayEnvelope.rules_version"
+"plan.semantics" = "crates/omnigraph-planner/src/validate/replay.rs SEMANTICS_VERSION RuleHeader.semantics_version ReplayEnvelope.semantics_version"
+
+"cluster.ledger" = "crates/omnigraph-cluster/src/types.rs ClusterState.version"
+"cluster.lock" = "crates/omnigraph-cluster/src/state_lock.rs StateLockFile.version LockHeader.version"
+"cluster.operations" = "crates/omnigraph-cluster/src/operations.rs OperationRecord.version"
+"cluster.deployment_bundle" = "crates/omnigraph-cluster/src/deployment.rs CapturedDeployment.version"
+"cluster.deployment_authorization" = "crates/omnigraph-cluster/src/deployment.rs DeploymentAuthorization.version"
+"cluster.plan_authorization" = "crates/omnigraph-cluster/src/authorization.rs PlanAuthorization.version"
+"cluster.bootstrap_receipt" = "crates/omnigraph-cluster/src/deployment/bootstrap.rs BootstrapServingReceipt.version"
+"graph.init_claim" = "crates/omnigraph/src/db/omnigraph/prepared_create.rs PreparedClaim.version ClaimVersion.version"
+"graph.prepared_create" = "crates/omnigraph/src/db/omnigraph/prepared_create.rs PreparedGraphCreate.version"
+"graph.prepared_schema_apply" = "crates/omnigraph/src/db/omnigraph/schema_apply/prepared.rs PreparedSchemaApply.version"
+"graph.prepared_schema_settlement" = "crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs PreparedSchemaSettlement.version"
+
+"cli.binding" = "crates/omnigraph-cli/src/operator_routing.rs BindingState.version"
+"cli.skill" = "crates/omnigraph-cli/src/skill.rs RECORD_FORMAT ExportRecord.format ExportHeader.format"
+"cli.session" = "crates/omnigraph-cli/src/managed/auth/renewal.rs Session.version"
+"cli.session_index" = "crates/omnigraph-cli/src/managed/auth/renewal.rs Index.version"
+"cli.credential" = "crates/omnigraph-cli/src/managed/data.rs Credential.version"
+"cli.lifecycle" = "crates/omnigraph-cli/src/managed/lifecycle/pending.rs Pending.version"
+"cli.organization" = "crates/omnigraph-cli/src/managed/organization/custody.rs Record.version"
+"cli.m2m" = "crates/omnigraph-cli/src/managed/organization/m2m_applications.rs Record.version"
+
+[excluded]
+"Read-only projections of cluster.ledger, cluster.operations, cluster.deployment_bundle, respectively" = "crates/omnigraph-cluster/src/gate.rs LedgerHeader.version OperationHeader.version BundleHeader.version"
+"Shared locator projection for CLI records, classified by each typed owner" = "crates/omnigraph-cli/src/local_record.rs Header.version"
+"Lint diagnostics emitted by the v0 planner" = "crates/omnigraph-compiler/src/lint/codes.rs EMITTED_IN_V0"
+"System column spellings selected by feature" = "crates/omnigraph-compiler/src/catalog/schema_ir.rs SYSTEM_COLUMNS_V3"
+"Physical graph and table dataset versions, including zero for an absent pin" = """
+crates/omnigraph-api-types/src/lib.rs CommitOutput.graph_manifest_version IndexStatusReportOutput.graph_manifest_version
+crates/omnigraph-api-types/src/lib.rs PublishedDatasetVersionConflictOutput.actual_published_dataset_version PublishedDatasetVersionConflictOutput.expected_published_dataset_version
+crates/omnigraph-api-types/src/lib.rs Receipt.graph_manifest_version SchemaApplyOutput.graph_manifest_version SnapshotDatasetOutput.published_dataset_version SnapshotOutput.graph_manifest_version
+crates/omnigraph-catalog/src/branch_rows.rs parse_identifier::*version==0
+crates/omnigraph-catalog/src/cleanup_release.rs ReleaseFloor.version ReleaseRef.version ReleaseSnapshot.version
+crates/omnigraph-catalog/src/cleanup_release.rs read::reference.version==0 validate::floor.version==0 validate::self.version==0
+crates/omnigraph-catalog/src/commit_graph.rs GraphCommit.graph_manifest_version
+crates/omnigraph-catalog/src/graph.rs GENESIS_MANIFEST_VERSION
+crates/omnigraph-catalog/src/graph_log/log.rs BASE_VERSION_KEY
+crates/omnigraph-catalog/src/publisher.rs PublishPrecondition.ExactGraphVersion.version
+crates/omnigraph-catalog/src/schema_publication.rs check_commit_version::commit.graph_manifest_version==0 read_schema_publication_candidate_with_session::version==0
+crates/omnigraph-catalog/src/state.rs GraphLineageRow.graph_manifest_version
+crates/omnigraph-catalog/src/unpublished.rs ExpectedTableVersionRecord.table_version UnpublishedCommitProperty.captured_manifest_version UnpublishedMergeInputs.source_manifest_version
+crates/omnigraph-cli/src/client.rs validate_merge_receipt::commit.graph_manifest_version>0
+crates/omnigraph-cluster/src/deployment.rs GraphDeployment.observed_manifest_version GraphDeploymentResult.Created.graph_manifest_version GraphDeploymentResult.QueryOnly.graph_manifest_version
+crates/omnigraph-cluster/src/deployment.rs valid_graph_creation::*graph_manifest_version!=0 valid_graph_creation::entry.observed_manifest_version==0
+crates/omnigraph-cluster/src/deployment.rs validate_state::*graph_manifest_version==0 validate_state::entry.observed_manifest_version==0
+crates/omnigraph-cluster/src/deployment/execution.rs prepare_graphs::GraphDeployment.observed_manifest_version:0
+crates/omnigraph-cluster/src/operations.rs Operation.input_manifest_version
+crates/omnigraph-core/src/metadata.rs OMNIGRAPH_LAST_LINEAR_VERSION_KEY OMNIGRAPH_STAGED_VERSION_KEY TableVersionMetadata.last_linear_version TableVersionMetadata.staged_version
+crates/omnigraph-core/src/staging.rs StagedTransactionIdentity.read_version
+crates/omnigraph-planner/src/explain.rs TableSummary.version
+crates/omnigraph-planner/src/logical.rs ConsultedImage.version CsvSourceSpec.version DeltaSourceSpec.version FragmentWriteSpec.version
+crates/omnigraph-planner/src/mirror.rs ScanSpecMirror.version
+crates/omnigraph-planner/src/physical.rs DatasetPin.version
+crates/omnigraph-planner/src/validate/subset.rs ChainNode.Scan.version
+crates/omnigraph/src/db/omnigraph/collector.rs protect_native_branches::manifest.version==0
+crates/omnigraph/src/db/omnigraph/prepared_create.rs GraphCreateReconciliation.Created.graph_manifest_version
+crates/omnigraph/src/db/omnigraph/prepared_create.rs settle_prepared_graph_create_after_quiescence_with_storage::dataset.version().version==1
+crates/omnigraph/src/db/omnigraph/schema_apply.rs apply_schema_with_lock::crate::db::manifest::TableVersionExpectation.table_version:0
+crates/omnigraph/src/db/omnigraph/schema_apply/prepared.rs PreparedSchemaApply.base_manifest_version SchemaApplyReconciliation.NoOp.graph_manifest_version validate_structure::self.base_manifest_version==0
+crates/omnigraph/src/db/omnigraph/schema_apply/settlement.rs SchemaApplySettlement.NoOp.graph_manifest_version SchemaNonPublicationProof.Occupied.graph_manifest_version
+crates/omnigraph/src/graph_index/persist.rs TableStamp.staged_version TableStamp.table_version
+crates/omnigraph/src/table_store.rs commit_staged_create_exact::staged.transaction.read_version!=0 row_preserving_chain::read_version==0 stage_create::transaction.read_version!=0
+crates/omnigraph/src/table_store.rs validate_initial_empty_table::ds.version().version!=1 validate_initial_empty_table::transaction.read_version==0
+"""
+"Object store version of the lock" = "crates/omnigraph-cluster/src/deployment/bootstrap.rs BootstrapServingReceipt.bootstrap_lock_version"
+"Version counts and retry limits" = """
+crates/omnigraph-catalog/src/commit.rs DETACHED_VERSION_RETRIES
+crates/omnigraph/src/exec/merge.rs PURE_INSERT_HISTORY_MAX_VERSIONS
+"""
+"Inherited identity sentinel" = "crates/omnigraph-catalog/src/row.rs INHERITED_SCHEMA_IDENTITY_VERSION"
+"Test utility for synthetic contracts" = "crates/omnigraph-catalog/src/state.rs for_test_catalog::SchemaContractHead.schema_identity_version:1"
+"Logical plan hash domain" = "crates/omnigraph-planner/src/logical.rs LOGICAL_PLAN_VERSION"
+"Language and release metadata" = """
+crates/omnigraph-api-types/src/lib.rs HealthOutput.source_version HealthOutput.version
+crates/omnigraph-cli/src/commands/local/output.rs VersionOutput.version
+crates/omnigraph-cli/src/skill.rs ExportRecord.cli_version ExportRecord.skill_version Metadata.version SkillExportOutput.cli_version SkillExportOutput.skill_version
+crates/omnigraph-compiler/src/lib.rs GQ_LANGUAGE_VERSION
+crates/omnigraph-server/src/lib.rs SERVER_VERSION
+"""
+"User configuration and policy files" = """
+crates/omnigraph-cli/src/operator.rs OperatorAlias.format
+crates/omnigraph-cluster/src/config.rs validate_cluster_header::raw.version!=1
+crates/omnigraph-cluster/src/types.rs RawClusterConfig.version
+crates/omnigraph-config/src/lib.rs OperatorConfig.version VERSION
+crates/omnigraph-policy/src/lib.rs PolicyConfig.version PolicyTestConfig.version load::config.version!=1 run_tests::tests.version!=1 validate::self.version!=1
+"""
+"Public reports and target protocols" = """
+crates/omnigraph-cli/src/commands/local/output.rs FormatRow.format
+crates/omnigraph-cli/src/commands/studio/mod.rs StudioLink.protocol
+crates/omnigraph-cli/src/commands/targets/access.rs AccessReport.protocol
+crates/omnigraph-cli/src/stats.rs InvocationStats.stats_version record::InvocationStats.stats_version:1
+crates/omnigraph-cli/src/targets.rs ACCESS_PROTOCOL CREDENTIAL_PROTOCOL STUDIO_PROTOCOL TARGET_PROTOCOL
+crates/omnigraph-planner/src/explain.rs EXPLAIN_VERSION Explain.explain_version
+"""
+"Azure REST and MCP protocol versions" = """
+crates/omnigraph-azure-admission/src/lib.rs AZURE_API_VERSION
+crates/omnigraph-cli/src/commands/mcp/wire.rs META_PROTOCOL_VERSION
+"""
+"External credential helpers, identity providers, trust configuration and claims" = """
+crates/omnigraph-cli/src/credential_sources/exec.rs HelperRequest.version HelperResponse.version decode_response::response.version!=1 encode_request::HelperRequest.version:1
+crates/omnigraph-cli/src/managed/auth/provider.rs Config.version validate::self.version!=2
+crates/omnigraph-cli/src/managed/data.rs parse_identity_claims::claims.version==2
+crates/omnigraph-server/src/data_tokens.rs IdentityTokenClaims.version TrustDocument.version from_json::document.version!=1 valid_identity_claims::claims.version==2
+crates/omnigraph-server/src/oidc_identity.rs Document.version parse::doc.version!=1
+"""

@@ -313,9 +313,11 @@ fn lower_single_mutation(catalog: &Catalog, op: &CheckedMutationOp) -> Result<Mu
     };
     match op {
         CheckedMutationOp::Insert {
+            mode,
             target,
             assignments,
         } => Ok(MutationOpIR::Insert {
+            mode: *mode,
             target: target.clone(),
             assignments: lower_assignments(assignments)?,
         }),
@@ -482,7 +484,6 @@ fn lower_clauses(
         }
     }
 
-    // Build deferred filters map for variables introduced by traversals
     let mut deferred_filters: HashMap<String, Vec<IRExpr>> = HashMap::new();
 
     // A variable bound again after its first binding (`$p: Person` twice in
@@ -658,7 +659,6 @@ fn lower_clauses(
     // introducing scan.
     pipeline.extend(rebind_filters.into_iter().map(IROp::Filter));
 
-    // Lower explicit filters
     for filter in &filters {
         pipeline.push(IROp::Filter(lower_expr(filter, &ctx)?));
     }

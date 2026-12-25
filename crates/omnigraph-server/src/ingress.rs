@@ -119,6 +119,19 @@ pub(crate) async fn admit(
         .unwrap_or(matched.as_str());
     let class = classify(&mut parts, route).await?;
     let graph = parts.extensions.get::<GraphRequest>().cloned();
+    let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
+    // Only raw NDJSON and Blob writes take URL selectors. A JSON handler
+    // would otherwise ignore e.g. ?branch=probe and write to main.
+    if graph.is_some()
+        && matches!(parts.method, Method::POST | Method::PUT | Method::DELETE)
+        && !ndjson
+        && route != "/blob"
+        && parts.uri.query().is_some_and(|query| !query.is_empty())
+    {
+        return Err(ApiError::bad_request(
+            "this route does not accept URL query parameters",
+        ));
+    }
     let mcp_graph = if route == "/mcp" {
         let slot = McpGraphRequest::default();
         parts.extensions.insert(slot.clone());
@@ -134,7 +147,7 @@ pub(crate) async fn admit(
     // A raw route authorizes before it polls its body, and collects the body
     // itself under the deadline and the lease reserved here.
     let blob_put = parts.method == Method::PUT && route == "/blob";
-    let raw = receives_body && (route == "/load/ndjson" || blob_put);
+    let raw = receives_body && (ndjson || blob_put);
     let limit = if !receives_body {
         0
     } else if blob_put {
@@ -144,7 +157,7 @@ pub(crate) async fn admit(
         crate::deployment::REQUEST_BYTES
     } else if route == "/mcp" {
         crate::mcp::REQUEST_BYTES
-    } else if matches!(route, "/load/ndjson" | "/load") {
+    } else if ndjson || matches!(route, "/load" | "/load/check") {
         INGEST_REQUEST_BODY_LIMIT_BYTES
     } else {
         DEFAULT_REQUEST_BODY_LIMIT_BYTES

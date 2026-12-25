@@ -38,9 +38,9 @@ later unauthenticated request.
 ### Upgrade tool schemas
 
 After upgrading the server, reconnect clients and refresh cached tool schemas
-with `tools/list`. Since 0.14 the `access` tool returns `actor_id` instead of
-`actor`; clients with fixed response types must update those types before
-reconnecting. Its output matches the [HTTP access report](policy.md#learn-your-access).
+with `tools/list`. The `schema` tool returns `schema_source`, `system_columns` and
+`catalogue_source`. Since 0.14 `access` returns `actor_id` in place of `actor`, matching the
+[HTTP access report](policy.md#learn-your-access). Update fixed response types before reconnecting.
 Since 0.15 `queries` lists stored mutations too, marked `mutation: true`, and
 `mutate` no longer requires `query`.
 
@@ -60,8 +60,8 @@ WWW-Authenticate: Bearer resource_metadata="https://graphs.example.com/.well-kno
 
 When a bearer credential was presented and refused (bad signature, expired,
 wrong audience or organization), the challenge also carries
-`error="invalid_token"`, which tells a client to refresh or sign in again.
-Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
+`error="invalid_token"`, which tells a client to refresh or sign in again. A request with no `Authorization` header, several, another
+scheme or an empty `Bearer` counts as having no credential, so its challenge does not carry that error. Without OIDC the challenge is `Bearer`, which advertises no sign-in flow.
 
 Two refusals of a valid token carry no challenge, because signing in again
 issues a token for the same person and cannot help:
@@ -238,15 +238,15 @@ The user can still supply a graph id for other tools. The `initialize` instructi
   `explain load csv …` requires `change` on its target branch before probing
   source metadata; it reads no payload byte and publishes nothing. It accepts
   `branch`, while refusing `snapshot`, `name` and `params`.
-  The tool refuses `insert`, `update`, `delete` and branch writes with the route's 400.
+  The tool refuses mutations and branch writes with HTTP 400.
 
 ### Write tools
 
 | Tool | Arguments | Runs | Policy action |
 |---|---|---|---|
-| `mutate` | `graph`, `query`, optional `name`, `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/mutate`, or `/mutate/if-graph-commit` with `if_graph_commit` | `change`; a branch statement takes its branch action |
-| `mutate`, stored | `graph`, `name`, optional `params`, `branch`, `if_graph_commit` | `POST /graphs/{graph_id}/queries/{query_name}`, or `/queries/{query_name}/if-graph-commit` with `if_graph_commit` | `invoke_query`, then `change` |
-| `load` | `graph`, `mode`, `data`, optional `branch`, `from` | `POST /graphs/{graph_id}/load` | `change`, plus `branch_create` when `from` creates the branch |
+| `mutate` | `graph`, `query`, optional `name`, `params`, `branch`, `from`, `if_graph_commit` | `POST /graphs/{graph_id}/mutate`, or `/mutate/if-graph-commit` with `if_graph_commit` | `change`, plus `branch_create` when the call names `from`; a branch statement takes its branch action |
+| `mutate`, stored | `graph`, `name`, optional `params`, `branch`, `from`, `if_graph_commit` | `POST /graphs/{graph_id}/queries/{query_name}`, or `/queries/{query_name}/if-graph-commit` with `if_graph_commit` | `invoke_query`, then `change`, plus `branch_create` when the call names `from` |
+| `load` | `graph`, `mode`, `data`, optional `branch`, `from`, [`check`](../mutations/load-check-and-report.md#check-a-load-without-writing) | `POST /graphs/{graph_id}/load` handler | `change`, plus `branch_create` when `from` would create the branch |
 | `blobs_clear` | `graph`, `entity`, `type`, `id`, `property`, optional `branch`, `if_match` | `DELETE /graphs/{graph_id}/blob` | `change` |
 | `branches_create` | `graph`, `name`, optional `from`, `from_commit` | `POST /graphs/{graph_id}/branches` | `branch_create` |
 | `branches_delete` | `graph`, `name` | `DELETE /graphs/{graph_id}/branches/{branch_name}` | `branch_delete` |
@@ -266,9 +266,9 @@ Write tools follow one contract:
 
 - **Conditional writes.** Pass a read's `graph_commit_id` to `mutate` as
   `if_graph_commit`, for an ad-hoc or a stored mutation. If the branch has
-  moved, the call fails with 412 and nothing is written. `if_graph_commit`
+  moved, the call fails with 412 and the mutation writes nothing. `if_graph_commit`
   always selects the route that requires it, so an empty or malformed value is
-  refused with 400 and never becomes an unconditional write.
+  refused with 400 and never becomes an unconditional write. With `from`, `mutate` creates a missing `branch` before the write, and beside `if_graph_commit` only while the head of `from` is that commit; see [create the branch with the first write](../mutations/conditional.md#create-the-branch-with-the-first-write).
 - **No retries.** The server never replays a tool call.
 - **A lost response is an unknown outcome.** A write runs to completion even when
   the caller stops waiting. A write still running after 30 seconds, or one whose
@@ -281,7 +281,8 @@ Write tools follow one contract:
   below the MCP TypeScript SDK's default 60 second request timeout; a client with
   a shorter timeout loses the answer.
 - **Size.** The whole call, including `load` data, fits in the 64 KiB request.
-  Use `POST /load/ndjson` for larger loads.
+  For larger batches, use `POST /load/ndjson` to write or
+  `POST /load/ndjson/check` to validate.
 
 Schema changes and cluster deployments are not MCP tools; operators run them with
 `omnigraph cluster plan` and `apply`. Byte streams are not tools either: Blob

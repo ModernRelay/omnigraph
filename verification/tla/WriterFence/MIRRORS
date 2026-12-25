@@ -1,0 +1,11 @@
+# The files WriterFence.tla describes. A change to one runs the models (tla.yml).
+crates/omnigraph-cluster/src/state_lock.rs
+crates/omnigraph-cluster/src/admission/stamps.rs
+crates/omnigraph-cluster/src/admission.rs
+crates/omnigraph-catalog/src/publisher.rs
+crates/omnigraph-catalog/src/writer_epoch.rs
+crates/omnigraph-cluster/src/lease.rs
+crates/omnigraph-server/src/lib.rs
+crates/omnigraph-server/src/operations.rs
+crates/omnigraph-catalog/src/commit.rs
+crates/omnigraph-cluster/src/store.rs

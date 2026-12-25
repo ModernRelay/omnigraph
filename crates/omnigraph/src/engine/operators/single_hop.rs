@@ -7,15 +7,14 @@ use std::sync::Arc;
 use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result};
-use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, Gauge};
 use futures::future::BoxFuture;
-use omnigraph_planner::should_switch_to_csr;
+use omnigraph_planner::switch_margin_between_batches;
 
 use super::expand::{ExpandStep, GraphEnv, NamedExpand};
 use super::expand_stream::{align_sources, output_rows};
 use super::memory::WorkMemory;
 use super::shape::{BatchSender, Flow, Streamed};
-use super::{Switch, external};
+use super::{RunChoice, Switch, SwitchSite, external};
 use crate::engine::graph::{
     CsrSource, EndpointColumns, ExpandStart, GraphIndexHandle, HopPolicy, decide_expand_start,
     endpoint_probes, intern, resolve_csr, scan_neighbor_map,
@@ -32,7 +31,7 @@ pub(super) struct SingleHop {
     step: ExpandStep,
     named: NamedExpand,
     env: Arc<GraphEnv>,
-    switch: Gauge,
+    site: SwitchSite,
     started: Option<Started>,
 }
 
@@ -58,21 +57,27 @@ enum Mode {
     },
 }
 
+/// The rule's word to leave the indexed path, with the CSR's readiness it
+/// read when it said so.
+struct Leaves {
+    csr_ready: bool,
+}
+
 impl Mode {
-    fn switches(&self, observed: usize, graph_index: &GraphIndexHandle) -> bool {
-        let Self::Indexed { hop_policy, .. } = self else {
-            return false;
+    /// What the rule says after `observed` input rows: `None` while the walk
+    /// stays on the indexed path, or is on the CSR already.
+    fn leaves(&self, observed: usize, graph_index: &GraphIndexHandle) -> Option<Leaves> {
+        let Self::Indexed {
+            hop_policy: HopPolicy::Full(inputs),
+            ..
+        } = self
+        else {
+            return None;
         };
-        match hop_policy {
-            HopPolicy::Off => false,
-            HopPolicy::Full(inputs) => should_switch_to_csr(
-                observed as u64,
-                observed as u64,
-                1,
-                graph_index.is_built(),
-                inputs,
-            ),
-        }
+        let csr_ready = graph_index.is_built();
+        switch_margin_between_batches(observed as u64, csr_ready, inputs)
+            .switches()
+            .then_some(Leaves { csr_ready })
     }
 }
 
@@ -82,14 +87,14 @@ impl SingleHop {
         step: ExpandStep,
         named: NamedExpand,
         env: Arc<GraphEnv>,
-        metrics: &ExecutionPlanMetricsSet,
+        site: SwitchSite,
     ) -> Self {
         Self {
             schema,
             step,
             named,
             env,
-            switch: Switch::gauge(metrics),
+            site,
             started: None,
         }
     }
@@ -101,19 +106,20 @@ impl SingleHop {
         let probes = endpoint_probes(member.direction, catalog.system_columns);
         let walk_memory = memory.child("expand walk")?;
         let start = decide_expand_start(
-            Some(first.num_rows()),
+            first.num_rows(),
             &self.env.graph_index,
             &self.env.snapshot,
             catalog,
             &self.step,
             &self.named,
+            &self.site,
             memory,
         )
         .await
         .map_err(external)?;
         let mode = match start {
             ExpandStart::Csr => {
-                Switch::Csr.record(&self.switch);
+                self.site.took(Switch::Csr);
                 Mode::Csr
             }
             ExpandStart::Indexed {
@@ -121,7 +127,7 @@ impl SingleHop {
                 hop_policy,
                 pushdown,
             } => {
-                Switch::IndexedScan.record(&self.switch);
+                self.site.took(Switch::IndexedScan);
                 Mode::Indexed {
                     edge_ds,
                     hop_policy,
@@ -158,7 +164,7 @@ impl SingleHop {
             schema,
             env,
             named,
-            switch,
+            site,
             started,
             ..
         } = self;
@@ -177,7 +183,12 @@ impl SingleHop {
                 )))
             })?;
         started.observed = started.observed.saturating_add(batch.num_rows());
-        if started.mode.switches(started.observed, &env.graph_index) {
+        if let Some(Leaves { csr_ready }) = started.mode.leaves(started.observed, &env.graph_index)
+        {
+            site.chose(RunChoice::ExpandBatch {
+                observed_rows: started.observed as u64,
+                csr_ready,
+            });
             crate::instrumentation::record_traversal_mid_switch();
             crate::instrumentation::record_expand_path(false);
             memory.metric("expand_csr", 1);
@@ -189,7 +200,7 @@ impl SingleHop {
                 reason = "frontier outgrew the indexed path",
                 "expand mode switched between input batches",
             );
-            Switch::Csr.record(switch);
+            site.took(Switch::Csr);
             started.mode = Mode::Csr;
         }
         let input_memory = memory.child("expand input batch")?;
@@ -387,7 +398,7 @@ impl DestinationIds<'_> {
 
 /// The slice being built (`ordinals` into the input batch, `dst` dense) and
 /// the dedup stamps: a destination stamped with the current source's
-/// generation was already emitted for it (first occurrence wins, v1's order).
+/// generation was already emitted for it (first occurrence wins).
 struct Walk {
     ordinals: Vec<u32>,
     dst: Vec<u32>,

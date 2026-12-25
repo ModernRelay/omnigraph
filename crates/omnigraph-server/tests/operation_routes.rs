@@ -332,7 +332,7 @@ async fn seed_optimize_fragments(root: &Path) {
     for name in ["Ada", "Grace", "Edsger"] {
         db.load_jsonl(
             &json!({"type": "Person", "data": {"name": name}}).to_string(),
-            omnigraph::loader::LoadMode::Merge,
+            omnigraph::loader::LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -663,6 +663,10 @@ async fn recorded_ending_fixture(displace: bool) {
 async fn damaged_operation_record_at_boot_preserves_graph_reads_issue_1589() {
     for (bytes, expected_error) in [
         (b"{invalid".as_slice(), "operation_record_invalid"),
+        (
+            br#"{"future":true,"version":2}"#.as_slice(),
+            "operation_record_invalid",
+        ),
         (
             br#"{"version":1,"ledger_id":"01JC0000000000000000000003"}"#.as_slice(),
             "operation_record_foreign",

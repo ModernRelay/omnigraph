@@ -12,6 +12,8 @@ struct Selection {
     storage: Option<String>,
     store: Option<String>,
     base: Option<String>,
+    bases: Vec<String>,
+    no_build: bool,
     server: Option<ServerTarget>,
     seed: Option<u64>,
     measure: Option<MeasureOptions>,
@@ -33,7 +35,7 @@ enum Invocation {
     Case(Box<Selection>),
 }
 
-const USAGE: &str = "usage: omnigraph-gqt <case.gqt|dir>... [--store <URI> [--base <URI>] | --server <URL> --graph <ID> [--token <TOKEN>]] [--target <target>] [--storage <storage>] [--seed <u64>] [--jobs <n>] [--artifacts <dir>] [--trace] [--measure [--model <name>] [--baseline <path>] [--write-baseline]] | --replay <report.json> | --check [--json] [--corpus] <case.gqt|dir>... | --explain <code> | --grammar | --version";
+const USAGE: &str = "usage: omnigraph-gqt <case.gqt|dir>... [--store <URI> [--base <URI>] | --store <dir|s3://bucket/prefix> [--bases <dir|s3://bucket/prefix>]... [--no-build] | --server <URL> --graph <ID> [--token <TOKEN>]] [--target <target>] [--storage <storage>] [--seed <u64>] [--jobs <n>] [--artifacts <dir>] [--trace] [--measure [--model <name>] [--baseline <path>] [--write-baseline]] | --replay <report.json> | --check [--json] [--corpus] <case.gqt|dir>... | --explain <code> | --grammar | --version";
 
 fn parse(args: &[OsString]) -> Result<Invocation, String> {
     let mut args = args.iter().peekable();
@@ -105,6 +107,8 @@ fn parse(args: &[OsString]) -> Result<Invocation, String> {
         storage: None,
         store: None,
         base: None,
+        bases: Vec::new(),
+        no_build: false,
         server: None,
         seed: None,
         measure: None,
@@ -129,11 +133,16 @@ fn parse(args: &[OsString]) -> Result<Invocation, String> {
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--store") if selection.store.is_none() => {
-                selection.store = Some(value(&mut args, "--store requires a URI")?);
+                selection.store = Some(value(&mut args, "--store requires a URI or a directory")?);
             }
             Some("--base") if selection.base.is_none() => {
                 selection.base = Some(value(&mut args, "--base requires a URI")?);
             }
+            Some("--bases") => {
+                let missing = "--bases requires a directory or an s3:// prefix";
+                selection.bases.push(value(&mut args, missing)?);
+            }
+            Some("--no-build") if !selection.no_build => selection.no_build = true,
             Some("--server") if server.is_none() => {
                 server = Some(value(&mut args, "--server requires a URL")?);
             }
@@ -374,6 +383,8 @@ fn run() -> Result<(), String> {
                     selection.artifacts.clone(),
                     selection.store.as_deref(),
                     selection.base.as_deref(),
+                    &selection.bases,
+                    selection.no_build,
                     selection.server.as_ref(),
                     selection.trace,
                 );

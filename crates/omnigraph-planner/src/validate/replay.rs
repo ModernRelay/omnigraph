@@ -1,4 +1,4 @@
-//! Replay through acceptance (RFC 0047, "Execution and replay use the same
+//! Replay through acceptance (ADR 0047, "Execution and replay use the same
 //! acceptance path"). A saved plan travels in a [`ReplayEnvelope`] with the
 //! inputs of its query and the scope it was accepted under; replay decodes
 //! it within the evidence byte limit, refuses unsupported versions before
@@ -9,6 +9,10 @@
 
 use omnigraph_compiler::CatalogIdentity;
 use omnigraph_compiler::catalog::Catalog;
+use omnigraph_formats::{
+    Purpose,
+    engine::{replay, rules, semantics},
+};
 use serde::{Deserialize, Serialize};
 
 use super::budget::Budget;
@@ -20,16 +24,23 @@ use super::{
 use crate::bound::BoundPlan;
 
 /// The replay envelope's format. A change to its fields or their meaning
-/// bumps it; an old envelope is then refused as replan-required, never
-/// reinterpreted.
-pub const REPLAY_VERSION: u32 = 1;
+/// bumps it, and so does a field of the plan it nests that changes meaning
+/// while `BOUND_PLAN_VERSION` stays; an old envelope is then refused as
+/// replan-required, never reinterpreted. Version 2: in the nested plan's
+/// `fanout` estimate of an `Expand`, `fanout` and `ceiling` count an
+/// undirected hop's edges at both of their ends, and `ceiling` multiplies
+/// them by the input's rows per source.
+pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V2;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
 /// keeps its meaning within one version.
-pub const RULES_VERSION: u32 = 2;
+pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
 
-/// The compiler and operator semantics a plan was built under.
-pub const SEMANTICS_VERSION: u32 = 2;
+/// The compiler and operator semantics a plan was built under. A plan
+/// records its expressions, not their meaning: a change to what a recorded
+/// plan evaluates to on the same snapshot bumps it, so an old plan is refused
+/// as replan-required instead of replaying to other rows.
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -62,6 +73,10 @@ pub struct ReplayEnvelope {
 #[derive(Deserialize)]
 struct Header {
     replay_version: u32,
+}
+
+#[derive(Deserialize)]
+struct RuleHeader {
     rules_version: u32,
     semantics_version: u32,
 }
@@ -77,9 +92,18 @@ impl ReplayEnvelope {
         catalog: Option<String>,
     ) -> Self {
         Self {
-            replay_version: REPLAY_VERSION,
-            rules_version: RULES_VERSION,
-            semantics_version: SEMANTICS_VERSION,
+            replay_version: replay::FORMAT
+                .select(Purpose("save"), REPLAY_VERSION)
+                .expect("declared current replay writer")
+                .number(),
+            rules_version: rules::FORMAT
+                .select(Purpose("save"), RULES_VERSION)
+                .expect("declared current rules writer")
+                .number(),
+            semantics_version: semantics::FORMAT
+                .select(Purpose("save"), SEMANTICS_VERSION)
+                .expect("declared current semantics writer")
+                .number(),
             query: ReplayQuery {
                 source: source.to_string(),
                 name: name.to_string(),
@@ -149,23 +173,23 @@ pub fn decode_replay(
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("the bytes carry no replay envelope header: {error}"),
         })?;
-    for (field, found, supported) in [
-        ("replay_version", header.replay_version, REPLAY_VERSION),
-        ("rules_version", header.rules_version, RULES_VERSION),
-        (
-            "semantics_version",
-            header.semantics_version,
-            SEMANTICS_VERSION,
-        ),
-    ] {
-        if found != supported {
-            return Err(ReplayRefusal::ReplanRequired {
-                reason: format!(
-                    "{field} {found} is not the supported {supported}; resubmit the query"
-                ),
-            });
-        }
-    }
+    let refuse = |field: &str, error: omnigraph_formats::Refusal| ReplayRefusal::ReplanRequired {
+        reason: format!("{field} {error}. Please resubmit the query"),
+    };
+    let purpose = Purpose("replay");
+    replay::FORMAT
+        .admit(purpose, header.replay_version)
+        .map_err(|e| refuse("replay_version", e))?;
+    let children: RuleHeader =
+        serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
+            reason: format!("missing or malformed replay rules header ({error})"),
+        })?;
+    rules::FORMAT
+        .admit(purpose, children.rules_version)
+        .map_err(|e| refuse("rules_version", e))?;
+    semantics::FORMAT
+        .admit(purpose, children.semantics_version)
+        .map_err(|e| refuse("semantics_version", e))?;
     serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::InvalidEvidence {
         reason: format!("the replay envelope does not decode: {error}"),
     })
@@ -280,9 +304,18 @@ mod tests {
     /// is no envelope.
     #[test]
     fn versions_are_checked_before_the_body() {
-        for field in ["replay_version", "rules_version", "semantics_version"] {
+        for (field, unsupported) in [
+            ("replay_version", u32::MAX),
+            ("rules_version", u32::MAX),
+            ("semantics_version", u32::MAX),
+            ("replay_version", 1),
+            // A v2 plan may have rounded a list member before narrowing (#1650).
+            ("semantics_version", 2),
+            // A v3 filter could match both signs of zero.
+            ("semantics_version", 3),
+        ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
-            value[field] = serde_json::json!(u32::MAX);
+            value[field] = serde_json::json!(unsupported);
             value["plan"] = serde_json::json!("not a plan");
             let refusal = decode_replay(
                 &serde_json::to_vec(&value).unwrap(),

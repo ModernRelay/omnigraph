@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -17,7 +16,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::sync::OwnedSemaphorePermit;
 
-use crate::api::{ErrorCode, InvokeStoredQueryRequest};
+use crate::api::{ErrorCode, IngestRequest, InvokeStoredQueryRequest};
 use crate::extract::{ApiJson, ApiPath, ApiQuery};
 use crate::handlers::{self, QueryNamePath};
 use crate::ingress::McpGraphRequest;
@@ -483,13 +482,13 @@ impl ServerHost {
                                 "query needs `query` (GQ source) or `name` (a stored read)",
                             )
                         })?;
-                        let body = serde_json::to_vec(&InvokeStoredQueryRequest {
+                        let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: None,
                             snapshot: args.snapshot,
-                            expect_mutation: Some(false),
-                        })
-                        .map_err(|_| ApiError::bad_request("invalid query parameters"))?;
+                            expect_mutation: false,
+                        });
                         let output = handlers::server_invoke_query(
                             state(),
                             Extension(handle),
@@ -497,7 +496,7 @@ impl ServerHost {
                             Some(Extension(actor)),
                             ApiPath(QueryNamePath { query_name: name }),
                             HeaderMap::new(),
-                            Bytes::from(body),
+                            request,
                         )
                         .await?;
                         return bounded_result(&output.0);
@@ -755,13 +754,13 @@ impl ServerHost {
                                 "mutate needs `query` (GQ source) or `name` (a stored mutation)",
                             )
                         })?;
-                        let body = serde_json::to_vec(&InvokeStoredQueryRequest {
+                        let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: args.from,
                             snapshot: None,
-                            expect_mutation: Some(true),
-                        })
-                        .map_err(|_| ApiError::bad_request("invalid mutation parameters"))?;
+                            expect_mutation: true,
+                        });
                         let path = ApiPath(QueryNamePath { query_name: name });
                         let output = match precondition {
                             Some(headers) => {
@@ -772,7 +771,7 @@ impl ServerHost {
                                     Some(Extension(actor)),
                                     path,
                                     headers,
-                                    Bytes::from(body),
+                                    request,
                                 )
                                 .await?
                             }
@@ -784,7 +783,7 @@ impl ServerHost {
                                     Some(Extension(actor)),
                                     path,
                                     HeaderMap::new(),
-                                    Bytes::from(body),
+                                    request,
                                 )
                                 .await?
                             }
@@ -796,6 +795,7 @@ impl ServerHost {
                         "name": args.name,
                         "params": args.params,
                         "branch": args.branch,
+                        "from": args.from,
                     }))?);
                     let output = match precondition {
                         Some(headers) => {
@@ -829,22 +829,27 @@ impl ServerHost {
                 boxed(move || async move {
                     let (handle, actor) = self.graph(&args.graph, actor, &graph)?;
                     let ingress = write_ingress()?;
-                    let request = request_body(json!({
-                        "branch": args.branch,
-                        "from": args.from,
-                        "mode": args.mode,
-                        "data": args.data,
-                        "check": args.check,
-                    }))?;
-                    let output = handlers::server_load(
-                        state(),
-                        Extension(handle),
-                        Extension(ingress),
-                        Some(Extension(actor)),
-                        ApiJson(request),
+                    let request = IngestRequest {
+                        branch: args.branch,
+                        from: args.from,
+                        mode: args.mode.parse().map_err(ApiError::bad_request)?,
+                        data: args.data,
+                    };
+                    let route = if args.check.unwrap_or(false) {
+                        handlers::LoadRoute::Check
+                    } else {
+                        handlers::LoadRoute::Write
+                    };
+                    let output = handlers::run_json_load(
+                        route,
+                        self.state.clone(),
+                        handle,
+                        ingress,
+                        Some(&actor),
+                        request,
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_result(&output)
                 })
                 .await
             }

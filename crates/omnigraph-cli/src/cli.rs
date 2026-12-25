@@ -17,19 +17,27 @@ use clap::{Parser, Subcommand};
 pub(crate) use crate::commands::history::{BranchCommand, ChangesCommand, CommitCommand};
 use crate::commands::history::{DiffArgs, SnapshotArgs};
 pub(crate) use crate::commands::maintenance::IndexCommand;
-use crate::commands::maintenance::{
-    CleanupArgs, OptimizeArgs, RebuildFullTextIndexesArgs, UpgradeArgs,
-};
+use crate::commands::maintenance::{CleanupArgs, OptimizeArgs};
 use crate::commands::query::{AliasArgs, CatalogueArgs, MutateArgs, QueryArgs};
 pub(crate) use crate::commands::schema::SchemaCommand;
 use crate::commands::schema::{InitArgs, LintArgs};
-pub(crate) use crate::commands::transfer::{BlobCommand, CliLoadMode};
+pub(crate) use crate::commands::transfer::BlobCommand;
 use crate::commands::transfer::{ExportArgs, LoadArgs};
 use crate::embed::EmbedArgs;
+
+/// What top-level help opens with: the commands that answer a question from a
+/// graph. Agents read top-level help before their first data command; this
+/// block is what turns them from printing the whole graph to querying it
+/// (ModernRelay/omnigraph-evals, results/cli-opus).
+pub const START_HERE: &str = "Answer a question from a graph:
+  omnigraph schema show --target <graph>     the types, properties and edges
+  omnigraph query --target <graph> -e '...'  select, count and order what you need
+  omnigraph skill show                       the guide to the query language and commands";
 
 #[derive(Debug, Parser)]
 #[command(name = "omnigraph")]
 #[command(about = "Omnigraph graph database CLI")]
+#[command(before_help = START_HERE)]
 #[command(version = crate::commands::local::output::PACKAGE_VERSION.as_str(), disable_version_flag = true)]
 #[command(
     after_help = "Select resources with --target and account operations with --profile.
@@ -130,7 +138,7 @@ pub(crate) enum Command {
     },
     /// Show graph snapshot
     Snapshot(SnapshotArgs),
-    /// Export a full graph snapshot as JSONL
+    /// Write every node and edge as JSONL, for backup or moving a graph; to answer a question, query it
     Export(ExportArgs),
     /// Read, replace or clear one logical node or edge Blob cell.
     Blob {
@@ -166,9 +174,6 @@ pub(crate) enum Command {
     // ── Storage / local graph ops ── direct storage or local files.
     /// Initialize a new graph from a schema
     Init(InitArgs),
-    /// Convert a standalone graph's storage offline from format v8, v9 or v13 to
-    /// v19; create a fresh graph and load exported data to use v20
-    Upgrade(UpgradeArgs),
     /// Compact small Lance fragments in every backing dataset of the graph
     Optimize(OptimizeArgs),
     /// Build or rebuild one branch's declared indexes
@@ -176,9 +181,6 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: IndexCommand,
     },
-    /// Deprecated spelling of `index rebuild --kind full-text`
-    #[command(hide = true)]
-    RebuildFullTextIndexes(RebuildFullTextIndexesArgs),
     /// Remove old Lance versions from every backing dataset of the graph (destructive)
     Cleanup(CleanupArgs),
     /// Validate queries against a schema (offline) or repo (repo-backed).
@@ -247,15 +249,15 @@ pub(crate) enum Command {
     /// discovers or hosts a server. stdout carries only MCP messages and
     /// diagnostics go to stderr.
     Mcp(McpArgs),
-    /// Open Omnigraph Studio on an existing server target, print its link
-    /// and exit.
+    /// Open Omnigraph Studio on a graph of a server or managed target, print
+    /// its link and exit.
     ///
-    /// The `omnigraph-studio://open` link names the target, `--graph` when
-    /// given, and digests of the target's binding and of this operator home,
-    /// which Studio checks against its own resolution of the target. It
-    /// carries no secret and acquires no credential. Direct and managed
-    /// targets refuse. Without Studio, or anything on this platform that
-    /// handles its links, it prints the link and refuses with
+    /// The `omnigraph-studio://graph` link names the graph (`--graph`, else
+    /// the target's `default_graph`) by its address: a server target's
+    /// endpoint, or a managed target's control plane, organization, cluster
+    /// and incarnation. It carries no secret and acquires no credential.
+    /// Direct targets refuse. Without Studio, or anything on this platform
+    /// that handles its links, it prints the link and refuses with
     /// `studio_unavailable`; it never opens a browser.
     Studio(StudioArgs),
     #[command(
@@ -270,6 +272,16 @@ pub(crate) enum Command {
     Skill {
         #[command(subcommand)]
         command: SkillCommand,
+    },
+    /// List the internal format versions this binary reads and writes by operation.
+    ///
+    /// Needs no target, operator configuration or credentials. A dash means
+    /// the operation has no versions in that column. Use snapshot --json
+    /// to inspect the storage version of a specific graph.
+    Formats {
+        /// Print one JSON object with a formats array. Empty sets are empty arrays.
+        #[arg(long)]
+        json: bool,
     },
     /// Print the CLI version, the HTTP contract it speaks, and the storage
     /// formats it writes and serves.

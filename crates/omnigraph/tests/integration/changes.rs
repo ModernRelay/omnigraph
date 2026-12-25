@@ -124,7 +124,7 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"LoadReceipt","age":40}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -144,7 +144,7 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
     // receipt rather than reconstructing it from a later branch-head read.
     let head_before_empty_load = snapshot_id(&db, "main").await.unwrap();
     let empty_load_receipt = db
-        .load_with_receipt("main", "", LoadMode::Merge)
+        .load_with_receipt("main", "", LoadMode::Replace)
         .await
         .unwrap();
     assert!(empty_load_receipt.result.nodes_loaded.is_empty());
@@ -290,7 +290,7 @@ node Anchor { name: String @key }
     db.load(
         "main",
         r#"{"type":"Person","data":{"name":"Alice"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -336,12 +336,12 @@ node Anchor { name: String @key }
     db.load(
         "main",
         r#"{"type":"Human","data":{"name":"Bob"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
 
-    // Drop/re-add is schema evolution, not entity data (RFC 0030 §4.1): the
+    // Drop/re-add is schema evolution, not entity data (ADR 0030): the
     // old lifetime leaves with Alice still in it, so the pair is a schema
     // boundary, refused rather than reported as a delete and an insert.
     match diff_since_branch(&db, "main", after_rename, &ChangeFeedScope::default())
@@ -430,9 +430,12 @@ async fn diff_detects_node_update() {
 
 #[tokio::test]
 async fn diff_detects_node_delete_with_cascade() {
+    use omnigraph::changes::EntityKind::{Edge, Node};
+
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     let v_before = snapshot_id(&db, "main").await.unwrap();
+    let before = checked_fingerprint(&db, "main").await;
 
     mutate_main(
         &db,
@@ -443,12 +446,29 @@ async fn diff_detects_node_delete_with_cascade() {
     .await
     .unwrap();
 
+    let after = checked_fingerprint(&db, "main").await;
+    assert_eq!(before.schema_digest, after.schema_digest);
+    assert_ne!(before.graph_digest, after.graph_digest);
+    assert_eq!(before.types[0], after.types[0]);
+    assert_eq!(
+        after
+            .types
+            .iter()
+            .map(|t| (t.kind, t.name.as_str(), t.row_count))
+            .collect::<Vec<_>>(),
+        [
+            (Node, "Company", 2),
+            (Node, "Person", 3),
+            (Edge, "Knows", 1),
+            (Edge, "WorksAt", 1)
+        ]
+    );
+
     let cs = diff_since_branch(&db, "main", v_before, &ChangeFeedScope::default())
         .await
         .unwrap();
-    // Multi-type changes follow the frozen block order (RFC 0030 §4.4): nodes
-    // before edges, and each type's changes contiguous, in an order its
-    // opaque identity fixes rather than its name.
+    // Page tokens depend on a stable block order. Nodes precede edges,
+    // and each type's changes stay together in opaque type ID order.
     let table_keys = cs
         .changes
         .iter()
@@ -615,7 +635,6 @@ async fn filter_by_op_skips_unwanted_operations() {
     .await
     .unwrap();
 
-    // Filter to Insert only
     let filter = ChangeFeedScope {
         ops: Some(vec![ChangeOpKind::Insert]),
         ..Default::default()
@@ -707,7 +726,6 @@ async fn diff_after_merge_reports_actual_changes() {
         person_inserts.iter().map(|c| &c.id).collect::<Vec<_>>()
     );
 
-    // Bob's update should be detected
     assert!(
         !person_updates.is_empty() || !person_inserts.is_empty(),
         "Should detect Bob's age update or Eve's insert"
@@ -1171,7 +1189,7 @@ node Document {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1183,7 +1201,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1238,7 +1256,7 @@ async fn change_feed_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1256,7 +1274,7 @@ async fn change_feed_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1476,7 +1494,7 @@ async fn cross_branch_diff_detects_same_length_blob_only_update() {
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1488,7 +1506,7 @@ async fn cross_branch_diff_detects_same_length_blob_only_update() {
         .load_with_receipt(
             "feature",
             r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1530,7 +1548,7 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     db.load_with_receipt(
         "main",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:QQ=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1544,7 +1562,7 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     a.load_with_receipt(
         "branch-a",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qg=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -1554,11 +1572,17 @@ async fn cross_branch_diff_detects_same_length_blob_update_between_sibling_branc
     b.load_with_receipt(
         "branch-b",
         r#"{"type":"Document","data":{"title":"doc","payload":"base64:Qw=="}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
     let b_commit = head_commit_id(uri, Some("branch-b")).await;
+
+    let left = checked_fingerprint(&db, "branch-a").await;
+    let right = checked_fingerprint(&db, "branch-b").await;
+    assert_eq!(left.schema_digest, right.schema_digest);
+    assert_ne!(left.types[0].content_digest, right.types[0].content_digest);
+    assert_ne!(left.graph_digest, right.graph_digest);
 
     let change_set = graph_diff(&db, &a_commit, &b_commit, &ChangeFeedScope::default())
         .await
@@ -1680,7 +1704,7 @@ async fn change_feed_detects_same_length_blob_update_after_overwrite() {
     );
 }
 
-/// RFC-030 §4.2/§9 L0: candidate pruning must NOT be applied to an operation
+/// Candidate pruning must never be applied to an operation
 /// that can remove or reuse a logical id. An overwrite that drops one id and
 /// changes another is `Operation::Overwrite`, which the classifier rejects, so
 /// the enumerator falls back to the exact ordered merge and reports BOTH the
@@ -1758,7 +1782,7 @@ async fn commit_changes_are_exact_ordered_and_bounded() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"feed-C\",\"age\":3}}\n{\"type\":\"Person\",\"data\":{\"name\":\"feed-A\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"feed-B\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -1965,7 +1989,7 @@ async fn commit_changes_are_exact_ordered_and_bounded() {
 
     // An empty load still publishes a lineage commit; its block is empty.
     let empty = db
-        .load_with_receipt("main", "", LoadMode::Merge)
+        .load_with_receipt("main", "", LoadMode::Replace)
         .await
         .unwrap();
     let empty_page = db
@@ -2019,7 +2043,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"old","payload":"keep"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2047,7 +2071,7 @@ node Article @rename_from("Document") {
         .load_with_receipt(
             "main",
             r#"{"type":"Article","data":{"title":"new","payload":"x"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2104,7 +2128,7 @@ node Document {
             "\n",
             r#"{"type":"Document","data":{"title":"b","note":"two","payload":"base64:Qg=="}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2116,7 +2140,7 @@ node Document {
         .load_with_receipt(
             "main",
             r#"{"type":"Document","data":{"title":"a","note":"revised","payload":"base64:QQ=="}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2252,7 +2276,7 @@ async fn physical_only_commit_over_a_large_fragment_reads_as_empty_issue_705() {
     main.load(
         "main",
         r#"{"type":"Doc","data":{"key":"row-tail","payload":"tail"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2322,7 +2346,7 @@ edge Refs: Note -> Note {
             "\n",
             r#"{"edge":"Refs","id":"ref-1","from":"note-a","to":"note-b","data":{"label":"old"}}"#,
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2339,7 +2363,7 @@ edge Refs: Note -> Note {
                 "\n",
                 r#"{"edge":"Refs","id":"ref-1","from":"note-a","to":"note-b","data":{"label":"new"}}"#,
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2468,7 +2492,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"t-A\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"t-B\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2501,7 +2525,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"t-C","age":3}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2537,7 +2561,7 @@ async fn commit_changes_page_token_rejections_are_typed() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"t-A","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2603,7 +2627,7 @@ node Ghost {
         "main",
         "{\"type\":\"Person\",\"data\":{\"name\":\"Alice\",\"age\":30}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"Carol\",\"age\":50}}",
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2672,7 +2696,7 @@ node Ghost {
     db.load_with_receipt(
         "main",
         r#"{"type":"Person","data":{"name":"Bob","age":40,"attachment":"base64:Ym9i"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2882,7 +2906,7 @@ async fn change_feed_poll_follows_commits_from_another_handle() {
     db_b.load(
         "main",
         r#"{"type":"Person","data":{"name":"from-b"}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -2933,7 +2957,7 @@ async fn change_feed_byte_budget_admits_one_solo_oversized_change_per_page() {
         db.load(
             "main",
             &format!(r#"{{"type":"Person","data":{{"name":"solo-{row}"}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2984,7 +3008,7 @@ async fn change_feed_byte_budget_does_not_reset_solo_exception_per_commit() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"budget-first"}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -2995,7 +3019,7 @@ async fn change_feed_byte_budget_does_not_reset_solo_exception_per_commit() {
                 r#"{{"type":"Person","data":{{"name":"budget-second-{}"}}}}"#,
                 "x".repeat(512)
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3063,7 +3087,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"fa-1\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fa-2\",\"age\":2}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fa-3\",\"age\":3}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3071,7 +3095,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"fb-1\",\"age\":4}}\n{\"type\":\"Person\",\"data\":{\"name\":\"fb-2\",\"age\":5}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3105,7 +3129,7 @@ async fn change_feed_advances_only_at_block_boundaries_and_pins_the_cut() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"fc-1","age":6}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3169,7 +3193,7 @@ async fn change_feed_start_modes_now_aftercommit_beginning() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"Late","age":9}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3419,10 +3443,29 @@ async fn commit_changes_feed_and_diff_across_a_fast_forward_report_the_source_ro
     db.branch_create("feature").await.unwrap();
     let main_after_eve = write_on(&db, "main", "insert_person", &person("Eve", 22)).await;
     write_on(&db, "feature", "insert_person", &person("Frank", 60)).await;
+    let eve = checked_fingerprint(&db, "main").await;
+    let frank = checked_fingerprint(&db, "feature").await;
+    assert_ne!(eve.graph_digest, frank.graph_digest);
     let caught_up = db.branch_merge("main", "feature").await.unwrap();
     assert_eq!(caught_up.outcome, MergeOutcome::Merged);
+    let merged = checked_fingerprint(&db, "feature").await;
+    assert_ne!(merged.graph_digest, eve.graph_digest);
+    assert_ne!(merged.graph_digest, frank.graph_digest);
+    assert_eq!(
+        merged
+            .types
+            .iter()
+            .find(|t| t.name == "Person")
+            .unwrap()
+            .row_count,
+        6
+    );
     let fast_forward = db.branch_merge("feature", "main").await.unwrap();
     assert_eq!(fast_forward.outcome, MergeOutcome::FastForward);
+    let forwarded = checked_fingerprint(&db, "main").await;
+    assert_ne!(merged.commit_id, forwarded.commit_id);
+    assert_eq!(merged.graph_digest, forwarded.graph_digest);
+    assert_eq!(merged.types, forwarded.types);
     let fast_forward = fast_forward
         .commit
         .expect("a fast forward publishes one commit");
@@ -3633,7 +3676,7 @@ async fn change_feed_cursor_scope_mismatches_are_typed() {
         .load_with_receipt(
             "main",
             "{\"type\":\"Person\",\"data\":{\"name\":\"x-1\",\"age\":1}}\n{\"type\":\"Person\",\"data\":{\"name\":\"x-2\",\"age\":2}}",
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3738,7 +3781,7 @@ async fn change_feed_commits_examined_ceiling_bounds_sparse_polls() {
         db.load_with_receipt(
             "main",
             &format!(r#"{{"type":"Person","data":{{"name":"s-{row}","age":{row}}}}}"#),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3761,7 +3804,23 @@ async fn change_feed_commits_examined_ceiling_bounds_sparse_polls() {
     let mut bounded = feed_request(None, ChangeFeedPosition::Start(ChangeFeedStart::Beginning));
     bounded.max_commits = Some(2);
     let mut collected = Vec::new();
-    let mut page = db.poll_change_feed(bounded).await.unwrap();
+    // The lookahead commit establishes that more history exists. Its
+    // permission belongs to the next poll's caller and policy.
+    let mut checked = 0;
+    let mut page = db
+        .poll_change_feed_readable_under(
+            bounded,
+            &mut |branch| {
+                assert_eq!(branch, "main");
+                checked += 1;
+                true
+            },
+            db.settings().change_lineage(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(checked, 2);
+    assert_eq!(page.blocks.len(), checked);
     loop {
         assert!(
             page.blocks.len() <= 2,
@@ -3808,7 +3867,7 @@ async fn change_feed_resume_is_stateless_across_handles() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"Stateless","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3847,14 +3906,14 @@ async fn change_feed_gap_then_baseline_reset() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"gap-a","age":1}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
     db.load_with_receipt(
         "main",
         r#"{"type":"Person","data":{"name":"gap-b","age":2}}"#,
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -3902,7 +3961,7 @@ async fn change_feed_gap_then_baseline_reset() {
         .load_with_receipt(
             "main",
             r#"{"type":"Person","data":{"name":"post-baseline","age":3}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -3985,7 +4044,7 @@ node Foxtrot { name: String @key }
                 "\n",
                 r#"{"type":"Foxtrot","data":{"name":"f"}}"#,
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -4075,7 +4134,7 @@ async fn long_ids_resume_exactly_with_bounded_commit_and_feed_tokens() {
                 serde_json::json!({"type": "Person", "data": {"name": &first_id}}),
                 serde_json::json!({"type": "Person", "data": {"name": &second_id}}),
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -4155,7 +4214,7 @@ async fn change_feed_resumed_oversized_change_is_delivered_solo() {
             r#"{"type":"Person","data":{"name":"a-small","age":1}}"#,
             format_args!(r#"{{"type":"Person","data":{{"name":"{large_name}","age":2}}}}"#),
         ),
-        LoadMode::Merge,
+        LoadMode::Replace,
     )
     .await
     .unwrap();
@@ -4291,6 +4350,10 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let db = init_and_load(&dir).await;
+    Box::pin(check_recreated_branch_history(db, uri)).await;
+}
+
+async fn check_recreated_branch_history(db: Session, uri: &str) {
     let insert = |name: &'static str| mixed_params(&[("$name", name)], &[("$age", 30)]);
     mutate_main(&db, MUTATION_QUERIES, "insert_person", &insert("Linear"))
         .await
@@ -4369,6 +4432,26 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
     let unmerged_head = snapshot_id(&db, "unmerged").await.unwrap();
     let unmerged_head_commit = db.get_commit(unmerged_head.as_str()).await.unwrap();
 
+    let mut retained = checked_fingerprint(&db, "feature").await;
+    let original = retained.branch.take().unwrap();
+    assert!(original.lifetime_id.is_some());
+    // A merge can settle the source commits while the fork point
+    // stays in main's buffer. The interval ends before the merge.
+    let reader = Omnigraph::open(uri).await.unwrap();
+    reader
+        .fingerprint(ReadTarget::snapshot(fork_point.clone()))
+        .await
+        .unwrap();
+    let (settled, reuse) = reader
+        .fingerprint_for_bench(
+            ReadTarget::snapshot(feature_head.clone()),
+            omnigraph::db::FingerprintMode::Reuse,
+        )
+        .await
+        .unwrap();
+    assert_eq!(settled, retained);
+    assert_eq!(reuse.incremental_types, 1);
+    checked_fingerprint(&db, "unmerged").await;
     db.branch_delete("feature").await.unwrap();
     db.branch_delete("unmerged").await.unwrap();
     let reopened = helpers::session(Omnigraph::open(uri).await.unwrap());
@@ -4386,6 +4469,19 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
         );
         // Main merged the head, so it retains it: the retired incarnation
         // opens by its exact commit (issue 1236).
+        assert_eq!(
+            handle
+                .fingerprint(ReadTarget::snapshot(feature_head.clone()))
+                .await
+                .unwrap(),
+            retained
+        );
+        assert!(matches!(
+            handle
+                .fingerprint(ReadTarget::snapshot(unmerged_head.clone()))
+                .await,
+            Err(omnigraph::error::OmniError::ReadTargetNotFound { .. })
+        ));
         handle
             .snapshot_of(ReadTarget::snapshot(feature_head.clone()))
             .await
@@ -4404,6 +4500,20 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
     }
 
     db.branch_create("feature").await.unwrap();
+    let replacement = checked_fingerprint(&db, "feature").await;
+    let new_binding = replacement.branch.unwrap();
+    assert!(new_binding.lifetime_id.is_some());
+    assert_ne!(original.lifetime_id, new_binding.lifetime_id);
+    assert_eq!(
+        replacement.graph_digest,
+        checked_fingerprint(&db, "main").await.graph_digest
+    );
+    assert_eq!(
+        db.fingerprint(ReadTarget::snapshot(feature_head.clone()))
+            .await
+            .unwrap(),
+        retained
+    );
     mutate_branch(
         &db,
         "feature",
@@ -4434,7 +4544,7 @@ async fn history_reads_are_the_same_after_a_merged_branch_is_deleted_and_recreat
     }
 }
 
-// ─── Graph diff (RFC 0030 §8) ──────────────────────────────────────────────
+// ─── Graph diff (ADR 0030) ──────────────────────────────────────────────
 
 fn between(from: &str, to: &str) -> omnigraph::changes::GraphDiffSides {
     omnigraph::changes::GraphDiffSides::Between {

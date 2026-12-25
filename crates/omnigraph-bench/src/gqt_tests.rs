@@ -271,7 +271,7 @@ fn original_pairs_and_suites_preserve_pre_migration_identity() {
             .unwrap()
             .runs
             .into_iter()
-            .map(|run| (run.case.id().to_owned(), run.repetitions))
+            .map(|run| (run.case.definition.id, run.repetitions))
             .collect::<Vec<_>>()
     };
     for (suite, expected) in &suites {
@@ -297,7 +297,7 @@ fn end_to_end_catalog_selects_complete_public_operations() {
         selected
             .runs
             .iter()
-            .map(|run| (run.case.id(), run.repetitions))
+            .map(|run| (run.case.definition.id.as_str(), run.repetitions))
             .collect::<Vec<_>>(),
         END_TO_END
             .iter()
@@ -409,7 +409,7 @@ fn query_shape_catalog_selects_complete_queries_with_bounded_plans() {
             selected
                 .runs
                 .iter()
-                .map(|run| (run.case.id(), run.repetitions))
+                .map(|run| (run.case.definition.id.as_str(), run.repetitions))
                 .collect::<Vec<_>>(),
             expected.into_iter().map(|id| (id, 1)).collect::<Vec<_>>(),
             "{suite}"
@@ -1140,14 +1140,20 @@ async fn empty_seed_and_unwritten_child_have_reproducible_dataset_identity() {
     let directory = tempfile::tempdir().unwrap();
     let source = directory.path().join("empty_dataset.gqt");
     std::fs::write(&source,"# issue: none\n# notes: Empty data with a lazy branch.\n--- runner\ntimeout_ms: 10000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n--- schema\nnode Item { key: String @key val: I64 }\n--- seed\n--- mutate\nbranch create \"child\" from main\n--- expect ok\n").unwrap();
-    let p = override_sources(plan("tiny-read"), Some(&source), None).unwrap();
+    let dataset = dataset_file(
+        &source,
+        None,
+        apfs_backend(),
+        crate::case::ResetMode::LocalClonefile,
+    )
+    .unwrap();
     let mut identities = Vec::new();
     for index in 0..2 {
         let active = directory.path().join(format!("active{index}"));
         let scratch = directory.path().join(format!("scratch{index}"));
         std::fs::create_dir(&scratch).unwrap();
         let (logical, _) = crate::dataset_worker::build_dataset(
-            &p.dataset_build_plan().unwrap(),
+            &dataset,
             active.to_str().unwrap(),
             &scratch,
             None,
@@ -1182,8 +1188,7 @@ pub(crate) async fn authority_fixture() -> crate::gqt_record::GqtRunRecordV1 {
     record
 }
 
-/// One repetition of `plan` on a fresh dataset under the legacy fixture's
-/// machine, build and backend evidence, as the record a run would publish.
+/// One repetition of `plan` on a fresh dataset with fixed test machine and build evidence.
 async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1 {
     use crate::gqt_record::{GqtMeasurementsV1, GqtRunIdentityV1, GqtRunRecordV1};
     use crate::record::{
@@ -1222,9 +1227,7 @@ async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1
     .await
     .unwrap();
     sample.peak_rss_bytes = Some(1024);
-    let legacy = crate::record::tests::valid_record_fixture();
-    let mut invocation = legacy.invocation;
-    invocation.invocation_id.replace_range(25..26, "C");
+    let invocation = crate::record::tests::invocation(b'A');
     let elapsed = sample.elapsed_us;
     GqtRunRecordV1 {
         format_version: 1,
@@ -1237,9 +1240,9 @@ async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1
             case_digest: plan.case_digest.clone(),
             run_spec: bound.identity,
         },
-        sut: crate::gqt_record::GqtSutIdentityV1::Embedded(Box::new(legacy.sut)),
-        machine: Some(legacy.machine),
-        backend: Some(legacy.backend),
+        sut: crate::gqt_record::GqtSutIdentityV1::Embedded(Box::new(crate::record::tests::sut())),
+        machine: Some(crate::record::tests::machine()),
+        backend: Some(crate::record::tests::backend()),
         fixture: Some(crate::dataset_cache::DatasetManifestV1 {
             format_version: 1,
             key: "a".repeat(64),
@@ -1272,8 +1275,10 @@ async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1
                 evidence: EvidenceStrengthV1::Directional,
             },
             raw_samples: vec![sample],
-            layer_presence: legacy.measurements.layer_presence,
-            claim_policy: legacy.measurements.claim_policy,
+            layer_presence: crate::gqt_record::layer_presence(Target::Engine),
+            claim_policy: crate::record::ClaimPolicyV1 {
+                floor_multiplier_millis: crate::record::DEFAULT_FLOOR_MULTIPLIER_MILLIS,
+            },
         },
     }
 }
@@ -1290,6 +1295,21 @@ async fn gqt_authority_refuses_invalid_machine_counters_dataset_and_treatment() 
     let record = authority_fixture().await;
     let mutations: &[fn(&mut crate::gqt_record::GqtRunRecordV1)] = &[
         |r| r.machine.as_mut().unwrap().logical_cores = 0,
+        |r| r.measurements.raw_samples[0].peak_rss_bytes = None,
+        |r| {
+            r.measurements.layer_presence.physical.counts =
+                crate::record::MeasurementPresenceV1::Observed
+        },
+        |r| r.measurements.claim_policy.floor_multiplier_millis -= 1,
+        |r| r.measurements.wall_clock.min_us += 1,
+        |r| {
+            let calls = r.measurements.raw_samples[0]
+                .control_store_calls
+                .as_mut()
+                .unwrap();
+            calls.read_text = u64::MAX;
+            calls.read_text_if_exists = 1;
+        },
         |r| {
             r.measurements.raw_samples[0]
                 .logical_store_calls
@@ -1361,19 +1381,20 @@ async fn gqt_authority_refuses_invalid_machine_counters_dataset_and_treatment() 
     assert!(crate::gqt_record::validate(&censored).is_err());
 }
 #[tokio::test]
-async fn mixed_legacy_and_gqt_archive_rebuilds_and_queries_both_points() {
+async fn archive_rebuilds_and_queries_distinct_gqt_points() {
     let directory = tempfile::tempdir().unwrap();
     let archive = directory.path().join("archive");
     let projection = directory.path().join("projection");
     crate::archive::preflight_archive_publication(&archive).unwrap();
-    let legacy = crate::record::tests::valid_record_fixture();
+    let mut other = authority_record(plan("e2e-query-scan")).await;
+    other.invocation = crate::record::tests::invocation(b'D');
     let gqt = authority_fixture().await;
     let canonical = crate::gqt_record::canonical_bytes(&gqt).unwrap();
     assert_eq!(
         crate::gqt_record::parse(&canonical).unwrap(),
         crate::gqt_record::AnyRunRecordV1::Gqt(Box::new(gqt.clone()))
     );
-    crate::archive::publish_record(&archive, &legacy).unwrap();
+    crate::archive::publish_record(&archive, &other).unwrap();
     let receipt = crate::archive::publish_record(&archive, &gqt).unwrap();
     let built = crate::projection::rebuild_projection(&archive, &projection)
         .await
@@ -1584,8 +1605,8 @@ fn nested_and_relocated_catalogs_keep_content_identity_and_refuse_aliases() {
         .into_result()
         .unwrap();
     assert_eq!(
-        initial.runs[0].case.planned_identity(),
-        relocated.runs[0].case.planned_identity()
+        initial.runs[0].case.planned_sha256,
+        relocated.runs[0].case.planned_sha256
     );
     std::fs::write(
         moved.join("cases/nested/alias.case-v1.yaml"),
@@ -1774,4 +1795,84 @@ fn child_environment_passes_every_endpoint_name_the_store_client_reads() {
     for name in ["AWS_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3"] {
         assert!(names.contains(&name), "{name} is not passed to the child");
     }
+}
+
+#[test]
+fn checked_in_generated_d50_retains_exact_publication_recipe() {
+    let source = include_str!("../../../benchmarks/fixtures/branch_merge_d50.gqt");
+    let case = omnigraph_gqt_core::parse_case("branch_merge_d50", source).unwrap();
+    let omnigraph_gqt_core::Seed::Generated(seed) = &case.fixture.as_ref().unwrap().seed else {
+        panic!("generated seed required");
+    };
+    assert_eq!(seed.call_count(), 200);
+    let steps = case.steps();
+    assert_eq!(steps.len(), 50);
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| step.kind == StepKind::Load)
+            .count(),
+        16
+    );
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| step.kind == StepKind::Mutate)
+            .count(),
+        8
+    );
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|step| step.kind == StepKind::BranchCreate)
+            .count(),
+        2
+    );
+    let seed_body = source
+        .split_once("--- seed generate: v1 seed: 0\n")
+        .unwrap()
+        .1
+        .split("\n--- ")
+        .next()
+        .unwrap();
+    let recipe: serde_json::Value = yaml_serde::from_str(seed_body).unwrap();
+    let tables = recipe["tables"].as_array().unwrap();
+    assert_eq!(tables.len(), 8);
+    for (row, width) in tables[4..].iter().zip([5, 4, 4, 4]) {
+        assert_eq!(row["rows"], 100_000);
+        assert_eq!(row["commits"], 25);
+        assert_eq!(row["batch_rows"], 4096);
+        assert_eq!(
+            row["columns"]["cohort"],
+            serde_json::json!({
+                "kind": "ranges",
+                "ranges": [
+                    {"end": width, "value": "d50_src_upd"},
+                    {"end": width * 2, "value": "d50_src_del"},
+                    {"end": width * 3, "value": "d50_tgt_upd"},
+                    {"end": width * 4, "value": "d50_tgt_del"},
+                ],
+                "fallback": "keep"
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn percentile_summary_never_invents_an_unsupported_tail() {
+    let (sample, _) = run_sample(&plan("tiny-read")).await.unwrap();
+    let samples = (1..=20)
+        .rev()
+        .map(|ordinal| GqtRepObservation {
+            elapsed_us: ordinal * 10,
+            ..sample.clone()
+        })
+        .collect::<Vec<_>>();
+    let short = crate::gqt_runner::summarize_wall_clock(&samples[15..]);
+    assert_eq!((short.min_us, short.p50_us, short.max_us), (10, 30, 50));
+    assert!(!short.p95_supported);
+    assert_eq!(short.p95_us, None);
+    let full = crate::gqt_runner::summarize_wall_clock(&samples);
+    assert!(full.p95_supported);
+    assert_eq!(full.p95_us, Some(190));
 }

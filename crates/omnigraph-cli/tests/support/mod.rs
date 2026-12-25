@@ -150,7 +150,6 @@ pub fn cli_process() -> StdCommand {
 }
 
 pub mod managed_http;
-pub mod predecessors;
 pub mod tls_gateway;
 #[cfg(unix)]
 pub mod unix_gateway;
@@ -303,10 +302,19 @@ pub fn stdout_string(output: &Output) -> String {
     String::from_utf8(output.stdout.clone()).unwrap()
 }
 
-/// Machine output may still carry the mandatory resolved-target line on stderr.
+/// The line every failed command ends stderr with, `omnigraph skill` aside.
+pub const SKILL_HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
+
+/// Machine output may still carry the mandatory resolved-target line on
+/// stderr, and a failed command ends it with the skill hint.
 pub fn only_target_report(output: &Output) -> bool {
-    String::from_utf8_lossy(&output.stderr)
-        .lines()
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut lines = stderr.lines().collect::<Vec<_>>();
+    if !output.status.success() && lines.pop() != Some(SKILL_HINT) {
+        return false;
+    }
+    lines
+        .iter()
         .all(|line| line.starts_with("target ") || line.starts_with("profile "))
 }
 
@@ -1338,7 +1346,7 @@ pub fn queries_test_config(graph_uri: &str, entry: &str, gq_file: &str) -> Strin
     )
 }
 
-// ---- RFC-009 Phase 1: parity-matrix harness ----
+// ---- parity-matrix harness (RFC-009) ----
 
 pub fn copy_dir(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
@@ -1407,7 +1415,7 @@ pub fn merge_managed_blob(graph: &Path, title: &str, bytes: &[u8]) {
             .await
             .unwrap();
         session_over(db)
-            .load_jsonl(&data, omnigraph::loader::LoadMode::Merge)
+            .load_jsonl(&data, omnigraph::loader::LoadMode::Replace)
             .await
             .unwrap();
     });
@@ -1584,7 +1592,7 @@ policies:
     (cluster_dir, canonical_external_uri)
 }
 
-/// Scrub declared-volatile fields (RFC-009 Phase 1 allowlist) so the rest
+/// Scrub declared-volatile fields (the RFC-009 allowlist) so the rest
 /// of the JSON must match exactly. Key-based, recursive; both arms get the
 /// same placeholders. Everything NOT listed here is contract.
 pub fn scrub_volatile(value: &mut serde_json::Value) {
@@ -1836,18 +1844,16 @@ pub fn run_both(
 }
 
 pub fn parity_accepts_actor(args: &[&str]) -> bool {
-    matches!(
-        args.first().copied(),
-        Some("mutate" | "load" | "rebuild-full-text-indexes")
-    ) || matches!(
-        (args.first().copied(), args.get(1).copied()),
-        (Some("branch"), Some("create" | "delete" | "merge"))
-            | (Some("blob"), Some("put" | "clear"))
-            | (Some("index"), Some("build" | "rebuild"))
-            | (Some("commit"), Some("publish" | "drop"))
-            | (Some("schema"), Some("apply"))
-            | (Some("cluster"), Some("plan" | "apply" | "upgrade-ledger"))
-    )
+    matches!(args.first().copied(), Some("mutate" | "load"))
+        || matches!(
+            (args.first().copied(), args.get(1).copied()),
+            (Some("branch"), Some("create" | "delete" | "merge"))
+                | (Some("blob"), Some("put" | "clear"))
+                | (Some("index"), Some("build" | "rebuild"))
+                | (Some("commit"), Some("publish" | "drop"))
+                | (Some("schema"), Some("apply"))
+                | (Some("cluster"), Some("plan" | "apply"))
+        )
 }
 
 /// Parse, scrub, and pretty-print for diffable assertion messages.

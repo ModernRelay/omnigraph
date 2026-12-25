@@ -204,14 +204,12 @@ pub(crate) fn with_missing_credential(
 
 /// A graph identifier is one unambiguous URL/storage path segment.
 pub(crate) fn require_graph_segment(graph: &str) -> Result<()> {
-    if graph != "og_catalog" {
-        omnigraph_server::GraphId::try_from(graph).map_err(|error| {
-            color_eyre::eyre::eyre!(
-                "invalid graph `{graph}`: a graph name is one path segment; {error}"
-            )
-        })?;
+    match omnigraph_config::served_graph_violation(graph) {
+        Some(violation) => Err(color_eyre::eyre::eyre!(
+            "invalid graph `{graph}`: {violation}"
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 pub(crate) fn valid_managed_identifier(value: &str, max_len: usize) -> bool {
@@ -348,12 +346,16 @@ impl std::error::Error for ContradictoryReply {}
 /// the wording never drifts from the source variant.
 pub(crate) fn precondition_failed_cli(
     message: String,
+    branch: String,
     expected: String,
     actual: Option<String>,
 ) -> PreconditionFailedCli {
     let mut output = ErrorOutput::message(message);
-    output.precondition_failure =
-        Some(omnigraph_api_types::PreconditionFailureOutput { expected, actual });
+    output.precondition_failure = Some(omnigraph_api_types::PreconditionFailureOutput {
+        expected,
+        actual,
+        branch: Some(branch),
+    });
     PreconditionFailedCli {
         output,
         http_status: None,
@@ -680,6 +682,7 @@ pub(crate) fn branch_statement_change_request(query_source: &str) -> ChangeReque
         name: None,
         params: None,
         branch: None,
+        from: None,
         settings: None,
     }
 }

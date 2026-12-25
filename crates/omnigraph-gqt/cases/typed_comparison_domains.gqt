@@ -229,19 +229,19 @@ no cast $x.n
 
 --- query
 set engine = v2;
-query literal_list_one_common_domain() {
+query fractional_member_keeps_exact_comparisons() {
     match { $x: Number }
     return { $x.key, $x.n in [9007199254740992.0, 1.5] as member }
 }
 --- expect unordered
-{"x.key":"a","member":true}
+{"x.key":"a","member":false}
 {"x.key":"b","member":true}
 --- expect shape
 x.key: String
 member: Bool
 --- expect plan
-cast $x.n: I64 -> F64
-type [9007199254740992.0, 1.5]: [F64]
+cast [9007199254740992.0]: [F64] -> [I64]
+no cast $x.n
 
 --- query
 set engine = v2;

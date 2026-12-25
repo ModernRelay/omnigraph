@@ -59,20 +59,20 @@ error. `not {` stays the pattern negation. Operands of `and`, `or` and `not`
 must be `Bool` (`T41`), as in
 `($d.stage = "open" or $d.stage = "paused") and not $d.amount < $cut`.
 
-A comparison (`contains` and `starts_with` included) with a null operand is
-null, and `not null` is null. A filter or mutation `where` keeps only rows
-whose expression is true, so `not ($p.age > 30)` skips rows whose `age` is
-null.
+Comparisons with null (including `contains` and `starts_with`) and `not null` give null.
+A filter or mutation `where` keeps only true rows, so `not ($p.age > 30)` skips null ages.
 
-Numeric comparisons choose their types before execution. A literal may use a
-property's type when its value is exactly representable in that type; otherwise
-both operands use a common numeric type. Parameters use their declared type,
-regardless of the supplied value. An `F32` property storing `0.1` therefore
-differs from the `F64` literal `0.1`, while `0.5` compares exactly. These rules
-also apply to list membership and mutation predicates, whether a filter runs
-in a scan or in memory. Mixed signed and `U64` values compare without losing
-integer precision. A number literal may carry a leading minus (`-1`, `-0.5`); an integer
-literal takes any value from `-9223372036854775808` to `18446744073709551615` (`T3` beyond).
+Numeric comparisons use the property's type for exactly representable literals
+and a common numeric type otherwise. Parameters keep their declared types.
+An `F32` property storing `0.1` differs from the `F64` literal `0.1`, while `0.5`
+compares exactly. Signed integers and `U64` compare without losing precision.
+GQ orders `-0.0` below `0.0` and treats them as unequal. Integer zero equals
+`0.0`, so `delete P where n = -0.0` leaves an integer zero in place.
+For integer properties, `x in [a, b]` and `[a, b] contains x` compare each numeric
+literal as in `x = a or x = b`. Thus `$p.n in [9007199254740993, 0.5]` skips
+`9007199254740992`. These rules apply in scans, in memory and in mutation predicates.
+Numbers can start with a minus (`-1`, `-0.5`). Integer literals range from
+`-9223372036854775808` to `18446744073709551615` (`T3` beyond).
 
 | `x` | `y` | `x and y` | `x or y` |
 |---|---|---|---|

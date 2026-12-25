@@ -248,7 +248,7 @@ fn wait(child: &mut Child, bound: Duration) -> io::Result<Option<ExitStatus>> {
 pub(crate) mod tests {
     use super::*;
 
-    const LINK: &str = "omnigraph-studio://open?target=staging&binding=sha256:b&home=sha256:h";
+    const LINK: &str = "omnigraph-studio://graph?server=https%3A%2F%2Fgraph.example&graph=g";
 
     /// A runner that answers from a script and records every command, so a
     /// test opens nothing.

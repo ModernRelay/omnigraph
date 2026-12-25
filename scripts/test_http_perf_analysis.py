@@ -136,7 +136,7 @@ class AnalysisTests(unittest.TestCase):
             self.assertTrue(all(cell["repetitions"] == 6 for cell in result["cells"]))
             read = next(item for item in result["code_comparisons"] if item["metric"] == "query_median_ms")
             self.assertEqual(read["finding"], "provisional local regression signal")
-            self.assertIn("not an RFC 0039", analysis.markdown(result))
+            self.assertIn("not an ADR 0039", analysis.markdown(result))
             self.assertFalse(result["claim_eligible"])
 
     def test_incomplete_wrong_or_unvalidated_records_refused(self):

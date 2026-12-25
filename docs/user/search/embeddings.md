@@ -67,8 +67,10 @@ graphs:
     embedding_provider: default
 ```
 
-Inline API keys are rejected. `${ENV_VAR}` references are resolved when the
-server starts, not when the cluster configuration is planned or applied.
+Inline API keys are rejected. The server resolves `${ENV_VAR}` at startup
+and when checking affected graphs during a served plan or apply. Review
+[deployment permissions](../operations/deployment-permissions.md) before
+granting access to provider settings.
 
 ## Schema annotation
 
@@ -97,8 +99,11 @@ provider resolves to exactly that model id. Changing the recorded source or
 model is not an in-place schema migration; rebuild or re-embed the data instead.
 
 `@embed` does not populate the property during a load, even with an embedding
-provider configured. Supplied vectors are preserved, omitted nullable vectors
-remain null, and missing required vectors refuse the load. Supply vectors in
+provider configured. Supplied vectors are preserved. An `upsert` keeps an
+omitted vector on a match, even when the source text changes. Regenerate
+and supply a replacement vector when editing its source. On creation or
+whole-row replacement an omitted nullable vector becomes null and a missing
+required vector refuses the load. Supply vectors in
 input data or prepare seed files with the offline command.
 
 Successful HTTP and CLI JSON load results include `embedding_generation`:
@@ -137,6 +142,22 @@ cleaned. A source value that is not a string is refused.
 
 By default it fills missing vectors. Use `--reembed-all` to replace selected
 vectors or `--clean` to remove them. `--type` and `--select` restrict the
-records processed. A seed manifest can be supplied with `--seed` instead of
-separate input, output, and spec paths; its `embeddings` entry takes the same
-shape as the spec.
+records processed.
+
+To keep the paths and spec together, run `omnigraph embed --seed embed-config.yaml`
+with a manifest like this one.
+
+```yaml
+sources:
+  raw_seed: raw.jsonl
+artifacts:
+  embedded_seed: embedded.jsonl
+embeddings:
+  dimension: 1536
+  types:
+    Document: {target: embedding, fields: [body]}
+```
+
+The manifest requires `sources.raw_seed` and `embeddings`. Move any input path
+from `seed.data` to `sources.raw_seed`. Omit `artifacts` to write to
+`./build/seed.embedded.jsonl`. Relative paths start at the manifest's directory.

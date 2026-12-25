@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/omnigraph-formats",
     "crates/omnigraph-compiler",
     "crates/omnigraph-storage",
     "crates/omnigraph-seams",
@@ -8,8 +9,8 @@ members = [
     "crates/omnigraph-catalog",
     "crates/omnigraph-planner",
     "crates/omnigraph",
-    "crates/omnigraph-reference-engine",
     "crates/omnigraph-cli",
+    "crates/omnigraph-config",
     "crates/omnigraph-api-types",
     "crates/omnigraph-cluster",
     "crates/omnigraph-azure-admission",
@@ -71,7 +72,7 @@ lance-namespace = "=15.0.0"
 lance-namespace-impls = { version = "=15.0.0", default-features = false }
 lance-table = "=15.0.0"
 # Persistent FTS certificates identify this analyzer generation. A change needs
-# the RFC 0043 compatibility audit, not just a transitive lockfile refresh.
+# the ADR 0043 compatibility audit, not just a transitive lockfile refresh.
 lance-tokenizer = "=15.0.0"
 frostem = { version = "=1.20260821.3", default-features = false }
 stop-words = { version = "=0.10.0", default-features = false }

@@ -61,8 +61,9 @@ fails after its 200 headers ends with an incomplete body and logs
 `change_baseline`) and the same error class. None of these logs carries the
 error's message, which can hold object URIs or credentials.
 
-A graph-head `412` includes `precondition_failure` with `expected` and, when
-available, `actual`. A change-feed `410` includes `change_feed_gap`; retrying
+A graph-head `412` includes `precondition_failure` with `expected`, `actual`
+when available, and the `branch` whose head was compared: the write's branch,
+or the base a mutation named with `from` while its branch did not exist. A change-feed `410` includes `change_feed_gap`; retrying
 the same cursor cannot recover its missing history.
 
 A `400` that refuses a query includes `diagnostic`: the stable code (`Q…`
@@ -87,16 +88,17 @@ the request it answered by the first row that matches:
 
 A refusal's own action follows its code: `recover` for a recovery intent or a
 full-text index to build, `retry` for `too_many_requests`,
-`service_unavailable`, `graph_unavailable`, `request_timeout` and
-`staged_object_expired`, `fix` for
-`unauthorized`, `bad_request`, `api_contract_mismatch`, `actor_mismatch`,
-`not_found`, `method_not_allowed`, `unattached_cannot_publish`,
-`branch_start_refusal`, `snapshot_released`, `payload_too_large`, `unsupported_media_type` and
-`range_not_satisfiable`, and
+`service_unavailable`, `graph_unavailable`, `request_timeout`,
+`staged_object_expired`, `cancelled` and `deadline_exceeded`, `fix` for
+`unauthorized`, `not_admitted`, `bad_request`, `api_contract_mismatch`,
+`actor_mismatch`, `not_found`, `method_not_allowed`, `unattached_cannot_publish`,
+`branch_start_refusal`, `snapshot_released`, `payload_too_large`,
+`unsupported_media_type`, `range_not_satisfiable` and `result_too_large`, and
 `refresh` for the rest: `forbidden`, `precondition_failed`, `conflict`,
 `writer_fenced`, `branch_exists`, `branch_deleted`, `branch_not_ready`,
 `external_blob_source`, `change_feed_gap` and `internal`. A write the server
-could not settle answers `500`.
+could not settle answers `500`. `cancelled`, `deadline_exceeded` and
+`result_too_large` come only from [MCP](mcp.md) and carry no HTTP status.
 
 The CLI reports the server's disposition when that request was the command's
 only effectful one, and otherwise its own account of the whole command, so a
@@ -135,8 +137,8 @@ exit follows from the disposition:
 | 75 | `effects: none` with `retry`: the server refused before starting, as when the actor is busy. Honor `Retry-After` and bound any caller retry. |
 | 64 | The argument parser refused the command line before anything ran (`EX_USAGE`); an addressing refusal inside a command, such as two scope flags, exits 1. |
 
-Maintenance commands (`init`, `upgrade`, `optimize`, `index build`, `index rebuild`,
-`cleanup`, `schema upgrade-system-columns`), `cluster`, `policy`,
+Maintenance commands (`init`, `optimize`, `index build`, `index rebuild`,
+`cleanup`), `cluster`, `policy`,
 `target`, `credentials`, `mcp`, `studio` and the managed commands keep their own exits for now:
 their exit 1 does not by itself say that nothing changed, so read their report;
 `mcp` answers each relayed request with its own disposition.
@@ -182,8 +184,8 @@ A `409` is not one universal retry signal:
 
 - A read-set or version conflict means another writer changed an input. Inspect
   the whole-command disposition and re-read before deciding on a new operation.
-- A key conflict means strict insertion found an existing ID. Change the ID or
-  use merge/upsert semantics; repeating the strict insert is not useful.
+- A key conflict means the ID already exists. To change a keyed row, use
+  [`upsert` for partial edits or `replace` for a whole row](../mutations/index.md#insert-and-update-identity).
 - A merge conflict requires an explicit resolution on one branch before
   merging again.
 - A full-text incompatibility includes
@@ -205,7 +207,7 @@ A `409` is not one universal retry signal:
 
 ### Writer epoch
 
-A branch at storage format v17 or later carries a writer epoch, a number that starts at
+Each branch carries a writer epoch, a number that starts at
 0. A claim raises it by one and makes the claiming process the branch's
 owner; a claim by the process that already holds the epoch writes nothing.
 From then on, every publication to the branch, which is how a mutation, a
@@ -245,15 +247,15 @@ or limit error does not mean that a subset became visible. When
 `recovery_required` identifies an already published schema change, its table
 pins and accepted schema contract are durable together; only the process
 view may still need refresh. Reopen the graph read-write or restart its
-server rather than replaying the change. Legacy recovery sidecars require
-the original release, as described under [maintenance failures](#maintenance-failures).
+server before considering any retry.
 
 ## Storage-format mismatch
 
-If a graph was written by a different storage-format generation, the binary
-refuses to open it and names the required release line. Follow the qualified
-explicit routes in [Upgrading](upgrade.md) to preserve graph identity and history;
-normal open does not migrate or reset the graph.
+This build requires graph storage v20, schema IR v5 and cluster ledger v5.
+It refuses incompatible records. Keep the original root intact. Use the
+originating build to resolve outstanding operations and export each branch
+you need, then [rebuild](upgrade.md#rebuild) at a fresh root. The destination
+starts new history.
 
 Do not edit internal metadata or copy files from individual backing datasets
 between graph roots.
@@ -267,12 +269,19 @@ between graph roots.
 - A server restarted after a crash takes over its predecessor's leased S3 lock
   once the predecessor's heartbeats have been silent for a lease and a half
   (45 seconds by default). A lock with no lease (on a local or Azure root, or
-  an older binary's) requires prior-owner and accepted-I/O quiescence, exclusion of other
+  held by a direct CLI writer) requires prior-owner and accepted-I/O quiescence, exclusion of other
   admissions/unlocks, and its exact ID; follow
   [ownership transfer](../deployment.md#writer-topology).
 - Directory boot reads `cluster.yaml` to resolve storage, but served graph,
   query, and policy resources come from applied state. Submit configuration
   changes with `cluster apply --target` for live activation.
+- Retired `__cluster/recoveries/*.json` evidence blocks serving and writer
+  admission for the entire cluster. Keep the root intact. Use the original
+  build to reconcile interrupted operations before [cutover](upgrade.md#cluster-cutover).
+- `recovery_sidecar_read_error` means Omnigraph could not list
+  `__cluster/recoveries/`. Serving and writer admission stay blocked until
+  Omnigraph can check for evidence. Follow the reported storage error to
+  restore access, then check again.
 - By default one graph that cannot open is quarantined while healthy graphs
   serve. Use `--require-all-graphs` when partial startup is unacceptable.
 - `external_blob_base_overlaps_storage_root`: an `external_blobs` base lies
@@ -303,15 +312,13 @@ See [Operating a cluster](../clusters/index.md).
 
 ## Maintenance failures
 
-If `optimize`, `index build`, `index rebuild`, `cleanup` or `upgrade` cannot
+If `optimize`, `index build`, `index rebuild` or `cleanup` cannot
 write or flush its output, the CLI returns a failure without repeating the
 operation. An output failure does not undo completed work. Inspect the graph's
-state before another attempt; for an interrupted upgrade, follow the
-[upgrade recovery procedure](upgrade.md).
+state before another attempt.
 
-- Recovery required: reopen the graph read-write or restart its server. A
-  graph carrying a sidecar from a release before 0.12 must first be opened
-  read-write with that release (`omnigraph snapshot <graph>` is such an open).
+- Recovery required: reopen the graph read-write or restart its server. If the
+  graph has incompatible records, use the original build for recovery.
 - Foreign versions: `cleanup` lists Lance commits Omnigraph did not write
   under `foreign_versions`; no read or write uses them. See
   [foreign versions](cleanup-foreign-versions.md).

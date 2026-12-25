@@ -1,5 +1,5 @@
 //! The results graph's rows, from a store's records and the catalogs that
-//! declared them: graph JSONL for `omnigraph load --mode merge`, so the graph
+//! declared them: graph JSONL for `omnigraph load --mode replace`, so the graph
 //! lives wherever `omnigraph` can address and the harness owns no location.
 //! A scenario and a suite are their names, a point's spec is its levels and
 //! every other id is content-derived, so a re-export of the same store is a
@@ -14,11 +14,11 @@ use serde::Serialize;
 use crate::archive::{ARCHIVE_FORMAT_VERSION, ArchiveReceiptV1};
 use crate::catalog::{Catalog, FixtureInput, Scenario};
 use crate::gqt_case::{self, GqtFixture, ScenarioPoints};
-use crate::gqt_record::{AnyRunRecordV1, GqtRunRecordV1, GqtSutIdentityV1};
+use crate::gqt_record::{GqtRunRecordV1, GqtSutIdentityV1};
 use crate::model::sha256_bytes;
 use crate::projection::{
-    EdgeEnvelope, NodeEnvelope, PROJECTION_SCHEMA, ProjectionError, any_point_row, any_run_row,
-    canonical_json, serialize_graph_row,
+    EdgeEnvelope, NodeEnvelope, PROJECTION_SCHEMA, ProjectionError, canonical_json, point_row,
+    run_row, serialize_graph_row,
 };
 use crate::store::FixtureStore;
 
@@ -81,9 +81,8 @@ pub fn results_queries_document() -> String {
         + "\n"
 }
 
-/// What one export wrote: the rows per type, and what it left out. `records`
-/// counts every record object of the store: the runs, the legacy records and
-/// the ones no record format of this harness parses.
+/// Row counts and omissions for one export. `records` includes every record
+/// object in the store, even those this harness cannot parse.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize)]
 pub struct ExportSummary {
     pub catalogs: u64,
@@ -92,7 +91,6 @@ pub struct ExportSummary {
     pub fixtures: u64,
     pub workloads: u64,
     pub records: u64,
-    pub legacy_records_skipped: u64,
     pub unparsed_records_skipped: u64,
     pub points: u64,
     pub levels: u64,
@@ -408,22 +406,22 @@ pub async fn export(
         .await
         .map_err(|error| ProjectionError::new("export_store_unreadable", None, error.message))?;
     for uri in uris {
-        let bytes = store.read_record(&uri).await.map_err(|error| {
-            ProjectionError::new("export_record_unreadable", None, error.message)
-        })?;
         rows.summary.records += 1;
-        let Ok(record) = crate::gqt_record::parse(&bytes) else {
-            rows.summary.unparsed_records_skipped += 1;
-            continue;
-        };
-        let gqt = match &record {
-            AnyRunRecordV1::Gqt(record) => &**record,
-            AnyRunRecordV1::Concurrent(block) => &block.record,
-            AnyRunRecordV1::Legacy(_) => {
-                rows.summary.legacy_records_skipped += 1;
+        let record = match store.read_record(&uri).await {
+            Ok(record) => record,
+            Err(error) if error.code == crate::store::RECORD_INVALID => {
+                rows.summary.unparsed_records_skipped += 1;
                 continue;
             }
+            Err(error) => {
+                return Err(ProjectionError::new(
+                    "export_record_unreadable",
+                    None,
+                    error.message,
+                ));
+            }
         };
+        let gqt = record.record();
         let record_sha256 = record_name(&uri)?;
         let invocation_id = record.invocation().invocation_id.clone();
         if let Some(first) =
@@ -445,7 +443,7 @@ pub async fn export(
             pointer_relative_path: format!("records/{record_sha256}.json"),
             newly_published: false,
         };
-        let point = any_point_row(&record)?;
+        let point = point_row(gqt)?;
         let point_id = record.point_id().to_string();
         if points_written.insert(point_id.clone()) {
             rows.node("BenchmarkPoint", &point)?;
@@ -478,7 +476,7 @@ pub async fn export(
         }
         rows.keyed_edge("Defines", case, &point_id)?;
         rows.keyed_edge("Ran", &invocation_id, case)?;
-        let run = any_run_row(&record, &receipt)?;
+        let run = run_row(&record, &receipt)?;
         let run_value = serde_json::to_value(&run)
             .map_err(|error| ProjectionError::new("export_row_invalid", None, error.to_string()))?;
         rows.node("BenchmarkRun", &run)?;
@@ -774,7 +772,7 @@ mod tests {
             SessionSettings::default(),
         );
         session
-            .load_graph_batch("main", &text, LoadMode::Merge)
+            .load_graph_batch("main", &text, LoadMode::Replace)
             .await
             .unwrap();
         let series = rows_of(
@@ -803,7 +801,7 @@ mod tests {
         );
 
         session
-            .load_graph_batch("main", &text, LoadMode::Merge)
+            .load_graph_batch("main", &text, LoadMode::Replace)
             .await
             .unwrap();
         let again = rows_of(
@@ -836,16 +834,24 @@ mod tests {
         )
         .unwrap();
 
+        // A matching hash and a deserializable record are insufficient.
+        let mut unsupported = record;
+        unsupported.format_version += 1;
+        let bytes = serde_json::to_vec(&unsupported).unwrap();
+        let path = records.join(format!("{}.json", sha256_bytes(&bytes)));
+        std::fs::write(&path, bytes).unwrap();
+        let refusal = store.read_record(path.to_str().unwrap()).await.unwrap_err();
+        assert_eq!(refusal.code, "record_invalid");
+
         let summary = export(&store, &[], &mut Vec::<u8>::new()).await.unwrap();
         assert_eq!(
             (
                 summary.records,
                 summary.runs,
                 summary.unparsed_records_skipped,
-                summary.legacy_records_skipped,
                 summary.runs_without_commit,
             ),
-            (2, 1, 1, 0, 0),
+            (3, 1, 2, 0),
             "{summary:?}"
         );
 
@@ -896,7 +902,7 @@ mod tests {
             SessionSettings::default(),
         );
         session
-            .load_graph_batch("main", rows, LoadMode::Merge)
+            .load_graph_batch("main", rows, LoadMode::Replace)
             .await
             .unwrap();
         session
@@ -1039,7 +1045,11 @@ mod tests {
 
         let session = graph_of(directory.path(), &String::from_utf8(first).unwrap()).await;
         session
-            .load_graph_batch("main", &String::from_utf8(second).unwrap(), LoadMode::Merge)
+            .load_graph_batch(
+                "main",
+                &String::from_utf8(second).unwrap(),
+                LoadMode::Replace,
+            )
             .await
             .unwrap();
         let series = rows_of(&session, "series_for_scenario", ("scenario", case)).await;

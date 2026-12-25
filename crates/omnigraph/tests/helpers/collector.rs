@@ -1,5 +1,5 @@
-//! Helpers for the detached-only collector's fixtures (RFC "Detached-only
-//! tables", `blocked_on` 2). `cleanup_plan` is report-only, so the fixtures
+//! Helpers for the detached-only collector's fixtures (ADR "Detached-only
+//! tables"). `cleanup_plan` is report-only, so the fixtures
 //! assert the plan and the counts it puts on the `cleanup` rows, never a
 //! deletion of the plan's own.
 

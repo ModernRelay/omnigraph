@@ -1,0 +1,1 @@
+- Reading a node or edge table that borrows files from another location is refused. Omnigraph writes no such table ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).

@@ -175,7 +175,7 @@ fn node_overwrite_resolves_to_source_validate_chain_and_write() {
         ]
     );
     let document = explain.to_value();
-    assert_eq!(document["explain_version"], 8);
+    assert_eq!(document["explain_version"], 9);
     assert!(document["logical_plan_initial"].is_object());
     assert_eq!(document["route"], "engine");
     assert_eq!(document["operation"]["kind"], "load");
@@ -486,7 +486,7 @@ fn card_minimum_declares_the_replaced_source_scan_and_the_source_count() {
 }
 
 /// Without consulted statistics an overwrite's endpoint checks keep the
-/// probe at any input size; append and merge keep the endpoint table, so
+/// probe at any input size. The other modes keep the endpoint table, so
 /// without index coverage they scan it.
 #[test]
 fn endpoint_checks_without_consulted_statistics_probe_only_for_an_overwrite() {
@@ -498,7 +498,8 @@ fn endpoint_checks_without_consulted_statistics_probe_only_for_an_overwrite() {
         (LoadStmtMode::Overwrite, within, ValidateAccess::Probe),
         (LoadStmtMode::Overwrite, past, ValidateAccess::Probe),
         (LoadStmtMode::Append, past, ValidateAccess::Scan),
-        (LoadStmtMode::Merge, past, ValidateAccess::Scan),
+        (LoadStmtMode::Replace, past, ValidateAccess::Scan),
+        (LoadStmtMode::Upsert, past, ValidateAccess::Scan),
     ] {
         let op = operation(LoadTarget::Edge("Knows".into()), mode, source_bytes);
         let decision = route(&op, &source(), RouteOverride::Registry, &BOUNDS);
@@ -507,7 +508,7 @@ fn endpoint_checks_without_consulted_statistics_probe_only_for_an_overwrite() {
                 (Some(plan), explain)
             }
             (
-                LoadStmtMode::Append | LoadStmtMode::Merge,
+                LoadStmtMode::Append | LoadStmtMode::Replace | LoadStmtMode::Upsert,
                 Decision::Executor {
                     reason,
                     explain,
@@ -517,7 +518,7 @@ fn endpoint_checks_without_consulted_statistics_probe_only_for_an_overwrite() {
             ) => {
                 assert!(
                     physical.is_some(),
-                    "an append or merge load hands the executor its physical plan"
+                    "a load that keeps the table hands the executor its physical plan"
                 );
                 assert_eq!(
                     reason,
@@ -535,6 +536,9 @@ fn endpoint_checks_without_consulted_statistics_probe_only_for_an_overwrite() {
             (mode, other) => panic!("{} under {mode:?} decided {other:?}", op.kind()),
         };
         let value = explain.to_value();
+        assert_eq!(value["operation"]["mode"], mode.as_str());
+        assert_eq!(value["logical_plan"]["mode"], mode.as_str());
+        assert_eq!(value["physical_plan"]["mode"], mode.as_str());
         let validation = &value["physical_plan"]["inputs"][0];
         assert_eq!(
             validation["node"], "Validate",
@@ -596,6 +600,20 @@ fn load_nodes_survive_the_bound_plan_mirror() {
         back.plan.node(back.plan.root()),
         Some(PhysicalNode::FragmentWrite { .. })
     ));
+    let mut missing = serde_json::to_value(&bound).unwrap();
+    let validation = missing["body"]["plan"]["slots"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|node| node["node"] == "Validate")
+        .unwrap();
+    validation
+        .as_object_mut()
+        .unwrap()
+        .remove("removal")
+        .unwrap();
+    let error = serde_json::from_value::<BoundPlan>(missing).unwrap_err();
+    assert!(error.to_string().contains("removal"), "{error}");
     let _ = ValidateCheck::Value {
         columns: Vec::new(),
     };

@@ -996,6 +996,52 @@ impl fmt::Display for MeasureStore {
     }
 }
 
+impl MeasureStore {
+    /// A listing of `prefix`, whole or of the keys after `offset`. One request
+    /// per page of [`LIST_PAGE`] keys the store yields: the first page is asked
+    /// for before the stream yields, every further page as it crosses into it.
+    fn paged(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: Option<&OsPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let measure = Arc::clone(&self.measure);
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        futures::stream::once(async move {
+            let path = prefix
+                .as_ref()
+                .map(|p| p.as_ref())
+                .unwrap_or_default()
+                .to_string();
+            let started = Started::enter(&measure, 0).await;
+            let first_page = measure.note(&started, "list", &path, 0, None);
+            let pages = Arc::clone(&measure);
+            let keys = match &offset {
+                Some(offset) => inner.list_with_offset(prefix.as_ref(), offset),
+                None => inner.list(prefix.as_ref()),
+            };
+            keys.enumerate().then(move |(index, item)| {
+                let measure = Arc::clone(&pages);
+                let path = path.clone();
+                async move {
+                    if index == 0 && item.is_err() {
+                        measure.relabel(first_page, failed("list"));
+                    }
+                    if index > 0 && index % LIST_PAGE == 0 {
+                        let started = Started::enter(&measure, 0).await;
+                        measure.note(&started, "list", &path, 0, None);
+                    }
+                    item
+                }
+            })
+        })
+        .flatten()
+        .boxed()
+    }
+}
+
 /// A multipart upload counted the way S3 bills it: the create call, one
 /// request per part carrying its bytes, and the complete or abort call.
 #[derive(Debug)]
@@ -1140,45 +1186,21 @@ impl ObjectStore for MeasureStore {
             .boxed()
     }
 
-    /// One request per page of [`LIST_PAGE`] keys: the first page is asked
-    /// for before the stream yields, every further page as the stream
-    /// crosses into it.
     fn list(
         &self,
         prefix: Option<&OsPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let measure = Arc::clone(&self.measure);
-        let inner = Arc::clone(&self.inner);
-        let prefix = prefix.cloned();
-        futures::stream::once(async move {
-            let path = prefix
-                .as_ref()
-                .map(|p| p.as_ref())
-                .unwrap_or_default()
-                .to_string();
-            let started = Started::enter(&measure, 0).await;
-            let first_page = measure.note(&started, "list", &path, 0, None);
-            let pages = Arc::clone(&measure);
-            inner
-                .list(prefix.as_ref())
-                .enumerate()
-                .then(move |(index, item)| {
-                    let measure = Arc::clone(&pages);
-                    let path = path.clone();
-                    async move {
-                        if index == 0 && item.is_err() {
-                            measure.relabel(first_page, failed("list"));
-                        }
-                        if index > 0 && index % LIST_PAGE == 0 {
-                            let started = Started::enter(&measure, 0).await;
-                            measure.note(&started, "list", &path, 0, None);
-                        }
-                        item
-                    }
-                })
-        })
-        .flatten()
-        .boxed()
+        self.paged(prefix, None)
+    }
+
+    /// The keys after `offset` as S3 answers `start-after`, so a listing that
+    /// yields nothing costs its first page alone.
+    fn list_with_offset(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: &OsPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.paged(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(
@@ -1659,6 +1681,47 @@ mod tests {
             .filter(|r| r.verb == "list")
             .count();
         assert_eq!(lists, 4);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_listing_after_an_offset_costs_the_pages_it_returns() {
+        use futures::StreamExt as _;
+        use object_store::path::Path;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        let base: std::sync::Arc<dyn ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let keys = 2 * super::LIST_PAGE + 1;
+        for i in 0..keys {
+            base.put(&Path::from(format!("d/{i:04}")), vec![0u8; 1].into())
+                .await
+                .unwrap();
+        }
+        let measure = measuring(Model::named("unit").unwrap());
+        let store = crate::concurrent::gated(std::sync::Arc::new(super::MeasureStore {
+            inner: base,
+            measure: std::sync::Arc::clone(&measure),
+        }));
+        let lists = || {
+            let ledger = measure.ledger.lock().unwrap();
+            ledger.iter().filter(|r| r.verb == "list").count()
+        };
+        let dir = Path::from("d");
+        let key = |i: usize| Path::from(format!("d/{i:04}"));
+        let after_the_newest = store
+            .list_with_offset(Some(&dir), &key(keys - 1))
+            .count()
+            .await;
+        assert_eq!(
+            (after_the_newest, lists()),
+            (0, 1),
+            "no key follows the newest: the listing is its first page alone"
+        );
+        let after_the_first = store.list_with_offset(Some(&dir), &key(0)).count().await;
+        assert_eq!(
+            (after_the_first, lists()),
+            (2 * super::LIST_PAGE, 3),
+            "two full pages follow the first key: two requests more, and no third for an empty page"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@ node Wide {
     p3: String?
     p4: String?
     p5: String?
+    f: F64?
     tag: String?
 }
 
@@ -70,6 +71,19 @@ w.slug: String
 query update_five_properties_tested_twice() {
     update Wide set { tag: "hit" } where not ((p1 in ["a"]) and (p1 in ["b"])) or not ((p2 in ["a"]) and (p2 in ["b"])) or not ((p3 in ["a"]) and (p3 in ["b"])) or not ((p4 in ["a"]) and (p4 in ["b"])) or not ((p5 in ["a"]) and (p5 in ["b"]))
 }
+
+--- expect error: may compare at most 4 properties more than once each
+
+--- mutate
+query fifth_property_compared_with_zero($bound: F64) {
+    update Wide set { tag: "hit" } where
+        (p1 = "a" or p1 = "b") and (p2 = "a" or p2 = "b") and
+        (p3 = "a" or p3 = "b") and (p4 = "a" or p4 = "b") and
+        (f != $bound and f != 1.0)
+}
+
+--- params
+{"bound":-0.0}
 
 --- expect error: may compare at most 4 properties more than once each
 

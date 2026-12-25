@@ -15,6 +15,7 @@ cluster deployment state, and public CLI/HTTP surfaces.
 ```mermaid
 flowchart TB
     CLI[omnigraph CLI]
+    CONFIG[omnigraph-config]
     HTTP[omnigraph-server]
     MCP[omnigraph-mcp]
     CLUSTER[omnigraph-cluster]
@@ -29,6 +30,7 @@ flowchart TB
     OBJECTS[local FS / S3 / Azure Blob]
 
         CLI --> CLUSTER
+    CLI --> CONFIG
     CLI --> ENGINE
     CLI --> HTTP
     CLI --> POLICY
@@ -40,6 +42,7 @@ flowchart TB
         CLUSTER --> ENGINE
     CLUSTER --> POLICY
     CLUSTER --> COMPILER
+    CLUSTER --> CONFIG
 
     ENGINE --> COMPILER
     ENGINE --> PLANNER
@@ -97,6 +100,7 @@ alias is reused. See [invariants.md](invariants.md) and
 
 | Layer | Owns |
 |---|---|
+| `omnigraph-formats` | [Internal encoding versions and their uses](../../crates/omnigraph-formats/README.md). Owners keep the codecs and enforce the checks. The registry has no runtime dependencies. |
 | `omnigraph-compiler` | `.pg` and `.gq` parsing, catalog, type checking, lint, migration planning, and typed IR lowering. It has no Lance dependency. |
 | `omnigraph-planner` | Logical and physical plans, optimizer passes, cost estimates and explain documents; metadata enters through `PlanSource`, with no Lance dependency. |
 | `omnigraph` (`omnigraph-engine`) | The public facade (`Omnigraph`, `Snapshot`), the graph coordinator, query and mutation execution, the table store, graph topology, validation, and recovery. |
@@ -107,17 +111,17 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-policy` | Cedar compilation and the engine-facing action/scope/actor gate. |
 | `omnigraph-cluster` | Desired configuration, deployment ledger, plan/apply, exact recovery, and immutable serving snapshots. |
 | `omnigraph-api-types` | Shared HTTP contract identifiers, operation inventory and wire DTOs used by server and CLI. |
+| `omnigraph-config` | The operator file's one reader, shared by the CLI and Studio: its `version`, profiles, targets, aliases and defaults, read leniently (fields it does not know are ignored and reported, a version it does not read refuses) or strictly. It owns every rule of the file, including the graph id rule `omnigraph-cluster` and the server apply, the control plane's id rule and an OAuth client-credentials grant's form, and the longest Studio link. No engine, storage or network dependency. |
 | `omnigraph-cli` | Operator commands, target resolution, output, embedded/remote dispatch, and local credential selection. Client setup captures operator configuration for ordinary graph commands, aliases and served cluster commands; scope, endpoint, credential matching and direct-write actor selection use those captured values. Query and alias presentation uses the same captured configuration. |
 | `omnigraph-skill` | The `skills/omnigraph` agent skill, embedded byte for byte by its build script; the package root is `skills/`, so the skill tree stays its one copy. `omnigraph skill export` writes it. |
 | `omnigraph-mcp` | MCP SDK integration, boot settings, tool and resource catalog, argument decoding, result formatting and response deadlines. The server supplies execution through its adapter. |
 | `omnigraph-server` | HTTP authentication, read authorization, admission control, routing, OpenAPI, multi-graph serving and live deployment activation. |
 | `omnigraph-azure-admission` | Azure deployment wrapper that admits one mutation-capable process (a server or a job) through the root-derived Blob lease. It is not a storage backend. |
-| `omnigraph-gqt-core` | GQT format, embedded and served execution, and expectation checks shared by the GQT runner and benchmark harness. It has no build script or test-only engine dependency. |
-| `omnigraph-reference-engine` | Engine v1, frozen (`publish = false`, hash-pinned by its `tests/frozen.rs`): the reference executor a GQT step's `--- expect same as v1` compares engine v2 against. Its input is the pinned `omnigraph_compiler::ir::untyped` read IR, produced by one-way erasure only at the test reference door. It depends only on `omnigraph-compiler`, `omnigraph-core`, `omnigraph-catalog` and third-party crates; `omnigraph-gqt` is the only crate that may depend on it (`forbidden_apis.rs` guards both), and no production door reaches it. |
+| `omnigraph-gqt-core` | GQT format, embedded and served execution, and expectation checks shared by the GQT runner and benchmark harness. |
 | `omnigraph-seams` | The one seam type for test-time behavior substitution: a named slot a test fills and the engine, core, catalog and cluster consult. |
 | `omnigraph-gqt`, `omnigraph-gqt-served` | The `.gqt` logic-test corpus and its runner, one named test per case, and the same corpus run against an in-process `omnigraph-server`. |
 | `omnigraph-dst` | Deterministic simulation testing. |
-| `omnigraph-bench` | Declarative benchmark planning and execution. |
+| `omnigraph-bench` | Declarative benchmark planning and execution, and the store of frozen fixture bases the GQT runner shares. |
 | `tools/omnigraph-vocabulary-guard` | The audit tool CI's `Graph Vocabulary Guard` job runs. |
 
 The server mounts `omnigraph-mcp` at `/mcp` on its existing listener. Its adapter
@@ -195,7 +199,7 @@ not inherit either. Version 1 rejects custom destination CA combined with an
 HTTPS proxy; HTTP CONNECT proxies support custom destination CAs. Workload federation, cloud-direct
 schemas, BYOC private-route attestation and additional transports are not implied
 by the config rewrite. See the
-[operator RFC](../rfcs/2026-10-20-operator-connections-and-credential-providers.md)
+[operator ADR](../adr/2026-10-20-operator-connections-and-credential-providers.md)
 for rationale and [user reference](../user/cli/targets.md) for the supported contract.
 
 `commands/query` owns `query`, `mutate` and alias execution. Its
@@ -229,16 +233,13 @@ their existing deferred open and partial-transfer behavior.
 receive the captured target and preserve cluster
 ownership refusals before init/apply source reads and offline lint without target
 resolution. They render through supplied writers. Schema apply keeps the existing
-client's write evidence; initialization and system-column upgrade retain their
-own execution paths and do not claim the data-write outcome envelope. The upgrade
-adapter keeps its separate read-only check and execution modes.
+client's write evidence. Initialization uses its own execution path.
 
 `commands/maintenance` owns optimize (direct, and served as a recorded
-operation), index build and rebuild (full-text included), cleanup and storage upgrade
+operation), index build and rebuild (full-text included), and cleanup
 arguments and dispatch. Supplied output writers keep delivery
 failures in application completion. Cleanup retains preview and consent before
-write admission; rebuild retains its actor and branch. The storage-upgrade adapter retains its existing
-conversion and recovery owner. These commands do not use the data-write outcome
+write admission; rebuild retains its actor and branch. These commands do not use the data-write outcome
 envelope or replay an operation after delivery failure.
 
 `commands/cluster` owns direct cluster arguments and dispatch; `cluster_remote`
@@ -308,8 +309,7 @@ gates for single-writer ownership.
 - Reads are snapshot-isolated. A read-view capture takes a shared schema
   permit (so it cannot observe a contract mid-swap) and no branch or table
   gate, so it does not wait for writers on other handles. It does wait for
-  an exclusive pass on any handle of the process (schema apply, the
-  system-column upgrade, open, refresh, settle, reload, `sync_branch`,
+  an exclusive pass on any handle of the process (schema apply, open, refresh, settle, reload, `sync_branch`,
   branch create), and, because the gate is write-preferring, from the
   moment one is queued. It takes no lock on its handle's coordinator: the
   installed state is an immutable value a read loads with one atomic
@@ -343,7 +343,7 @@ instead of flattening Lance, `object_store`, or filesystem failures into
 strings. `StorageFailure::is_transient()` is true only for positive transient
 evidence; it is not permission to replay an operation. The operation that owns
 the effect boundary still decides whether a retry is safe, and unknown evidence
-stays unknown. [RFC 0038](../rfcs/0038-typed-storage-failures.md) records the
+stays unknown. [ADR 0038](../adr/0038-typed-storage-failures.md) records the
 rationale and compatibility change.
 
 ## Storage backends
@@ -365,10 +365,10 @@ version, including correlated inner reads. `PlanSource` exposes one fact per
 index name and keyed column. Coverage unions same-name segments and intersects
 current fragments; missing bitmaps remain unknown. The planner prices Expand
 as fully indexed only when every required endpoint has complete usable BTREE
-coverage across its candidates. See the [index-facts decision](../rfcs/2026-10-08-index-facts-as-planner-input.md).
+coverage across its candidates. See the [index-facts decision](../adr/2026-10-08-index-facts-as-planner-input.md).
 
-Saved Expand inputs carry coverage provenance. Fresh plans use pinned facts;
-accepted older plans with no provenance default to the legacy runtime probe.
+Saved Expand cost inputs require pinned index facts. Missing or assumed
+coverage provenance prevents replay.
 Execution still adjusts for frontier size and warm CSR state. Explain statistics
 are diagnostics and do not select the replay path. Root scans finalize their access through the same Lance read builder used by
 execution. Static scans record a Boolean index query and residual or disable

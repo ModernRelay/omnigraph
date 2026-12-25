@@ -23,6 +23,8 @@
 
 use std::collections::BTreeMap;
 
+use crate::gate;
+use omnigraph_formats::{Purpose, cluster::operations};
 use serde::{Deserialize, Serialize};
 use ulid::Ulid;
 
@@ -60,8 +62,6 @@ pub const MAX_OUTCOME_DETAIL_BYTES: usize = 512;
 /// The eviction mark is the newest evicted id's time, so an id dated far in
 /// the future would, once evicted, refuse every honest id after it.
 pub const MAX_OPERATION_ID_LEAD_MS: u64 = 60_000;
-
-const OPERATIONS_VERSION: u32 = 1;
 
 /// The scope an operation is admitted in: one active operation per scope.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -289,12 +289,6 @@ pub struct OperationTimings {
     /// How long the run held the branch's writer gates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_hold_ms: Option<u64>,
-    /// Read and dropped: how long a run waited for writers before it took
-    /// the gates, which builds of `main` between the served-optimize and
-    /// carried-writes changes recorded. Nothing writes or reads it now; it
-    /// stays so their records still decode under `deny_unknown_fields`.
-    #[serde(default, rename = "writer_yield_ms", skip_serializing)]
-    retired_writer_yield_ms: Option<u64>,
     /// The start of execution to the end of the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compute_ms: Option<u64>,
@@ -401,7 +395,6 @@ pub struct OperationRecord {
     /// The cluster ledger the record belongs to. A record naming another
     /// ledger is from an earlier ledger at this root and is never merged.
     pub ledger_id: String,
-    /// The active operation of each admission scope.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active: BTreeMap<AdmissionScope, Operation>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -576,7 +569,7 @@ impl Operation {
 impl OperationRecord {
     pub fn new(ledger_id: impl Into<String>) -> Self {
         Self {
-            version: OPERATIONS_VERSION,
+            version: operations::V1,
             admission_stamp: None,
             ledger_id: ledger_id.into(),
             active: BTreeMap::new(),
@@ -595,13 +588,11 @@ impl OperationRecord {
             .chain(&self.terminal)
     }
 
-    /// The operation this record holds for `operation_id` and `graph`.
     pub fn find(&self, graph: &str, operation_id: &str) -> Option<&Operation> {
         self.operations()
             .find(|op| op.operation_id == operation_id && op.graph == graph)
     }
 
-    /// The active operation of `scope`, if any.
     pub fn active_in(&self, scope: AdmissionScope) -> Option<&Operation> {
         self.active.get(&scope)
     }
@@ -723,7 +714,6 @@ impl OperationRecord {
         }
     }
 
-    /// The active operation, if `operation_id` holds a slot.
     pub fn active_mut(&mut self, operation_id: &str) -> Option<&mut Operation> {
         self.active
             .values_mut()
@@ -939,18 +929,17 @@ impl OperationRecord {
 
     /// The bounds and identities every read and write checks.
     pub fn validate(&self) -> Result<(), Diagnostic> {
+        admit(gate::OPERATION, self.version)?;
+        self.validate_contents()
+    }
+
+    fn validate_contents(&self) -> Result<(), Diagnostic> {
         if self
             .admission_stamp
             .as_ref()
             .is_some_and(|stamp| !stamp.is_valid())
         {
             return Err(invalid("invalid operation-record admission stamp"));
-        }
-        if self.version != OPERATIONS_VERSION {
-            return Err(invalid(format!(
-                "unsupported operation record version {}",
-                self.version
-            )));
         }
         if !canonical_ulid(&self.ledger_id) {
             return Err(invalid(
@@ -1085,7 +1074,18 @@ pub enum OperationWrite {
     InDoubt { error: String },
 }
 
-pub(crate) fn decode(text: &str) -> Result<OperationRecord, Diagnostic> {
+fn admit(purpose: Purpose, found: u32) -> Result<(), Diagnostic> {
+    operations::FORMAT.admit(purpose, found).map_err(|error| {
+        invalid(format!(
+            "{error}. Use a compatible build to inspect recorded operations."
+        ))
+    })?;
+    Ok(())
+}
+
+pub(crate) fn decode_for(text: &str, purpose: Purpose) -> Result<OperationRecord, Diagnostic> {
+    let header: gate::OperationHeader = gate::header(text).map_err(invalid)?;
+    admit(purpose, header.version)?;
     let record: OperationRecord = serde_json::from_str(text).map_err(|error| {
         Diagnostic::error(
             "operation_record_invalid",
@@ -1093,12 +1093,25 @@ pub(crate) fn decode(text: &str) -> Result<OperationRecord, Diagnostic> {
             format!("could not parse the operation record: {error}"),
         )
     })?;
-    record.validate()?;
+    record.validate_contents()?;
     Ok(record)
 }
 
+#[cfg(test)]
+fn decode(text: &str) -> Result<OperationRecord, Diagnostic> {
+    decode_for(text, gate::OPERATION)
+}
+
+#[cfg(test)]
 pub(crate) fn encode(record: &OperationRecord) -> Result<String, Diagnostic> {
-    record.validate()?;
+    encode_for(record, gate::OPERATION)
+}
+
+pub(crate) fn encode_for(record: &OperationRecord, purpose: Purpose) -> Result<String, Diagnostic> {
+    operations::FORMAT
+        .select(purpose, record.version)
+        .map_err(|error| invalid(error.to_string()))?;
+    record.validate_contents()?;
     serde_json::to_string(record).map_err(|error| {
         Diagnostic::error(
             "operation_record_invalid",
@@ -1609,11 +1622,8 @@ mod tests {
         assert_eq!(decode(&encode(&valid).unwrap()).unwrap(), valid);
     }
 
-    /// A record that a build between the served-optimize and carried-writes
-    /// changes wrote still decodes: its retired `timings.writer_yield_ms` is
-    /// read and dropped, and writing the record again omits it.
     #[test]
-    fn a_record_with_the_retired_writer_yield_timing_still_decodes() {
+    fn a_record_with_the_retired_writer_yield_timing_is_refused() {
         let mut record = OperationRecord::new(LEDGER);
         record.admit_now(operation(1, "g")).unwrap();
         let mut value = serde_json::to_value(&record).unwrap();
@@ -1628,11 +1638,7 @@ mod tests {
         let timings = timings.as_object_mut().unwrap();
         timings.insert("gate_hold_ms".to_string(), 40.into());
         timings.insert("writer_yield_ms".to_string(), 7.into());
-        let decoded = decode(&value.to_string()).unwrap();
-        let operation = decoded.operations().next().unwrap();
-        assert_eq!(operation.timings.gate_hold_ms, Some(40));
-        let rewritten = encode(&decoded).unwrap();
-        assert!(!rewritten.contains("writer_yield_ms"), "{rewritten}");
+        assert!(decode(&value.to_string()).is_err());
     }
 
     /// Every ending keeps the cancellation request the record holds, one row
