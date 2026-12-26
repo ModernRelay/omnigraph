@@ -2508,10 +2508,11 @@ async fn plan_lineage_merge(
     target_snapshot: &Snapshot,
     table_key: &str,
 ) -> Result<Option<LineageMergePlan>> {
-    if schema_has_blob(&schema_for_table_key(catalog, table_key)?)? {
-        tracing::debug!(table_key, "lineage merge gate: blob schema; using the walk");
-        return Ok(None);
-    }
+    // A Blob column needs no gate of its own. Its cells are descriptors stored
+    // in the fragment's data files, naming immutable payload objects, so a
+    // byte-identical fragment holds unchanged Blob cells exactly as it holds
+    // unchanged scalars. Compaction that moves descriptors rewrites the data
+    // file, so its rows become candidates and the cursor compares them.
     let base_entry = base_snapshot.dataset(table_key);
     let source_entry = source_snapshot.dataset(table_key);
     let target_entry = target_snapshot.dataset(table_key);
@@ -2986,8 +2987,8 @@ fn stage_streaming_table_merge<'a>(
     })
 }
 
-/// The same first pass for a three-way merge. It repeats the row decision and stages
-/// nothing.
+/// The same first pass for a three-way merge, over the whole table. It repeats the
+/// row decision and stages nothing. Used when no lineage plan covers the table.
 async fn collect_three_way_blob_selection(
     table_key: &str,
     base_snapshot: &Snapshot,
@@ -3004,7 +3005,268 @@ async fn collect_three_way_blob_selection(
         OrderedTableCursor::from_snapshot(source_snapshot, table_key, "source", id_col).await?;
     let mut target =
         OrderedTableCursor::from_snapshot(target_snapshot, table_key, "target", id_col).await?;
+    select_three_way_blob_rows(
+        &mut base,
+        &mut source,
+        &mut target,
+        table_key,
+        conflicts,
+        prior_conflict_count,
+        blob_selection,
+    )
+    .await
+}
 
+/// First pass for a Blob-bearing three-way merge over the lineage plan's
+/// candidate rows only, read through the same chunked, fragment-scoped cursors
+/// `stage_lineage_table_merge` uses. A row outside the candidates is identical
+/// on all three pins, so the whole-table pass selects nothing for it.
+async fn collect_lineage_blob_selection(
+    table_key: &str,
+    plan: &LineageMergePlan,
+    conflicts: &mut Vec<MergeConflict>,
+    blob_selection: &mut crate::table_store::PersistedBlobSelection,
+    id_col: &'static str,
+) -> Result<()> {
+    let prior_conflict_count = conflicts.len();
+    let [base_fragments, source_fragments, target_fragments] = plan.three_way_fragments();
+    for chunk in &plan.candidate_chunks.chunks {
+        let filter = chunk.filter(id_col)?;
+        let mut base = OrderedTableCursor::from_dataset_scoped(
+            plan.base.clone(),
+            &filter,
+            base_fragments.clone(),
+            table_key,
+            "base",
+            id_col,
+        )
+        .await?;
+        let mut source = OrderedTableCursor::from_dataset_scoped(
+            plan.source.clone(),
+            &filter,
+            source_fragments.clone(),
+            table_key,
+            "source",
+            id_col,
+        )
+        .await?;
+        let mut target = OrderedTableCursor::from_dataset_scoped(
+            plan.target.clone(),
+            &filter,
+            target_fragments.clone(),
+            table_key,
+            "target",
+            id_col,
+        )
+        .await?;
+        select_three_way_blob_rows(
+            &mut base,
+            &mut source,
+            &mut target,
+            table_key,
+            conflicts,
+            prior_conflict_count,
+            blob_selection,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// The Blob descriptor selection for a table both sides changed, by
+/// `merge_lineage`. `on` plans the table once and selects over its candidates
+/// only, returning the plan so staging reads the same candidates; a returned
+/// `Some(None)` records that the gate refused the table, so staging walks
+/// without planning it again. `off` selects over the whole table. `verify`
+/// selects both ways, fails the merge on any difference, and keeps the
+/// whole-table selection; staging then runs and compares both classifiers as
+/// for any other table.
+#[allow(clippy::too_many_arguments)]
+async fn collect_three_way_blob_table(
+    catalog: &Catalog,
+    base_snapshot: &Snapshot,
+    source_snapshot: &Snapshot,
+    target_snapshot: &Snapshot,
+    table_key: &str,
+    conflicts: &mut Vec<MergeConflict>,
+    blob_selection: &mut crate::table_store::PersistedBlobSelection,
+    lineage: MergeLineage,
+) -> Result<Option<Option<LineageMergePlan>>> {
+    let id_col = catalog.system_columns.id;
+    match lineage {
+        MergeLineage::Off => {
+            collect_three_way_blob_selection(
+                table_key,
+                base_snapshot,
+                source_snapshot,
+                target_snapshot,
+                conflicts,
+                blob_selection,
+                id_col,
+            )
+            .await?;
+            Ok(None)
+        }
+        MergeLineage::On => {
+            let plan = plan_lineage_merge(
+                catalog,
+                base_snapshot,
+                source_snapshot,
+                target_snapshot,
+                table_key,
+            )
+            .await?;
+            match &plan {
+                Some(plan) => {
+                    collect_lineage_blob_selection(
+                        table_key,
+                        plan,
+                        conflicts,
+                        blob_selection,
+                        id_col,
+                    )
+                    .await?
+                }
+                None => {
+                    collect_three_way_blob_selection(
+                        table_key,
+                        base_snapshot,
+                        source_snapshot,
+                        target_snapshot,
+                        conflicts,
+                        blob_selection,
+                        id_col,
+                    )
+                    .await?
+                }
+            }
+            Ok(Some(plan))
+        }
+        MergeLineage::Verify => {
+            let prior_conflict_count = conflicts.len();
+            let mut walk_selection = crate::table_store::PersistedBlobSelection::default();
+            collect_three_way_blob_selection(
+                table_key,
+                base_snapshot,
+                source_snapshot,
+                target_snapshot,
+                conflicts,
+                &mut walk_selection,
+                id_col,
+            )
+            .await?;
+            if let Some(plan) = plan_lineage_merge(
+                catalog,
+                base_snapshot,
+                source_snapshot,
+                target_snapshot,
+                table_key,
+            )
+            .await?
+            {
+                let mut lineage_conflicts = Vec::new();
+                let mut lineage_selection = crate::table_store::PersistedBlobSelection::default();
+                collect_lineage_blob_selection(
+                    table_key,
+                    &plan,
+                    &mut lineage_conflicts,
+                    &mut lineage_selection,
+                    id_col,
+                )
+                .await?;
+                verify_blob_selection_agreement(
+                    table_key,
+                    &conflicts[prior_conflict_count..],
+                    &lineage_conflicts,
+                    &walk_selection,
+                    &lineage_selection,
+                )?;
+            }
+            blob_selection.absorb(walk_selection)?;
+            Ok(None)
+        }
+    }
+}
+
+/// Verify-mode comparison of the two Blob descriptor selections: the same
+/// conflicts, in the same id order, and the same selected cells.
+fn verify_blob_selection_agreement(
+    table_key: &str,
+    walk_conflicts: &[MergeConflict],
+    lineage_conflicts: &[MergeConflict],
+    walk_selection: &crate::table_store::PersistedBlobSelection,
+    lineage_selection: &crate::table_store::PersistedBlobSelection,
+) -> Result<()> {
+    let conflict_keys = |conflicts: &[MergeConflict]| {
+        conflicts
+            .iter()
+            .map(|conflict| (conflict.entity_id.clone(), conflict.kind))
+            .collect::<Vec<_>>()
+    };
+    let walk_keys = conflict_keys(walk_conflicts);
+    let lineage_keys = conflict_keys(lineage_conflicts);
+    if walk_keys != lineage_keys {
+        return Err(OmniError::manifest_internal(format!(
+            "lineage-merge verify divergence for '{table_key}': Blob selection conflicts differ \
+             ({walk_keys:?} walk vs {lineage_keys:?} lineage); set merge_lineage = off to run \
+             the walk only"
+        )));
+    }
+    if walk_selection != lineage_selection {
+        return Err(OmniError::manifest_internal(format!(
+            "lineage-merge verify divergence for '{table_key}': Blob descriptor selections \
+             differ ({walk_selection:?} walk vs {lineage_selection:?} lineage); set \
+             merge_lineage = off to run the walk only"
+        )));
+    }
+    Ok(())
+}
+
+/// Stage a table from a lineage plan its Blob selection already made, so the
+/// candidates are discovered once. Boxed in its own frame for the reason
+/// `stage_streaming_table_merge` gives.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage_planned_lineage_table_merge<'a>(
+    target_db: &'a Omnigraph,
+    table_key: &'a str,
+    catalog: &'a Catalog,
+    plan: LineageMergePlan,
+    conflicts: &'a mut Vec<MergeConflict>,
+    external_preflight: &'a crate::table_store::ExternalBlobPreflight,
+    write_budget: WriteBudget,
+) -> std::pin::Pin<
+    Box<impl std::future::Future<Output = Result<Option<StagedMergeResult>>> + Send + 'a>,
+> {
+    Box::pin(async move {
+        let result = stage_lineage_table_merge(
+            target_db,
+            table_key,
+            catalog,
+            &plan,
+            conflicts,
+            external_preflight,
+            None,
+            write_budget,
+        )
+        .await?;
+        crate::instrumentation::record_completed_merge_classification(true);
+        Ok(result)
+    })
+}
+
+/// The row decision both first passes share. It repeats the immutable row
+/// decision without spilling data, collecting descriptors only for rows that
+/// differ from the target and will be copied into the merge delta.
+async fn select_three_way_blob_rows(
+    base: &mut OrderedTableCursor,
+    source: &mut OrderedTableCursor,
+    target: &mut OrderedTableCursor,
+    table_key: &str,
+    conflicts: &mut Vec<MergeConflict>,
+    prior_conflict_count: usize,
+    blob_selection: &mut crate::table_store::PersistedBlobSelection,
+) -> Result<()> {
     loop {
         let base_row = base.peek_cloned().await?;
         let source_row = source.peek_cloned().await?;
@@ -5480,6 +5742,10 @@ impl Omnigraph {
         let mut blob_selection = crate::table_store::PersistedBlobSelection::default();
         let mut blob_adopt_proof_attempted = HashSet::new();
         let mut blob_pure_insert_histories: HashMap<String, ProvenPureInsertAdopt> = HashMap::new();
+        // `on` only: each three-way Blob table's lineage plan, made once for
+        // its descriptor selection and reused by its staging (`None`: the gate
+        // refused the table).
+        let mut blob_lineage_plans: HashMap<String, Option<LineageMergePlan>> = HashMap::new();
         let materializer = self.blob_materializer();
 
         for table_key in &ordered_table_keys {
@@ -5598,17 +5864,19 @@ impl Omnigraph {
                     )
                     .await?;
                 }
-            } else {
-                collect_three_way_blob_selection(
-                    table_key,
-                    base_snapshot,
-                    source_snapshot,
-                    target_snapshot,
-                    &mut conflicts,
-                    &mut blob_selection,
-                    catalog.system_columns.id,
-                )
-                .await?;
+            } else if let Some(plan) = collect_three_way_blob_table(
+                catalog,
+                base_snapshot,
+                source_snapshot,
+                target_snapshot,
+                table_key,
+                &mut conflicts,
+                &mut blob_selection,
+                lineage,
+            )
+            .await?
+            {
+                blob_lineage_plans.insert(table_key.clone(), plan);
             }
         }
         if !conflicts.is_empty() {
@@ -5735,19 +6003,52 @@ impl Omnigraph {
             let table_walk_timing = crate::instrumentation::start_merge_timing(
                 crate::instrumentation::MergeTimingPhase::TableWalk,
             );
-            let staged = stage_streaming_table_merge(
-                self,
-                table_key,
-                catalog,
-                base_snapshot,
-                source_snapshot,
-                target_snapshot,
-                &mut conflicts,
-                &external_preflight,
-                lineage,
-                write_budget,
-            )
-            .await?;
+            let staged = match blob_lineage_plans.remove(table_key) {
+                Some(Some(plan)) => {
+                    stage_planned_lineage_table_merge(
+                        self,
+                        table_key,
+                        catalog,
+                        plan,
+                        &mut conflicts,
+                        &external_preflight,
+                        write_budget,
+                    )
+                    .await?
+                }
+                // The descriptor selection already ran the gate for this table
+                // and it refused: walk, as `on` does after a refusal.
+                Some(None) => {
+                    stage_streaming_table_merge(
+                        self,
+                        table_key,
+                        catalog,
+                        base_snapshot,
+                        source_snapshot,
+                        target_snapshot,
+                        &mut conflicts,
+                        &external_preflight,
+                        MergeLineage::Off,
+                        write_budget,
+                    )
+                    .await?
+                }
+                None => {
+                    stage_streaming_table_merge(
+                        self,
+                        table_key,
+                        catalog,
+                        base_snapshot,
+                        source_snapshot,
+                        target_snapshot,
+                        &mut conflicts,
+                        &external_preflight,
+                        lineage,
+                        write_budget,
+                    )
+                    .await?
+                }
+            };
             table_walk_timing.finish();
             if let Some(staged) = staged {
                 candidates.insert(
