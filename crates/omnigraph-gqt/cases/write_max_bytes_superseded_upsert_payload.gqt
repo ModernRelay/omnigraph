@@ -1,7 +1,9 @@
 # issue: none
-# notes: A later write of a key in the same mutation replaces its pending version (issue #925), so a superseded version is not retained and its Blob is not counted.
+# notes: A later write of a key in the same write replaces its pending version, so a superseded version is not retained and its Blob is not counted.
 # notes: Two upserts of key "same" each carry 15,999 bytes: one version stays, 15,999 bytes fit write_max_bytes = 30000, and the row has the second note; carrying its Blob is refused at 15998 and admitted at 15999.
 # notes: Two distinct keys each carrying 15,999 bytes keep both versions: 31,998 bytes exceed 30000 and are refused as `decoded blob input bytes per operation`, and neither row is written.
+# notes: The false guard keeps a second statement on Doc in the write.
+# notes: That forces a whole-row rewrite carrying the Blob without adding a row.
 
 --- runner
 timeout_ms: 10000
@@ -49,8 +51,10 @@ d.note: String
 --- mutate
 set write_max_bytes = 15998;
 query carry_one_byte_short() {
-    update Doc set { note: "carried" } where slug = "same"
-    update Doc set { note: "none" } where slug = "nobody"
+    match { $d: Doc, $d.slug = "same" }
+    update $d set { note: "carried" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
 --- expect error: materialized blob payload bytes
@@ -58,8 +62,10 @@ query carry_one_byte_short() {
 --- mutate
 set write_max_bytes = 15999;
 query carry_exact() {
-    update Doc set { note: "carried" } where slug = "same"
-    update Doc set { note: "none" } where slug = "nobody"
+    match { $d: Doc, $d.slug = "same" }
+    update $d set { note: "carried" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
 --- expect affected: nodes=1 edges=0

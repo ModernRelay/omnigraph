@@ -1,4 +1,5 @@
 # issue: none
+# layout: skipped b: with every declared index built before the first step, the optimize has nothing to compact or catch up, publishes no commit and leaves main's head where the branch started, so the merge fast-forwards
 # notes: `--- optimize` publishes a maintenance commit on main, so main's head moves: a branch created before the step and written after it merges back as `merged`, and the merged rows read; a branch created after the step, with no optimize between, still fast-forwards.
 
 --- runner
@@ -34,7 +35,7 @@ query add_bx() {
 
 --- mutate branch: b
 query link_bx() {
-    insert Knows { from: "start", to: "bx" }
+    insert Knows { @src: "start", @dst: "bx" }
 }
 --- expect affected: nodes=0 edges=1
 
@@ -44,10 +45,7 @@ branch merge b into main
 
 --- query
 query edges() {
-    match {
-        $a: Person
-        $a knows $b
-    }
+    match { $a: Person, $a knows $b }
     return { $a.name, $b.name }
 }
 --- expect unordered

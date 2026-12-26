@@ -88,7 +88,8 @@ p.age: I32
 
 --- mutate branch: typed from: main
 query string_as_a_mutation_where() {
-    delete Person where name
+    match { $p: Person, $p.name }
+    delete $p
 }
 
 --- expect error: T41

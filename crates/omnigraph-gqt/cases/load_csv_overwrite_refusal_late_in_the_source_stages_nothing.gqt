@@ -136,7 +136,7 @@ load csv "bad.csv" into node:Item mode overwrite header
 --- query
 query committed_rows_stay() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered
@@ -187,7 +187,7 @@ load csv "repeat_inside.csv" into node:Item mode overwrite header
 --- query
 query committed_rows_stay_after_the_in_fragment_repeat() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered
@@ -276,7 +276,7 @@ load csv "repeat_straddling.csv" into node:Item mode overwrite header
 --- query
 query committed_rows_stay_after_the_straddling_repeat() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered
@@ -404,7 +404,7 @@ load executed: partitions 2 rows 100
 --- query
 query loaded_rows() {
     match { $i: Item }
-    return { count($i) as c, sum($i.n) as s }
+    return { count($i) as $c, sum($i.n) as $s }
 }
 
 --- expect unordered

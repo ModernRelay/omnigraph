@@ -1,0 +1,90 @@
+# issue: none
+# notes: A binding's property braces compare a DateTime property with `now()` as the written-out
+# notes: test does, one clock reading for the request: the same rows and the same plan.
+# notes: `property_braces_are_the_binding_and_its_tests.gqt` holds the other kinds of value.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    name: String @key
+    birthdate: Date?
+    isStudent: Bool?
+    registered: DateTime?
+    tags: [I32]?
+    emb: Vector(2)?
+    doc: Blob?
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","birthdate":"1900-01-01","isStudent":true,"registered":"2020-05-01T10:00:00.000Z"}}
+{"type":"Person","data":{"name":"bob","birthdate":"1940-06-22","isStudent":false,"registered":"2019-12-31T23:59:59.999Z"}}
+{"type":"Person","data":{"name":"carol"}}
+
+--- query
+query now_braces() {
+    match { $p: Person { name: "alice", registered: now() } }
+    return { $p.name }
+}
+
+--- expect unordered
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.name, p.registered]
+
+--- query
+query now_written_out() {
+    match { $p: Person, $p.name = "alice", $p.registered = now() }
+    return { $p.name }
+}
+
+--- expect unordered
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.name, p.registered]
+
+--- query
+query a_datetime_parameter_braces($at: DateTime) {
+    match { $p: Person { registered: $at } }
+    return { $p.name }
+}
+
+--- params
+{"at":"2020-05-01T10:00:00.000Z"}
+
+--- expect unordered
+{"p.name":"alice"}
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.registered]
+
+--- query
+query a_datetime_parameter_written_out($at: DateTime) {
+    match { $p: Person, $p.registered = $at }
+    return { $p.name }
+}
+
+--- params
+{"at":"2020-05-01T10:00:00.000Z"}
+
+--- expect unordered
+{"p.name":"alice"}
+
+--- expect shape
+p.name: String
+
+--- expect plan
+scan Person as $p: filter reads [p.registered]

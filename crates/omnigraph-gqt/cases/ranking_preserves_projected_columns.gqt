@@ -1,0 +1,91 @@
+# issue: none
+# notes: A ranking keeps every column of each input row. Two rows for the same
+# notes: target have different computed values, even across a nearest cut.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    body: String @index
+    embedding: Vector(2) @index
+}
+node Tag {
+    name: String @key
+    n: I32
+}
+edge Tagged: Doc -> Tag
+
+--- seed
+{"type":"Doc","data":{"slug":"a","body":"graph","embedding":[1.0,0.0]}}
+{"type":"Tag","data":{"name":"x","n":10}}
+{"type":"Tag","data":{"name":"y","n":20}}
+{"edge":"Tagged","from":"a","to":"x"}
+{"edge":"Tagged","from":"a","to":"y"}
+
+--- query
+query lexical() {
+    match {
+        let $pop = { match { $d: Doc, $t: Tag, $d tagged $t } return { $d, $t.n as $n } },
+        from bm25($pop, $d.body, "graph") as $s,
+        $n > 10
+    }
+    return { $d.slug, $n }
+}
+
+--- expect unordered
+{"d.slug":"a","n":20}
+--- expect shape
+d.slug: String
+n: I32
+
+--- query
+query windowed() {
+    match {
+        let $pop = { match { $d: Doc, $t: Tag, $d tagged $t } return { $d, $t.n as $n } },
+        from nearest($pop, $d.embedding, [1.0, 0.0], k: 1) as $s
+    }
+    return { $d.slug, $n }
+    order { $n }
+}
+
+--- expect ordered
+{"d.slug":"a","n":10}
+{"d.slug":"a","n":20}
+--- expect shape
+d.slug: String
+n: I32
+
+--- query
+query grouped() {
+    match {
+        let $pop = { match { $d: Doc, $t: Tag, $d tagged $t } return { $d, count($t) as $n } },
+        from bm25($pop, $d.body, "graph") as $s
+    }
+    return { $d.slug, $n }
+}
+
+--- expect unordered
+{"d.slug":"a","n":2}
+--- expect shape
+d.slug: String
+n: I64
+
+--- query
+query renamed_target() {
+    match {
+        let $pop = { match { $d: Doc, optional { $t: Tag, $d tagged $t } } return { $d as $doc } },
+        from nearest($pop, $doc.embedding, [1.0, 0.0], k: 1) as $s
+    }
+    return { $doc.slug }
+    order { $s }
+    limit 1
+}
+--- expect ordered
+{"doc.slug":"a"}
+--- expect shape
+doc.slug: String

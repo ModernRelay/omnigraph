@@ -194,7 +194,7 @@ omnigraph-azure-admission --help
 graph or contacting a server. A plain source build reports
 
 ```text
-omnigraph 0.18.2
+omnigraph 0.19.0
 internal-schema 20 (serves v20 to v20)
 http-contract 1
 ```
@@ -206,7 +206,7 @@ CLI and a server can be compared before either connects to the other.
 
 ```json
 {
-  "version": "0.18.2",
+  "version": "0.19.0",
   "channel": null,
   "commit": null,
   "http_contract": "1",
@@ -219,7 +219,7 @@ CLI and a server can be compared before either connects to the other.
 ```
 
 An edge build reports a SemVer pre-release of the package version, such as
-`0.18.2-edge+a544031`. Edge builds are published only while the package version
+`0.19.0-edge+a544031`. Edge builds are published only while the package version
 is above the latest stable release, so an edge version sorts after every
 published stable release and before the release it precedes. `channel` is `stable`
 or `edge` for a GitHub release archive and null for any other build. `commit`
@@ -231,6 +231,14 @@ A server older than 0.17.0 has no `--version` flag. A running server of any
 release reports its package version as `version`, its commit as
 `source_version` and the storage format it writes as `internal_schema_version`
 on `GET /healthz`.
+
+From Omnigraph 0.19.0 a binary also prints its GQ language version, `major.minor`,
+after the `http-contract` line: `gq-language 3.0`, and `"gq_language": "3.0"`
+in `--json` and on `GET /healthz`. The minor number rises when the language
+only accepts more, the major when it accepts less or changes a shape it
+produces. A binary that reports no GQ language version is a release before
+0.19.0, so the two tell apart even where their versions and contract numbers agree
+([Upgrading queries](queries/upgrading-queries.md)).
 
 `internal_schema.writes` is the graph storage stamp this binary creates.
 `serves` gives the inclusive range it can open. This build requires v20

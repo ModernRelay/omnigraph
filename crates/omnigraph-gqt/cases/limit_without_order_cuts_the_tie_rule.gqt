@@ -1,0 +1,255 @@
+# issue: none
+# notes: A `limit` with no `order` cuts the tie rule's order, not the scan's: the identity of every
+# notes: reference column in column order (the order the pattern binds them, `$z` before `$a` here,
+# notes: whatever their names), then every other column's value in column order. Group rows follow
+# notes: the same rule over their keys, references first. The seed is out of key order, so the scan's
+# notes: first rows are not the answer.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    name: String @key
+    city: String
+}
+
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"name":"zed","city":"b"}}
+{"type":"Person","data":{"name":"amy","city":"a"}}
+{"type":"Person","data":{"name":"kim","city":"b"}}
+{"type":"Person","data":{"name":"bob","city":"a"}}
+{"edge":"Knows","from":"zed","to":"amy"}
+{"edge":"Knows","from":"amy","to":"kim"}
+{"edge":"Knows","from":"zed","to":"bob"}
+
+--- query
+query first_two() {
+    match { $p: Person }
+    return { $p.name }
+    limit 2
+}
+
+--- expect unordered
+{"p.name":"amy"}
+{"p.name":"bob"}
+
+--- expect shape
+p.name: String
+
+--- expect plan
+sort tiebreak [$p]
+
+--- query
+query pairs_in_column_order() {
+    match { $z: Person, $z knows $a }
+    return { $z.name, $a.name }
+    limit 2
+}
+
+--- expect unordered
+{"z.name":"amy","a.name":"kim"}
+{"z.name":"zed","a.name":"amy"}
+
+--- expect shape
+z.name: String
+a.name: String
+
+--- expect plan
+sort tiebreak [$z, $a]
+
+--- query
+query first_city() {
+    match { $p: Person }
+    return distinct { $p.city }
+    limit 1
+}
+
+--- expect unordered
+{"p.city":"a"}
+
+--- expect shape
+p.city: String
+
+--- query
+query references_before_values() {
+    match { $p: Person, $p knows $f }
+    return distinct { $f.city, $p }
+    limit 1
+}
+
+--- expect unordered
+{"f.city":"b","p":{"@id":"amy","name":"amy","city":"a"}}
+
+--- expect shape
+f.city: String
+p: Person
+
+--- query
+query values_after_references() {
+    match {
+      $p: Person,
+      from { match { $q: Person } return distinct { $q.city as $c } },
+    }
+    return { $p.name, $c }
+    limit 3
+}
+
+--- expect unordered
+{"p.name":"amy","c":"a"}
+{"p.name":"amy","c":"b"}
+{"p.name":"bob","c":"a"}
+
+--- expect shape
+p.name: String
+c: String
+
+--- query
+query bare_value() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } } } return { $value } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String
+
+--- query
+query inherited() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } order { $d.name } } } return { $value } limit 1 }
+
+--- expect unordered
+{"value":"z"}
+
+--- expect shape
+value: String
+
+--- query
+query two_aliases() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { $d as $a, $d as $b } } } return { $a.city, $b.city } }
+
+--- expect unordered
+{"a.city":"a","b.city":"a"}
+{"a.city":"b","b.city":"b"}
+
+--- expect shape
+a.city: String
+b.city: String
+
+--- query
+query one_alias() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { $d, $d as $b } } } return { $d.city, $b.city } }
+
+--- expect unordered
+{"d.city":"a","b.city":"a"}
+{"d.city":"b","b.city":"b"}
+
+--- expect shape
+d.city: String
+b.city: String
+
+--- query
+query fresh_tie() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } } } return { $value } order { length($value) } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String
+
+--- query
+query fresh_tie_over_ordered() { match { from { match { $d: Person, $d.name in ["amy", "zed"] } return { if($d.city = "a", "z", "a") as $value } order { $d.name } } } return { $value } order { length($value) } limit 1 }
+
+--- expect unordered
+{"value":"a"}
+
+--- expect shape
+value: String
+
+--- query
+query joined() {
+    match {
+        $x: Person, $x.name = "amy",
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $d.name }
+    limit 2
+}
+
+--- expect unordered
+{"d.name":"amy"}
+{"d.name":"bob"}
+
+--- expect shape
+d.name: String
+
+--- query
+query filtered() {
+    match {
+        from { match { $d: Person } return { $d } order { $d.name desc } },
+        $d.city = "b"
+    }
+    return { $d.name }
+    limit 1
+}
+
+--- expect unordered
+{"d.name":"zed"}
+
+--- expect shape
+d.name: String
+
+--- query
+query product() {
+    match {
+        $x: Person,
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $x.name, $d.name }
+    limit 2
+}
+
+--- expect unordered
+{"x.name":"amy","d.name":"amy"}
+{"x.name":"amy","d.name":"bob"}
+
+--- expect shape
+x.name: String
+d.name: String
+
+--- query
+query prior_projection() {
+    match {
+        let $x = "a",
+        from { match { $d: Person } return { $d } order { $d.name desc } }
+    }
+    return { $d.name, $x }
+    limit 2
+}
+
+--- expect unordered
+{"x":"a","d.name":"amy"}
+{"x":"a","d.name":"bob"}
+
+--- expect shape
+d.name: String
+x: String
+
+--- query
+query nested_prefix() {
+    match {
+        from {
+            match { from { match { $d: Person } return { $d } order { $d.name desc } } }
+            return { $d }
+            limit 1
+        }
+    }
+    return { $d.name }
+}
+
+--- expect unordered
+{"d.name":"zed"}
+
+--- expect shape
+d.name: String

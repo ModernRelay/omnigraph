@@ -30,7 +30,6 @@ impl RedactedCause {
             OmniError::HistoricalVersionReclaimed { .. } => "HistoricalVersionReclaimed",
             OmniError::SnapshotReleased { .. } => "SnapshotReleased",
             OmniError::FullTextIndexRebuildRequired { .. } => "FullTextIndexRebuildRequired",
-            OmniError::FullTextIndexRequired { .. } => "FullTextIndexRequired",
             OmniError::RetryableCommitConflict(_) => "RetryableCommitConflict",
             OmniError::DataFusion(_) => "DataFusion",
             OmniError::Io(_) => "Io",

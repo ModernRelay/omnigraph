@@ -1,0 +1,7 @@
+writer = "pr-1316"
+input = "index() and native() with synthetic sha256:english and sha256:native fingerprints"
+expected = "English profile and native fingerprints match the exact UUID and artifact"
+varying = "none"
+
+[files]
+"certificate.json" = "b04fc4efda1cf4f6e4640f415802bd2d4b03fc1e1e1932ff095e3a850a72fe7f"

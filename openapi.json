@@ -7,7 +7,7 @@
       "name": "MIT",
       "identifier": "MIT"
     },
-    "version": "0.18.2"
+    "version": "0.19.0"
   },
   "paths": {
     "/.well-known/oauth-protected-resource": {
@@ -6199,7 +6199,7 @@
           {
             "name": "set",
             "in": "query",
-            "description": "Repeatable session setting, `name=value` in GQ spelling\n(`set=merge_lineage=off`); only `request`-scope settings are accepted.\nValues are validated as session settings; `engine` does not change\nchange-feed execution.",
+            "description": "Repeatable session setting, `name=value` in GQ spelling\n(`set=merge_lineage=off`); only `request`-scope settings are accepted.\nValues are validated as session settings.",
             "required": false,
             "schema": {
               "type": "array",
@@ -7880,7 +7880,7 @@
           {
             "name": "set",
             "in": "query",
-            "description": "Repeatable session setting, `name=value` in GQ spelling\n(`set=merge_lineage=off`); only `request`-scope settings are accepted.\nValues are validated as session settings; `engine` does not change\nchange-feed execution.",
+            "description": "Repeatable session setting, `name=value` in GQ spelling\n(`set=merge_lineage=off`); only `request`-scope settings are accepted.\nValues are validated as session settings.",
             "required": false,
             "schema": {
               "type": "array",
@@ -9267,7 +9267,7 @@
           "indexes"
         ],
         "summary": "Report the state of every declared index of a branch.",
-        "description": "Each index is `current`, `missing`, `lagging`, `incompatible` or\n`unbuildable`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
+        "description": "Each index is `current`, `missing`, `lagging`, `unbuildable` or\n`unsupported`, with a reason and the entities it covers and does not, read\nfrom one pinned snapshot. A load builds no index, so a freshly loaded type\nreports `missing` until `index build` or a served `optimize` runs. A read:\nit builds nothing, and is gated like every graph read. Defaults to `main`.",
         "operationId": "indexStatus",
         "parameters": [
           {
@@ -9559,7 +9559,7 @@
           "mutations"
         ],
         "summary": "Load NDJSON data through a JSON envelope.",
-        "description": "`data` is NDJSON with one record per line. Choose a `mode` explicitly.\n`append` refuses existing ids. `replace` writes each node or edge in full,\nclearing omitted nullable properties. `upsert` requires `@key` and keeps\nomitted properties on a match. `overwrite` replaces every type represented\nin the batch. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. A `check` field is rejected.",
+        "description": "`data` is NDJSON with one record per line. `mode` controls behavior on\nexisting entities: `replace` writes each record as the whole entity (default),\n`upsert` sets the properties a record names, `insert` creates and refuses\nan existing id with `key_conflict`, and `overwrite` replaces type data;\n`append` and `merge` are refused with their fix. Branch creation is opt-in by\npresence of `from`: with `from` set, a missing `branch` is created from\nit; without `from`, `branch` must already exist — a missing branch is a\n404, never an implicit fork. **Destructive** when `mode` is `overwrite`\nor when the load produces conflicting writes.\n\nFor validation use `POST /load/check`. A `check` field is rejected.",
         "operationId": "load",
         "parameters": [
           {
@@ -10346,7 +10346,7 @@
           {
             "name": "mode",
             "in": "query",
-            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch.",
+            "description": "What a record does to an existing key: `insert`, `upsert`, `replace`\nor `overwrite`. Required. `append` and `merge` are\nrefused with `insert` and `replace` as their fixes.",
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
@@ -10791,7 +10791,7 @@
           {
             "name": "mode",
             "in": "query",
-            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch.",
+            "description": "What a record does to an existing key: `insert`, `upsert`, `replace`\nor `overwrite`. Required. `append` and `merge` are\nrefused with `insert` and `replace` as their fixes.",
             "required": true,
             "schema": {
               "$ref": "#/components/schemas/LoadMode"
@@ -13505,7 +13505,7 @@
             }
           },
           "409": {
-            "description": "Stored mutation write-authority conflict, or a full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)",
+            "description": "Stored mutation write-authority conflict, a full-text index requires explicit rebuilding (full_text_index_rebuild_required), which retrying does not clear, the stored query fails to compile under this release (stored_query_unavailable, with its diagnostic), or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can also return a branch creation conflict (`branch_exists`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -14319,7 +14319,7 @@
             }
           },
           "409": {
-            "description": "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
+            "description": "A full-text index requires explicit rebuilding (full_text_index_rebuild_required), which retrying does not clear; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -16248,7 +16248,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging`, `incompatible` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
+            "description": "The declared indexes of the touched types whose state asks for action\n(`missing`, `lagging` or `unbuildable`; not `current`,\nnot the standing `unsupported`), read after the load published. A load\nbuilds no index, so a loaded type lists its indexes as `missing` until\n`index build` (or a served `optimize`) builds them; answers are\nunchanged. An empty list means every index is in order. Absent when the\ncheck did not succeed: see `index_check_error`."
           },
           "outcome": {
             "oneOf": [
@@ -16299,8 +16299,8 @@
           },
           "query": {
             "type": "string",
-            "description": "GQ mutation source. `insert` creates only. On a type with `@key`,\n`upsert` and `replace` create a node or edge when no key matches.\nOn a match, `upsert` keeps omitted properties and `replace` clears\nomitted nullable properties. Use `update` to change selected nodes\nor `delete` to remove nodes or edges.\nMay declare multiple named mutations; pick one with `name`. May instead\nbe one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),\nsent with no `name`, `params`, or `branch`.",
-            "example": "query insert_person($name: String, $age: I32) {\n    insert Person { name: $name, age: $age }\n}"
+            "description": "GQ mutation source containing `insert`, `upsert`, `replace`, `update` or\n`delete` statements.\nMay declare multiple named mutations; pick one with `name`. May instead\nbe one branch statement (grammar: `BranchStmt` in `omnigraph-compiler`),\nsent with no `name`, `params`, or `branch`.",
+            "example": "query insert_person($name: String, $age: I32) {\n    replace Person { name: $name, age: $age }\n}"
           },
           "settings": {
             "oneOf": [
@@ -16525,7 +16525,7 @@
       },
       "DiagnosticOutput": {
         "type": "object",
-        "description": "The diagnostics contract for a refused query (ADR 0047): a stable code\n(`Q…` parse, `T…` typecheck); where the failure is, as a source position\nor as the stage and expression when it is post-parse; what was expected or\nviolated; and one concrete fix, absent when `expected` names the decision.\nRides `ErrorOutput.diagnostic` as an additive detail because\n[`ErrorCode`] is a closed compatibility contract.",
+        "description": "The diagnostics contract for a refused query (ADR 0047): a stable code\n(`Q…` parse, `T…` typecheck, `P…` plan, `E…` execution); where the failure is, as a source position\nor as the stage and expression when it is post-parse; what was expected or\nviolated; and one concrete fix, absent when `expected` names the decision.\nRides `ErrorOutput.diagnostic` as an additive detail because\n[`ErrorCode`] is a closed compatibility contract.",
         "required": [
           "code",
           "expected"
@@ -16533,6 +16533,17 @@
         "properties": {
           "code": {
             "type": "string"
+          },
+          "end": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PositionOutput",
+                "description": "Where the refused construct ends (exclusive): with `position`, its\nspan."
+              }
+            ]
           },
           "expected": {
             "type": "string"
@@ -16549,15 +16560,30 @@
               "null"
             ]
           },
+          "further": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticOutput"
+            },
+            "description": "The independent refusals the same compile pass found after this one,\nin source order, each with its span and fix; each carries no further\nlist of its own. Applying every machine-applicable suggestion of this\ndiagnostic and its further ones at once is one repair pass."
+          },
           "position": {
             "oneOf": [
               {
                 "type": "null"
               },
               {
-                "$ref": "#/components/schemas/PositionOutput"
+                "$ref": "#/components/schemas/PositionOutput",
+                "description": "Where the refused construct starts."
               }
             ]
+          },
+          "related": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelatedSpanOutput"
+            },
+            "description": "Other source spans the refusal names: the first declaration of a\nname a later one repeats."
           },
           "stage": {
             "type": [
@@ -16704,7 +16730,7 @@
       },
       "ErrorCode": {
         "type": "string",
-        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Http-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: `Omnigraph-If-Graph-Commit` (see `precondition_failure`) or a Blob's `If-Match` (see `blob_precondition_failure`). The write wrote nothing; a mutation that named `from` may have created its branch.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `snapshot_released` (410): A completed cleanup release excludes the requested graph snapshot. Select a retained commit or branch head.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal` for the reason.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
+        "description": "The registry of error codes. A server sends each code under the HTTP statuses named with it; a code without one never appears in an HTTP response.\n\n- `unauthorized` (401): The request carries no credential the server accepts: a bearer token is missing, unknown or expired. Supply one the server is configured to verify.\n- `forbidden` (403): The credential's actor may not do this: policy denies the action, or the action needs a policy permit the server has not been given.\n- `not_admitted` (403): The OIDC access token is valid, but the server admits no principal for its subject. Signing in again issues a token for the same subject and cannot help; the server's operator must admit the identity.\n- `bad_request` (400): The request is malformed or invalid: a body, query string, path parameter or header that does not decode, a query the compiler refuses (see `diagnostic`), or a value refused before any effect.\n- `api_contract_mismatch` (400): The request lacks exactly one `Omnigraph-Http-Api` header naming the contract this server speaks. Authentication and this check precede graph access and effects.\n- `actor_mismatch` (412): The request's `Omnigraph-If-Actor` header names another actor than its credential resolves to. Nothing ran.\n- `outcome_unknown` (500): A write whose completion the server could not settle: it may or may not have published. Read the target before writing again; never replay the write blindly. An MCP write call that was cancelled or passed its deadline answers it too.\n- `precondition_failed` (412): A request precondition no longer holds: `Omnigraph-If-Graph-Commit` (see `precondition_failure`) or a Blob's `If-Match` (see `blob_precondition_failure`). The write wrote nothing; a mutation that named `from` may have created its branch.\n- `recovery_required` (503): An overlapping durable recovery intent must be resolved first; see `recovery_required`.\n- `external_blob_source` (424): An admitted external Blob source could not be probed or read; see `external_blob_source`.\n- `change_feed_gap` (410): Retained history can no longer reconstruct a change continuation; see `change_feed_gap`. Resume from a new baseline.\n- `snapshot_released` (410): A completed cleanup release excludes the requested graph snapshot. Select a retained commit or branch head.\n- `not_found` (404): The graph, branch, commit, query, entity or route the request names does not exist, or the caller may not learn that it does.\n- `method_not_allowed` (405): The request path is served, but not with the request's method.\n- `request_timeout` (408): The request body did not arrive before its deadline; nothing was admitted.\n- `conflict` (409): The request conflicts with the graph's current state: a concurrent change, an existing id, a merge conflict, an index that must be built first, or a commit that cannot be diffed. The details say which.\n- `branch_start_refusal` (409): `branch create` could not start the branch at the commit `from_commit` named, and nothing was created; see `branch_start_refusal` for the reason.\n- `unattached_cannot_publish` (409): The commit is an unattached snapshot, a kind that never publishes. Distinct from `conflict`, the authority-moved refusal of a publishable proposal.\n- `writer_fenced` (409): The branch's writer epoch refused the write: another process claimed the branch, or the serving process holds no claim on it; see `writer_fenced`. Nothing was written.\n- `staged_object_expired` (409): A staged file the write added was collected, or is old enough that a `cleanup` may collect it, before the write could publish; see `cleanup`'s seven-day rule. The write was refused and nothing was published, so sending it again stages fresh files and can succeed.\n- `branch_exists` (409): `branch create` names a branch that exists: a live branch has the name, or one above or below it in the `/` hierarchy. Nothing was created.\n- `branch_deleted` (409): The branch was deleted: a read or write of a branch whose delete has begun, or a `branch create` whose source was deleted under it. Nothing was written.\n- `branch_not_ready` (409): The branch is not ready: its create wrote the branch and no tree, so reads and writes refuse until `branch delete` removes it and a new `branch create` starts it again. Nothing was written.\n- `payload_too_large` (413): The request body, or the work it asks for, exceeds a bounded limit; `resource_limit` names the limit when it is the operation's. Split or reduce the request.\n- `unsupported_media_type` (415): The request body's content type is not one the route accepts.\n- `range_not_satisfiable` (416): The requested Blob byte range lies outside the value; see `blob_range`.\n- `too_many_requests` (429): Admission capacity is exhausted: an actor's, the server's, or the MCP endpoint's concurrent tool calls. Nothing started; retry after `Retry-After`.\n- `service_unavailable` (503): Operation admission is closed, or a deployment observation raced an owner change. Nothing started; retry after `Retry-After`, reconciling any earlier write first.\n- `graph_unavailable` (503): A known graph is not being served. The request did not start, so it may be retried once the graph is served again.\n- `stored_query_unavailable` (409): The stored query's source fails to compile under this server's release, so the server does not serve it; see `diagnostic`. Nothing ran. The operator applies a rewritten registry.\n- `internal` (500): The server failed. An error before any write took no effect; see the server log.\n- `cancelled` (no HTTP status): MCP only: the client cancelled a read tool call. A cancelled write answers `outcome_unknown`.\n- `deadline_exceeded` (no HTTP status): MCP only: a read tool call passed its deadline. A write that does answers `outcome_unknown`.\n- `result_too_large` (no HTTP status): MCP only: a tool result exceeds the result limit. Narrow the read.",
         "enum": [
           "unauthorized",
           "forbidden",
@@ -16735,6 +16761,7 @@
           "too_many_requests",
           "service_unavailable",
           "graph_unavailable",
+          "stored_query_unavailable",
           "internal",
           "cancelled",
           "deadline_exceeded",
@@ -16845,17 +16872,6 @@
               {
                 "$ref": "#/components/schemas/FullTextIndexRebuildRequiredOutput",
                 "description": "Set with HTTP 409 when a selected full-text index requires an explicit\nrebuild before search can succeed. Unlike a write-authority conflict,\nthis condition is not cleared by retrying. This additive discriminator\npreserves the closed [`ErrorCode`] contract."
-              }
-            ]
-          },
-          "full_text_index_required": {
-            "oneOf": [
-              {
-                "type": "null"
-              },
-              {
-                "$ref": "#/components/schemas/FullTextIndexRequiredOutput",
-                "description": "Set with HTTP 409 when a full-text call reads a declared index that\nhas no segment at the query's snapshot. Building the index clears it;\nretrying does not."
               }
             ]
           },
@@ -16999,19 +17015,6 @@
           }
         }
       },
-      "FullTextIndexRequiredOutput": {
-        "type": "object",
-        "description": "A full-text call read a declared full-text index that has no segment at\nthe query's snapshot (HTTP 409), so no segment carries its analyzer. This\nis not a retryable conflict: an operator builds the branch's index\n(`omnigraph index build --branch <branch>`). Historical snapshots stay\nunchanged.",
-        "required": [
-          "index"
-        ],
-        "properties": {
-          "index": {
-            "type": "string",
-            "description": "The index's property as `Type.property`."
-          }
-        }
-      },
       "GraphAvailability": {
         "type": "string",
         "enum": [
@@ -17118,6 +17121,13 @@
           "state": {
             "$ref": "#/components/schemas/GraphAvailability"
           },
+          "unavailable_queries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnavailableQueryOutput"
+            },
+            "description": "Stored queries of a served graph that fail to compile under this\nserver's release, each with its refusal; the graph serves every\nother query. Absent when there are none."
+          },
           "uri": {
             "type": "string"
           },
@@ -17160,6 +17170,13 @@
           "internal_schema_version"
         ],
         "properties": {
+          "gq_language": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The GQ language version this server compiles, `major.minor` (`\"3.0\"`).\nA server that omits the field is a release before Omnigraph 0.19.0."
+          },
           "internal_schema_version": {
             "type": "integer",
             "format": "int32",
@@ -17182,12 +17199,11 @@
       },
       "IndexState": {
         "type": "string",
-        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan); `incompatible` refuses full-text\nsearches until the index is rebuilt; `unsupported` is a declaration no\nindex is built for.",
+        "description": "The state of one declared index. `lagging` costs time (entities written\nsince the build are read by a scan; a full-text index's lag costs nothing,\nsince no query reads one); `unsupported` is a declaration no index is\nbuilt for. No state refuses a query.",
         "enum": [
           "current",
           "missing",
           "lagging",
-          "incompatible",
           "unbuildable",
           "unsupported"
         ]
@@ -17199,17 +17215,11 @@
           "current",
           "missing",
           "lagging",
-          "incompatible",
           "unbuildable",
           "unsupported"
         ],
         "properties": {
           "current": {
-            "type": "integer",
-            "format": "int64",
-            "minimum": 0
-          },
-          "incompatible": {
             "type": "integer",
             "format": "int64",
             "minimum": 0
@@ -17232,7 +17242,7 @@
           "unsupported": {
             "type": "integer",
             "format": "int64",
-            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other four, not on this one.",
+            "description": "A standing count of schema declarations Omnigraph builds nothing for;\nalert on the other three, not on this one.",
             "minimum": 0
           }
         }
@@ -17267,7 +17277,7 @@
           },
           "kind": {
             "type": "string",
-            "description": "`btree`, `full_text` or `vector`."
+            "description": "`btree`, `bitmap`, `label_list`, `ngram`, `full_text` or `vector`. A\nproperty is reported once for each kind its declaration builds."
           },
           "message": {
             "type": [
@@ -17285,14 +17295,14 @@
               "string",
               "null"
             ],
-            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `full_text_index_rebuild_required`,\n`no_trainable_vectors`, `composite_unsupported`, `type_unindexable`,\n`edge_index_unsupported`)."
+            "description": "A machine-readable cause of a state other than `current`; an open set\nof tokens (`not_built`, `uncovered_entities`, `coverage_unknown`,\n`multiple_segments`, `other_distance`, `no_trainable_vectors`,\n`composite_unsupported`, `edge_index_unsupported`)."
           },
           "remedy": {
             "type": [
               "string",
               "null"
             ],
-            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. A key's full-text index\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
+            "description": "What clears the state, as a closed token: `index_build`,\n`full_text_rebuild`, `load_vectors`, `schema_change` or `none` (no\ncommand repairs it yet). Absent for `current`. An `@index(fulltext)`\nreads `lagging` with `full_text_rebuild` after every later load, because\nan ordinary build never folds full-text: that is its steady state."
           },
           "state": {
             "$ref": "#/components/schemas/IndexState"
@@ -17356,7 +17366,7 @@
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode",
-            "description": "Required, including on checks. `append` refuses existing ids.\n`replace` writes each node or edge in full, clearing omitted nullable\nproperties. `upsert` requires `@key` and keeps omitted properties on a\nmatch. `overwrite` replaces every type represented in the batch."
+            "description": "What a record does to an existing key: `insert`, `upsert`, `replace`\nor `overwrite`. Required. `append` and `merge` are\nrefused with `insert` and `replace` as their fixes."
           }
         },
         "additionalProperties": false
@@ -17441,7 +17451,7 @@
       },
       "LoadExecutedOutput": {
         "type": "object",
-        "description": "What a `load csv` statement's plan measured as it ran, beside the\nstatement's [`ChangeOutput`]: the source partitions and bytes it read, the\ncount its sink staged, and what each operator did. Only an overwrite\nload reports this plan. The keyed adapters run append, replace and upsert.",
+        "description": "What a `load csv` statement's plan measured as it ran, beside the\nstatement's [`ChangeOutput`]: the source partitions and bytes it read, the\ncount its sink staged, and what each operator did. Only an overwrite\nload reports this plan. The keyed adapters run insert, replace and upsert.",
         "required": [
           "partitions",
           "rows",
@@ -17480,10 +17490,10 @@
         "type": "string",
         "description": "Shadow enum for documenting [`LoadMode`] in the OpenAPI schema.",
         "enum": [
-          "overwrite",
-          "append",
+          "insert",
+          "upsert",
           "replace",
-          "upsert"
+          "overwrite"
         ]
       },
       "LoadOnError": {
@@ -17630,7 +17640,7 @@
             "items": {
               "$ref": "#/components/schemas/IndexStatusOutput"
             },
-            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging`, `incompatible` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. An empty list means every index is\nin order. Absent unless the load published, and when the check did not\nsucceed: see `index_check_error`."
+            "description": "The declared indexes of the touched types that are not current\n(`missing`, `lagging` or `unbuildable`), read after the\nload published. A load builds no index, so a loaded type lists its\nindexes as `missing` until `index build` (or a served `optimize`)\nbuilds them; answers are unchanged. An empty list means every index is\nin order. Absent unless the load published, and when the check did not\nsucceed: see `index_check_error`."
           },
           "mode": {
             "$ref": "#/components/schemas/LoadMode"
@@ -17882,6 +17892,9 @@
           "nullable"
         ],
         "properties": {
+          "default": {
+            "description": "The declared default, the value an omitted parameter binds. A\nparameter with neither `nullable` nor a `default` is required. The\nkey is absent when no default is declared and `null` when the\ndeclared default is `null`."
+          },
           "item_kind": {
             "oneOf": [
               {
@@ -17901,7 +17914,7 @@
           },
           "nullable": {
             "type": "boolean",
-            "description": "`false` → the caller must supply it; `true` → optional."
+            "description": "Whether the parameter admits null."
           },
           "vector_dim": {
             "type": [
@@ -18023,7 +18036,7 @@
       },
       "QueriesCatalogOutput": {
         "type": "object",
-        "description": "Response for `GET /queries`: every stored query in a graph's\nregistry, each with typed parameters.",
+        "description": "Response for `GET /queries`: every stored query in a graph's\nregistry, each with typed parameters, and every stored query the server\ndoes not serve because its source fails to compile, each with its\nrefusal.",
         "required": [
           "queries"
         ],
@@ -18033,6 +18046,13 @@
             "items": {
               "$ref": "#/components/schemas/QueryCatalogEntry"
             }
+          },
+          "unavailable": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UnavailableQueryOutput"
+            },
+            "description": "Stored queries that fail to compile under this server's release,\nby name; absent when there are none."
           }
         }
       },
@@ -18105,7 +18125,7 @@
           "query": {
             "type": "string",
             "description": "GQ read-query source. If it declares several queries, pick one with\n`name`. Mutations get 400. Use `POST /mutate` for writes. May be the branch\nstatement `branch list` or a branch control read (`branch diff …`,\n`branch merge-base …`, `branch merge … dry run`), sent with no `name`,\n`params`, `branch`, or `snapshot`; or one `explain` statement (`explain query …`), which\nanswers the v2 plan instead of\nrunning it, as one result per plan node (fields `tree`, `depth`, `node`,\n`detail`: the logical, physical and available DataFusion trees, then `plan` entries for\nthe passes and the document's other fields), under the same `params`,\n`branch`, or `snapshot` as the query itself. `explain load csv …` answers the accepted\nload plan as the same results (`logical_initial`, `logical`, `physical`, then `plan`\nentries), under `branch` alone: `snapshot`, `name` and `params` are refused.\nIt requires the load's `change` permission before probing source metadata,\nreads no payload byte, and publishes nothing.",
-            "example": "query get_person($name: String) {\n    match {\n        $p: Person { name: $name }\n    }\n    return { $p.name, $p.age }\n}"
+            "example": "query get_person($name: String) {\n    match { $p: Person, $p.name = $name }\n    return { $p.name, $p.age }\n}"
           },
           "settings": {
             "oneOf": [
@@ -18376,6 +18396,11 @@
           "status": {
             "type": "string",
             "description": "`loading`, `serving`, `degraded`, `blocked` or `draining`."
+          },
+          "unavailable_query_count": {
+            "type": "integer",
+            "description": "Stored queries of served graphs that fail to compile under this\nrelease and are unavailable; `GET /graphs` names them with their\nrefusals.",
+            "minimum": 0
           }
         }
       },
@@ -18405,6 +18430,27 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "RelatedSpanOutput": {
+        "type": "object",
+        "description": "Another source span a refusal names.",
+        "required": [
+          "position",
+          "end",
+          "message"
+        ],
+        "properties": {
+          "end": {
+            "$ref": "#/components/schemas/PositionOutput"
+          },
+          "message": {
+            "type": "string",
+            "description": "What stands there."
+          },
+          "position": {
+            "$ref": "#/components/schemas/PositionOutput"
           }
         }
       },
@@ -18480,13 +18526,6 @@
               "verify"
             ]
           },
-          "engine": {
-            "type": "string",
-            "description": "the engine a read query runs on; `v2`, the plan runner, is the one value; this setting does not change change-feed or merge execution",
-            "enum": [
-              "v2"
-            ]
-          },
           "history_release_bytes": {
             "type": "integer",
             "description": "the byte budget of a branch's buffer of unreleased commits; a mutate, load or branch merge of this session whose buffer and head reach it closes a history block and the publish after it writes the block under `__history`; query results never change, only where settled commits are stored and how many requests a publish makes",
@@ -18507,9 +18546,21 @@
               "verify"
             ]
           },
+          "plan_budget_limit": {
+            "type": "integer",
+            "description": "the largest plan budget a declaration may declare with `@budget(plan: n)`, the work units its compile and plan may charge; a declaration declaring more is refused (`T89`) before it is compiled, never clamped",
+            "maximum": 9223372036854775807,
+            "minimum": 1
+          },
           "query_memory_bytes": {
             "type": "integer",
             "description": "the memory pool one read query runs under, and the allowance one load statement's retained read-reuse buffers are admitted against; tracked work past it is refused, and a raised value is memory one query or load may hold",
+            "minimum": 1
+          },
+          "read_work_limit": {
+            "type": "integer",
+            "description": "how much work one read may do: the results its expansions and joins produce, the pairs a product forms, the neighbors a hop range examines, every traversal together, and the tokens and term comparisons of its exact lexical scans; exhaustion fails the read with an error naming it, never a partial result",
+            "maximum": 9223372036854775807,
             "minimum": 1
           },
           "traversal_work_limit": {
@@ -18685,6 +18736,35 @@
           "start": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "UnavailableQueryOutput": {
+        "type": "object",
+        "description": "A stored query the server does not serve: its source fails to compile\nunder the server's release. The graph stays served; invoking this query\nanswers `stored_query_unavailable` with the same diagnostic.",
+        "required": [
+          "name",
+          "error"
+        ],
+        "properties": {
+          "diagnostic": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DiagnosticOutput",
+                "description": "The compiler's refusal: its code, position, fix and byte-range\nedits against the stored source."
+              }
+            ]
+          },
+          "error": {
+            "type": "string",
+            "description": "The refusal's one-line rendering."
+          },
+          "name": {
+            "type": "string",
+            "description": "Registry key / invoke path segment (`POST /queries/{name}`)."
           }
         }
       },

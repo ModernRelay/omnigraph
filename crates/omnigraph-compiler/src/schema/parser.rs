@@ -14,13 +14,119 @@ use super::ast::*;
 
 #[derive(Parser)]
 #[grammar = "schema/schema.pest"]
-struct SchemaParser;
+pub(super) struct SchemaParser;
 
 pub fn parse_schema(input: &str) -> Result<SchemaFile> {
     parse_schema_diagnostic(input).map_err(|e| CompilerError::Parse(e.to_string()))
 }
 
+/// Accepted sources can retain old argument spellings and edge names.
+#[doc(hidden)]
+pub fn parse_persisted_schema_contract(input: &str) -> Result<SchemaFile> {
+    parse_schema_diagnostic_with_mode(input, SchemaSource::PersistedContract)
+        .map_err(|e| CompilerError::Parse(e.to_string()))
+}
+
 pub fn parse_schema_diagnostic(input: &str) -> std::result::Result<SchemaFile, ParseDiagnostic> {
+    parse_schema_diagnostic_with_mode(input, SchemaSource::Admission)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaSource {
+    Admission,
+    PersistedContract,
+}
+
+thread_local! {
+    /// The old spellings the parse of one schema read, each as written and
+    /// as it is spelled now: `name = value`, and a quoted enumerated value
+    /// or name. A schema being admitted is refused with them; an accepted
+    /// one opens.
+    static OLD_SPELLINGS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Record that `written` is spelled `canonical` now.
+fn old_spelling(written: &str, canonical: String) {
+    OLD_SPELLINGS.with(|o| o.borrow_mut().push((written.trim().to_string(), canonical)));
+}
+
+/// The option keys whose value is a member of a closed set the language
+/// defines, written as a bare word.
+const ENUMERATED_OPTIONS: [&str; 3] = ["analyzer", "scorer", "distance"];
+
+/// The annotations whose positional argument is a name, written bare.
+const NAME_ARGUMENTS: [&str; 2] = ["embed", "rename_from"];
+
+/// A word the grammar reads bare: a letter or `_`, then letters, digits and
+/// `_`.
+fn is_bare_word(s: &str) -> bool {
+    s.chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// An annotation as a schema writes it: a name argument (`@embed`'s
+/// property, `@rename_from`'s former name) and an enumerated option value
+/// bare, every other value a quoted String, a named argument `key: value`.
+/// The parser reads the text back to the same annotation.
+pub fn annotation_text(annotation: &Annotation) -> String {
+    let quoted = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
+    let mut args: Vec<String> = Vec::new();
+    if let Some(value) = &annotation.value {
+        args.push(
+            if NAME_ARGUMENTS.contains(&annotation.name.as_str()) && is_bare_word(value) {
+                value.clone()
+            } else {
+                quoted(value)
+            },
+        );
+    }
+    for (key, value) in &annotation.kwargs {
+        let value = if ENUMERATED_OPTIONS.contains(&key.as_str()) && is_bare_word(value) {
+            value.clone()
+        } else {
+            quoted(value)
+        };
+        args.push(format!("{key}: {value}"));
+    }
+    if args.is_empty() {
+        format!("@{}", annotation.name)
+    } else {
+        format!("@{}({})", annotation.name, args.join(", "))
+    }
+}
+
+/// One named argument, `key: value` (`kwarg_sep` `=` and a quoted
+/// enumerated value recorded as old spellings), as its key and its value.
+fn named_argument(pair: pest::iterators::Pair<Rule>) -> Result<(String, String)> {
+    let written = pair.as_str();
+    let mut kw = pair.into_inner();
+    let key = kw.next().unwrap().as_str().to_string();
+    let sep = kw.next().unwrap().as_str();
+    let raw = kw.next().unwrap();
+    let value = decode_string_literal(raw.as_str())?;
+    let quoted_word = raw.as_rule() == Rule::literal
+        && raw.as_str().starts_with('"')
+        && ENUMERATED_OPTIONS.contains(&key.as_str())
+        && is_bare_word(&value);
+    if sep == "=" || quoted_word {
+        let shown = if quoted_word || raw.as_rule() == Rule::bare_word {
+            value.clone()
+        } else {
+            raw.as_str().to_string()
+        };
+        old_spelling(written, format!("{key}: {shown}"));
+    }
+    Ok((key, value))
+}
+
+fn parse_schema_diagnostic_with_mode(
+    input: &str,
+    source_kind: SchemaSource,
+) -> std::result::Result<SchemaFile, ParseDiagnostic> {
+    OLD_SPELLINGS.with(|o| o.borrow_mut().clear());
     let pairs = SchemaParser::parse(Rule::schema_file, input).map_err(pest_error_to_diagnostic)?;
 
     let mut declarations = Vec::new();
@@ -53,10 +159,63 @@ pub fn parse_schema_diagnostic(input: &str) -> std::result::Result<SchemaFile, P
     }
 
     let schema = SchemaFile { declarations };
+    if source_kind == SchemaSource::Admission {
+        let old = OLD_SPELLINGS.with(|o| std::mem::take(&mut *o.borrow_mut()));
+        if let Some((written, canonical)) = old.first() {
+            let more = match old.len() {
+                1 => String::new(),
+                n => format!(" ({} more like it)", n - 1),
+            };
+            return Err(ParseDiagnostic::new(
+                format!(
+                    "`{written}` is written `{canonical}`{more}: a named argument is `name: value`, and an enumerated value or a name is a bare word; a schema already accepted with the old spelling still opens and is respelled at its next apply"
+                ),
+                None,
+            ));
+        }
+        validate_edge_names(&schema).map_err(compiler_error_to_diagnostic)?;
+    }
     validate_property_names(&schema).map_err(compiler_error_to_diagnostic)?;
     validate_schema_annotations(&schema).map_err(compiler_error_to_diagnostic)?;
     validate_constraints(&schema).map_err(compiler_error_to_diagnostic)?;
     Ok(schema)
+}
+
+/// The words the query grammar owns between and after operands (the query language
+/// RFC, section 3): no edge's triple spelling, its name with the first
+/// letter lower-cased, is one, so a query's tokens tell a triple from a
+/// test. The set is closed.
+pub const RESERVED_WORDS: [&str; 6] = ["and", "or", "not", "is", "null", "in"];
+
+/// An edge's triple spelling: its declared name with the first letter
+/// lower-cased, `knows` for `edge Knows`.
+pub fn triple_spelling(edge: &str) -> String {
+    let mut chars = edge.chars();
+    match chars.next() {
+        Some(c) => c.to_ascii_lowercase().to_string() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// A schema being admitted declares no edge whose triple spelling is a
+/// reserved word; an accepted schema that declares one still opens (it is
+/// read as [`parse_persisted_schema_contract`] reads it), and its edge is
+/// reached through an edge binding until a rename.
+fn validate_edge_names(schema: &SchemaFile) -> Result<()> {
+    for decl in &schema.declarations {
+        if let SchemaDecl::Edge(edge) = decl
+            && RESERVED_WORDS.contains(&triple_spelling(&edge.name).as_str())
+        {
+            return Err(CompilerError::Parse(format!(
+                "edge `{name}` is named with a reserved word: a triple writes it `{word}`, which a query reads as the operator `{word}`; rename it, keeping its identity and data, as `edge <NewName>: {from} -> {to} @rename_from({name})`, for example `edge {name}{to}: …`",
+                name = edge.name,
+                word = triple_spelling(&edge.name),
+                from = edge.from_type,
+                to = edge.to_type,
+            )));
+        }
+    }
+    Ok(())
 }
 
 const META_SRC: &str = SYSTEM_COLUMNS_META.src;
@@ -430,7 +589,7 @@ fn desugar_property_constraints(properties: &[PropDecl], constraints: &mut Vec<C
                 "unique" if ann.value.is_none() => {
                     constraints.push(Constraint::Unique(vec![prop.name.clone()]));
                 }
-                "index" if ann.value.is_none() => {
+                "index" if super::analysis::is_property_index_annotation(ann) => {
                     constraints.push(Constraint::Index(vec![prop.name.clone()]));
                 }
                 _ => {}
@@ -466,14 +625,16 @@ fn resolve_interfaces(node: &mut NodeDecl, interfaces: &[&InterfaceDecl]) -> Res
             });
             if let Some(existing) = node.properties.iter().find(|p| p.name == iface_prop.name) {
                 // Property exists — verify type compatibility
-                if existing.prop_type != iface_prop.prop_type {
+                if existing.prop_type != iface_prop.prop_type
+                    || existing.distance != iface_prop.distance
+                {
                     return Err(CompilerError::Parse(format!(
                         "node {} property '{}' has type {} but interface {} declares it as {}",
                         node.name,
                         iface_prop.name,
-                        existing.prop_type.display_name(),
+                        declared_type_name(existing),
                         iface_name,
-                        iface_prop.prop_type.display_name()
+                        declared_type_name(iface_prop)
                     )));
                 }
             } else {
@@ -506,12 +667,14 @@ fn parse_prop_decl(pair: pest::iterators::Pair<Rule>) -> Result<PropDecl> {
         )));
     }
     let type_ref = inner.next().unwrap();
-    let prop_type = parse_type_ref(type_ref)?;
+    let (prop_type, distance) = parse_type_ref(type_ref)?;
 
     let mut annotations = Vec::new();
     for item in inner {
-        if let Rule::annotation = item.as_rule() {
-            annotations.push(parse_annotation(item)?);
+        match item.as_rule() {
+            Rule::annotation => annotations.push(parse_annotation(item)?),
+            Rule::index_annotation => annotations.push(parse_index_annotation(item)?),
+            _ => {}
         }
     }
 
@@ -519,10 +682,15 @@ fn parse_prop_decl(pair: pest::iterators::Pair<Rule>) -> Result<PropDecl> {
         name,
         prop_type,
         annotations,
+        distance,
     })
 }
 
-fn parse_type_ref(pair: pest::iterators::Pair<Rule>) -> Result<PropType> {
+/// A property's type and, for a vector, the distance its options declare
+/// (`None` for `l2`, written or omitted).
+fn parse_type_ref(
+    pair: pest::iterators::Pair<Rule>,
+) -> Result<(PropType, Option<super::vector::VectorDistance>)> {
     let text = pair.as_str();
     let nullable = text.ends_with('?');
 
@@ -540,14 +708,15 @@ fn parse_type_ref(pair: pest::iterators::Pair<Rule>) -> Result<PropType> {
         Rule::base_type => {
             let scalar = ScalarType::from_str_name(inner.as_str())
                 .ok_or_else(|| CompilerError::Parse(format!("unknown type: {}", inner.as_str())))?;
-            Ok(PropType::scalar(scalar, nullable))
+            Ok((PropType::scalar(scalar, nullable), None))
         }
         Rule::vector_type => {
-            let dim_text = inner
-                .into_inner()
+            let mut parts = inner.into_inner();
+            let dim_text = parts
                 .next()
                 .ok_or_else(|| CompilerError::Parse("Vector type missing dimension".to_string()))?
                 .as_str();
+            let distance = parse_vector_options(dim_text, parts)?;
             let dim = dim_text
                 .parse::<u32>()
                 .map_err(|e| CompilerError::Parse(format!("invalid Vector dimension: {}", e)))?;
@@ -563,7 +732,10 @@ fn parse_type_ref(pair: pest::iterators::Pair<Rule>) -> Result<PropType> {
                     i32::MAX
                 )));
             }
-            Ok(PropType::scalar(ScalarType::Vector(dim), nullable))
+            Ok((
+                PropType::scalar(ScalarType::Vector(dim), nullable),
+                distance,
+            ))
         }
         Rule::list_type => {
             let element = inner.into_inner().next().ok_or_else(|| {
@@ -577,7 +749,7 @@ fn parse_type_ref(pair: pest::iterators::Pair<Rule>) -> Result<PropType> {
                     "list of Blob is not supported".to_string(),
                 ));
             }
-            Ok(PropType::list_of(scalar, nullable))
+            Ok((PropType::list_of(scalar, nullable), None))
         }
         Rule::enum_type => {
             let mut values = Vec::new();
@@ -599,13 +771,60 @@ fn parse_type_ref(pair: pest::iterators::Pair<Rule>) -> Result<PropType> {
                     "enum type cannot include duplicate values".to_string(),
                 ));
             }
-            Ok(PropType::enum_type(values, nullable))
+            Ok((PropType::enum_type(values, nullable), None))
         }
         other => Err(CompilerError::Parse(format!(
             "unexpected type rule: {:?}",
             other
         ))),
     }
+}
+
+/// A property's type as a refusal names it, its declared distance included.
+fn declared_type_name(property: &PropDecl) -> String {
+    match property.distance {
+        Some(distance) => format!(
+            "{} with distance {distance}",
+            property.prop_type.display_name()
+        ),
+        None => property.prop_type.display_name(),
+    }
+}
+
+/// The options of `Vector(<dim>, ...)`: `distance: l2 | cosine | dot`
+/// and nothing else. Returns the declared distance as a shape records it,
+/// `None` for `l2`, written or omitted.
+fn parse_vector_options(
+    dim: &str,
+    options: pest::iterators::Pairs<Rule>,
+) -> Result<Option<super::vector::VectorDistance>> {
+    use super::vector::{DISTANCE_OPTION, VectorDistance};
+    let mut distance = None;
+    for option in options {
+        if option.as_rule() != Rule::annotation_kwarg {
+            continue;
+        }
+        let (key, name) = named_argument(option)?;
+        let key = key.as_str();
+        if key != DISTANCE_OPTION {
+            return Err(CompilerError::Parse(format!(
+                "Vector({dim}) has unknown option '{key}'; it admits {DISTANCE_OPTION}"
+            )));
+        }
+        if distance.is_some() {
+            return Err(CompilerError::Parse(format!(
+                "Vector({dim}) repeats the option '{DISTANCE_OPTION}'"
+            )));
+        }
+        let names = VectorDistance::NAMES.join(", ");
+        let parsed = VectorDistance::parse(&name).ok_or_else(|| {
+            CompilerError::Parse(format!(
+                "Vector({dim}) names the unknown distance `{name}`; the distances are {names}"
+            ))
+        })?;
+        distance = Some(parsed);
+    }
+    Ok(distance.and_then(VectorDistance::declared))
 }
 
 fn parse_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
@@ -615,17 +834,25 @@ fn parse_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
     let mut kwargs = std::collections::BTreeMap::new();
     if let Some(args) = inner.next() {
         // `annotation_args`: one positional arg followed by zero or more
-        // `key = literal` kwargs (e.g. `@embed("source", model="…")`).
+        // `key: value` kwargs (e.g. `@embed(source, model: "…")`). A name
+        // argument (`@embed`'s property, `@rename_from`'s former name) is a
+        // bare word; quoted, it is an old spelling.
         for arg in args.into_inner() {
             match arg.as_rule() {
                 Rule::annotation_arg => {
-                    value = Some(decode_string_literal(arg.as_str())?);
+                    let raw = arg.as_str();
+                    let decoded = decode_string_literal(raw)?;
+                    if raw.starts_with('"')
+                        && NAME_ARGUMENTS.contains(&name.as_str())
+                        && is_bare_word(&decoded)
+                    {
+                        old_spelling(raw, decoded.clone());
+                    }
+                    value = Some(decoded);
                 }
                 Rule::annotation_kwarg => {
-                    let mut kw = arg.into_inner();
-                    let key = kw.next().unwrap().as_str().to_string();
-                    let raw = kw.next().unwrap().as_str();
-                    kwargs.insert(key, decode_string_literal(raw)?);
+                    let (key, value) = named_argument(arg)?;
+                    kwargs.insert(key, value);
                 }
                 _ => {}
             }
@@ -634,6 +861,33 @@ fn parse_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
 
     Ok(Annotation {
         name,
+        value,
+        kwargs,
+    })
+}
+
+/// `@index(fulltext, key: value, ...)` on a property: an `index` annotation
+/// whose value is the index kind, its options as keyword arguments. A repeated
+/// option is refused here, before the map would keep the last one.
+fn parse_index_annotation(pair: pest::iterators::Pair<Rule>) -> Result<Annotation> {
+    let mut value = None;
+    let mut kwargs = std::collections::BTreeMap::new();
+    for arg in pair.into_inner() {
+        match arg.as_rule() {
+            Rule::index_kind => value = Some(arg.as_str().to_string()),
+            Rule::annotation_kwarg => {
+                let (key, value) = named_argument(arg)?;
+                if kwargs.insert(key.clone(), value).is_some() {
+                    return Err(CompilerError::Parse(format!(
+                        "@index(fulltext, ...) repeats the option '{key}'"
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Annotation {
+        name: "index".to_string(),
         value,
         kwargs,
     })
@@ -683,6 +937,15 @@ fn validate_schema_annotations(schema: &SchemaFile) -> Result<()> {
                         &prop.annotations,
                         &format!("property {}.{}", interface.name, prop.name),
                     )?;
+                    if prop.annotations.iter().any(|ann| {
+                        ann.name == "index"
+                            && ann.value.as_deref() == Some(super::analysis::FULL_TEXT_INDEX_KIND)
+                    }) {
+                        return Err(CompilerError::Parse(format!(
+                            "@index(fulltext) on interface property {}.{}: declare the full-text index on the implementing node's property",
+                            interface.name, prop.name
+                        )));
+                    }
                 }
             } // Interfaces have no type-level annotations
             SchemaDecl::Node(node) => {
@@ -714,6 +977,7 @@ fn validate_schema_annotations(schema: &SchemaFile) -> Result<()> {
                 for prop in &node.properties {
                     validate_property_annotations(prop, &node.name, &node.properties, false)?;
                 }
+                refuse_ambiguous_full_text_index(&node.name, &node.properties)?;
             }
             SchemaDecl::Edge(edge) => {
                 rename_from_annotation(&edge.annotations, &format!("edge {}", edge.name))?;
@@ -743,6 +1007,7 @@ fn validate_schema_annotations(schema: &SchemaFile) -> Result<()> {
                 for prop in &edge.properties {
                     validate_property_annotations(prop, &edge.name, &edge.properties, true)?;
                 }
+                refuse_ambiguous_full_text_index(&edge.name, &edge.properties)?;
             }
         }
     }
@@ -781,11 +1046,13 @@ fn validate_property_annotations(
     let mut embed_seen = false;
 
     for ann in &prop.annotations {
-        // List/vector/blob restrictions on property-level annotations
+        // List/vector/blob restrictions on property-level annotations. A
+        // list takes a plain `@index` (a LABEL_LIST serving `in`), never a
+        // full-text one.
         if prop.prop_type.list
             && (ann.name == "key"
                 || ann.name == "unique"
-                || ann.name == "index"
+                || (ann.name == "index" && ann.value.is_some())
                 || ann.name == "embed")
         {
             return Err(CompilerError::Parse(format!(
@@ -858,11 +1125,17 @@ fn validate_property_annotations(
                 unique_seen = true;
             }
             "index" => {
-                if ann.value.is_some() {
-                    return Err(CompilerError::Parse(format!(
-                        "@index on {}.{} does not accept a value",
-                        type_name, prop.name
-                    )));
+                match ann.value.as_deref() {
+                    None => {}
+                    Some(super::analysis::FULL_TEXT_INDEX_KIND) => {
+                        validate_full_text_index(ann, prop, type_name, is_edge)?;
+                    }
+                    Some(_) => {
+                        return Err(CompilerError::Parse(format!(
+                            "@index on {}.{} does not accept a value",
+                            type_name, prop.name
+                        )));
+                    }
                 }
                 if index_seen {
                     return Err(CompilerError::Parse(format!(
@@ -931,6 +1204,90 @@ fn validate_property_annotations(
             }
             _ => {}
         }
+    }
+    Ok(())
+}
+
+/// `@index(fulltext)` after a property is that property's full-text index.
+/// On a type that also declares a property named `fulltext`, the same text
+/// also reads as a body-level index on that property, so it is refused rather
+/// than read either way: the fix is `@index` on the property it means.
+fn refuse_ambiguous_full_text_index(type_name: &str, properties: &[PropDecl]) -> Result<()> {
+    if !properties
+        .iter()
+        .any(|prop| prop.name == super::analysis::FULL_TEXT_INDEX_KIND)
+    {
+        return Ok(());
+    }
+    for prop in properties {
+        if prop.annotations.iter().any(|ann| {
+            ann.name == "index"
+                && ann.value.as_deref() == Some(super::analysis::FULL_TEXT_INDEX_KIND)
+                && ann.kwargs.is_empty()
+        }) {
+            return Err(CompilerError::Parse(format!(
+                "@index(fulltext) after {type_name}.{} is ambiguous because {type_name} declares a property named 'fulltext': write `@index` on the property the index is for",
+                prop.name
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// `@index(fulltext, analyzer: ..., scorer: ...)`: a full-text index on
+/// a free-text String property, with options naming a known profile and
+/// scorer. Analysis is declared on node properties, the ones whose full-text
+/// index the engine builds.
+fn validate_full_text_index(
+    ann: &Annotation,
+    prop: &PropDecl,
+    type_name: &str,
+    is_edge: bool,
+) -> Result<()> {
+    use super::analysis::{AnalyzerProfile, FullTextScorer, admitted_profiles, admitted_scorers};
+    let target = format!("{}.{}", type_name, prop.name);
+    if prop.prop_type.scalar != ScalarType::String
+        || prop.prop_type.list
+        || prop.prop_type.is_enum()
+    {
+        let reason = if prop.prop_type.is_enum() {
+            "an enum takes a scalar index; write `@index`".to_string()
+        } else {
+            format!("{target} is not a free-text String")
+        };
+        return Err(CompilerError::Parse(format!(
+            "@index(fulltext) declares a full-text index, which needs a String property: {reason}"
+        )));
+    }
+    for (key, value) in &ann.kwargs {
+        match key.as_str() {
+            "analyzer" => {
+                if AnalyzerProfile::parse(value).is_none() {
+                    return Err(CompilerError::Parse(format!(
+                        "@index(fulltext) on {target} names the unknown analyzer \"{value}\"; the profiles are {}",
+                        admitted_profiles()
+                    )));
+                }
+            }
+            "scorer" => {
+                if FullTextScorer::parse(value).is_none() {
+                    return Err(CompilerError::Parse(format!(
+                        "@index(fulltext) on {target} names the unknown scorer \"{value}\"; the scorers are {}",
+                        admitted_scorers()
+                    )));
+                }
+            }
+            other => {
+                return Err(CompilerError::Parse(format!(
+                    "@index(fulltext) on {target} has unknown option '{other} ='; it admits analyzer and scorer"
+                )));
+            }
+        }
+    }
+    if is_edge && !ann.kwargs.is_empty() {
+        return Err(CompilerError::Parse(format!(
+            "@index(fulltext) on edge property {target} declares analysis; full-text analysis is declared on node properties, whose full-text index the engine builds"
+        )));
     }
     Ok(())
 }

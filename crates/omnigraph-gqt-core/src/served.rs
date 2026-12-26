@@ -12,7 +12,7 @@ use omnigraph_api_types::{
     GRAPH_COMMIT_PRECONDITION_HEADER, HTTP_API_CONTRACT, HTTP_API_CONTRACT_HEADER, IngestRequest,
     QueryRequest, ReadOutput, SchemaOutput, SnapshotOutput,
 };
-use omnigraph_compiler::query::ast::{BranchCreateFrom, show_statement_name};
+use omnigraph_compiler::query::file::{BranchCreateFrom, show_statement_name};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -211,12 +211,13 @@ async fn execute_served_inner<H: ExecutionHost, O: Observer>(
                     Step::Concurrent(block) if block.measured && measured == Some(ordinal) => {
                         host.served_block(target, case, block).await
                     }
-                    Step::Settings(_) | Step::Restart { .. } | Step::Concurrent(_) => {
-                        Err(StepFail::new(
-                            step_label(ordinal, step_kind(step), binding),
-                            "unsupported_environment: refused by served admission".into(),
-                        ))
-                    }
+                    Step::Settings(_)
+                    | Step::Restart { .. }
+                    | Step::Concurrent(_)
+                    | Step::ApplySchema(_) => Err(StepFail::new(
+                        step_label(ordinal, step_kind(step), binding),
+                        "unsupported_environment: refused by served admission".into(),
+                    )),
                 };
                 observer.measure_step_end(ordinal as u64);
                 observer.record("assertion", || match &outcome {
@@ -262,6 +263,7 @@ struct ServerClient {
 #[derive(Deserialize)]
 struct ErrorDetail {
     error: String,
+    diagnostic: Option<Value>,
     #[serde(default)]
     read_set_conflict: Option<Value>,
     #[serde(default)]
@@ -363,9 +365,17 @@ impl ServerClient {
             .disposition
             .as_ref()
             .is_none_or(|disposition| disposition["effects"] == "none");
+        // The local runner includes parse codes. HTTP carries them separately.
+        let error = match (
+            detail.error.strip_prefix("parse error: "),
+            detail.diagnostic.as_ref().and_then(|d| d["code"].as_str()),
+        ) {
+            (Some(message), Some(code)) => format!("parse error: {code}: {message}"),
+            _ => detail.error,
+        };
         Ok(Err(Refusal {
             status,
-            error: detail.error,
+            error,
             lost_read_set: status == reqwest::StatusCode::CONFLICT
                 && detail.read_set_conflict.is_some()
                 && applied_nothing,
@@ -561,7 +571,7 @@ async fn seed(client: &ServerClient, fixture: &Fixture) -> Result<(), String> {
             .map_err(|error| format!("seed load failed: {error}")),
         Seed::Generated(generated) => {
             client
-                .load_generated(generated, MAIN_BRANCH, LoadMode::Append)
+                .load_generated(generated, MAIN_BRANCH, LoadMode::Insert)
                 .await
         }
     }?;
@@ -592,7 +602,7 @@ async fn seed(client: &ServerClient, fixture: &Fixture) -> Result<(), String> {
             })?;
         if let Some(generated) = branches.recipe(&name)? {
             client
-                .load_generated(&generated, &name, LoadMode::Append)
+                .load_generated(&generated, &name, LoadMode::Insert)
                 .await
                 .map_err(|error| format!("branches fixture: load {name}: {error}"))?;
         }
@@ -678,7 +688,7 @@ pub async fn provision_served(
         } = seeded;
         let request = QueryRequest {
             query: format!(
-                "query seeded_rows() {{ match {{ $r: {table} }} return {{ count($r) as n }} }}"
+                "query seeded_rows() {{ match {{ $r: {table} }} return {{ count($r) as $n }} }}"
             ),
             name: Some("seeded_rows".into()),
             params: None,

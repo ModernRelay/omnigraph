@@ -75,13 +75,17 @@ pub struct PropDecl {
     pub name: String,
     pub prop_type: PropType,
     pub annotations: Vec<Annotation>,
+    /// The distance `Vector(n, distance = ...)` declares, `None` when it is
+    /// `l2`, written or omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance: Option<super::vector::VectorDistance>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Annotation {
     pub name: String,
     pub value: Option<String>,
-    /// Keyword arguments, e.g. `model="…"` on `@embed("source", model="…")`.
+    /// Keyword arguments, e.g. `model: "…"` on `@embed(source, model: "…")`.
     /// Empty is skipped in serialization so existing schemas' IR JSON (and
     /// hash) stay byte-identical; `BTreeMap` keeps the order deterministic.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]

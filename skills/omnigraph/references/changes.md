@@ -43,8 +43,11 @@ omnigraph mutate add_person --query queries.gq --target ./graph.omni \
   for any other failure.
 - Without `--if-commit` nothing is compared: a retry writes twice. Name the
   head on every write that names a base.
-- Under a policy, naming a base needs `branch_create` from the base to the
-  branch, whether or not the branch exists.
+- A declared plan budget above `plan_budget_limit` fails with `T89` before
+  branch creation.
+- A mutation needs `change` and, for a `match`, `read`. Naming a base for a
+  non-main target also needs `branch_create` from the base to the target,
+  even if the target exists.
 - `--from` is refused on a statement, on a read query, on a mutation declared
   `as commit` or `as unattached branch`, on a stored read, and when it names
   its own branch. Beside `--branch main` it is ignored.

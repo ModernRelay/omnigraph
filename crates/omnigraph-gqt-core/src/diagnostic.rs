@@ -37,11 +37,12 @@ pub enum CaseErrorCode {
     SubstitutionPlacement,
     BatchBound,
     CorpusTimeout,
+    ReferenceSkip,
     Other,
 }
 
 impl CaseErrorCode {
-    pub const ALL: [CaseErrorCode; 29] = [
+    pub const ALL: [CaseErrorCode; 30] = [
         CaseErrorCode::LineEndings,
         CaseErrorCode::HeaderShape,
         CaseErrorCode::UnknownHeaderKey,
@@ -70,6 +71,7 @@ impl CaseErrorCode {
         CaseErrorCode::SubstitutionPlacement,
         CaseErrorCode::BatchBound,
         CaseErrorCode::CorpusTimeout,
+        CaseErrorCode::ReferenceSkip,
         CaseErrorCode::Other,
     ];
 
@@ -103,6 +105,7 @@ impl CaseErrorCode {
             CaseErrorCode::SubstitutionPlacement => "substitution_placement",
             CaseErrorCode::BatchBound => "batch_bound",
             CaseErrorCode::CorpusTimeout => "corpus_timeout",
+            CaseErrorCode::ReferenceSkip => "reference_skip",
             CaseErrorCode::Other => "invalid_case",
         }
     }
@@ -121,7 +124,10 @@ impl CaseErrorCode {
                 "every line before the first section is a header `# <key>: <value>`"
             }
             CaseErrorCode::UnknownHeaderKey => {
-                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, catalog"
+                static RULE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+                    format!("a header key is one of {}", crate::HEADER_KEYS.join(", "))
+                });
+                RULE.as_str()
             }
             CaseErrorCode::DuplicateHeader => "a header key appears at most once",
             CaseErrorCode::MissingIssue => {
@@ -191,6 +197,9 @@ impl CaseErrorCode {
             }
             CaseErrorCode::CorpusTimeout => {
                 "a case under the required corpus (the runner's `cases/`, not `cases_slow/`) declares `timeout_ms` of at most 10000"
+            }
+            CaseErrorCode::ReferenceSkip => {
+                "`--- reference skipped: <reason>` directly follows a query declaration step's last expect section, with a nonempty reason and no body"
             }
             CaseErrorCode::Other => "a rule the parser states in its message",
         }

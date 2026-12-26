@@ -1,0 +1,39 @@
+# issue: none
+# notes: Generated names cannot capture a user column. Exercise both arms
+# notes: with a user-supplied threshold in the optional's environment.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Person {
+    handle: String @key
+    age: I32
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"handle":"ada","age":36}}
+{"type":"Person","data":{"handle":"bob","age":25}}
+{"edge":"Knows","from":"ada","to":"bob"}
+
+--- query
+query friends() {
+    match {
+        $p: Person, let $_opt = 30,
+        optional { $f: Person, $p knows $f, $f.age < $_opt }
+    }
+    return { $p.handle, $f.handle, $_opt }
+}
+--- expect unordered
+{"p.handle":"ada","f.handle":"bob","_opt":30}
+{"p.handle":"bob","_opt":30}
+--- expect shape
+p.handle: String
+f.handle: String?
+_opt: I64

@@ -46,7 +46,7 @@ load validate unique node:Person unique [code]: access probe
 load executed: partitions 1 rows 2
 
 --- query
-query people() { match { $p: Person } return { count($p) as n } }
+query people() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 10}
 --- expect shape

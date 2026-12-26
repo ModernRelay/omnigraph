@@ -20,15 +20,15 @@ formats! {
     }
 
     bound("plan.bound", "omnigraph-planner", Artifact("saved bound plan"), Json("bound_plan_version"), Immutable) {
-        V12 = 12 => ["load"], ["save"], [Specimen];
+        V21 = 21 => ["load"], ["save"], [Specimen];
     }
     replay("plan.replay", "omnigraph-planner", Artifact("replay envelope"), Json("replay_version"), Immutable) {
         V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     rules("plan.rules", "omnigraph-planner", Nested("plan.replay"), Json("rules_version"), Immutable) {
-        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        V3 = 3 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     semantics("plan.semantics", "omnigraph-planner", Nested("plan.replay"), Json("semantics_version"), Immutable) {
-        V4 = 4 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        V5 = 5 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
 }

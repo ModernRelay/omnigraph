@@ -233,7 +233,7 @@ node Document {
 
         let deleted = db.mutate_with_receipt(
             "main",
-            "query del() { delete Document where slug != \"\" }",
+            "query del() { match { $x: Document, $x.slug != \"\" }  delete $x }",
             "del",
             &ParamMap::new(),
         ).await.unwrap().commit.unwrap();
@@ -485,7 +485,7 @@ async fn changes_page_unproven_op_scan_term_grows_with_table_extent() {
             let deleted = db
                 .mutate_with_receipt(
                     "main",
-                    "query del() { delete Person where name = \"p00000\" }",
+                    "query del() { match { $x: Person, $x.name = \"p00000\" }  delete $x }",
                     "del",
                     &ParamMap::new(),
                 )
@@ -1825,7 +1825,7 @@ async fn graph_diff_to_a_commit_id_takes_the_route_its_lineage_allows() {
         let snapshot = db
             .mutate_with_receipt(
                 "main",
-                "query touch() as unattached branch {\n    update Person set { age: 9 } where name = \"p030\"\n}",
+                "query touch() as unattached branch {\n    match { $p: Person, $p.name = \"p030\" }\n    update $p set { age: 9 }\n}",
                 "touch",
                 &ParamMap::new(),
             )
@@ -1881,7 +1881,7 @@ async fn diff_of_a_column_patch_commit_takes_row_identity_issue_1264() {
             .graph_commit_id;
         db.mutate(
             "main",
-            "query bump() { update Doc set { score: 3 } where age >= 32 }",
+            "query bump() { match { $x: Doc, $x.age >= 32 }  update $x set { score: 3 } }",
             "bump",
             &ParamMap::new(),
         )

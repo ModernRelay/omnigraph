@@ -115,9 +115,9 @@ query p17() { insert Person { name: "p17", age: 17 } }
 --- restart
 
 --- query
-query count() {
+query count_people() {
     match { $p: Person }
-    return { count($p) as n }
+    return { count($p) as $n }
 }
 
 --- expect unordered
@@ -129,7 +129,7 @@ n: I64
 --- query
 query young() {
     match {
-        $p: Person
+        $p: Person,
         $p.age < 3
     }
     return { $p.name, $p.age }

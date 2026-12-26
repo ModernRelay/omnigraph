@@ -33,7 +33,7 @@ fn bench_results_graph_case_pins_the_schema_file_and_every_stored_query() {
         let text = read(&path);
         assert!(
             queries.contains(&text.trim()),
-            "{}: the case does not run the stored query as written",
+            "{}: the case does not run the stored query as $written",
             path.display()
         );
         stored += 1;

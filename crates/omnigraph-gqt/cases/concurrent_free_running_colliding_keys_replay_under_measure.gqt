@@ -22,7 +22,7 @@ north: ok
 south: ok
 
 --- query
-query on_main() { match { $r: Reading } return { count($r) as readings } }
+query on_main() { match { $r: Reading } return { count($r) as $readings } }
 --- expect unordered
 {"readings": 3}
 --- expect shape

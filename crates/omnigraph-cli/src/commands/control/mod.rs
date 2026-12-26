@@ -394,6 +394,22 @@ fn query_specs_by_graph<'a>(
     Ok(selected.into_values())
 }
 
+/// The registry's queries that fail to parse, each a breakage with its
+/// refusal.
+fn unavailable_issues(registry: &QueryRegistry) -> Vec<QueriesIssue> {
+    registry
+        .unavailable()
+        .map(|unavailable| QueriesIssue {
+            query: unavailable.name.clone(),
+            message: unavailable.message.clone(),
+            diagnostic: unavailable
+                .diagnostic
+                .as_ref()
+                .map(omnigraph_api_types::DiagnosticOutput::from),
+        })
+        .collect()
+}
+
 fn registry_load_issues(errors: Vec<omnigraph_server::queries::LoadError>) -> Vec<QueriesIssue> {
     errors
         .into_iter()
@@ -426,13 +442,15 @@ pub(crate) async fn execute_queries_validate(
     for (serving_graph, specs) in
         query_specs_by_graph(&snapshot.graphs, snapshot.queries, graph, binding.uri())?
     {
-        let registry = match QueryRegistry::from_specs(specs) {
+        let registry = match QueryRegistry::from_specs_per_query(specs) {
             Ok(registry) => registry,
             Err(errors) => {
                 breakages.extend(registry_load_issues(errors));
                 continue;
             }
         };
+        total += registry.unavailable().count();
+        breakages.extend(unavailable_issues(&registry));
         let graph_binding = binding.for_uri(&serving_graph.root.to_string_lossy())?;
         let db = crate::admission::open_read_only_with_binding(
             &graph_binding,
@@ -486,11 +504,12 @@ pub(crate) async fn execute_queries_list(
 ) -> Result<()> {
     let snapshot = read_serving_snapshot_or_report(binding).await?;
     let mut queries = Vec::new();
+    let mut unavailable = Vec::new();
     for (serving_graph, specs) in
         query_specs_by_graph(&snapshot.graphs, snapshot.queries, graph, binding.uri())?
     {
         let graph_id = &serving_graph.graph_id;
-        let registry = QueryRegistry::from_specs(specs).map_err(|errors| {
+        let registry = QueryRegistry::from_specs_per_query(specs).map_err(|errors| {
             color_eyre::eyre::eyre!(
                 "stored-query registry for graph `{graph_id}` failed to load:\n  {}",
                 errors
@@ -501,6 +520,10 @@ pub(crate) async fn execute_queries_list(
             )
         })?;
 
+        unavailable.extend(registry.unavailable().map(|q| output::UnavailableEntry {
+            graph_id: graph_id.clone(),
+            query: omnigraph_server::api::unavailable_query_output(q),
+        }));
         queries.extend(registry.iter().map(|q| {
             QueriesListItem {
                 graph_id: graph_id.clone(),
@@ -518,13 +541,21 @@ pub(crate) async fn execute_queries_list(
                         name: p.name.clone(),
                         type_name: p.type_name.clone(),
                         nullable: p.nullable,
+                        default: p.default.as_ref().map(omnigraph_api_types::literal_json),
                     })
                     .collect(),
             }
         }));
     }
 
-    output::write_queries_list(&QueriesListOutput { queries }, json, stdout)?;
+    output::write_queries_list(
+        &QueriesListOutput {
+            queries,
+            unavailable,
+        },
+        json,
+        stdout,
+    )?;
     Ok(())
 }
 
@@ -548,11 +579,12 @@ mod tests {
         }];
         let mut registries = query_specs_by_graph(&graphs, queries, None, "cluster")
             .unwrap()
-            .map(|(_, specs)| QueryRegistry::from_specs(specs));
-        let failures = registries.next().unwrap().unwrap_err();
+            .map(|(_, specs)| QueryRegistry::from_specs_per_query(specs));
+        let registry = registries.next().unwrap().unwrap();
+        assert!(registry.lookup("broken").is_none());
         let output = QueriesValidateOutput {
             ok: false,
-            breakages: registry_load_issues(failures),
+            breakages: unavailable_issues(&registry),
             warnings: Vec::new(),
         };
         let json = serde_json::to_value(output).unwrap();

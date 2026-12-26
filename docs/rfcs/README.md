@@ -52,8 +52,9 @@ RFCs 0001 to 0068 use `NNNN-kebab-title.md`, the heading
 closed at 0068: no new number is allocated, and `scripts/check-docs.py`
 rejects any numbered filename outside the allocated and reserved numbers it
 lists. Numbers reserved by PRs that were open
-when the namespace closed (0047 and 0048 by PR #606, carried on by PR #791
-and PR #793; 0050 by the
+when the namespace closed (0047 and 0048 by PR #606, 0047 carried on by
+PR #791 and 0048 by PR #793 until its content was folded into the
+[GQ 3 RFC](2026-11-07-gq-3.md) on 2026-11-07, leaving 0048 unused; 0050 by the
 `rfc/0050-engine-crate-topology` branch; 0056 by PR #670; 0059 by PR #675;
 0060 by PR #677; 0067 and 0068 by PR #725) may still land under their
 reserved numbers. Every other gap
@@ -192,6 +193,7 @@ then dated RFCs by date.
 | [0015](0015-ingest-embeddings.md) | Ingest-time `@embed` reconciliation | maintainer | draft | not-started |
 | [2026-09-30](2026-09-30-schema-contract-in-manifest.md) | Schema contract in the manifest | maintainer | draft | in-progress |
 | [2026-10-15](2026-10-15-bulk-load-as-a-query-plan.md) | Bulk load as a query plan | maintainer | draft | partial |
+| [2026-11-07](2026-11-07-gq-3.md) | GQ 3: the language, its search contracts, one break and the programme | maintainer | draft | in-progress |
 | [2026-11-09](2026-11-09-writer-epoch-fence.md) | Writer epoch fence on the branch manifest | maintainer | draft | in-progress |
 | [2026-11-26](2026-11-26-graph-writes-through-one-log.md) | Graph writes through one log: WAL, group commit, memtable | maintainer | draft | not-started |
 | [2026-12-02](2026-12-02-infrastructure-for-specialized-storage-formats.md) | Infrastructure for specialized storage formats: the catalog writer | maintainer | draft | partial |

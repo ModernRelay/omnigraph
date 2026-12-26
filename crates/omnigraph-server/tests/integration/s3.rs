@@ -166,7 +166,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         fs::write(
             dir.path().join("people.gq"),
-            "query find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name }\n}\n",
+            "query find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n",
         )
         .unwrap();
         fs::write(
@@ -233,7 +233,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     let load = IngestRequest {
         branch: None,
         from: None,
-        mode: LoadMode::Append,
+        mode: LoadMode::Insert,
         data: json!({
             "type": "Person",
             "data": {
@@ -272,7 +272,7 @@ async fn server_boots_cluster_from_bare_storage_uri_and_serves_query() {
     let missing = IngestRequest {
         branch: None,
         from: None,
-        mode: LoadMode::Append,
+        mode: LoadMode::Insert,
         data: json!({
             "type": "Person",
             "data": {
@@ -367,7 +367,7 @@ async fn server_boots_azure_cluster_from_bare_storage_uri_and_serves_query() {
         .unwrap();
         fs::write(
             dir.path().join("people.gq"),
-            "query find_person($name: String) {\n  match { $p: Person { name: $name } }\n  return { $p.name }\n}\n",
+            "query find_person($name: String) {\n  match { $p: Person, $p.name = $name }\n  return { $p.name }\n}\n",
         )
         .unwrap();
         fs::write(

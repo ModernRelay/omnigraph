@@ -20,7 +20,7 @@ node T3 { key: String @key value: I64 }
 {"type":"T3","data":{"key":"row","value":0}}
 
 --- query branch: main
-query current_rows() { match { $r: T0 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T0 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -28,7 +28,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T1 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T1 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -36,7 +36,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T2 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T2 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape
@@ -44,7 +44,7 @@ key: String
 value: I64
 
 --- query branch: main
-query current_rows() { match { $r: T3 } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: T3 } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"row","value":0}
 --- expect shape

@@ -5,15 +5,17 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use omnigraph::Session;
 use omnigraph::db::Omnigraph;
+use omnigraph::db::ReadTarget;
 use omnigraph::error::OmniError;
 use omnigraph::storage::StorageAdapter;
-use omnigraph_compiler::QueryResult;
+use omnigraph_compiler::ir::core::CoreRead;
+use omnigraph_compiler::{ParamMap, QueryResult};
 use serde_json::Value;
 
 use crate::concurrent::{ConcurrentStep, Pass, permutation};
 use crate::runner_config::SeamDirective;
 use crate::served::ServerTarget;
-use crate::{Case, Item, Step, StepFail};
+use crate::{Case, Item, ReferenceRefusal, Step, StepFail};
 
 /// The most workers one label of a block declares on a host with a scripted
 /// clock (the plain host, the DST runner); a measuring host sets its own.
@@ -47,8 +49,9 @@ pub fn admit_workers_within(
     Ok(())
 }
 
-/// A host without the DST runner's gate accepts no seam or scripted block.
-/// Each block must fit the worker bound `bound` gives it on `host`.
+/// The admission of a host without the DST runner's gate: no seam, no
+/// scripted block, and no block over the worker bound `bound` gives it on
+/// `host`.
 pub fn admit_ungated_case(
     case: &Case,
     host: &str,
@@ -63,8 +66,11 @@ pub fn admit_ungated_case(
     admit_workers_within(case, host, bound)
 }
 
-/// The host admits the case, reopens its store, arms seams around a step
-/// and runs concurrent blocks. An [`Observer`] watches the run.
+/// The half of a run that changes what a step does: the store a restart
+/// reopens, the seam armed around a step, how a concurrent block runs,
+/// whether a read step is compared with the core reference interpreter and
+/// a plan with its `--- expect plan`, and whether the case is admitted at
+/// all. One per run; what only watches a step is an [`Observer`].
 pub trait ExecutionHost: Sync {
     type StepGuard: Send;
 
@@ -74,7 +80,6 @@ pub trait ExecutionHost: Sync {
 
     fn arm_seams(&self, seams: &[SeamDirective], step: &Step) -> Result<Self::StepGuard, String>;
     fn finish_seams(&self, guard: Self::StepGuard) -> Result<(), String>;
-
     /// Reopens the current store; hosts may replace generation-scoped storage decorators here.
     fn reopen<'a>(
         &'a self,
@@ -87,6 +92,37 @@ pub trait ExecutionHost: Sync {
                 None => Omnigraph::open(uri).await,
             }
         }
+        .boxed()
+    }
+
+    /// Whether this host holds a step's `--- expect plan` against the plan
+    /// it ran. A physical-layout variant (`gq_layout_tests.rs`) does not: a
+    /// plan claim names the access path of the case's own layout, while the
+    /// rows, shapes and refusals hold under every layout.
+    fn checks_plans(&self) -> bool {
+        true
+    }
+
+    /// Whether this host compares every read step with the core reference
+    /// interpreter: the GQT runner on the direct engine does; DST, served
+    /// and measuring executors run the case without it.
+    fn compares_reference(&self) -> bool {
+        false
+    }
+
+    /// The core reference interpreter's outcome for `read` over `target`
+    /// of the case session: its rows, or its refusal. `Err` is a failure to
+    /// reach the interpreter at all (the export, the host).
+    fn reference_rows<'a>(
+        &'a self,
+        _session: &'a Session,
+        _read: &'a CoreRead,
+        _target: &'a ReadTarget,
+        _params: &'a ParamMap,
+    ) -> BoxFuture<'a, Result<Result<Vec<Value>, ReferenceRefusal>, String>> {
+        futures::future::ready(Err(
+            "unsupported_environment: reference comparison requires the GQT runner".into(),
+        ))
         .boxed()
     }
 

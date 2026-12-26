@@ -821,11 +821,11 @@ async fn write_preparation_manifest_read_failures_carry_before_effect_evidence()
     let merge_error = db.branch_merge("refusal-probe", "main").await.unwrap_err();
     let data = r#"{"type":"Person","data":{"name":"blocked","age":12}}"#;
     let load_error = db
-        .load("main", data, omnigraph::loader::LoadMode::Append)
+        .load("main", data, omnigraph::loader::LoadMode::Insert)
         .await
         .unwrap_err();
     let graph_batch_error = db
-        .load_graph_batch("main", data, omnigraph::loader::LoadMode::Append)
+        .load_graph_batch("main", data, omnigraph::loader::LoadMode::Insert)
         .await
         .unwrap_err();
     let fork_load_error = db
@@ -833,7 +833,7 @@ async fn write_preparation_manifest_read_failures_carry_before_effect_evidence()
             "load-probe",
             Some("main"),
             data,
-            omnigraph::loader::LoadMode::Append,
+            omnigraph::loader::LoadMode::Insert,
             None,
         )
         .await

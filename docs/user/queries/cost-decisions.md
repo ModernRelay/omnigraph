@@ -16,8 +16,7 @@ holds none), `rows_of`: the `id` of the physical node whose output rows
 the rule's row estimate stands for, and `margin`: the comparison the rule
 made, both sides as it computed them. That node's row of the run's
 [profile](explain.md#profile) holds the rows that flowed, its `actual_rows`.
-The second arm of an `rrf` plan is a copy of the first: a decision made
-under the fusion has one record, which names the first arm's node.
+Each arm of an `rrf` plan has its own nodes and estimates.
 
 | `pass` | `chosen` | Decided for | Row estimate | Other inputs |
 |---|---|---|---|---|
@@ -71,11 +70,12 @@ the number is redone from the document alone:
 | `scan` | `table_rows`, the manifest count; `key_bound` and `unique_bound`, the bound a whole-key or unique equality or list membership gives (`null` without one; the server's plan source reports no unique properties yet, so `unique_bound` is `null` and a `@unique` equality is priced as a factor); `factors`, one per other bounded property: `property`, `values`, `distinct` (the source's distinct count, or 100 when `defaulted`); `unbounded_filters`, the pushed conjuncts none of them reads (a range, a comparison of two columns) | `exact` with no bound, no factor and no unbounded filter; `at_most` under a bound or an unbounded filter, which only removes rows; `estimate` under factors |
 | `dependent_fraction` | `input_rows`, `bound`, `table_rows`: a traversal's destination keeps its input scaled by its own bound over the table | `estimate` |
 | `fanout` | `input_rows`, `edge_count`, `src_node_count`, `dst_node_count`, `fanout`, `hops`, `ceiling`: each hop multiplies its rows by `fanout`, the edges per source (at least one; an undirected hop counts every edge at both of its ends, and the hop's direction is read from the node's `edges`, not from these inputs), and stops at `ceiling`, the larger of `dst_node_count` and the edges counted the same way times the input's rows per source (`input_rows` over `src_node_count`, rounded up), never above `input_rows` times `dst_node_count`. An edge type that stores both directions of a pair is counted twice on an undirected hop, which returns each neighbour once. A document before `explain_version` 9 counts an undirected hop's edges once in both keys, and its `ceiling` has no rows-per-source factor | `estimate` |
-| `pass_through` | `input_rows`, `input_kind`: a filter, projection, sort, diff, text search, rank fusion, anti join, aggregate, validation or column hydration keeps its input's estimate; `narrows` is true for the ones that only remove rows (filter, diff, text search, anti join, aggregate) | the input's; `at_most` when a narrowing node has an `exact` input |
+| `pass_through` | `input_rows`, `input_kind`: a filter, projection, sort, diff, scoring, target cut, let, anti join, aggregate, validation or column hydration keeps its input's estimate; `narrows` is true for the ones that only remove rows (filter, diff, scoring, target cut, anti join, aggregate) | the input's; `at_most` when a narrowing node has an `exact` input |
 | `limit_cap`, `nearest_k` | `input_rows`, `input_kind`, `cap` or `k` | `at_most` when the cap is below the input's rows, else the input's (a cap equal to an exact input leaves the rows exact) |
+| `input_sum` | `inputs` lists each arm’s row count and kind. A union adds the counts. Fusion can collapse duplicate targets (`deduplicate`). | `estimate` if any arm is estimated, otherwise `at_most` for fusion or a bounded arm, otherwise `exact` |
 | `join_product` | `left_rows`, `right_rows` | `estimate` |
-| `outer_rows` | `rows`, the rows of a correlated block's input | `estimate` |
-| `constant` | `rows`: a metadata count, a fragment write | `exact` |
+| `outer_rows` | `rows`, the input count for a correlated block or optional join | `estimate` |
+| `constant` | `rows`: a scalar read’s starting row, a metadata count, a fragment write | `exact` |
 | `source_bound` | `source_bytes`: a CSV source's bound, every field at least one byte | `at_most` |
 | `delta_rows` | `rows`: a staged delta, already in memory | `exact` |
 
@@ -92,8 +92,10 @@ the `expand_mode` record of a hop that starts from them holds `frontier_rows`
 `18446744073709551615`, its destination keeps `id_lookup`, and a block nested
 in it stays `correlated` with no record. `null` is left where no rule gives a
 number: a type the snapshot holds no count for, an `Expand` over an edge
-selection and every node estimated from its rows, the second arm of an `rrf`
-(a copy of the first), and every node of a branch diff or a merge. A `.gqt`
+selection and nodes estimated from its rows, a `Correlate` result whose inline
+read can group or limit rows per input, and the nodes of a branch diff or a
+merge. The inner plans of optional matches and correlated inline reads use
+the immediately enclosing input count, just like correlated anti joins. A `.gqt`
 run holds every inspected query's plan to that list. A saved plan keeps each
 record with its node's properties, so a replay prints the same document. The
 [profile](explain.md#profile) prints the same `estimate` on each node row
@@ -126,12 +128,12 @@ cost less, and each decision is made again alone: a different choice upstream
 does not reach the rows after it. When `drained` is not `true` the count is a
 lower bound, and so is what the rule chooses from it. An `anti_join_strategy`
 decision has no row, since a run executes one of the block's two inner trees.
-A decision under an `rrf` fusion is made again from its first arm's rows.
+Each decision inside an `rrf` arm uses that arm’s own `rows_of` node.
 
 ## Run-time choices
 
-A plan declares where a run may leave the planned side: an `Expand`'s
-`alternatives`, the `fallback` of a `HashJoin` or of an `exists` block. The
+The profile records run-time choices for an `Expand` with `alternatives` and
+for a `HashJoin` or an `exists` block with a `fallback`. The
 run takes the other side when a cost rule, asked again with a number the run
 counted, says so, or when the memory pool refuses a hash join's build. Each
 such ask or refusal is one `node` `switch` row of the
@@ -168,6 +170,9 @@ can. `refused_bytes` follows what else the query held when the pool refused.
 Where one traversal builds the CSR while another runs, the second one's
 `csr_ready` and the batch at which it leaves its indexed scan follow the
 schedule.
+
+For a BM25 `Score`, the node’s `ran` field shows `one_pass` or `two_pass`.
+This choice has no separate `switch` row.
 
 A traversal whose mode was pinned, chosen without statistics or admitted by a
 work budget asks no rule and has no row, as it has no decision record. Neither

@@ -1,6 +1,8 @@
 # issue: 1650
 # red_on: b28cd8b0, the mixed list selects and deletes the neighbor at 2^53.
 # notes: contract: read:10, write:1. Integer membership agrees with scalar equality even beside a fraction.
+# notes: limits uses the reviewed T3 edit to the I64 maximum. No seed row has that value.
+# notes: out_of_range keeps the original literal and must still fail.
 # notes: Check the surviving keys too. A delete can report the expected count for the wrong row.
 
 --- runner
@@ -29,7 +31,7 @@ node P {
 
 --- query
 query equalities() {
-    match { $p: P $p.n = 9007199254740993 or $p.n = 2.0 }
+    match { $p: P, $p.n = 9007199254740993 or $p.n = 2.0 }
     return { $p.slug }
 }
 
@@ -42,7 +44,7 @@ p.slug: String
 
 --- query
 query membership() {
-    match { $p: P $p.n in [9007199254740993, 2.0] }
+    match { $p: P, $p.n in [9007199254740993, 2.0] }
     return { $p.slug }
 }
 
@@ -58,9 +60,9 @@ query projected() {
     match { $p: P }
     return {
         $p.slug,
-        [0.5, 9007199254740993] contains $p.n as signed,
-        $p.u in [18446744073709551615, 0.5] as unsigned,
-        $p.u in [18446744073709551615, -1.0] as negative
+        $p.n in [0.5, 9007199254740993] as $signed,
+        $p.u in [18446744073709551615, 0.5] as $unsigned,
+        $p.u in [18446744073709551615, -1.0] as $negative
     }
 }
 
@@ -81,9 +83,9 @@ query limits() {
     match { $p: P }
     return {
         $p.slug,
-        $p.u in [2, 18446744073709551616.0] as widened,
-        $p.n in [9223372036854775808, 0.5] as impossible,
-        9007199254740993 in [9007199254740992, 0.5] as folded
+        $p.u in [2, 18446744073709551616.0] as $widened,
+        $p.n in [9223372036854775807, 0.5] as $impossible,
+        9007199254740993 in [9007199254740992, 0.5] as $folded
     }
 }
 
@@ -101,7 +103,7 @@ folded: Bool
 
 --- query
 query negated() {
-    match { $p: P not ($p.u in [0.5, 18446744073709551615]) }
+    match { $p: P, not ($p.u in [0.5, 18446744073709551615]) }
     return { $p.slug }
 }
 
@@ -114,14 +116,14 @@ p.slug: String
 
 --- mutate
 query update_one() {
-    update P set { u: 3 } where u in [18446744073709551614, 0.5]
+    match { $x: P, $x.u in [18446744073709551614, 0.5] } update $x set { u: 3 }
 }
 
 --- expect affected: nodes=1 edges=0
 
 --- mutate
 query delete_named_rows() {
-    delete P where n in [9007199254740993, 2.0]
+    match { $x: P, $x.n in [9007199254740993, 2.0] } delete $x
 }
 
 --- expect affected: nodes=2 edges=0
@@ -139,3 +141,11 @@ query survivors() {
 --- expect shape
 p.slug: String
 p.u: U64?
+
+--- query
+query out_of_range() {
+    match { $p: P }
+    return { $p.n in [9223372036854775808, 0.5] as $impossible }
+}
+
+--- expect error: T3: property `n` has type I64? but got 9223372036854775808
