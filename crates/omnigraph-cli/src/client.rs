@@ -807,9 +807,10 @@ impl GraphClient {
                 uri, binding, base, ..
             } => {
                 let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
-                let snapshot = db.snapshot_of(ReadTarget::branch(branch)).await?;
-                let internal_schema_version = db.internal_schema_version_at(&snapshot).await?;
-                snapshot_payload(branch, &snapshot, internal_schema_version)
+                let resolved = db.resolved_target(ReadTarget::branch(branch)).await?;
+                let internal_schema_version =
+                    db.internal_schema_version_at(&resolved.snapshot).await?;
+                snapshot_payload(branch, resolved, internal_schema_version)
                     .map_err(|error| eyre!(error))
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("snapshot")),

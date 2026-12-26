@@ -7039,6 +7039,13 @@ fn snapshot_json_returns_graph_version_and_datasets() {
     let payload: Value = serde_json::from_slice(&output.stdout).unwrap();
 
     assert_eq!(payload["graph_branch"], "main");
+    let history = parse_stdout_json(&output_success(
+        cli()
+            .args(["commit", "list", "--limit", "1", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let head = history["head_commit_id"].as_str().unwrap();
+    assert_eq!(payload["graph_commit_id"], head);
     assert!(payload.get("branch").is_none());
     assert!(payload.get("manifest_version").is_none());
     assert!(payload.get("tables").is_none());
@@ -7062,6 +7069,28 @@ fn snapshot_json_returns_graph_version_and_datasets() {
         person["native_dataset_branch"].is_null() || person["native_dataset_branch"].is_string()
     );
     assert_eq!(person["entity_count"], 4);
+
+    let fork = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "create", "feature", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let snapshot = parse_stdout_json(&output_success(
+        cli()
+            .args(["snapshot", "--branch", "feature", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let query = parse_stdout_json(&output_success(
+        cli()
+            .args(["query", "--branch", "feature", "--json", "-e"])
+            .arg("query people() { match { $p: Person } return { $p.name } }")
+            .arg("--target")
+            .arg(&graph),
+    ));
+    assert_eq!(snapshot["graph_branch"], "feature");
+    assert_eq!(snapshot["graph_commit_id"], head);
+    assert_eq!(snapshot["graph_commit_id"], fork["from_commit_id"]);
+    assert_eq!(snapshot["graph_commit_id"], query["graph_commit_id"]);
 }
 
 #[test]
@@ -7094,6 +7123,14 @@ fn snapshot_human_output_uses_graph_and_dataset_vocabulary() {
 
     assert!(stdout.contains("graph_branch: main"));
     assert!(stdout.contains("graph_manifest_version:"));
+    let history = parse_stdout_json(&output_success(
+        cli()
+            .args(["commit", "list", "--limit", "1", "--json", "--target"])
+            .arg(&graph),
+    ));
+    let head = history["head_commit_id"].as_str().unwrap();
+    let expected = format!("graph_commit_id: {head}");
+    assert!(stdout.lines().any(|line| line == expected));
     assert!(stdout.contains(&format!(
         "internal_schema_version: {}",
         omnigraph::db::manifest::INTERNAL_MANIFEST_SCHEMA_VERSION

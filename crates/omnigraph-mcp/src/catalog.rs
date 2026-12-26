@@ -114,7 +114,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "snapshot",
         title: "Branch snapshot",
         description: &[Text(
-            "Return a branch's current snapshot (default `main`): the graph manifest version, the storage format version and every node and edge table with its entity count. Use it to judge a graph's size before querying.",
+            "Return a branch's current snapshot (default `main`), with the graph manifest version, storage format version, and every node and edge table with its entity count. The `graph_commit_id` identifies the commit those counts reflect, including the inherited commit on a fresh branch.",
         )],
         input: branch_schema,
         output: None,

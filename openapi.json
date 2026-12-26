@@ -14795,7 +14795,7 @@
           "snapshots"
         ],
         "summary": "Read the current snapshot of a branch.",
-        "description": "Returns the graph-manifest version plus per-dataset metadata (path,\npublished dataset version, entity count) for every backing dataset on the\nbranch. Defaults to `main` when `branch` is omitted. Read-only.",
+        "description": "Returns the effective graph commit, manifest version, and per-dataset\nmetadata (path, published dataset version, entity count) from one pinned\nbranch snapshot. Defaults to `main` when `branch` is omitted. Read-only.",
         "operationId": "snapshot",
         "parameters": [
           {
@@ -18580,6 +18580,13 @@
           },
           "graph_branch": {
             "type": "string"
+          },
+          "graph_commit_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Effective graph head commit id from the same pinned manifest as the\ndatasets. A fresh branch reports its inherited commit. Omitted when\nthe snapshot has no graph commit."
           },
           "graph_manifest_version": {
             "type": "integer",

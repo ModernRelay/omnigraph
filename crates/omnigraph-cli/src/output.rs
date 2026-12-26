@@ -1082,21 +1082,22 @@ pub(crate) fn render_annotations(
         .join(", ")
 }
 
-pub(crate) fn write_snapshot_human(
-    graph_branch: &str,
-    graph_manifest_version: u64,
-    internal_schema_version: u32,
-    entries: &[SnapshotDatasetOutput],
-    writer: &mut dyn Write,
-) -> Result<()> {
-    writeln!(writer, "graph_branch: {}", graph_branch)?;
-    writeln!(writer, "graph_manifest_version: {}", graph_manifest_version)?;
+pub(crate) fn write_snapshot_human(output: &SnapshotOutput, writer: &mut dyn Write) -> Result<()> {
+    writeln!(writer, "graph_branch: {}", output.graph_branch)?;
+    writeln!(
+        writer,
+        "graph_manifest_version: {}",
+        output.graph_manifest_version
+    )?;
+    if let Some(id) = &output.graph_commit_id {
+        writeln!(writer, "graph_commit_id: {id}")?;
+    }
     writeln!(
         writer,
         "internal_schema_version: {}",
-        internal_schema_version
+        output.internal_schema_version
     )?;
-    for entry in entries {
+    for entry in &output.datasets {
         writeln!(
             writer,
             "{} type '{}' published_dataset_version={} native_dataset_branch={} entities={}",
