@@ -244,8 +244,8 @@ curl -H "Authorization: Bearer $TOKEN" -H "Omnigraph-Http-Api: 1" \
 With the [readers policy](#bind-a-policy), `act-alice` gets:
 
 ```json
-{"actor_id":"act-alice","graph_id":"knowledge","graph_wide":["read","invoke_query"],
- "branch":"feature","target_branch":"main","actions":["read"]}
+{"actor_id":"act-alice","graph_id":"knowledge","graph_wide":["read","invoke_query"],"branch":"feature","branch_protected":false,
+ "target_branch":"main","target_branch_protected":false,"actions":["read"]}
 ```
 
 - `client_id` appears when the credential is a verified OIDC access token: the
@@ -267,12 +267,15 @@ With the [readers policy](#bind-a-policy), `act-alice` gets:
   explicit `--claim`. The access report omits that direct action.
 - With `target_branch` as well, `actions` also lists `branch_create` from
   `branch` into the target and `branch_merge` of `branch` into it.
+- `branch_protected` and `target_branch_protected` say whether `protected_branches`
+  lists each named branch, alike for every caller. Protection alone allows or
+  denies nothing. An absent field means no branch, no policy or an older server.
 
 The route evaluates the installed policy for the caller's resolved actor, each
 action shaped as the route that performs it shapes it, so it answers exactly as
 those routes decide. It needs no action of its own, reads no graph data, and
-judges branches by name without checking that they exist. It names actions,
-never the rules behind them, and reveals nothing about other actors. A
+judges branches by name without checking that they exist. It never names the
+rules behind its answers and reveals nothing about other actors. A
 credential on a graph without a policy gets nothing (a static token gets `read`
 when the server sets `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1`), as those routes
 decide; a server without

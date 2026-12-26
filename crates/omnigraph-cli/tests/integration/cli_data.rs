@@ -7816,6 +7816,12 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
         ("review", "main", false),
     ] {
         let report = access(Some("act-bruno"), source, Some(target));
+        assert_eq!(report["branch_protected"], source == "main", "{report}");
+        assert_eq!(
+            report["target_branch_protected"],
+            target == "main",
+            "{report}"
+        );
         for action in ["branch_create", "branch_merge"] {
             let action = action.to_string();
             assert_eq!(
@@ -7851,6 +7857,25 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     let nobody = decide(None, "feature");
     assert!(actions(&nobody, "graph_wide").is_empty(), "{nobody}");
     assert!(actions(&nobody, "actions").is_empty(), "{nobody}");
+    // The policy protects a name whoever asks, and says nothing about a
+    // branch nobody named.
+    for (report, protected) in [(&nobody, false), (&feature, false), (&main, true)] {
+        assert_eq!(report["branch_protected"], protected, "{report}");
+        assert!(report.get("target_branch_protected").is_none(), "{report}");
+    }
+    let text = output_success(
+        cli()
+            .arg("access")
+            .arg("--target")
+            .arg(cluster.path())
+            .args(["--graph", "knowledge", "--as", "act-bruno"])
+            .args(["--branch", "main", "--target-branch", "review"]),
+    );
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("\nbranch main: protected\nbranch review: unprotected\non main: "),
+        "{text}"
+    );
     // A graph the cluster does not apply has no policy to read, so access
     // refuses rather than report every action allowed.
     let unknown = output_failure(
@@ -8019,6 +8044,8 @@ fn access_reports_what_the_caller_may_do_at_a_target() {
     assert_eq!(local["source"], "direct");
     assert_eq!(local["graph_id"], "default", "{local}");
     assert_eq!(local["target_branch"], "feature", "{local}");
+    assert!(local.get("branch_protected").is_none(), "{local}");
+    assert!(local.get("target_branch_protected").is_none(), "{local}");
     for action in [
         "read",
         "change",
@@ -8340,7 +8367,9 @@ fn managed_access_uses_the_selected_identity_and_preserves_branch_scope() {
         200,
         json!({
             "actor_id":"principal:principal-one","graph_id":"knowledge","graph_wide":["read"],
-            "branch":"feature","target_branch":"main","actions":["read","branch_merge"]
+            "branch":"feature","branch_protected":false,
+            "target_branch":"main","target_branch_protected":true,
+            "actions":["read","branch_merge"]
         }),
     )]);
     let (api, tokens) = IntentApiFixture::identity_issuer(&data.origin, 1);

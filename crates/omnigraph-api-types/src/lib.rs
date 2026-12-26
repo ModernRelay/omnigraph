@@ -2578,8 +2578,9 @@ impl From<AccessAction> for omnigraph_policy::PolicyAction {
 }
 
 /// What the caller's own credential may do on one graph, by the graph's
-/// installed policy. It names actions, never the rules that allow them, and
-/// says nothing about any other actor.
+/// installed policy, and whether that policy protects the branches asked
+/// about. It names actions, never the rules that allow them, and says nothing
+/// about any other actor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct AccessOutput {
     /// The actor the credential resolves to. Absent only on a server that runs
@@ -2599,8 +2600,16 @@ pub struct AccessOutput {
     pub graph_wide: Vec<AccessAction>,
     /// The branch asked about, when one was.
     pub branch: Option<String>,
+    /// Whether the installed policy lists `branch` in `protected_branches`,
+    /// the same for every caller. Protection alone decides no action: see
+    /// `actions`. Absent without `branch` and on a graph without a policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_protected: Option<bool>,
     /// The target branch asked about, when one was.
     pub target_branch: Option<String>,
+    /// As `branch_protected`, for `target_branch`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_branch_protected: Option<bool>,
     /// With `branch`, the actions allowed on it, including `branch_delete`,
     /// `commit_publish`, `commit_drop` and `schema_apply` with it as their
     /// target. With `target_branch` as well, also `branch_create` and
@@ -2612,13 +2621,15 @@ impl AccessOutput {
     /// Decide every action in the shape a policy decides it: graph-wide; on
     /// `branch` (`read`, `export`, `change` and `maintain` as the request's
     /// branch, the branch-targeted actions as its target); and from `branch` to
-    /// `target_branch` for `branch_create` and `branch_merge`. `allowed`
-    /// is the decision for one action with its branch and target branch.
+    /// `target_branch` for `branch_create` and `branch_merge`. `policy` is the
+    /// graph's installed policy, which classifies the named branches, and
+    /// `allowed` the decision for one action with its branch and target branch.
     pub fn evaluate<E>(
         actor: Option<String>,
         graph_id: String,
         branch: Option<String>,
         target_branch: Option<String>,
+        policy: Option<&omnigraph_policy::PolicyEngine>,
         mut allowed: impl FnMut(AccessAction, Option<&str>, Option<&str>) -> Result<bool, E>,
     ) -> Result<Self, E> {
         let mut graph_wide = Vec::new();
@@ -2653,12 +2664,15 @@ impl AccessOutput {
                 }
             }
         }
+        let protected = |name: &Option<String>| Some(policy?.is_protected(name.as_deref()?));
         Ok(Self {
             actor_id: actor,
             client_id: None,
             graph_id,
             graph_wide,
+            branch_protected: protected(&branch),
             branch,
+            target_branch_protected: protected(&target_branch),
             target_branch,
             actions,
         })

@@ -32,6 +32,7 @@ groups:
   readers: ["principal:stable_alice"]
   read_only: ["principal:stable_reader"]
   change_only: ["principal:stable_changer"]
+protected_branches: [main]
 rules:
   - id: alice
     allow:
@@ -184,12 +185,14 @@ async fn oidc_mcp_reuses_discovery_cedar_and_stored_read_handlers_without_mutati
         omnigraph_server::GraphId::try_from("default").unwrap(),
     );
     // This admitted identity has no graph grants. Its access report describes
-    // the named branch without opening it, and the response owns no graph lease.
+    // the named branch, protection included, without opening it, and the
+    // response owns no graph lease.
     let mut held = Vec::new();
-    for branch in ["main", "absent"] {
+    for (branch, protected) in [("main", true), ("absent", false)] {
         let expected = json!({
             "actor_id":"principal:stable_bob","client_id":"oauth-client","graph_id":"default",
-            "graph_wide":[],"branch":branch,"target_branch":null,"actions":[]
+            "graph_wide":[],"branch":branch,"branch_protected":protected,
+            "target_branch":null,"actions":[]
         });
         for (request, mcp) in [
             (

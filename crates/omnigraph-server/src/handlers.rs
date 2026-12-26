@@ -956,8 +956,9 @@ pub(crate) async fn resolve_graph_access(
 ///
 /// Evaluates the graph's installed policy for the resolved actor once per
 /// action, with each action's branch and target branch shaped as the route
-/// that performs it shapes them. It needs no graph action itself, reads no
-/// graph data, and never checks whether a named branch exists.
+/// that performs it shapes them, and reports whether that policy protects each
+/// named branch. It needs no graph action itself, reads no graph data, and
+/// never checks whether a named branch exists.
 pub(crate) async fn server_access(
     Extension(access): Extension<GraphAccess>,
     actor: Option<Extension<AuthenticatedActor>>,
@@ -987,6 +988,7 @@ pub(crate) fn access_body(
         graph.graph_id.to_string(),
         query.branch,
         query.target_branch,
+        policy,
         |access, branch, target_branch| {
             let request = PolicyRequest {
                 action: access.into(),
