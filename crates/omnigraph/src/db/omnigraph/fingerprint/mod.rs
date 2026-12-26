@@ -374,7 +374,8 @@ impl Omnigraph {
                 key,
                 true,
                 declared.fields().iter().map(|f| f.name().as_str()),
-            )?;
+            )
+            .await?;
             let content_digest = if mode == FingerprintMode::Flat {
                 flat(&ty, entry, &ds, &mut stats).await?
             } else {

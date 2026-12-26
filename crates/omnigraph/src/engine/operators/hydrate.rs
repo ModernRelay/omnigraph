@@ -366,6 +366,7 @@ impl Hydration {
                 self.snapshot.contract_covers(&binding.table.type_key),
                 properties.iter().copied(),
             )
+            .await
             .map_err(external)?;
             let schema = dataset.schema().project(&properties).map_err(storage)?;
             let store = dataset.object_store(None).await.map_err(storage)?;

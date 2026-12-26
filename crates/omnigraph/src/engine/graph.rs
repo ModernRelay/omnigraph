@@ -543,7 +543,8 @@ pub(super) async fn prepare_selected_edges(
                 env.catalog.system_columns.src,
                 env.catalog.system_columns.dst,
             ],
-        )?;
+        )
+        .await?;
         prepared.push(PreparedEdge {
             dataset,
             probes: endpoint_probes(member.direction, env.catalog.system_columns),
@@ -744,7 +745,8 @@ pub(super) async fn decide_expand_start(
         &edge_table_key,
         snapshot.contract_covers(&edge_table_key),
         [catalog.system_columns.src, catalog.system_columns.dst],
-    )?;
+    )
+    .await?;
     let coverage = named
         .origin
         .runtime_coverage(async {
@@ -988,7 +990,8 @@ where
         [catalog.system_columns.src, catalog.system_columns.dst]
             .into_iter()
             .chain(attach_columns.iter().copied()),
-    )?;
+    )
+    .await?;
     let row_limit = memory.batch_rows();
     let byte_limit = memory.batch_bytes();
     for (probe, orientation) in endpoint_probes(direction, catalog.system_columns)
