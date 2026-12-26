@@ -974,7 +974,7 @@ pub fn record_probe() {
 
 /// Tables whose opens are metadata opens, not data opens. Keep in sync with
 /// `omnigraph-catalog/src/layout.rs`.
-const INTERNAL_TABLE_DIRS: [&str; 2] = ["__manifest", "__history"];
+const INTERNAL_TABLE_DIRS: [&str; 2] = [crate::branch_base::MANIFEST_DIR, "__history"];
 
 fn open_is_internal(uri: &str) -> bool {
     let trimmed = uri.trim_end_matches('/');
@@ -1885,26 +1885,40 @@ pub async fn open_dataset(
 ) -> Result<Dataset> {
     load_recorded(uri, version, session, wrapper)
         .await?
-        .map_err(|error| match error {
-            // These two mean reclaimed history for a pinned read: cleanup removed the
-            // version, or the whole directory of a dropped table. A bare `NotFound`
-            // does not: a live manifest names a missing object, which is corruption or
-            // a store fault, and the change feed would report it as a harmless
-            // retention gap. One case stays undetected: `DatasetNotFound` for a table
-            // that is still current looks like a dropped one. The baseline the feed
-            // then asks for still fails loudly.
-            lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. }
-                if matches!(version, VersionResolution::At(_)) =>
-            {
-                OmniError::HistoricalVersionReclaimed {
-                    published_dataset_version: match version {
-                        VersionResolution::At(version) => version,
-                        VersionResolution::Latest => 0,
-                    },
-                }
-            }
-            error => OmniError::storage(error),
-        })
+        .map_err(|error| open_error(error, version))
+}
+
+/// [`open_dataset`] for `cleanup`, which also opens versions that other tools wrote. It
+/// reads no rows from them and has to keep the files they need, so their bases stay as
+/// they are stored and none is refused ([`crate::branch_base`]).
+pub async fn open_dataset_to_retain(
+    uri: &str,
+    version: VersionResolution,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<Dataset> {
+    load_as_stored(uri, version, session, wrapper)
+        .await?
+        .map_err(|error| open_error(error, version))
+}
+
+fn open_error(error: lance::Error, version: VersionResolution) -> OmniError {
+    match (error, version) {
+        // These two mean reclaimed history for a pinned read: cleanup removed the
+        // version, or the whole directory of a dropped table. A bare `NotFound`
+        // does not: a live manifest names a missing object, which is corruption or
+        // a store fault, and the change feed would report it as a harmless
+        // retention gap. One case stays undetected: `DatasetNotFound` for a table
+        // that is still current looks like a dropped one. The baseline the feed
+        // then asks for still fails loudly.
+        (
+            lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. },
+            VersionResolution::At(published_dataset_version),
+        ) => OmniError::HistoricalVersionReclaimed {
+            published_dataset_version,
+        },
+        (error, _) => OmniError::storage(error),
+    }
 }
 
 /// [`open_dataset`] at exactly `version`, without listing `_versions/`, and with every
@@ -1936,10 +1950,25 @@ pub async fn open_dataset_if_present(
     }
 }
 
-/// The one body of every open above. The inner error is Lance's own load failure, which
-/// each caller reports in its own terms. The outer one is a failure to build the open
-/// or to reach the loaded store.
+/// The one body of every open of a dataset the graph reads. The inner error is Lance's
+/// own load failure, or the refusal of a base outside the opened root, which each caller
+/// reports in its own terms. The outer one is a failure to build the open or to reach
+/// the loaded store.
 async fn load_recorded(
+    uri: &str,
+    version: VersionResolution,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<std::result::Result<Dataset, lance::Error>> {
+    Ok(
+        match load_as_stored(uri, version, session, wrapper).await? {
+            Ok(dataset) => crate::branch_base::follow_opened_root(dataset).await,
+            Err(error) => Err(error),
+        },
+    )
+}
+
+async fn load_as_stored(
     uri: &str,
     version: VersionResolution,
     session: Option<&Arc<lance::session::Session>>,

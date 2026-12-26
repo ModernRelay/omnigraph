@@ -252,6 +252,7 @@ write_surfaces! {
     "db/omnigraph/prepared_create.rs" => WriteProtocol::Exact("quiesced birth settlement: exact init claim, bounded original empty tables, no published manifest or refs") => ["settle_prepared_graph_create_after_quiescence", "settle_prepared_graph_create_after_quiescence_with_storage"],
     "db/omnigraph.rs" => WriteProtocol::Composed("read-write admission + owned local-root create-if-absent capability probe") => ["open", "open_with_storage", "open_with_io_scope", "open_clone"],
     "exec/mutation.rs" => MUTATION_V9 => ["mutate", "mutate_with_receipt", "mutate_as", "mutate_as_with_receipt", "mutate_as_with_expected_head", "mutate_as_with_expected_head_receipt", "mutate_as_with_optional_branch_receipt"],
+    "exec/mutation.rs" => WriteProtocol::Composed("optional branch create, then Mutation v9") => ["mutate_as_with_base_receipt"],
     "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "clear_blob_at_as"],
     "loader/mod.rs" => LOAD_V9 => ["load_jsonl", "load_jsonl_file", "load", "load_with_receipt", "load_file", "load_graph_batch"],
     "loader/mod.rs" => WriteProtocol::Composed("optional branch create, then Load v9") => ["load_as", "load_as_with_receipt", "load_file_as", "load_file_as_with_receipt", "load_graph_batch_as", "load_graph_batch_as_with_receipt", "load_with_options_as", "load_graph_batch_with_options_as"],
@@ -329,6 +330,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
     ("loader/mod.rs", "load_claim_branch"),
+    ("exec/mutation.rs", "mutation_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
     ("db/omnigraph.rs", "poll_change_feed"),
@@ -1209,7 +1211,6 @@ durable_calls! {
     ("db/omnigraph.rs", ".branch_create(", 2, WriteProtocol::NativeRefControl),
     ("db/graph_coordinator.rs", ".create_branch(", 1, WriteProtocol::NativeRefControl),
     ("db/graph_coordinator.rs", ".delete_branch_through(", 1, WriteProtocol::NativeRefControl),
-    ("omnigraph-core/lance_clone.rs", ".create_branch(", 1, WriteProtocol::Composed("scoped native clone index-origin forwarding")),
     ("omnigraph-core/lance_clone.rs", "commit_builder(", 1, WriteProtocol::Composed("the shallow-clone commit that is a branch's tree at the fork point its row on main names, with no ref written (ADR \"Branch existence in the catalog\" §Create)")),
     ("omnigraph-core/lance_clone.rs", ".commit(", 1, WriteProtocol::Composed("Lance commit-handler publication forwarding")),
     ("omnigraph-core/lance_clone.rs", ".delete(", 1, WriteProtocol::Composed("Lance commit-handler deletion forwarding")),
@@ -4252,6 +4253,225 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
         Some(&1),
         "list_branch_contents(dataset: &Dataset) must own the bounded inventory read"
     );
+}
+
+/// Every way a dataset gets a base, opens another version or has its bases read, in the
+/// production code that can reach Lance. `branch_base` derives where a branch's inherited
+/// files are from the opened root (the relocated roots RFC). A bare checkout or a second
+/// reader of `base_paths` would use the location the branch was created at, a manifest
+/// replaced elsewhere keeps Lance's old store for a base, and the rule is safe only while
+/// no other call here can add a base.
+#[test]
+fn a_dataset_base_follows_the_opened_root_in_one_module_issue_1233() {
+    #[rustfmt::skip]
+    const SITES: &[(&str, &str, usize)] = &[
+        // The names of a dataset's bases: the rule and its accessors.
+        ("omnigraph-core/branch_base.rs", "base_paths", 4),
+        ("omnigraph-core/branch_base.rs", "manifest =", 1),
+        ("omnigraph-core/branch_base.rs", "checkout_version", 1),
+        // The one clone: a graph branch.
+        ("omnigraph-core/lance_clone.rs", "Operation::Clone", 1),
+        // `cleanup` keeps what other tools wrote: it opens their versions of a table and
+        // their tagged branches, and reads the bases as they are stored.
+        ("db/omnigraph/promotion.rs", "open_dataset_to_retain", 2),
+        ("db/omnigraph/collector.rs", "checkout_version", 1),
+        ("db/omnigraph/collector.rs", "recorded_bases", 3),
+    ];
+    let src = engine_src_root();
+    let mut found = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, true) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let mut sites = BaseSites::default();
+        sites.visit_file(&parse_rust_source(&contents, &relative));
+        for (what, count) in sites.0 {
+            found.insert((relative.clone(), what), count);
+        }
+    }
+    let expected: BTreeMap<_, _> = SITES
+        .iter()
+        .map(|(file, what, count)| ((file.to_string(), *what), *count))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "open and check out graph datasets through `omnigraph_core::branch_base`"
+    );
+}
+
+#[test]
+fn the_base_guard_counts_every_spelling_in_production_code() {
+    let count = |code: &str| {
+        let mut sites = BaseSites::default();
+        sites.visit_file(&parse_rust_source(code, "sample"));
+        sites.0
+    };
+    for (code, what) in [
+        ("fn f() { ds.checkout_branch(b); }", "checkout_branch"),
+        (
+            "fn f() { Dataset::checkout_version(&ds, 1); }",
+            "checkout_version",
+        ),
+        ("fn f() { ds.manifest().base_paths.len(); }", "base_paths"),
+        (
+            "fn f() { let Manifest { base_paths, .. } = m; }",
+            "base_paths",
+        ),
+        ("fn f() { ds.manifest = m; }", "manifest ="),
+        ("fn f() { Arc::make_mut(&mut ds.manifest); }", "manifest ="),
+        (
+            "fn f() { params.with_initial_bases(b); }",
+            "with_initial_bases",
+        ),
+        (
+            "fn f() { WriteParams { target_bases: Some(b) }; }",
+            "target_bases",
+        ),
+        (
+            "fn f() { Operation::UpdateBases { new_bases }; }",
+            "Operation::UpdateBases",
+        ),
+    ] {
+        assert_eq!(count(code), BTreeMap::from([(what, 1)]), "{code}");
+        assert!(count(&format!("#[cfg(test)] {code}")).is_empty(), "{code}");
+    }
+    assert!(
+        count("fn f() { WriteParams { target_bases: None }; self.manifest = None; }").is_empty()
+    );
+}
+
+/// The calls, fields and literals `a_dataset_base_follows_the_opened_root_in_one_module_issue_1233`
+/// registers, by name.
+#[derive(Default)]
+struct BaseSites(BTreeMap<&'static str, usize>);
+
+impl BaseSites {
+    const CALLS: [&'static str; 14] = [
+        "checkout_version",
+        "checkout_branch",
+        "checkout_latest",
+        "checkout_tag",
+        "add_bases",
+        "shallow_clone",
+        "deep_clone",
+        "target_bases",
+        "target_base_names_or_paths",
+        "with_initial_bases",
+        "with_target_bases",
+        "with_target_base_names_or_paths",
+        "open_dataset_to_retain",
+        "recorded_bases",
+    ];
+    const FIELDS: [&'static str; 4] = [
+        "base_paths",
+        "initial_bases",
+        "target_bases",
+        "target_base_names_or_paths",
+    ];
+
+    fn record(&mut self, name: &str, known: &[&'static str]) {
+        if let Some(name) = known.iter().find(|known| **known == name) {
+            *self.0.entry(name).or_default() += 1;
+        }
+    }
+
+    /// `None` or `Some(..)`: an optional field of Omnigraph's own, or a base left out.
+    fn is_option(expr: &Expr) -> bool {
+        match expr {
+            Expr::Path(path) => path.path.is_ident("None"),
+            Expr::Call(call) => final_path_ident(&call.func).is_some_and(|name| name == "Some"),
+            _ => false,
+        }
+    }
+
+    fn record_manifest_write(&mut self, place: &Expr) {
+        if let Expr::Field(field) = place
+            && matches!(&field.member, syn::Member::Named(name) if name == "manifest")
+        {
+            self.record("manifest =", &["manifest ="]);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for BaseSites {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_fn(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.record(&node.method.to_string(), &Self::CALLS);
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let Some(name) = final_path_ident(&node.func) {
+            self.record(&name, &Self::CALLS);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        if let syn::Member::Named(name) = &node.member {
+            self.record(&name.to_string(), &Self::FIELDS);
+        }
+        visit::visit_expr_field(self, node);
+    }
+
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        if let syn::Member::Named(name) = &node.member {
+            self.record(&name.to_string(), &Self::FIELDS);
+        }
+        visit::visit_field_pat(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        for operation in ["Operation::Clone", "Operation::UpdateBases"] {
+            if syn_path_ends_with(&node.path, &operation.split("::").collect::<Vec<_>>()) {
+                self.record(operation, &["Operation::Clone", "Operation::UpdateBases"]);
+            }
+        }
+        for field in &node.fields {
+            if let syn::Member::Named(name) = &field.member
+                && !matches!(&field.expr, Expr::Path(path) if path.path.is_ident("None"))
+            {
+                self.record(&name.to_string(), &Self::FIELDS);
+            }
+        }
+        visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if !Self::is_option(&node.right) {
+            self.record_manifest_write(&node.left);
+        }
+        visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+        if node.mutability.is_some() {
+            self.record_manifest_write(&node.expr);
+        }
+        visit::visit_expr_reference(self, node);
+    }
 }
 
 /// A branch's writer epoch has one production writer, the claim: one call

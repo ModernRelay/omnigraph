@@ -137,9 +137,13 @@ pub struct BranchCreated {
     pub from_commit_id: String,
 }
 
-/// `Head` names a branch, whose head is read when it is captured.
+/// `Head` names a branch, whose head is read when it is captured, and may
+/// name the commit that head must be.
 enum CreateStart {
-    Head(String),
+    Head {
+        branch: String,
+        expected_head: Option<String>,
+    },
     Commit(GraphCommit),
 }
 
@@ -3107,9 +3111,9 @@ impl Omnigraph {
         }
     }
 
-    /// Decide [`DiffEndpoints::linear_descent`] for a two-point diff, walking from `to`
-    /// in the lineage of the branch that `to_side` names. `false` for a `to` spelled as
-    /// a commit.
+    /// Decide [`DiffEndpoints::linear_descent`] for the page's pinned commits.
+    /// A published commit's first parents are fixed even if its branch moves.
+    /// If its lineage is unavailable, the exact merge needs only the snapshots.
     async fn diff_descends_linearly(
         &self,
         from: &str,
@@ -3117,20 +3121,31 @@ impl Omnigraph {
         to: &str,
         to_side: &DiffReadTarget,
     ) -> Result<bool> {
-        let DiffReadTarget::Branch(resolved) = to_side else {
-            return Ok(false);
+        let branch = match to_side {
+            DiffReadTarget::Branch(resolved) => resolved.branch.as_deref(),
+            DiffReadTarget::Commit(commit) if commit.published => commit.graph_branch.as_deref(),
+            DiffReadTarget::Commit(_) => return Ok(false),
         };
         if to == from {
             return Ok(true);
         }
-        let branch = resolved.branch.as_deref();
         {
             let coord = self.coordinator.load_full();
             if branch == coord.current_branch() {
                 return Self::descends_linearly_from(&coord, from, from_commit, to).await;
             }
         }
-        let cache = self.validated_cached_coordinator(branch).await?;
+        let cache = match self.validated_cached_coordinator(branch).await {
+            Ok(cache) => cache,
+            // The branch a published commit was written on was deleted since:
+            // no live lineage of that name holds it, so take the exact merge.
+            Err(OmniError::BranchNotFound { .. })
+                if matches!(to_side, DiffReadTarget::Commit(_)) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let (_, coord) = cache
             .as_ref()
             .expect("validated authority cache entry is present");
@@ -3886,7 +3901,10 @@ impl Omnigraph {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
                 self.enforce_branch_create_from(&branch, name, actor)?;
-                CreateStart::Head(branch)
+                CreateStart::Head {
+                    branch,
+                    expected_head: None,
+                }
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
@@ -3921,6 +3939,34 @@ impl Omnigraph {
         Box::pin(self.branch_create_from_impl(start, name)).await
     }
 
+    /// [`Self::branch_create_from_as`] at the head of branch `from`, only
+    /// while that head is `expected_head`, the commit a read of `from`
+    /// returns. The create's gates hold `from` still between the comparison
+    /// and the registration, so within one writing process the new branch
+    /// starts at that commit.
+    ///
+    /// # Errors
+    ///
+    /// [`OmniError::PreconditionFailed`] naming `from`, before any effect,
+    /// when its head is another commit.
+    pub(crate) async fn branch_create_from_expected_head_as(
+        &self,
+        from: &str,
+        expected_head: &str,
+        name: &str,
+        actor: Option<&str>,
+    ) -> Result<BranchCreated> {
+        self.enforce_branch_create_from(from, name, actor)?;
+        Box::pin(self.branch_create_from_impl(
+            CreateStart::Head {
+                branch: from.to_string(),
+                expected_head: Some(expected_head.to_string()),
+            },
+            name,
+        ))
+        .await
+    }
+
     async fn branch_create_from_impl(
         &self,
         start: CreateStart,
@@ -3929,7 +3975,7 @@ impl Omnigraph {
         // A commit start clones the branch that wrote the commit, where its version
         // lives.
         let branch = match &start {
-            CreateStart::Head(branch) => normalize_branch_name(branch)?,
+            CreateStart::Head { branch, .. } => normalize_branch_name(branch)?,
             CreateStart::Commit(commit) => match commit.graph_branch.as_deref() {
                 Some(branch) => normalize_branch_name(branch)?,
                 None => None,
@@ -3959,12 +4005,27 @@ impl Omnigraph {
             .await
             .map_err(OmniError::before_effect)?;
         let (mut source_coord, start_record) = match &start {
-            CreateStart::Head(_) => (
-                self.capture_branch_control_source(branch.as_deref())
+            CreateStart::Head { expected_head, .. } => {
+                let source = self
+                    .capture_branch_control_source(branch.as_deref())
                     .await
-                    .map_err(OmniError::before_effect)?,
-                None,
-            ),
+                    .map_err(OmniError::before_effect)?;
+                if let Some(expected) = expected_head {
+                    let actual = source
+                        .effective_graph_head()
+                        .await
+                        .map_err(OmniError::before_effect)?;
+                    if actual.as_deref() != Some(expected.as_str()) {
+                        return Err(OmniError::precondition_failed(
+                            branch.as_deref().unwrap_or("main"),
+                            expected,
+                            actual,
+                        )
+                        .before_effect());
+                    }
+                }
+                (source, None)
+            }
             CreateStart::Commit(commit) => {
                 let (source, record) =
                     Box::pin(self.capture_commit_start_source(branch.as_deref(), commit))
@@ -3986,7 +4047,7 @@ impl Omnigraph {
             .map_err(OmniError::before_effect)?;
         let installed = self.coordinator.load_full();
         let created = match (start, start_record) {
-            (CreateStart::Head(from), _) => BranchCreated {
+            (CreateStart::Head { branch: from, .. }, _) => BranchCreated {
                 from_commit_id: source_coord.branch_create(&target_branch).await?,
                 from,
             },

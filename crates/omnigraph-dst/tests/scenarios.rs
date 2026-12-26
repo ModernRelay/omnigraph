@@ -4777,15 +4777,25 @@ fn writer_claim_cost_rows(replay: &str) -> String {
 }
 
 /// A graph diff's first page and its continuation on a reopened handle, for
-/// the two-point and the branch form, beside one and nine idle branches. A
+/// the two-point form spelled by branch names and by published commit ids,
+/// and for the branch form, beside one and nine idle branches. A
 /// continuation resolves its sides again and opens each token commit through
 /// what reached it, so its rows equal at both sizes and read no more than its
-/// first page.
+/// first page. A side spelled as a commit id walks the lineage of the branch
+/// it was published on; resolving the id on the first page still reads every
+/// live branch, so only that page's rows grow with the idle branches.
 fn diff_cost_rows(replay: &str) -> String {
     use omnigraph::changes::{ChangeFeedScope, GraphDiffRequest, GraphDiffSides};
 
+    #[derive(Clone, Copy)]
+    enum Sides {
+        BranchNames,
+        CommitIds,
+        BranchForm,
+    }
+
     struct DiffCost {
-        branch_form: bool,
+        sides: Sides,
         idle: u64,
         first: &'static str,
         next: &'static str,
@@ -4825,22 +4835,31 @@ fn diff_cost_rows(replay: &str) -> String {
             for i in 0..self.idle {
                 db.branch_create(&format!("idle{i}")).await.unwrap();
             }
+            let head = async |branch: &str| {
+                db.list_commits(Some(branch)).await.unwrap()[0]
+                    .graph_commit_id
+                    .clone()
+            };
+            let (main_head, feature_head) = (head("main").await, head("feature").await);
             let detached = db.detach();
             let db = detached.attach(Arc::new(
                 Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
                     .await
                     .unwrap(),
             ));
-            let sides = if self.branch_form {
-                GraphDiffSides::Branch {
-                    source: "feature".to_string(),
-                    target: "main".to_string(),
-                }
-            } else {
-                GraphDiffSides::Between {
+            let sides = match self.sides {
+                Sides::BranchNames => GraphDiffSides::Between {
                     from: "main".to_string(),
                     to: "feature".to_string(),
-                }
+                },
+                Sides::CommitIds => GraphDiffSides::Between {
+                    from: main_head,
+                    to: feature_head,
+                },
+                Sides::BranchForm => GraphDiffSides::Branch {
+                    source: "feature".to_string(),
+                    target: "main".to_string(),
+                },
             };
             let request = |page_token: Option<String>| GraphDiffRequest {
                 sides: sides.clone(),
@@ -4865,17 +4884,39 @@ fn diff_cost_rows(replay: &str) -> String {
     }
 
     let mut rows = String::new();
-    for (branch_form, idle, first, next) in [
-        (false, 1, "DiffPageIdle1", "DiffContinuationIdle1"),
-        (false, 9, "DiffPageIdle9", "DiffContinuationIdle9"),
+    for (sides, idle, first, next) in [
         (
-            true,
+            Sides::BranchNames,
+            1,
+            "DiffPageIdle1",
+            "DiffContinuationIdle1",
+        ),
+        (
+            Sides::BranchNames,
+            9,
+            "DiffPageIdle9",
+            "DiffContinuationIdle9",
+        ),
+        (
+            Sides::CommitIds,
+            1,
+            "CommitIdDiffPageIdle1",
+            "CommitIdDiffContinuationIdle1",
+        ),
+        (
+            Sides::CommitIds,
+            9,
+            "CommitIdDiffPageIdle9",
+            "CommitIdDiffContinuationIdle9",
+        ),
+        (
+            Sides::BranchForm,
             1,
             "BranchDiffPageIdle1",
             "BranchDiffContinuationIdle1",
         ),
         (
-            true,
+            Sides::BranchForm,
             9,
             "BranchDiffPageIdle9",
             "BranchDiffContinuationIdle9",
@@ -4884,7 +4925,7 @@ fn diff_cost_rows(replay: &str) -> String {
         rows.push_str(&labeled_cost_rows_of(
             format!("shared-memory://dst-diff-cost-{replay}-{first}"),
             &DiffCost {
-                branch_form,
+                sides,
                 idle,
                 first,
                 next,
@@ -5484,6 +5525,105 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+/// Two inserts on the branch `review` of a fresh handle, each run twice. With
+/// a base: refused while the request names none, created and written, then
+/// written. Without one: `branch create`, then the same two writes.
+fn mutation_base_cost_rows(replay: &str) -> String {
+    struct MutationBaseCost {
+        with_base: bool,
+    }
+    const WITH_BASE: [&str; 3] = [
+        "MutateMissingBranch",
+        "MutateCreatesBranch",
+        "MutateWithBaseOnLiveBranch",
+    ];
+    const WITHOUT: [&str; 3] = [
+        "BranchCreateBeforeWrite",
+        "WriteAfterBranchCreate",
+        "SecondWriteAfterBranchCreate",
+    ];
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for MutationBaseCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_mutation_base_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let person = |name: &str| mixed_params(&[("$name", name)], &[("$age", 30)]);
+            let labels = if self.with_base { WITH_BASE } else { WITHOUT };
+
+            omnigraph_dst::cost::set_label(labels[0]);
+            if self.with_base {
+                let refused = db
+                    .mutate("review", MUTATION_QUERIES, "insert_person", &person("Zoe"))
+                    .await;
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(refused.unwrap_err().missing_branch(), Some("review"));
+            } else {
+                db.branch_create_from(omnigraph::db::ReadTarget::branch("main"), "review")
+                    .await
+                    .unwrap();
+            }
+
+            for (label, name, first) in [(labels[1], "Zoe", true), (labels[2], "Yan", false)] {
+                omnigraph_dst::cost::set_label(label);
+                let written = if self.with_base {
+                    db.mutate_as_with_base_receipt(
+                        Some("review"),
+                        "main",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                        None,
+                        None,
+                    )
+                    .await
+                } else {
+                    db.mutate_with_receipt(
+                        "review",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                    )
+                    .await
+                };
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(
+                    written.unwrap().branch_created,
+                    self.with_base && first,
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    let mut rows = labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-base-cost-{replay}"),
+        &MutationBaseCost { with_base: true },
+        &WITH_BASE,
+    );
+    rows.push_str(&labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-without-base-cost-{replay}"),
+        &MutationBaseCost { with_base: false },
+        &WITHOUT,
+    ));
+    rows
+}
+
 fn direct_graph_admission_cost_rows(replay: &str) -> String {
     use omnigraph_cluster::{
         DeploymentCaller, DeploymentLookup, DirectGraphAdmissions, apply_deployment,
@@ -5670,6 +5810,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
+    table.push_str(&mutation_base_cost_rows("a"));
     table.push_str(&overlapping_warm_read_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
@@ -5695,6 +5836,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
+    table2.push_str(&mutation_base_cost_rows("b"));
     table2.push_str(&overlapping_warm_read_cost_rows("b"));
     assert_eq!(
         table, table2,

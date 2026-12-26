@@ -11,8 +11,10 @@
 //! scan Doc as $d: access id_lookup
 //! hash join $d
 //! hash join $d ran id_lookup
+//! hash join $d ran id_lookup, refused under 131072 bytes
 //! anti join $x: key_set
 //! anti join $p: key_set ran id_lookup
+//! anti join $p: key_set ran id_lookup, from 1 keys
 //! scan Doc as $d: ranked bm25
 //! scan Doc as $d: ranked nearest fetch 10
 //! scan Doc as $d: ranked nearest fetch 10 nprobes 20
@@ -20,6 +22,7 @@
 //! scan Doc as $d: ranked bm25 eligibility after_scoring
 //! expand $d Knows $e: mode indexed_scan
 //! expand $d Knows $e: mode indexed_scan ran csr
+//! expand $d Knows $e: mode indexed_scan ran csr, at hop 2 from 12 rows
 //! contains join $p.text contains $m.number
 //! cross join $p.text contains $m.number
 //! scan Passage as $p: runtime filter text
@@ -35,10 +38,12 @@
 //!
 //! A `ran` claim names the side of the node's declared switch that ran,
 //! read from the execution report of the same run (the last attempt of the
-//! node's row), joined to the explain row by the node's `id`. A `decision`
-//! line's `from <n> rows <choice>` reads the same run's profile: the rows it
-//! counted for the node the decision's row estimate stands for, and what the
-//! pass's rule chooses from them.
+//! node's row), joined to the explain row by the node's `id`. The tail of a
+//! `ran` clause reads the same report's run-time choices of that node: where
+//! the run took the side it ended on, and the number it had counted there.
+//! A `decision` line's `from <n> rows <choice>` reads the same run's
+//! profile: the rows it counted for the node the decision's row estimate
+//! stands for, and what the pass's rule chooses from them.
 
 use std::collections::BTreeMap;
 
@@ -51,7 +56,7 @@ use serde_json::Value;
 use crate::load_plan::PipelineClaim;
 use crate::report::{Attempt, Report};
 
-const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `scan <Type>[ as $var]: rows <n> <exact|at_most|estimate>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]`, `expand $src <Edge> $dst: rows <n> <exact|at_most|estimate>`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
+const FORMS: &str = "forms: `scan <Type>[ as $var]: columns [a, b]`, `scan <Type>[ as $var]: not columns [a, b]`, `scan <Type>[ as $var]: filter reads [v.a]`, `scan <Type>[ as $var]: no filter`, `scan <Type>[ as $var]: access id_lookup`, `scan <Type>[ as $var]: access sequential`, `scan <Type>[ as $var]: access index_probe <column>`, `hash join $var[ ran <hash_join|id_lookup>[, refused under <n> bytes]]`, `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>[, from <n> keys]]`, `scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ diagnostics present]`, `scan <Type>[ as $var]: runtime filter <column>`, `scan <Type>[ as $var]: no runtime filter`, `scan <Type>[ as $var]: sent <= <n>`, `scan <Type>[ as $var]: rows <n> <exact|at_most|estimate>`, `contains join $h.x contains $n.y`, `cross join $h.x contains $n.y`, `expand $src <Edge> $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>[, at <start|hop <n>|batch> from <n> rows]]`, `expand $src <Edge> $dst: rows <n> <exact|at_most|estimate>`, `filter reads [a.x, b.y]`, `sort tiebreak [$a.@id, $e.@type]`, `rank fuse row tiebreak [$e.@type, $e.@id]`, `expand $a $b: selection alternation [Knows out, Likes in]`, `sort no tiebreak`, `aggregate <column>: <func>([distinct ]<Type>) <accumulator> <overflow> -> <Type>`, `block aggregate <gq>: <func>(<Type>) <accumulator> <overflow> -> <Type>`, `result columns [<name>: <Type>, ...]`, `type <gq>: <Type>`, `cast <gq>: <Type> -> <Type>`, `no cast <gq>`, `hydrate $var: columns [a, b]`, `decision <pass> $var[ $var]: <choice>[, from <n> rows <choice>]`, `pass <name>`, `not pass <name>`, `validation scope <exact_subset|invariants_only>`, `pipeline <n>: <Source>[ -> <Operator>]* => <sink>[ after <n>[, <m>]]`";
 
 const ID_LOOKUP: &str = "id_lookup";
 const JOIN_SIDES: [&str; 2] = ["hash_join", "id_lookup"];
@@ -87,6 +92,49 @@ const DECISION_FORM: &str =
 pub(crate) struct FromActualRows {
     rows: u64,
     chosen: String,
+}
+
+/// What the tail of an `expand` line's `ran` clause claims: where the run
+/// took the mode it ended on, and the rows it had counted there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub(crate) struct TakenAt {
+    site: ExpandSite,
+    rows: u64,
+}
+
+/// A place an `Expand` asks its cost rule during the run: before its first
+/// hop, at the top of a later hop, or before an input batch of one hop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ExpandSite {
+    Start,
+    Hop(u64),
+    Batch,
+}
+
+impl TakenAt {
+    /// `at <start|hop <n>|batch> from <n> rows`, its words separated by any
+    /// whitespace; `None` for any other text.
+    fn parse(tail: &str) -> Option<Self> {
+        let (site, rows) = match tail.split_whitespace().collect::<Vec<_>>()[..] {
+            ["at", "start", "from", rows, "rows"] => (ExpandSite::Start, rows),
+            ["at", "hop", hop, "from", rows, "rows"] => (ExpandSite::Hop(count(hop)?), rows),
+            ["at", "batch", "from", rows, "rows"] => (ExpandSite::Batch, rows),
+            _ => return None,
+        };
+        Some(Self {
+            site,
+            rows: count(rows)?,
+        })
+    }
+}
+
+/// An unsigned integer spelled in digits alone.
+fn count(word: &str) -> Option<u64> {
+    word.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| word.parse().ok())
+        .flatten()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -156,19 +204,21 @@ pub(crate) enum PlanLine {
         column: Option<String>,
     },
     /// A physical `HashJoin` reaches `$binding`'s rows through a build of
-    /// its table, and when `ran` is claimed, the run took that side of the
-    /// join's declared switch.
+    /// its table; `ran` claims the side of its declared switch the run took,
+    /// and `refused` the pool, in bytes, that refused that build.
     HashJoin {
         binding: String,
         ran: Option<String>,
+        refused: Option<u64>,
     },
     /// Every physical `AntiJoin` correlated on `$outer_var` reaches its
-    /// block's matches by `strategy` (`correlated` or `key_set`); `ran`
-    /// claims the side of its declared switch (`sequential` or `id_lookup`).
+    /// block's matches by `strategy`; `ran` claims the side of its declared
+    /// switch, and `keys` the distinct keys it had counted when it took it.
     AntiJoin {
         outer_var: String,
         strategy: String,
         ran: Option<String>,
+        keys: Option<u64>,
     },
     /// Every selected physical scan is ranked, and one of them by the named
     /// index, asking it for `fetch` candidates and under the probe cap
@@ -231,13 +281,14 @@ pub(crate) enum PlanLine {
     },
     /// The physical `Expand` from `$src` over `edge_type` to `$dst` runs in
     /// `mode` (`csr` or `indexed_scan`), and when `ran` is claimed, the run
-    /// ended on that mode.
+    /// ended on that mode; `at` claims where it took it.
     ExpandMode {
         src: String,
         edge_type: Option<String>,
         dst: String,
         mode: String,
         ran: Option<String>,
+        at: Option<TakenAt>,
     },
     /// Exact resolved selection, including member order and direction.
     EdgeSelection {
@@ -719,17 +770,30 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 .strip_prefix('$')
                 .filter(|binding| identifier(binding))
                 .ok_or_else(|| refused("names the joined binding with `$`"))?;
-            let ran = match choice_and_ran(&format!("{ID_LOOKUP} {claim}"), &JOIN_SIDES) {
-                Some((_, ran)) => ran,
-                None => {
-                    return Err(refused(
-                        "claims `hash join $var[ ran <hash_join|id_lookup>]`",
-                    ));
-                }
+            let (clause, tail) = clause_and_tail(claim);
+            let claimed = choice_and_ran(&format!("{ID_LOOKUP} {clause}"), &JOIN_SIDES).and_then(
+                |(_, ran)| {
+                    let refused_at = match tail.as_deref() {
+                        None => None,
+                        Some(["refused", "under", bytes, "bytes"])
+                            if ran.as_deref() == Some(ID_LOOKUP) =>
+                        {
+                            Some(count(bytes)?)
+                        }
+                        Some(_) => return None,
+                    };
+                    Some((ran, refused_at))
+                },
+            );
+            let Some((ran, refused_at)) = claimed else {
+                return Err(refused(
+                    "claims `hash join $var[ ran <hash_join|id_lookup>]`, and after `ran id_lookup` at most `, refused under <n> bytes`",
+                ));
             };
             lines.push(PlanLine::HashJoin {
                 binding: binding.to_string(),
                 ran,
+                refused: refused_at,
             });
             continue;
         }
@@ -739,7 +803,8 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     .trim()
                     .strip_prefix('$')
                     .filter(|v| identifier(v))?;
-                let mut words = strategy.split_whitespace();
+                let (clause, tail) = clause_and_tail(strategy);
+                let mut words = clause.split_whitespace();
                 let strategy = words
                     .next()
                     .filter(|word| ANTI_JOIN_STRATEGIES.contains(word))?;
@@ -750,17 +815,23 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                     }
                     _ => return None,
                 };
-                Some((outer_var.to_string(), strategy.to_string(), ran))
+                let keys = match tail.as_deref() {
+                    None => None,
+                    Some(["from", keys, "keys"]) if ran.is_some() => Some(count(keys)?),
+                    Some(_) => return None,
+                };
+                Some((outer_var.to_string(), strategy.to_string(), ran, keys))
             });
-            let Some((outer_var, strategy, ran)) = claim else {
+            let Some((outer_var, strategy, ran, keys)) = claim else {
                 return Err(refused(
-                    "claims `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]`",
+                    "claims `anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>[, from <n> keys]]`",
                 ));
             };
             lines.push(PlanLine::AntiJoin {
                 outer_var,
                 strategy,
                 ran,
+                keys,
             });
             continue;
         }
@@ -868,12 +939,24 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 });
                 continue;
             }
-            let (mode, ran) = claim
+            let (mode, ran, at) = claim
                 .trim()
                 .strip_prefix("mode ")
-                .and_then(|rest| choice_and_ran(rest, &EXPAND_MODES))
+                .and_then(|rest| {
+                    let (clause, tail) = match rest.split_once(',') {
+                        None => (rest, None),
+                        Some((clause, tail)) => (clause, Some(tail)),
+                    };
+                    let (mode, ran) = choice_and_ran(clause, &EXPAND_MODES)?;
+                    let at = match tail {
+                        None => None,
+                        Some(tail) if ran.is_some() => Some(TakenAt::parse(tail)?),
+                        Some(_) => return None,
+                    };
+                    Some((mode, ran, at))
+                })
                 .ok_or_else(|| {
-                    refused("claims `mode <csr|indexed_scan>[ ran <csr|indexed_scan>]` or `rows <n> <exact|at_most|estimate>`")
+                    refused("claims `mode <csr|indexed_scan>[ ran <csr|indexed_scan>[, at <start|hop <n>|batch> from <n> rows]]` or `rows <n> <exact|at_most|estimate>`")
                 })?;
             lines.push(PlanLine::ExpandMode {
                 src: src.to_string(),
@@ -881,6 +964,7 @@ pub(crate) fn parse_plan_body(body: &[(usize, &str)]) -> Result<Vec<PlanLine>, S
                 dst: dst.to_string(),
                 mode,
                 ran,
+                at,
             });
             continue;
         }
@@ -1315,6 +1399,56 @@ fn choice_and_ran(rest: &str, allowed: &[&str]) -> Option<(String, Option<String
         _ => return None,
     };
     Some((choice.to_string(), ran))
+}
+
+/// The text of a `ran` clause and the words of its tail, split at the first
+/// comma; no tail without one.
+fn clause_and_tail(claim: &str) -> (&str, Option<Vec<&str>>) {
+    match claim.split_once(',') {
+        None => (claim, None),
+        Some((clause, tail)) => (clause, Some(tail.split_whitespace().collect())),
+    }
+}
+
+/// The one run-time choice the report lists for node `id` at the site
+/// `switch`, in the pass of the node's last attempt, that `selected` holds
+/// of. `Err` says what the report lists there instead, for the mismatch.
+fn one_choice<'r>(
+    report: Option<&'r Report>,
+    id: Option<u64>,
+    switch: &str,
+    selected: impl Fn(&Value) -> bool,
+) -> Result<&'r Value, String> {
+    let (Some(report), Some(id)) = (report, id) else {
+        return Err("the run left no report of the node".to_string());
+    };
+    let rung = report
+        .rows
+        .iter()
+        .find(|row| row.id as u64 == id)
+        .and_then(|row| row.attempts.last())
+        .map(|attempt| attempt.rung);
+    let listed: Vec<&Value> = report
+        .switches
+        .iter()
+        .filter(|choice| choice["id"] == id && choice["switch"] == switch)
+        .filter(|choice| rung.is_some_and(|rung| choice["rung"] == rung))
+        .collect();
+    let mut held = listed.iter().copied().filter(|choice| selected(choice));
+    match (held.next(), held.next()) {
+        (Some(choice), None) => Ok(choice),
+        _ if listed.is_empty() => Err(format!(
+            "the run recorded no `{switch}` choice on node {id}"
+        )),
+        _ => Err(format!(
+            "the run recorded {} on node {id}",
+            listed
+                .iter()
+                .map(|choice| choice.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 /// The side of node `id`'s declared switch the run took: the last attempt of
@@ -1986,6 +2120,56 @@ pub(crate) fn validate_decisions(
     Ok(())
 }
 
+/// The document's physical plan against the places a row estimate is left out: a node
+/// prints none only over an edge selection, on a type the snapshot holds no count for, in
+/// the second arm of an `rrf`, or where a node it is estimated from prints none.
+pub(crate) fn validate_estimates(explain: &Value) -> Result<(), String> {
+    fn estimated(node: &Value) -> bool {
+        !node["properties"]["estimate"].is_null()
+    }
+    fn uncounted(expand: &Value) -> bool {
+        let versions = expand["versions"].as_object();
+        versions.is_some_and(|versions| versions.values().any(Value::is_null))
+    }
+    fn walk(node: &Value, outer_estimated: bool, copied: bool) -> Result<(), String> {
+        let inputs = node["inputs"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let kind = node["node"].as_str().unwrap_or_default();
+        let left_out = match kind {
+            "Expand" => node["edges"]["kind"] != "named" || uncounted(node),
+            "Scan" => node["properties"]["rows"] == "unknown",
+            "OuterReference" => !outer_estimated,
+            _ => false,
+        };
+        if node["properties"].is_object()
+            && !estimated(node)
+            && !copied
+            && !left_out
+            && inputs.iter().all(estimated)
+        {
+            return Err(format!(
+                "explain estimates: the physical `{kind}` (node {}) carries no `properties.estimate` where the planner has a rule for it",
+                node["id"]
+            ));
+        }
+        for (index, input) in inputs.iter().enumerate() {
+            let second = index == 1;
+            let outer = if kind == "AntiJoin" && second {
+                estimated(&inputs[0])
+            } else {
+                outer_estimated
+            };
+            walk(input, outer, copied || (kind == "RankFuse" && second))?;
+        }
+        Ok(())
+    }
+    explain
+        .get("physical_plan")
+        .map_or(Ok(()), |plan| walk(plan, true, false))
+}
+
 /// The records among `records` (an explain document's `decisions`, or the
 /// `decision` rows of a run's profile) that `pass` made for `keyed`.
 fn decisions_of<'r>(
@@ -2267,6 +2451,7 @@ pub(crate) fn plan_mismatch(
                 dst,
                 mode,
                 ran,
+                at,
             } => {
                 let selected: Vec<_> = nodes
                     .modes
@@ -2304,6 +2489,32 @@ pub(crate) fn plan_mismatch(
                             ));
                         }
                         Ok(_) => {}
+                    }
+                    let Some(at) = at else {
+                        continue;
+                    };
+                    let (switch, counted, spelled) = match at.site {
+                        ExpandSite::Start => ("expand_start", "observed_frontier", "start".into()),
+                        ExpandSite::Hop(hop) => {
+                            ("expand_hop", "observed_frontier", format!("hop {hop}"))
+                        }
+                        ExpandSite::Batch => ("expand_batch", "observed_rows", "batch".into()),
+                    };
+                    let taken = one_choice(report, expand.id, switch, |choice| {
+                        choice[counted] == at.rows
+                            && match at.site {
+                                ExpandSite::Start => choice["started"] == ran.as_str(),
+                                ExpandSite::Hop(hop) => {
+                                    choice["hop"] == hop && choice["switched"] == true
+                                }
+                                ExpandSite::Batch => true,
+                            }
+                    });
+                    if let Err(recorded) = taken {
+                        return Some(format!(
+                            "expect plan: {what} did not take `{ran}` at {spelled} from {} rows: {recorded}",
+                            at.rows
+                        ));
                     }
                 }
             }
@@ -2640,7 +2851,11 @@ pub(crate) fn plan_mismatch(
                     }
                 }
             }
-            PlanLine::HashJoin { binding, ran } => {
+            PlanLine::HashJoin {
+                binding,
+                ran,
+                refused,
+            } => {
                 let selected: Vec<&PlannedJoin> = nodes
                     .joins
                     .iter()
@@ -2670,12 +2885,24 @@ pub(crate) fn plan_mismatch(
                         }
                         Ok(_) => {}
                     }
+                    let Some(bytes) = refused else {
+                        continue;
+                    };
+                    let refusal = one_choice(report, join.id, "build_refused", |choice| {
+                        choice["limit_bytes"] == *bytes
+                    });
+                    if let Err(recorded) = refusal {
+                        return Some(format!(
+                            "expect plan: the build of {what} was not refused under a pool of {bytes} bytes: {recorded}"
+                        ));
+                    }
                 }
             }
             PlanLine::AntiJoin {
                 outer_var,
                 strategy,
                 ran,
+                keys,
             } => {
                 let selected: Vec<&PlannedAntiJoin> = nodes
                     .anti_joins
@@ -2711,6 +2938,17 @@ pub(crate) fn plan_mismatch(
                             ));
                         }
                         Ok(_) => {}
+                    }
+                    let Some(keys) = keys else {
+                        continue;
+                    };
+                    let weighed = one_choice(report, block.id, "outer_read", |choice| {
+                        choice["keys"] == *keys && choice["chosen"] == ran.as_str()
+                    });
+                    if let Err(recorded) = weighed {
+                        return Some(format!(
+                            "expect plan: {what} did not take `{ran}` from {keys} keys: {recorded}"
+                        ));
                     }
                 }
             }
@@ -3493,6 +3731,7 @@ mod tests {
                 dst: "e".to_string(),
                 mode: "indexed_scan".to_string(),
                 ran: None,
+                at: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -3513,6 +3752,18 @@ mod tests {
             "expand $d Knows $e: mode csr ran",
             "expand $d Knows $e: mode csr ran fast",
             "expand $d Knows $e: mode csr took csr",
+            "expand $d Knows $e: mode csr, at start from 1 rows",
+            "expand $d Knows $e: mode csr ran csr,",
+            "expand $d Knows $e: mode csr ran csr, at start",
+            "expand $d Knows $e: mode csr ran csr, at start from rows",
+            "expand $d Knows $e: mode csr ran csr, at start from +1 rows",
+            "expand $d Knows $e: mode csr ran csr, at start from 1 keys",
+            "expand $d Knows $e: mode csr ran csr, at hop from 1 rows",
+            "expand $d Knows $e: mode csr ran csr, at hop two from 1 rows",
+            "expand $d Knows $e: mode csr ran csr, at batch 2 from 1 rows",
+            "expand $d Knows $e: mode csr ran csr, at end from 1 rows",
+            "expand $d Knows $e: mode csr ran csr, at start from 1 rows, at batch from 2 rows",
+            "expand $d Knows $e: rows 3 estimate, at start from 1 rows",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
@@ -3708,6 +3959,7 @@ mod tests {
             PlanLine::HashJoin {
                 binding: "d".to_string(),
                 ran: Some("id_lookup".to_string()),
+                refused: None,
             }
         );
         assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
@@ -3738,6 +3990,53 @@ mod tests {
                 .unwrap()
                 .contains("recorded no side of a declared switch")
         );
+    }
+
+    /// A node with no estimate that nothing explains is a step's failure too.
+    #[test]
+    fn estimates_are_left_out_only_where_no_rule_gives_one() {
+        let record = json!({"rows": 2, "kind": "estimate", "rule": "fanout", "inputs": {}});
+        let node = |kind: &str, id: u64, estimate: Value, inputs: Vec<Value>| {
+            json!({"node": kind, "id": id, "inputs": inputs,
+                "properties": {"rows": {"known": 2}, "estimate": estimate}})
+        };
+        let scan = |id: u64| node("Scan", id, record.clone(), vec![]);
+        let bare = |kind: &str, id: u64, inputs: Vec<Value>| node(kind, id, Value::Null, inputs);
+        let mut selection = bare("Expand", 1, vec![scan(0)]);
+        selection["edges"] = json!({"kind": "alternation"});
+        let mut uncounted = bare("Scan", 0, vec![]);
+        uncounted["properties"]["rows"] = json!("unknown");
+        let mut hop = bare("Expand", 1, vec![scan(0)]);
+        hop["edges"] = json!({"kind": "named"});
+        hop["versions"] = json!({"Cites": 7});
+        let mut absent = hop.clone();
+        absent["versions"] = json!({"Cites": null});
+        let above = bare("Projection", 2, vec![selection.clone()]);
+        let block = bare(
+            "AntiJoin",
+            4,
+            vec![above, bare("OuterReference", 3, vec![])],
+        );
+        let arms = vec![scan(0), bare("Scan", 1, vec![])];
+        let fused = node("RankFuse", 2, record.clone(), arms.clone());
+        for left_out in [selection, uncounted, absent, block, fused] {
+            let explain = json!({"physical_plan": left_out});
+            assert_eq!(validate_estimates(&explain), Ok(()), "{explain}");
+        }
+        let build = node("HashJoin", 2, record.clone(), arms);
+        let hydration = bare("HydrateColumns", 1, vec![scan(0)]);
+        let leaf = bare("OuterReference", 1, vec![]);
+        let inner = node("AntiJoin", 2, record.clone(), vec![scan(0), leaf]);
+        for (unexplained, named) in [
+            (build, "`Scan` (node 1)"),
+            (hop, "`Expand` (node 1)"),
+            (hydration, "`HydrateColumns` (node 1)"),
+            (inner, "`OuterReference` (node 1)"),
+        ] {
+            let refusal = validate_estimates(&json!({"physical_plan": unexplained}))
+                .expect_err("a node no place explains");
+            assert!(refusal.contains(named), "{refusal}");
+        }
     }
 
     /// A broken record is a step's failure, which no `expect` form pins.
@@ -4051,6 +4350,7 @@ mod tests {
             PlanLine::HashJoin {
                 binding: "d".to_string(),
                 ran: None,
+                refused: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -4103,6 +4403,14 @@ mod tests {
             "hash join $d ran",
             "hash join $d ran csr",
             "hash join $d took hash_join",
+            "hash join $d, refused under 9 bytes",
+            "hash join $d ran hash_join, refused under 9 bytes",
+            "hash join $d ran id_lookup,",
+            "hash join $d ran id_lookup, refused under bytes",
+            "hash join $d ran id_lookup, refused under -9 bytes",
+            "hash join $d ran id_lookup, refused under 9 rows",
+            "hash join $d ran id_lookup, refused at 9 bytes",
+            "hash join $d ran id_lookup, refused under 9 bytes, refused under 9 bytes",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
@@ -4134,6 +4442,7 @@ mod tests {
                 outer_var: "x".to_string(),
                 strategy: "key_set".to_string(),
                 ran: None,
+                keys: None,
             }
         );
         assert_eq!(check(&lines, &explain), None);
@@ -4156,6 +4465,13 @@ mod tests {
             "anti join $x: key_set ran",
             "anti join $x: key_set ran csr",
             "anti join $x: key_set took id_lookup",
+            "anti join $x: key_set, from 2 keys",
+            "anti join $x: key_set ran id_lookup,",
+            "anti join $x: key_set ran id_lookup, from keys",
+            "anti join $x: key_set ran id_lookup, from two keys",
+            "anti join $x: key_set ran id_lookup, from 2 rows",
+            "anti join $x: key_set ran id_lookup, at 2 keys",
+            "anti join $x: key_set ran id_lookup, from 2 keys, from 2 keys",
         ] {
             assert!(parse_plan_body(&[(0, refused)]).is_err(), "{refused}");
         }
@@ -4189,6 +4505,7 @@ mod tests {
                 outer_var: "p".to_string(),
                 strategy: "key_set".to_string(),
                 ran: Some("id_lookup".to_string()),
+                keys: None,
             }
         );
         assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
@@ -4203,6 +4520,146 @@ mod tests {
                 .unwrap()
                 .contains("needs the execution report")
         );
+    }
+
+    /// The tail of a `ran` clause reads the run-time choices the report
+    /// lists for the node in the pass of its last attempt: the site, the
+    /// number counted there, and that the choice took the side claimed.
+    #[test]
+    fn ran_tails_read_the_run_time_choices_of_the_nodes_last_pass() {
+        let explain = json!({
+            "physical_plan": {"node": "Projection", "id": 9, "inputs": [
+                {"node": "AntiJoin", "id": 8, "outer_var": "p", "strategy": "key_set", "fallback": "id_lookup", "aggregate": null, "inputs": [
+                    {"node": "HashJoin", "id": 6, "binding": "d", "fallback": "id_lookup", "inputs": [
+                        {"node": "Expand", "id": 4, "src": "b", "edges": {"kind":"named", "members":[{"edge_type": "Refs", "direction": "out"}]}, "dst": "d", "mode": "indexed_scan", "inputs": [
+                            {"node": "Expand", "id": 2, "src": "a", "edges": {"kind":"named", "members":[{"edge_type": "Links", "direction": "out"}]}, "dst": "b", "mode": "indexed_scan", "inputs": [
+                                {"node": "Expand", "id": 1, "src": "s", "edges": {"kind":"named", "members":[{"edge_type": "Cites", "direction": "out"}]}, "dst": "a", "mode": "csr",
+                                 "inputs": [{"node": "Scan", "id": 0, "table": "node:Doc", "binding": "s"}]}
+                            ]}
+                        ]},
+                        {"node": "Scan", "id": 5, "table": "node:Doc", "binding": "d"}
+                    ]},
+                    {"node": "Scan", "id": 7, "table": "node:Tag", "binding": "t"}
+                ]}
+            ]},
+        });
+        let attempts = |ran: &str| json!([{"rung": 0, "ran": "csr"}, {"rung": 2, "ran": ran}]);
+        let report: Report = serde_json::from_value(json!({
+            "rows": [
+                {"id": 1, "attempts": attempts("indexed_scan")},
+                {"id": 2, "attempts": attempts("csr")},
+                {"id": 4, "attempts": attempts("csr")},
+                {"id": 6, "attempts": attempts("id_lookup")},
+                {"id": 8, "attempts": attempts("id_lookup")},
+            ],
+            "switches": [
+                {"id": 1, "rung": 0, "switch": "expand_start", "planned": "csr", "started": "csr", "observed_frontier": 7, "csr_ready": false},
+                {"id": 1, "rung": 2, "switch": "expand_start", "planned": "csr", "started": "indexed_scan", "observed_frontier": 1, "csr_ready": false},
+                {"id": 2, "rung": 2, "switch": "expand_start", "planned": "indexed_scan", "started": "indexed_scan", "observed_frontier": 1, "csr_ready": false},
+                {"id": 2, "rung": 2, "switch": "expand_hop", "hop": 2, "observed_frontier": 3, "prev_frontier": 1, "remaining_hops": 3, "csr_ready": false, "switched": false},
+                {"id": 2, "rung": 2, "switch": "expand_hop", "hop": 3, "observed_frontier": 12, "prev_frontier": 3, "remaining_hops": 2, "csr_ready": false, "switched": true},
+                {"id": 4, "rung": 2, "switch": "expand_start", "planned": "indexed_scan", "started": "indexed_scan", "observed_frontier": 40, "csr_ready": false},
+                {"id": 4, "rung": 2, "switch": "expand_batch", "observed_rows": 40, "csr_ready": false},
+                {"id": 6, "rung": 2, "switch": "build_refused", "refused_bytes": 180224, "limit_bytes": 131072},
+                {"id": 8, "rung": 2, "switch": "outer_read", "keys": 1, "table_rows": 20, "hash_join_ratio": 16, "chosen": "id_lookup"},
+            ],
+        }))
+        .unwrap();
+        let held = [
+            "expand $s Cites $a: mode csr ran indexed_scan, at start from 1 rows",
+            "expand $a Links $b: mode indexed_scan ran csr, at hop 3 from 12 rows",
+            "expand $b Refs $d: mode indexed_scan ran csr,  at  batch  from  40  rows",
+            "hash join $d ran id_lookup, refused under 131072 bytes",
+            "anti join $p: key_set ran id_lookup, from 1 keys",
+        ];
+        let lines = parse_plan_body(&held.map(|line| (0, line))).unwrap();
+        assert_eq!(
+            lines[1],
+            PlanLine::ExpandMode {
+                src: "a".to_string(),
+                edge_type: Some("Links".to_string()),
+                dst: "b".to_string(),
+                mode: "indexed_scan".to_string(),
+                ran: Some("csr".to_string()),
+                at: Some(TakenAt {
+                    site: ExpandSite::Hop(3),
+                    rows: 12,
+                }),
+            }
+        );
+        assert_eq!(
+            lines[3],
+            PlanLine::HashJoin {
+                binding: "d".to_string(),
+                ran: Some("id_lookup".to_string()),
+                refused: Some(131_072),
+            }
+        );
+        assert_eq!(
+            lines[4],
+            PlanLine::AntiJoin {
+                outer_var: "p".to_string(),
+                strategy: "key_set".to_string(),
+                ran: Some("id_lookup".to_string()),
+                keys: Some(1),
+            }
+        );
+        assert_eq!(plan_mismatch(&lines, &explain, Some(&report)), None);
+        for (claim, message) in [
+            (
+                "expand $s Cites $a: mode csr ran indexed_scan, at start from 7 rows",
+                "did not take `indexed_scan` at start from 7 rows: the run recorded {",
+            ),
+            (
+                "expand $s Cites $a: mode csr ran indexed_scan, at hop 2 from 1 rows",
+                "at hop 2 from 1 rows: the run recorded no `expand_hop` choice on node 1",
+            ),
+            (
+                "expand $a Links $b: mode indexed_scan ran csr, at start from 1 rows",
+                "did not take `csr` at start from 1 rows",
+            ),
+            (
+                "expand $a Links $b: mode indexed_scan ran csr, at hop 2 from 3 rows",
+                "did not take `csr` at hop 2 from 3 rows",
+            ),
+            (
+                "expand $a Links $b: mode indexed_scan ran csr, at hop 3 from 3 rows",
+                "did not take `csr` at hop 3 from 3 rows",
+            ),
+            (
+                "expand $a Links $b: mode indexed_scan ran csr, at batch from 12 rows",
+                "recorded no `expand_batch` choice on node 2",
+            ),
+            (
+                "expand $b Refs $d: mode indexed_scan ran csr, at batch from 41 rows",
+                "did not take `csr` at batch from 41 rows",
+            ),
+            (
+                "hash join $d ran id_lookup, refused under 180224 bytes",
+                "was not refused under a pool of 180224 bytes: the run recorded {",
+            ),
+            (
+                "anti join $p: key_set ran id_lookup, from 2 keys",
+                "did not take `id_lookup` from 2 keys: the run recorded {",
+            ),
+        ] {
+            let lines = parse_plan_body(&[(0, claim)]).unwrap();
+            let mismatch = plan_mismatch(&lines, &explain, Some(&report)).unwrap();
+            assert!(mismatch.contains(message), "{claim}: {mismatch}");
+        }
+        let mut unrecorded = report;
+        unrecorded.switches.clear();
+        for (line, message) in held.iter().zip([
+            "recorded no `expand_start` choice on node 1",
+            "recorded no `expand_hop` choice on node 2",
+            "recorded no `expand_batch` choice on node 4",
+            "recorded no `build_refused` choice on node 6",
+            "recorded no `outer_read` choice on node 8",
+        ]) {
+            let lines = parse_plan_body(&[(0, line)]).unwrap();
+            let mismatch = plan_mismatch(&lines, &explain, Some(&unrecorded)).unwrap();
+            assert!(mismatch.contains(message), "{line}: {mismatch}");
+        }
     }
 
     #[test]

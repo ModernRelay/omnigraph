@@ -1,0 +1,247 @@
+# issue: none
+# traversal: auto
+# red_on: cbe496b0: refused as an invalid case, a `ran` clause takes no tail; the profile held no `switch` row.
+# notes: Twenty docs ranked 1 to 20, all of kind note, under three edge types. Cites: d20 cites
+# notes: d01, d01 cites d02, d02 cites d03. Links: d20 links to d01 through d12, d01 to d13, d13
+# notes: to d14. Refs: every doc refs the next two, forty edges. A run asks a cost rule again with
+# notes: a number it counted, and the profile holds one `switch` row per ask; the tail of a `ran`
+# notes: clause claims the ask that took the side the run ended on. A start that leaves the
+# notes: planned mode is claimed where its query already ran, in
+# notes: cost_decisions_made_again_from_counted_rows. Step 1: the hub's twelve neighbours at hop
+# notes: 2, with two hops left, cost more than the CSR build (twelve plus the twenty the next
+# notes: frontier is capped at, over thirty), so the traversal switches there, and the second
+# notes: traversal starts after that switch built the CSR, and starts on it. Step 2: an equality
+# notes: on kind is priced at one row in a hundred, so both hops plan the indexed scan; the first
+# notes: counts twenty rows and stays, the second counts forty, over one and a half times the
+# notes: twenty docs, and switches before it walks them. Steps 3 and 4: an `exists` block fetches
+# notes: its one key by id (sixteen under twenty rows) and reads its outer table whole for twelve
+# notes: keys. Step 6: a pinned hash join whose build of forty papers of 4 KiB the 128 KiB pool
+# notes: refuses falls to id lookups; its tail names the pool, since the bytes the pool refused
+# notes: at follow what else the query held at that instant.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    rank: I64
+    kind: String
+}
+
+node Paper {
+    slug: String @key
+    body: String
+}
+
+edge Cites: Doc -> Doc
+edge Links: Doc -> Doc
+edge Refs: Doc -> Doc
+edge Covers: Doc -> Paper
+
+--- seed
+{"type":"Doc","data":{"slug":"d01","rank":1,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d02","rank":2,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d03","rank":3,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d04","rank":4,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d05","rank":5,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d06","rank":6,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d07","rank":7,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d08","rank":8,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d09","rank":9,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d10","rank":10,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d11","rank":11,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d12","rank":12,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d13","rank":13,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d14","rank":14,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d15","rank":15,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d16","rank":16,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d17","rank":17,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d18","rank":18,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d19","rank":19,"kind":"note"}}
+{"type":"Doc","data":{"slug":"d20","rank":20,"kind":"note"}}
+{"edge":"Cites","from":"d20","to":"d01"}
+{"edge":"Cites","from":"d01","to":"d02"}
+{"edge":"Cites","from":"d02","to":"d03"}
+{"edge":"Links","from":"d20","to":"d01"}
+{"edge":"Links","from":"d20","to":"d02"}
+{"edge":"Links","from":"d20","to":"d03"}
+{"edge":"Links","from":"d20","to":"d04"}
+{"edge":"Links","from":"d20","to":"d05"}
+{"edge":"Links","from":"d20","to":"d06"}
+{"edge":"Links","from":"d20","to":"d07"}
+{"edge":"Links","from":"d20","to":"d08"}
+{"edge":"Links","from":"d20","to":"d09"}
+{"edge":"Links","from":"d20","to":"d10"}
+{"edge":"Links","from":"d20","to":"d11"}
+{"edge":"Links","from":"d20","to":"d12"}
+{"edge":"Links","from":"d01","to":"d13"}
+{"edge":"Links","from":"d13","to":"d14"}
+{"edge":"Refs","from":"d01","to":"d02"}
+{"edge":"Refs","from":"d01","to":"d03"}
+{"edge":"Refs","from":"d02","to":"d03"}
+{"edge":"Refs","from":"d02","to":"d04"}
+{"edge":"Refs","from":"d03","to":"d04"}
+{"edge":"Refs","from":"d03","to":"d05"}
+{"edge":"Refs","from":"d04","to":"d05"}
+{"edge":"Refs","from":"d04","to":"d06"}
+{"edge":"Refs","from":"d05","to":"d06"}
+{"edge":"Refs","from":"d05","to":"d07"}
+{"edge":"Refs","from":"d06","to":"d07"}
+{"edge":"Refs","from":"d06","to":"d08"}
+{"edge":"Refs","from":"d07","to":"d08"}
+{"edge":"Refs","from":"d07","to":"d09"}
+{"edge":"Refs","from":"d08","to":"d09"}
+{"edge":"Refs","from":"d08","to":"d10"}
+{"edge":"Refs","from":"d09","to":"d10"}
+{"edge":"Refs","from":"d09","to":"d11"}
+{"edge":"Refs","from":"d10","to":"d11"}
+{"edge":"Refs","from":"d10","to":"d12"}
+{"edge":"Refs","from":"d11","to":"d12"}
+{"edge":"Refs","from":"d11","to":"d13"}
+{"edge":"Refs","from":"d12","to":"d13"}
+{"edge":"Refs","from":"d12","to":"d14"}
+{"edge":"Refs","from":"d13","to":"d14"}
+{"edge":"Refs","from":"d13","to":"d15"}
+{"edge":"Refs","from":"d14","to":"d15"}
+{"edge":"Refs","from":"d14","to":"d16"}
+{"edge":"Refs","from":"d15","to":"d16"}
+{"edge":"Refs","from":"d15","to":"d17"}
+{"edge":"Refs","from":"d16","to":"d17"}
+{"edge":"Refs","from":"d16","to":"d18"}
+{"edge":"Refs","from":"d17","to":"d18"}
+{"edge":"Refs","from":"d17","to":"d19"}
+{"edge":"Refs","from":"d18","to":"d19"}
+{"edge":"Refs","from":"d18","to":"d20"}
+{"edge":"Refs","from":"d19","to":"d20"}
+{"edge":"Refs","from":"d19","to":"d01"}
+{"edge":"Refs","from":"d20","to":"d01"}
+{"edge":"Refs","from":"d20","to":"d02"}
+
+--- query
+query cited_by_what_the_hub_reaches() {
+    match {
+        $a: Doc { slug: "d20" }
+        $a links{1,3} $b
+        $b cites $c
+    }
+    return { $b.slug, $c.slug }
+}
+
+--- expect unordered
+{"b.slug":"d01","c.slug":"d02"}
+{"b.slug":"d02","c.slug":"d03"}
+
+--- expect shape
+b.slug: String
+c.slug: String
+
+--- expect plan
+decision expand_mode $a $b: indexed_scan, from 1 rows indexed_scan
+expand $a Links $b: mode indexed_scan ran csr, at hop 2 from 12 rows
+expand $b Cites $c: mode indexed_scan ran csr, at start from 12 rows
+
+--- query
+query two_refs_from_every_note() {
+    match {
+        $a: Doc { kind: "note" }
+        $a refs $b
+        $b refs $c
+    }
+    return { count($c) as paths }
+}
+
+--- expect unordered
+{"paths":80}
+
+--- expect shape
+paths: I64
+
+--- expect plan
+expand $a Refs $b: mode indexed_scan ran indexed_scan, at start from 20 rows
+expand $b Refs $c: mode indexed_scan ran csr, at batch from 40 rows
+
+--- query
+query cited_by_the_top_doc() {
+    match {
+        $d: Doc
+        exists {
+            $c: Doc { slug: "d20" }
+            $c cites $d
+        }
+    }
+    return { $d.slug }
+}
+
+--- expect unordered
+{"d.slug":"d01"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+anti join $d: key_set ran id_lookup, from 1 keys
+
+--- query
+query linked_from_the_hub() {
+    match {
+        $d: Doc
+        exists {
+            $c: Doc { slug: "d20" }
+            $c links $d
+        }
+    }
+    return { count($d) as linked }
+}
+
+--- expect unordered
+{"linked":12}
+
+--- expect shape
+linked: I64
+
+--- expect plan
+anti join $d: key_set ran sequential, from 12 keys
+
+--- load generate: v1 seed: 0 mode: append
+tables:
+  - kind: node
+    name: Paper
+    rows: 40
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: p, width: 3}
+      body: {kind: repeat, text: x, count: 4096}
+  - kind: edge
+    name: Covers
+    rows: 3
+    commits: 1
+    from: {kind: literal, value: d20}
+    to: {kind: key, prefix: p, width: 3}
+    columns: {}
+--- expect ok
+
+--- query
+set query_memory_bytes = 131072;
+query bodies_the_top_doc_covers() {
+    match {
+        $a: Doc { slug: "d20" }
+        $a covers $b
+    }
+    return { count($b.body) as bodies }
+}
+
+--- pin
+access_path $b: hash_join
+
+--- expect unordered
+{"bodies":3}
+
+--- expect shape
+bodies: I64
+
+--- expect plan
+hash join $b ran id_lookup, refused under 131072 bytes

@@ -1,0 +1,37 @@
+# issue: none
+# catalog: log
+# notes: A reader that has seen the newest log entry lists the entries after it. Nothing was committed since,
+# notes: so the listing returns no name, and the script's `list` entry completes at the end of the empty
+# notes: listing: the writer named after it starts and commits. A listing is named by its prefix,
+# notes: `__log/entries`, with no trailing slash.
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+}
+--- seed
+{"type":"Person","data":{"name":"alice"}}
+--- mutate
+query add_bob() { insert Person { name: "bob" } }
+--- expect affected: nodes=1 edges=0
+--- concurrent scripted
+r1: query all() { match { $p: Person } return { $p.name } }
+w1: query add_carol() { insert Person { name: "carol" } }
+order: r1 list __log/entries, w1 start, w1, r1
+--- expect
+r1: ok
+w1: ok
+--- query
+query all() { match { $p: Person } return { $p.name } }
+--- expect unordered
+{"p.name":"alice"}
+{"p.name":"bob"}
+{"p.name":"carol"}
+--- expect shape
+p.name: String
