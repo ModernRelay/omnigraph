@@ -98,6 +98,10 @@ pub enum EnginePreparation {
 pub enum PageCacheCondition {
     Uncontrolled,
     ProgramConditioned,
+    /// The fixture's pages were evicted from the kernel's page cache before
+    /// the repetition's process started, and none was left resident, so the
+    /// measured step read its storage.
+    Evicted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,11 +174,12 @@ pub enum Timer {
 
 impl CacheCondition {
     pub(crate) fn display_label(&self) -> &'static str {
-        match self.engine {
-            EnginePreparation::Uncontrolled => "server-uncontrolled",
-            EnginePreparation::PreparationOnly => "process-cold",
-            EnginePreparation::WarmedByProgram => "warm",
-            EnginePreparation::ReopenedAfterProgram => "post-reopen",
+        match (self.engine, self.page_cache) {
+            (EnginePreparation::Uncontrolled, _) => "server-uncontrolled",
+            (EnginePreparation::PreparationOnly, PageCacheCondition::Evicted) => "page-cache-cold",
+            (EnginePreparation::PreparationOnly, _) => "process-cold",
+            (EnginePreparation::WarmedByProgram, _) => "warm",
+            (EnginePreparation::ReopenedAfterProgram, _) => "post-reopen",
         }
     }
 }

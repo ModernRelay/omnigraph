@@ -258,12 +258,32 @@ pub enum EvidenceStrengthV1 {
     DistributionSupported,
 }
 
-/// Whether each measurement is present in each layer (ADR 0039).
+/// Whether each measurement is present in each layer (ADR 0039), and whether the
+/// page-cache eviction of a page-cache-cold point ran. The eviction statement is
+/// written only when it is not the default absence, so every earlier record reads
+/// and re-serializes unchanged.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MeasurementLayerPresenceV1 {
     pub logical: LayerMeasurementsV1,
     pub physical: LayerMeasurementsV1,
+    #[serde(
+        default = "page_cache_eviction_not_requested",
+        skip_serializing_if = "is_page_cache_eviction_not_requested"
+    )]
+    pub page_cache_eviction: MeasurementPresenceV1,
+}
+
+/// The presence an earlier record carries for the page-cache eviction: none
+/// asked for it.
+pub(crate) fn page_cache_eviction_not_requested() -> MeasurementPresenceV1 {
+    MeasurementPresenceV1::Absent {
+        reason: MeasurementAbsenceReasonV1::PageCacheEvictionNotRequested,
+    }
+}
+
+fn is_page_cache_eviction_not_requested(presence: &MeasurementPresenceV1) -> bool {
+    *presence == page_cache_eviction_not_requested()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -294,6 +314,9 @@ pub enum MeasurementAbsenceReasonV1 {
     PhysicalRequestTimingNotCaptured,
     LogicalConcurrencyWitnessUndefined,
     PhysicalConcurrencyWitnessNotCaptured,
+    /// The run did not ask for page-cache-cold; the page cache held whatever
+    /// the restore or the previous repetition left in it.
+    PageCacheEvictionNotRequested,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -690,6 +713,7 @@ pub(crate) fn v1_layer_presence() -> MeasurementLayerPresenceV1 {
                 reason: MeasurementAbsenceReasonV1::PhysicalConcurrencyWitnessNotCaptured,
             },
         },
+        page_cache_eviction: page_cache_eviction_not_requested(),
     }
 }
 

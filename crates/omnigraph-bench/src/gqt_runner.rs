@@ -12,7 +12,8 @@ use crate::dataset_cache::DatasetManifestV1;
 use crate::driver::{ConcurrentObservation, Driven, Driver, ReadbackObservation};
 use crate::executable::Executable;
 use crate::gqt_case::{
-    BlockRun, BoundGqt, DatasetBuildPlan, PlannedGqt, SERVED_READ_KINDS, Target, engine_preparation,
+    BlockRun, BoundGqt, DatasetBuildPlan, PageCacheTreatment, PlannedGqt, SERVED_READ_KINDS,
+    Target, engine_preparation,
 };
 use crate::gqt_evidence::{
     CloneInput, LocalRoute, LocalRouteKind, OwnedServerInput, PreparationProofV2, RepetitionInputV2,
@@ -116,10 +117,32 @@ pub struct GqtMergeEvidence {
     pub phases: Vec<crate::runner::PhaseObservation>,
     pub route: crate::runner::MergeRouteObservation,
 }
+/// The witness of a page-cache-cold repetition's eviction: the bytes of the
+/// fixture's regular files the kernel held resident (`mincore`) before they
+/// were flushed and after they were advised out, and what was advised. The
+/// parent writes it after the eviction and before the worker starts; a
+/// repetition with a page left resident is rejected before any process reads
+/// the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageCacheWitnessV1 {
+    pub resident_before_bytes: u64,
+    pub resident_after_bytes: u64,
+    pub files: u64,
+    pub bytes: u64,
+}
+impl PageCacheWitnessV1 {
+    /// Whether the fixture is out of the page cache: files were advised and
+    /// none of their bytes stayed resident, the one fact a cold sample stands on.
+    pub fn cold(&self) -> bool {
+        self.files > 0 && self.resident_after_bytes == 0
+    }
+}
 /// Where a clone-route repetition's time went: microseconds from the
 /// repetition's start, the instant before its clone root is witnessed, to each
 /// event the run sees in order; absent on every other route, a server-target
-/// `--store` run included.
+/// `--store` run included. On a page-cache-cold point the eviction of the base
+/// and the clone root is inside `clone_root_us`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepetitionPhases {
@@ -171,6 +194,10 @@ pub struct GqtRepObservation {
     /// clone route once the repetition's clone is deleted, absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repetition_phases: Option<RepetitionPhases>,
+    /// The eviction's witness on a page-cache-cold point, set by the parent
+    /// before the worker starts; absent on every other point.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_cache: Option<PageCacheWitnessV1>,
 }
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
@@ -1332,6 +1359,7 @@ fn finish_execution<S: MeasurementSignals + Send>(
         base_manifest_sha256: base,
         server_executable_sha256: server,
         repetition_phases: None,
+        page_cache: None,
         concurrent: state.concurrent.take(),
     };
     if let Some(error) = error {
@@ -1492,6 +1520,15 @@ pub(crate) fn sample_evidence_matches(
     };
     if sample.repetition_phases.is_some()
         && !(parent && matches!(input, PreparationProofV2::Clone { .. }))
+    {
+        return false;
+    }
+    if sample.page_cache.is_some()
+        && !(parent
+            && matches!(
+                input,
+                PreparationProofV2::Embedded { .. } | PreparationProofV2::Clone { .. }
+            ))
     {
         return false;
     }
@@ -1711,6 +1748,12 @@ pub(crate) fn sample_byte_upper_bound(plan: &PlannedGqt) -> RunnerResult<usize> 
             worker_exited_us: u64::MAX,
             clone_deleted_us: u64::MAX,
         }),
+        page_cache: Some(PageCacheWitnessV1 {
+            resident_before_bytes: u64::MAX,
+            resident_after_bytes: u64::MAX,
+            files: u64::MAX,
+            bytes: u64::MAX,
+        }),
         steps,
         verification: GqtVerification {
             selected_assertion_passed: false,
@@ -1841,11 +1884,38 @@ fn execute_owned(
     let mut samples = Vec::new();
     let mut machine = None;
     let mut build = None;
+    let evicting = plan.definition.environment.page_cache == PageCacheTreatment::Evicted;
     let acquisition = (|| -> RunnerResult<()> {
         for repetition in 1..=run.repetitions {
             let metadata = match options.local_route {
                 LocalRouteKind::ReadThrough => lease.empty_active()?,
                 LocalRouteKind::Direct | LocalRouteKind::ObjectStore => lease.restore()?,
+            };
+            let evicted = evicting
+                .then(|| {
+                    evict_fixture_pages(
+                        repetition,
+                        &[match options.local_route {
+                            LocalRouteKind::ReadThrough => lease.template.as_path(),
+                            LocalRouteKind::Direct | LocalRouteKind::ObjectStore => {
+                                lease.active.as_path()
+                            }
+                        }],
+                    )
+                })
+                .transpose();
+            let page_cache = match evicted {
+                Ok(page_cache) => page_cache,
+                Err(mut error) => {
+                    if let Err(removal) = lease.remove_active() {
+                        error.message.push_str(&format!(
+                            "; active root {} could not be removed: {}",
+                            lease.active.display(),
+                            removal.message
+                        ));
+                    }
+                    return Err(error);
+                }
             };
             let scratch = lease.root.join(format!("worker-scratch-{repetition:08}"));
             std::fs::create_dir(&scratch).map_err(|e| failure(e.to_string()))?;
@@ -1888,7 +1958,9 @@ fn execute_owned(
                     )?;
                     machine = Some(observed.machine);
                     build = Some(observed.worker_build);
-                    samples.push(observed.sample);
+                    let mut sample = observed.sample;
+                    sample.page_cache = page_cache;
+                    samples.push(sample);
                     lease.remove_active()?;
                     std::fs::remove_dir_all(&scratch).map_err(|e| failure(e.to_string()))?;
                 }
@@ -1953,6 +2025,54 @@ fn execute_owned(
     }
 }
 
+/// The eviction before a page-cache-cold repetition with its witness; a page
+/// left resident rejects the repetition before its worker starts.
+fn evict_fixture_pages(repetition: u32, roots: &[&Path]) -> RunnerResult<PageCacheWitnessV1> {
+    let mut witness = PageCacheWitnessV1 {
+        resident_before_bytes: 0,
+        resident_after_bytes: 0,
+        files: 0,
+        bytes: 0,
+    };
+    for root in roots {
+        let evicted =
+            crate::reset::evict_page_cache(root, TraversalLimits::default()).map_err(|error| {
+                RunnerError::new(
+                    "page_cache_eviction_failed",
+                    format!("repetition {repetition}: {}: {error}", root.display()),
+                )
+            })?;
+        witness.files = witness.files.saturating_add(evicted.files);
+        witness.bytes = witness.bytes.saturating_add(evicted.bytes);
+        witness.resident_before_bytes = witness
+            .resident_before_bytes
+            .saturating_add(evicted.resident_before_bytes);
+        witness.resident_after_bytes = witness
+            .resident_after_bytes
+            .saturating_add(evicted.resident_after_bytes);
+    }
+    if !witness.cold() {
+        let roots: Vec<String> = roots
+            .iter()
+            .map(|root| root.display().to_string())
+            .collect();
+        let PageCacheWitnessV1 {
+            resident_before_bytes,
+            resident_after_bytes,
+            files,
+            bytes,
+        } = witness;
+        return Err(RunnerError::new(
+            "page_cache_not_evicted",
+            format!(
+                "repetition {repetition}: {resident_after_bytes} bytes of the {files} files ({bytes} bytes, {resident_before_bytes} resident before) under {} stayed in the page cache after they were flushed and advised out; a tree on tmpfs keeps its pages, a page another process holds mapped stays, a file this user neither owns nor can write reads as resident whatever the kernel holds, and a tree with no regular file has nothing to evict",
+                roots.join(", ")
+            ),
+        ));
+    }
+    Ok(witness)
+}
+
 /// Every `--bases` location is of the store's kind, as the declared backend is.
 fn bases_of_the_stores_kind(options: &RunOptions, s3: bool) -> RunnerResult<()> {
     if options
@@ -1969,6 +2089,10 @@ fn bases_of_the_stores_kind(options: &RunOptions, s3: bool) -> RunnerResult<()> 
 
 pub fn validate_run_options(plan: &PlannedGqt, options: &RunOptions) -> RunnerResult<()> {
     plan.revalidate().map_err(failure)?;
+    if plan.definition.environment.page_cache == PageCacheTreatment::Evicted {
+        crate::reset::require_page_cache_eviction_platform()
+            .map_err(|error| failure(format!("--page-cache-cold: {error}")))?;
+    }
     match (plan.definition.environment.target, &options.served) {
         (Target::Engine, None) => {
             if options.server_product.is_some() {
@@ -2485,10 +2609,33 @@ fn execute_clone_owned(
     let mut machine = None;
     let mut build = None;
     let mut contained = true;
+    let evicting = plan.definition.environment.page_cache == PageCacheTreatment::Evicted;
     let acquisition = (|| -> RunnerResult<()> {
         for repetition in 1..=run.repetitions {
             let repetition_started = Instant::now();
             let clone = block_on_own_thread(store.empty_clone(&run_id, repetition))??;
+            let evicted = evicting
+                .then(|| {
+                    evict_fixture_pages(
+                        repetition,
+                        &[Path::new(&base.root_uri), Path::new(&clone.uri)],
+                    )
+                })
+                .transpose();
+            let page_cache = match evicted {
+                Ok(page_cache) => page_cache,
+                Err(mut error) => {
+                    if let Err(removal) =
+                        block_on_own_thread(store.delete_clone(&clone)).and_then(|inner| inner)
+                    {
+                        error.message.push_str(&format!(
+                            "; clone {} could not be removed: {}",
+                            clone.uri, removal.message
+                        ));
+                    }
+                    return Err(error);
+                }
+            };
             let clone_root_us = crate::gqt_supervisor::duration_us(repetition_started.elapsed());
             let worker_scratch_root = workspace
                 .path()
@@ -2538,7 +2685,9 @@ fn execute_clone_owned(
                     machine = Some(observed.machine);
                     build = Some(observed.worker_build);
                     let supervised = observed.phases;
-                    samples.push(observed.sample);
+                    let mut sample = observed.sample;
+                    sample.page_cache = page_cache;
+                    samples.push(sample);
                     std::fs::remove_dir_all(worker_scratch_root).map_err(failure)?;
                     block_on_own_thread(store.delete_clone(&clone))??;
                     if let Some(sample) = samples.last_mut() {

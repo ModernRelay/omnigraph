@@ -3,7 +3,8 @@ use crate::case::{Backend, ResetMode};
 use crate::dataset_cache::{DatasetManifestV1, validate_manifest_evidence};
 use crate::driver::Driver;
 use crate::gqt_case::{
-    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, Target, validate_point_spec,
+    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, PageCacheTreatment, Target,
+    validate_point_spec,
 };
 use crate::gqt_evidence::PreparationProofV2;
 use crate::gqt_runner::{
@@ -595,7 +596,7 @@ fn assemble(
         measurements: GqtMeasurementsV1 {
             wall_clock: summarize(&execution.samples)?,
             raw_samples: execution.samples.clone(),
-            layer_presence: layer_presence(execution.bound.identity.environment.target),
+            layer_presence: layer_presence(&execution.bound.identity),
             claim_policy: ClaimPolicyV1 {
                 floor_multiplier_millis: DEFAULT_FLOOR_MULTIPLIER_MILLIS,
             },
@@ -784,12 +785,22 @@ fn validate_with_proof(
         _ => return Err(error("invalid acquisition terminal")),
     }
     if r.measurements.wall_clock != summarize(&r.measurements.raw_samples)?
-        || r.measurements.layer_presence != layer_presence(spec.environment.target)
+        || r.measurements.layer_presence != layer_presence(spec)
         || r.measurements.claim_policy.floor_multiplier_millis != DEFAULT_FLOOR_MULTIPLIER_MILLIS
     {
         return Err(error("measurement summary or presence mismatch"));
     }
+    let evicted = spec.environment.page_cache == PageCacheTreatment::Evicted;
     for (i, s) in r.measurements.raw_samples.iter().enumerate() {
+        match s.page_cache {
+            Some(witness) if evicted && witness.cold() => {}
+            None if !evicted => {}
+            _ => {
+                return Err(error(
+                    "a page-cache-cold sample carries the eviction's witness with files advised and no byte of them left resident, and no other sample carries one",
+                ));
+            }
+        }
         if let (Some(logical), Some(control)) = (&s.logical_store_calls, &s.control_store_calls) {
             validate_call_totals(i, logical.manifest, logical.table, control)?;
         }
@@ -958,9 +969,14 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
     }
 }
 
-pub(crate) fn layer_presence(target: Target) -> MeasurementLayerPresenceV1 {
+/// The record's presence statements for the point: the server target exposes
+/// no counters, and the page-cache eviction is observed on exactly the points
+/// whose run asked for it and otherwise not requested, the unwritten default
+/// an earlier record of any target or store reads as.
+pub(crate) fn layer_presence(spec: &GqtPointIdentityV1) -> MeasurementLayerPresenceV1 {
     let mut presence = v1_layer_presence();
-    if target == Target::Server {
+    let environment = &spec.environment;
+    if environment.target == Target::Server {
         let absent = MeasurementPresenceV1::Absent {
             reason: MeasurementAbsenceReasonV1::ServerCountersNotExposed,
         };
@@ -970,6 +986,10 @@ pub(crate) fn layer_presence(target: Target) -> MeasurementLayerPresenceV1 {
         presence.physical.request_timing = absent;
         presence.physical.concurrency_witness = absent;
     }
+    presence.page_cache_eviction = match environment.page_cache {
+        PageCacheTreatment::Evicted => MeasurementPresenceV1::Observed,
+        PageCacheTreatment::Uncontrolled => page_cache_eviction_not_requested(),
+    };
     presence
 }
 

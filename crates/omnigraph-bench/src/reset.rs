@@ -272,6 +272,174 @@ pub fn freeze_plain_copy_template(
     })
 }
 
+/// What one page-cache eviction did: the regular files under the root, their
+/// bytes, and how many of those bytes the kernel held resident before the
+/// flush and after the advice (`mincore` over each file).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageCacheEviction {
+    pub files: u64,
+    pub bytes: u64,
+    pub resident_before_bytes: u64,
+    pub resident_after_bytes: u64,
+}
+
+/// Flush every regular file under `root` and advise its pages out of the
+/// kernel's page cache (`fsync`, then `posix_fadvise(POSIX_FADV_DONTNEED)`),
+/// so the next process to read the tree reads its storage, and count the
+/// file's resident bytes before and after with `mincore`, the witness the
+/// caller judges the eviction by. Linux alone: macOS offers no unprivileged
+/// eviction of a file's pages, and `/proc/sys/vm/drop_caches` needs root and
+/// would evict the binaries too. Nothing is written; a symlink or a special
+/// file refuses the tree, as the restore refuses it; the traversal keeps
+/// `limits`. A tree on tmpfs keeps its pages, and so does a page another
+/// process holds mapped: both stay resident after the advice. A file the
+/// caller neither owns nor can write reads as resident whatever the kernel
+/// holds, the answer `mincore` gives such a caller.
+pub fn evict_page_cache(root: &Path, limits: TraversalLimits) -> io::Result<PageCacheEviction> {
+    require_page_cache_eviction_platform()?;
+    let entries = inventory(root, limits)?;
+    let mut eviction = PageCacheEviction {
+        files: 0,
+        bytes: 0,
+        resident_before_bytes: 0,
+        resident_after_bytes: 0,
+    };
+    let counter_overflow = || invalid_data("evicted fixture byte counter overflowed");
+    for entry in entries.iter().filter(|entry| entry.kind == EntryKind::File) {
+        let file = File::open(&entry.source).map_err(|error| {
+            contextual(
+                error,
+                format!("opening fixture file {} to evict", entry.source.display()),
+            )
+        })?;
+        let before = resident_bytes(&file, entry.len, &entry.source)?;
+        file.sync_all().map_err(|error| {
+            contextual(
+                error,
+                format!("flushing fixture file {}", entry.source.display()),
+            )
+        })?;
+        advise_dont_need(&file, &entry.source)?;
+        let after = resident_bytes(&file, entry.len, &entry.source)?;
+        eviction.files += 1;
+        eviction.bytes = eviction
+            .bytes
+            .checked_add(entry.len)
+            .ok_or_else(counter_overflow)?;
+        eviction.resident_before_bytes = eviction
+            .resident_before_bytes
+            .checked_add(before)
+            .ok_or_else(counter_overflow)?;
+        eviction.resident_after_bytes = eviction
+            .resident_after_bytes
+            .checked_add(after)
+            .ok_or_else(counter_overflow)?;
+    }
+    Ok(eviction)
+}
+
+/// Refuses a platform that cannot evict a file's pages without privilege.
+#[cfg(target_os = "linux")]
+pub fn require_page_cache_eviction_platform() -> io::Result<()> {
+    Ok(())
+}
+
+/// Refuses a platform that cannot evict a file's pages without privilege.
+#[cfg(not(target_os = "linux"))]
+pub fn require_page_cache_eviction_platform() -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "page-cache eviction is available only on Linux (fsync, then posix_fadvise DONTNEED over the fixture's files); this platform offers no unprivileged eviction of a file's pages",
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn advise_dont_need(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: an open descriptor, the whole file (offset 0, length 0), no pointer written.
+    let errno = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+    if errno != 0 {
+        return Err(contextual(
+            io::Error::from_raw_os_error(errno),
+            format!("advising {} out of the page cache", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// The bytes of `file` (of length `len`) the page cache holds: the file mapped
+/// `PROT_NONE`, `mincore` over the mapping, a partial last page counted once.
+#[cfg(target_os = "linux")]
+fn resident_bytes(file: &File, len: u64, path: &Path) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    if len == 0 {
+        return Ok(0);
+    }
+    let length = usize::try_from(len)
+        .map_err(|_| invalid_data(format!("{} is too long to map", path.display())))?;
+    // SAFETY: a read of the page size, no pointer involved.
+    let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) })
+        .ok()
+        .filter(|page| *page > 0)
+        .ok_or_else(|| invalid_data("the page size is not a positive count"))?;
+    let pages = length.div_ceil(page);
+    let advice = |error: io::Error, what: &str| {
+        contextual(
+            error,
+            format!("{what} {} for its resident pages", path.display()),
+        )
+    };
+    // SAFETY: a fresh mapping of an open descriptor with no access rights; the kernel checks the length.
+    let mapping = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            length,
+            libc::PROT_NONE,
+            libc::MAP_SHARED,
+            file.as_raw_fd(),
+            0,
+        )
+    };
+    if mapping == libc::MAP_FAILED {
+        return Err(advice(io::Error::last_os_error(), "mapping"));
+    }
+    let mut vector = vec![0u8; pages];
+    // SAFETY: the mapping covers `length` bytes and `vector` holds one byte per page of it.
+    let result = unsafe { libc::mincore(mapping, length, vector.as_mut_ptr()) };
+    let residency = if result == 0 {
+        Ok(())
+    } else {
+        Err(advice(
+            io::Error::last_os_error(),
+            "reading the residency of",
+        ))
+    };
+    // SAFETY: the mapping was returned by `mmap` above with this length and is not used again.
+    let unmapped = unsafe { libc::munmap(mapping, length) };
+    residency?;
+    if unmapped != 0 {
+        return Err(advice(io::Error::last_os_error(), "unmapping"));
+    }
+    let mut resident = 0u64;
+    for (index, flags) in vector.iter().enumerate() {
+        if flags & 1 == 1 {
+            let span = (length - index * page).min(page);
+            resident += span as u64;
+        }
+    }
+    Ok(resident)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_bytes(_file: &File, _len: u64, _path: &Path) -> io::Result<u64> {
+    require_page_cache_eviction_platform().map(|()| 0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn advise_dont_need(_file: &File, _path: &Path) -> io::Result<()> {
+    require_page_cache_eviction_platform()
+}
+
 /// Accept a clonefile template produced by the contained fixture worker.
 ///
 /// The worker owns the only full byte read and clone operation. The parent
@@ -2045,5 +2213,168 @@ mod tests {
 
         let error = digest_physical_tree(fixture.path(), TraversalLimits::default()).unwrap_err();
         assert!(error.to_string().contains("not valid UTF-8"));
+    }
+
+    /// The temporary directory, unless it is on tmpfs, whose pages no advice
+    /// evicts; the proof is then skipped by name, as the clonefile proofs skip
+    /// off APFS.
+    #[cfg(target_os = "linux")]
+    fn evictable_tempdir() -> Option<tempfile::TempDir> {
+        use std::os::fd::AsRawFd;
+
+        const TMPFS_MAGIC: i128 = 0x0102_1994;
+        let workspace = tempfile::tempdir().unwrap();
+        let directory = File::open(workspace.path()).unwrap();
+        // SAFETY: zeroed storage for `fstatfs`, the descriptor open for the call.
+        let mut stats = unsafe { std::mem::zeroed::<libc::statfs>() };
+        let result = unsafe { libc::fstatfs(directory.as_raw_fd(), &mut stats) };
+        assert_eq!(result, 0, "fstatfs failed: {}", io::Error::last_os_error());
+        if i128::from(stats.f_type) == TMPFS_MAGIC {
+            eprintln!(
+                "SKIP page-cache proof: temporary directory {} is on tmpfs, whose pages are the files",
+                workspace.path().display()
+            );
+            return None;
+        }
+        Some(workspace)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_cache_eviction_leaves_no_page_of_the_tree_resident() {
+        let Some(workspace) = evictable_tempdir() else {
+            return;
+        };
+        let root = workspace.path().join("fixture");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("data")).unwrap();
+        let chunk = vec![0x5a_u8; 32 * 1024 * 1024];
+        fs::write(root.join("a.lance"), &chunk).unwrap();
+        fs::write(root.join("data/b.lance"), &chunk).unwrap();
+        fs::write(root.join("data/tail.lance"), b"seven b").unwrap();
+        let bytes = 2 * chunk.len() as u64 + 7;
+        let limits = TraversalLimits::default();
+
+        let evicted = evict_page_cache(&root, limits).unwrap();
+        assert_eq!((evicted.files, evicted.bytes), (3, bytes));
+        assert!(
+            evicted.resident_before_bytes > 0 && evicted.resident_before_bytes <= bytes,
+            "the pages just written were resident: {evicted:?}"
+        );
+        assert_eq!(
+            evicted.resident_after_bytes, 0,
+            "a page stayed resident after the advice: {evicted:?}"
+        );
+
+        let again = evict_page_cache(&root, limits).unwrap();
+        assert_eq!(
+            (again.resident_before_bytes, again.resident_after_bytes),
+            (0, 0),
+            "a tree already out of the page cache is cold, not a failure: {again:?}"
+        );
+        assert_eq!(fs::read(root.join("a.lance")).unwrap(), chunk);
+
+        fs::write(root.join("warm.lance"), &chunk).unwrap();
+        let file = File::open(root.join("warm.lance")).unwrap();
+        let resident = resident_bytes(&file, chunk.len() as u64, &root.join("warm.lance")).unwrap();
+        assert!(resident > 0 && resident <= chunk.len() as u64, "{resident}");
+        assert_eq!(
+            resident_bytes(&file, 0, &root.join("warm.lance")).unwrap(),
+            0
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_cache_eviction_refuses_a_symlink_and_counts_every_regular_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().join("fixture");
+        fs::create_dir_all(root.join("data/deep")).unwrap();
+        fs::write(root.join("empty.lance"), b"").unwrap();
+        fs::write(root.join("data/three.lance"), b"abc").unwrap();
+        fs::write(root.join("data/deep/four.lance"), b"abcd").unwrap();
+        let evicted = evict_page_cache(&root, TraversalLimits::default()).unwrap();
+        assert_eq!((evicted.files, evicted.bytes), (3, 7));
+
+        let outside = workspace.path().join("outside.bin");
+        fs::write(&outside, vec![1_u8; 4096]).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link.lance")).unwrap();
+        let error = evict_page_cache(&root, TraversalLimits::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("refused"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_cache_eviction_counts_a_page_another_mapping_holds() {
+        use std::os::fd::AsRawFd;
+
+        let Some(workspace) = evictable_tempdir() else {
+            return;
+        };
+        let root = workspace.path().join("fixture");
+        fs::create_dir(&root).unwrap();
+        // SAFETY: a read of the page size, no pointer involved.
+        let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
+        fs::write(root.join("held.lance"), vec![1_u8; page]).unwrap();
+        let file = File::open(root.join("held.lance")).unwrap();
+        // SAFETY: a fresh read-only mapping of one page of an open file of that length.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                page,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED);
+        // SAFETY: the mapping is readable and one page long; the read faults the page in.
+        assert_eq!(unsafe { std::ptr::read_volatile(mapping.cast::<u8>()) }, 1);
+
+        let held = evict_page_cache(&root, TraversalLimits::default()).unwrap();
+        // SAFETY: the mapping made above with this length, not used again.
+        assert_eq!(unsafe { libc::munmap(mapping, page) }, 0);
+        assert_eq!(held.resident_after_bytes, page as u64, "{held:?}");
+
+        let released = evict_page_cache(&root, TraversalLimits::default()).unwrap();
+        assert_eq!(released.resident_after_bytes, 0, "{released:?}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn page_cache_eviction_leaves_the_stat_witness_of_a_tree_unchanged() {
+        let Some(workspace) = evictable_tempdir() else {
+            return;
+        };
+        let active = workspace.path().join("active");
+        let template = workspace.path().join("template");
+        fs::create_dir(&active).unwrap();
+        fixture_tree(&active);
+        fs::write(active.join("data/large.lance"), vec![0x5a_u8; 9 << 20]).unwrap();
+        let limits = TraversalLimits::default();
+        let frozen = freeze_plain_copy_template(&active, &template, limits).unwrap();
+        fs::remove_dir_all(&active).unwrap();
+        let prepared = frozen.restore_active().unwrap();
+
+        evict_page_cache(prepared.root(), limits).unwrap();
+        prepared.verify_unchanged().unwrap();
+        evict_page_cache(frozen.template_root(), limits).unwrap();
+        frozen.verify_unchanged().unwrap();
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn page_cache_eviction_is_refused_off_linux() {
+        let workspace = tempfile::tempdir().unwrap();
+        fixture_tree(workspace.path());
+        let error = evict_page_cache(workspace.path(), TraversalLimits::default()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        assert!(error.to_string().contains("only on Linux"));
+        assert_eq!(
+            require_page_cache_eviction_platform().unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 }

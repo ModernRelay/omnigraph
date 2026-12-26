@@ -162,6 +162,10 @@ struct RunArgs {
     /// `read-through` (the frozen template, nothing restored; no record).
     #[arg(long, default_value = "direct", conflicts_with = "archive")]
     local_route: omnigraph_bench::gqt_evidence::LocalRouteKind,
+    /// Evict the fixture's pages before every repetition (Linux, a local store, a
+    /// process-cold scenario), each sample witnessing that none stayed resident: `page-cache-cold` points.
+    #[arg(long)]
+    page_cache_cold: bool,
     /// Fixture store of a clone-reset run, a directory or an `s3://` prefix holding frozen bases:
     /// every repetition runs the product's `omnigraph` over an empty clone of the scenario's base,
     /// or, with `--server` naming no URL, the build's `omnigraph-server` over an empty clone of its frozen cluster root.
@@ -769,6 +773,7 @@ async fn main() -> ExitCode {
                 server_args,
                 archive,
                 local_route,
+                page_cache_cold,
                 store,
                 bases,
                 backend,
@@ -852,7 +857,7 @@ async fn main() -> ExitCode {
                 Ok(c) => c,
                 Err(e) => return bench_cli::failure(e, json),
             };
-            let environment = match (&served, store_environment) {
+            let mut environment = match (&served, store_environment) {
                 (Some((input, position)), _) => omnigraph_bench::catalog::served_environment(
                     input.receipt.backend.clone(),
                     *position,
@@ -868,6 +873,9 @@ async fn main() -> ExitCode {
                 (None, Some(environment)) => environment,
                 (None, None) => omnigraph_bench::catalog::local_environment(),
             };
+            if page_cache_cold {
+                environment.page_cache = omnigraph_bench::gqt_case::PageCacheTreatment::Evicted;
+            }
             let suite = match catalog
                 .resolve_with(selector, repetitions, &environment, run_reset)
                 .and_then(|suite| with_block_runs(suite, warmup_seconds, duration_seconds))
