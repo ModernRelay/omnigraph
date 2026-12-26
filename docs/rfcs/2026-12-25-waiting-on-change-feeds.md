@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-26
 discussion: null
 supersedes: []
 superseded_by: []
@@ -16,15 +16,16 @@ blocked_on:
   - "Prove cursor, pagination and refusal parity with immediate polling across the same captured heads"
   - "Verify branch identity and commit capture from the same query cut under inherited heads, concurrent recreation, cleanup and policy changes"
   - "Measure head checks, open handles and memory per waiter on local and remote stores"
+  - "Verify deployment and graph continuity on every strict read and retry, including a served copy and a verified move"
 ---
 
 # RFC: Waiting on a branch change feed
 
 ## Summary
 
-A consumer installs state once and then reads what changed. Propose `changes baseline` and `changes read`. Both produce a durable cursor at completion. Waiting changes when a read returns. It creates no subscription and requires no new recovery procedure. A connector can implement this contract over [today's polling interface](../user/branching/changes.md).
+A consumer installs state once and then reads what changed. Propose `changes baseline` and `changes read`. Both produce a durable cursor at completion. Waiting changes when a read returns. It creates no subscription and requires no new recovery procedure. A connector can already install a baseline and continue by cursor over [today's polling interface](../user/branching/changes.md). The guarded query handoff and server wait need transport changes.
 
-Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:2, read:5–7 and read:12. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. Conditions over changed entities and durable write identity (G7) remain open. No storage format or shipped behavior changes in this draft.
+Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:2, read:5–7 and read:12. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. This draft proposes semantics for conditions over changed entities. The served language and durable write identity (G7) remain open. No storage format or shipped behavior changes in this draft.
 
 ## Motivation
 
@@ -56,13 +57,13 @@ A branch name can be reused and several branches can share a commit. A branch-he
 2. Read after the commit with the branch id as a precondition. Authorize the requested branch, then compare its lifetime and verify first-parent membership on the same captured cut. A newer head is expected. A different lifetime is a refusal even if it inherited the commit. On a wake revalidate the same lifetime. Never retry by dropping the precondition. Only `after` accepts this additional field. A cursor or page token already binds the lifetime and scope.
 3. On terminal success replace the initial pair with the scoped cursor in the same transaction as the effects. Until then retry with the original pair and filters. On a restart a missing half of the pair is an invalid checkpoint. Never silently start at now. An arbitrary query may require recomputation on change. The pair alone does not prove a mapping from entity changes to result rows.
 
-This uses the same branch identity needed by conditional writes and retry admission in the [graph log proposal](2026-11-26-graph-writes-through-one-log.md). A feed checks continuity and allows the head to advance. A conditional write requires equality. A request base establishes the history in which an earlier effect could have occurred. None grants authority. Keep the feed's [existing lifetime check](../../crates/omnigraph/src/db/graph_coordinator.rs) behind the interface. Its opaque representation and the token format remain implementation details.
+This uses the same branch identity needed by conditional writes and retry admission in the [graph log proposal](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior). A feed checks continuity and allows the head to advance. A fresh conditional write requires equality. An exact retry asks for the first answer within the original lifetime, even if the head has moved. None grants authority. Keep the feed's [existing lifetime check](../../crates/omnigraph/src/db/graph_coordinator.rs) behind the interface. Its opaque representation and the token format remain implementation details.
 
 ### Waiting
 
 Allow a positive bounded `wait_ms` on a server read from a cursor or exact commit. Omission or zero means immediate. Reject unsupported durations and positive waits on a direct target, page continuation or start mode. The example requests up to five seconds. The duration affects scheduling only and stays outside cursor identity.
 
-Return the ordinary result as soon as there is **any progress**, including an empty filtered commit. Return an ordinary caught-up result on expiry only after a successful final head check. A caller interested only in matching entities saves progress through empty blocks and repeats with the remaining time budget. This bounds server state on a busy branch with sparse matches. The wait budget bounds sleeping. The existing request deadline bounds the whole operation. A timeout or failed check cannot certify an empty history.
+Return the ordinary result as soon as there is **any progress**, including an empty filtered commit. Return an ordinary caught-up result on expiry only after a successful final head check. A caller interested only in matching entities saves progress through empty blocks and repeats with the remaining time budget. This bounds server state on a busy branch with sparse matches. Measure `wait_ms` once from admission on a monotonic clock. Notifications never extend it. Reserve time for the final check inside a separate finite request deadline. The [body timeout](../../crates/omnigraph-server/src/workload.rs) covers input collection and gives a bodyless GET no such bound. A timeout or failed check cannot certify an empty history.
 
 ## Design
 
@@ -88,7 +89,11 @@ Treat main, a registered named branch and a named branch with no reliable lifeti
 
 For managed targets, persist the [configured control plane, organization, cluster and cluster incarnation](../../crates/omnigraph-config/src/lib.rs) with the graph selection on each side. Check the [resolved context](../../crates/omnigraph-cli/src/managed.rs) before resuming. This catches a change of configured deployment even when the route stays fixed. An endpoint move requires verified continuity. Cluster identity alone cannot establish graph continuity within that deployment.
 
-The [serving graph](../../crates/omnigraph-cluster/src/serve.rs) names a graph and root. [Read admission](../../crates/omnigraph-cluster/src/graph_read.rs) checks cluster state and the schema contract. Neither a route nor copied schema identity distinguishes two identical root copies behind the same route. A strict connector therefore needs a trusted deployment binding outside the copied data, verified on the request that reads or publishes. Preserve it on a verified move and assign a distinct binding to an independent copy. When unavailable, require the operator to guarantee a stable endpoint and disclose the limitation, or refuse strict continuity. A second lookup cannot close a replacement race.
+The [serving graph](../../crates/omnigraph-cluster/src/serve.rs) names a graph and root. [Read admission](../../crates/omnigraph-cluster/src/graph_read.rs) checks cluster state and the schema contract. For a managed target, derive continuity from two authorities. Use the external deployment assignment verified by the server against its admitted cluster. Within it, use the ledger id and the [applied graph root name](../../crates/omnigraph-cluster/src/store.rs) for the selected graph. That record names a lifetime independently of the storage location. The ledger revision, lock and writer generation can all change while the graph stays the same.
+
+The [data token verifier](../../crates/omnigraph-server/src/data_tokens.rs) already checks the cluster incarnation against trust bound to the canonical root. That is evidence of intended deployment. Exclusivity still requires an operator or control plane that assigns a different incarnation to every independently writable copy, fences the old assignment on a verified move and prevents rollback to an earlier copy under the same assignment. A copied ledger cannot attest these facts. A direct endpoint needs the equivalent external guarantee or it must refuse strict continuity.
+
+For strict delivery bind the observed branch id, cursor and page token to this context at issuance and verify it on the request that reads or publishes. Keep the history witness inside that scope. Reject a missing binding, a token from a different assignment or an old unbound token. Require a new baseline or separately verified continuity before switching. Preserve existing history-only polling where this stronger guarantee is unavailable and disclose the limitation. A second lookup cannot close a replacement race.
 
 ### Result types
 
@@ -104,18 +109,43 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 ### Read protocol
 
 1. For a state replica, install the complete baseline and its `cursor` together. Discard an interrupted baseline. Validate the graph, branch lifetime, filter scope and authorization on every poll. Retain the existing distinction between baseline export and feed read permission.
-2. Resolve the selector once and poll from that boundary. Return any progress, continuation, refusal or incomplete catch-up immediately. If idle, register for a branch wakeup and recheck accepted history before sleeping. A periodic bounded probe covers missed notifications and writers in other processes. Notifications are hints. Do not hold a snapshot, writer gate or admission permit for a normal read while asleep.
-3. On wake or expiry reopen graph state and poll from the same boundary. Keep the policy admitted for this request under E6. Check the requested branch and each authoring branch under that policy before deriving changes. At a denial return completed blocks with progress only up to the denied commit, or refuse if it comes first. Each new request, including a continuation, requires fresh admission. Bound the wait by the remaining credential lifetime and refuse on expiry. Release waiter capacity on every exit, including disconnect. Cap concurrent waits per server and graph and reject excess demand. A lost notification may increase latency only.
+2. Resolve the selector once and poll from that boundary. Return any progress, continuation, refusal or incomplete catch-up immediately. If idle, register for a branch wakeup and recheck accepted history before sleeping. A periodic bounded probe covers missed notifications and writers in other processes. Notifications are hints. Release the snapshot, storage work and writer gate before sleeping. Keep the admitted request and its bounded response ownership.
+3. On wake or expiry recapture current graph state under the admitted serving view and poll from the same boundary. Keep the policy admitted for this request under E6. Check the requested branch and each authoring branch under that policy before deriving changes. At a denial return completed blocks with progress only up to the denied commit, or refuse if it comes first. Each new request, including a continuation, requires fresh admission. Bound the wait by the remaining credential lifetime and refuse on expiry. Account for the wait through the last owner as described below, including after disconnect. A lost notification may increase latency only.
 4. Follow `next_page_token` immediately with the same scope. Persist only the terminal `cursor` with the corresponding effects. On failure resume from the last durable cursor. Preserve the first-parent sequence, including a merge's net change. Use cursor equality only to detect unchanged progress. Never order cursors or graph commit ids.
 5. On a retention gap or schema boundary stop at the last complete commit. Validate a fresh mapping before atomically replacing the projection from a baseline. Surface policy denials and a changed branch lifetime to the operator. Never silently substitute a new branch of the same name.
 
 An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect the accepted page through its final batch. The next page can encounter reclamation. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
 
+### Wait admission and cancellation
+
+Keep the [read observer](../../crates/omnigraph-server/src/operations.rs) and [graph request](../../crates/omnigraph-server/src/serving.rs) through the last producer and response owner as [ingress](../../crates/omnigraph-server/src/ingress.rs) does today. A sleeping request still occupies a response slot and delays draining its serving epoch. Releasing the graph request while retaining its handle would let the epoch drain around an active user of that handle.
+
+Limit how many observers can belong to requests that entered a wait. Reserve the process and graph allowances together before registering a wake. Hold both until the last producer and response owner releases the observer, including after wakeup. This leaves observer headroom against stalled responses from admitted waiters. Initial probes and immediately ready pages still compete as ordinary reads. A configured limit of zero disables positive waits before the first probe. Refuse excess waits using the existing capacity error and retry advice. Initially offer positive waits on HTTP GET only. A waiting MCP call would also hold input capacity. Keep the MCP read immediate pending a separate admission test.
+
+Signal the sleeping task on client disconnect, serving epoch closure, process shutdown or credential expiry. Dropping the result receiver alone leaves the owned task running. Stop scheduling new probes and refuse further progress after the view closes. Drop each owner on every exit, including cancellation. Let active engine probes finish under their owners. Revalidate admission on the next request. A separate pool would free ordinary read capacity at the cost of another bounded response and cancellation protocol.
+
+### Matching an entity
+
+Start with the [current scope](../../crates/omnigraph/src/changes/model.rs) and apply a condition locally. For a future served condition, use a deterministic typed GQ predicate on a **single entity image**. Evaluate it separately on each present image under its schema. A missing image never matches, including for `is null`. For a present image only true matches, as in read:10. Include a change if either image matches. Preserve its original operation and authorized images so consumers can distinguish an update from a deletion. Keep the completed commit boundary even if nothing matches.
+
+| Before matches | After matches | Replica action |
+|---|---|---|
+| No | No | Advance without a row effect |
+| No | Yes | Install the after image |
+| Yes | Yes | Replace the projected row |
+| Yes | No | Remove the projected row |
+
+For replica semantics install the same projection at baseline, include every operation, validate endpoints and apply all transitions at a commit together. Bind the predicate, supplied parameters, stable type and property identities and evaluation version to the projection. A pushed predicate must also be part of cursor and page scope. A schema change that invalidates the binding requires a new baseline. A condition on events such as a crossing from one specific value to another needs both images. Leave it to the caller. Traversals, rankings, aggregates, clock reads and external functions cannot in general be maintained from one entity's images. Use a wider projection with its dependencies or recompute at the commit.
+
 ### Destination contract
 
 For a dedicated state replica, store projected rows and the source cursor in one transaction. The stage is then the durable consumer. Reconcile the destination from that stage on restart even if polling yields no changes. A cursor in staging certifies only the stage. Report downstream completion separately after verifying the target. An operation filter omitting deletes cannot maintain a full replica.
 
-For a shared destination, require an explicit identity mapping, endpoint and constraint validation, and one publication per upstream transaction when transaction fidelity is requested. A keyed merge suffices for state upserts. It cannot remove absent keys or reproduce a mixed transaction. Refuse unsupported mixes and oversized transactions before writing. A lost reply to an unguarded mutation requires reconciliation. Use the observed `graph_commit_id` with `--if-commit` when a write depends on an unchanged head. A durable request id would answer a different question, whether this operation already committed. Defer a new apply route until an atomic mixed-write contract and retry semantics exist.
+For a shared destination, require an explicit identity mapping, endpoint and constraint validation, and one publication per upstream transaction when transaction fidelity is requested. A keyed merge suffices for state upserts. It cannot remove absent keys or reproduce a mixed transaction. Refuse unsupported mixes and oversized transactions before writing. A lost reply to an unguarded mutation requires reconciliation. Use the observed `graph_commit_id` with `--if-commit` when a write depends on an unchanged head. Defer a new apply route until an atomic mixed-write contract and retry semantics exist.
+
+The [first identified operation under review](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior) covers an inline mutation on an existing branch. An HTTP experiment with the current `/mutate` handler returned a successful no-op. After an intervening insert, resending the same body with the same `Idempotency-Key` published a change. Never infer replay support from a successful HTTP status or apply it to a load by analogy.
+
+If the destination later supports identified writes, journal the target deployment, graph and branch lifetime, the exact mapped request and a fresh `request_id` before the first submission. Reuse that binding on retry. A state replica may need several writes for one source commit. Give each a distinct identity. Transactional delivery requires a single target publication. A successful no-op can have a receipt without producing a feed block. After a lost reply, a later refusal alone cannot settle the earlier attempt. Advance the delivery checkpoint only after confirming every preceding target outcome. A request id proves neither source coverage nor destination equivalence. The first connector must work without this proposed capability.
 
 ### Progress across several commits
 
@@ -149,7 +179,9 @@ Preserve [one graph publication and coherent reads](../dev/invariants.md). Every
 
 This is a breaking proposal. Today's CLI calls the read `changes poll`, accepts `--start after:K` and defaults to now. Its baseline returns `snapshot_commit_id` and `resume_cursor`. Translate those fields once in a client adapter. Map an explicit historical `--after K` to the old start syntax. The shipped CLI cannot enforce the proposed branch id on an initial read. Refuse that option on a legacy server. A complete baseline followed by a pinned query is viable only when both export and historical access are authorized. An ordinary unpinned query followed by a fresh start can skip changes. Do not emulate a server wait by repeatedly starting from now.
 
-Version the changed HTTP contract, OpenAPI, generated clients and CLI together. The existing pagination fields can encode the proposed union. Validate the two cases explicitly. Test cursor interoperability before allowing a rolling upgrade. If the scope or token encoding changes, refuse incompatible cursors and require a new baseline. A new CLI spelling alone cannot justify invalidating saved progress.
+Use the next incompatible [HTTP contract](../dev/versioning.md#wire-compatibility) for the selector rule, result shapes and read semantics. Update the [operation inventory](../../crates/omnigraph-api-types/src/operations.rs), OpenAPI, SDK, CLI and MCP schemas together. Keep the GET route. Replace `changesPoll`, `changes poll` and `changes_poll` with `changesRead`, `changes read` and `changes_read` respectively. Keep the streaming baseline outside MCP. Validate the two page outcomes explicitly. Test cursor interoperability before a rolling upgrade. If scope or encoding changes, refuse incompatible cursors and require a new baseline. A new CLI spelling alone cannot justify invalidating saved progress.
+
+Use the [existing discovery and response checks](../../crates/omnigraph-cli/src/graph_http.rs) on every HTTP request. Discovery cannot guarantee capacity on the server handling the read. Make waits part of the contract with explicit refusal when disabled or outside limits. Require the exact contract on the request and response. A mismatch, unknown field or malformed response stops the attempt. Never strip a selector, lifetime guard or commit budget. A client choosing immediate polling can repeat a supported request from the same durable boundary with the same guards. MCP discovers its own schema through `tools/list`.
 
 ## Alternatives
 
@@ -163,7 +195,19 @@ Immediate polling alone is deployable and simpler but spends requests while idle
 
 ## Evidence and tests
 
+At `b66557a2df45`, a served [change feed](../../crates/omnigraph-server/tests/integration/data_routes.rs) rejected each of `after`, `branch_id`, `wait_ms` and `max_commits` as an unknown parameter with HTTP 400. Omitting the selector after a write returned an empty caught-up page. The saved cursor delivered the missing commit. The existing `start=after:K` returned no block after that commit. Sending the next contract number to the existing server returned `api_contract_mismatch` with its current contract.
+
+In a separate run, retaining 128 successful feed responses exhausted the default read observers. The next read received 429 while a load committed. Releasing one response restored reads. Keeping just one response prevented a serving transition from draining until release. Dropping a result receiver with a paused read producer still held the only observer in a one-slot runtime. The observer was released when that producer finished. These probes used immediate reads and controlled pauses. They establish ownership costs. They do not qualify a waiting server.
+
+A second probe used real immediate HTTP reads with a simulated wait allowance. With allowances of 1, 16 and 64, releasing a slot at response creation let 128 held bodies accumulate in every case. The next immediate read got 429. Holding the slot through the body limited the backlog to 1, 16 and 64 respectively. Each immediate read then got 200. All six runs returned to zero observers after dropping the bodies. These values test the ownership rule. They are not default limits.
+
+In 20 controlled schedules, combine five commit placements, a sent or missing notification and a matching or empty filter result. A commit between the idle probe and registration caused no observed wake, even when sent. The recheck saw it in all four cases. A commit after the last probe appeared on the next request. All schedules returned the expected block and cursor on replay within three probes plus that next request where necessary. Each probe had separate admission. The schedule used a watch channel outside the server and measured no wall-clock waiting, cancellation latency or sustained fan-out.
+
 Two local shallow clones of a frozen base each accepted both the base cursor and the left clone’s cursor captured before divergence. The same read returned value 11 on one and 22 on the other. A cursor advanced past a left-only commit failed on the right. An independently initialized graph refused the original cursor. The standalone Bruin fixture also refused a changed local source path before applying a compatible cursor and preserved both the original checkpoint and destination. This tests connector routing separately from engine lineage.
+
+A served test changed 24 keyed entities in one overwrite. It covered every transition among absence, null, 10, 18 and 21 except absence to absence. A second property forced a real update even when the tested value stayed equal. For five GQ predicates, including negation and null tests, a local fold of the HTTP feed's two images matched both the before and after query memberships in all 120 cases. Keeping after-matches alone left 28 stale memberships across those predicates. A sixth query traversed an unchanged edge to an entity whose age crossed 18. The returned source node entered the result without appearing in the change block. This rules out general query maintenance from a predicate on the returned entity alone.
+
+A separate test copied an entire idle cluster with an achieved deployment. Both local [read authorities](../../crates/omnigraph-cluster/src/graph_read.rs) validated. Both copies simultaneously held independent graph admission with equal writer generations, ledger ids and root names. From an identical cursor each accepted one different insert and delivered it on the next read. Relocating one copy preserved its advanced cursor and rejected its sibling's. Removing and redeploying a peer graph retained the ledger id and changed the peer root name. Its old cursor failed. This exercises local cluster admission. It makes no claim that a managed control plane assigns both copies the same incarnation.
 
 A local CLI probe forked a branch, captured its baseline, deleted it and recreated it at the same parent. The baseline commit ids were identical. The original cursor was refused for a different branch incarnation. The new cursor and a start after the shared commit both succeeded. A query that needs continuity must capture the branch lifetime with its commit.
 
@@ -231,14 +275,13 @@ Extend the server integration suites `data_routes`, `auth_policy` and `openapi`.
 
 ## Rollout
 
-The standalone adapter exercises baseline translation and explicit selectors over the existing protocol. First expose the existing commit budget and test continuation through both transports. Next expose and test the observed head on branch queries and the corresponding feed precondition, including a fork with different snapshot permissions. Then test the server wait behind explicit capability negotiation, update OpenAPI and the CLI together, and measure idle and saturated workloads. Keep polling available independently of any graph log migration.
+The standalone adapter exercises baseline translation and explicit selectors over the existing protocol. First expose the existing commit budget and test continuation through both transports. Next expose and test the observed head on branch queries and the corresponding feed precondition, including a fork with different snapshot permissions. Then test waiting and refusal under an exact shared contract, update OpenAPI and the CLI together, and measure idle and saturated workloads. Keep polling available independently of any graph log migration.
 
 ## Unresolved questions
 
-- Which authority can attest the graph binding within a cluster when two writable copies share history, and how should a direct target declare the same guarantee?
-- Which existing resource limits should own concurrent waits and the maximum sleep budget?
-- How should a client discover wait support during a rolling upgrade?
-- What condition language can reuse typed predicates over before and after images without ambiguity on deletes?
+- Can the managed issuer and the direct operator enforce one active assignment through copy, rollback, concurrent routing and relocation? Test each transport using an old credential and an unbound cursor as controls.
+- Which wait limits and end-to-end deadline preserve immediate read capacity and prompt drains under measured fan-out, missed notifications and slow storage?
+- Which deterministic single-image GQ expressions can share the compiler and evaluation path across baseline and feed at bounded cost? Test schema boundaries, edge closure and paging before adding a served selector.
 
 ## Decision log
 
@@ -248,3 +291,7 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-25. The served fork test supersedes the proposed start-at-now commit field. Use the branch lifetime and commit captured with the query. The baseline remains the initial state transfer for a full replica.
 - 2026-12-25. Reuse branch lifetime and effective commit as values. Keep publisher guards, cursors, page tokens and consumer checkpoints distinct. A shared-prefix cursor passed on two writable clones and yielded different suffixes.
 - 2026-12-25. Prefer the existing commit budget for transactional delivery. Batch only with durable ordered progress. Keep typed change sets experimental and reuse proposal publication for recoverable writes.
+- 2026-12-26. Decouple retry identity from a commit window. Keep source progress and destination outcomes separate even if the target can recover an identified no-op.
+- 2026-12-26. Require an exact contract for the new read. Preserve the current request lifetime, bound the share occupied by waiting requests through the last producer and response owner and test cancellation separately from receiver drop. Start with immediate reads on MCP.
+- 2026-12-26. Bind strict continuation to an independently verified deployment and the applied graph lifetime. A copied cluster shared every tested internal identifier through its first divergent write.
+- 2026-12-26. Filter by membership on either present image. Leave general query maintenance and event-specific conditions outside the first transport.
