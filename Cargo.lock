@@ -5539,6 +5539,7 @@ dependencies = [
  "omnigraph-engine",
  "omnigraph-formats",
  "omnigraph-policy",
+ "omnigraph-seams",
  "omnigraph-server",
  "omnigraph-skill",
  "percent-encoding",

@@ -26,22 +26,80 @@ const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from
 /// The seconds a fresh device token must still have for its verification:
 /// [`RENEWAL_DEADLINE`] and the [`RENEW_AHEAD`] a saved token is renewed ahead of.
 const VERIFY_MARGIN: i64 = RENEWAL_DEADLINE.as_secs() as i64 + RENEW_AHEAD.whole_seconds();
+/// The first wait after a stage's attempts in one command ran out; each
+/// further such command doubles it, up to [`MAX_DEFERRAL`].
+const DEFERRAL_BASE: Duration = Duration::from_secs(2);
+/// The longest a stage is deferred, whatever `Retry-After` asks for.
+const MAX_DEFERRAL: Duration = Duration::from_secs(120);
 
-/// What a saved session's tokens may be used for. The wire names are those
-/// of the saved format, which earlier releases also read.
-#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
-pub(super) enum RefreshState {
-    /// The API verified the access token for the pinned identity, and the
-    /// refresh token is the newest the provider returned.
-    #[serde(rename = "ready")]
-    Verified,
-    /// The refresh token is the newest this machine holds, and the access
-    /// token is not authority until the API verifies it. Earlier releases
-    /// wrote this before an exchange whose outcome they might not learn.
-    #[serde(rename = "pending")]
-    Unverified,
+/// The wall clock every renewal decision reads. A test installs its own on
+/// its thread; production reads the system clock.
+pub(super) trait Clock: omnigraph_seams::Behavior {
+    fn now(&self) -> OffsetDateTime;
+}
+
+omnigraph_seams::thread_local_seam! {
+    pub(super) static CLOCK: dyn Clock = ("managed.auth.clock", omnigraph_seams::Op::Unreachable);
+}
+
+fn now() -> OffsetDateTime {
+    CLOCK
+        .with(|clock| clock.now())
+        .unwrap_or_else(OffsetDateTime::now_utc)
+}
+
+fn rfc3339(at: OffsetDateTime) -> Result<String> {
+    at.format(&Rfc3339)
+        .map_err(|_| invalid("a session time is not a representable time"))
+}
+
+/// An access token and the earlier of its own expiry and the sign-in deadline.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Access {
+    token: String,
+    expires_at: String,
+}
+
+/// An access token the API verified for the pinned identity: the only token
+/// a request may carry.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(transparent)]
+struct Verified(Access);
+
+impl Verified {
+    fn bearer(&self) -> &str {
+        &self.0.token
+    }
+}
+
+/// An access token the provider returned and the API has not verified. It
+/// authorizes nothing: only [`confirm`] turns it into a [`Verified`].
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(transparent)]
+struct Unverified(Access);
+
+/// When a stage that ran out of attempts may next run, in any command.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Deferral {
+    /// Commands in a row whose attempts at this stage ran out.
+    failures: u32,
+    not_before: String,
+}
+
+/// The next step that renews a session. A deferral belongs to its stage.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Renewal {
+    /// Exchange the refresh token once the verified token nears expiry.
+    Exchange { deferred: Option<Deferral> },
+    /// Verify the provider's rotation, to which the refresh token belongs.
+    Verify {
+        rotation: Unverified,
+        deferred: Option<Deferral>,
+    },
     /// The provider refused the refresh token: only a new login continues.
-    #[serde(rename = "login_required")]
     LoginRequired,
 }
 
@@ -54,6 +112,7 @@ pub(super) struct Identity {
     session_id: String,
 }
 
+/// A saved human session, written as `cli.session` V3.
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Session {
@@ -61,16 +120,77 @@ pub(super) struct Session {
     origin: String,
     pub config: provider::Config,
     pub identity: Identity,
+    /// The newest access token the API verified. It stays after a rotation,
+    /// serving until it expires while the rotation is unverified.
+    verified: Verified,
+    /// The newest refresh token the provider returned; one it rotated away
+    /// is never kept.
+    refresh_token: String,
+    pub refresh_expires_at: String,
+    renewal: Renewal,
+}
+
+/// `cli.session` V2, which earlier releases wrote and this one only reads.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionV2 {
+    #[allow(dead_code)]
+    version: u8,
+    origin: String,
+    config: provider::Config,
+    identity: Identity,
     access_token: String,
     expires_at: String,
     refresh_token: String,
-    pub refresh_expires_at: String,
-    pub state: RefreshState,
+    refresh_expires_at: String,
+    state: StateV2,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StateV2 {
+    Ready,
+    /// Written before an exchange whose outcome its writer might not learn.
+    /// The access token is the one verified before it; the refresh token is
+    /// retried, which the provider accepts or refuses as spent.
+    Pending,
+    LoginRequired,
+}
+
+impl From<SessionV2> for Session {
+    fn from(old: SessionV2) -> Self {
+        Self {
+            version: omnigraph_formats::cli::session::V3,
+            origin: old.origin,
+            config: old.config,
+            identity: old.identity,
+            verified: Verified(Access {
+                token: old.access_token,
+                expires_at: old.expires_at,
+            }),
+            refresh_token: old.refresh_token,
+            refresh_expires_at: old.refresh_expires_at,
+            renewal: match old.state {
+                StateV2::Ready | StateV2::Pending => Renewal::Exchange { deferred: None },
+                StateV2::LoginRequired => Renewal::LoginRequired,
+            },
+        }
+    }
 }
 
 impl Session {
+    /// Revokes a device sign-in's new session with its verified token.
     pub(super) async fn revoke(&self) -> bool {
-        revoke(&self.origin, self.access_token.clone()).await
+        revoke(&self.origin, self.verified.bearer().to_owned()).await
+    }
+
+    /// The session's newest access token, verified or not, which only its
+    /// own revocation may carry.
+    fn newest_access(&self) -> &str {
+        match &self.renewal {
+            Renewal::Verify { rotation, .. } => &rotation.0.token,
+            _ => self.verified.bearer(),
+        }
     }
 }
 
@@ -144,13 +264,7 @@ fn claims(
     allow_expired: bool,
     source: Source,
 ) -> Result<Claims> {
-    let claims = provider_claims(
-        token,
-        config,
-        allow_expired,
-        source,
-        OffsetDateTime::now_utc(),
-    )?;
+    let claims = provider_claims(token, config, allow_expired, source, now())?;
     if claims.org_id.is_none() {
         return Err(source.refuse("the access token names no organization"));
     }
@@ -247,18 +361,21 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
         "restore",
     )
     .map_err(|detail| Failure::refused("credential_invalid", &detail))?;
-    let saved: Session = serde_json::from_str(raw)
-        .map_err(|_| invalid("a saved session is not in the format this CLI reads"))?;
-    saved.config.validate()?;
-    let decoded = claims(&saved.access_token, &saved.config, true, Source::Saved)?;
-    validate_token(&saved.refresh_token)
-        .map_err(|_| invalid("a saved refresh token is empty, too long or not printable ASCII"))?;
-    let expiry = timestamp(&saved.expires_at)?;
-    let refresh_expiry = timestamp(&saved.refresh_expires_at)?;
-    let now = OffsetDateTime::now_utc();
-    if saved.origin != origin || canonical_origin(origin)? != origin {
-        return Err(invalid("a saved session belongs to another API origin"));
-    }
+    let unreadable = || invalid("a saved session is not in the format this CLI reads");
+    let header: crate::local_record::Header =
+        serde_json::from_str(raw).map_err(|_| unreadable())?;
+    let saved = if header.version == u32::from(omnigraph_formats::cli::session::V2) {
+        Session::from(serde_json::from_str::<SessionV2>(raw).map_err(|_| unreadable())?)
+    } else {
+        serde_json::from_str::<Session>(raw).map_err(|_| unreadable())?
+    };
+    validate(&saved, origin)?;
+    Ok(saved)
+}
+
+/// Checks a saved access token against the pinned identity and deadline.
+fn check_access(saved: &Session, access: &Access) -> Result<()> {
+    let decoded = claims(&access.token, &saved.config, true, Source::Saved)?;
     if Some(saved.identity.account_id.as_str()) != decoded.org_id.as_deref() {
         return Err(invalid(
             "a saved session's organization differs from its access token's",
@@ -268,6 +385,23 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
         return Err(invalid(
             "a saved session's subject or session ID differs from its access token's",
         ));
+    }
+    let expiry = timestamp(&access.expires_at)?;
+    if expiry > token_expiry(&decoded)? || expiry > timestamp(&saved.refresh_expires_at)? {
+        return Err(invalid(
+            "a saved session expires later than its access token or its sign-in deadline",
+        ));
+    }
+    Ok(())
+}
+
+fn validate(saved: &Session, origin: &str) -> Result<()> {
+    if saved.version != omnigraph_formats::cli::session::V3 {
+        return Err(invalid("a saved session has another format version"));
+    }
+    saved.config.validate()?;
+    if saved.origin != origin || canonical_origin(origin)? != origin {
+        return Err(invalid("a saved session belongs to another API origin"));
     }
     if saved.identity.principal_id.is_empty()
         || saved.identity.principal_id.len() > 1024
@@ -281,17 +415,34 @@ fn parse(raw: &str, origin: &str) -> Result<Session> {
             "a saved session's principal ID is empty, too long or contains whitespace",
         ));
     }
-    if expiry > token_expiry(&decoded)? || expiry > refresh_expiry {
-        return Err(invalid(
-            "a saved session expires later than its access token or its sign-in deadline",
-        ));
-    }
-    if refresh_expiry > now + HUMAN_SESSION_LIFETIME + MAX_METADATA_CLOCK_SKEW {
+    validate_token(&saved.refresh_token)
+        .map_err(|_| invalid("a saved refresh token is empty, too long or not printable ASCII"))?;
+    let now = now();
+    if timestamp(&saved.refresh_expires_at)?
+        > now + HUMAN_SESSION_LIFETIME + MAX_METADATA_CLOCK_SKEW
+    {
         return Err(invalid(
             "a saved session's sign-in deadline is more than 30 days away; check this machine's clock",
         ));
     }
-    Ok(saved)
+    check_access(saved, &saved.verified.0)?;
+    let deferred = match &saved.renewal {
+        Renewal::Exchange { deferred } => deferred.as_ref(),
+        Renewal::Verify { rotation, deferred } => {
+            check_access(saved, &rotation.0)?;
+            deferred.as_ref()
+        }
+        Renewal::LoginRequired => None,
+    };
+    if let Some(deferral) = deferred
+        && (deferral.failures == 0
+            || timestamp(&deferral.not_before)? > now + MAX_DEFERRAL + MAX_METADATA_CLOCK_SKEW)
+    {
+        return Err(invalid(
+            "a saved renewal is deferred further than this CLI ever defers one; check this machine's clock",
+        ));
+    }
+    Ok(())
 }
 
 fn token_expiry(claims: &Claims) -> Result<OffsetDateTime> {
@@ -562,7 +713,7 @@ pub(super) async fn select_device_organization(
     // when a person took their time choosing: it is renewed for the same
     // organization, as one for another organization is exchanged.
     if initial.org_id.as_deref() == Some(organization)
-        && initial.exp > OffsetDateTime::now_utc().unix_timestamp() + VERIFY_MARGIN
+        && initial.exp > now().unix_timestamp() + VERIFY_MARGIN
     {
         return Ok(tokens);
     }
@@ -590,23 +741,48 @@ pub(super) async fn select_device_organization(
     Ok(selected)
 }
 
-pub(super) async fn verify(
+/// A step that did not finish: its failure and, when the service did not
+/// complete it (a timeout, 408, 429 or 5xx), the wait the service asked for,
+/// which defers the stage beyond this command.
+struct Unfinished {
+    failure: Failure,
+    transient: Option<Duration>,
+}
+
+impl From<Failure> for Unfinished {
+    fn from(failure: Failure) -> Self {
+        Self {
+            failure,
+            transient: None,
+        }
+    }
+}
+
+/// The wait one `Retry-After` asks for; an ambiguous one asks for the most.
+fn requested_wait(retry_after: &[reqwest::header::HeaderValue]) -> Duration {
+    retry_delay(retry_after, Duration::ZERO).unwrap_or(MAX_DEFERRAL)
+}
+
+async fn verify(
     origin: &str,
     config: &provider::Config,
     token: &str,
     expected_user: Option<&str>,
     source: Source,
     deadline: Instant,
-) -> Result<(Identity, String, Value)> {
+) -> std::result::Result<(Identity, String, Value), Unfinished> {
     let decoded = claims(token, config, false, source)?;
     if expected_user.is_some_and(|id| id != decoded.sub) {
-        return Err(
-            source.refuse("the access token names another user than the provider's response")
-        );
+        return Err(source
+            .refuse("the access token names another user than the provider's response")
+            .into());
     }
     let body = verify_session_response(&Api::new(origin.into(), Some(token.into()))?, deadline)
         .await
-        .map_err(|error| scrub(error, token))?;
+        .map_err(|mut unfinished| {
+            unfinished.failure = scrub(unfinished.failure, token);
+            unfinished
+        })?;
     let data = &body["data"];
     let account = bounded_string(data, "account_id", 1024)?;
     let principal = bounded_string(data, "principal_id", 1024)?;
@@ -621,17 +797,19 @@ pub(super) async fn verify(
     if Some(account) != decoded.org_id.as_deref() {
         return Err(invalid(
             "the API verified the session in another organization than its access token names",
-        ));
+        )
+        .into());
     }
     if data["kind"] != "human" {
         return Err(invalid(
             "the API verified the session as another kind than a person's sign-in",
-        ));
+        )
+        .into());
     }
-    if expiry <= OffsetDateTime::now_utc() || expiry > token_expiry(&decoded)? {
-        return Err(invalid(
-            "the API's verified session has expired or outlasts its access token",
-        ));
+    if expiry <= now() || expiry > token_expiry(&decoded)? {
+        return Err(
+            invalid("the API's verified session has expired or outlasts its access token").into(),
+        );
     }
     let identity = Identity {
         principal_id: principal.into(),
@@ -657,7 +835,7 @@ fn bounded_expiry(expires_at: &str, refresh_expires_at: &str) -> Result<String> 
 
 /// A verification's output, stating the session's own deadlines.
 fn receipt(mut output: Value, saved: &Session) -> Value {
-    output["data"]["expires_at"] = json!(saved.expires_at);
+    output["data"]["expires_at"] = json!(saved.verified.0.expires_at);
     output["data"]["refresh_expires_at"] = json!(saved.refresh_expires_at);
     output
 }
@@ -690,25 +868,25 @@ pub(super) async fn accept(
         Instant::now() + RENEWAL_DEADLINE,
     )
     .await
-    .map_err(|error| scrub(scrub(error, &access), &refresh))?;
+    .map_err(|unfinished| scrub(scrub(unfinished.failure, &access), &refresh))?;
     if identity.account_id != organization {
         return Err(provider_invalid(
             "the provider's response names another organization than its access token",
         ));
     }
-    let refresh_expires_at = (OffsetDateTime::now_utc() + HUMAN_SESSION_LIFETIME)
-        .format(&Rfc3339)
-        .map_err(|_| invalid("the sign-in deadline is not a representable time"))?;
+    let refresh_expires_at = rfc3339(now() + HUMAN_SESSION_LIFETIME)?;
     let saved = Session {
-        version: omnigraph_formats::cli::session::V2,
+        version: omnigraph_formats::cli::session::V3,
         origin: origin.into(),
         config,
         identity,
-        access_token: access,
-        expires_at: bounded_expiry(&expires_at, &refresh_expires_at)?,
+        verified: Verified(Access {
+            token: access,
+            expires_at: bounded_expiry(&expires_at, &refresh_expires_at)?,
+        }),
         refresh_token: refresh,
         refresh_expires_at,
-        state: RefreshState::Verified,
+        renewal: Renewal::Exchange { deferred: None },
     };
     let mut output = receipt(output, &saved);
     scrub_value(&mut output, &saved.refresh_token);
@@ -724,22 +902,47 @@ pub(super) fn unknown() -> Failure {
 }
 
 /// The provider never confirmed an exchange of the saved refresh token. The
-/// saved session is unchanged, so the next invocation asks again with the
-/// same token, which the provider either accepts or refuses as spent.
+/// saved session keeps that token, so a later command asks again with it,
+/// which the provider either accepts or refuses as spent.
 fn unconfirmed() -> Failure {
     Failure::refused(
         "refresh_outcome_unknown",
-        "the identity provider did not confirm the renewal; the saved sign-in is kept and the next command retries it",
+        "the identity provider did not confirm the renewal; the saved sign-in is kept and a later command retries it",
     )
 }
 
 /// The step of a renewal a failure came from.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
     /// The refresh-token exchange with the identity provider.
     Exchange,
     /// The managed API's read of the session an access token names.
     Verify,
+}
+
+impl Stage {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exchange => "exchange",
+            Self::Verify => "verify",
+        }
+    }
+
+    /// The least time one attempt at this stage needs.
+    fn attempt(self) -> Duration {
+        match self {
+            Self::Exchange => EXCHANGE_ATTEMPT,
+            Self::Verify => API_PROVIDER_CALL + TRANSPORT_MARGIN,
+        }
+    }
+
+    /// This stage's failure while it is deferred.
+    fn deferred(self) -> Failure {
+        match self {
+            Self::Exchange => unconfirmed(),
+            Self::Verify => verification_unavailable(),
+        }
+    }
 }
 
 /// Names the stage, the last HTTP status and the attempts behind a renewal
@@ -752,18 +955,24 @@ fn staged(
     attempts: usize,
     request_id: Option<&str>,
 ) -> Failure {
-    let stage = match stage {
-        Stage::Exchange => "exchange",
-        Stage::Verify => "verify",
-    };
     let request_id = request_id
         .filter(|id| !id.is_empty() && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_graphic()));
     failure.body["renewal"] = json!({
-        "stage": stage,
+        "stage": stage.name(),
         "status": status,
         "attempts": attempts,
         "provider_request_id": request_id,
+        "retry_at": null,
     });
+    failure
+}
+
+/// States when a deferred stage may next run.
+fn deferred_until(mut failure: Failure, stage: Stage, deferral: &Deferral) -> Failure {
+    if failure.body.get("renewal").is_none() {
+        failure = staged(failure, stage, None, 0, None);
+    }
+    failure.body["renewal"]["retry_at"] = json!(deferral.not_before);
     failure
 }
 
@@ -799,9 +1008,9 @@ async fn exchange(
     provider: &provider::Provider,
     saved: &Session,
     deadline: Instant,
-) -> Result<workos::AuthenticateResponse> {
+) -> std::result::Result<workos::AuthenticateResponse, Unfinished> {
     let deadline = deadline.min(Instant::now() + EXCHANGE_BUDGET);
-    let (mut status, mut request_id) = (None, None);
+    let (mut status, mut request_id, mut headers) = (None, None, Vec::new());
     let mut attempts = 0;
     loop {
         if Instant::now() + EXCHANGE_ATTEMPT > deadline {
@@ -813,7 +1022,7 @@ async fn exchange(
             provider.refresh(&saved.refresh_token, &saved.identity.account_id),
         )
         .await;
-        let headers = match outcome {
+        match outcome {
             Ok(Ok(tokens)) => return Ok(tokens),
             Ok(Err(error)) => {
                 status = error.status();
@@ -825,9 +1034,10 @@ async fn exchange(
                         status,
                         attempts,
                         request_id.as_deref(),
-                    ));
+                    )
+                    .into());
                 }
-                error
+                headers = error
                     .api()
                     .map(|error| {
                         error
@@ -837,24 +1047,24 @@ async fn exchange(
                             .cloned()
                             .collect()
                     })
-                    .unwrap_or_default()
+                    .unwrap_or_default();
             }
-            Err(_) => {
-                (status, request_id) = (None, None);
-                Vec::new()
-            }
-        };
+            Err(_) => (status, request_id, headers) = (None, None, Vec::new()),
+        }
         if !retry_pause(attempts - 1, &headers, deadline, EXCHANGE_ATTEMPT).await {
             break;
         }
     }
-    Err(staged(
-        unconfirmed(),
-        Stage::Exchange,
-        status,
-        attempts,
-        request_id.as_deref(),
-    ))
+    Err(Unfinished {
+        failure: staged(
+            unconfirmed(),
+            Stage::Exchange,
+            status,
+            attempts,
+            request_id.as_deref(),
+        ),
+        transient: Some(requested_wait(&headers)),
+    })
 }
 
 pub(in crate::managed) fn verification_unavailable() -> Failure {
@@ -870,12 +1080,17 @@ pub(in crate::managed) fn verification_unavailable() -> Failure {
 /// the API's verdict instead of abandoning it and making the API repeat its
 /// provider calls; one starts only while it can still outlast one provider
 /// call inside the API.
-async fn verify_session_response(api: &Api, deadline: Instant) -> Result<Value> {
+async fn verify_session_response(
+    api: &Api,
+    deadline: Instant,
+) -> std::result::Result<Value, Unfinished> {
     let (mut status, mut attempts) = (None, 0);
     let mut failure = verification_unavailable();
+    let mut retry_after = Vec::new();
+    let mut transient = true;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining < API_PROVIDER_CALL + TRANSPORT_MARGIN {
+        if remaining < Stage::Verify.attempt() {
             break;
         }
         let attempt = remaining.min(API_AUTHORITY_BUDGET + TRANSPORT_MARGIN);
@@ -896,7 +1111,7 @@ async fn verify_session_response(api: &Api, deadline: Instant) -> Result<Value> 
             ),
         )
         .await;
-        let (next, headers, transient) = match outcome {
+        (failure, retry_after, transient) = match outcome {
             Ok(Ok(response)) if response.status.is_success() => return Ok(response.body),
             Ok(Ok(response)) => {
                 status = Some(response.status.as_u16());
@@ -931,50 +1146,156 @@ async fn verify_session_response(api: &Api, deadline: Instant) -> Result<Value> 
                 (verification_unavailable(), Vec::new(), true)
             }
         };
-        failure = next;
         if !transient
             || !retry_pause(
                 attempts - 1,
-                &headers,
+                &retry_after,
                 deadline,
-                API_PROVIDER_CALL + TRANSPORT_MARGIN,
+                Stage::Verify.attempt(),
             )
             .await
         {
             break;
         }
     }
-    Err(staged(failure, Stage::Verify, status, attempts, None))
+    Err(Unfinished {
+        failure: staged(failure, Stage::Verify, status, attempts, None),
+        transient: transient.then(|| requested_wait(&retry_after)),
+    })
 }
 
-/// Verifies a saved session's access token for its pinned identity, then
-/// saves it as verified. On failure the record is left as it was, so an
-/// unverified token stays unusable and is verified again next time.
-async fn confirm(store: &dyn Store, saved: &mut Session, deadline: Instant) -> Result<Value> {
-    let (identity, expires_at, output) = verify(
+/// The deferral after a command whose attempts at a stage ran out: the wait
+/// the service asked for or a backoff doubling with each such command,
+/// whichever is longer, never beyond [`MAX_DEFERRAL`].
+fn deferral(previous: Option<&Deferral>, requested: Duration) -> Result<Deferral> {
+    let failures = previous.map_or(0, |d| d.failures).saturating_add(1);
+    let backoff = DEFERRAL_BASE.saturating_mul(1 << (failures - 1).min(16));
+    let delay = requested.max(backoff).min(MAX_DEFERRAL);
+    Ok(Deferral {
+        failures,
+        not_before: rfc3339(now() + delay)?,
+    })
+}
+
+/// A renewal step that did not finish, with the stage it stopped at.
+struct Stalled {
+    stage: Stage,
+    failure: Failure,
+}
+
+impl Stalled {
+    fn at(stage: Stage) -> impl Fn(Failure) -> Self {
+        move |failure| Self { stage, failure }
+    }
+
+    /// The service did not complete the step, and nothing refused it: not
+    /// the provider, the API, the pinned identity or the secure store.
+    fn passing(&self) -> bool {
+        matches!(
+            self.failure.body["type"].as_str(),
+            Some(
+                "refresh_outcome_unknown"
+                    | "identity_provider_unavailable"
+                    | "identity_verification_unavailable"
+            )
+        )
+    }
+}
+
+/// Saves a stage's deferral and returns its failure, stating the deferral.
+fn defer(
+    store: &dyn Store,
+    saved: &mut Session,
+    stage: Stage,
+    failure: Failure,
+    requested: Duration,
+) -> Stalled {
+    let stalled = Stalled::at(stage);
+    let (previous, next) = match &saved.renewal {
+        Renewal::Exchange { deferred } if stage == Stage::Exchange => (deferred.as_ref(), None),
+        Renewal::Verify { rotation, deferred } if stage == Stage::Verify => {
+            (deferred.as_ref(), Some(rotation.clone()))
+        }
+        _ => (None, None),
+    };
+    let deferral = match deferral(previous, requested) {
+        Ok(deferral) => deferral,
+        Err(error) => return stalled(error),
+    };
+    let failure = deferred_until(failure, stage, &deferral);
+    saved.renewal = match next {
+        Some(rotation) => Renewal::Verify {
+            rotation,
+            deferred: Some(deferral),
+        },
+        None => Renewal::Exchange {
+            deferred: Some(deferral),
+        },
+    };
+    match persist(store, saved, "renew") {
+        Ok(()) => stalled(failure),
+        Err(error) => stalled(error),
+    }
+}
+
+/// Verifies the provider's rotation for the pinned identity, then saves it
+/// as the verified token. Until then the rotation authorizes nothing.
+async fn confirm(
+    store: &dyn Store,
+    saved: &mut Session,
+    deadline: Instant,
+) -> std::result::Result<Value, Stalled> {
+    let stalled = Stalled::at(Stage::Verify);
+    let Renewal::Verify { rotation, .. } = &saved.renewal else {
+        return Err(stalled(invalid(
+            "a saved session has no rotation to verify",
+        )));
+    };
+    let outcome = verify(
         &saved.origin,
         &saved.config,
-        &saved.access_token,
+        &rotation.0.token,
         None,
         Source::Saved,
         deadline,
     )
-    .await
-    .map_err(|error| scrub(error, &saved.refresh_token))?;
-    if identity != saved.identity {
-        return Err(Failure::refused(
-            "session_identity_mismatch",
-            "the API verified this sign-in for another identity than the profile's",
-        ));
+    .await;
+    match outcome {
+        Ok((identity, expires_at, output)) => {
+            if identity != saved.identity {
+                return Err(stalled(Failure::refused(
+                    "session_identity_mismatch",
+                    "the API verified this sign-in for another identity than the profile's",
+                )));
+            }
+            let verified = Verified(Access {
+                token: rotation.0.token.clone(),
+                expires_at: bounded_expiry(&expires_at, &saved.refresh_expires_at)
+                    .map_err(&stalled)?,
+            });
+            let next = Session {
+                verified,
+                renewal: Renewal::Exchange { deferred: None },
+                ..saved.clone()
+            };
+            persist(store, &next, "renew").map_err(&stalled)?;
+            *saved = next;
+            Ok(receipt(output, saved))
+        }
+        Err(Unfinished {
+            failure,
+            transient: Some(requested),
+        }) => {
+            let failure = scrub(failure, &saved.refresh_token);
+            Err(defer(store, saved, Stage::Verify, failure, requested))
+        }
+        Err(Unfinished { failure, .. }) => Err(stalled(scrub(failure, &saved.refresh_token))),
     }
-    saved.expires_at = bounded_expiry(&expires_at, &saved.refresh_expires_at)?;
-    saved.state = RefreshState::Verified;
-    persist(store, saved, "renew")?;
-    Ok(receipt(output, saved))
 }
 
 /// The provider's renewal of `saved`, checked locally against the pinned
-/// identity and not yet verified by the API. It keeps the sign-in deadline.
+/// identity: the next session, holding the rotation unverified. It keeps the
+/// sign-in deadline and the verified token.
 fn rotation(saved: &Session, tokens: workos::AuthenticateResponse) -> Result<Session> {
     let access = tokens.access_token.into_inner();
     let refresh = tokens.refresh_token.into_inner();
@@ -996,106 +1317,182 @@ fn rotation(saved: &Session, tokens: workos::AuthenticateResponse) -> Result<Ses
             "renewal changed the selected identity or provider profile",
         ));
     }
-    let expiry = token_expiry(&renewed)?
-        .format(&Rfc3339)
-        .map_err(|_| invalid("an access token's expiry is not a representable time"))?;
+    let expiry = rfc3339(token_expiry(&renewed)?)?;
     Ok(Session {
-        expires_at: bounded_expiry(&expiry, &saved.refresh_expires_at)?,
-        access_token: access,
         refresh_token: refresh,
-        state: RefreshState::Unverified,
+        renewal: Renewal::Verify {
+            rotation: Unverified(Access {
+                expires_at: bounded_expiry(&expiry, &saved.refresh_expires_at)?,
+                token: access,
+            }),
+            deferred: None,
+        },
         ..saved.clone()
     })
 }
 
-/// Renews `saved` with its refresh token. The returned rotation is the
-/// newest custody, so it is saved before the API verifies it; until then
-/// its access token is not authority.
+/// Exchanges the refresh token and verifies the rotation. The rotation is
+/// the newest custody, so it is saved before the API verifies it.
 async fn renew(
     store: &dyn Store,
     saved: &mut Session,
     provider: &provider::Provider,
-) -> Result<Value> {
+    deadline: Instant,
+) -> std::result::Result<Value, Stalled> {
+    let stalled = Stalled::at(Stage::Exchange);
     // The provider retires the token it rotates: first prove the keychain
     // still takes this record, by writing it unchanged.
-    persist(store, saved, "renew")?;
-    let deadline = Instant::now() + RENEWAL_DEADLINE;
-    let tokens = match exchange(provider, saved, deadline).await {
-        Ok(tokens) => tokens,
-        Err(error) => {
-            if error.body["type"] == "login_required" {
-                saved.state = RefreshState::LoginRequired;
-                persist(store, saved, "renew")?;
-            }
-            return Err(error);
+    persist(store, saved, "renew").map_err(&stalled)?;
+    match exchange(provider, saved, deadline).await {
+        Ok(tokens) => {
+            let next = rotation(saved, tokens).map_err(&stalled)?;
+            persist(store, &next, "renew").map_err(&stalled)?;
+            *saved = next;
+            confirm(store, saved, deadline).await
         }
-    };
-    let next = rotation(saved, tokens)?;
-    persist(store, &next, "renew")?;
-    *saved = next;
-    confirm(store, saved, deadline).await
+        Err(Unfinished {
+            failure,
+            transient: Some(requested),
+        }) => Err(defer(store, saved, Stage::Exchange, failure, requested)),
+        Err(Unfinished { failure, .. }) => {
+            if failure.body["type"] == "login_required" {
+                saved.renewal = Renewal::LoginRequired;
+                persist(store, saved, "renew").map_err(&stalled)?;
+            }
+            Err(stalled(failure))
+        }
+    }
 }
 
-/// Where a saved session stands once it is usable.
-enum Usable {
-    /// Verified by an earlier invocation and not about to expire.
-    Standing(Session),
-    /// Verified, after renewal if it was needed, during this call.
-    Confirmed(Session, Value),
-}
-
-/// Brings `saved` to a verified access token that is not about to expire,
-/// verifying a saved unverified one and renewing one about to expire.
-async fn usable(
+/// Runs the renewal step that is due, if any: an exchange once the verified
+/// token nears expiry, or the verification of a saved rotation. A deferred
+/// step waits inside this command only when no verified token is left to
+/// serve and the wait fits its budget. Returns the verification it made.
+async fn advance(
     store: &dyn Store,
-    mut saved: Session,
+    saved: &mut Session,
     provider: &provider::Provider,
-) -> Result<Usable> {
-    let now = OffsetDateTime::now_utc();
-    if saved.state == RefreshState::LoginRequired || timestamp(&saved.refresh_expires_at)? <= now {
+    at: OffsetDateTime,
+    deadline: Instant,
+) -> std::result::Result<Option<Value>, Stalled> {
+    let stalled = Stalled::at(Stage::Exchange);
+    let verified_expiry = timestamp(&saved.verified.0.expires_at).map_err(&stalled)?;
+    let (stage, deferred) = match &saved.renewal {
+        Renewal::Exchange { deferred } => {
+            if verified_expiry > at + RENEW_AHEAD {
+                return Ok(None);
+            }
+            (Stage::Exchange, deferred.clone())
+        }
+        Renewal::Verify { rotation, deferred } => {
+            let live = timestamp(&rotation.0.expires_at).map_err(&stalled)? > at;
+            // An expired rotation is worth nothing; its refresh token is.
+            (
+                if live { Stage::Verify } else { Stage::Exchange },
+                deferred.clone(),
+            )
+        }
+        Renewal::LoginRequired => return Err(stalled(login_required())),
+    };
+    if let Some(deferral) = &deferred {
+        let not_before = timestamp(&deferral.not_before).map_err(&stalled)?;
+        if not_before > at {
+            let wait = (not_before - at).unsigned_abs();
+            let fits = Instant::now()
+                .checked_add(wait + stage.attempt())
+                .is_some_and(|end| end <= deadline);
+            if verified_expiry > at || !fits {
+                return Err(Stalled {
+                    stage,
+                    failure: deferred_until(stage.deferred(), stage, deferral),
+                });
+            }
+            tokio::time::sleep(wait).await;
+        }
+    }
+    match stage {
+        Stage::Exchange => renew(store, saved, provider, deadline).await.map(Some),
+        Stage::Verify => confirm(store, saved, deadline).await.map(Some),
+    }
+}
+
+/// Verifies the session's verified token again, for a fresh selection.
+async fn reverify(saved: &Session, deadline: Instant) -> Result<Value> {
+    let (identity, _, output) = verify(
+        &saved.origin,
+        &saved.config,
+        saved.verified.bearer(),
+        None,
+        Source::Saved,
+        deadline,
+    )
+    .await
+    .map_err(|unfinished| scrub(unfinished.failure, &saved.refresh_token))?;
+    if identity != saved.identity {
+        return Err(Failure::refused(
+            "session_identity_mismatch",
+            "the verified sign-in identity changed",
+        ));
+    }
+    Ok(receipt(output, saved))
+}
+
+/// Where the due renewal step left a session whose verified token may serve.
+enum Settled {
+    /// The step verified a token during this call.
+    Confirmed(Value),
+    /// No step was due: the verified token is not about to expire.
+    Standing,
+    /// The provider or the API did not finish the step, and the verified
+    /// token, which has not expired, covers for it.
+    Covered(Stalled),
+}
+
+/// The one acquisition path: runs the due renewal step. A refusal, an
+/// identity change, a secure-store failure, or a stall with no unexpired
+/// verified token left fails here; nothing else does.
+async fn settle(
+    store: &dyn Store,
+    saved: &mut Session,
+    provider: &provider::Provider,
+    deadline: Instant,
+) -> Result<Settled> {
+    let at = now();
+    if matches!(saved.renewal, Renewal::LoginRequired)
+        || timestamp(&saved.refresh_expires_at)? <= at
+    {
         return Err(login_required());
     }
-    let body = if timestamp(&saved.expires_at)? > now + RENEW_AHEAD {
-        if saved.state == RefreshState::Verified {
-            return Ok(Usable::Standing(saved));
+    match advance(store, saved, provider, at, deadline).await {
+        Ok(Some(verification)) => Ok(Settled::Confirmed(verification)),
+        Ok(None) => Ok(Settled::Standing),
+        Err(stalled) if stalled.passing() && timestamp(&saved.verified.0.expires_at)? > now() => {
+            Ok(Settled::Covered(stalled))
         }
-        confirm(store, &mut saved, Instant::now() + RENEWAL_DEADLINE).await?
-    } else {
-        renew(store, &mut saved, provider).await?
-    };
-    Ok(Usable::Confirmed(saved, body))
+        Err(stalled) => Err(stalled.failure),
+    }
 }
 
 /// The session with an access token the API verified for its identity during
-/// this call, renewing it first when needed; the one verification a
-/// selection or a login needs, never repeated after a renewal.
+/// this call: what a selection or a login rests on. A renewal's verification
+/// is never repeated; a standing token is verified again, unless the API is
+/// what could not finish.
 pub(super) async fn verified(
     store: &dyn Store,
-    saved: Session,
+    mut saved: Session,
     provider: &provider::Provider,
 ) -> Result<(Session, Value)> {
-    match usable(store, saved, provider).await? {
-        Usable::Confirmed(saved, body) => Ok((saved, body)),
-        Usable::Standing(saved) => {
-            let (identity, _, output) = verify(
-                &saved.origin,
-                &saved.config,
-                &saved.access_token,
-                None,
-                Source::Saved,
-                Instant::now() + RENEWAL_DEADLINE,
-            )
-            .await?;
-            if identity != saved.identity {
-                return Err(Failure::refused(
-                    "session_identity_mismatch",
-                    "the verified sign-in identity changed",
-                ));
-            }
-            let body = receipt(output, &saved);
-            Ok((saved, body))
-        }
-    }
+    let deadline = Instant::now() + RENEWAL_DEADLINE;
+    let verification = match settle(store, &mut saved, provider, deadline).await? {
+        Settled::Confirmed(verification) => verification,
+        Settled::Standing
+        | Settled::Covered(Stalled {
+            stage: Stage::Exchange,
+            ..
+        }) => reverify(&saved, deadline).await?,
+        Settled::Covered(stalled) => return Err(stalled.failure),
+    };
+    Ok((saved, verification))
 }
 
 pub(super) async fn credential(
@@ -1105,9 +1502,7 @@ pub(super) async fn credential(
 ) -> Result<String> {
     let saved = selected_session(store, origin, identity)?;
     let provider = provider::Provider::new(&saved.config)?;
-    Ok(credential_loaded(store, saved, &provider)
-        .await?
-        .access_token)
+    credential_loaded(store, saved, &provider).await
 }
 
 fn selected_session(store: &dyn Store, origin: &str, identity: &Identity) -> Result<Session> {
@@ -1129,9 +1524,7 @@ pub(super) async fn credential_with(
     provider: &provider::Provider,
 ) -> Result<String> {
     let saved = load_selected(store, origin, None)?.ok_or_else(login_required)?;
-    Ok(credential_loaded(store, saved, provider)
-        .await?
-        .access_token)
+    credential_loaded(store, saved, provider).await
 }
 
 #[cfg(test)]
@@ -1142,41 +1535,23 @@ pub(super) async fn credential_selected(
     provider: &provider::Provider,
 ) -> Result<String> {
     let saved = selected_session(store, origin, identity)?;
-    Ok(credential_loaded(store, saved, provider)
-        .await?
-        .access_token)
+    credential_loaded(store, saved, provider).await
 }
 
-/// A session whose access token may be sent. While the provider or the API
-/// cannot complete a renewal, a verified token that has not expired keeps
-/// serving; a refusal, an identity change or a keychain failure does not.
+/// One request's bearer: a verified access token that has not expired.
 async fn credential_loaded(
     store: &dyn Store,
-    saved: Session,
+    mut saved: Session,
     provider: &provider::Provider,
-) -> Result<Session> {
-    let standing = (saved.state == RefreshState::Verified).then(|| saved.clone());
-    match usable(store, saved, provider).await {
-        Ok(Usable::Standing(saved) | Usable::Confirmed(saved, _)) => Ok(saved),
-        Err(error)
-            if matches!(
-                error.body["type"].as_str(),
-                Some(
-                    "refresh_outcome_unknown"
-                        | "identity_provider_unavailable"
-                        | "identity_verification_unavailable"
-                )
-            ) =>
-        {
-            match standing {
-                Some(standing) if timestamp(&standing.expires_at)? > OffsetDateTime::now_utc() => {
-                    Ok(standing)
-                }
-                _ => Err(error),
-            }
-        }
-        Err(error) => Err(error),
-    }
+) -> Result<String> {
+    settle(
+        store,
+        &mut saved,
+        provider,
+        Instant::now() + RENEWAL_DEADLINE,
+    )
+    .await?;
+    Ok(saved.verified.bearer().to_owned())
 }
 
 /// The saved index, changed in memory, cannot be written back.
@@ -1224,7 +1599,7 @@ pub(super) async fn logout(
         }
     }
     let confirmed = if let Some(saved) = &saved {
-        revoke(origin, saved.access_token.clone()).await
+        revoke(origin, saved.newest_access().to_owned()).await
     } else {
         false
     };

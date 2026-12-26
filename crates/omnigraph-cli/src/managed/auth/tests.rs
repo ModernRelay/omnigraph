@@ -422,6 +422,8 @@ pub(super) struct MockTransport {
     pub requests: Mutex<Vec<HttpRequest>>,
     pub responses: Mutex<VecDeque<(u16, Value)>>,
     pub raw_error_body: Option<Vec<u8>>,
+    /// A `Retry-After` value sent with every error reply.
+    pub retry_after: Option<&'static str>,
     pending: bool,
 }
 
@@ -457,7 +459,13 @@ impl HttpTransport for MockTransport {
         }
         Ok(HttpResponse {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: match self.retry_after {
+                Some(value) if status >= 400 => reqwest::header::HeaderMap::from_iter([(
+                    reqwest::header::RETRY_AFTER,
+                    reqwest::header::HeaderValue::from_static(value),
+                )]),
+                _ => reqwest::header::HeaderMap::new(),
+            },
             body: if status >= 400 {
                 self.raw_error_body
                     .clone()
