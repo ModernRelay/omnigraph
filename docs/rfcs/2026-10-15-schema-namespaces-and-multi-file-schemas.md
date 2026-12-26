@@ -213,7 +213,7 @@ node Note { body: String }               // the root namespace: today's schemas
   called `crm`. A future graph selector must leave this meaning intact,
   including for root types. Refuse `namespace acme::crm`, `use acme::crm;`
   and `acme::crm::Contact` before lookup. The same limit applies to
-  edges, quoted names, rename hints, imports and wire selectors. No graph
+  edges, rename hints, imports and wire selectors. No graph
   lookup, remote read or permission follows from a name.
 - **Blocks.**
   - Blocks do not nest.
@@ -280,7 +280,9 @@ query open_deals() {
   traversals (`$d crm::ownedBy $c`), mutation targets and load selectors.
   A binding keeps its colon. In an edge position, read the qualifier
   before resolving the edge name under the ordinary case-folding rules.
-  Quoting an edge such as `"crm::in"` does not bypass qualification.
+  GQ 3 refuses quoted edge names. Qualification does not rescue a
+  reserved edge spelling. Refuse `crm::In` at declaration just as `In`
+  is refused at the root.
 - **Engine catalogue types.** The built-in types of the
   [Engine catalogue](../adr/2026-10-16-engine-catalogue.md) (`@Operator`, `@Setting`
   and the rest) keep their `@` spelling and belong to no namespace. A qualified
@@ -336,9 +338,15 @@ query open_deals() {
 
 ### Moving existing types
 
+These examples target the proposed GQ 3 schema grammar. A rename
+argument is a bare name. Extend that argument to accept the same
+qualified type name as a binding. Keep the existing reader for
+previously accepted schemas with quoted hints. Property names remain
+local to a type and take no qualifier.
+
 ```pg
 namespace crm {
-  node Contact @rename_from("Contact") { … }   // was the root Contact
+  node Contact @rename_from(Contact) { … }   // was the root Contact
 }
 ```
 
@@ -353,8 +361,8 @@ namespace crm {
 - **Hints are canonical names.** A `@rename_from` hint is always the canonical
   name of an accepted declaration. The in-namespace reference rule never
   applies to it:
-  - `@rename_from("Contact")` always means the root `Contact`;
-  - `@rename_from("crm::Contact")` moves a type out of `crm`, or to another
+  - `@rename_from(Contact)` always means the root `Contact`;
+  - `@rename_from(crm::Contact)` moves a type out of `crm`, or to another
     namespace.
 
   The resolver already looks a hint up as an accepted name. Its
@@ -656,7 +664,10 @@ Tests extend the existing owners in [testing](../dev/testing.md):
   - `schema_ir` tests: the `namespaces` feature, byte-identical IR without it,
     and a move into a namespace producing `RenameType`.
   - Query parser and typecheck tests: `use`, ambiguity, unknown namespaces, and
-    qualified bindings, traversals and reserved graph slots.
+    qualified bindings, traversals and reserved graph slots. Refuse quoted
+    edges and reserved edge names inside a namespace. Check bare rename
+    hints against the accepted root and qualified names, and refuse
+    qualified property hints.
 - **Cluster.**
   - Config tests that mirror the `QueriesDecl` tests: directory, list, symlink
     and `..` refusal, caps, an empty directory, a file named twice, sorted
@@ -705,7 +716,8 @@ Tests extend the existing owners in [testing](../dev/testing.md):
    - `.pg` blocks and the `namespaces` IR feature.
    - The refusal of a probable move without `@rename_from`, in the same change
      as the blocks.
-   - `.gq` qualified names and `use`.
+   - `.gq` qualified names and `use`. Before enabling stored imports,
+     persist the resolved dependencies and check them on schema changes.
    - Qualified names on every wire surface.
    - The selector and GQT parser fixes.
 3. **Moving interfaces.** Follows interface `@rename_from` in Polymorphic
