@@ -111,7 +111,7 @@ pub(crate) struct Run {
     labels: Vec<String>,
     /// The index of the entry due next; `ABORTED` wakes every waiter.
     cursor: watch::Sender<usize>,
-    /// Per session, the index of its next entry of the script.
+    /// Per session, the index of its first unclaimed entry.
     next: Mutex<Vec<usize>>,
     /// Grants, parks and completions in order, with the wall time since the
     /// block began: measurement-only.
@@ -300,7 +300,8 @@ impl Run {
             return Err(self.failure_text());
         }
         self.note(session, j, "started");
-        self.advance(j, session);
+        assert!(self.claim(j, session));
+        self.advance(j);
         Ok(())
     }
 
@@ -321,7 +322,8 @@ impl Run {
                     return Err(self.failure_text());
                 }
                 self.note(session, j, "done");
-                self.advance(j, session);
+                assert!(self.claim(j, session));
+                self.advance(j);
                 Ok(())
             }
             call => {
@@ -383,9 +385,19 @@ impl Run {
         *self.moved.lock().unwrap() = Instant::now();
     }
 
-    /// Entry `at` happened: the cursor moves past it and the session's next
-    /// entry is looked up.
-    fn advance(&self, at: usize, session: usize) {
+    /// A session can have several store futures in flight. Reserve its entry
+    /// at grant, but keep the global cursor there until settlement. A waiter
+    /// that lost the same entry must match again against the remaining script.
+    fn claim(&self, at: usize, session: usize) -> bool {
+        let mut next = self.next.lock().unwrap();
+        if next[session] != at {
+            return false;
+        }
+        next[session] = next_entry(&self.entries, session, at + 1);
+        true
+    }
+
+    fn advance(&self, at: usize) {
         let moved = self.cursor.send_if_modified(|cursor| {
             if *cursor == at {
                 *cursor = at + 1;
@@ -397,8 +409,6 @@ impl Run {
         if moved {
             self.touch();
         }
-        let mut next = self.next.lock().unwrap();
-        next[session] = next_entry(&self.entries, session, at + 1);
     }
 
     fn note(&self, session: usize, entry: usize, what: &'static str) {
@@ -440,7 +450,7 @@ impl Permit {
     fn settle(&mut self, what: &'static str) {
         if let Some(held) = self.0.take() {
             held.run.note(held.session, held.entry, what);
-            held.run.advance(held.entry, held.session);
+            held.run.advance(held.entry);
         }
     }
 }
@@ -471,25 +481,30 @@ async fn gate(verb: Verb, key: &str) -> Permit {
         run.unattributed.fetch_add(1, Ordering::SeqCst);
         return Permit(None);
     };
-    let Some(j) = run.next_of(session) else {
-        return Permit(None);
+    let (j, park) = loop {
+        let Some(j) = run.next_of(session) else {
+            return Permit(None);
+        };
+        let Event::Call {
+            park,
+            verb: named,
+            suffix,
+        } = &run.entries[j].event
+        else {
+            return Permit(None);
+        };
+        if *named != verb || !key.contains(suffix.as_str()) {
+            return Permit(None);
+        }
+        let park = *park;
+        run.wait_for(j).await;
+        if run.aborted() {
+            return Permit(None);
+        }
+        if run.claim(j, session) {
+            break (j, park);
+        }
     };
-    let Event::Call {
-        park,
-        verb: named,
-        suffix,
-    } = &run.entries[j].event
-    else {
-        return Permit(None);
-    };
-    if *named != verb || !key.contains(suffix.as_str()) {
-        return Permit(None);
-    }
-    let park = *park;
-    run.wait_for(j).await;
-    if run.aborted() {
-        return Permit(None);
-    }
     if !park {
         run.note(session, j, "granted");
         return Permit(Some(Held {
@@ -499,10 +514,15 @@ async fn gate(verb: Verb, key: &str) -> Permit {
         }));
     }
     run.note(session, j, "parked");
-    run.advance(j, session);
+    run.advance(j);
     let Some(release) = run.next_of(session) else {
         return Permit(None);
     };
+    // A call release belongs to this parked request, even while another
+    // session runs. A done release belongs to finish_session.
+    if matches!(run.entries[release].event, Event::Call { .. }) {
+        assert!(run.claim(release, session));
+    }
     run.wait_for(release).await;
     if run.aborted() {
         return Permit(None);
@@ -741,6 +761,50 @@ mod tests {
 
     fn body(text: &str) -> Vec<(usize, &str)> {
         text.lines().enumerate().collect()
+    }
+
+    #[tokio::test]
+    async fn overlapping_requests_each_take_one_turn() {
+        use super::{ConcurrentStep, Run, gate};
+        use crate::measure::{SESSION, SessionCtx, session_label};
+
+        let (sessions, order) = parse_block(
+            &body("w1: query a() { insert Person { age: 1 } }\nw2: query b() { insert Person { age: 2 } }\norder: w1 head x, w1 head x, w1 park head x, w2, w1 head x, w1\n"),
+            true,
+        ).unwrap();
+        let step = ConcurrentStep {
+            ordinal: 0,
+            sessions: super::build_sessions(sessions, &mut false).unwrap(),
+            order,
+            measured: false,
+        };
+        let run = Run::begin(&step, Duration::from_secs(5));
+        let _stop = run.stop_guard();
+        let ctx = SessionCtx::new(
+            0,
+            session_label("w1", 0, None, "query"),
+            run.draining_flag(),
+        );
+        SESSION
+            .scope(ctx, async {
+                let first = gate(Verb::Head, "x").await;
+                let mut second = Box::pin(gate(Verb::Head, "x"));
+                assert!(futures::poll!(&mut second).is_pending());
+                gate(Verb::Head, "unrelated").await.complete();
+                drop(first);
+                let second = second.await;
+                let mut third = Box::pin(gate(Verb::Head, "x"));
+                assert!(futures::poll!(&mut third).is_pending());
+                second.complete();
+                assert!(futures::poll!(&mut third).is_pending());
+                assert_eq!(*run.cursor.borrow(), 3);
+                run.finish_session(1).await.unwrap();
+                third.await.complete();
+                run.finish_session(0).await.unwrap();
+            })
+            .await;
+        assert_eq!(*run.cursor.borrow(), step.order.len());
+        assert!(run.end().failure.is_none());
     }
 
     #[test]
