@@ -20,9 +20,9 @@ use crate::served::{check_read_expect, control_statement, wire_params};
 use crate::{
     Bindings, BranchReadStep, Case, ControlStep, ControlWrite, ExecutionHost, Item, ListStep,
     LoadStep, MergeExpect, MutateExpect, MutateStep, Observer, QueryExpect, QueryStep, ShowStep,
-    Step, StepFail, WriteExpect, bound_snapshot, bound_source, check_error_expect, check_rows_json,
-    expectation_evidence, merge_outcome_word, operation, record_binding, step_kind, step_label,
-    substitute_bound,
+    Step, StepFail, WriteExpect, bound_head, bound_snapshot, bound_source, check_error_expect,
+    check_rows_json, expectation_evidence, merge_outcome_word, operation, record_binding,
+    step_kind, step_label, substitute_bound,
 };
 
 /// The binary and the clone a `--store` run addresses: the product's
@@ -612,6 +612,12 @@ async fn mutate(
     ];
     if step.branch_spelled {
         args.extend(["--branch".into(), step.branch.clone()]);
+    }
+    if let Some(base) = step.base() {
+        args.extend(["--from".into(), base.to_string()]);
+    }
+    if let Some(head) = bound_head(step, bindings).map_err(&fail)? {
+        args.extend(["--if-commit".into(), head]);
     }
     args.extend(params_argument(params).map_err(&fail)?);
     let outcome = operation(

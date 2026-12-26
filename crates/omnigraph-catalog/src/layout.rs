@@ -11,7 +11,7 @@ use crate::storage::{join_uri, storage_kind_for_uri};
 
 use super::TableIdentity;
 
-pub(crate) const MANIFEST_DIR: &str = "__manifest";
+pub(crate) use crate::branch_base::MANIFEST_DIR;
 const HISTORY_DIR: &str = "__history";
 /// Whether a failed checkout of a tree's latest version found no version
 /// under its `_versions/`: Lance answers that listing with `NotFound`, and a
@@ -271,7 +271,7 @@ pub async fn checkout_manifest_branch(
 ) -> lance::Result<Dataset> {
     match resolution {
         VersionResolution::Latest => {
-            let result = main.checkout_branch(native).await;
+            let result = crate::branch_base::checkout(main, (native, None)).await;
             if matches!(&result, Err(lance::Error::RefNotFound { .. })) {
                 // Registration precedes both the native ref and the clone. A
                 // missing ref on a tree with existing versions is damage.
@@ -300,7 +300,9 @@ pub async fn checkout_manifest_branch(
             }
             result
         }
-        VersionResolution::At(version) => main.checkout_version((native, version)).await,
+        VersionResolution::At(version) => {
+            crate::branch_base::checkout(main, (native, version)).await
+        }
     }
 }
 

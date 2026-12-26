@@ -68,7 +68,7 @@ the observed frontier or a warm CSR; empty when
 the mode was pinned or chosen without statistics), `frontier_estimate`
 (the row-count estimate of the Expand's input, the frontier its first hop
 starts from, which the mode was chosen from; `null` when the snapshot holds
-no statistics; the hop's own output estimate, which the destination's access
+no statistics or the hop starts from a `correlated` block's outer rows; the hop's own output estimate, which the destination's access
 path is chosen from, is not a field).
 It records `edges` as an object with `kind` (`named`, `alternation`, or `wildcard`)
 and `members`, an array of `{ "edge_type": "Knows", "direction": "out" }`
@@ -224,7 +224,7 @@ row `datafusion` reads `unavailable: …` with the reason.
 
 Every physical row's `properties` carries `estimate`, the node's
 [row estimate](cost-decisions.md#row-estimates), the number every cost decision
-below it read; `properties.rows` is that number, known above the scans too.
+below it read, except inside a `correlated` block, whose rules are asked without its outer rows; `properties.rows` is that number, known above the scans too.
 
 ## Profile
 
@@ -299,9 +299,9 @@ pass that spilled:
 A pass with no spill has no row. Whether an operator spills depends on the
 query's memory budget, so these rows can differ between runs of one plan.
 
-The profile ends with one `node` `decision` row per
-[cost decision](cost-decisions.md#in-the-profile) the run made again from
-the rows it counted.
+Then come one `node` `switch` row per [run-time choice](cost-decisions.md#run-time-choices)
+at a declared switch, with the number the run had counted when it chose, and last one `node` `decision`
+row per [cost decision](cost-decisions.md#in-the-profile) the run made again from the rows it counted.
 
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`

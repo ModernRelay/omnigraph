@@ -8,7 +8,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use lance::Dataset;
-use lance::dataset::refs::Ref;
 
 use crate::error::{CompletionEvidence, OmniError, Result};
 use crate::publisher::{ChainCommit, CommitPoint, Committed, LoadedPublishState, Record};
@@ -107,8 +106,7 @@ pub(crate) async fn head_at(
     native: Option<&str>,
     number: u64,
 ) -> Result<GraphLineageRow> {
-    let current = dataset
-        .checkout_version(Ref::Version(native.map(str::to_owned), Some(number)))
+    let current = crate::branch_base::checkout(dataset, (native, Some(number)))
         .await
         .map_err(OmniError::storage)?;
     Ok(read_manifest_rows_projected(&current).await?.head)

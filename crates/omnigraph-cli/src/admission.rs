@@ -114,6 +114,28 @@ pub(crate) async fn claim_for_load(
     claim_for_write(db, target, actor).await
 }
 
+/// Under `--claim`, claim the branch a direct mutation publishes on first.
+/// One that names a base claims `main` when it will create its branch, as a
+/// load that forks does, and the engine asks both grants before the claim.
+pub(crate) async fn claim_for_mutation(
+    db: &omnigraph::db::Omnigraph,
+    branch: &str,
+    from: Option<&str>,
+    actor: Option<&str>,
+) -> Result<()> {
+    if !explicit_claim() {
+        return Ok(());
+    }
+    let target = match from {
+        Some(base) => db
+            .mutation_claim_branch(branch, base, actor)
+            .await
+            .engine_write()?,
+        None => branch,
+    };
+    claim_for_write(db, target, actor).await
+}
+
 /// The storage an embedded command opens its graph with: the captured
 /// binding's own, or, under `--base`, read-through storage over `base`
 /// (the graph shallow clone ADR), built from the two root URIs; an S3 pair

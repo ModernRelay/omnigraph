@@ -4,8 +4,8 @@ Check `omnigraph version --json` and `omnigraph-server --version` before
 switching binaries. Use the source binary to inspect the graph's
 `internal_schema_version` with `snapshot --json`.
 
-Upgrade server, CLI and SDKs together to `Omnigraph-Http-Api: 0.15`.
-Clients on contract `0.14` are refused. Always include a mode for loads
+Upgrade server, CLI and SDKs together to `Omnigraph-Http-Api: 1`.
+Clients on contracts `0.14` and `0.15` are refused. Always include a mode for loads
 and checks. For the old `merge` behavior use `replace`, which clears
 omitted nullable properties. For partial records use `upsert`. Audit stored
 mutations and agent instructions. A keyed `insert` now fails on conflict.

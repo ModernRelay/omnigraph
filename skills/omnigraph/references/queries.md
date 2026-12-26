@@ -504,7 +504,7 @@ one containing `/`, `-`, or `.`. Run the writes (`branch create|delete|merge`,
 (`POST /mutate`) and the reads (`branch list|diff|merge-base`,
 `merge … dry run`, `show`, `explain`) with `omnigraph query -e '…'`
 (`POST /query`); the wrong verb is refused. A branch or commit statement takes
-no name, `--params`, `--branch`, `--snapshot`, or `--if-commit` (`load csv`
+no name, `--params`, `--branch`, `--snapshot`, `--from`, or `--if-commit` (`load csv`
 takes `--branch` as its target), and has no `--delete-branch` form: follow a
 merge with `branch delete`. `lint` and stored-query registries reject statement files.
 Outcome and receipt semantics differ from data mutations; see

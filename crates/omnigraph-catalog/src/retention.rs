@@ -113,9 +113,7 @@ impl CapturedManifestProbe {
     /// Resolve the latest main manifest from storage through this handle's
     /// Lance store and commit handler, including when captured on another branch.
     pub async fn current_cleanup_release(&self) -> Result<CleanupRelease> {
-        let main = self
-            .dataset
-            .checkout_version(Ref::Version(None, None))
+        let main = crate::branch_base::checkout(&self.dataset, Ref::Version(None, None))
             .await
             .map_err(OmniError::storage)?;
         CleanupRelease::read(&main).await
@@ -342,8 +340,7 @@ pub(crate) async fn open_exact_manifest_version(
     native: Option<&str>,
     version: u64,
 ) -> Result<Dataset> {
-    let dataset = manifest
-        .checkout_version(Ref::Version(native.map(str::to_owned), Some(version)))
+    let dataset = crate::branch_base::checkout(manifest, (native, Some(version)))
         .await
         .map_err(OmniError::storage)?;
     let body = dataset.manifest().version;
@@ -461,8 +458,7 @@ impl ManifestCoordinator {
         let (dataset, at) = match positioned {
             Some(positioned) => (positioned.dataset, positioned.at),
             None => {
-                let dataset = main
-                    .checkout_version(origin.physical_version())
+                let dataset = crate::branch_base::checkout(&main, origin.physical_version())
                     .await
                     .map_err(|error| {
                         if matches!(error, lance::Error::DatasetNotFound { .. })

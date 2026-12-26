@@ -258,6 +258,15 @@ inherits its base's recorded target. A name is bound once, before every use,
 outside a loop, and survives `--- restart`; the served path binds from the
 `ChangeOutput.commit` the route answered and sends `snapshot` on the read.
 
+A `--- mutate` header that holds a mutation declaration takes two more
+arguments beside `branch:`, in any order. `from: <base>` names the branch a missing `branch:` is created from before
+the mutation runs on it. `if_commit: $name` names a bound commit as the head
+the write requires: the head of `branch:` when that branch exists, and the
+head of `from:` when it does not. The engine targets call the entry point
+that takes a base when the header names one; the served target sends `from`
+in the body and takes the conditional route when the header names a head. A
+statement, a `load csv` and a settings step take neither argument.
+
 A `--- query` step may hold a [branch control read](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L787-L807)
 from ADR 0030. The supported forms are
 `branch diff <source> [into <target>]`, `branch diff <from> to <to>`,
@@ -641,7 +650,8 @@ before that), `<label>` (the session's completion, reported as `done`),
 verb whose key contains the suffix, run in turn; the cursor moves past the
 entry when the request completes: a multipart write when its upload
 completes or aborts, a listing when its first item or end arrives, a `copy`
-is named by its destination key) or `<label> park <verb> <key-suffix>` (the
+is named by its destination key, a listing by the prefix it lists, which
+carries no trailing slash: `list __log/entries`) or `<label> park <verb> <key-suffix>` (the
 session arrives at that request and is held there, inside whatever the
 engine holds at that point, until its next entry is due; arrival moves the
 cursor; the entry after a park for its label is that request without
@@ -935,7 +945,27 @@ indexed_scan ran csr`, `anti join $p: key_set ran id_lookup`, whose sides are
 the block's keys fetched by id): the side of the node's declared switch the
 run took, read from the execution report of the same run (the last attempt of
 the node's row, joined to the explain row by the node's `id`); it fails when
-the run recorded no side on that node or another side. A `scan <Type>[ as $var]: sent <=
+the run recorded no side on that node or another side. A `ran <side>` takes a
+tail that claims where the run took that side and the number it had counted
+there, read from the same report's `switches`, the
+[run-time choices](../../docs/user/queries/cost-decisions.md#run-time-choices)
+of the node in the pass of its last attempt. On an `expand` line: `, at start
+from <n> rows` (the traversal counted a first frontier of `<n>` rows before the
+first hop, asked its cost rule, and started on the mode it ran), `, at hop <h>
+from <n> rows` (it switched to the CSR at the top of hop `<h>`, from `<n>`
+frontier nodes) or `, at batch from <n> rows` (a one-hop traversal switched
+before walking an input batch, the first included, with `<n>` input rows
+read). On an `anti join` line: `, from
+<n> keys` (the block weighed `<n>` distinct keys of its pattern against its
+outer table and took the side it ran). After `hash join $var ran id_lookup`:
+`, refused under <n> bytes` (the query's memory pool of `<n>` bytes refused the
+join's build, which is why it looked ids up; the bytes at which it refused are
+in the profile and follow what else the query held). Every `<n>` is digits
+alone. A tail fails when the run made no such choice, as on a pinned traversal,
+which asks no rule, or when it counted another number; the failing directions
+live in the crate's unit test. Where another traversal of the query builds the
+CSR while this one runs, the place and the rows of its tail follow the
+schedule, so such a tail is claimed under a DST environment. A `scan <Type>[ as $var]: sent <=
 <n>` line claims the work the selected scans did: the rows each sent in the
 run, summed over its attempts, read from the same execution report by the
 node's `id`, at most `n` (an attempt that never polled the scan sent no
@@ -951,7 +981,9 @@ the rows and the plan shape both hide. A `scan <Type>[ as $var]: rows <n>
 claims the planner's own row estimate of the node, read from the explain
 document's `properties.estimate` (its `rows` and its `kind`, both; `<n>` is
 digits alone, no sign); it fails when the node carries none or states another
-number or kind. A `scan <Type>[ as $var]: ranked
+number or kind. On a hash join's destination the selected scan is the build
+scan, whose record is its own table read; the join's own estimate has no
+line. A `scan <Type>[ as $var]: ranked
 <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibility <placement>]` line
 claims the ranked access path of the scan, the candidates it asks the index
 for, on a `nearest` scan the probe cap the plan carries (`0` spells no cap,
@@ -1003,6 +1035,13 @@ nearest arms must report both, while a BM25 sibling is not selected. A missing
 scan, missing report, or missing diagnostic fails the assertion. Other attempts
 may have no metrics, and their positions are never renumbered. The clause is
 refused on BM25 and takes no duration or counter value.
+
+Every successful inspected query also holds its physical plan to the places a
+row estimate is left out, without a plan section: a node prints no
+`properties.estimate` only over an edge selection, on a type the snapshot
+holds no count for (a scan whose rows are unknown, an expand whose `versions`
+hold a `null`), in the second arm of an `rrf`, or where a node it is estimated
+from prints none; any other node without one fails the step.
 
 Every successful inspected query also validates any ANN diagnostics without
 requiring a plan section: known counter/timing names with unsigned integer
@@ -1323,7 +1362,9 @@ control realm's limits below are the exceptions). Per group it reports:
   probe of the `__manifest` root, `other`); a request the store refused
   counts under `<verb>_failed`, for every verb (`get`, `head`, `put`,
   `put_part`, `put_multipart`, `put_complete`, `put_abort`, `copy`,
-  `delete`, `list`); a `list` counts one request per 1,000 keys, a multipart
+  `delete`, `list`); a `list` counts one request per 1,000 keys the store
+  returns, and a listing of the keys after an offset counts the keys after it
+  alone, one request when there are none (S3's `start-after`), a multipart
   upload the create, one request per part and the complete or abort, the
   shapes S3 bills;
 - the schedule in the work-span model: the measuring store sleeps the
@@ -1388,7 +1429,15 @@ by one tick between two runs of one seed (in the seed load and in a step), a
 determinism gap of the write path under DST, not of the counting; bytes and
 the uuid-redacted request log (each request with its start tick, so requests
 sharing a tick ran together) go to a `measurements` field the replay
-comparison skips. The invocation prints one ASCII table per environment, a
+comparison skips. Redaction gives every data file of a table one `path`, so
+a request on a redacted name also carries `object`: the ordinal, from 1, of
+its object among the objects of that `path`, in the order the run first
+logged a request on each (a request is logged when it returns, a streamed
+`list` when it is first asked for). Two requests of one run are on the same
+object when `path` and `object` both agree; an ordinal names nothing across
+two runs. A `path` with no `object` is the object's whole name, and
+`dataset` (`control` for a control object) tells the two realms' objects of
+one name apart. The invocation prints one ASCII table per environment, a
 row per step and per gap and a row per phase, and writes the long-form TSV
 under `target/gqt-artifacts/cost/` (phase rows as `phase.<name>.<field>`).
 `--measure` requires at least one selected DST environment and refuses a
