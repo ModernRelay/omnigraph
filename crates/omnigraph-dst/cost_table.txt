@@ -288,3 +288,6 @@ WriteAfterBranchCreate       l.put        calls=6
 SecondWriteAfterBranchCreate l.get        calls=23
 SecondWriteAfterBranchCreate l.list       calls=2
 SecondWriteAfterBranchCreate l.put        calls=6
+ReadWarmLookupSequential4    l.get        calls=8
+ReadWarmLookupOverlapping4   l.get        calls=5
+ReadWarmLookupOverlapping16  l.get        calls=17
