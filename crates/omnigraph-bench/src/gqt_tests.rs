@@ -546,6 +546,7 @@ fn with_reset(
         &changed.queries.parse().unwrap(),
         &changed.definition.workload.measured_step,
         changed.definition.environment.target,
+        changed.definition.environment.page_cache,
         reset,
     )
     .unwrap();
@@ -656,6 +657,300 @@ fn an_s3_environment_derives_the_clone_reset() {
     assert_ne!(
         local.definition.protocol.reset,
         crate::case::ResetMode::Clone
+    );
+}
+
+/// `p` with the run's page-cache treatment replaced, its identity recomputed.
+fn with_page_cache(p: &PlannedGqt, page_cache: PageCacheTreatment) -> Result<PlannedGqt, String> {
+    let mut changed = p.clone();
+    changed.definition.environment.page_cache = page_cache;
+    changed.cache_condition = crate::gqt_case::admit_point_queries(
+        &changed.queries.parse().unwrap(),
+        &changed.definition.workload.measured_step,
+        changed.definition.environment.target,
+        page_cache,
+        changed.definition.protocol.reset,
+    )?;
+    changed.case_digest = crate::model::typed_sha256(&changed.definition).unwrap();
+    changed.planned_sha256 = changed.planned_hash().unwrap();
+    Ok(changed)
+}
+
+#[test]
+fn page_cache_cold_is_a_point_of_its_own_on_a_process_cold_local_scenario() {
+    use crate::case::{Backend, LocalFilesystem, LocalStorageClass, PageCacheCondition, ResetMode};
+    use crate::record::{MeasurementAbsenceReasonV1, MeasurementPresenceV1};
+
+    let p = plan("tiny-read");
+    assert_eq!(
+        p.definition.environment.page_cache,
+        PageCacheTreatment::Uncontrolled
+    );
+    assert_eq!(
+        p.cache_condition.page_cache,
+        PageCacheCondition::Uncontrolled
+    );
+    let serialized = serde_json::to_value(&p.definition.environment).unwrap();
+    assert!(
+        serialized.get("page_cache").is_none(),
+        "an uncontrolled page cache is not written, so no earlier identity moved: {serialized}"
+    );
+
+    let cold = with_page_cache(&p, PageCacheTreatment::Evicted).unwrap();
+    cold.revalidate().unwrap();
+    assert_eq!(cold.cache_condition.page_cache, PageCacheCondition::Evicted);
+    assert_eq!(
+        serde_json::to_value(&cold.definition.environment).unwrap()["page_cache"],
+        "evicted"
+    );
+    let bound = cold
+        .bind(
+            &"a".repeat(64),
+            crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+        )
+        .unwrap();
+    assert_ne!(
+        bound.point_id,
+        point_id(&p),
+        "the treatment is in the point"
+    );
+    assert!(
+        bound.point_name.starts_with("gqt-page-cache-cold-"),
+        "{}",
+        bound.point_name
+    );
+    assert_eq!(
+        crate::gqt_record::layer_presence(&bound.identity).page_cache_eviction,
+        MeasurementPresenceV1::Observed
+    );
+    let plain = p
+        .bind(
+            &"a".repeat(64),
+            crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+        )
+        .unwrap();
+    assert_eq!(
+        crate::gqt_record::layer_presence(&plain.identity).page_cache_eviction,
+        MeasurementPresenceV1::Absent {
+            reason: MeasurementAbsenceReasonV1::PageCacheEvictionNotRequested
+        }
+    );
+
+    let xfs = Backend::LocalFs {
+        filesystem: LocalFilesystem::Xfs,
+        storage_class: LocalStorageClass::NvmeSsd,
+    };
+    for (backend, reset) in [
+        (xfs.clone(), ResetMode::PlainCopy),
+        (xfs, ResetMode::Clone),
+        (apfs_backend(), ResetMode::Clone),
+    ] {
+        let cold = with_page_cache(
+            &with_reset(&p, backend.clone(), reset),
+            PageCacheTreatment::Evicted,
+        )
+        .unwrap();
+        cold.revalidate()
+            .unwrap_or_else(|error| panic!("{backend:?} under {reset:?}: {error}"));
+        assert_eq!(cold.cache_condition.page_cache, PageCacheCondition::Evicted);
+    }
+
+    let mut forged = bound.identity.clone();
+    forged.environment.page_cache = PageCacheTreatment::Uncontrolled;
+    assert!(
+        validate_point_spec(&forged)
+            .unwrap_err()
+            .contains("page-cache-cold"),
+        "an evicted condition names the run that asked for it"
+    );
+    let mut forged = plain.identity.clone();
+    forged.environment.page_cache = PageCacheTreatment::Evicted;
+    assert!(
+        validate_point_spec(&forged)
+            .unwrap_err()
+            .contains("page-cache-cold"),
+        "a run that asked for the eviction names an evicted condition"
+    );
+}
+
+#[test]
+fn page_cache_cold_refuses_a_warm_program_an_s3_store_and_a_server() {
+    use crate::case::ResetMode;
+    use crate::record::page_cache_eviction_not_requested;
+
+    let warm = plan("e2e-query-scan");
+    assert!(warm.cache_condition.iterations > 0);
+    let refused = with_page_cache(&warm, PageCacheTreatment::Evicted).unwrap_err();
+    assert!(refused.contains("process-cold point"), "{refused}");
+
+    let s3 = with_reset(&plan("tiny-read"), s3_backend(), ResetMode::Clone);
+    let refused = with_page_cache(&s3, PageCacheTreatment::Evicted)
+        .unwrap()
+        .revalidate()
+        .unwrap_err();
+    assert!(refused.contains("local store"), "{refused}");
+    assert_eq!(
+        crate::gqt_record::layer_presence(
+            &s3.bind(
+                &"a".repeat(64),
+                crate::dataset_identity::DATASET_LOGICAL_ALGORITHM
+            )
+            .unwrap()
+            .identity
+        )
+        .page_cache_eviction,
+        page_cache_eviction_not_requested(),
+        "an S3 point never asks, so its record is written as it was before the treatment"
+    );
+
+    let mut served =
+        crate::catalog::served_environment(apfs_backend(), crate::case::NetworkPosition::SameHost);
+    let served_identity = GqtPointIdentityV1 {
+        environment: served.clone(),
+        ..plan("tiny-read")
+            .bind(
+                &"a".repeat(64),
+                crate::dataset_identity::DATASET_LOGICAL_ALGORITHM,
+            )
+            .unwrap()
+            .identity
+    };
+    assert_eq!(
+        crate::gqt_record::layer_presence(&served_identity).page_cache_eviction,
+        page_cache_eviction_not_requested(),
+        "a server point never asks, so its record is written as it was before the treatment"
+    );
+    served.page_cache = PageCacheTreatment::Evicted;
+    let refused = format!(
+        "{:?}",
+        crate::catalog::Catalog::load(&catalog().join("benchmarks.yaml"))
+            .unwrap()
+            .plan_in("tiny-read", &served)
+            .map(|_| ())
+            .unwrap_err()
+    );
+    assert!(refused.contains("read by the server"), "{refused}");
+}
+
+#[test]
+fn page_cache_cold_runs_only_where_the_platform_evicts() {
+    let cold = with_page_cache(&plan("tiny-read"), PageCacheTreatment::Evicted).unwrap();
+    let options = crate::gqt_runner::RunOptions::default();
+    crate::gqt_runner::validate_run_options(&plan("tiny-read"), &options).unwrap();
+    let outcome = crate::gqt_runner::validate_run_options(&cold, &options);
+    if cfg!(target_os = "linux") {
+        outcome.unwrap();
+    } else {
+        let refused = outcome.unwrap_err();
+        assert!(
+            refused.message.contains("--page-cache-cold") && refused.message.contains("Linux"),
+            "{}",
+            refused.message
+        );
+    }
+}
+
+#[tokio::test]
+async fn page_cache_cold_records_carry_the_witness_on_every_sample() {
+    use crate::case::PageCacheCondition;
+    use crate::gqt_runner::PageCacheWitnessV1;
+    use crate::record::MeasurementPresenceV1;
+
+    let plain = authority_fixture().await;
+    let value = serde_json::to_value(&plain).unwrap();
+    assert!(
+        value["measurements"]["layer_presence"]
+            .get("page_cache_eviction")
+            .is_none(),
+        "a record without the treatment serializes as before"
+    );
+    assert!(
+        value["run"]["run_spec"]["environment"]
+            .get("page_cache")
+            .is_none()
+    );
+
+    let witness = PageCacheWitnessV1 {
+        resident_before_bytes: 1 << 30,
+        resident_after_bytes: 0,
+        files: 12,
+        bytes: 1 << 30,
+    };
+    let mut cold = plain.clone();
+    cold.run.run_spec.environment.page_cache = PageCacheTreatment::Evicted;
+    cold.run.run_spec.cache_condition.page_cache = PageCacheCondition::Evicted;
+    cold.measurements.layer_presence = crate::gqt_record::layer_presence(&cold.run.run_spec);
+    for sample in &mut cold.measurements.raw_samples {
+        sample.page_cache = Some(witness);
+    }
+    rehash_record(&mut cold);
+    crate::gqt_record::validate(&cold).unwrap();
+    assert!(cold.run.point_name.starts_with("gqt-page-cache-cold-"));
+    let value = serde_json::to_value(&cold).unwrap();
+    assert_eq!(
+        value["measurements"]["layer_presence"]["page_cache_eviction"]["status"],
+        "observed"
+    );
+    assert_eq!(
+        value["measurements"]["raw_samples"][0]["page_cache"]["resident_before_bytes"],
+        1u64 << 30
+    );
+    assert_eq!(
+        value["measurements"]["raw_samples"][0]["page_cache"]["resident_after_bytes"],
+        0
+    );
+    let bytes = crate::gqt_record::canonical_bytes(&cold).unwrap();
+    assert_eq!(
+        crate::gqt_record::parse(&bytes).unwrap(),
+        crate::gqt_record::AnyRunRecordV1::Gqt(Box::new(cold.clone()))
+    );
+
+    let mutations: &[fn(&mut crate::gqt_record::GqtRunRecordV1)] = &[
+        |r| r.measurements.raw_samples[0].page_cache = None,
+        |r| {
+            r.measurements.raw_samples[0]
+                .page_cache
+                .as_mut()
+                .unwrap()
+                .resident_after_bytes = 4096
+        },
+        |r| {
+            r.measurements.raw_samples[0]
+                .page_cache
+                .as_mut()
+                .unwrap()
+                .files = 0
+        },
+        |r| {
+            r.measurements.raw_samples[0].page_cache = Some(PageCacheWitnessV1 {
+                resident_before_bytes: 0,
+                resident_after_bytes: 0,
+                files: 0,
+                bytes: 0,
+            })
+        },
+        |r| {
+            r.measurements.layer_presence.page_cache_eviction =
+                crate::record::page_cache_eviction_not_requested()
+        },
+        |r| {
+            r.measurements.layer_presence.page_cache_eviction =
+                MeasurementPresenceV1::NotApplicable {
+                    reason:
+                        crate::record::MeasurementAbsenceReasonV1::PageCacheEvictionNotRequested,
+                }
+        },
+    ];
+    for mutate in mutations {
+        let mut invalid = cold.clone();
+        mutate(&mut invalid);
+        assert!(crate::gqt_record::validate(&invalid).is_err());
+    }
+    let mut smuggled = plain.clone();
+    smuggled.measurements.raw_samples[0].page_cache = Some(witness);
+    assert!(
+        crate::gqt_record::validate(&smuggled).is_err(),
+        "a witness on an uncontrolled point is refused"
     );
 }
 
@@ -1238,7 +1533,7 @@ async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1
             point_name: bound.point_name,
             case_id: plan.definition.id.clone(),
             case_digest: plan.case_digest.clone(),
-            run_spec: bound.identity,
+            run_spec: bound.identity.clone(),
         },
         sut: crate::gqt_record::GqtSutIdentityV1::Embedded(Box::new(crate::record::tests::sut())),
         machine: Some(crate::record::tests::machine()),
@@ -1275,7 +1570,7 @@ async fn authority_record(plan: PlannedGqt) -> crate::gqt_record::GqtRunRecordV1
                 evidence: EvidenceStrengthV1::Directional,
             },
             raw_samples: vec![sample],
-            layer_presence: crate::gqt_record::layer_presence(Target::Engine),
+            layer_presence: crate::gqt_record::layer_presence(&bound.identity),
             claim_policy: crate::record::ClaimPolicyV1 {
                 floor_multiplier_millis: crate::record::DEFAULT_FLOOR_MULTIPLIER_MILLIS,
             },

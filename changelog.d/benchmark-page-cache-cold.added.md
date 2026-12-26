@@ -1,0 +1,1 @@
+- `omnigraph-bench run --page-cache-cold` evicts the fixture's pages before every repetition on a local store (Linux), witnesses that none stayed resident, and records a `page-cache-cold` point.

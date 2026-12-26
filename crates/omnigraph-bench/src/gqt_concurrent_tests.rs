@@ -344,6 +344,16 @@ fn a_block_run_from_the_command_line_keeps_the_point_and_is_refused_elsewhere() 
 }
 
 #[test]
+fn a_measured_block_refuses_the_page_cache_cold_treatment() {
+    let directory = tempfile::tempdir().unwrap();
+    let block = short_catalog(directory.path())
+        .plan_in("writers", &recorded_environment())
+        .unwrap();
+    let refused = with_page_cache(&block, PageCacheTreatment::Evicted).unwrap_err();
+    assert!(refused.contains("measured block"), "{refused}");
+}
+
+#[test]
 fn a_bench_section_names_the_repetitions_between_the_entry_and_the_defaults() {
     let directory = tempfile::tempdir().unwrap();
     short_catalog(directory.path());

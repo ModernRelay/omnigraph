@@ -202,7 +202,12 @@ in the dataset and are refused. Only reads that actually reach an engine
 operation prove the preparation. A prefix expected parameter error that never
 calls the engine cannot establish a warm treatment. Every repetition is a
 fresh process; the OS page cache remains uncontrolled or conditioned by the
-named GQT read program. No page-cache-cold or storage-cold claim is implied.
+named GQT read program, unless the run asks for `--page-cache-cold` on a
+process-cold scenario over a local store on Linux: then the fixture's pages
+are evicted before each repetition, the sample witnesses that none stayed
+resident, and
+the point is `page-cache-cold`, beside `process-cold`. No storage-cold claim
+is implied.
 [Served acquisition](#served-query-and-traversal-variants) uses a long-running
 server with uncontrolled OS page-cache state.
 
@@ -725,8 +730,9 @@ prefix as state-neutral `unpublished_run` recovery evidence. Resolve any `possib
 identity with `archive reconcile` before minting a replacement invocation. A
 later controlled-cloud adapter binds declared S3 facts, applies budget and lifecycle
 controls, executes the same typed plans, and uploads the same record format.
-S3 reset, served writes that advance a head, comparison/noise-floor reports, and proved operating-system page-cache eviction remain outside this
-slice. A served write is admitted only as an unpublished commit (`as commit`),
+S3 reset, served writes that advance a head, and comparison/noise-floor reports remain outside this
+slice; a proved operating-system page-cache eviction is `run --page-cache-cold`
+on Linux, with its witness on every sample. A served write is admitted only as an unpublished commit (`as commit`),
 verified at its snapshot and dropped; `branch-merge-d50-as-commit` and
 `tiny-mutate-as-commit` run against a server as every scenario does, with
 `--server`.
