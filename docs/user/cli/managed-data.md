@@ -69,15 +69,36 @@ credential, refuses without falling back to another inventory.
 
 New human sessions can renew for 30 days from login. Refresh and repeated login
 preserve saved deadlines, including older shorter sessions; provider inactivity
-or revocation can end them sooner. Rotation stays in OS custody. Access JWTs
-last at most 15 minutes, independently of graph credentials. Transient renewal
-and identity-verification failures receive bounded retries; exhausted recovery
-or a secure-store failure may still require explicit login. No graph operation
-is replayed to repair authentication.
+or revocation can end them sooner. Rotation stays in OS custody: the CLI saves
+each refresh token the identity provider returns before the API verifies the
+new access token, and authorizes no operation with a new access token until the
+API verifies it for the profile's principal. Access JWTs last at most 15
+minutes, independently of graph credentials. No graph operation is replayed to
+repair authentication.
 
-Use an upgraded CLI consistently for a profile. Older binaries reject a new
-30-day cache; before deliberately downgrading, log out using the newer binary,
-then sign in with the older one. Cache contents are never silently deleted.
+Transient renewal and identity-verification failures receive bounded retries
+within one command. A renewal that still cannot finish keeps the saved sign-in
+and defers its step: the identity provider's or API's `Retry-After`, or a wait
+that doubles from 2 seconds with each such command, never beyond 2 minutes.
+Every later command of the profile honours the deferral; meanwhile the access
+token the API last verified keeps serving requests until it expires, and a new
+selection verifies it again unless the API itself asked to wait. After the
+deferral, a command verifies a saved new access token or retries the exchange
+with the newest saved refresh token, which the provider either accepts or
+refuses. Only a refusal (`login_required`), an elapsed sign-in deadline, or a
+changed verified identity needs `login` again; none of these is covered by the
+older token. The `refresh_outcome_unknown` and
+`identity_verification_unavailable` failures carry a `renewal` member that
+names the `stage` (`exchange` or `verify`), the last HTTP `status`, the
+`attempts` made, the `retry_at` time of a deferral and, for the provider, its
+request ID; it never contains a credential. A secure-store failure is reported
+as such, and the saved sign-in keeps the newest tokens the store accepted.
+
+Use an upgraded CLI consistently for a profile. This release reads sessions
+saved by earlier releases and saves them in a new format at their next renewal
+or login; earlier releases refuse that format rather than misread it. Before
+deliberately downgrading, log out using the newer binary, then sign in with
+the older one. Cache contents are never silently deleted.
 
 Data credentials belong to the selected profile and resource binding,
 including endpoint and incarnation. They remain separate from control sessions;

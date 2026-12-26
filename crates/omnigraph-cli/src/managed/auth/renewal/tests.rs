@@ -1,13 +1,46 @@
 use super::*;
-use crate::managed::auth::tests::{MemoryStore, MockTransport, config, jwt, metadata, tokens};
+use crate::managed::auth::tests::{
+    LOST_RESPONSE, MemoryStore, MockTransport, config, jwt, metadata, tokens,
+};
 use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
+
+/// The test's view of a session.
+impl Session {
+    /// The verified token, the only one a request may carry.
+    fn token(&self) -> &str {
+        self.verified.bearer()
+    }
+
+    /// The unverified rotation, when one waits for verification.
+    fn rotated(&self) -> Option<&str> {
+        match &self.renewal {
+            Renewal::Verify { rotation, .. } => Some(&rotation.0.token),
+            _ => None,
+        }
+    }
+
+    fn next(&self) -> &'static str {
+        match &self.renewal {
+            Renewal::Exchange { .. } => "exchange",
+            Renewal::Verify { .. } => "verify",
+            Renewal::LoginRequired => "login_required",
+        }
+    }
+
+    fn deferral(&self) -> Option<&Deferral> {
+        match &self.renewal {
+            Renewal::Exchange { deferred } | Renewal::Verify { deferred, .. } => deferred.as_ref(),
+            Renewal::LoginRequired => None,
+        }
+    }
+}
 
 fn saved(origin: &str, seconds: i64) -> Session {
     let expires =
         OffsetDateTime::from_unix_timestamp(OffsetDateTime::now_utc().unix_timestamp() + seconds)
             .unwrap();
     Session {
-        version: 2,
+        version: 3,
         origin: origin.into(),
         config: config(),
         identity: Identity {
@@ -16,49 +49,72 @@ fn saved(origin: &str, seconds: i64) -> Session {
             subject: "user_one".into(),
             session_id: "session_one".into(),
         },
-        access_token: jwt(seconds, "user_one"),
-        expires_at: expires.format(&Rfc3339).unwrap(),
+        verified: Verified(Access {
+            token: jwt(seconds, "user_one"),
+            expires_at: expires.format(&Rfc3339).unwrap(),
+        }),
         refresh_token: "old-refresh".into(),
         refresh_expires_at: (OffsetDateTime::now_utc() + time::Duration::hours(1))
             .format(&Rfc3339)
             .unwrap(),
-        state: RefreshState::Ready,
+        renewal: Renewal::Exchange { deferred: None },
     }
+}
+
+/// A session whose every token expired at the start of 2025.
+fn expired_specimen(origin: &str) -> Session {
+    let mut session = saved(origin, 0);
+    let expired = "2025-01-01T00:00:00Z";
+    let token = crate::managed::auth::tests::jwt_at(
+        timestamp(expired).unwrap().unix_timestamp(),
+        "user_one",
+    );
+    session.refresh_expires_at = "2025-01-01T01:00:00Z".into();
+    session.verified = Verified(Access {
+        token: token.clone(),
+        expires_at: expired.into(),
+    });
+    session
 }
 
 #[test]
 fn format_specimen_saved_session_and_index() {
     // An expired session remains readable without making a provider request.
+    // The capture holds every field V3 has: a rotation and its deferral.
     let origin = "https://control.example";
-    let mut session = saved(origin, 0);
-    session.expires_at = "2025-01-01T00:00:00Z".into();
-    session.refresh_expires_at = "2025-01-01T01:00:00Z".into();
-    session.access_token = crate::managed::auth::tests::jwt_at(
-        timestamp(&session.expires_at).unwrap().unix_timestamp(),
-        "user_one",
-    );
+    let mut session = expired_specimen(origin);
+    session.refresh_token = "rotated-refresh".into();
+    session.renewal = Renewal::Verify {
+        rotation: Unverified(session.verified.0.clone()),
+        deferred: Some(Deferral {
+            failures: 2,
+            not_before: "2025-01-01T00:00:04Z".into(),
+        }),
+    };
     let written = MemoryStore::default();
     save(&written, &session).unwrap();
     let restored = MemoryStore::default();
     let reference = key(&session).unwrap();
-    for (name, id, expected) in [
+    for (name, id, version, expected) in [
         (
             reference.as_str(),
             "cli.session",
-            "Restore principal_one and its expired fake tokens",
+            3,
+            "Restore principal_one, its expired fake tokens and its deferred verification",
         ),
         (
             origin,
             "cli.session_index",
+            2,
             "Resolve org_test to the saved session key",
         ),
     ] {
         let value = written.get(name).unwrap().unwrap();
         let bytes = crate::local_record::sample(
             id,
-            2,
+            version,
             value.as_bytes(),
-            "Save a fake org_test session to an empty memory store",
+            "Save a fake org_test session awaiting verification to an empty memory store",
             expected,
             "none",
         );
@@ -70,8 +126,47 @@ fn format_specimen_saved_session_and_index() {
         .unwrap()
         .unwrap();
     assert!(loaded.identity == session.identity);
-    assert_eq!(loaded.access_token, session.access_token);
+    assert_eq!(loaded.token(), session.token());
+    assert_eq!(loaded.rotated(), session.rotated());
     assert_eq!(loaded.refresh_token, session.refresh_token);
+    assert_eq!(loaded.deferral().unwrap().failures, 2);
+}
+
+#[test]
+fn format_specimen_v2_session_restores_as_a_v3_exchange() {
+    // V2 is read only. Each of its states becomes the V3 session it meant:
+    // `pending`, written before an exchange whose outcome was lost, keeps
+    // the token verified before it and retries its refresh token.
+    let origin = "https://control.example";
+    let expected = expired_specimen(origin);
+    let v2 = crate::local_record::sample(
+        "cli.session",
+        2,
+        b"",
+        "Save a fake org_test session to an empty memory store",
+        "Restore principal_one and its expired fake tokens",
+        "read only: this release writes V3",
+    );
+    let v2 = String::from_utf8(v2).unwrap();
+    for (state, next) in [
+        ("ready", "exchange"),
+        ("pending", "exchange"),
+        ("login_required", "login_required"),
+    ] {
+        let raw = v2.replace(r#""state":"ready""#, &format!(r#""state":"{state}""#));
+        let restored = parse(&raw, origin).unwrap();
+        assert_eq!(restored.version, 3);
+        assert!(restored.identity == expected.identity);
+        assert_eq!(restored.token(), expected.token());
+        assert_eq!(
+            restored.verified.0.expires_at,
+            expected.verified.0.expires_at
+        );
+        assert_eq!(restored.refresh_token, "old-refresh");
+        assert_eq!(restored.refresh_expires_at, expected.refresh_expires_at);
+        assert_eq!(restored.next(), next);
+        assert!(restored.deferral().is_none());
+    }
 }
 
 #[tokio::test]
@@ -123,11 +218,11 @@ async fn refresh_rotates_one_keychain_record_after_resource_verifies_same_identi
             let token = credential_with(&store, &api.origin, &transport.provider())
                 .await
                 .unwrap();
-            assert_ne!(token, original.access_token);
+            assert_ne!(token, original.token());
             let next = load(&store, &api.origin).unwrap().unwrap();
             assert_eq!(next.refresh_expires_at, original.refresh_expires_at);
             assert_eq!(next.refresh_token, "rotated-refresh");
-            assert!(next.state == RefreshState::Ready);
+            assert!(next.next() == "exchange");
             let requests = transport.requests.lock().unwrap();
             assert_eq!(requests.len(), if transient.is_some() { 2 } else { 1 });
             assert!(
@@ -186,7 +281,7 @@ async fn retry_backoff_refuses_ambiguous_headers_and_attempts_outside_the_budget
             .iter()
             .map(|value| HeaderValue::from_str(value).unwrap())
             .collect::<Vec<_>>();
-        assert!(!retry_pause(attempt, &headers, Instant::now() + budget, REFRESH_ATTEMPT).await);
+        assert!(!retry_pause(attempt, &headers, Instant::now() + budget, EXCHANGE_ATTEMPT).await);
     }
 }
 
@@ -199,9 +294,13 @@ async fn verification_transport_failure_identifies_the_session_read() {
     };
     let api = IntentApiFixture::new(vec![reply(), reply(), reply()]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
-        let failure = verify_session_response(&Api::new(api.origin.clone(), None).unwrap())
-            .await
-            .unwrap_err();
+        let failure = verify_session_response(
+            &Api::new(api.origin.clone(), None).unwrap(),
+            Instant::now() + RENEWAL_DEADLINE,
+        )
+        .await
+        .unwrap_err();
+        let failure = failure.failure;
         assert_eq!(failure.body["type"], "identity_verification_unavailable");
         assert!(
             failure.body["detail"]
@@ -215,7 +314,7 @@ async fn verification_transport_failure_identifies_the_session_read() {
 }
 
 #[tokio::test]
-async fn verification_retry_after_outside_budget_preserves_original_custody() {
+async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation() {
     let mut retry = IntentReply::json(429, json!({"type":"temporarily_unavailable"}));
     retry.headers.push(("Retry-After".into(), "30".into()));
     let api = IntentApiFixture::new(vec![retry]);
@@ -224,44 +323,20 @@ async fn verification_retry_after_outside_budget_preserves_original_custody() {
         let original = saved(&api.origin, -1);
         save(&store, &original).unwrap();
         let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
-        assert_eq!(
-            credential_with(&store, &api.origin, &transport.provider())
-                .await
-                .unwrap_err()
-                .body["type"],
-            "refresh_outcome_unknown"
-        );
+        let failure = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "identity_verification_unavailable");
+        assert_eq!(failure.body["renewal"]["attempts"], 1);
+        assert_eq!(failure.body["renewal"]["status"], 429);
         let retained = load(&store, &api.origin).unwrap().unwrap();
-        assert_eq!(retained.refresh_token, original.refresh_token);
+        assert_eq!(retained.refresh_token, "rotated-refresh");
         assert_eq!(retained.refresh_expires_at, original.refresh_expires_at);
-        assert!(retained.state == RefreshState::Pending);
+        assert!(retained.next() == "verify");
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
         api.assert_complete();
     })
     .await;
-}
-
-#[tokio::test]
-async fn unknown_exchange_keeps_pending_and_never_replays_the_refresh() {
-    let store = MemoryStore::default();
-    let origin = "https://api.example";
-    save(&store, &saved(origin, -1)).unwrap();
-    let transport = MockTransport::with(vec![
-        (
-            503,
-            json!({"error":"unavailable","message":"old-refresh"}),
-        );
-        3
-    ]);
-    for _ in 0..2 {
-        let error = credential_with(&store, origin, &transport.provider())
-            .await
-            .unwrap_err();
-        assert_eq!(error.body["type"], "refresh_outcome_unknown");
-        assert!(!error.body.to_string().contains("old-refresh"));
-    }
-    assert!(load(&store, origin).unwrap().unwrap().state == RefreshState::Pending);
-    assert_eq!(transport.requests.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -288,26 +363,30 @@ async fn invalid_refresh_is_terminal_and_cannot_reuse_still_valid_access() {
 }
 
 #[tokio::test]
-async fn identity_drift_cannot_replace_cached_credentials_after_provider_consumption() {
+async fn identity_drift_after_rotation_never_makes_the_rotation_usable() {
     let api = IntentApiFixture::new(vec![
         IntentReply::json(503, json!({"type":"temporarily_unavailable"})),
+        metadata(120, "other_principal"),
         metadata(120, "other_principal"),
     ]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
         let store = MemoryStore::default();
         save(&store, &saved(&api.origin, -1)).unwrap();
         let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
-        assert_eq!(
-            credential_with(&store, &api.origin, &transport.provider())
-                .await
-                .unwrap_err()
-                .body["type"],
-            "refresh_outcome_unknown"
-        );
-        let retained = load(&store, &api.origin).unwrap().unwrap();
-        assert_eq!(retained.identity.principal_id, "principal_one");
-        assert_eq!(retained.refresh_token, "old-refresh");
-        assert!(retained.state == RefreshState::Pending);
+        for _ in 0..2 {
+            assert_eq!(
+                credential_with(&store, &api.origin, &transport.provider())
+                    .await
+                    .unwrap_err()
+                    .body["type"],
+                "session_identity_mismatch"
+            );
+            let retained = load(&store, &api.origin).unwrap().unwrap();
+            assert_eq!(retained.identity.principal_id, "principal_one");
+            assert_eq!(retained.refresh_token, "rotated-refresh");
+            assert!(retained.next() == "verify");
+        }
+        assert_eq!(transport.requests.lock().unwrap().len(), 1, "no replay");
         api.assert_complete();
     })
     .await;
@@ -378,7 +457,7 @@ fn access_and_absolute_session_bounds_reject_malformed_and_expired_profiles() {
 async fn absolute_expiry_does_not_call_provider_even_when_access_would_be_valid() {
     let origin = "https://api.example";
     let mut record = saved(origin, -1);
-    record.refresh_expires_at = record.expires_at.clone();
+    record.refresh_expires_at = record.verified.0.expires_at.clone();
     let store = MemoryStore::default();
     save(&store, &record).unwrap();
     let transport = MockTransport::with(vec![]);
@@ -394,16 +473,16 @@ async fn absolute_expiry_does_not_call_provider_even_when_access_would_be_valid(
 
 struct RefusingStore {
     inner: MemoryStore,
-    fail_state: Option<RefreshState>,
+    refuses: fn(&Session) -> bool,
     reads: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
     writes: std::cell::RefCell<std::collections::BTreeMap<String, usize>>,
 }
 
 impl RefusingStore {
-    fn new(inner: MemoryStore, fail_state: Option<RefreshState>) -> Self {
+    fn new(inner: MemoryStore, refuses: fn(&Session) -> bool) -> Self {
         Self {
             inner,
-            fail_state,
+            refuses,
             reads: Default::default(),
             writes: Default::default(),
         }
@@ -417,9 +496,7 @@ impl Store for RefusingStore {
     }
     fn put(&self, key: &str, value: &str) -> Result<()> {
         *self.writes.borrow_mut().entry(key.into()).or_default() += 1;
-        if self.fail_state.as_ref().is_some_and(|state| {
-            serde_json::from_str::<Session>(value).is_ok_and(|saved| saved.state == *state)
-        }) {
+        if serde_json::from_str::<Session>(value).is_ok_and(|saved| (self.refuses)(&saved)) {
             return Err(Failure::refused("keychain_unavailable", "fixture"));
         }
         self.inner.put(key, value)
@@ -430,13 +507,13 @@ impl Store for RefusingStore {
 }
 
 #[tokio::test]
-async fn pending_marker_failure_prevents_the_first_provider_effect() {
+async fn keychain_probe_failure_prevents_the_first_provider_effect() {
     let origin = "https://api.example";
     let store = MemoryStore::default();
     let original = saved(origin, 10);
     let selected = key(&original).unwrap();
     save(&store, &original).unwrap();
-    let refusing = RefusingStore::new(store, Some(RefreshState::Pending));
+    let refusing = RefusingStore::new(store, |_| true);
     let transport = MockTransport::with(vec![]);
     assert_eq!(
         credential_with(&refusing, origin, &transport.provider())
@@ -448,7 +525,10 @@ async fn pending_marker_failure_prevents_the_first_provider_effect() {
     assert!(transport.requests.lock().unwrap().is_empty());
     assert_eq!(refusing.reads.borrow()[&selected], 1);
     assert_eq!(refusing.writes.borrow()[&selected], 1);
-    assert!(load(&refusing.inner, origin).unwrap().unwrap().state == RefreshState::Ready);
+    assert_eq!(
+        serde_json::to_value(load(&refusing.inner, origin).unwrap().unwrap()).unwrap(),
+        serde_json::to_value(original).unwrap()
+    );
 }
 
 #[tokio::test]
@@ -462,7 +542,7 @@ async fn selection_reads_one_session_and_next_credential_access_observes_other_w
         let mut original = saved(&api.origin, 180);
         let selected = key(&original).unwrap();
         save(&raw, &original).unwrap();
-        let store = RefusingStore::new(raw, None);
+        let store = RefusingStore::new(raw, |_| false);
         super::super::select_human_with(&store, &api.origin, Some("org_test"))
             .await
             .unwrap();
@@ -483,7 +563,7 @@ async fn selection_reads_one_session_and_next_credential_access_observes_other_w
         assert_eq!(store.reads.borrow()[&api.origin], 2);
         assert_eq!(store.reads.borrow()[&selected], 2);
         assert!(transport.requests.lock().unwrap().is_empty());
-        original.state = RefreshState::LoginRequired;
+        original.renewal = Renewal::LoginRequired;
         save(&store.inner, &original).unwrap();
         let failure = credential(&store, &api.origin, &original.identity)
             .await
@@ -497,35 +577,33 @@ async fn selection_reads_one_session_and_next_credential_access_observes_other_w
 }
 
 #[tokio::test]
-async fn renewed_credential_write_failure_propagates_and_keeps_pending_without_replay() {
-    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+async fn verified_write_failure_propagates_and_keeps_the_rotation_without_replay() {
+    let api = IntentApiFixture::new(vec![
+        metadata(120, "principal_one"),
+        metadata(120, "principal_one"),
+    ]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
         let raw = MemoryStore::default();
         save(&raw, &saved(&api.origin, 10)).unwrap();
-        let store = RefusingStore::new(raw, Some(RefreshState::Ready));
+        let store = RefusingStore::new(raw, |saved| {
+            saved.next() == "exchange" && saved.refresh_token == "rotated-refresh"
+        });
         let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
         assert_eq!(failure.body["type"], "keychain_unavailable");
-        let mut pending = load(&store.inner, &api.origin).unwrap().unwrap();
-        assert!(pending.state == RefreshState::Pending);
-        assert_eq!(store.writes.borrow()[&key(&pending).unwrap()], 2);
-        pending.access_token = jwt(-1, "user_one");
-        pending.expires_at = OffsetDateTime::from_unix_timestamp(
-            claims(&pending.access_token, &pending.config, true, Source::Saved)
-                .unwrap()
-                .exp,
-        )
-        .unwrap()
-        .format(&Rfc3339)
-        .unwrap();
-        save(&store.inner, &pending).unwrap();
-        let failure = credential_with(&store, &api.origin, &transport.provider())
+        let rotation = load(&store.inner, &api.origin).unwrap().unwrap();
+        assert!(rotation.next() == "verify");
+        assert_eq!(rotation.refresh_token, "rotated-refresh");
+        // The unchanged probe, the rotation, and the refused verified record.
+        assert_eq!(store.writes.borrow()[&key(&rotation).unwrap()], 3);
+        let token = credential_with(&store.inner, &api.origin, &transport.provider())
             .await
-            .unwrap_err();
-        assert_eq!(failure.body["type"], "refresh_outcome_unknown");
-        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+            .unwrap();
+        assert_eq!(token, rotation.rotated().unwrap());
+        assert!(load(&store.inner, &api.origin).unwrap().unwrap().next() == "exchange");
+        assert_eq!(transport.requests.lock().unwrap().len(), 1, "no replay");
         api.assert_complete();
     })
     .await;
@@ -629,44 +707,65 @@ async fn logout_deletes_local_custody_before_a_frozen_transport_failure() {
 
 #[tokio::test]
 async fn concurrent_refresh_waiter_observes_one_completed_rotation() {
-    let api = IntentApiFixture::with_response_delay(
-        vec![metadata(120, "principal_one")],
-        Duration::from_millis(75),
-    );
-    crate::operator_routing::test_transport_scope(&[&api.origin], async {
-        let store = MemoryStore::default();
-        save(&store, &saved(&api.origin, -1)).unwrap();
-        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
-        let provider = transport.provider();
-        let root = tempfile::tempdir().unwrap();
-        let directory = root.path().join("locks");
-        let run = || async {
-            let _lock = super::super::coordination::lock_at(
-                &directory,
-                &api.origin,
-                Duration::from_secs(2),
-            )
-            .await
-            .unwrap();
-            credential_with(&store, &api.origin, &provider)
+    // The waiter either finds the holder's verified rotation, or the
+    // unverified one the holder could not verify, which it verifies itself.
+    for holder_verifies in [true, false] {
+        let outage = || IntentReply::json(503, json!({"type":"temporarily_unavailable"}));
+        let mut replies = Vec::new();
+        if !holder_verifies {
+            replies.extend([outage(), outage(), outage()]);
+        }
+        replies.push(metadata(120, "principal_one"));
+        let api = IntentApiFixture::with_response_delay(replies, Duration::from_millis(75));
+        crate::operator_routing::test_transport_scope(&[&api.origin], async {
+            let store = MemoryStore::default();
+            save(&store, &saved(&api.origin, -1)).unwrap();
+            let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+            let provider = transport.provider();
+            let root = tempfile::tempdir().unwrap();
+            let directory = root.path().join("locks");
+            let run = || async {
+                let _lock = super::super::coordination::lock_at(
+                    &directory,
+                    &api.origin,
+                    Duration::from_secs(10),
+                )
                 .await
-                .unwrap()
-        };
-        let (first, second) = tokio::join!(run(), run());
-        assert_eq!(first, second);
-        assert_eq!(transport.requests.lock().unwrap().len(), 1);
-        api.assert_complete();
-    })
-    .await;
+                .unwrap();
+                credential_with(&store, &api.origin, &provider).await
+            };
+            let (first, second) = tokio::join!(run(), run());
+            let rotated = load(&store, &api.origin).unwrap().unwrap();
+            assert!(rotated.next() == "exchange");
+            if holder_verifies {
+                assert_eq!(first.unwrap(), second.unwrap());
+            } else {
+                let (failed, served) = if first.is_err() {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                assert_eq!(
+                    failed.unwrap_err().body["type"],
+                    "identity_verification_unavailable"
+                );
+                assert_eq!(served.unwrap(), rotated.token());
+            }
+            assert_eq!(transport.requests.lock().unwrap().len(), 1);
+            api.assert_complete();
+        })
+        .await;
+    }
 }
 
 fn in_organization(mut session: Session, organization: &str) -> Session {
     use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let parts: Vec<_> = session.access_token.split('.').collect();
+    let token = session.token().to_owned();
+    let parts: Vec<_> = token.split('.').collect();
     let mut claims: Value =
         serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
     claims["org_id"] = json!(organization);
-    session.access_token = format!(
+    session.verified.0.token = format!(
         "{}.{}.{}",
         parts[0],
         URL_SAFE_NO_PAD.encode(claims.to_string()),
@@ -807,12 +906,13 @@ async fn two_profiles_for_the_same_human_keep_independent_refresh_custody() {
                 session.identity.session_id = "session_two".into();
                 session.identity.principal_id = principal.into();
                 session.identity.subject = subject.into();
-                let parts: Vec<_> = session.access_token.split('.').collect();
+                let token = session.token().to_owned();
+                let parts: Vec<_> = token.split('.').collect();
                 let mut claims: Value =
                     serde_json::from_slice(&URL_SAFE_NO_PAD.decode(parts[1]).unwrap()).unwrap();
                 claims["sid"] = json!("session_two");
                 claims["sub"] = json!(subject);
-                session.access_token = format!(
+                session.verified.0.token = format!(
                     "{}.{}.signature",
                     parts[0],
                     URL_SAFE_NO_PAD.encode(claims.to_string())
@@ -825,7 +925,12 @@ async fn two_profiles_for_the_same_human_keep_independent_refresh_custody() {
             .scope(Some(first), async {
                 let mut session = load(&store, origin).unwrap().unwrap();
                 assert_eq!(session.refresh_token, "first-refresh");
-                session.state = RefreshState::Pending;
+                session.renewal = Renewal::Exchange {
+                    deferred: Some(Deferral {
+                        failures: 1,
+                        not_before: rfc3339(now()).unwrap(),
+                    }),
+                };
                 save(&store, &session).unwrap();
             })
             .await;
@@ -833,9 +938,678 @@ async fn two_profiles_for_the_same_human_keep_independent_refresh_custody() {
             .scope(Some(second), async {
                 let session = load(&store, origin).unwrap().unwrap();
                 assert_eq!(session.refresh_token, "second-refresh");
-                assert!(session.state == RefreshState::Ready);
+                assert!(session.next() == "exchange");
                 assert_eq!(session.identity.principal_id, principal);
             })
             .await;
     }
+}
+
+fn assert_redacted(failure: &Failure, secrets: &[&str]) {
+    let rendered = failure.body.to_string();
+    for secret in secrets {
+        assert!(
+            !rendered.contains(secret),
+            "failure body leaks a credential"
+        );
+    }
+}
+
+#[tokio::test]
+async fn transient_exchange_exhaustion_is_retried_by_the_next_invocation() {
+    // A lost response is the ambiguous case: the provider may have rotated.
+    for status in [429, 503, LOST_RESPONSE] {
+        let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+        crate::operator_routing::test_transport_scope(&[&api.origin], async {
+            let store = MemoryStore::default();
+            let original = saved(&api.origin, -1);
+            save(&store, &original).unwrap();
+            let mut responses = vec![
+                (
+                    status,
+                    json!({"error":"unavailable","message":"old-refresh"})
+                );
+                3
+            ];
+            responses.push((200, tokens(120, "user_one")));
+            let transport = MockTransport::with(responses);
+            let failure = credential_with(&store, &api.origin, &transport.provider())
+                .await
+                .unwrap_err();
+            assert_eq!(failure.body["type"], "refresh_outcome_unknown");
+            assert_eq!(failure.body["renewal"]["stage"], "exchange");
+            assert_eq!(
+                failure.body["renewal"]["status"],
+                if status == LOST_RESPONSE {
+                    Value::Null
+                } else {
+                    json!(status)
+                }
+            );
+            assert_eq!(failure.body["renewal"]["attempts"], 3);
+            assert_redacted(&failure, &["old-refresh", original.token()]);
+            assert!(failure.body["renewal"]["retry_at"].is_string());
+            // The session keeps its tokens and defers only the exchange.
+            let kept = load(&store, &api.origin).unwrap().unwrap();
+            assert_eq!(kept.token(), original.token());
+            assert_eq!(kept.refresh_token, original.refresh_token);
+            assert_eq!(kept.next(), "exchange");
+            assert_eq!(kept.deferral().unwrap().failures, 1);
+            // A later invocation waits out the short deferral and retries the
+            // same refresh token instead of being locked out.
+            let token = credential_with(&store, &api.origin, &transport.provider())
+                .await
+                .unwrap();
+            assert_ne!(token, original.token());
+            let next = load(&store, &api.origin).unwrap().unwrap();
+            assert_eq!(next.refresh_token, "rotated-refresh");
+            assert_eq!(next.next(), "exchange");
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert!(
+                requests
+                    .iter()
+                    .all(|request| request.body == requests[0].body)
+            );
+            api.assert_complete();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn verification_outage_after_rotation_keeps_the_rotation_and_never_its_authority() {
+    let outage = || IntentReply::json(503, json!({"type":"temporarily_unavailable"}));
+    let api = IntentApiFixture::new(vec![
+        outage(),
+        outage(),
+        outage(),
+        metadata(120, "principal_one"),
+    ]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, -1);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+        let failure = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "identity_verification_unavailable");
+        assert_eq!(failure.body["renewal"]["stage"], "verify");
+        assert_eq!(failure.body["renewal"]["status"], 503);
+        let saved = load(&store, &api.origin).unwrap().unwrap();
+        let rotation = saved.rotated().unwrap().to_owned();
+        assert_redacted(&failure, &["old-refresh", "rotated-refresh", &rotation]);
+        // The provider's rotation is the newest custody and is kept, but its
+        // access token is not authority until the API verifies it; the token
+        // verified before it stays beside it.
+        assert_eq!(saved.refresh_token, "rotated-refresh");
+        assert_ne!(rotation, original.token());
+        assert_eq!(saved.token(), original.token());
+        assert_eq!(saved.next(), "verify");
+        assert!(saved.identity == original.identity);
+        assert_eq!(saved.deferral().unwrap().failures, 1);
+        // The next command waits out the short deferral, then verifies.
+        let token = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        assert_eq!(token, rotation);
+        let verified = load(&store, &api.origin).unwrap().unwrap();
+        assert_eq!(verified.next(), "exchange");
+        assert!(verified.deferral().is_none());
+        assert_eq!(transport.requests.lock().unwrap().len(), 1, "no replay");
+        let verification = api.requests();
+        assert_eq!(verification.len(), 4);
+        assert!(
+            verification.iter().all(|request| {
+                request.headers["authorization"] == format!("Bearer {rotation}")
+            })
+        );
+        api.assert_complete();
+    })
+    .await;
+}
+
+/// Writes `session` as the V2 record an earlier release would have left.
+fn save_v2(store: &dyn Store, session: &Session, state: &str) {
+    save(store, session).unwrap();
+    let record = json!({
+        "version": 2,
+        "origin": session.origin,
+        "config": session.config,
+        "identity": session.identity,
+        "access_token": session.token(),
+        "expires_at": session.verified.0.expires_at,
+        "refresh_token": session.refresh_token,
+        "refresh_expires_at": session.refresh_expires_at,
+        "state": state,
+    });
+    store
+        .put(&key(session).unwrap(), &record.to_string())
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_unverified_saved_access_token_is_verified_before_it_is_used() {
+    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let mut record = saved(&api.origin, -1);
+        let rotation = saved(&api.origin, 120).verified.0;
+        record.renewal = Renewal::Verify {
+            rotation: Unverified(rotation.clone()),
+            deferred: None,
+        };
+        save(&store, &record).unwrap();
+        let transport = MockTransport::with(vec![]);
+        let token = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        assert_eq!(token, rotation.token);
+        assert_eq!(
+            load(&store, &api.origin).unwrap().unwrap().next(),
+            "exchange"
+        );
+        assert!(transport.requests.lock().unwrap().is_empty());
+        assert_eq!(api.requests().len(), 1);
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_pending_record_from_an_earlier_release_recovers_by_retrying_its_refresh_token() {
+    for (reply, outcome) in [
+        ((200, tokens(120, "user_one")), "exchange"),
+        ((400, json!({"error":"invalid_grant"})), "login_required"),
+    ] {
+        let api = IntentApiFixture::new(if outcome == "exchange" {
+            vec![metadata(120, "principal_one")]
+        } else {
+            vec![]
+        });
+        crate::operator_routing::test_transport_scope(&[&api.origin], async {
+            let store = MemoryStore::default();
+            // 0.18.1 left this after an exchange whose outcome it did not learn.
+            let legacy = saved(&api.origin, -1);
+            save_v2(&store, &legacy, "pending");
+            let transport = MockTransport::with(vec![reply.clone()]);
+            let result = credential_with(&store, &api.origin, &transport.provider()).await;
+            let raw = store.get(&key(&legacy).unwrap()).unwrap().unwrap();
+            assert!(raw.starts_with(r#"{"version":3,"#), "rewritten as V3");
+            let after = load(&store, &api.origin).unwrap().unwrap();
+            assert_eq!(after.next(), outcome);
+            match outcome {
+                "exchange" => {
+                    assert_eq!(result.unwrap(), after.token());
+                    assert_eq!(after.refresh_token, "rotated-refresh");
+                }
+                _ => {
+                    assert_eq!(result.unwrap_err().body["type"], "login_required");
+                    assert_eq!(after.refresh_token, "old-refresh");
+                }
+            }
+            let requests = transport.requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                String::from_utf8_lossy(requests[0].body.as_deref().unwrap_or_default())
+                    .contains("old-refresh")
+            );
+            api.assert_complete();
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn a_rotation_the_keychain_refuses_leaves_the_previous_record_to_retry() {
+    struct RefusingRotation(MemoryStore, std::cell::Cell<bool>);
+    impl Store for RefusingRotation {
+        fn get(&self, key: &str) -> Result<Option<String>> {
+            self.0.get(key)
+        }
+        fn put(&self, key: &str, value: &str) -> Result<()> {
+            if value.contains("rotated-refresh") && !self.1.replace(true) {
+                return Err(Failure::refused("keychain_unavailable", "fixture"));
+            }
+            self.0.put(key, value)
+        }
+        fn remove(&self, key: &str) -> Result<()> {
+            self.0.remove(key)
+        }
+    }
+    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = RefusingRotation(MemoryStore::default(), Default::default());
+        let original = saved(&api.origin, -1);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![
+            (200, tokens(120, "user_one")),
+            (200, tokens(120, "user_one")),
+        ]);
+        let failure = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "keychain_unavailable");
+        let kept = load(&store, &api.origin).unwrap().unwrap();
+        assert_eq!(kept.refresh_token, "old-refresh");
+        assert_eq!(kept.token(), original.token());
+        assert_eq!(kept.next(), "exchange");
+        // The provider accepts a replay of the token it rotated; the next
+        // invocation saves what that replay returns.
+        credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        assert_eq!(
+            load(&store, &api.origin).unwrap().unwrap().refresh_token,
+            "rotated-refresh"
+        );
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn renewal_during_selection_verifies_the_session_once() {
+    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, -1);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+        let selection = super::super::select_human_with_provider(
+            &store,
+            &api.origin,
+            Some("org_test"),
+            &transport.provider(),
+        )
+        .await
+        .unwrap();
+        let super::super::Source::Human(identity) = &selection.source else {
+            unreachable!()
+        };
+        // The request that follows selection reads the bearer without a
+        // second provider call or session read.
+        let bearer = credential_selected(&store, &api.origin, identity, &transport.provider())
+            .await
+            .unwrap();
+        assert_ne!(bearer, original.token());
+        assert_eq!(transport.requests.lock().unwrap().len(), 1);
+        assert_eq!(api.requests().len(), 1, "one session read for one renewal");
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn one_slow_verification_inside_the_api_authority_budget_is_not_abandoned() {
+    // The managed API may take its whole authority budget to answer; an
+    // attempt abandoned sooner only repeats the API's provider calls.
+    let api = IntentApiFixture::with_response_delay(
+        vec![metadata(120, "principal_one")],
+        Duration::from_secs(5),
+    );
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        save(&store, &saved(&api.origin, -1)).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+        credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        assert_eq!(api.requests().len(), 1);
+        api.assert_complete();
+    })
+    .await;
+}
+
+/// What a release that reads only the V2 record (0.18.1 and `main` before
+/// this change) would send as a bearer from these bytes: its version gate,
+/// its strict V2 decoding, and its rule that a `pending` or `ready` token with
+/// more than 30 seconds left is usable.
+fn v2_reader_bearer(raw: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    #[allow(dead_code)]
+    struct V2 {
+        version: u8,
+        origin: String,
+        config: Value,
+        identity: Value,
+        access_token: String,
+        expires_at: String,
+        refresh_token: String,
+        refresh_expires_at: String,
+        state: String,
+    }
+    let record: V2 = serde_json::from_str(raw).ok()?;
+    (record.version == 2
+        && record.state != "login_required"
+        && timestamp(&record.expires_at).ok()?
+            > OffsetDateTime::now_utc() + time::Duration::seconds(30))
+    .then_some(record.access_token)
+}
+
+#[tokio::test]
+async fn a_v2_reader_never_finds_an_unverified_rotation_it_could_send() {
+    let outage = || IntentReply::json(503, json!({"type":"temporarily_unavailable"}));
+    let api = IntentApiFixture::new(vec![outage(), outage(), outage()]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, -1);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+        credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        let raw = store.get(&key(&original).unwrap()).unwrap().unwrap();
+        assert!(raw.contains("rotated-refresh"), "the rotation is kept");
+        assert_eq!(
+            v2_reader_bearer(&raw),
+            None,
+            "an older reader could send the unverified rotation"
+        );
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn selection_verifies_the_standing_token_while_the_provider_is_unavailable() {
+    let api = IntentApiFixture::new(vec![metadata(15, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, 20);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![(503, json!({"error":"unavailable"})); 3]);
+        let selection = super::super::select_human_with_provider(
+            &store,
+            &api.origin,
+            Some("org_test"),
+            &transport.provider(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(selection.principal_id, "principal_one");
+        assert_eq!(transport.requests.lock().unwrap().len(), 3);
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_deferred_exchange_is_not_repeated_while_the_standing_token_serves() {
+    let store = MemoryStore::default();
+    let origin = "https://api.example";
+    let original = saved(origin, 25);
+    save(&store, &original).unwrap();
+    let mut transport = MockTransport::with(vec![(429, json!({"error":"rate_limited"})); 2]);
+    std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("60");
+    for _ in 0..2 {
+        assert_eq!(
+            credential_with(&store, origin, &transport.provider())
+                .await
+                .unwrap(),
+            original.token()
+        );
+    }
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+}
+
+/// A clock the test moves; installed on the test's thread, which is the one
+/// every renewal decision runs on.
+struct TestClock(std::sync::Mutex<OffsetDateTime>);
+
+impl omnigraph_seams::Behavior for TestClock {}
+
+impl Clock for TestClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl TestClock {
+    fn install() -> (
+        std::sync::Arc<Self>,
+        omnigraph_seams::Installed<dyn Clock, omnigraph_seams::ThreadLocal<dyn Clock>>,
+    ) {
+        let clock = std::sync::Arc::new(Self(std::sync::Mutex::new(OffsetDateTime::now_utc())));
+        let guard = CLOCK.install(clock.clone());
+        (clock, guard)
+    }
+
+    fn advance(&self, seconds: i64) {
+        *self.0.lock().unwrap() += time::Duration::seconds(seconds);
+    }
+}
+
+#[test]
+fn deferral_backs_off_per_failure_honours_retry_after_and_stays_bounded() {
+    let (clock, _guard) = TestClock::install();
+    let start = clock.now();
+    let after =
+        |deferral: &Deferral| (timestamp(&deferral.not_before).unwrap() - start).whole_seconds();
+    let mut previous = None;
+    let mut waits = Vec::new();
+    for _ in 0..8 {
+        let next = deferral(previous.as_ref(), Duration::ZERO).unwrap();
+        waits.push(after(&next));
+        previous = Some(next);
+    }
+    assert_eq!(waits, [2, 4, 8, 16, 32, 64, 120, 120]);
+    assert_eq!(previous.unwrap().failures, 8);
+    // Retry-After wins over a shorter backoff, and is itself bounded.
+    assert_eq!(after(&deferral(None, Duration::from_secs(60)).unwrap()), 60);
+    assert_eq!(
+        after(&deferral(None, Duration::from_secs(86_400)).unwrap()),
+        120
+    );
+    use reqwest::header::HeaderValue;
+    assert_eq!(requested_wait(&[]), Duration::ZERO);
+    assert_eq!(
+        requested_wait(&[HeaderValue::from_static("7")]),
+        Duration::from_secs(7)
+    );
+    assert_eq!(
+        requested_wait(&[HeaderValue::from_static("soon")]),
+        MAX_DEFERRAL,
+        "an ambiguous Retry-After asks for the most"
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_the_token() {
+    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let (clock, _guard) = TestClock::install();
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, 25);
+        save(&store, &original).unwrap();
+        let mut transport = MockTransport::with(vec![
+            (429, json!({"error":"rate_limited","message":"old-refresh"})),
+            (200, tokens(120, "user_one")),
+        ]);
+        std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("60");
+        let exchanges = || transport.requests.lock().unwrap().len();
+        // The provider asks for a minute; the valid token keeps serving.
+        let token = credential_with(&store, &api.origin, &transport.provider()).await;
+        assert_eq!(token.unwrap(), original.token());
+        let deferral = load(&store, &api.origin)
+            .unwrap()
+            .unwrap()
+            .deferral()
+            .cloned()
+            .unwrap();
+        assert_eq!(deferral.failures, 1);
+        assert_eq!(
+            (timestamp(&deferral.not_before).unwrap() - clock.now()).whole_seconds(),
+            60
+        );
+        // A later command, a new process reading the same record, waits too.
+        clock.advance(1);
+        let token = credential_with(&store, &api.origin, &transport.provider()).await;
+        assert_eq!(token.unwrap(), original.token());
+        assert_eq!(exchanges(), 1);
+        // Once the token expires the command says when renewal resumes,
+        // still without asking the provider early.
+        clock.advance(29);
+        let failure = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "refresh_outcome_unknown");
+        assert_eq!(
+            failure.body["renewal"]["retry_at"],
+            json!(deferral.not_before)
+        );
+        assert_redacted(&failure, &["old-refresh", original.token()]);
+        assert_eq!(exchanges(), 1);
+        // After the deferral the same refresh token renews the session.
+        clock.advance(31);
+        let token = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        let renewed = load(&store, &api.origin).unwrap().unwrap();
+        assert_eq!(token, renewed.token());
+        assert_ne!(token, original.token());
+        assert!(renewed.deferral().is_none());
+        assert_eq!(renewed.refresh_expires_at, original.refresh_expires_at);
+        let requests = transport.requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body, requests[1].body);
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_concurrent_waiter_honours_the_deferral_its_holder_saved() {
+    let store = MemoryStore::default();
+    let origin = "https://api.example";
+    let original = saved(origin, 25);
+    save(&store, &original).unwrap();
+    let mut transport = MockTransport::with(vec![(429, json!({"error":"rate_limited"}))]);
+    std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("60");
+    let provider = transport.provider();
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("locks");
+    let run = || async {
+        let _lock =
+            super::super::coordination::lock_at(&directory, origin, Duration::from_secs(10))
+                .await
+                .unwrap();
+        credential_with(&store, origin, &provider).await.unwrap()
+    };
+    let (first, second) = tokio::join!(run(), run());
+    assert_eq!(first, original.token());
+    assert_eq!(second, original.token());
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn logout_forgets_a_deferred_renewal() {
+    let api = IntentApiFixture::new(vec![IntentReply::json(
+        200,
+        json!({"data":{"logged_out":true},"meta":{}}),
+    )]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let mut session = saved(&api.origin, 25);
+        session.renewal = Renewal::Exchange {
+            deferred: Some(deferral(None, Duration::from_secs(60)).unwrap()),
+        };
+        save(&store, &session).unwrap();
+        logout(&store, &api.origin, None).await.unwrap();
+        assert!(load(&store, &api.origin).unwrap().is_none());
+        assert!(store.get(&key(&session).unwrap()).unwrap().is_none());
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn while_the_api_is_deferred_a_request_uses_the_valid_token_and_a_selection_refuses() {
+    let api = IntentApiFixture::new(vec![]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let mut session = saved(&api.origin, 20);
+        session.refresh_token = "rotated-refresh".into();
+        session.renewal = Renewal::Verify {
+            rotation: Unverified(saved(&api.origin, 120).verified.0),
+            deferred: Some(deferral(None, Duration::from_secs(60)).unwrap()),
+        };
+        save(&store, &session).unwrap();
+        let transport = MockTransport::with(vec![]);
+        assert_eq!(
+            credential_with(&store, &api.origin, &transport.provider())
+                .await
+                .unwrap(),
+            session.token()
+        );
+        // A selection needs the API now; the API asked to wait.
+        let failure = super::super::select_human_with_provider(
+            &store,
+            &api.origin,
+            Some("org_test"),
+            &transport.provider(),
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(failure.body["type"], "identity_verification_unavailable");
+        assert_eq!(failure.body["renewal"]["stage"], "verify");
+        assert!(failure.body["renewal"]["retry_at"].is_string());
+        assert!(transport.requests.lock().unwrap().is_empty());
+        assert!(api.requests().is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn identity_drift_is_never_covered_by_the_still_valid_token() {
+    let api = IntentApiFixture::new(vec![metadata(15, "other_principal")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let original = saved(&api.origin, 20);
+        save(&store, &original).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(15, "user_one"))]);
+        let failure = credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "session_identity_mismatch");
+        let kept = load(&store, &api.origin).unwrap().unwrap();
+        assert_eq!(kept.token(), original.token());
+        assert_eq!(kept.next(), "verify");
+        api.assert_complete();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_expired_rotation_is_renewed_with_its_own_refresh_token() {
+    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let store = MemoryStore::default();
+        let mut session = saved(&api.origin, -10);
+        session.refresh_token = "rotated-refresh".into();
+        session.renewal = Renewal::Verify {
+            rotation: Unverified(saved(&api.origin, -1).verified.0),
+            deferred: None,
+        };
+        save(&store, &session).unwrap();
+        let transport = MockTransport::with(vec![(200, tokens(120, "user_one"))]);
+        credential_with(&store, &api.origin, &transport.provider())
+            .await
+            .unwrap();
+        let requests = transport.requests.lock().unwrap();
+        let body = String::from_utf8_lossy(requests[0].body.as_deref().unwrap_or_default());
+        assert!(body.contains("rotated-refresh"));
+        assert!(
+            !body.contains("old-refresh"),
+            "a retired refresh token is never sent"
+        );
+        api.assert_complete();
+    })
+    .await;
 }

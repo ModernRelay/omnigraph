@@ -16,7 +16,7 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `cli.lifecycle` | `omnigraph-cli` | Operator `lifecycle/<sha256>/pending-lifecycle.json and accepted-lifecycle.json requests` | JSON `version` | Rewritten | 1 |
 | `cli.m2m` | `omnigraph-cli` | Operator `organization/<sha256>/m2m-applications.json entries` | JSON `version` | Rewritten | 1 |
 | `cli.organization` | `omnigraph-cli` | Operator `organization/<sha256>/requests.json entries` | JSON `version` | Rewritten | 1 |
-| `cli.session` | `omnigraph-cli` | Operator `keychain credential:<sha256>` | JSON `version` | Rewritten | 2 |
+| `cli.session` | `omnigraph-cli` | Operator `keychain credential:<sha256>` | JSON `version` | Rewritten | 2, 3 |
 | `cli.session_index` | `omnigraph-cli` | Operator `keychain origin` | JSON `version` | Rewritten | 2 |
 | `cli.skill` | `omnigraph-cli` | Artifact `.omnigraph-skill.json` | JSON `format` | Rewritten | 1 |
 | `cluster.bootstrap_receipt` | `omnigraph-cluster` | Artifact `BootstrapServingReceipt` | JSON `version` | Immutable | 1 |
@@ -70,9 +70,9 @@ A dash means the operation does no such I/O.
 | `cli.m2m` | resume | 1 | — |
 | `cli.organization` | record | — | 1 |
 | `cli.organization` | resume | 1 | — |
-| `cli.session` | renew | — | 2 |
-| `cli.session` | restore | 2 | — |
-| `cli.session` | save | — | 2 |
+| `cli.session` | renew | — | 3 |
+| `cli.session` | restore | 2, 3 | — |
+| `cli.session` | save | — | 3 |
 | `cli.session_index` | lookup | 2 | — |
 | `cli.session_index` | remove | — | 2 |
 | `cli.session_index` | save | — | 2 |

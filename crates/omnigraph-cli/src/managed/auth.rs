@@ -635,21 +635,26 @@ async fn select_human_with(
 ) -> Result<Selection> {
     let saved = renewal::load_selected(store, origin, organization)?.ok_or_else(login_required)?;
     let provider = provider::Provider::new(&saved.config)?;
-    let saved = renewal::credential_loaded(store, saved, &provider).await?;
-    let (verified, _, _) = renewal::verify(
-        origin,
-        &saved.config,
-        saved.access_token(),
-        None,
-        renewal::Source::Saved,
-    )
-    .await?;
-    if verified != saved.identity {
-        return Err(Failure::refused(
-            "session_identity_mismatch",
-            "the verified sign-in identity changed",
-        ));
-    }
+    select_human_loaded(store, saved, &provider).await
+}
+
+#[cfg(test)]
+async fn select_human_with_provider(
+    store: &dyn Store,
+    origin: &str,
+    organization: Option<&str>,
+    provider: &provider::Provider,
+) -> Result<Selection> {
+    let saved = renewal::load_selected(store, origin, organization)?.ok_or_else(login_required)?;
+    select_human_loaded(store, saved, provider).await
+}
+
+async fn select_human_loaded(
+    store: &dyn Store,
+    saved: renewal::Session,
+    provider: &provider::Provider,
+) -> Result<Selection> {
+    let (saved, _) = renewal::verified(store, saved, provider).await?;
     Ok(Selection {
         account_id: saved.identity.account_id.clone(),
         principal_id: saved.identity.principal_id.clone(),
@@ -913,52 +918,20 @@ async fn login_validated(
             .into_iter()
             .find(|saved| Some(saved.identity.account_id.as_str()) == organization)
         && saved.config == config
-        && saved.state == renewal::RefreshState::Ready
-        && renewal::timestamp(&saved.refresh_expires_at)? > OffsetDateTime::now_utc()
     {
-        match renewal::credential_loaded(store, saved.clone(), provider).await {
-            Ok(current) => {
-                let verified = renewal::verify(
-                    origin,
-                    &config,
-                    current.access_token(),
-                    None,
-                    renewal::Source::Saved,
-                )
-                .await;
-                match verified {
-                    Ok((identity, expiry, mut body)) => {
-                        if identity != saved.identity {
-                            return Err(Failure::refused(
-                                "session_identity_mismatch",
-                                "the stored sign-in identity changed",
-                            ));
-                        }
-                        body["data"]["expires_at"] = json!(if renewal::timestamp(&expiry)?
-                            > renewal::timestamp(&saved.refresh_expires_at)?
-                        {
-                            &saved.refresh_expires_at
-                        } else {
-                            &expiry
-                        });
-                        body["data"]["refresh_expires_at"] = json!(saved.refresh_expires_at);
-                        return Ok(LoginReceipt {
-                            body,
-                            created_session: false,
-                        });
-                    }
-                    Err(error)
-                        if matches!(
-                            error.body["type"].as_str(),
-                            Some("login_required" | "unauthenticated")
-                        ) => {}
-                    Err(error) => return Err(error),
-                }
+        // A saved session needs no new provider sign-in while it renews or
+        // verifies; one the provider refused, or that could not renew, does.
+        match renewal::verified(store, saved, provider).await {
+            Ok((_, body)) => {
+                return Ok(LoginReceipt {
+                    body,
+                    created_session: false,
+                });
             }
             Err(error)
                 if matches!(
                     error.body["type"].as_str(),
-                    Some("login_required" | "refresh_outcome_unknown")
+                    Some("login_required" | "unauthenticated" | "refresh_outcome_unknown")
                 ) => {}
             Err(error) => return Err(error),
         }
@@ -1244,7 +1217,7 @@ async fn finish_device(
         let tokens =
             renewal::select_device_organization(&config, provider, tokens, initial, organization)
                 .await?;
-        renewal::accept(origin, config, tokens, None).await
+        renewal::accept(origin, config, tokens).await
     })
     .await
     .map_err(|_| renewal::unknown())??;

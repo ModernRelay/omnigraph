@@ -110,6 +110,7 @@ transfer its commit history, other branches or schema identity. Consult the
 | Cluster ledger, including inspection | 5 | Refuse before using the applied state |
 | Prepared graph creation claim | 3 with an attempt id and matching token | Leave the claim and root untouched |
 | Operator credential bindings | 2 | Refuse the old file without importing it |
+| CLI human session (OS keychain) | 3, and 2 read and saved as 3 at its next write | Refuse before reading a token; an earlier release refuses 3 |
 
 There is no offline upgrade command. Resolve pending work with its owning
 release before exporting. The [registry](../../crates/omnigraph-formats/README.md)

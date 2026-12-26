@@ -21,6 +21,7 @@ omnigraph-config = { path = "../omnigraph-config", version = "0.18.2" }
 omnigraph-api-types = { path = "../omnigraph-api-types", version = "0.18.2" }
 omnigraph-cluster = { path = "../omnigraph-cluster", version = "0.18.2" }
 omnigraph-policy = { path = "../omnigraph-policy", version = "0.18.2" }
+omnigraph-seams = { path = "../omnigraph-seams", version = "0.18.2" }
 omnigraph-server = { path = "../omnigraph-server", version = "0.18.2" }
 omnigraph-skill = { path = "../../skills", version = "0.18.2" }
 clap = { workspace = true }
@@ -57,6 +58,7 @@ keyring = { version = "3.6.3", features = ["sync-secret-service", "crypto-rust",
 
 [dev-dependencies]
 omnigraph-cluster = { path = "../omnigraph-cluster", version = "0.18.2", features = ["test-util"] }
+omnigraph-seams = { path = "../omnigraph-seams", version = "0.18.2", features = ["install"] }
 arrow-array = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-schema = { workspace = true }
