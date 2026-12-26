@@ -4228,43 +4228,23 @@ impl TableStore {
         if source_ids.is_empty() {
             return Ok(None);
         }
-        let mut target_ids = Self::exact_id_scan(ds, source_ids, system_columns).await?;
-        while let Some(batch) = target_ids.try_next().await.map_err(OmniError::storage)? {
-            let ids =
-                string_id_column(&batch, system_columns, "stage_keyed_write strict preflight")?;
-            for row in 0..ids.len() {
-                if ids.is_valid(row) {
-                    return Ok(Some(ids.value(row).to_string()));
+        let reads =
+            crate::validate::KeyProbeReads::plan_column(ds, system_columns.id, source_ids).await?;
+        let mut found = None;
+        reads
+            .scan_batches(ds, &[system_columns.id], true, |batch| {
+                let ids =
+                    string_id_column(batch, system_columns, "stage_keyed_write strict preflight")?;
+                for row in 0..ids.len() {
+                    if ids.is_valid(row) {
+                        found = Some(ids.value(row).to_string());
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
                 }
-            }
-        }
-        Ok(None)
-    }
-
-    /// The ids of the pinned table that are members of `source_ids`. Lance serves this
-    /// structured predicate from a covering BTREE, and by a filtered scan of the
-    /// fragments the BTREE leaves uncovered.
-    async fn exact_id_scan(
-        ds: &Dataset,
-        source_ids: &[String],
-        system_columns: SystemColumns,
-    ) -> Result<DatasetRecordBatchStream> {
-        use datafusion::prelude::{col, lit};
-
-        let filter = col(system_columns.id)
-            .in_list(source_ids.iter().map(|id| lit(id.clone())).collect(), false);
-        Self::scan_stream_with(
-            ds,
-            Some(&[system_columns.id]),
-            None,
-            None,
-            false,
-            |scanner| {
-                scanner.filter_expr(filter);
-                Ok(())
-            },
-        )
-        .await
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .await?;
+        Ok(found)
     }
 
     async fn existing_id_count(
@@ -4275,16 +4255,21 @@ impl TableStore {
         if source_ids.is_empty() {
             return Ok(0);
         }
-        let mut target_ids = Self::exact_id_scan(ds, source_ids, system_columns).await?;
+        let reads =
+            crate::validate::KeyProbeReads::plan_column(ds, system_columns.id, source_ids).await?;
         let mut present = HashSet::new();
-        while let Some(batch) = target_ids.try_next().await.map_err(OmniError::storage)? {
-            let ids = string_id_column(&batch, system_columns, "stage_keyed_write upsert probe")?;
-            for row in 0..ids.len() {
-                if ids.is_valid(row) {
-                    present.insert(ids.value(row).to_string());
+        reads
+            .scan_batches(ds, &[system_columns.id], false, |batch| {
+                let ids =
+                    string_id_column(batch, system_columns, "stage_keyed_write upsert probe")?;
+                for row in 0..ids.len() {
+                    if ids.is_valid(row) {
+                        present.insert(ids.value(row).to_string());
+                    }
                 }
-            }
-        }
+                Ok(std::ops::ControlFlow::Continue(()))
+            })
+            .await?;
         Ok(present.len())
     }
 
