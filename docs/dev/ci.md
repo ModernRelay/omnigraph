@@ -613,7 +613,12 @@ UTC + manual dispatch) runs them and the `ci: skip` ones with everystate and
 TLC and compares the two (`check.sh --full --checker both`), then runs them
 and the `ci: manual` ones with TLC alone
 (`check.sh --full --manual --checker tlc`). TLC leaves out a configuration
-marked `tlc: skip`, which states why. It is not a required context.
+marked `tlc: skip`, which states why. It is not a required context. The same
+triggers (and the files that make a recording,
+`verification/tla/WriterFence/trace/SOURCE`) run trace validation: the job
+`tla-trace` records 16 seeded runs of the real cluster lease and writer epoch
+under `omnigraph-dst` and checks each against the model; the nightly run adds
+`trace.py selftest`, `trace.py mutants` and a larger fleet.
 
 ## Local pre-push checks
 
@@ -667,6 +672,7 @@ python3 scripts/check-release-vocabulary-gates.py
 python3 scripts/check-container-binary-contract.py
 python3 scripts/check-azure-admission-boundary.py
 verification/tla/check.sh --list   # after a tla.yml, MIRRORS, model or contract edit: mirrored paths and contract citations (needs no checker)
+verification/tla/trace.sh lint WriterFence   # after a tla.yml or trace/SOURCE edit: every recording source file is a workflow path (needs no checker)
 python3 scripts/check-dependency-sources.py   # no path copy, [patch] table, or source replacement
 cargo deny --locked check   # from the repository root, after Cargo.lock is current; allowlist in deny.toml
 typos                       # from the repository root; a subdirectory run scans only that subtree; exemptions in .typos.toml

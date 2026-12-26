@@ -44,6 +44,10 @@ ctor = { workspace = true }
 serial_test = "3"
 # The cluster lock's lease protocol, simulated in `scenarios.rs`.
 omnigraph-cluster = { path = "../omnigraph-cluster", version = "0.18.2", features = ["test-util"] }
+# The writer-fence trace source (`tests/integration/writer_fence_trace.rs`) reads the writer
+# epoch and admission rows of each `__manifest` version it saw land, through the engine's
+# store registry (`omnigraph::dst_lance_store_registry`).
+lance = { workspace = true }
 
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(tokio_unstable)"] }

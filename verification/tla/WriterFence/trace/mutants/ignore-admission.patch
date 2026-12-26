@@ -1,0 +1,16 @@
+# a claim ignores the admission the manifest records (assert_writer_epoch's superseded-admission refusal is skipped)
+# variant: noStamp
+# The model's `noStamp`: "a claim that ignores the admission stamp lets a deposed owner lower the row's admission".
+# Test-only: applied to a clean tree by `trace.py mutants`, never merged.
+diff --git a/crates/omnigraph-catalog/src/publisher.rs b/crates/omnigraph-catalog/src/publisher.rs
+index 25f893f0..ca19c80e 100644
+--- a/crates/omnigraph-catalog/src/publisher.rs
++++ b/crates/omnigraph-catalog/src/publisher.rs
+@@ -844,6 +844,7 @@ impl GraphNamespacePublisher {
+         // publisher cannot claim a chain that a cluster admission owns.
+         if let Some(current_admission) = recorded_admission
+             && assertion != EpochAssertion::None
++            && false
+             && self.admission < Some(current_admission)
+         {
+             if let (Some(key), Some(held)) = (self.holder_key.get(), held) {

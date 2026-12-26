@@ -26,6 +26,9 @@ use omnigraph_dst::rand::SplitMix64;
 use omnigraph_dst::{catalog, trace};
 use serial_test::serial;
 
+#[path = "support/cluster.rs"]
+mod cluster_support;
+
 use omnigraph::Session;
 use omnigraph::db::{InitOptions, Omnigraph};
 use omnigraph::loader::LoadMode;
@@ -9264,13 +9267,8 @@ async fn dst_publication_requests_get_a_definite_outcome_issue_1067() {
 #[tokio::test]
 #[serial]
 async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
-    use omnigraph_cluster::{
-        ClusterAdmissionPurpose, DeploymentCaller, DeploymentLookup, acquire_cluster_admission,
-        apply_deployment, deployment_status, force_unlock_storage_root,
-    };
-    use omnigraph_dst::lance_faults::{
-        PublicationFault, PublicationFaultMode, PublicationTarget, set_publication_fault,
-    };
+    use omnigraph_cluster::{ClusterAdmissionPurpose, acquire_cluster_admission};
+    use omnigraph_dst::lance_faults::hold_manifest_create;
     use omnigraph_storage::simulated_bucket::{Provider, SimulatedBucket};
 
     async fn open_admitted(uri: &str, owner: &omnigraph_cluster::ClusterAdmission) -> Session {
@@ -9300,25 +9298,7 @@ async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
         let bucket = SimulatedBucket::new(Provider::S3);
         let _registered = bucket.answer_to(&[&bucket_name]).unwrap();
         let root = format!("s3://{bucket_name}/cluster");
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("test.pg"), TEST_SCHEMA).unwrap();
-        std::fs::write(
-            dir.path().join("cluster.yaml"),
-            format!("version: 1\nstorage: {root}\ngraphs:\n  test:\n    schema: test.pg\n"),
-        )
-        .unwrap();
-        let caller = DeploymentCaller::storage_owner(None);
-        let applied = apply_deployment(dir.path(), None, &caller, |_, _, _| {})
-            .await
-            .unwrap();
-        assert!(matches!(applied, DeploymentLookup::Complete { result } if result.converged));
-        if let Some(id) = deployment_status(&root, None, &caller)
-            .await
-            .unwrap()
-            .lock_id
-        {
-            force_unlock_storage_root(&root, &id).await.unwrap();
-        }
+        cluster_support::applied_unlocked_cluster(&root).await;
 
         let admit = || acquire_cluster_admission(&root, ClusterAdmissionPurpose::Serve);
         let owner_a = admit().await.unwrap().unwrap();
@@ -9345,22 +9325,14 @@ async fn dst_main_claim_orders_a_dead_owners_manifest_put_issue_1528() {
         let peer_history = a.list_commits(Some("peer")).await.unwrap();
         let peer_rows = person_rows_on(&a, "peer").await;
 
-        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
-        let fault = PublicationFault::new(
-            PublicationTarget::ManifestVersion,
-            PublicationFaultMode::Hold(sender),
-            1,
-        );
-        set_publication_fault(Some(fault.clone()));
         let params = mixed_params(&[("$name", "Delayed")], &[("$age", 2)]);
-        let (key, put) = tokio::select! {
-            result = mutate_main(&a, MUTATION_QUERIES, "insert_person", &params) => {
-                panic!("A's mutation finished without a pending manifest PUT: {result:?}");
-            }
-            received = receiver.recv() => received.unwrap(),
-        };
-        set_publication_fault(None);
-        assert_eq!(fault.hits(), 1);
+        // One hold of one request, checked by the helper the trace source shares.
+        let (key, put) =
+            hold_manifest_create(mutate_main(&a, MUTATION_QUERIES, "insert_person", &params))
+                .await
+                .unwrap_or_else(|result| {
+                    panic!("A's mutation finished without a pending manifest PUT: {result:?}")
+                });
         assert!(
             key.as_ref().starts_with(&format!(
                 "{}/__manifest/_versions/",

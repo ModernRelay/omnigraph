@@ -444,6 +444,10 @@ pub type HeldPut = (
     futures::future::BoxFuture<'static, object_store::Result<PutResult>>,
 );
 
+/// A put the store holds back while its caller keeps waiting: its key, and the
+/// release that lets it through to the store and back to the caller.
+pub type PausedPut = (OsPath, tokio::sync::oneshot::Sender<()>);
+
 /// What a [`PublicationFault`] does to a request it hits.
 #[derive(Clone, Debug)]
 pub enum PublicationFaultMode {
@@ -459,6 +463,14 @@ pub enum PublicationFaultMode {
     LandsLate(Duration),
     /// Deliver the complete request to the test and leave the caller awaiting its reply.
     Hold(tokio::sync::mpsc::Sender<HeldPut>),
+    /// Fail at once with an error the caller cannot tell from a request that applied, and
+    /// deliver every request hit to the test with the bytes it carried: `LandsLate` with the
+    /// landing in the test's hands. The caller may issue its request again; the test sees
+    /// each issue and decides which lands.
+    Abandon(tokio::sync::mpsc::Sender<(HeldPut, Vec<u8>)>),
+    /// Hold the request back until the test releases it, then send it and answer the
+    /// caller, which waited: other requests reach the store in between.
+    Pause(tokio::sync::mpsc::Sender<PausedPut>),
 }
 
 impl PublicationFault {
@@ -518,6 +530,145 @@ static PUBLICATION_FAULT: RwLock<Option<Arc<PublicationFault>>> = RwLock::new(No
 
 pub fn set_publication_fault(fault: Option<Arc<PublicationFault>>) {
     *PUBLICATION_FAULT.write().unwrap() = fault;
+}
+
+/// One fault on the next conditional create of a `__manifest` version, armed until this is
+/// dropped. The fault is process-wide: it is taken out again however its user ends, also when
+/// a future holding this is dropped or unwinds, so it cannot hit a later test.
+struct ArmedManifestCreate(Arc<PublicationFault>);
+
+impl ArmedManifestCreate {
+    fn new(mode: PublicationFaultMode, times: usize) -> Self {
+        let fault = PublicationFault::new(PublicationTarget::ManifestVersion, mode, times);
+        set_publication_fault(Some(Arc::clone(&fault)));
+        Self(fault)
+    }
+
+    /// The request the fault delivered is of a `__manifest` version, and the fault hit `times`
+    /// requests.
+    fn delivered(&self, key: &OsPath, times: usize) {
+        assert_eq!(
+            self.0.hits(),
+            times,
+            "the fault hit every request it aimed at"
+        );
+        assert!(
+            key.as_ref().contains("/__manifest/_versions/"),
+            "the request is a `__manifest` version: {key}"
+        );
+    }
+}
+
+impl Drop for ArmedManifestCreate {
+    fn drop(&mut self) {
+        set_publication_fault(None);
+    }
+}
+
+/// Run `call` until the store holds its conditional create of a `__manifest`
+/// version, and stop waiting for it there: the held request, or the answer of
+/// a call that ended without sending one. The call is dropped before its
+/// reply, so the request stays in flight with no sender waiting.
+///
+/// # Panics
+/// When the outcome and the fault's count disagree: a held request the fault
+/// did not hit once, a held key that is no `__manifest` version, or a call
+/// that ended although the fault held a request of it.
+pub async fn hold_manifest_create<T>(call: impl Future<Output = T>) -> Result<HeldPut, T> {
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+    let armed = ArmedManifestCreate::new(PublicationFaultMode::Hold(sender), 1);
+    let outcome = tokio::select! {
+        result = call => Err(result),
+        received = receiver.recv() => {
+            Ok(received.expect("the fault's sender lives as long as the fault"))
+        }
+    };
+    match &outcome {
+        Ok((key, _)) => armed.delivered(key, 1),
+        Err(_) => assert_eq!(
+            armed.0.hits(),
+            0,
+            "the call ended although its manifest create was held"
+        ),
+    }
+    outcome
+}
+
+/// Run `call` to its end with its conditional create of a `__manifest` version
+/// answered by an error that says nothing about the outcome, every time the
+/// caller issues it (the engine issues a manifest request again
+/// `omnigraph::manifest_request_reissues()` times before it gives up). The
+/// first request is handed back: the caller's answer is lost and the request
+/// lands when the test sends it, or never. `None` when the call sent no such
+/// request.
+///
+/// # Panics
+/// When a request was handed back and the fault did not hit every issue of
+/// it, when its key is no `__manifest` version, or when an issue differs from
+/// the first in its key or its bytes: a request issued again is the same
+/// conditional request, and one aimed elsewhere could land beside the first.
+pub async fn abandon_manifest_create<T>(call: impl Future<Output = T>) -> (T, Option<HeldPut>) {
+    let times = 1 + omnigraph::manifest_request_reissues();
+    let (sender, mut receiver) = tokio::sync::mpsc::channel(times);
+    let armed = ArmedManifestCreate::new(PublicationFaultMode::Abandon(sender), times);
+    let answer = call.await;
+    let mut issues = Vec::new();
+    while let Ok(issue) = receiver.try_recv() {
+        issues.push(issue);
+    }
+    let mut issues = issues.into_iter();
+    let Some((first, body)) = issues.next() else {
+        assert_eq!(armed.0.hits(), 0, "a request was hit and not handed back");
+        return (answer, None);
+    };
+    armed.delivered(&first.0, times);
+    for (n, ((key, _), again)) in issues.enumerate() {
+        assert_eq!(
+            key,
+            first.0,
+            "issue {} of the abandoned manifest create targets another key than the first",
+            n + 2
+        );
+        assert!(
+            again == body,
+            "issue {} of the abandoned manifest create on {key} carries other bytes than the first",
+            n + 2
+        );
+    }
+    (answer, Some(first))
+}
+
+/// The next conditional create of a `__manifest` version is held back while
+/// its caller keeps waiting, until the test releases it: another publication
+/// can land first, so the paused create then loses its version. Later creates
+/// pass. Dropping this takes the fault out.
+pub struct PausedManifestCreate {
+    armed: ArmedManifestCreate,
+    receiver: tokio::sync::mpsc::Receiver<PausedPut>,
+}
+
+impl PausedManifestCreate {
+    pub fn arm() -> Self {
+        let (sender, receiver) = tokio::sync::mpsc::channel(1);
+        Self {
+            armed: ArmedManifestCreate::new(PublicationFaultMode::Pause(sender), 1),
+            receiver,
+        }
+    }
+
+    /// The paused request: its key and its release. Pending until a caller sends one.
+    ///
+    /// # Panics
+    /// When the request is not the fault's one hit, or its key is no `__manifest` version.
+    pub async fn paused(&mut self) -> PausedPut {
+        let paused = self
+            .receiver
+            .recv()
+            .await
+            .expect("the fault's sender lives as long as the fault");
+        self.armed.delivered(&paused.0, 1);
+        paused
+    }
 }
 
 fn publication_fault() -> Option<Arc<PublicationFault>> {
@@ -652,6 +803,33 @@ impl object_store::ObjectStore for FaultInjectingOsStore {
                         ))
                         .expect("the test receives the single in-flight request");
                     std::future::pending().await
+                }
+                PublicationFaultMode::Abandon(sender) => {
+                    let inner = Arc::clone(&self.inner);
+                    let path = location.clone();
+                    let body: Vec<u8> = payload
+                        .iter()
+                        .flat_map(|chunk| chunk.iter().copied())
+                        .collect();
+                    sender
+                        .try_send((
+                            (
+                                location.clone(),
+                                Box::pin(async move { inner.put_opts(&path, payload, opts).await }),
+                            ),
+                            body,
+                        ))
+                        .expect("the test receives every issue of the request");
+                    Err(publication_error("publication request abandoned"))
+                }
+                PublicationFaultMode::Pause(sender) => {
+                    let (release, released) = tokio::sync::oneshot::channel();
+                    sender
+                        .try_send((location.clone(), release))
+                        .expect("the test receives the single paused request");
+                    // A release the test dropped lets the request through as well.
+                    let _ = released.await;
+                    self.inner.put_opts(location, payload, opts).await
                 }
             };
         }

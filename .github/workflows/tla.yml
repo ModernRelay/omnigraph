@@ -7,7 +7,9 @@ name: TLA+ models
 # everystate. The nightly run adds the ones marked `ci: skip` and checks each
 # with everystate and TLC (`check.sh --full --checker both`), then runs them
 # and the `ci: manual` ones with TLC alone. TLC leaves out a configuration
-# marked `tlc: skip`.
+# marked `tlc: skip`. Trace validation (`trace.sh`, same README)
+# checks the code against a model: it records seeded runs of the real code
+# under omnigraph-dst and asks the checker whether the model allows each.
 on:
   pull_request:
     paths:
@@ -16,6 +18,13 @@ on:
       # The statements the models cite (check.py refuses an address the
       # contract no longer defines).
       - "docs/dev/contract.md"
+      # What makes the recordings of trace validation (each model's
+      # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
+      - "crates/omnigraph-dst/src/lance_faults.rs"
+      - "crates/omnigraph-dst/tests/integration/main.rs"
+      - "crates/omnigraph-dst/tests/integration/writer_fence_trace.rs"
+      - "crates/omnigraph-dst/tests/support/cluster.rs"
+      - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
       - "crates/omnigraph-catalog/src/commit.rs"
@@ -39,6 +48,13 @@ on:
       # The statements the models cite (check.py refuses an address the
       # contract no longer defines).
       - "docs/dev/contract.md"
+      # What makes the recordings of trace validation (each model's
+      # trace/SOURCE `files:`; trace.py lint refuses a path missing here).
+      - "crates/omnigraph-dst/src/lance_faults.rs"
+      - "crates/omnigraph-dst/tests/integration/main.rs"
+      - "crates/omnigraph-dst/tests/integration/writer_fence_trace.rs"
+      - "crates/omnigraph-dst/tests/support/cluster.rs"
+      - "crates/omnigraph-storage/src/simulated_bucket.rs"
       # The code the models describe (each model's MIRRORS file; check.py
       # refuses a path missing here).
       - "crates/omnigraph-catalog/src/commit.rs"
@@ -80,6 +96,45 @@ jobs:
       - name: Check the models
         run: verification/tla/check.sh
 
+  tla-trace:
+    name: TLA+ trace validation
+    if: github.event_name == 'pull_request' || github.event_name == 'push'
+    runs-on: ubuntu-latest
+    # Cold budget: the uncached build of the dst test graph (see dst.yml).
+    # Warm, the run is the recording (seconds) and its checks (a minute): sixteen
+    # seeds and the eight directed universes.
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Install system dependencies
+        uses: ./.github/actions/build-deps
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: |
+            . -> target
+          key: tla-trace
+          save-if: ${{ github.event_name == 'push' }}
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+        with:
+          version: "v0.16.0"
+      - name: Install everystate
+        run: |
+          npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
+          echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: The recording's source files are triggers of this workflow
+        run: verification/tla/trace.sh lint WriterFence
+      - name: Validate sixteen seeded runs of the code and the directed ones
+        run: verification/tla/trace.sh check WriterFence --seeds 16
+
   tla-full:
     name: TLA+ models (full)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
@@ -111,3 +166,44 @@ jobs:
       # those here (the README states each size).
       - name: Check the manual configurations with TLC
         run: verification/tla/check.sh --full --manual --checker tlc
+
+  tla-trace-full:
+    name: TLA+ trace validation (full)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    # The recordings of two hundred seeds, the hand-mutated ones, and each
+    # mutant: a rebuild of the catalog crate and its dependents for each.
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTC_WRAPPER: sccache
+      SCCACHE_GHA_ENABLED: "true"
+      SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
+      - name: Install system dependencies
+        uses: ./.github/actions/build-deps
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - name: Cache Rust build data
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+        with:
+          workspaces: |
+            . -> target
+          # Its own cache, saved by this job: a rust-cache key carries the job, so
+          # the `tla-trace` cache is not restorable here.
+          key: tla-trace-full
+      - name: Run sccache
+        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad # v0.0.9
+        with:
+          version: "v0.16.0"
+      - name: Install everystate
+        run: |
+          npm install --prefix "$RUNNER_TEMP/everystate" everystate@0.4.6
+          echo "$RUNNER_TEMP/everystate/node_modules/.bin" >> "$GITHUB_PATH"
+      - name: Validate two hundred seeded runs of the code
+        run: verification/tla/trace.sh check WriterFence --seeds 200 --first-seed 1000
+      - name: Hand-mutated recordings are rejected
+        run: verification/tla/trace.sh selftest WriterFence --seeds 32
+      - name: Changed code is rejected
+        run: verification/tla/trace.sh mutants WriterFence --seeds 32
