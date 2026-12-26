@@ -825,7 +825,7 @@ fn check_runs_a_workload_on_an_empty_graph_and_names_the_step_that_fails() {
     let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
     fs::write(
         directory.path().join("workloads/broken_read.gqt"),
-        read.replace("$i.val as val", "$i.nope as val"),
+        read.replace("$i.val as $val", "$i.nope as $val"),
     )
     .unwrap();
     for (workload, name) in [
@@ -892,7 +892,7 @@ fn check_relaxes_data_expectations_and_drops_the_fixture_loads() {
     let directory = tempfile::tempdir().unwrap();
     copy_pair(directory.path());
     let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
-        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode append header\n--- expect ok\n";
+        + "\n--- mutate\nload csv \"file:///nonexistent/check/items.csv\" into node:Item mode insert header\n--- expect ok\n";
     fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
     let workload = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt"))
         .unwrap()
@@ -949,18 +949,18 @@ fn check_sources_probes_every_load_csv_source_once_by_the_engine() {
     let bucket = "s3://absent-bucket/items.csv";
     let fixture = fs::read_to_string(directory.path().join("fixtures/tiny_graph.gqt")).unwrap()
         + &format!(
-            "\n--- mutate\nload csv \"{present}\" into node:Item mode append header\n--- expect ok\n"
+            "\n--- mutate\nload csv \"{present}\" into node:Item mode insert header\n--- expect ok\n"
         );
     fs::write(directory.path().join("fixtures/loading_graph.gqt"), fixture).unwrap();
     let read = fs::read_to_string(directory.path().join("workloads/tiny_read.gqt")).unwrap();
     fs::write(
         directory.path().join("workloads/loading_read.gqt"),
         read + &format!(
-            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode append header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode append header\n--- expect ok\n"
+            "\n--- csv extra.csv\nkey,val\nd,4\n\n--- mutate\nload csv \"extra.csv\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{missing}\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{elsewhere}\" into node:Item mode insert header\n--- expect ok\n\n--- mutate\nload csv \"{bucket}\" into node:Item mode insert header\n--- expect ok\n"
         ),
     )
     .unwrap();
-    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as key, $i.val as val }\n      }\n";
+    let step = "  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() {\n          match { $i: Item }\n          return { $i.key as $key, $i.val as $val }\n      }\n";
     fs::write(
         directory.path().join("sources.yaml"),
         format!(
@@ -1228,7 +1228,7 @@ fn catalog_flags_and_discovery_keep_names_independent_of_local_files() {
     fs::write(directory.path().join("tiny-read"), "not a case\n").unwrap();
     fs::write(
         directory.path().join("benchmarks.yaml"),
-        "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as key } }\n",
+        "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as $key } }\n",
     )
     .unwrap();
     let discovered = run(directory.path(), &["run", "tiny-read", "--json"], false);

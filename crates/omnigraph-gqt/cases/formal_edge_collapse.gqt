@@ -1,0 +1,154 @@
+# issue: none
+# notes: A witness of the Lean theorems GQ.edge_collapse_set, GQ.edge_collapse_exists, GQ.edge_collapse_bag_iff (formal/GQ/Proof).
+# notes: `$s $e:knows $d` returns one row per edge, `$s knows $d` one row per friend.
+# notes: Ann knows Bob through two edges, so her edge rows hold Bob twice: the two forms are the
+# notes: same set of rows and different bags. Bob has no parallel edge, so his are the same bag.
+# notes: Under `exists`, which reads the set, the forms agree while `$e` is not read. Below an
+# notes: ordered `limit` they do not: the second Bob takes the row Cy would have had.
+# notes: Written by the formal_witnesses test from formal/GQ/Witness.lean, with the rows
+# notes: the Lean specification returns: change the witness there, never this file.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person { handle: String @key }
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"handle":"ann"}}
+{"type":"Person","data":{"handle":"bob"}}
+{"type":"Person","data":{"handle":"cy"}}
+{"edge":"Knows","from":"ann","to":"bob"}
+{"edge":"Knows","from":"ann","to":"bob"}
+{"edge":"Knows","from":"ann","to":"cy"}
+{"edge":"Knows","from":"bob","to":"cy"}
+{"edge":"Knows","from":"bob","to":"ann"}
+
+--- query
+query ann_edge_rows() {
+    match { $s: Person, $s $e:knows $d, $s.handle = "ann" }
+    return { $d.handle as $friend }
+}
+
+--- expect unordered
+{"friend":"bob"}
+{"friend":"bob"}
+{"friend":"cy"}
+
+--- expect shape
+friend: String
+
+--- query
+query ann_friend_rows() {
+    match { $s: Person, $s knows $d, $s.handle = "ann" }
+    return { $d.handle as $friend }
+}
+
+--- expect unordered
+{"friend":"bob"}
+{"friend":"cy"}
+
+--- expect shape
+friend: String
+
+--- query
+query bob_edge_rows() {
+    match { $s: Person, $s $e:knows $d, $s.handle = "bob" }
+    return { $d.handle as $friend }
+}
+
+--- expect unordered
+{"friend":"ann"}
+{"friend":"cy"}
+
+--- expect shape
+friend: String
+
+--- query
+query bob_friend_rows() {
+    match { $s: Person, $s knows $d, $s.handle = "bob" }
+    return { $d.handle as $friend }
+}
+
+--- expect unordered
+{"friend":"ann"}
+{"friend":"cy"}
+
+--- expect shape
+friend: String
+
+--- query
+query cy_by_an_edge() {
+    match { $s: Person, let $found = exists { $d: Person, $s $e:knows $d, $d.handle = "cy" }, $s.handle = "ann" }
+    return { $found as $knows_cy }
+}
+
+--- expect unordered
+{"knows_cy":true}
+
+--- expect shape
+knows_cy: Bool
+
+--- query
+query cy_as_a_friend() {
+    match { $s: Person, let $found = exists { $d: Person, $s knows $d, $d.handle = "cy" }, $s.handle = "ann" }
+    return { $found as $knows_cy }
+}
+
+--- expect unordered
+{"knows_cy":true}
+
+--- expect shape
+knows_cy: Bool
+
+--- query
+query cy_among_the_first_two_edge_rows() {
+    match {
+        $s: Person,
+        let $found = exists {
+            from {
+                match { $d: Person, $s $e:knows $d }
+                return { $d.handle as $friend }
+                order { $d.handle }
+                limit 2
+            },
+            $friend = "cy",
+        },
+        $s.handle = "ann",
+    }
+    return { $found as $cy_among_first_two }
+}
+
+--- expect unordered
+{"cy_among_first_two":false}
+
+--- expect shape
+cy_among_first_two: Bool
+
+--- query
+query cy_among_the_first_two_friends() {
+    match {
+        $s: Person,
+        let $found = exists {
+            from {
+                match { $d: Person, $s knows $d }
+                return { $d.handle as $friend }
+                order { $d.handle }
+                limit 2
+            },
+            $friend = "cy",
+        },
+        $s.handle = "ann",
+    }
+    return { $found as $cy_among_first_two }
+}
+
+--- expect unordered
+{"cy_among_first_two":true}
+
+--- expect shape
+cy_among_first_two: Bool

@@ -24,11 +24,7 @@ node Person {
 
 --- query
 query older_pairs() {
-    match {
-        $a: Person
-        $b: Person
-        $a.age > $b.age
-    }
+    match { $a: Person, let $bs = { match { $b: Person } return { $b } }, from $bs, $a.age > $b.age }
     return { $a.name, $b.name }
 }
 
@@ -42,13 +38,9 @@ b.name: String
 
 --- query
 query nobody_older() {
-    match {
-        $p: Person
-        not {
-            $q: Person
-            $q.age > $p.age
-        }
-    }
+    match { $p: Person, not exists {
+        $q: Person, $q.age > $p.age
+    } }
     return { $p.name }
 }
 
@@ -61,10 +53,7 @@ p.name: String
 
 --- query
 query pushed_into_the_scan() {
-    match {
-        $p: Person
-        $p.age > 20.5
-    }
+    match { $p: Person, $p.age > 20.5 }
     return { $p.name }
 }
 
@@ -77,10 +66,7 @@ p.name: String
 
 --- query
 query kept_in_memory_inside_a_negation() {
-    match {
-        $p: Person
-        not { $p.age > 20.5 }
-    }
+    match { $p: Person, not coalesce($p.age > 20.5, false) }
     return { $p.name }
 }
 

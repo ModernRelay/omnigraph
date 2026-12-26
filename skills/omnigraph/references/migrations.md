@@ -11,6 +11,12 @@ omitted nullable properties. For partial records use `upsert`. Audit stored
 mutations and agent instructions. A keyed `insert` now fails on conflict.
 Refresh MCP tool schemas after deployment.
 
+`omnigraph version` and `omnigraph-server --version` print the GQ language
+version, `gq-language 3.0`
+(`gq_language: "3.0"` in `--json` and in `/healthz`); a binary that reports
+none is a release before 0.19.0, which speaks the older query syntax under
+the same version and contract numbers.
+
 ## Storage formats this binary serves
 
 The CLI reports `internal-schema 20 (serves v20 to v20)`. This build requires
@@ -82,3 +88,22 @@ version 2 and refuses adjacent `.bindings.json` files. It does not import old
 lifecycle records. Resolve pending work with the CLI that recorded it under
 the original identity and key before setting up a fresh operator home.
 See the [operator reference](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#upgrade-from-the-old-format).
+
+## Roll back to an earlier binary
+
+Once the current binary has built or rebuilt an index (`index build`,
+`index rebuild`, `optimize`, a schema apply, or a write that declares a
+column's first full-text index), rolling back in place is not supported. An
+earlier binary refuses full-text search on such an index, because its
+certificate records the field's analyzer profile (`english_v1` where none is
+declared), and returns no rows. It reads the BITMAP, LABEL_LIST and NGRAM
+indexes `@index` now builds, but rebuilds a lagging one as a BTREE or fails.
+To roll back, restore the whole-root backup taken before the upgrade, or
+rebuild the indexes with the earlier binary on each live branch: after the
+current `index rebuild --kind full-text`, the earlier binary's own
+`index rebuild --kind full-text` restores its full-text reads. `index build`
+and `optimize` never recommend that rebuild, since no query reads a full-text
+index. A schema apply that stored a one-way construct
+([schema.md](schema.md#evolution-schema-planapply)) has no in-place rollback:
+the earlier binary refuses the whole graph until the backup is restored. Do
+not edit certificates or index metadata to make the earlier binary accept them.

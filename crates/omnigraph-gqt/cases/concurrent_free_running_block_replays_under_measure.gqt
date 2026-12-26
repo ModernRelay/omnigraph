@@ -33,21 +33,21 @@ north: ok
 south: ok
 
 --- query branch: site0
-query on_site0() { match { $r: Reading } return { count($r) as readings } }
+query on_site0() { match { $r: Reading } return { count($r) as $readings } }
 --- expect unordered
 {"readings": 6}
 --- expect shape
 readings: I64
 
 --- query branch: site1
-query on_site1() { match { $r: Reading } return { count($r) as readings } }
+query on_site1() { match { $r: Reading } return { count($r) as $readings } }
 --- expect unordered
 {"readings": 6}
 --- expect shape
 readings: I64
 
 --- query
-query on_main() { match { $r: Reading } return { count($r) as readings } }
+query on_main() { match { $r: Reading } return { count($r) as $readings } }
 --- expect unordered
 {"readings": 1}
 --- expect shape

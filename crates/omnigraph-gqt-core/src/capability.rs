@@ -28,7 +28,9 @@ pub enum Capability {
     Settings,
     /// The executor's plan (`--- expect plan`).
     Plan,
-    /// Index-backed queries (`search`, `fuzzy`, `nearest`, `rrf`).
+    /// Applying a schema in place (`--- apply schema`).
+    SchemaApply,
+    /// Index preparation requested by a query, traversal header or expand pin.
     Indices,
     CsvFixtures,
     /// The engine knobs the header pins (`# traversal:`, `# csv_slice_bytes:`,
@@ -39,7 +41,7 @@ pub enum Capability {
 }
 
 impl Capability {
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Self::Seeds,
         Self::RequestLedger,
         Self::Reopen,
@@ -48,6 +50,7 @@ impl Capability {
         Self::Blocks,
         Self::Settings,
         Self::Plan,
+        Self::SchemaApply,
         Self::Indices,
         Self::CsvFixtures,
         Self::EngineKnobs,
@@ -65,6 +68,7 @@ impl Capability {
             Self::Blocks => "free-running blocks",
             Self::Settings => "settings",
             Self::Plan => "plan",
+            Self::SchemaApply => "schema apply",
             Self::Indices => "indices",
             Self::CsvFixtures => "csv fixtures",
             Self::EngineKnobs => "engine knobs",
@@ -89,6 +93,7 @@ const ENGINE_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
+    Capability::SchemaApply,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -104,6 +109,7 @@ const DST_OFFERS: &[Capability] = &[
     Capability::Blocks,
     Capability::Settings,
     Capability::Plan,
+    Capability::SchemaApply,
     Capability::Indices,
     Capability::CsvFixtures,
     Capability::EngineKnobs,
@@ -184,8 +190,9 @@ pub const NEED_TABLE: &[(&str, Capability)] = &[
     ("--- concurrent (free-running)", Capability::Blocks),
     ("settings statements and prefixes", Capability::Settings),
     ("--- expect plan", Capability::Plan),
+    ("--- apply schema", Capability::SchemaApply),
     ("--- expect requests", Capability::RequestLedger),
-    ("search, fuzzy, nearest, rrf", Capability::Indices),
+    ("index preparation", Capability::Indices),
     ("--- csv", Capability::CsvFixtures),
     ("--- pin", Capability::EngineKnobs),
     (
@@ -241,10 +248,7 @@ impl Case {
             needs.push(Need::case("the `# writer:` pin", Capability::EngineKnobs));
         }
         if self.needs_indices {
-            needs.push(Need::case(
-                "queries that need indices (search, fuzzy, nearest, rrf)",
-                Capability::Indices,
-            ));
+            needs.push(Need::case("index preparation", Capability::Indices));
         }
         needs
     }
@@ -302,6 +306,9 @@ impl Case {
                         Capability::Plan,
                     ));
                 }
+            }
+            Step::ApplySchema(_) => {
+                needs.push(Need::step(ordinal, "apply schema", Capability::SchemaApply))
             }
             Step::Mutate(mutate) if mutate.plan.is_some() => needs.push(Need::step(
                 ordinal,

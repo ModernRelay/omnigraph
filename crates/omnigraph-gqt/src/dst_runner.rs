@@ -7,7 +7,6 @@ use std::time::{Duration, Instant};
 
 use omnigraph::error::OmniError;
 use omnigraph_compiler::QueryResult;
-use omnigraph_compiler::settings::Engine;
 #[cfg(tokio_unstable)]
 pub(crate) use omnigraph_dst::atomic_lance_cpu;
 use serde::{Deserialize, Serialize};
@@ -420,8 +419,6 @@ struct Input {
     environment: Environment,
     seed: Option<u64>,
     effective_settings: settings::EffectiveSettings,
-    #[serde(default)]
-    engine: Engine,
     /// The value of `OMNIGRAPH_GQ_SECOND_PUBLISHER`, absent when `off`, so the input
     /// digest of an `off` run is the one it had before the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -899,6 +896,7 @@ fn run_with_selection(
     let started = Instant::now();
     let _in_flight = slots::process().hold();
     let mut summary = new_summary(Some(path.to_path_buf()));
+    let mut notes = Vec::new();
     let mut fixture_base = None;
     summary.result = run_invocation(
         path,
@@ -907,6 +905,7 @@ fn run_with_selection(
         &selection,
         started,
         &mut summary,
+        &mut notes,
         &mut fixture_base,
     );
     if let Some(fixture_base) = fixture_base {
@@ -932,6 +931,7 @@ fn run_with_selection(
         stem: stem_of(path),
         elapsed: started.elapsed(),
         result,
+        notes,
     }
 }
 
@@ -1083,7 +1083,7 @@ fn measure_rows(summary: &Summary) -> Vec<MeasureRow> {
 }
 
 /// The case's name in the baseline: its path under the corpus, whichever
-/// spelling named it (`cases/v2/x.gqt` and its absolute form are one case);
+/// spelling named it (`cases/x.gqt` and its absolute form are one case);
 /// a case outside the corpus is its absolute path.
 fn baseline_case_key(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -1772,10 +1772,10 @@ fn run_invocation(
     selection: &Selection<'_>,
     started: Instant,
     summary: &mut Summary,
+    notes: &mut Vec<String>,
     fixture_base: &mut Option<FixtureBase>,
 ) -> Result<(), String> {
     refuse_ambient()?;
-    let engine = crate::engine_from_env()?;
     let second_publisher = crate::second_publisher_from_env()?;
     let selected = selection.target;
     let selected_storage = selection.storage;
@@ -1982,6 +1982,14 @@ fn run_invocation(
         );
         return Ok(());
     }
+    // The reference comparison is a property of the direct engine: a run
+    // there names every step that opts out of it, and why.
+    if selected_envs
+        .iter()
+        .any(|env| matches!(env.execution, Execution::Engine { .. }))
+    {
+        notes.extend(case.reference_skips());
+    }
     let build = build_identity::digest_of(executable)?;
     summary.executable_digest = Some(build.clone());
     let input = Input {
@@ -1996,7 +2004,6 @@ fn run_invocation(
         environment: selected_envs[0].clone(),
         seed: None,
         effective_settings: settings::EffectiveSettings::for_seed(None),
-        engine,
         second_publisher: (second_publisher != SecondPublisher::Off).then_some(second_publisher),
         store: selection.store.map(str::to_owned),
         base: selection.base.map(str::to_owned),
@@ -2685,7 +2692,6 @@ fn worker_report(input: &Input, input_digest: String) -> Result<WorkerReport, St
                 &case,
                 &input.case_path,
                 input.bless,
-                input.engine,
                 roots,
                 input.base.as_deref(),
             ),
@@ -2937,7 +2943,6 @@ impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for G
                         &self.input.case_path,
                         &resources.root,
                         storage,
-                        self.input.engine,
                         prepared.as_deref(),
                     ),
                 ),
@@ -3077,7 +3082,6 @@ fn replay_attempts(
     executed: &mut Vec<Attempt>,
 ) -> Result<(), String> {
     refuse_ambient()?;
-    crate::engine_from_env()?;
     crate::second_publisher_from_env()?;
     if summary.attempts.iter().any(external_attempt) {
         return Err("invalid_case: external-store invocations cannot replay, nor served ones; the report does not freeze store or server contents".into());
@@ -3642,7 +3646,6 @@ mod action_tests {
             },
             seed: Some(0),
             effective_settings: settings::EffectiveSettings::for_seed(Some(0)),
-            engine: Engine::V2,
             second_publisher: None,
             store: None,
             base: None,
@@ -3828,7 +3831,7 @@ mod action_tests {
                 "FAILPOINTS",
                 "RAYON_NUM_THREADS",
                 "LANCE_CPU_THREADS",
-                "OMNIGRAPH_ENGINE",
+                "OMNIGRAPH_MERGE_LINEAGE",
                 "DST_ENTROPY_SEED",
                 "HOME",
                 "PATH",
@@ -4328,7 +4331,7 @@ mod action_tests {
 
     #[test]
     fn a_case_has_one_baseline_name_whichever_way_it_was_spelled() {
-        let nested = "v2/planner/input_ann_nprobes.gqt";
+        let nested = "planner/input_ann_nprobes.gqt";
         let relative = std::path::Path::new("cases").join(nested);
         assert!(relative.is_file(), "cargo test runs in the crate root");
         let absolute = crate::corpus_root().join(nested);

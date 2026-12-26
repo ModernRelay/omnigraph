@@ -18,7 +18,7 @@ use object_store::{
     PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult, path::Path,
 };
 use omnigraph_compiler::ir::{IRExpr, ParamMap};
-use omnigraph_compiler::query::ast::{CompOp, Literal};
+use omnigraph_compiler::query::value::{CompOp, Literal};
 use omnigraph_compiler::{ExprType, ScalarType};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -296,13 +296,8 @@ async fn overlay(mut ds: Dataset, uri: &str) -> Dataset {
     )
     .await
 }
-async fn measure(
-    uri: &str,
-    version: u64,
-    catalog: &omnigraph_compiler::catalog::Catalog,
-    value: i64,
-    finalized: bool,
-) -> (Costs, Costs, Vec<String>) {
+
+async fn tracked_dataset(uri: &str, version: u64) -> (Tracker, Dataset) {
     let tracker = Tracker::default();
     let ds = DatasetBuilder::from_uri(uri)
         .with_version(version)
@@ -314,13 +309,16 @@ async fn measure(
         .load()
         .await
         .unwrap();
-    assert!(!super::super::indexes::gather(&ds).await.unwrap().is_empty());
+    (tracker, ds)
+}
+
+fn age_filter(value: i64) -> Vec<IRExpr> {
     let ty = ExprType::Value {
         scalar: ScalarType::I32,
         list: false,
         nullable: false,
     };
-    let filters = vec![IRExpr::comparison(
+    vec![IRExpr::comparison(
         IRExpr::PropAccess {
             variable: "p".into(),
             property: "age".into(),
@@ -328,7 +326,19 @@ async fn measure(
         },
         CompOp::Eq,
         IRExpr::Literal(Literal::Integer(i128::from(value)), ty),
-    )];
+    )]
+}
+
+async fn measure(
+    uri: &str,
+    version: u64,
+    catalog: &omnigraph_compiler::catalog::Catalog,
+    value: i64,
+    finalized: bool,
+) -> (Costs, Costs, Vec<String>) {
+    let (tracker, ds) = tracked_dataset(uri, version).await;
+    assert!(!super::super::indexes::gather(&ds).await.unwrap().is_empty());
+    let filters = age_filter(value);
     let params = ParamMap::new();
     let read =
         NodeRead::for_index_split(ds.clone(), "Person", true, &filters, &params, catalog, None)
@@ -342,7 +352,7 @@ async fn measure(
         .unwrap();
     if finalized {
         assert!(matches!(
-            inspect(&plan, &ds, filter).await.unwrap(),
+            inspect(&plan, &ds, filter, None).await.unwrap(),
             ScanAccess::IndexProbe { .. }
         ));
     }
@@ -477,4 +487,82 @@ async fn planning_cost_matches_one_cold_builder_for_modern_overlay_and_legacy() 
             }
         }
     }
+}
+
+/// Even an identity column can be wide. Count bytes, since reading the
+/// key of every discarded row can take fewer GETs than reading one match.
+#[tokio::test]
+async fn a_filtered_scan_leaves_unmatched_keys_in_storage() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = crate::db::Omnigraph::init(
+        dir.path().to_str().unwrap(),
+        "node Person {\n age: I32\n bio: String @key\n}",
+    )
+    .await
+    .unwrap();
+    let (_, catalog) = db
+        .capture_read_view(crate::db::ReadTarget::branch("main"))
+        .await
+        .unwrap();
+    let uri = format!(
+        "shared-memory://projection-{}/person",
+        dir.path()
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_start_matches('.')
+    );
+    let batch = crate::engine::operators::lance_batch(1 << 20);
+    let count = batch.0 * 2;
+    let schema = catalog.node_types["Person"].arrow_schema.clone();
+    let fields = schema
+        .fields()
+        .iter()
+        .map(|field| match field.name().as_str() {
+            "__id" => Arc::new(StringArray::from_iter_values(
+                (0..count).map(|i| format!("p{i}")),
+            )) as ArrayRef,
+            "age" => Arc::new(Int32Array::from_iter_values(0..count as i32)),
+            "bio" => Arc::new(StringArray::from_iter_values((0..count).map(|i| {
+                (0..64)
+                    .map(|j| format!("{:08x}", (i as u32 * 64 + j).wrapping_mul(2654435761)))
+                    .collect::<String>()
+            }))),
+            name => panic!("unexpected field {name}"),
+        })
+        .collect();
+    let data = RecordBatch::try_new(schema, fields).unwrap();
+    let ds = Dataset::write(reader(data), uri.as_str(), None)
+        .await
+        .unwrap();
+    let (tracker, ds) = tracked_dataset(&uri, ds.version().version).await;
+    let size = ds.fragments()[0].files[0]
+        .file_size_bytes
+        .get()
+        .unwrap()
+        .get();
+    assert!(size <= batch.1 as u64);
+    let read = NodeRead::for_index_split(
+        ds,
+        "Person",
+        true,
+        &age_filter(0),
+        &ParamMap::new(),
+        &catalog,
+        None,
+    )
+    .unwrap();
+    let plan = read
+        .unranked_plan(batch, None, &Default::default())
+        .await
+        .unwrap();
+    let batches: Vec<RecordBatch> = lance_datafusion::exec::execute_plan(plan, Default::default())
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+    let bytes = tracker.drain()["data"].bytes;
+    assert!(bytes < size / 2, "one match read {bytes} of {size} bytes");
 }

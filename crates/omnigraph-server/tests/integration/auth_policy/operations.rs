@@ -235,7 +235,7 @@ pub(super) async fn transfers() {
     Box::pin(case.fixture.load(
         "main",
         r#"{"type":"Person","data":{"name":"Later","age":29}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     ))
     .await
     .unwrap();

@@ -174,12 +174,10 @@ pub struct QueryIoProbes {
     pub manifest_stores: ProbedStores,
     pub history_stores: ProbedStores,
     pub table_stores: ProbedStores,
-    /// Rows returned by BM25-ranked scans, summed over scans. A wrong cap changes this
-    /// count while every result still looks right.
-    pub bm25_scan_rows: Arc<AtomicU64>,
-    /// Rescans of a nearest scan that returned fewer than `k` rows under its probe cap,
-    /// or rows out of order (the ladder in `execute_node_scan`). Every nearest scan
-    /// counts, the arms of an RRF included.
+    /// Rescans taken at the scan site after a maximum-bounded nearest scan
+    /// returned fewer than `k` rows with partitions left unsearched (the
+    /// probe ladder in `execute_node_scan`). Every scan of a nearest target
+    /// counts, RRF arms included.
     pub ann_rescans: Arc<AtomicU64>,
     /// The `ann_rescans` that reran as Lance's flat exact kNN (`use_index(false)`)
     /// because the IVF scan held rows at `_distance = +inf`. Lance returns a
@@ -212,13 +210,15 @@ pub struct QueryIoProbes {
     /// answer still short, so the query ran flat over every live row of the type. It
     /// does not say whether the pass filled `limit`.
     pub ann_exact_passes: Arc<AtomicU64>,
-    /// Verdicts of `rrf_prefilter_gate`, one per RRF execution in scope order. Its two
-    /// plans give the same answer, so no result shows a gate that always falls back.
-    pub rrf_gate_verdicts: Arc<Mutex<Vec<RrfGateVerdict>>>,
-    /// Verdicts of `nearest_prefilter_gate` in scope order, one per ranked scan outside
-    /// an RRF whose plan declares a prefilter. On a fixture with one index partition
-    /// both plans return the same rows, so no result shows a gate that always falls
-    /// back.
+    /// Plan verdicts recorded by the nearest prefilter gate
+    /// (`nearest_prefilter_gate`), one per standalone `nearest` query whose
+    /// pipeline holds a top-level Expand leaving the ranked variable (a plain
+    /// nearest records none), in scope order. The prefiltered plan returns at least as many rows as the
+    /// unfiltered one when no operator above the Expand drops eligible rows
+    /// (the relation is `nearest_prefilter_gate`'s doc), and the same rows on
+    /// a single-partition fixture, so a gate that silently always falls back
+    /// passes every small-fixture result test: admission tests assert on this
+    /// probe.
     pub ann_prefilter_verdicts: Arc<Mutex<Vec<RrfGateVerdict>>>,
     /// The projection each NodeScan handed to `Scanner::project`, in scope order.
     /// `None` means every column; a list includes `_distance` or `_score` on a search
@@ -229,24 +229,29 @@ pub struct QueryIoProbes {
     pub catalog_builds: Arc<AtomicU64>,
     /// Misses of `ReadCaches::compiled_queries`.
     pub query_compiles: Arc<AtomicU64>,
-    /// Derivations of a pinned table's planning facts (index facts, fragment count,
-    /// stored bytes, column sizes): the misses of `TableHandleCache::derived`.
+    /// Derivations of a pinned table's planning facts (index facts, stored
+    /// bytes, per-column sizes): the misses of
+    /// `TableHandleCache::derived`, counted where the facts are computed.
     pub table_fact_derivations: Arc<AtomicU64>,
     /// Lance scan plans built for graph-table reads. A scan that reuses a plan built
     /// earlier in the same query does not count.
     pub scan_plans_built: Arc<AtomicU64>,
-    /// Full-text validations entered. Only a scan with a full-text query, a SQL-string
-    /// filter or a `contains_tokens` demand in a typed filter enters one.
+    /// Full-text validations entered (`dataset_index::validate_full_text_demand`):
+    /// a scan with a SQL-string filter, or with a `contains_tokens` demand in
+    /// its typed filter. No query reads a full-text index, so a lexical
+    /// query's exact scan, like every other scan, records nothing.
     pub fts_validations: Arc<AtomicU64>,
 }
 
-/// The two candidate plans of a prefilter gate. For an RRF they give the same answer
-/// (`rrf_prefilter_gate` states the conditions), so the choice decides only cost.
+/// The two plans of a `nearest` scan's prefilter gate: the scan ranks only
+/// the eligible ids the traversal's required first hops admit, or the whole
+/// type before the traversal filters the window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RrfGatePlan {
-    /// Rank only the eligible ids of the traversal.
+    /// Selective plan: the scan ranks only the traversal's eligible ids
+    /// (`id IN (...)` under `prefilter(true)`).
     Prefilter,
-    /// Rank the whole corpus, and let the traversal filter after.
+    /// Broad plan: the scan ranks the whole type.
     Postfilter,
 }
 
@@ -255,22 +260,23 @@ pub enum RrfGatePlan {
 pub enum RrfGateFallback {
     /// The eligible set is too large, by ratio or by absolute count.
     Threshold,
-    /// The plan admits no prefilter for this query shape.
+    /// Query shape outside the admission table (no top-level Expand
+    /// constrains the ranked variable, or the ranked variable is an Expand
+    /// dst).
     Shape,
-    /// The full-text index of the ranked table does not cover every fragment. Uncovered
-    /// fragments are scored depending on the filter, so a prefilter could change BM25
-    /// scores. A correctness fence: forcing the prefilter does not override it.
-    Coverage,
-    /// The graph index could not be built or is misaligned. A query must not fail
-    /// because an optimization could not start.
+    /// The graph index could not be built or is misaligned; a query must
+    /// never fail because an optimization could not start.
     BuildErr,
-    /// The eligible set is empty.
+    /// The eligible set is empty: no row survives the traversal, and `IN ()`
+    /// edge semantics never arise (correctness fence).
     EmptyEligible,
     /// The setting `rrf_plan = force_postfilter`.
     Forced,
 }
 
-/// One decision of a prefilter gate.
+/// One prefilter-gate decision of a `nearest` scan, recorded via the
+/// `ann_prefilter_verdicts` probe. `eligible`/`corpus` are `None` when the gate fell back before
+/// counting (forced postfilter, shape, coverage, build error).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RrfGateVerdict {
     pub plan: RrfGatePlan,
@@ -312,7 +318,9 @@ tokio::task_local! {
     static QUERY_MEMORY_LIMIT: u64;
 }
 
-/// Run `fut` with the memory pool of every engine v2 read capped at `bytes`.
+/// Run `fut` with the read route's memory pool capped at `bytes`
+/// for every query it runs. Test-only entry point; nothing in production
+/// sets it, so the pool takes its constant.
 pub async fn with_query_memory_limit<F>(bytes: u64, fut: F) -> F::Output
 where
     F: std::future::Future,
@@ -643,29 +651,6 @@ impl Drop for QueryBlockingWorkGuard {
             }
         }
     }
-}
-
-#[cfg(debug_assertions)]
-tokio::task_local! {
-    static RRF_GATE_SUBSET_DROP: Option<String>;
-}
-
-/// Red control: drop `id` from the eligible set of `rrf_prefilter_gate` within `fut`,
-/// which breaks the gate's rule that the set holds every survivor. The differential
-/// oracle uses it to prove it can fail: with one survivor dropped, the two forced plans
-/// must answer differently. It corrupts answers, so it must not exist in a release
-/// binary.
-#[cfg(debug_assertions)]
-pub async fn with_rrf_gate_subset_drop<F>(id: String, fut: F) -> F::Output
-where
-    F: std::future::Future,
-{
-    RRF_GATE_SUBSET_DROP.scope(Some(id), fut).await
-}
-
-#[cfg(debug_assertions)]
-pub fn rrf_gate_subset_drop() -> Option<String> {
-    RRF_GATE_SUBSET_DROP.try_with(|m| m.clone()).ok().flatten()
 }
 
 tokio::task_local! {
@@ -1078,10 +1063,8 @@ pub fn record_in_memory_filter() {
     let _ = current(|p| p.in_memory_filters.fetch_add(1, Ordering::Relaxed));
 }
 
-pub fn record_bm25_scan_rows(rows: u64) {
-    let _ = current(|p| p.bm25_scan_rows.fetch_add(rows, Ordering::Relaxed));
-}
-
+/// Record the requested ANN maximum of a nearest scan (zero = none). No-op
+/// when no probes are installed.
 pub fn record_ann_probe_budget(maximum: Option<usize>) {
     let _ = current(|p| {
         p.ann_max_nprobes
@@ -1125,17 +1108,7 @@ pub fn record_ann_exact_pass() {
     let _ = current(|p| p.ann_exact_passes.fetch_add(1, Ordering::Relaxed));
 }
 
-pub fn record_rrf_gate_verdict(verdict: RrfGateVerdict) {
-    let _ = current(|p| {
-        // Push through a poisoned lock: a verdict dropped after an unrelated panic
-        // would fail a test's count and hide the cause.
-        p.rrf_gate_verdicts
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(verdict);
-    });
-}
-
+/// Probe-only: the projection a NodeScan hands to `Scanner::project`.
 pub fn record_node_scan_projection(projection: Option<&[&str]>) {
     let _ = current(|p| {
         p.node_scan_projections
@@ -1337,12 +1310,20 @@ pub struct MergeWriteProbes {
     /// Tables a mutation statement opened for its read or staging, one per statement. A
     /// statement refused while its assignments resolve must leave this at zero.
     pub mutation_table_open_calls: Arc<AtomicU64>,
-    /// Blob payload values consumed: by a rewrite that rebuilds descriptor rows (a
-    /// keyed write or a branch merge), or by an export, a change image or an entity
-    /// read. A managed value counts after the batched read returned it and its length
-    /// matched; an external one counts per object read, in rewrites only. Zero does not
-    /// prove that no payload IO ran, because `blob_managed_batch_read_calls` counts a
-    /// read before any byte arrives.
+    /// Membership predicates (`id in [ids]`) a mutation statement built from
+    /// its group's selection rows, one per evaluated chunk of ids, and the
+    /// most ids one of them carried: a statement over many selected
+    /// entities must evaluate bounded predicates, not one list of them all.
+    pub selection_membership_predicates: Arc<AtomicU64>,
+    pub selection_membership_max_ids: Arc<AtomicU64>,
+    /// Blob payload values a rewrite consumed while rebuilding descriptor rows
+    /// into a logical source (a keyed write or a branch merge), or that
+    /// export, a change image or an entity read rendered: one per managed
+    /// value, counted after the batched managed read returned it and its
+    /// length matched, and one per external object read (rewrites only).
+    /// Zero does not prove that no payload I/O ran:
+    /// `blob_managed_batch_read_calls` counts the managed reads issued, before
+    /// any byte arrives.
     pub blob_payload_read_calls: Arc<AtomicU64>,
     /// Batched managed Blob reads (`Dataset::read_blobs`), counted before the read is
     /// issued: one per batch column that holds a managed cell, however many values it
@@ -1443,6 +1424,12 @@ impl MergeWriteProbes {
     }
     pub fn mutation_table_open_calls(&self) -> u64 {
         self.mutation_table_open_calls.load(Ordering::Relaxed)
+    }
+    pub fn selection_membership_predicates(&self) -> u64 {
+        self.selection_membership_predicates.load(Ordering::Relaxed)
+    }
+    pub fn selection_membership_max_ids(&self) -> u64 {
+        self.selection_membership_max_ids.load(Ordering::Relaxed)
     }
     pub fn blob_payload_read_calls(&self) -> u64 {
         self.blob_payload_read_calls.load(Ordering::Relaxed)
@@ -1670,6 +1657,21 @@ pub fn record_mutation_table_open() {
     });
 }
 
+/// Record one membership predicate a mutation statement built from its
+/// selection rows, carrying `ids` ids. No-op in production.
+pub fn record_selection_membership(ids: usize) {
+    let _ = MERGE_WRITE_PROBES.try_with(|p| {
+        p.selection_membership_predicates
+            .fetch_add(1, Ordering::Relaxed);
+        p.selection_membership_max_ids
+            .fetch_max(ids as u64, Ordering::Relaxed);
+    });
+}
+
+/// Record one Blob payload value a reader consumed: a managed value after the
+/// batched managed read returned it, or an external object read. It trails the
+/// managed I/O, which `record_blob_managed_batch_read` marks. No-op in
+/// production (no probes installed).
 pub fn record_blob_payload_read() {
     let _ = MERGE_WRITE_PROBES.try_with(|p| {
         p.blob_payload_read_calls.fetch_add(1, Ordering::Relaxed);

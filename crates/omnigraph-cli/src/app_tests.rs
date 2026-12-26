@@ -272,7 +272,7 @@ async fn handled_lint_failure_allows_a_following_successful_invocation() {
     std::fs::write(&schema, "node Person {\n    slug: String @key\n}\n").unwrap();
     for (source, expected) in [
         (
-            "query broken($slug: String) { update Person set { missing: \"nope\" } where slug = $slug }",
+            "query broken($slug: String) { match { $x: Person, $x.slug = $slug }  update $x set { missing: \"nope\" } }",
             1,
         ),
         (
@@ -831,11 +831,11 @@ async fn baseline_keeps_installed_snapshot_locked_through_cursor_delivery() {
 
 #[tokio::test]
 async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay() {
+    use crate::cli::CliLoadMode;
     use crate::client::GraphClient;
     use crate::commands::transfer::blob::{BlobOperation, execute_blob};
     use crate::commands::transfer::load::{LoadOperation, execute_load};
     use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
-    use omnigraph::loader::LoadMode;
     use omnigraph_api_types::{BlobWriteQuery, EntityKind};
 
     let temp = tempfile::tempdir().unwrap();
@@ -852,7 +852,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
             for fault in [OutputFault::AfterPrefix, OutputFault::Flush] {
                 let receipt = if command == "load" {
                     json!({"branch":"main", "base_branch":null, "branch_created":false,
-                        "mode":"append", "nodes":[{"name":"Document", "entities_loaded":1}],
+                        "mode":"insert", "nodes":[{"name":"Document", "entities_loaded":1}],
                         "edges":[], "total_entities":1, "embedding_generation":null,
                         "status":"published", "actor_id":null, "commit":commit})
                 } else {
@@ -884,7 +884,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                                         branch: "main".into(),
                                         from: None,
                                         data: data.clone(),
-                                        mode: LoadMode::Append,
+                                        mode: CliLoadMode::Insert,
                                         settings: Vec::new(),
                                         options: crate::client::LoadRequestOptions::default(),
                                         json,
@@ -1018,7 +1018,7 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                         branch: "main".into(),
                         from: None,
                         data,
-                        mode: LoadMode::Append,
+                        mode: CliLoadMode::Insert,
                         settings: Vec::new(),
                         options: crate::client::LoadRequestOptions::default(),
                         json: true,
@@ -1063,7 +1063,7 @@ async fn mutation_scope_delivery_failure_precedes_writable_open() {
     use crate::commands::query::{GraphScope, run_mutate};
 
     for source in [
-        "query add() { insert Person { slug: \"new\" } }",
+        "query add() { replace Person { slug: \"new\" } }",
         "branch create review",
     ] {
         for fault in [OutputFault::AfterPrefix, OutputFault::Flush] {
@@ -1538,15 +1538,18 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 .join("graph.omni")
                 .to_string_lossy()
                 .into_owned();
-            omnigraph::db::Omnigraph::init(&uri, "node Person { slug: String @key }\n")
-                .await
-                .unwrap();
+            omnigraph::db::Omnigraph::init(
+                &uri,
+                "node Person { slug: String @key @index(fulltext) }\n",
+            )
+            .await
+            .unwrap();
             let client = GraphClient::embedded_test(uri.clone(), None);
             client
                 .mutate(
                     None,
                     None,
-                    "query add() { insert Person { slug: \"one\" } }",
+                    "query add() { replace Person { slug: \"one\" } }",
                     None,
                     None,
                     None,
@@ -1930,7 +1933,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
                 graph.mutate(
                     None,
                     None,
-                    "query add() { insert Person { slug: \"never-written\" } }",
+                    "query add() { replace Person { slug: \"never-written\" } }",
                     None,
                     None,
                     None,
@@ -2050,7 +2053,7 @@ async fn base_opens_a_graph_shallow_clone_and_leaves_the_base_unchanged() {
     omnigraph::db::Omnigraph::init(&base, "node Person { slug: String @key }")
         .await
         .unwrap();
-    let insert = |slug: &str| format!("query add() {{ insert Person {{ slug: \"{slug}\" }} }}");
+    let insert = |slug: &str| format!("query add() {{ replace Person {{ slug: \"{slug}\" }} }}");
     let (seeded, _, _) = run_cli(&[
         "omnigraph",
         "mutate",
@@ -2177,7 +2180,7 @@ async fn stats_that_cannot_be_written_fails_after_the_mutation_committed() {
         "--stats",
         stats.to_str().unwrap(),
         "-e",
-        "query add() { insert Person { slug: \"a\" } }",
+        "query add() { replace Person { slug: \"a\" } }",
         "--json",
     ])
     .await;

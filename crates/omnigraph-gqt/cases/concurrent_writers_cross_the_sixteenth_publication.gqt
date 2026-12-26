@@ -24,7 +24,7 @@ node Person {
 
 --- loop $i 1 12
 --- mutate
-query bump($n: I32) { update Person set { age: $n } where name = "alice" }
+query bump($n: I32) { match { $x: Person, $x.name = "alice" } update $x set { age: $n } }
 --- params
 {"n": ${i}}
 --- expect affected: nodes=1 edges=0

@@ -114,7 +114,9 @@ five more changes like this one?**
    carrier cannot appear in a declared property, parameter or public result.
    Mutation statements retain the compiler-selected node or edge target;
    execution does not choose again when both namespaces contain the same name.
-   Binding validates every declared parameter, including unused declarations;
+   Binding validates every declared parameter, including unused declarations,
+   against one table of the written values each declared type accepts
+   (`formal/GQ/Spec/Bind.lean`), which a law holds every binder to;
    replay validates used values against the retained leaves. Projection fields
    come from those declarations, including empty results. Opened Lance fields
    must match the accepted storage schema in type and nullability. Derived

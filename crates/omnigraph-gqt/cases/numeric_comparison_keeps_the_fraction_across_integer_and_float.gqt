@@ -22,10 +22,9 @@ node Person {
 {"type":"Person","data":{"slug":"a","age":2,"score":2.7,"adult":true}}
 
 --- query
-set engine = v2;
 query projected() {
     match { $p: Person }
-    return { 2 = 2.7 as same, $p.age = 2.7 as row_same, 2.7 = $p.age as swapped, $p.age < 2.7 as below, 2.0 = $p.age as whole }
+    return { 2 = 2.7 as $same, $p.age = 2.7 as $row_same, 2.7 = $p.age as $swapped, $p.age < 2.7 as $below, 2.0 = $p.age as $whole }
 }
 
 --- expect unordered
@@ -40,7 +39,8 @@ whole: Bool
 
 --- mutate
 query assign($age: I64) {
-    update Person set { adult: $age = 2.7 } where slug = "a"
+    match { $x: Person, $x.slug = "a" }
+    update $x set { adult: $age = 2.7 }
 }
 
 --- params
@@ -61,9 +61,8 @@ query stored() {
 p.adult: Bool
 
 --- query
-set engine = v2;
 query pushed_filter() {
-    match { $p: Person  $p.age = 2.7 }
+    match { $p: Person, $p.age = 2.7 }
     return { $p.slug }
 }
 
@@ -73,9 +72,8 @@ query pushed_filter() {
 p.slug: String
 
 --- query
-set engine = v2;
 query pushed_filter_below() {
-    match { $p: Person  $p.age < 2.7 }
+    match { $p: Person, $p.age < 2.7 }
     return { $p.slug }
 }
 
@@ -87,14 +85,15 @@ p.slug: String
 
 --- mutate
 query pushed_mutation() {
-    update Person set { adult: true } where age = 2.7
+    match { $x: Person, $x.age = 2.7 }
+    update $x set { adult: true }
 }
 
 --- expect affected: nodes=0 edges=0
 
 --- query
 query negated_column_comparison() {
-    match { $p: Person  not { $p.age < $p.score } }
+    match { $p: Person, not coalesce($p.age < $p.score, false) }
     return { $p.slug }
 }
 

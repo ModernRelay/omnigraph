@@ -19,7 +19,7 @@ crates/omnigraph-catalog/src/unpublished.rs UNPUBLISHED_PROPERTY_VERSION Unpubli
 "graph.merge_input_tag" = "crates/omnigraph-core/src/branch_names.rs MERGE_INPUT_PREFIX"
 "graph.insert_absence" = "crates/omnigraph/src/table_store.rs INSERT_ABSENCE_V1"
 "graph.no_by_source_delete" = "crates/omnigraph/src/table_store.rs NO_BY_SOURCE_DELETE_V1"
-"graph.fts_compat" = "crates/omnigraph-core/src/fts_compat.rs FORMAT_VERSION Certificate.format_version CertificateVersion.format_version"
+"graph.fts_compat" = "crates/omnigraph-core/src/fts_compat.rs CERTIFICATE_FORMAT_VERSION Certificate.format_version CertificateVersion.format_version"
 
 "graph.schema_ir" = """
 crates/omnigraph-compiler/src/catalog/schema_ir.rs SCHEMA_IR_VERSION_FEATURES SchemaIR.ir_version
@@ -144,3 +144,5 @@ crates/omnigraph-cli/src/managed/data.rs parse_identity_claims::claims.version==
 crates/omnigraph-server/src/data_tokens.rs IdentityTokenClaims.version TrustDocument.version from_json::document.version!=1 valid_identity_claims::claims.version==2
 crates/omnigraph-server/src/oidc_identity.rs Document.version parse::doc.version!=1
 """
+"Native Lance posting format chosen for index construction" = "crates/omnigraph-core/src/fts_analysis.rs NATIVE_POSTING_FORMAT"
+"Refusal diagnostic for pre-profile certificates after registry rejection" = "crates/omnigraph-core/src/fts_compat.rs FORMAT_VERSION_DEFAULT_ANALYSIS"

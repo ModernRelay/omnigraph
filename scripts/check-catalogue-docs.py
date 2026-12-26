@@ -22,19 +22,19 @@ DOC = pathlib.Path(__file__).resolve().parent.parent / "docs" / "user" / "querie
 
 INVENTORIES = {
     "operators": (
-        "query rows() { match { $o: @Operator } return { $o.name as name, $o.inputs as inputs } order { $o.name } }",
+        "query rows() { match { $o: @Operator } return { $o.name as $name, $o.inputs as $inputs } order { $o.name } }",
         ["name", "inputs"],
     ),
     "passes": (
-        "query rows() { match { $p: @Pass } return { $p.position as position, $p.name as name } order { $p.position } }",
+        "query rows() { match { $p: @Pass } return { $p.position as $position, $p.name as $name } order { $p.position } }",
         ["position", "name"],
     ),
     "settings": (
-        "query rows() { match { $s: @Setting } return { $s.name as name, $s.kind as kind, $s.default as default, $s.scope as scope } order { $s.name } }",
+        "query rows() { match { $s: @Setting } return { $s.name as $name, $s.kind as $kind, $s.default as $default, $s.scope as $scope } order { $s.name } }",
         ["name", "kind", "default", "scope"],
     ),
     "logical_kinds": (
-        "query rows() { match { $k: @LogicalKind } return { $k.name as name, $k.coverage as coverage } order { $k.name } }",
+        "query rows() { match { $k: @LogicalKind } return { $k.name as $name, $k.coverage as $coverage } order { $k.name } }",
         ["name", "coverage"],
     ),
 }

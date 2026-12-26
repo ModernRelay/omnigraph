@@ -350,6 +350,8 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph/fingerprint/mod.rs", "fingerprint"),
     ("db/omnigraph/fingerprint/mod.rs", "fingerprint_for_bench"),
     ("db/omnigraph.rs", "export_jsonl"),
+    ("db/omnigraph.rs", "export_jsonl_at"),
+    ("db/omnigraph.rs", "query_catalog"),
     ("db/omnigraph.rs", "export_jsonl_to_writer"),
     ("db/omnigraph.rs", "export_jsonl_unordered_to_writer"),
     ("db/omnigraph.rs", "graph_index"),
@@ -938,8 +940,8 @@ gateway_surfaces! {
         "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
         "count_rows", "scan_with_pending", "scan_with_pending_materialized_blobs",
         "scan_update_matches",
-        "first_row_id_for_filter", "table_state", "has_btree_index",
-        "has_fts_index", "has_fts_postings", "has_vector_index", "root_uri", "dataset_uri", "scan_stream",
+        "first_row_id_for_filter", "table_state", "has_btree_index", "has_scalar_index",
+        "has_fts_index", "has_fts_postings", "has_vector_index_for", "root_uri", "dataset_uri", "scan_stream",
         "scan_stream_bounded", "scan_stream_for_rewrite_bounded",
         "scan_proven_insert_delta_bounded",
         "preflight_external_blob_uris", "prepare_keyed_write_batch_with_preflight",
@@ -960,7 +962,7 @@ gateway_surfaces! {
         "commit_staged_detached",
     ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("detached full-text declaration of a schema-declared index")) => [
-        "commit_full_text_declarations",
+        "commit_full_text_declarations", "commit_full_text_redeclarations",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::ReadOrPure => [
         "session", "validate_initial_empty_table",
@@ -975,8 +977,8 @@ gateway_surfaces! {
         "count_rows", "promotion_check",
         "dataset_version", "table_state", "scan_with_pending",
         "scan_with_pending_materialized_blobs", "scan_update_matches",
-        "has_btree_index", "has_fts_index", "has_fts_postings",
-        "has_vector_index", "first_row_id_for_filter",
+        "has_btree_index", "has_scalar_index", "has_fts_index", "has_fts_postings",
+        "has_vector_index_for", "first_row_id_for_filter",
         "with_external_blob_policy", "preflight_external_blob_uris", "external_source",
         "probe_external_source",
         "preflight_persisted_blob_selection", "prepare_keyed_write_batch_with_preflight",
@@ -1001,7 +1003,7 @@ gateway_surfaces! {
         "commit_staged_detached",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("detached full-text declaration of a schema-declared index")) => [
-        "commit_full_text_declarations",
+        "commit_full_text_declarations", "commit_full_text_redeclarations",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::EphemeralScratch) => [
         "append_or_create_batch", "create_empty_dataset", "write_dataset",
@@ -1011,10 +1013,10 @@ gateway_surfaces! {
         "covers_no_fragment", "is_untrained_full_text", "key_column_index_coverage", "has_unindexed_fragments",
         "user_indices_for_column",
         "has_btree_index_on", "has_fts_index_on", "has_fts_postings_on", "has_vector_index_on",
+        "has_scalar_index_on",
         "current_fragments", "is_btree_index", "key_column_coverage", "key_column_uncovered_tail",
         "key_column_covered_fragments",
-        "full_text_segments_to_verify", "verify_full_text_for_fields", "user_segments_for_field",
-        "is_btree_details", "is_vector_index",
+        "user_segments_for_field", "is_btree_details", "is_vector_index",
     ],
     "omnigraph-core/staging.rs" => "(free fn)" => GatewayDisposition::ReadOrPure => [
         "is_detached_version",
@@ -1167,17 +1169,17 @@ durable_calls! {
     ("storage_layer.rs", ".commit_staged_create_exact(", 1, WriteProtocol::Exact("sealed TableStorage create forwarding")),
     ("storage_layer.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
     ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 1, WriteProtocol::ReadOnlyAccess),
-    ("storage_layer.rs", ".dataset()", 39, WriteProtocol::Composed("sealed TableStorage forwarding")),
-    ("storage_layer.rs", ".into_arc()", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
-    ("storage_layer.rs", "SnapshotHandle::new(", 3, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", ".dataset()", 40, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", ".into_arc()", 5, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", "SnapshotHandle::new(", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("table_store.rs", "Dataset::write(", 2, WriteProtocol::EphemeralScratch),
     ("table_store.rs", "DeleteBuilder::from_expr(", 1, WriteProtocol::Composed("staged delete primitive")),
     ("table_store.rs", ".extend_deletions(", 1, WriteProtocol::Composed("staged delete primitive over row addresses its caller's scan captured: Lance's DeleteBuilder after its scan")),
     ("table_store.rs", "InsertBuilder::new(", 4, WriteProtocol::Composed("staged insert primitive, and the branch-merge scratch append of `append_or_create_batch`, written uncommitted and committed through `commit_builder` so the scratch commit carries the same timeout policy")),
     ("table_store.rs", "MergeInsertBuilder::try_new(", 1, WriteProtocol::Composed("staged merge primitive")),
     ("table_store.rs", "commit_builder(", 3, WriteProtocol::Composed("staged commit primitive, and the branch-merge scratch append's commit")),
-    ("table_store.rs", ".create_index_builder(", 6, WriteProtocol::Composed("staged index primitive, ADR 0067 whole-rebuild fold and untrained full-text declaration")),
-    ("table_store.rs", ".execute_uncommitted(", 12, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
+    ("table_store.rs", ".create_index_builder(", 7, WriteProtocol::Composed("staged index primitive, ADR 0067 whole-rebuild fold and untrained full-text declaration")),
+    ("table_store.rs", ".execute_uncommitted(", 13, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
     ("table_store.rs", ".delete(", 1, WriteProtocol::Composed("discard of a refused overwrite's own uncommitted fragment files under the dataset's `data/`, named by the finished writers' transactions and referenced by no manifest; a file that stays is logged and left to cleanup, the refusal still wins")),
     ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached merge chain")),
     ("exec/merge.rs", ".dataset()", 1, WriteProtocol::Composed("record deleted IDs against the held table snapshot; the merge-input tags are bound through the captured manifest probe, which hands out no dataset")),
@@ -1185,7 +1187,7 @@ durable_calls! {
     ("db/omnigraph/schema_apply.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("detached metadata-only schema evolution + #721 promotion fragment rewrite + incompatible original-empty-table retry")),
     ("db/omnigraph/table_ops.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached index batch")),
     ("exec/staging.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("Mutation/Load detached staging (ADR 0067)")),
-    ("exec/staging.rs", ".dataset()", 2, WriteProtocol::Exact("Mutation/Load detached staging (ADR 0067)")),
+    ("exec/staging.rs", ".dataset()", 3, WriteProtocol::Exact("Mutation/Load detached staging (ADR 0067)")),
     ("exec/mutation.rs", "commit_updates_on_branch_with_expected(", 1, MUTATION_V9),
     ("loader/mod.rs", "commit_updates_on_branch_with_expected(", 1, LOAD_V9),
     ("exec/merge.rs", "commit_updates_on_branch_with_expected(", 1, MERGE_V9),
@@ -3585,14 +3587,14 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "instrumentation.rs: omnigraph_core::instrumentation::with_query_io_probes",
     "instrumentation.rs: omnigraph_core::instrumentation::with_query_memory_limit",
     "instrumentation.rs: omnigraph_core::instrumentation::with_query_memory_probes",
-    "instrumentation.rs: omnigraph_core::instrumentation::with_rrf_gate_subset_drop",
     "instrumentation.rs: omnigraph_core::instrumentation::with_stage_write_probes",
     "lib.rs: lance_access::object_store_seam",
     "lib.rs: lance_access::store_registry as dst_lance_store_registry",
     "lib.rs: omnigraph_core::dst_clock",
     "lib.rs: omnigraph_core::dst_gate",
     "lib.rs: omnigraph_core::dst_ids",
-    "lib.rs: omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION",
+    "lib.rs: omnigraph_core::fts_analysis::measured as fts_measured_analysis",
+    "lib.rs: omnigraph_core::fts_compat::CERTIFICATE_FORMAT_VERSION as FTS_CERTIFICATE_FORMAT_VERSION",
     "catalog_format.rs: omnigraph_catalog::catalog_format::CatalogFormat",
     "catalog_format.rs: omnigraph_catalog::catalog_format::configure_default",
     "graph_log.rs: omnigraph_catalog::graph_log::entries_appended",
@@ -4790,6 +4792,7 @@ fn lance_batched_blob_read_call_counts_are_pinned() {
                 "db/omnigraph/export.rs".to_string(),
                 1
             ),
+            ("managed_blob_payloads", "exec/blob_copy.rs".to_string(), 1),
             ("managed_blob_payloads", "table_store.rs".to_string(), 1),
             ("read_blobs", "table_store.rs".to_string(), 1),
             ("take_blobs", "blob.rs".to_string(), 1),
@@ -5912,8 +5915,10 @@ fn test_util_pin_follows_local_features_and_inherited_aliases() {
 const SPLIT_CRATE_PACKAGES: &[&str] = &["omnigraph-core", "omnigraph-catalog"];
 
 /// Crates outside the split whose own `test-util` gates a test seam
-/// (`omnigraph-cluster`: `read_serving_snapshot_with_display_root`).
-const TEST_UTIL_SEAM_PACKAGES: &[&str] = &["omnigraph-cluster"];
+/// (`omnigraph-cluster`: `read_serving_snapshot_with_display_root`) or a
+/// test-only module (`omnigraph-compiler`: `arbitrary`, the generated laws'
+/// shared generators).
+const TEST_UTIL_SEAM_PACKAGES: &[&str] = &["omnigraph-cluster", "omnigraph-compiler"];
 
 #[test]
 fn test_util_pin_covers_the_cluster_seam() {

@@ -44,7 +44,7 @@ query add_d1() { insert Person { name: "d1", age: 101 } }
 --- expect error: outcome is in doubt
 
 --- query
-query after_d1() { match { $p: Person } return { count($p) as n } }
+query after_d1() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 15}
 --- expect shape
@@ -66,7 +66,7 @@ query add_d2() { insert Person { name: "d2", age: 102 } }
 --- expect error: outcome is in doubt
 
 --- query
-query after_d2() { match { $p: Person } return { count($p) as n } }
+query after_d2() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 16}
 --- expect shape
@@ -88,7 +88,7 @@ query add_d3() { insert Person { name: "d3", age: 103 } }
 --- expect error: outcome is in doubt
 
 --- query
-query after_d3() { match { $p: Person } return { count($p) as n } }
+query after_d3() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 17}
 --- expect shape
@@ -101,7 +101,7 @@ query add_last() { insert Person { name: "last", age: 104 } }
 --- restart
 
 --- query
-query cold() { match { $p: Person } return { count($p) as n } }
+query cold() { match { $p: Person } return { count($p) as $n } }
 --- expect unordered
 {"n": 18}
 --- expect shape

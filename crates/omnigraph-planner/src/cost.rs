@@ -7,7 +7,7 @@
 use std::collections::HashMap;
 
 use omnigraph_compiler::ir::{IRExpr, ValidateCheck};
-use omnigraph_compiler::query::ast::{CompOp, Literal};
+use omnigraph_compiler::query::value::{CompOp, Literal};
 use omnigraph_compiler::types::Direction;
 use serde::{Deserialize, Serialize, Serializer};
 
@@ -108,6 +108,45 @@ pub const HASH_JOIN_RATIO: u64 = 16;
 /// The hash join holds its build side twice plus the hash table, so the build
 /// side may take at most one part in this many of the memory pool.
 pub const HASH_JOIN_POOL_DIVISOR: u64 = 4;
+
+/// How an exact `bm25` `Score` scores its population. `OnePass` keeps, as
+/// its corpus pass reads the field, each matching document's identity,
+/// token count and alternatives (the match table), scores them after the
+/// pass and gives a row its score by identity. `TwoPass` keeps nothing per
+/// document: the corpus pass counts only the statistics, then the
+/// population's own text is read again by identity and analyzed row by
+/// row. The plan declares `TwoPass` as the fallback of `OnePass`; the run
+/// takes it when the match table would outgrow [`bm25_match_table_bytes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Bm25Pass {
+    OnePass,
+    TwoPass,
+}
+
+impl Bm25Pass {
+    /// The side a run may take instead of `self`: `two_pass` under a
+    /// `one_pass`, nothing under a `two_pass`.
+    pub fn declared_fallback(self) -> Option<Self> {
+        match self {
+            Self::OnePass => Some(Self::TwoPass),
+            Self::TwoPass => None,
+        }
+    }
+}
+
+/// The one-pass `bm25`'s match table may hold at most one part in this many
+/// of the memory pool, as a hash join's build side does: past it the score
+/// falls back to its two-pass side.
+pub const BM25_TABLE_POOL_DIVISOR: u64 = 4;
+
+/// The bytes an exact `bm25`'s match table may hold under a query pool of
+/// `pool` bytes, the plan's recorded memory limit: a quarter. The planner
+/// declares it as the `Score` node's `retained_limit`; the operator switches
+/// to its two-pass side when the next matching document would pass it.
+pub fn bm25_match_table_bytes(pool: u64) -> u64 {
+    (pool / BM25_TABLE_POOL_DIVISOR).max(1)
+}
 
 /// A query's return-only columns are fetched by row address for the rows a
 /// root `limit` keeps once the binding's table holds more than this many
@@ -684,19 +723,19 @@ fn bounded_property<'a>(
 ) -> Option<(&'a str, u64)> {
     let (left, op, right) = filter.comparison_parts()?;
     fn constant(expr: &IRExpr) -> bool {
-        match expr {
+        omnigraph_compiler::stack::deep(|| match expr {
             IRExpr::Literal(_, _) | IRExpr::Param(_, _) => true,
             IRExpr::Cast { expr, .. } => constant(expr),
             _ => false,
-        }
+        })
     }
     fn list_len(expr: &IRExpr, source: &dyn PlanSource) -> Option<usize> {
-        match expr {
+        omnigraph_compiler::stack::deep(|| match expr {
             IRExpr::Literal(Literal::List(items), _) => Some(items.len()),
             IRExpr::Param(name, _) => source.list_parameter_len(name),
             IRExpr::Cast { expr, .. } => list_len(expr, source),
             _ => None,
-        }
+        })
     }
     let of_binding = |expr: &'a IRExpr| match expr {
         IRExpr::PropAccess {
@@ -794,9 +833,8 @@ pub enum EstimateRule {
         hops: u32,
         ceiling: u64,
     },
-    /// A node that keeps its input's estimate (a filter, projection, sort, diff, text
-    /// search, rank fusion, anti join, aggregate, validation or column hydration); `narrows`
-    /// marks the ones that only remove rows, so an exact input is at most.
+    /// A node that keeps its input's estimate. When `narrows` is true,
+    /// an exact input count becomes an upper bound.
     PassThrough {
         input_rows: u64,
         input_kind: EstimateKind,
@@ -813,6 +851,11 @@ pub enum EstimateRule {
         input_rows: u64,
         input_kind: EstimateKind,
         k: Option<u64>,
+    },
+    /// Total input rows of a bag union or the candidate arms of a fusion.
+    InputSum {
+        inputs: Vec<(u64, EstimateKind)>,
+        deduplicate: bool,
     },
     /// A join: the product of its two sides.
     JoinProduct { left_rows: u64, right_rows: u64 },
@@ -846,6 +889,23 @@ impl EstimateRule {
                 if !factors.is_empty() {
                     EstimateKind::Estimate
                 } else if key_bound.is_some() || unique_bound.is_some() || *unbounded_filters > 0 {
+                    EstimateKind::AtMost
+                } else {
+                    EstimateKind::Exact
+                }
+            }
+            Self::InputSum {
+                inputs,
+                deduplicate,
+            } => {
+                if inputs
+                    .iter()
+                    .any(|(_, kind)| *kind == EstimateKind::Estimate)
+                {
+                    EstimateKind::Estimate
+                } else if *deduplicate
+                    || inputs.iter().any(|(_, kind)| *kind == EstimateKind::AtMost)
+                {
                     EstimateKind::AtMost
                 } else {
                     EstimateKind::Exact
@@ -1022,6 +1082,18 @@ impl<'a> Estimator<'a> {
             let record = estimator.record_under(input, outer_rows)?;
             Some((record.rows, record.kind()))
         };
+        let input_sum = |inputs: Vec<(u64, EstimateKind)>, deduplicate| {
+            let rows = inputs
+                .iter()
+                .fold(0u64, |total, (n, _)| total.saturating_add(*n));
+            (
+                rows,
+                EstimateRule::InputSum {
+                    inputs,
+                    deduplicate,
+                },
+            )
+        };
         let (rows, rule) = match plan.node(node)? {
             LogicalNode::TableScan { input, spec } => {
                 let (bound, scan) = scan_estimate(spec, source)?;
@@ -1044,9 +1116,9 @@ impl<'a> Estimator<'a> {
                     None => (bound, scan),
                 }
             }
-            LogicalNode::MetadataCount { .. } | LogicalNode::FragmentWrite { .. } => {
-                (1, EstimateRule::Constant { rows: 1 })
-            }
+            LogicalNode::Unit
+            | LogicalNode::MetadataCount { .. }
+            | LogicalNode::FragmentWrite { .. } => (1, EstimateRule::Constant { rows: 1 }),
             LogicalNode::Expand {
                 input,
                 edges,
@@ -1091,7 +1163,8 @@ impl<'a> Estimator<'a> {
             }
             LogicalNode::Filter { input, .. }
             | LogicalNode::RowDiff { input, .. }
-            | LogicalNode::TextSearch { input, .. }
+            | LogicalNode::TargetCut { input, .. }
+            | LogicalNode::Score { input, .. }
             | LogicalNode::AntiJoin { input, .. }
             | LogicalNode::Aggregate { input, .. } => {
                 let (input_rows, input_kind) = input_of(self, *input)?;
@@ -1107,7 +1180,7 @@ impl<'a> Estimator<'a> {
             LogicalNode::Projection { input, .. }
             | LogicalNode::Sort { input, .. }
             | LogicalNode::Ordered { input, .. }
-            | LogicalNode::RankFuse { input, .. }
+            | LogicalNode::Let { input, .. }
             | LogicalNode::Validate { input, .. } => {
                 let (input_rows, input_kind) = input_of(self, *input)?;
                 (
@@ -1157,7 +1230,21 @@ impl<'a> Estimator<'a> {
                 let rows = outer_rows?;
                 (rows, EstimateRule::OuterRows { rows })
             }
-            LogicalNode::MergeClassify { .. } => return None,
+            LogicalNode::Correlate { .. } | LogicalNode::MergeClassify { .. } => return None,
+            LogicalNode::OptionalJoin { input, .. } => {
+                // Multiple matches can expand an outer row, so this is only a heuristic.
+                let (rows, _) = input_of(self, *input)?;
+                (rows, EstimateRule::OuterRows { rows })
+            }
+            LogicalNode::Union { left, right, .. } => {
+                input_sum(vec![input_of(self, *left)?, input_of(self, *right)?], false)
+            }
+            LogicalNode::Fuse { arms, .. } => input_sum(
+                arms.iter()
+                    .map(|arm| input_of(self, arm.input))
+                    .collect::<Option<Vec<_>>>()?,
+                true,
+            ),
             LogicalNode::CsvSource { spec } => (
                 spec.estimated_rows,
                 EstimateRule::SourceBound {
@@ -1898,7 +1985,7 @@ mod cast_bound_tests {
             ty: ty(ScalarType::I64),
         };
         let constant = IRExpr::Cast {
-            expr: Box::new(IRExpr::Literal(Literal::Float(1.0), ty(ScalarType::F64))),
+            expr: Box::new(IRExpr::Literal(Literal::Integer(1), ty(ScalarType::I32))),
             ty: ty(ScalarType::I64),
         };
         let filter = IRExpr::comparison(property.clone(), CompOp::Eq, constant);

@@ -1,10 +1,9 @@
 # Authorization and actors
 
 Omnigraph uses Cedar policy bundles to authorize graph, server, and cluster
-configuration actions.
-Policies are declared in `cluster.yaml` and installed by `cluster apply`.
-Servers load applied policies at startup and activate policy changes during
-live deployment, including changes to existing graphs.
+configuration actions. Policies are declared in `cluster.yaml` and installed by
+`cluster apply`. Servers load applied policies at startup and activate policy
+changes during live deployment, including changes to existing graphs.
 
 ## Actions
 
@@ -14,7 +13,7 @@ Each graph action supports the following [branch scopes](#branch-scopes).
 |---|---|---|
 | `read` | Queries, snapshots, branches and commits | `branch_scope` |
 | `export` | Snapshot export | `branch_scope` |
-| `change` | Mutations, loads and source metadata probes for `explain load csv` | `branch_scope` |
+| `change` | Mutations, loads and source metadata probes for `explain load csv`; a mutation with a `match` also needs `read` on its branch | `branch_scope` |
 | `schema_apply` | Schema changes | `target_branch_scope` |
 | `branch_create` | Branch creation | `branch_scope`, `target_branch_scope`, or both |
 | `branch_delete` | Branch deletion | `target_branch_scope` |
@@ -46,8 +45,12 @@ use `deploy`, adding `policy_manage` for graph policy changes and
 and graph deletions also need `read` and `schema_apply` on `main`.
 The reserved graph `admin` action does not grant cluster management.
 
-A stored mutation requires both `invoke_query` and `change`. A stored read
-requires `invoke_query` and `read`.
+Stored reads and mutations also need `invoke_query`. A read needs `read`.
+A mutation needs `change` and, if any group has a `match`, `read` on its
+target branch. Counts and failures can reveal what the selection read.
+The engine checks both grants before it can create a missing branch.
+Embedded, CLI, HTTP and MCP writes follow the same rule. The server
+returns `403 forbidden` for either missing grant.
 
 `maintain` lets an automation account compact a graph without the right to
 write data (`change`) or delete history (`reclaim`). The engine checks
@@ -210,13 +213,12 @@ group. Cluster reports flag incomplete indirect read warnings above 16 MiB
 with `policy_analysis_failed`. Warnings are advisory. To reject a change, declare
 [cluster policy invariants](policy-changes.md#block-unwanted-changes).
 
-An actor who cannot query or export protected `main` might be able to
-create an unprotected branch from it and query the inherited snapshot.
-Check all of the actor's groups together. The check includes export,
-merge and possible future branches. It excludes creating `main`, which
-already exists. A load that forks requires the same creation grant.
-The check does not predict which rows survive a merge or consider sharing
-between different actors.
+An actor who cannot query or export protected `main` might be able to create an
+unprotected branch from it and query the inherited snapshot. Check all of the
+actor's groups together. The check includes export, merge and possible future
+branches. It excludes creating `main`, which already exists. A load that forks
+requires the same creation grant. The check does not predict which rows survive
+a merge or consider sharing between different actors.
 
 Before changing grants, [compare the applied and proposed policies](policy-changes.md)
 with `cluster plan`. Someone who can create a branch today might gain

@@ -1314,7 +1314,9 @@ fn optimize_json_succeeds_on_local_graph() {
         &schema,
         fs::read_to_string(fixture("test.pg"))
             .unwrap()
-            .replace("age: I32?", "age: I32?\n    embedding: Vector(4)? @index"),
+            .replace("age: I32?", "age: I32?\n    embedding: Vector(4)? @index")
+            // The keys declare full text, which the rebuild below replaces.
+            .replace("name: String @key", "name: String @key @index(fulltext)"),
     )
     .unwrap();
     output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
@@ -1368,7 +1370,8 @@ fn optimize_json_succeeds_on_local_graph() {
     assert_eq!(
         rebuilt["warnings"],
         serde_json::json!([
-            "Full-text indexes were rebuilt with the default English analyzer; any previous custom tokenizer settings were replaced."
+            "Full-text indexes were rebuilt with each property's analyzer profile (english_v1 where none is declared); any previous custom tokenizer settings were replaced.",
+            "Binaries before this release refuse full-text reads on this graph from now on; that binary's own `omnigraph index rebuild --kind full-text` restores them."
         ])
     );
     assert_eq!(
@@ -1400,7 +1403,11 @@ fn optimize_json_succeeds_on_local_graph() {
     let human = stdout_string(&human_output);
     let stderr = String::from_utf8(human_output.stderr).unwrap();
     assert!(
-        stderr.contains("warning: Full-text indexes were rebuilt with the default English analyzer; any previous custom tokenizer settings were replaced."),
+        stderr.contains("warning: Full-text indexes were rebuilt with each property's analyzer profile (english_v1 where none is declared); any previous custom tokenizer settings were replaced."),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: Binaries before this release refuse full-text reads on this graph from now on; that binary's own `omnigraph index rebuild --kind full-text` restores them."),
         "{stderr}"
     );
     assert!(
@@ -1582,8 +1589,9 @@ fn direct_writer_claim_ends_with_its_command_issue_1528() {
 }
 
 /// `index build` builds the declared indexes a branch lacks (a type whose
-/// first rows land on the branch) and refreshes a BTREE whose coverage lags
-/// the branch's new rows, in one publication on that branch only. Full-text
+/// first rows land on the branch) and refreshes each BTREE and NGRAM whose
+/// coverage lags the branch's new rows, in one publication on that branch
+/// only. Full-text
 /// coverage is reported pending with the rebuild that refreshes it, and a
 /// second run publishes nothing.
 #[test]
@@ -1591,11 +1599,17 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     let schema = temp.path().join("schema.pg");
+    // `Tag` carries each String declaration: a `@key` alone builds a BTREE, a
+    // plain `@index` an NGRAM and a BTREE, and `@index(fulltext)` its full
+    // text beside them. `Person.name` declares full text, whose coverage the
+    // feature row leaves lagging.
     fs::write(
         &schema,
         format!(
-            "{}\nnode Tag {{\n    slug: String @key\n    rank: I64 @index\n}}\n",
-            fs::read_to_string(fixture("test.pg")).unwrap()
+            "{}\nnode Tag {{\n    slug: String @key\n    rank: I64 @index\n    label: String? @index\n    body: String? @index(fulltext)\n}}\n",
+            fs::read_to_string(fixture("test.pg"))
+                .unwrap()
+                .replace("name: String @key", "name: String @key @index(fulltext)")
         ),
     )
     .unwrap();
@@ -1626,8 +1640,8 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     fs::write(
         &rows,
         concat!(
-            "{\"type\":\"Tag\",\"data\":{\"slug\":\"graphs\",\"rank\":1}}\n",
-            "{\"type\":\"Tag\",\"data\":{\"slug\":\"search\",\"rank\":2}}\n",
+            "{\"type\":\"Tag\",\"data\":{\"slug\":\"graphs\",\"rank\":1,\"label\":\"g\",\"body\":\"graph text\"}}\n",
+            "{\"type\":\"Tag\",\"data\":{\"slug\":\"search\",\"rank\":2,\"label\":\"s\",\"body\":\"search text\"}}\n",
             "{\"type\":\"Person\",\"data\":{\"name\":\"Eve\",\"age\":41}}\n",
         ),
     )
@@ -1642,7 +1656,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
     let by_rank = temp.path().join("by_rank.gq");
     fs::write(
         &by_rank,
-        "explain query by_rank() {\n  match {\n    $t: Tag\n    $t.rank > 1\n  }\n  return { $t.slug }\n}\n",
+        "explain query by_rank() {\n  match { $t: Tag, $t.rank > 1 }\n  return { $t.slug }\n}\n",
     )
     .unwrap();
     assert_eq!(scan_access(&graph, &by_rank, "feature").0, "sequential");
@@ -1662,21 +1676,25 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
         built["indexes"],
         serde_json::json!([
             {"type_key": "node:Person", "property": "@id", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Person", "property": "name", "kind": "btree", "action": "refreshed"},
+            {"type_key": "node:Person", "property": "name", "kind": "ngram", "action": "refreshed"},
             {"type_key": "node:Tag", "property": "@id", "kind": "btree", "action": "built"},
+            {"type_key": "node:Tag", "property": "body", "kind": "btree", "action": "built"},
+            {"type_key": "node:Tag", "property": "body", "kind": "ngram", "action": "built"},
+            {"type_key": "node:Tag", "property": "body", "kind": "full_text", "action": "built"},
+            {"type_key": "node:Tag", "property": "label", "kind": "btree", "action": "built"},
+            {"type_key": "node:Tag", "property": "label", "kind": "ngram", "action": "built"},
             {"type_key": "node:Tag", "property": "rank", "kind": "btree", "action": "built"},
-            {"type_key": "node:Tag", "property": "slug", "kind": "full_text", "action": "built"},
+            {"type_key": "node:Tag", "property": "slug", "kind": "btree", "action": "built"},
         ])
     );
-    let pending = built["pending_indexes"].as_array().unwrap();
-    assert_eq!(pending.len(), 1, "{built}");
-    assert_eq!(pending[0]["type_key"], "node:Person");
-    assert_eq!(pending[0]["property"], "name");
-    let reason = pending[0]["reason"].as_str().unwrap();
+    // `Person.name`'s full-text index lags the branch's rows, but no read
+    // uses it, so it is not pending and the one-way full-text rebuild is not
+    // recommended.
+    assert_eq!(built["pending_indexes"], serde_json::json!([]), "{built}");
     assert!(
-        reason.contains(
-            "omnigraph index rebuild --kind full-text --target <target> --branch feature"
-        ),
-        "{reason}"
+        !built.to_string().contains("rebuild --kind full-text"),
+        "{built}"
     );
     let commit_id = built["graph_commit_id"].as_str().unwrap();
     let commit = parse_stdout_json(&output_success(
@@ -1704,10 +1722,7 @@ fn index_build_builds_missing_and_lagging_indexes_on_a_branch_issue_840() {
         human.contains("branch feature, 0 indexes built or refreshed"),
         "{human}"
     );
-    assert!(
-        human.contains("index pending on node type 'Person', property 'name'"),
-        "{human}"
-    );
+    assert!(!human.contains("index pending"), "{human}");
     assert!(
         human.contains("no-op; no graph commit published"),
         "{human}"
@@ -1884,14 +1899,18 @@ fn index_rebuild_json_noops_without_full_text_properties_issue_840() {
     assert_eq!(rebuilt["graph_commit_id"], Value::Null);
     assert_eq!(rebuilt["rebuilt_indexes"], serde_json::json!([]));
     assert_eq!(rebuilt["warnings"], serde_json::json!([]));
-    let retired = output_failure(
-        cli()
-            .arg("rebuild-full-text-indexes")
-            .arg("--target")
-            .arg(&graph),
-    );
-    assert_eq!(retired.status.code(), Some(64));
-    assert!(retired.stdout.is_empty());
+    for actor in [&[][..], &["--as", "act-writer"]] {
+        let retired = output_failure(
+            cli()
+                .arg("rebuild-full-text-indexes")
+                .arg("--target")
+                .arg(&graph)
+                .args(actor),
+        );
+        assert_eq!(retired.status.code(), Some(64));
+        assert!(retired.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&retired.stderr).contains("unrecognized subcommand"));
+    }
     let human_output = output_success(
         cli()
             .args(["index", "rebuild", "--kind", "full-text", "--target"])
@@ -2000,12 +2019,13 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    update Policy set { name: $name } where slug = $slug
+    match { $x: Policy, $x.slug = $slug }
+    update $x set { name: $name }
 }
 
 query list_policies() {
     match { $p: Policy }
-    return { $p.name $p.effectiveTo }
+    return { $p.name, $p.effectiveTo }
 }
 "#,
     );
@@ -2041,12 +2061,12 @@ query list_policies() {
         serde_json::json!({
             "result": [
                 {
-                    "name": "name",
+                    "name": "p.name",
                     "kind": "string",
                     "nullable": true
                 },
                 {
-                    "name": "effectiveTo",
+                    "name": "p.effectiveTo",
                     "kind": "datetime",
                     "nullable": true
                 }
@@ -2079,7 +2099,8 @@ node Person {
         &query_path,
         r#"
 query broken($slug: String) {
-    update Person set { missing: "nope" } where slug = $slug
+    match { $x: Person, $x.slug = $slug }
+    update $x set { missing: "nope" }
 }
 "#,
     );
@@ -2314,7 +2335,8 @@ node Policy {
         &query_path,
         r#"
 query update_policy($slug: String, $name: String) {
-    update Policy set { name: $name } where slug = $slug
+    match { $x: Policy, $x.slug = $slug }
+    update $x set { name: $name }
 }
 "#,
     );
@@ -2356,7 +2378,8 @@ node Policy {
         &query_path,
         r#"
 query bad_update($slug: String) {
-    update Policy set { priority_level: "high" } where slug = $slug
+    match { $x: Policy, $x.slug = $slug }
+    update $x set { priority_level: "high" }
 }
 "#,
     );
@@ -2376,6 +2399,101 @@ query bad_update($slug: String) {
     assert!(stdout.contains(
         "INFO  Lint complete: 1 queries processed (1 error(s), 0 warning(s), 0 info item(s))"
     ));
+
+    // A file declaring one name twice is refused whole, with the code.
+    write_query_file(
+        &query_path,
+        "query twice() { match { $x: Policy } return { $x.slug } }\n\
+         query twice() { match { $x: Policy } return { $x.name } }\n",
+    );
+    let output = output_failure(
+        cli()
+            .arg("lint")
+            .arg("--query")
+            .arg(&query_path)
+            .arg("--schema")
+            .arg(&schema_path),
+    );
+    let stdout = stdout_string(&output);
+    assert!(
+        stdout.contains("ERROR line 2, column 7: type error: T83: `twice` is declared twice"),
+        "{stdout}"
+    );
+}
+
+/// Lint reports edits against the source it read. Both successful lint and
+/// a refusal leave the file intact. No flag enables a writer.
+#[test]
+fn lint_reports_suggestions_without_changing_the_source() {
+    let temp = tempdir().unwrap();
+    let schema = temp.path().join("schema.pg");
+    write_file(&schema, "node Person { name: String @key }\n");
+    let path = temp.path().join("queries.gq");
+    let lint = || {
+        let mut cmd = cli();
+        cmd.args(["lint", "--json", "--query"])
+            .arg(&path)
+            .arg("--schema")
+            .arg(&schema);
+        cmd
+    };
+    let valid = "query q() { match { $p: Person } return { $p.name } order { $p.name asc } }\n";
+    let invalid = "query q() { match { $p: Person  $p.name != \"\" } return { $p.name } }\n";
+    let paging = "query q() { match { $p: Person } return { $p.name } offset 1 }\n";
+    for (source, code, status, applicability) in [
+        (valid, "L208", "ok", "machine_applicable"),
+        (invalid, "Q016", "error", "machine_applicable"),
+        (paging, "Q015", "error", "needs_review"),
+    ] {
+        write_query_file(&path, source);
+        let output = if status == "ok" {
+            output_success(&mut lint())
+        } else {
+            output_failure(&mut lint())
+        };
+        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["status"], status, "{report}");
+        assert!(report.get("fix").is_none(), "{report}");
+        let finding = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == code)
+            .unwrap_or_else(|| panic!("{report}"));
+        assert!(finding["fix"].is_string(), "{finding}");
+        assert_eq!(finding["suggestion"]["applicability"], applicability);
+        assert!(
+            !finding["suggestion"]["edits"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+    write_query_file(&path, invalid);
+    let directory = output_failure(
+        cli()
+            .args(["lint", "--query"])
+            .arg(temp.path())
+            .arg("--schema")
+            .arg(&schema),
+    );
+    assert!(
+        String::from_utf8_lossy(&directory.stderr).contains("is a directory"),
+        "{directory:?}"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+
+    for flag in ["--fix", "--review-fixes", "--dry-run", "--config"] {
+        let result = output_failure(lint().arg(flag));
+        assert_eq!(result.status.code(), Some(64), "{flag}: {result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr)
+                .contains(&format!("unexpected argument '{flag}'")),
+            "{flag}: {result:?}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+    }
 }
 
 #[test]
@@ -2499,6 +2617,95 @@ fn load_into_feature_branch_with_replace_mode_succeeds() {
     assert!(stdout.contains("branch feature"));
     assert!(stdout.contains("with replace"));
     assert!(stdout.contains("1 entities across 1 node types and 0 edge types"));
+}
+
+/// `--mode upsert` keeps the properties a record omits, `--mode replace`
+/// writes the whole entity and `--mode insert` fails on an existing key with
+/// nothing published; GQ 2's `append` and `merge` are refused at
+/// argument parsing with the mode that now means what they meant.
+#[test]
+fn load_modes_are_the_write_statements_issue_1278() {
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let age_of = |name: &str| -> Value {
+        let payload = parse_stdout_json(&output_success(
+            cli()
+                .arg("query")
+                .arg("--target")
+                .arg(&graph)
+                .arg("-e")
+                .arg(format!(
+                    "query q() {{ match {{ $p: Person, $p.name = \"{name}\" }} return {{ $p.age }} }}"
+                ))
+                .arg("--json"),
+        ));
+        payload["rows"][0]["p.age"].clone()
+    };
+    let rows = temp.path().join("partial.jsonl");
+    write_jsonl(&rows, r#"{"type":"Person","data":{"name":"Alice"}}"#);
+    let load = |mode: &str| {
+        let mut command = cli();
+        command
+            .arg("load")
+            .arg("--data")
+            .arg(&rows)
+            .arg("--mode")
+            .arg(mode)
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+
+    let upserted = output_success(&mut load("upsert"));
+    assert!(stdout_string(&upserted).contains("with upsert"));
+    assert_eq!(age_of("Alice"), 30, "upsert keeps the age the record omits");
+
+    let refused = output_failure(&mut load("insert"));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("upsert"),
+        "an insert load of an existing key names `upsert`: {refused:?}"
+    );
+    assert_eq!(
+        age_of("Alice"),
+        30,
+        "the refused insert load changed nothing"
+    );
+
+    output_success(&mut load("replace"));
+    assert_eq!(
+        age_of("Alice"),
+        Value::Null,
+        "replace writes the whole entity, the omitted age null"
+    );
+
+    for (old, new) in [("append", "insert"), ("merge", "replace")] {
+        let refused = output_failure(&mut load(old));
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains(&format!("the load mode `{old}` was removed"))
+                && stderr.contains(&format!("write `{new}`")),
+            "{old}: {stderr}"
+        );
+        // Under `--json` the refusal is the coded error `load csv` and the
+        // HTTP route give, naming the mode, never a usage text.
+        let refused = output_failure(load(old).arg("--json"));
+        assert_eq!(refused.status.code(), Some(1), "{old}: {refused:?}");
+        let body: Value = serde_json::from_slice(&refused.stdout)
+            .unwrap_or_else(|e| panic!("{old}: {e}: {refused:?}"));
+        assert_eq!(body["code"], "bad_request", "{body}");
+        assert_eq!(body["disposition"]["effects"], "none", "{body}");
+        assert_eq!(body["diagnostic"]["code"], "Q004", "{body}");
+        assert_eq!(body["diagnostic"]["fix"], format!("--mode {new}"), "{body}");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("write `{new}`")),
+            "{body}"
+        );
+    }
 }
 
 #[test]
@@ -2690,7 +2897,7 @@ fn export_jsonl_outputs_source_rows_for_selected_branch_and_type() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("append")
+            .arg("insert")
             .arg("--target")
             .arg(&graph),
     );
@@ -3111,7 +3318,7 @@ fn query_format_arrow_writes_a_query_s_batches_unless_stdout_is_a_terminal_issue
         cli()
             .args(["mutate", "--target"])
             .arg(graph.path())
-            .args(["-e", "query add() { insert Person { name: \"Eve\" } }"]),
+            .args(["-e", "query add() { replace Person { name: \"Eve\" } }"]),
     );
     let arrow_query = |source: &str| {
         let mut command = cli_process();
@@ -3354,7 +3561,7 @@ fn csv_query_output_round_trips_through_load_csv() {
     );
 
     let read = "query q() { match { $x: X } \
-                return { $x.slug as slug, $x.s as s, $x.n as n } order { $x.slug } }";
+                return { $x.slug as $slug, $x.s as $s, $x.n as $n } order { $x.slug } }";
     let csv = stdout_string(&output_success(
         cli()
             .arg("query")
@@ -3502,9 +3709,9 @@ fn ranked_read_reports_its_ranking_in_json_and_jsonl() {
         &queries,
         r#"
 query scored($q: String) {
-    match { $d: Doc }
-    return { $d.slug, bm25($d.title, $q) as relevance }
-    order { bm25($d.title, $q) }
+    match { let $pop = { match { $d: Doc } return { $d } }, from bm25($pop, $d.title, $q) as $score }
+    return { $d.slug, $score as $relevance }
+    order { $score desc }
     limit 2
 }
 "#,
@@ -3551,7 +3758,7 @@ fn change_json_outputs_affected_counts_and_persists() {
         &mutation_file,
         r#"
 query insert_person($name: String, $age: I32) {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#,
     );
@@ -3601,7 +3808,7 @@ query insert_person($name: String, $age: I32) {
             .arg("--target")
             .arg(&graph)
             .arg("-e")
-            .arg("query no_match() { update Person set { age: 99 } where name = \"Nobody\" }")
+            .arg("query no_match() { match { $x: Person, $x.name = \"Nobody\" }  update $x set { age: 99 } }")
             .arg("--json"),
     ));
     assert_eq!(no_op["affected_nodes"], 0);
@@ -3618,7 +3825,7 @@ query insert_person($name: String, $age: I32) {
 /// door's refusal.
 #[test]
 fn explain_statement_answers_the_plan_as_rows() {
-    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match {\n        $p: Person\n        $p.age > 30\n    }\n    return { $p.name }\n}\n";
+    const EXPLAIN_ADULTS: &str = "explain query adults() {\n    match { $p: Person, $p.age > 30 }\n    return { $p.name }\n}\n";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -3822,7 +4029,7 @@ fn load_statement_refused_before_its_first_effect_reports_no_effects() {
     let csv_path = graph.join("people.csv");
     fs::write(&csv_path, "name,age\nzed,41\n").unwrap();
     let statement = format!(
-        "load csv \"file://{}\" into node:Person mode append header",
+        "load csv \"file://{}\" into node:Person mode insert header",
         csv_path.display()
     );
     let version_before = manifest_dataset_version(&graph);
@@ -3877,8 +4084,8 @@ fn load_statement_refused_before_its_first_effect_reports_no_effects() {
 #[test]
 fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
     const FIND_PERSON: &str =
-        "query find($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
+        "query find($name: String) { match { $p: Person, $p.name = $name } return { $p.age } }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
@@ -4202,7 +4409,7 @@ fn a_mutation_that_creates_its_branch_claims_main() {
 /// stop even a conditional mutation before its data request is dispatched.
 #[test]
 fn remote_if_commit_fails_closed_against_an_older_server() {
-    const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
+    const SET_AGE: &str = "query set_age($name: String, $age: I32) { match { $x: Person, $x.name = $name }  update $x set { age: $age } }";
 
     use crate::support::managed_http::{IntentApiFixture, IntentReply};
     for (status, headers) in [
@@ -4558,7 +4765,7 @@ fn a_policy_refused_served_load_reports_not_started() {
         vec![
             "load".to_string(),
             "--mode".into(),
-            "append".into(),
+            "insert".into(),
             "--data".into(),
             rows.to_string_lossy().into_owned(),
             "--branch".into(),
@@ -4631,7 +4838,7 @@ fn an_embedded_load_reports_its_fork_from_the_engine() {
     fs::write(&rows, "not valid graph NDJSON\n").unwrap();
     let load = |branch: &str| {
         cli()
-            .args(["load", "--mode", "append", "--data"])
+            .args(["load", "--mode", "insert", "--data"])
             .arg(&rows)
             .args(["--branch", branch, "--from", "main", "--json", "--target"])
             .arg(&graph)
@@ -4696,7 +4903,7 @@ fn data_write_outcomes_and_retry_permission_issue_466_issue_976() {
         vec!["mutate", "-e", "commit drop \"proposal\"", "--yes"],
         vec!["commit", "publish", "proposal"],
         vec!["commit", "drop", "proposal", "--yes"],
-        vec!["load", "--data", data, "--mode", "append"],
+        vec!["load", "--data", data, "--mode", "insert"],
         vec![
             "load", "--data", data, "--mode", "replace", "--branch", "review", "--from", "main",
         ],
@@ -5153,7 +5360,7 @@ fn change_resolves_uri_and_default_branch_from_store_scope() {
         &mutation_file,
         r#"
 query insert_person($name: String, $age: I32) {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#,
     );
@@ -5228,7 +5435,7 @@ fn read_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person { name: $name } } return { $p.name, $p.age } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name, $p.age } }")
             .arg("--params")
             .arg(r#"{"name":"Alice"}"#)
             .arg("--json"),
@@ -5252,7 +5459,7 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
     ];
     for &(verb, graph, flags, expected_format) in cases {
         let source = if verb == "mutate" {
-            r#"query q() { insert Person { name: "original-server" } }"#
+            r#"query q() { replace Person { name: "original-server" } }"#
         } else {
             "query q() { match { $p: Person } return { $p.name } }"
         };
@@ -5590,7 +5797,7 @@ fn as_on_a_served_write_asserts_the_actor() {
         &[
             "mutate",
             "-e",
-            "query add($name: String) { insert Person { name: $name } }",
+            "query add($name: String) { replace Person { name: $name } }",
             "--params",
             r#"{"name":"X"}"#,
         ],
@@ -5682,7 +5889,7 @@ fn commit_publish_and_drop_take_as_on_a_direct_graph_issue_1023() {
                 .arg(&graph)
                 .args(["--as", "act-author", "-e"])
                 .arg(format!(
-                    "query propose() as commit {{ insert Person {{ name: \"{name}\", age: 33 }} }}"
+                    "query propose() as commit {{ replace Person {{ name: \"{name}\", age: 33 }} }}"
                 ))
                 .arg("--json"),
         );
@@ -5761,7 +5968,9 @@ fn change_supports_inline_query_string() {
             .arg("--target")
             .arg(&repo)
             .arg("--query-string")
-            .arg("query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }")
+            .arg(
+                "query add($name: String, $age: I32) { replace Person { name: $name, age: $age } }",
+            )
             .arg("--params")
             .arg(r#"{"name":"Inline","age":42}"#)
             .arg("--json"),
@@ -5775,7 +5984,7 @@ fn change_supports_inline_query_string() {
             .arg("query")
             .arg("--target").arg(&repo)
             .arg("-e")
-            .arg("query find($name: String) { match { $p: Person { name: $name } } return { $p.name } }")
+            .arg("query find($name: String) { match { $p: Person, $p.name = $name } return { $p.name } }")
             .arg("--params")
             .arg(r#"{"name":"Inline"}"#)
             .arg("--json"),
@@ -5998,7 +6207,7 @@ fn write_echoes_resolved_target_to_stderr() {
         init_graph(&graph);
         let data = fixture("test.jsonl");
         let mut load = cli();
-        load.args(["load", "--mode", "append", "--data"])
+        load.args(["load", "--mode", "insert", "--data"])
             .arg(&data)
             .arg("--target")
             .arg(&graph)
@@ -6018,7 +6227,7 @@ fn write_echoes_resolved_target_to_stderr() {
             .args([
                 "mutate",
                 "-e",
-                "query add() { insert Person { name: \"new\" } }",
+                "query add() { replace Person { name: \"new\" } }",
                 "--json",
                 "--target",
             ])
@@ -6565,7 +6774,7 @@ fn branch_merge_defaults_target_to_main() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("append")
+            .arg("insert")
             .arg("--target")
             .arg(&graph),
     );
@@ -6863,7 +7072,7 @@ fn branch_merge_supports_explicit_target() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("append")
+            .arg("insert")
             .arg("--target")
             .arg(&graph),
     );
@@ -6914,7 +7123,7 @@ fn branch_merge_delete_branch_retires_parent_with_live_child() {
             .arg("--branch")
             .arg("feature")
             .arg("--mode")
-            .arg("append")
+            .arg("insert")
             .arg("--target")
             .arg(&graph),
     );
@@ -7187,7 +7396,7 @@ fn cli_refuses_a_missing_graph_as_not_found_before_any_write() {
             vec![
                 "load".as_ref(),
                 "--mode".as_ref(),
-                "append".as_ref(),
+                "insert".as_ref(),
                 "--data".as_ref(),
                 data.as_os_str(),
             ],
@@ -7359,7 +7568,7 @@ fn cli_fails_for_missing_schema_or_data_file() {
         let server = crate::support::managed_http::IntentApiFixture::graph(vec![]);
         let mut command = cli();
         command
-            .args(["load", "--mode", "append", "--data"])
+            .args(["load", "--mode", "insert", "--data"])
             .arg(&missing_data)
             .args(["--target"])
             .fixture_target(&server.origin)
@@ -8151,7 +8360,7 @@ fn direct_writes_to_a_cluster_graph_obey_its_applied_policy_issue_1414() {
         &mutation,
         r#"
 query insert_person($name: String, $age: I32) {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#,
     );
@@ -8202,7 +8411,7 @@ query insert_person($name: String, $age: I32) {
         addressed(&mut load, by_store);
         load.arg("--data")
             .arg(&data)
-            .args(["--mode", "append", "--json"]);
+            .args(["--mode", "insert", "--json"]);
         with_actor(&mut load, actor);
         let mut mutate = cli();
         mutate.arg("mutate");
@@ -8260,7 +8469,7 @@ query insert_person($name: String, $age: I32) {
         .arg(&base)
         .arg("--data")
         .arg(temp.path().join("row-1.jsonl"))
-        .args(["--mode", "append", "--as", "act-outsider", "--json"]);
+        .args(["--mode", "insert", "--as", "act-outsider", "--json"]);
     let refused = load.output().unwrap();
     unlock_cluster_fixture(&root);
     assert!(!refused.status.success(), "{refused:?}");
@@ -8809,20 +9018,19 @@ fn remote_catalogue_reads_preserve_optional_targets() {
     }
 }
 
-/// A graph whose full-text indexes were built under the previous analyzer generation, opened by
-/// this binary: `index status` reports the indexes `incompatible` (reason and
-/// remedy token), a search is refused, and `index rebuild --kind full-text` makes them `current`.
-/// The previous generation is its certificate (`lance11…` for `lance15…`, the same length, so the
-/// certificate's recorded size still matches).
-// contract: E7, maintain:4
+/// A full-text index whose certificate no longer qualifies (its recorded native fingerprint is not
+/// the one this binary measures, as after an analyzer dependency change) refuses nothing: no query
+/// reads a full-text index, so `index status` reports it by coverage alone (`current`), the search
+/// answers from the exact scan, and nothing recommends `index rebuild --kind full-text`.
+// contract: E7, maintain:4, read:4
 #[test]
-fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
+fn a_full_text_index_that_no_longer_qualifies_refuses_nothing_issue_1607() {
     let temp = tempdir().unwrap();
     let graph = graph_path(temp.path());
     let schema = temp.path().join("schema.pg");
     fs::write(
         &schema,
-        "node Doc { slug: String @key body: String @index }\n",
+        "node Doc { slug: String @key body: String @index(fulltext) }\n",
     )
     .unwrap();
     output_success(cli().arg("init").arg("--schema").arg(&schema).arg(&graph));
@@ -8842,45 +9050,37 @@ fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
     let query = temp.path().join("search.gq");
     fs::write(
         &query,
-        "query q() { match { $d: Doc search($d.body, \"hello\") } return { $d.slug } }\n",
+        "query q() { match { $d: Doc, match_terms($d.body, terms(\"hello\", mode: any)) } return { $d.slug } }\n",
     )
     .unwrap();
     let search = || {
         let mut command = cli();
         command
-            .args(["query", "--query"])
+            .args(["query", "--json", "--query"])
             .arg(&query)
             .arg("--target")
             .arg(&graph);
         command
     };
-    let status = |args: &[&str]| {
+    let status = || {
         let mut command = cli();
         command
-            .args(["index", "status"])
-            .args(args)
-            .arg("--target")
+            .args(["index", "status", "--json", "--target"])
             .arg(&graph);
         command
     };
-    output_success(&mut search());
+    let full_text_states = || {
+        let report = parse_stdout_json(&output_success(&mut status()));
+        report["indexes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|index| index["kind"] == "full_text")
+            .map(|index| index["state"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(full_text_states(), ["current"]);
 
-    let current = fs::read_to_string(
-        walk_files(&graph)
-            .into_iter()
-            .find(|path| {
-                path.file_name()
-                    .is_some_and(|n| n == "omnigraph_fts_compat.json")
-            })
-            .unwrap(),
-    )
-    .unwrap();
-    assert!(
-        current.contains(omnigraph::FTS_ANALYZER_GENERATION),
-        "{current}"
-    );
-    let previous = omnigraph::FTS_ANALYZER_GENERATION.replacen("lance15", "lance11", 1);
-    assert_eq!(previous.len(), omnigraph::FTS_ANALYZER_GENERATION.len());
     let mut stamped = 0;
     for path in walk_files(&graph) {
         if path
@@ -8888,53 +9088,20 @@ fn previous_analyzer_generation_is_incompatible_until_rebuilt_issue_1607() {
             .is_some_and(|n| n == "omnigraph_fts_compat.json")
         {
             let text = fs::read_to_string(&path).unwrap();
-            fs::write(
-                &path,
-                text.replace(omnigraph::FTS_ANALYZER_GENERATION, &previous),
-            )
-            .unwrap();
+            let at = text.find("native_fingerprint").unwrap();
+            let digest = at + text[at..].find("sha256:").unwrap() + "sha256:".len();
+            let mut changed = text.clone();
+            changed.replace_range(digest..digest + 64, &"0".repeat(64));
+            assert_ne!(changed, text);
+            fs::write(&path, changed).unwrap();
             stamped += 1;
         }
     }
-    assert!(stamped >= 2);
+    assert!(stamped >= 1);
 
-    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
-    let mut incompatible: Vec<_> = report["indexes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|index| index["state"] == "incompatible")
-        .collect();
-    incompatible.sort_by_key(|index| index["property"].as_str().unwrap().to_string());
-    assert_eq!(incompatible.len(), 2, "{report}");
-    for index in &incompatible {
-        assert_eq!(
-            index["reason"], "full_text_index_rebuild_required",
-            "{report}"
-        );
-        assert_eq!(index["remedy"], "full_text_rebuild", "{report}");
-    }
-    let refused = output_failure(&mut search());
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&refused.stdout),
-        String::from_utf8_lossy(&refused.stderr)
-    );
-    assert!(text.contains("full-text"), "{text}");
-
-    output_success(
-        cli()
-            .args(["index", "rebuild", "--kind", "full-text", "--target"])
-            .arg(&graph),
-    );
-    let report = parse_stdout_json(&output_success(&mut status(&["--json"])));
-    assert!(
-        report["indexes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|index| index["state"] == "current"),
-        "{report}"
-    );
-    output_success(&mut search());
+    assert_eq!(full_text_states(), ["current"]);
+    let report = stdout_string(&output_success(&mut status()));
+    assert!(!report.contains("incompatible"), "{report}");
+    let rows = parse_stdout_json(&output_success(&mut search()));
+    assert!(rows.to_string().contains("\"a\""), "{rows}");
 }

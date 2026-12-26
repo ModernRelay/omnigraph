@@ -64,10 +64,14 @@ omnigraph mutate add_person --query queries.gq --target ./graph.omni \
   the base's current head, a retry writes twice, and a write to a branch that
   someone deleted creates it again with that one write. Name the head on every
   write that names a base.
-- **Naming a base needs the grant to create.** Under a policy, the command
-  needs `branch_create` from the base to the branch beside `change`, whether
-  or not the branch exists. Without the grant, leave `--from` off: on a branch
-  that exists, `--if-commit` alone is the same check.
+- **The plan budget is checked before creation.** If the declaration asks
+  for more than [`plan_budget_limit`](../queries/settings.md), the request
+  fails with `T89` and leaves no new branch.
+- **Naming a base needs the grant to create.** Under a policy, a mutation
+  needs `change` and a mutation with a `match` also needs `read`. Naming a
+  base for a non-main target additionally needs `branch_create` from the base
+  to the target, even if the target exists. On an existing branch you can
+  omit `--from` and keep the same head check with `--if-commit` alone.
 
 Without `--from`, a missing branch is refused as not found, so a mistyped
 branch name never becomes a branch. `--from` beside `--branch main` is
@@ -98,7 +102,9 @@ takes it as an argument. The rules are the ones above:
 - A typed refusal after the create reports `effects: partial`: the branch
   exists and the mutation wrote nothing. Any other failure after it reports
   `effects: unknown`.
-- The server asks `change` and `branch_create` before it admits the request.
+- The server checks `change` and, for a non-main target with `from`,
+  `branch_create` before admission. The engine checks `read` for a `match`
+  before it can create the branch.
 - `from` on a statement, on a read query, on a mutation declared `as commit`
   or `as unattached branch`, on a stored read, or equal to a `branch` other
   than `main` is a `400`.

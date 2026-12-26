@@ -6,7 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::Catalog;
-use crate::query::ast::{LoadStmt, LoadStmtMode, LoadTarget};
+use crate::query::file::{LoadStmt, LoadStmtMode, LoadTarget};
 
 use super::write::DeltaClass;
 
@@ -142,7 +142,7 @@ pub fn lower_load(catalog: &Catalog, stmt: &LoadStmt) -> LoadIR {
         header: stmt.header,
         columns: stmt.columns.clone(),
         mapped_columns: mapped_columns(catalog, stmt),
-        checks: checks_for(catalog, &stmt.target, stmt.mode.delta(), false),
+        checks: checks(catalog, &stmt.target, stmt.mode),
     }
 }
 
@@ -163,14 +163,20 @@ fn mapped_columns(catalog: &Catalog, stmt: &LoadStmt) -> usize {
     }
 }
 
+/// A load's checks: its mode says whether the table is replaced; a load
+/// removes no id of its own.
+fn checks(catalog: &Catalog, target: &LoadTarget, mode: LoadStmtMode) -> Vec<LoadCheck> {
+    checks_for(catalog, target, mode.delta(), false)
+}
+
 impl LoadStmtMode {
-    /// The scope of validation. A row replacement keeps other rows in the
-    /// table, so its checks consult the same committed data as an upsert.
+    /// How this mode changes the set of stored rows, shared by load planning
+    /// and validation of the staged data.
     pub fn delta(self) -> DeltaClass {
         match self {
             Self::Overwrite => DeltaClass::Replace,
-            Self::Append => DeltaClass::Insert,
-            Self::Replace | Self::Upsert => DeltaClass::Upsert,
+            Self::Insert => DeltaClass::Insert,
+            Self::Upsert | Self::Replace => DeltaClass::Upsert,
         }
     }
 }

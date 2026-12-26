@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use lance::Dataset;
 use lance::dataset::refs::{Ref, check_valid_branch};
+use lance::datatypes::Field;
 use lance_table::format::{BasePath, Manifest};
 
 /// The directory of the graph's catalog dataset under a graph root.
@@ -72,10 +73,32 @@ pub async fn follow_opened_root(dataset: Dataset) -> lance::Result<Dataset> {
     // options the dataset was opened with, so a bound graph stays on its own endpoint.
     let primary = dataset.object_store(None).await?;
     let mut rebound = dataset.with_object_store(primary, None);
-    let mut manifest = Manifest::clone(&rebound.manifest);
-    manifest.base_paths = bases;
-    rebound.manifest = Arc::new(manifest);
+    manifest_mut(&mut rebound).base_paths = bases;
     Ok(rebound)
+}
+
+// Both root relocation and historical names start from this handle's manifest.
+// Neither may change the manifest shared with another reader of the same version.
+fn manifest_mut(dataset: &mut Dataset) -> &mut Manifest {
+    Arc::make_mut(&mut dataset.manifest)
+}
+
+/// Give the pinned handle local column names without committing a schema change.
+/// The caller can only name fields. In particular, it cannot restore an old base
+/// or change which files a field id selects.
+pub fn with_field_names(
+    mut dataset: Dataset,
+    name_for: impl Fn(&Field) -> Option<String>,
+) -> Dataset {
+    for at in 0..dataset.schema().fields.len() {
+        let field = &dataset.schema().fields[at];
+        if let Some(name) = name_for(field)
+            && name != field.name
+        {
+            manifest_mut(&mut dataset).schema.fields[at].name = name;
+        }
+    }
+    dataset
 }
 
 /// Check `target` out of `dataset`: the one checkout of a dataset the graph reads. The
@@ -199,6 +222,17 @@ mod tests {
 
             let again = follow_opened_root(rebound.clone()).await.unwrap();
             assert!(Arc::ptr_eq(&again.manifest, &rebound.manifest));
+
+            let unchanged = with_field_names(again, |field| Some(field.name.clone()));
+            assert!(Arc::ptr_eq(&unchanged.manifest, &rebound.manifest));
+            let renamed = with_field_names(unchanged, |field| {
+                (field.name == "value").then(|| "amount".to_owned())
+            });
+            assert_eq!(bases(&renamed)[&1].path, opened);
+            assert_eq!(rebound.schema().fields[1].name, "value");
+            assert_eq!(renamed.schema().fields[1].name, "amount");
+            assert_eq!(renamed.schema().fields[1].id, rebound.schema().fields[1].id);
+            assert_eq!(renamed.version().version, rebound.version().version);
         }
     }
 

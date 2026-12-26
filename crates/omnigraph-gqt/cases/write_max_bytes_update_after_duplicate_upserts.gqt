@@ -1,8 +1,10 @@
 # issue: none
-# notes: Writes of one key in one mutation keep only its latest pending version (issue #925).
-# notes: Two keyed upserts of "same" leave one pending row, the second, so the update matches one row and its 15,999-byte assignment fits write_max_bytes = 30000.
-# notes: The stored row has the second insert's note and the assigned Blob: carrying the Blob is refused at 15998 and admitted at 15999, so it holds exactly 15,999 bytes.
-# notes: Distinct rows still add up: the same assignment matching two new rows counts 31,998 and is refused as `decoded blob input bytes per operation`, and neither row is written.
+# notes: Writes of one key in one write keep only its latest pending version.
+# notes: Two keyed writes of "same" leave one pending row, the second, so the upsert that assigns the Blob keeps its note, and its 15,999-byte assignment fits write_max_bytes = 30000.
+# notes: The stored row has the second write's note and the assigned Blob: carrying the Blob is refused at 15998 and admitted at 15999, so it holds exactly 15,999 bytes.
+# notes: Distinct rows still add up: the same assignment to two new rows counts 31,998 and is refused as `decoded blob input bytes per operation`, and neither row is written.
+# notes: The false guard keeps a second statement on Doc in the write.
+# notes: That forces a whole-row rewrite carrying the Blob without adding a row.
 
 --- runner
 timeout_ms: 10000
@@ -25,9 +27,9 @@ node Doc {
 --- mutate
 set write_max_bytes = 30000;
 query upsert_then_assign($payload: Blob) {
-    upsert Doc { slug: "same", note: "first" }
-    upsert Doc { slug: "same", note: "second" }
-    update Doc set { content: $payload } where slug = "same"
+    replace Doc { slug: "same", note: "first" }
+    replace Doc { slug: "same", note: "second" }
+    upsert Doc { slug: "same", content: $payload }
 }
 
 --- params
@@ -51,8 +53,10 @@ d.note: String
 --- mutate
 set write_max_bytes = 15998;
 query carry_one_byte_short() {
-    update Doc set { note: "carried" } where slug = "same"
-    update Doc set { note: "none" } where slug = "nobody"
+    match { $d: Doc, $d.slug = "same" }
+    update $d set { note: "carried" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
 --- expect error: materialized blob payload bytes
@@ -60,8 +64,10 @@ query carry_one_byte_short() {
 --- mutate
 set write_max_bytes = 15999;
 query carry_exact() {
-    update Doc set { note: "carried" } where slug = "same"
-    update Doc set { note: "none" } where slug = "nobody"
+    match { $d: Doc, $d.slug = "same" }
+    update $d set { note: "carried" }
+    match { false }
+    insert Doc { slug: "never", note: "none" }
 }
 
 --- expect affected: nodes=1 edges=0
@@ -69,9 +75,10 @@ query carry_exact() {
 --- mutate
 set write_max_bytes = 30000;
 query assign_two_distinct_rows($payload: Blob) {
-    insert Doc { slug: "a", note: "fresh" }
-    insert Doc { slug: "b", note: "fresh" }
-    update Doc set { content: $payload } where note = "fresh"
+    replace Doc { slug: "a", note: "fresh" }
+    replace Doc { slug: "b", note: "fresh" }
+    upsert Doc { slug: "a", content: $payload }
+    upsert Doc { slug: "b", content: $payload }
 }
 
 --- params

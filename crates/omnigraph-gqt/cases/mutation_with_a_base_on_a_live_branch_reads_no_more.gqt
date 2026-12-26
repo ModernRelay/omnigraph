@@ -32,13 +32,13 @@ query warm() { insert Person { name: "bob" } }
 query add_carol() { insert Person { name: "carol" } }
 --- expect affected: nodes=1 edges=0
 --- expect requests
-total = 32
+total = 31
 
 --- mutate branch: review from: main
 query add_dave() { insert Person { name: "dave" } }
 --- expect affected: nodes=1 edges=0
 --- expect requests
-total = 32
+total = 31
 
 --- query branch: review
 query people() { match { $p: Person } return { $p.name } }

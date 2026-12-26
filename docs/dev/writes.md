@@ -336,6 +336,64 @@ branch gets a fresh path. Cleanup reclaims unreachable trees and staging.
 
 ## Mutation and Load
 
+A mutation runs its groups in order, one keyed statement per sink
+(`omnigraph-compiler` `shape/write.rs` owns the rule). A group's clauses
+select the rows once, before its first statement. A filtered scan can feed
+its predicate directly to a leading `update` or `delete` when the staged scan
+can evaluate the predicate, no assignment reads the row and all later
+statements are keyed inserts. Each such insert produces the same key and
+values for every match, so it runs once if the first statement matched
+anything, including a row whose values already agreed with the update.
+
+Every other group with a selection runs it as a read against the write's
+snapshot. Selection and validation share the table handles keyed by that
+attempt's exact pins. A retry takes its pins from the new attempt.
+The read returns the identity of each `update` or `delete`
+variable and the value of each assignment that reads the row. Each statement
+then selects those identities. An unkeyed insert keeps every row. A keyed
+insert coalesces identical assignments to the same key and refuses
+conflicting values. A `delete` evaluates the identities 8,192 at a time
+(`PROBE_CHUNK_KEYS`), one membership predicate per chunk, so no predicate it
+scans grows with the selection.
+
+An `update` charges one row per distinct selected identity alongside the
+table's pending rows. A total above `KEYED_WRITE_MAX_ROWS` (8,192) fails
+before the update opens its target or builds its membership predicate.
+The selection itself has already run. The update evaluates and charges
+the matching pending rows first. It asks Lance only for selected identities
+that have no pending version. If none remain, it can skip the committed
+scan entirely. This applies to ordinary rows and Blob descriptors alike.
+
+With no pending rows, when the selected identity count equals the
+pinned table's physical row count, the target scan asks Lance to read
+projected columns with the filter. Fetching them later could repeat a read
+for every remaining batch, down to a single row at the limit. Missing row
+counts and partial selections leave that choice to Lance. The membership
+predicate, pending row shadowing and byte limits apply in either case.
+
+An `insert` with no selection stages one
+row. An `insert` statement opens its table once, however many rows it stages,
+and admits each row to the staging, row and byte limits included, as it builds
+it. The selection read's pool and read-work budget outlive its run for as
+long as the write keeps its rows (`engine::SelectionRead`): the kept rows, the
+identity and value maps an `update` or `delete` builds from them and the value
+map an `insert` builds per row are charged to that pool, and each statement's
+pass over the rows charges one unit of `read_work_limit` per row, so a
+selection whose derived state outgrows `query_memory_bytes` or
+`read_work_limit` is refused as the read itself would be. Every group selects
+on the write's snapshot, never on the effects earlier groups staged (the GQ 3
+RFC, section 2), so a group whose selection reads a table an earlier group of
+the write changes is refused at type check (`T91`,
+`shape::write::earlier_group_change`); a staged scan and a selection read
+therefore select the same rows. An assignment that reads a Blob from a row
+is lowered to the cells it copies (`shape::write::BlobValue`): the selection
+read returns each source node's or edge's identity (and its type where an
+edge binding matches several), the `if` conditions that choose among them,
+and `exec/blob_copy.rs` reads the chosen cells at the same snapshot, one
+selection batch at a time ([Blob internals](blob.md#copying-a-blob-from-a-row)).
+Statements of one group see the keyed effects of the statements before them:
+the pending rows hold one current version per id.
+
 `MutationStaging` accumulates read-your-writes batches and delete predicates
 in memory. It performs all type, value, uniqueness, endpoint, cardinality, and
 resource validation before staging. `stage_all` opens each touched table at
@@ -437,7 +495,7 @@ the current head before any effect. A table it only read keeps its moved pin;
 a staged table goes through Lance's `TransactionRebase` over those commits
 (`table_store::rebase_staged_write`), records the current pin as its read
 version, and commits detached there, so the compaction stays and the table's
-history stays one chain. An insert, an append and an overwrite carry; an
+history stays one chain. An insert, an `insert` load and an overwrite carry; an
 update, delete or upsert of a row in a fragment a rewrite replaced is a
 conflict Lance reports, and the attempt is sent back, as one overtaken by a
 row change is. So is one whose chain cannot be read: the links before a
@@ -462,7 +520,8 @@ then a terminal `PreconditionFailed`. A later attempt of a write that selects
 existing rows (an upsert, an update, a delete, an overwrite load or a Blob write) that sees
 a branch incarnation or accepted schema other than its first attempt saw
 returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
-no longer means what it meant. Inserts, replacements and append loads can retry. The next attempt holds the branch's writer
+no longer means what it meant. An insert-only mutation and an `insert`, `upsert` or
+`replace` load go on. The next attempt holds the branch's writer
 gates, the shared schema permit and the branch gate, from its
 capture through its publication (`db::reprepare::PreEffectReprepares`, the
 one owner of the mutation, load and Blob write loops). Every publisher on the
@@ -511,7 +570,7 @@ makes every request for the exclusive side wait (a branch create, a schema
 apply among them), and the schema gate is fair: while such a
 request waits, new shared requests wait behind it, so writers on every branch
 wait too. Each wait lasts one preparation, as a branch merge's planning under
-the same permit already does. For a large keyed load on object storage that
+the same permit already does. For a large `replace` load on object storage that
 can be seconds.
 
 Optimize captures its write authority before it takes the shared schema,
@@ -575,20 +634,22 @@ branch, and the explicit full-text rebuild) follows the same protocol: it
 opens each productive table at its pin, stages the complete BTREE/FTS/vector
 batch before the gates, commits every batch as a detached version of the pin
 and publishes the pins once. For `ensure_indices` one table's batch holds the
-declared indexes the table lacks and a whole rebuild of each BTREE or vector
-index whose coverage lags (`TableStore::stage_index_reconciliation`), the two
+declared indexes the table lacks and a whole rebuild of each BTREE, BITMAP, LABEL_LIST, NGRAM
+or vector index whose coverage lags (`TableStore::stage_index_reconciliation`), the two
 index links optimize chains after its compaction; full-text coverage stays
 with the explicit rebuild. The tables stage concurrently and share one
 budget (`MaintenanceBudget`): a BTREE build holds `ceil(width / 4)` permits,
 so at most `INDEX_BUILD_CONCURRENCY` (4) run at once, and exactly 4 only when
-the width is a multiple of 4 (2 at width 5, 3 at 6, 7 or 9); a full-text or
-vector build holds all of them and runs alone; and the batches join in table
+the width is a multiple of 4 (2 at width 5, 3 at 6, 7 or 9); a BITMAP,
+LABEL_LIST, NGRAM, full-text or vector build holds all of them and runs alone,
+since the budget overlaps BTREE builds only (`MaintenanceBudget::permit_for`); and the batches join in table
 and specification order, so the publication is the one a serial pass makes.
 The pass owns the budget: one `ensure_indices` or full-text rebuild pass
 (width 4), or one optimize run across the tables it stages at once (width
-its rewrite concurrency). A compaction task holds one permit. If a rewritten
-fragment intersects an address-domain index, decoding the address map and
-remapping that table's indexes together hold one permit from the same budget. In optimize, a full-text or vector build
+its rewrite concurrency), never one budget per table. A compaction task holds
+one permit. If a rewritten fragment intersects an address-domain index,
+decoding the address map and remapping that table's indexes together hold one
+permit from the same budget. In optimize, such a lone build
 therefore runs one at a time across the whole run, and no compaction task or
 other build runs beside it; a table waiting for its permit keeps its rewrite
 slot, so later tables wait too. No step waits for a permit while it holds
@@ -770,7 +831,9 @@ exact-`id`, filter-bearing MergeInsert adapter:
 
 - strict insert probes the pinned parent and returns `KeyConflict` for an
   existing ID;
-- upsert updates or inserts without changing modes on retry. With an id
+- upsert replaces a matched row whole (its source is the full catalog row,
+  an omitted nullable property null, Blob and vector included) or inserts,
+  without changing modes on retry. With an id
   BTREE it first runs the strict insert's exact-id probe, while the fragments
   the BTREE leaves uncovered times the source ids stay within one keyed batch
   (8,192), since Lance plans the probe's `IN` list once per uncovered
@@ -793,10 +856,25 @@ exact-`id`, filter-bearing MergeInsert adapter:
   the derived `id = v` conjunct to its match scan when the table has an id
   BTREE, as a node delete does, so the scan reads the index;
 - a bare Lance Append is not a production graph-table write;
+- the three keyed statements (GQ 3 RFC, "Keyed writes") and the load modes of
+  the same names map onto these two adapters. `insert` is the strict insert:
+  a key the write staged earlier is refused from the pending image, a
+  committed one by the probe, and when another statement made the table an
+  upsert, the ids `insert` staged there (`PendingTable::strict_ids`) are
+  probed against the pinned table before staging; `KeyConflict`'s message
+  carries `KEY_CONFLICT_FIX`, which names `upsert` and `replace`. `replace`
+  is the whole-row upsert above. For `upsert`, see [keyed input and omitted
+  properties](#keyed-input-and-omitted-properties) and the storage-cost
+  cases in `crates/omnigraph-dst/cost_table.txt`.
+- an `update` stages only the rows whose assigned values differ from the
+  matched row under the fixed value order (`rows_that_change`), so one that
+  changes nothing stages nothing and publishes no commit; an unchanged
+  `upsert` or `replace` still publishes, since proving it unchanged would read
+  the named (or every) column of the stored row;
 - one table's keyed input is bounded to 8,192 rows and the effective
   `write_max_bytes` (default 32 MiB) before its data is staged.
 
-Constructive mutations and incremental loads also cap the sum of
+Insert/update mutations and keyed `insert`, `upsert` and `replace` loads also cap the sum of
 retained row data across tables at `write_max_bytes`
 (`retained keyed batch bytes per operation`). Admission starts with
 `get_array_memory_size`, subtracting only typed logical Blob payload buffer
@@ -833,7 +911,10 @@ id scan also returns each matched row's address at the table's pin, and
 `stage_all` writes the deletion vectors for exactly those rows
 (`TableStore::stage_delete_rows`, Lance's `DeleteBuilder` after its scan), so
 a deleted table is scanned once; addresses from another version than the
-reopened pin take Lance's scanning delete. A node removal reads each edge
+reopened pin take Lance's scanning delete. A delete statement's scan leaves
+out the rows at the addresses earlier statements of the mutation recorded
+(`recorded_row_addrs`), so statements that overlap count and record each row
+once, and no scan's filter grows with the statements before it. A node removal reads each edge
 table that references the type for the edges touching its removed ids (the
 delete cascade, and the retained-edge check of an Overwrite, `load csv` or a
 merge) through `validate::RemovalEdgeReads`. Lance gives every fragment that
@@ -881,9 +962,9 @@ The write contract (`write:1`, `write:2` and `write:5`) distinguishes an
 absent field from an explicit null. The loader and mutation executor record
 presence before normalizing sparse input. `exec::upsert` selects missing
 cells by exact id from the attempt’s pinned table. Ordered statements first
-consult the pending row. A full input avoids this lookup. Load records share
-a probe unless they replace different sets of Blob columns, so a replacement
-never reads the Blob it discards. Required fields are checked on the result.
+consult the pending row. A full input avoids this lookup. A statement groups up to
+`KEEP_OMITTED_RUN_ROWS` rows per lookup. A load tracks field presence per
+record so an explicit replacement never reads the Blob it discards. Required fields are checked on the result.
 A whole-row fill refuses a stored external reference before payload I/O.
 
 The final image goes through the ordinary judge and one staged transaction

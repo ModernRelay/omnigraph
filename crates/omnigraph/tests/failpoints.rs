@@ -67,7 +67,8 @@ const BLOB_WRITE_SEED: &str = r#"{"type":"Document","data":{"title":"readme","co
 
 const BLOB_WRITE_MUTATIONS: &str = r#"
 query set_note($title: String, $note: String) {
-    update Document set { note: $note } where title = $title
+    match { $x: Document, $x.title = $title }
+    update $x set { note: $note }
 }
 "#;
 
@@ -121,17 +122,18 @@ node User {
 
 const OCC_UNIQUE_MUTATIONS: &str = r#"
 query insert_user($name: String, $email: String) {
-    insert User { name: $name, email: $email }
+    replace User { name: $name, email: $email }
 }
 "#;
 
 const OCC_DISJOINT_MUTATIONS: &str = r#"
 query set_age($name: String, $age: I32) {
-    update Person set { age: $age } where name = $name
+    match { $x: Person, $x.name = $name }
+    update $x set { age: $age }
 }
 
 query insert_company($name: String) {
-    insert Company { name: $name }
+    replace Company { name: $name }
 }
 "#;
 
@@ -251,10 +253,9 @@ fn rfc023_external_writer_process() {
     }
     let uri = std::env::var(RFC023_EXTERNAL_URI_ENV).expect("external writer URI");
     let payload = std::env::var(RFC023_EXTERNAL_PAYLOAD_ENV).expect("external writer payload");
-    let mode = std::env::var(RFC023_EXTERNAL_MODE_ENV)
-        .expect("external writer mode")
-        .parse::<LoadMode>()
-        .expect("known load mode");
+    let mode =
+        LoadMode::parse(&std::env::var(RFC023_EXTERNAL_MODE_ENV).expect("external writer mode"))
+            .unwrap_or_else(|error| panic!("external writer mode: {error}"));
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -277,7 +278,7 @@ fn rfc023_external_writer_process() {
                     } else {
                         r#"{"type":"Company","data":{"name":"winner"}}"#
                     };
-                    db.load_jsonl(data, LoadMode::Append).await.unwrap();
+                    db.load_jsonl(data, LoadMode::Insert).await.unwrap();
                 }
                 "collector_late_live" | "collector_late_retired" => {
                     db.branch_create("collector-late").await.unwrap();
@@ -327,7 +328,7 @@ fn rfc023_external_writer_process() {
                     db.load(
                         "collector-existing",
                         r#"{"type":"Person","data":{"name":"collector-follow-up","age":41}}"#,
-                        LoadMode::Append,
+                        LoadMode::Insert,
                     )
                     .await
                     .unwrap();
@@ -1088,7 +1089,7 @@ async fn fork_collision_with_live_concurrent_fork_reprepares() {
     let external = tokio::task::spawn_blocking(move || {
         run_rfc023_external_writer_action(
             external_uri,
-            LoadMode::Append,
+            LoadMode::Insert,
             r#"{"type":"Person","data":{"name":"Frank","age":41}}"#.to_string(),
             "load_feature",
         )
@@ -1164,9 +1165,8 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
     let _scenario = FailScenario::setup();
 
     for (case, mode, expected_attempts, expected_score) in [
-        ("strict", LoadMode::Append, 1_u64, 1_i32),
-        ("replace", LoadMode::Replace, 2_u64, 2_i32),
-        ("upsert", LoadMode::Upsert, 2_u64, 2_i32),
+        ("strict", LoadMode::Insert, 1_u64, 1_i32),
+        ("upsert", LoadMode::Replace, 2_u64, 2_i32),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap().to_string();
@@ -1212,7 +1212,7 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
         external.unwrap_or_else(|error| panic!("{case}: {error}"));
 
         let outcome = writer.await.unwrap();
-        if mode == LoadMode::Append {
+        if mode == LoadMode::Insert {
             let err = outcome.expect_err("strict insert must reject the foreign key winner");
             assert!(
                 matches!(
@@ -1232,7 +1232,7 @@ async fn rfc023_effect_free_conflict_is_typed_or_fully_reprepared() {
             outcome.expect("upsert must fully reprepare and publish after the winner");
         }
 
-        if mode == LoadMode::Append {
+        if mode == LoadMode::Insert {
             assert_eq!(probes.stage_merge_insert_calls(), 0);
             assert_eq!(
                 probes.stage_fenced_insert_calls(),
@@ -1299,7 +1299,7 @@ async fn rfc023_disjoint_retryable_strict_conflict_reprepares_without_key_confli
             writer_db.load(
                 "main",
                 r#"{"type":"Person","data":{"name":"strict-a","score":2}}"#,
-                LoadMode::Append,
+                LoadMode::Insert,
             ),
         )
         .await
@@ -1439,7 +1439,7 @@ async fn mutation_revalidates_unique_after_pre_effect_authority_change() {
 
 const ISSUE_1331_COMPANY_INSERT: &str = r#"
 query insert_company($name: String) {
-    insert Company { name: $name }
+    replace Company { name: $name }
 }
 "#;
 
@@ -2295,7 +2295,7 @@ async fn insert_still_reprepares_over_a_row_change_after_optimize_issue_1331() {
 async fn load_overlapping_an_optimize_publication_does_not_start_over_issue_1331() {
     let appended = r#"{"type":"Person","data":{"name":"Loaded","age":50}}"#;
     for (mode, data, expected_rows) in [
-        (LoadMode::Append, appended, 7),
+        (LoadMode::Insert, appended, 7),
         (LoadMode::Overwrite, helpers::TEST_DATA, 4),
     ] {
         let _scenario = FailScenario::setup();
@@ -3056,7 +3056,7 @@ const CARD_RACE_SEED: &str = r#"{"type":"Task","data":{"name":"task-0"}}
 
 const CARD_RACE_MUTATIONS: &str = r#"
 query hold($task: String, $agent: String) {
-    insert HeldBy { from: $task, to: $agent }
+    insert HeldBy { @src: $task, @dst: $agent }
 }
 "#;
 
@@ -3569,7 +3569,7 @@ async fn append_load_revalidates_unique_after_pre_effect_authority_change() {
             .load(
                 "main",
                 r#"{"type":"User","data":{"name":"stale-plan","email":"winner@example.com"}}"#,
-                LoadMode::Append,
+                LoadMode::Insert,
             )
             .await
     });
@@ -3578,7 +3578,7 @@ async fn append_load_revalidates_unique_after_pre_effect_authority_change() {
     db.load(
         "main",
         r#"{"type":"User","data":{"name":"winner","email":"winner@example.com"}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .expect("the second load commits while the first attempt is parked pre-effect");
@@ -4189,7 +4189,7 @@ async fn source_write_proceeds_during_merge_issue_643() {
     assert_eq!(
         helpers::count_rows_branch(&db, "t", "node:Person").await,
         6,
-        "t holds the seed rows, its own insert and the source as captured"
+        "t holds the seed rows, its own insert and the source as $captured"
     );
     assert_eq!(
         db.branch_merge("s", "t").await.unwrap().outcome,
@@ -4488,7 +4488,7 @@ async fn merge_refuses_a_target_recreated_by_another_process_issue_643() {
     tokio::task::spawn_blocking(move || {
         run_rfc023_external_writer_action(
             child_uri,
-            LoadMode::Append,
+            LoadMode::Insert,
             r#"{"type":"Person","data":{"name":"On-t-recreated","age":55}}"#.to_string(),
             "merge_target_recreated",
         )
@@ -4905,7 +4905,7 @@ async fn load_after_schema_apply_pre_publish_failure_keeps_the_accepted_catalog(
     let db = helpers::session(Omnigraph::init(&uri, helpers::TEST_SCHEMA).await.unwrap());
     db.load_jsonl(
         "{\"type\":\"Person\",\"data\":{\"name\":\"alice\",\"age\":30}}\n",
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -5038,7 +5038,7 @@ async fn finalize_publisher_residual_does_not_drift_untouched_tables() {
     use omnigraph::loader::LoadMode;
     db.load_jsonl(
         r#"{"type": "Company", "data": {"name": "Acme"}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .expect("Company write on a non-drifted table should succeed");
@@ -5098,7 +5098,7 @@ async fn ensure_indices_stage_btree_failure_leaves_existing_tables_writable() {
     db.load(
         "main",
         r#"{"type":"Company","data":{"name":"Acme"}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .expect("disjoint writer must publish while index artifacts are staged pre-gate");
@@ -5182,7 +5182,7 @@ async fn schema_apply_pre_staging_failure_leaves_no_residue() {
         db.load_jsonl(
             r#"{"type":"Person","data":{"name":"alice","age":30}}
 "#,
-            LoadMode::Append,
+            LoadMode::Insert,
         )
         .await
         .unwrap();
@@ -5353,7 +5353,7 @@ async fn metadata_only_schema_apply_post_publish_failure_heals_on_next_write() {
 
     db.load_jsonl(
         "{\"type\":\"Person\",\"data\":{\"name\":\"alice\",\"age\":30}}\n",
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .expect("the next write heals an already-published apply in process");
@@ -5448,7 +5448,7 @@ async fn schema_apply_retry_preserves_the_original_empty_create() {
         } else {
             r#"{"type":"Company","data":{"name":"winner"}}"#
         };
-        reopened.load_jsonl(data, LoadMode::Append).await.unwrap();
+        reopened.load_jsonl(data, LoadMode::Insert).await.unwrap();
         assert_eq!(helpers::count_rows(&reopened, "node:Company").await, 1);
         let export = reopened.export_jsonl("main", &[]).await.unwrap();
         assert!(export.contains("winner"));
@@ -5488,7 +5488,7 @@ async fn schema_apply_added_type_loser_preserves_a_concurrent_process_winner() {
         tokio::task::spawn_blocking(move || {
             run_rfc023_external_writer_action(
                 child_uri,
-                LoadMode::Append,
+                LoadMode::Insert,
                 child_source,
                 "schema_apply_company",
             )
@@ -5556,7 +5556,7 @@ async fn schema_apply_added_type_loser_preserves_a_concurrent_process_winner() {
         } else {
             r#"{"type":"Company","data":{"name":"after"}}"#
         };
-        reopened.load_jsonl(data, LoadMode::Append).await.unwrap();
+        reopened.load_jsonl(data, LoadMode::Insert).await.unwrap();
         assert_eq!(helpers::count_rows(&reopened, "node:Company").await, 2);
     }
 }
@@ -5570,8 +5570,8 @@ async fn schema_apply_rename_rewrite_partial_effect_leaves_no_residue() {
     let db = helpers::init_and_load(&dir).await;
     let people_before = helpers::count_rows(&db, "node:Person").await;
     let desired = r#"
-node Human @rename_from("Person") {
-    full_name: String @key @rename_from("name")
+node Human @rename_from(Person) {
+    full_name: String @key @rename_from(name)
     age: I32?
 }
 
@@ -5625,6 +5625,78 @@ edge WorksAt: Human -> Company
         people_before
     );
     assert!(recovered.schema_source().contains("node Human"));
+}
+
+/// A changed analyzer replaces its column's full-text segments with an
+/// untrained one in a detached commit (`commit_full_text_redeclarations`);
+/// interrupted after that commit, the apply publishes nothing: the
+/// registration, the linear HEAD and the accepted analysis stay as they
+/// were, and the same handle's retry publishes the new analysis.
+#[tokio::test]
+#[serial]
+async fn schema_apply_analyzer_redeclaration_partial_effect_leaves_no_residue() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap().to_string();
+    let schema = |analyzer: &str| {
+        format!(
+            "node Doc {{\n    slug: String @key\n    body: String @index(fulltext, analyzer: {analyzer})\n}}\n"
+        )
+    };
+    let db = helpers::session(Omnigraph::init(&uri, &schema("standard_v1")).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Doc","data":{"slug":"d1","body":"Runners were RUNNING"}}"#,
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+    let snapshot_before = helpers::snapshot_main(&db).await.unwrap();
+    let head_before = lance::Dataset::open(&node_table_uri(&db, "Doc").await)
+        .await
+        .unwrap()
+        .version()
+        .version;
+
+    {
+        let _failpoint = catalog::SCHEMA_APPLY_POST_TABLE_COMMIT.fire_always();
+        let error = db
+            .apply_schema(&schema("english_v1"))
+            .await
+            .expect_err("the redeclaration's detached commit must be interrupted");
+        assert!(
+            error.to_string().contains("schema_apply.post_table_commit"),
+            "unexpected redeclaration error: {error}"
+        );
+    }
+    assert_no_recovery_sidecars(dir.path());
+    assert_no_staging_files(dir.path());
+    let snapshot = helpers::snapshot_main(&db).await.unwrap();
+    assert!(
+        snapshot
+            .dataset("node:Doc")
+            .unwrap()
+            .same_registration(snapshot_before.dataset("node:Doc").unwrap()),
+        "an unpublished redeclaration leaves the registration as it was"
+    );
+    let head = lance::Dataset::open(&node_table_uri(&db, "Doc").await)
+        .await
+        .unwrap()
+        .version()
+        .version;
+    assert_eq!(
+        head, head_before,
+        "a detached redeclaration never moves HEAD"
+    );
+    assert!(db.schema_source().contains("standard_v1"));
+
+    db.apply_schema(&schema("english_v1"))
+        .await
+        .expect("the same handle's retry publishes the new analysis");
+    assert!(db.schema_source().contains("english_v1"));
+    drop(db);
+    let reopened = helpers::session(Omnigraph::open(&uri).await.unwrap());
+    assert!(reopened.schema_source().contains("english_v1"));
 }
 
 #[tokio::test]
@@ -6004,7 +6076,7 @@ node Work {
 }
 
 node Embedding {
-    name: String @key
+    name: String @key @index(fulltext)
     vector: Vector(2)? @index
 }
 "#;
@@ -6129,13 +6201,12 @@ node Embedding {
         "pending-only vector status must remain visible"
     );
     assert!(
-        embedding.pending_indexes.iter().any(|index| {
-            index.property == "name"
-                && index
-                    .reason
-                    .contains("omnigraph index rebuild --kind full-text")
-        }),
-        "the deferred FTS tail must name its explicit rebuild remedy"
+        embedding
+            .pending_indexes
+            .iter()
+            .all(|index| index.property != "name"
+                && !index.reason.contains("index rebuild --kind full-text")),
+        "a full-text tail no read uses is not pending and never names the one-way rebuild"
     );
 }
 
@@ -6316,9 +6387,13 @@ async fn optimize_keeps_a_tables_fold_when_its_index_build_fails() {
             ),
         )
         .await
-        .expect("the identity and n BTREE folds must overlap")
+        .expect("the identity, key and n BTREE folds must overlap")
         .unwrap();
-        assert_eq!(probes.entered(), 2, "both lagging BTREEs were rebuilt");
+        assert_eq!(
+            probes.entered(),
+            3,
+            "the three lagging BTREEs (identity, key and n) were rebuilt"
+        );
         report
     };
     assert!(report.graph_commit_id.is_some(), "{report:?}");
@@ -7570,7 +7645,7 @@ async fn setup_branch_merge_multichunk_adopt(dir: &tempfile::TempDir) -> (String
     let db = helpers::session(Omnigraph::init(&uri, RFC023_KEY_SCHEMA).await.unwrap());
     db.load_jsonl(
         r#"{"type":"Person","data":{"name":"base","score":0}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -7582,13 +7657,13 @@ async fn setup_branch_merge_multichunk_adopt(dir: &tempfile::TempDir) -> (String
             "{{\"type\":\"Person\",\"data\":{{\"name\":\"merge-row-{row}\",\"score\":1}}}}\n"
         ));
     }
-    db.load("feature", &first_chunk, LoadMode::Append)
+    db.load("feature", &first_chunk, LoadMode::Insert)
         .await
         .unwrap();
     db.load(
         "feature",
         r#"{"type":"Person","data":{"name":"merge-row-8192","score":1}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -7614,7 +7689,8 @@ async fn setup_branch_merge_multichunk_delete(dir: &tempfile::TempDir) -> (Strin
     const CHUNK_ROWS: usize = 8192;
     const DELETE_QUERY: &str = r#"
 query remove_scored() {
-    delete Person where score = 1
+    match { $x: Person, $x.score = 1 }
+    delete $x
 }
 "#;
 
@@ -7626,14 +7702,14 @@ query remove_scored() {
             "{{\"type\":\"Person\",\"data\":{{\"name\":\"delete-row-{row}\",\"score\":1}}}}\n"
         ));
     }
-    db.load("main", &first_chunk, LoadMode::Append)
+    db.load("main", &first_chunk, LoadMode::Insert)
         .await
         .unwrap();
     db.load(
         "main",
         "{\"type\":\"Person\",\"data\":{\"name\":\"delete-row-8192\",\"score\":1}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"keep\",\"score\":0}}",
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -7704,7 +7780,7 @@ async fn ensure_indices_phase_b_failure_does_not_leak_sidecar_when_no_work_neede
             r#"{"type":"Person","data":{"name":"alice","age":30}}
 {"type":"Person","data":{"name":"bob","age":25}}
 "#,
-            LoadMode::Append,
+            LoadMode::Insert,
         )
         .await
         .unwrap();
@@ -9011,7 +9087,8 @@ node Document {
             "feature",
             r#"
 query remove_victim() {
-    delete Document where title = "victim"
+    match { $x: Document, $x.title = "victim" }
+    delete $x
 }
 "#,
             "remove_victim",
@@ -9935,7 +10012,11 @@ async fn full_text_rebuild_on_a_branch_stages_on_the_inherited_table() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
-    let db = helpers::session(Omnigraph::init(&uri, SEARCH_SCHEMA).await.unwrap());
+    let db = helpers::session(
+        Omnigraph::init(&uri, &helpers::with_full_text(SEARCH_SCHEMA))
+            .await
+            .unwrap(),
+    );
     db.load_jsonl(SEARCH_DATA, LoadMode::Overwrite)
         .await
         .unwrap();
@@ -10381,7 +10462,7 @@ async fn assert_partial_merge_leaves_no_residue(
         "{\"type\":\"Person\",\"data\":{\"name\":\"alice\",\"age\":30}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"carol\",\"age\":50}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"dave\",\"age\":60}}\n",
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -10484,7 +10565,7 @@ async fn assert_merge_onto_main_is_a_pointer_switch(seam: &'static omnigraph::se
         "{\"type\":\"Person\",\"data\":{\"name\":\"alice\",\"age\":30}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"carol\",\"age\":50}}\n\
          {\"type\":\"Person\",\"data\":{\"name\":\"dave\",\"age\":60}}\n",
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -12397,7 +12478,7 @@ async fn collector_keeps_pins_published_by_a_late_branch_in_another_process() {
         let child = tokio::task::spawn_blocking(move || {
             run_rfc023_external_writer_action(
                 uri,
-                LoadMode::Append,
+                LoadMode::Insert,
                 r#"{"type":"Person","data":{"name":"collector-late","age":40}}"#.to_string(),
                 action,
             )
@@ -12487,7 +12568,7 @@ async fn collector_refuses_mixed_branch_captures_before_deleting() {
         let child = tokio::task::spawn_blocking(move || {
             run_rfc023_external_writer_action(
                 uri,
-                LoadMode::Append,
+                LoadMode::Insert,
                 r#"{"type":"Person","data":{"name":"collector-main","age":40}}"#.to_string(),
                 action,
             )
@@ -12557,9 +12638,9 @@ async fn collector_pass_interrupted_mid_sweep_counts_nothing_and_retries_whole()
         .unwrap();
     assert!(row.error.is_none(), "{row:?}");
     assert_eq!(
-        row.manifests_removed, 3,
-        "the retry sweeps what the first pass left of the two links, main's pruned base pin and the \
-         base load's effect beneath its full-text declaration: {row:?}"
+        row.manifests_removed, 2,
+        "the retry sweeps what the first pass left of the two links and main's pruned base pin: \
+         {row:?}"
     );
     let remaining = detached_versions(&person_uri).await;
     for link in &chain[..2] {
@@ -12759,7 +12840,9 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
     uri: &str,
     scoped: bool,
 ) {
-    let db = helpers::init_and_load_at(uri, helpers::TEST_SCHEMA).await;
+    // Every write declares `Person.name`'s full-text index with an untrained
+    // segment, so each pruned pin names an index directory of its own.
+    let db = helpers::init_and_load_at(uri, &helpers::full_text_test_schema()).await;
     // Serving scopes file I/O through Lance's file-object-store provider,
     // whose list/delete path also removes the directory and can return NotFound.
     let db = if scoped {
@@ -13231,13 +13314,13 @@ async fn merge_as_commit_probe_failure_retains_inputs_issue_1067() {
 
 const UNATTACHED_ROOT_QUERY: &str = r#"
 query insert_root($name: String, $age: I32) as unattached branch {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#;
 
 const UNATTACHED_CHILD_QUERY: &str = r#"
 query insert_child($name: String, $age: I32, $base: String) as unattached branch on $base {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#;
 
@@ -13246,7 +13329,7 @@ fn unattached_child_on(base: &str) -> String {
     format!(
         r#"
 query insert_child($name: String, $age: I32) as unattached branch on "{base}" {{
-    insert Person {{ name: $name, age: $age }}
+    replace Person {{ name: $name, age: $age }}
 }}
 "#
     )
@@ -14376,7 +14459,7 @@ async fn second_process(
 ) -> std::result::Result<(), String> {
     let (uri, payload) = (uri.to_string(), payload.to_string());
     tokio::task::spawn_blocking(move || {
-        run_rfc023_external_writer_action(uri, LoadMode::Append, payload, action)
+        run_rfc023_external_writer_action(uri, LoadMode::Insert, payload, action)
     })
     .await
     .unwrap()

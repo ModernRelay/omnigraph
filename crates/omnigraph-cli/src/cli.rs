@@ -21,7 +21,7 @@ use crate::commands::maintenance::{CleanupArgs, OptimizeArgs};
 use crate::commands::query::{AliasArgs, CatalogueArgs, MutateArgs, QueryArgs};
 pub(crate) use crate::commands::schema::SchemaCommand;
 use crate::commands::schema::{InitArgs, LintArgs};
-pub(crate) use crate::commands::transfer::BlobCommand;
+pub(crate) use crate::commands::transfer::{BlobCommand, CliLoadMode};
 use crate::commands::transfer::{ExportArgs, LoadArgs};
 use crate::embed::EmbedArgs;
 

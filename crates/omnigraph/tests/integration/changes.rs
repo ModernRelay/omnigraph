@@ -188,7 +188,7 @@ async fn graph_diff_takes_the_exact_merge_below_a_missing_history_block() {
     for load in 0..256 {
         let line = format!(r#"{{"type":"Person","data":{{"name":"p{load:03}"}}}}"#);
         let receipt = db
-            .load_with_receipt("main", &line, LoadMode::Append)
+            .load_with_receipt("main", &line, LoadMode::Insert)
             .await
             .unwrap();
         published.push(receipt.commit.graph_commit_id);
@@ -298,7 +298,7 @@ node Anchor { name: String @key }
 
     db.apply_schema(
         r#"
-node Human @rename_from("Person") { name: String @key }
+node Human @rename_from(Person) { name: String @key }
 node Anchor { name: String @key }
 "#,
     )
@@ -1051,7 +1051,8 @@ async fn cross_branch_diff_detects_empty_string_to_null_update() {
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    body: String?\n}";
     const SET_BODY: &str = r#"
 query set_body($slug: String, $body: String) {
-    update Doc set { body: $body } where slug = $slug
+    match { $x: Doc, $x.slug = $slug }
+    update $x set { body: $body }
 }
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -1108,7 +1109,8 @@ async fn cross_branch_diff_detects_row_prefix_named_property_update() {
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    row_notes: String?\n}";
     const SET_NOTES: &str = r#"
 query set_notes($slug: String, $notes: String) {
-    update Doc set { row_notes: $notes } where slug = $slug
+    match { $x: Doc, $x.slug = $slug }
+    update $x set { row_notes: $notes }
 }
 "#;
     let dir = tempfile::tempdir().unwrap();
@@ -1377,7 +1379,7 @@ async fn change_feed_describes_ranged_external_blob_and_advances_past_it() {
     let db = helpers::session(db);
     db.mutate(
         "main",
-        "query drop_document($title: String) {\n    delete Document where title = $title\n}\n",
+        "query drop_document($title: String) {\n    match { $x: Document, $x.title = $title }\n    delete $x\n}\n",
         "drop_document",
         &helpers::params(&[("$title", "ranged")]),
     )
@@ -1386,7 +1388,7 @@ async fn change_feed_describes_ranged_external_blob_and_advances_past_it() {
     db.load(
         "main",
         r#"{"type":"Document","data":{"title":"later","content":"base64:QQ=="}}"#,
-        LoadMode::Append,
+        LoadMode::Insert,
     )
     .await
     .unwrap();
@@ -2050,7 +2052,7 @@ node Document {
 
     db.apply_schema(
         r#"
-node Article @rename_from("Document") {
+node Article @rename_from(Document) {
     title: String @key
     payload: String?
 }
@@ -2702,11 +2704,13 @@ node Ghost {
     .unwrap();
     let writes = r#"
 query set_note($name: String, $note: String) {
-    update Person set { note: $note } where name = $name
+    match { $x: Person, $x.name = $name }
+    update $x set { note: $note }
 }
 
 query set_attachment($name: String, $attachment: Blob) {
-    update Person set { attachment: $attachment } where name = $name
+    match { $x: Person, $x.name = $name }
+    update $x set { attachment: $attachment }
 }
 "#;
     let set_note = db
@@ -4861,7 +4865,7 @@ async fn graph_diff_resolves_every_read_target_kind() {
             "main",
             r#"
 query insert_root($name: String, $age: I32) as unattached branch {
-    insert Person { name: $name, age: $age }
+    replace Person { name: $name, age: $age }
 }
 "#,
             "insert_root",

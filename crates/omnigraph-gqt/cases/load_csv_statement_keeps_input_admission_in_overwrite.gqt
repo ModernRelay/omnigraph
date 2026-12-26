@@ -144,7 +144,7 @@ load csv "counters.csv" into node:Counter mode overwrite header
 
 --- mutate
 set write_max_bytes = 256;
-load csv "counters.csv" into node:Counter mode append header
+load csv "counters.csv" into node:Counter mode insert header
 
 --- expect error: retained keyed batch bytes per operation
 
@@ -8364,7 +8364,7 @@ id
 invalid_integer
 
 --- mutate
-load csv "row_limit.csv" into node:Counter mode append header
+load csv "row_limit.csv" into node:Counter mode insert header
 --- expect error: keyed entities for node:Counter: actual 8193, limit 8192
 
 --- mutate
@@ -8379,7 +8379,7 @@ query rows_unchanged() { match { $n: Counter } return { $n.id } }
 n.id: I64
 
 --- mutate
-load csv "row_limit.csv" into node:Unkeyed mode append header
+load csv "row_limit.csv" into node:Unkeyed mode insert header
 --- expect error: keyed entities for node:Unkeyed: actual 8193, limit 8192
 
 --- mutate
@@ -8402,7 +8402,7 @@ load csv "row_limit.csv" into node:Text mode overwrite header
 --- expect ok
 
 --- query
-query overwrite_has_no_row_cap() { match { $n: Text } return { count($n) as n } }
+query overwrite_has_no_row_cap() { match { $t: Text } return { count($t) as $n } }
 --- expect unordered
 {"n":8194}
 --- expect shape
@@ -28423,7 +28423,7 @@ load write: overwrite fragments
 load executed: partitions 1 rows 20000
 
 --- query
-query per_batch_bound_admits_the_whole_input() { match { $n: Counter } return { count($n) as n } }
+query per_batch_bound_admits_the_whole_input() { match { $c: Counter } return { count($c) as $n } }
 --- expect unordered
 {"n":20000}
 --- expect shape

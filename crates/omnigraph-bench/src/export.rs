@@ -683,7 +683,7 @@ mod tests {
     use omnigraph::loader::LoadMode;
     use omnigraph::settings::SessionSettings;
     use omnigraph_compiler::ParamMap;
-    use omnigraph_compiler::query::ast::Literal;
+    use omnigraph_compiler::query::value::Literal;
 
     use super::*;
 
@@ -778,7 +778,7 @@ mod tests {
         let series = rows_of(
             &session,
             "series_for_scenario",
-            ("scenario", &record.run.case_id),
+            ("name", &record.run.case_id),
         )
         .await;
         assert_eq!(series.len(), 1, "{series:?}");
@@ -807,7 +807,7 @@ mod tests {
         let again = rows_of(
             &session,
             "series_for_scenario",
-            ("scenario", &record.run.case_id),
+            ("name", &record.run.case_id),
         )
         .await;
         assert_eq!(
@@ -934,7 +934,7 @@ mod tests {
         let series = rows_of(
             &session,
             "series_for_scenario",
-            ("scenario", &record.run.case_id),
+            ("name", &record.run.case_id),
         )
         .await;
         assert_eq!(
@@ -1052,7 +1052,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let series = rows_of(&session, "series_for_scenario", ("scenario", case)).await;
+        let series = rows_of(&session, "series_for_scenario", ("name", case)).await;
         assert_eq!(series.len(), 1, "one run, once: {series:?}");
         let everything = all_rows(&session, "all_series").await;
         assert_eq!(everything.len(), 1, "{everything:?}");

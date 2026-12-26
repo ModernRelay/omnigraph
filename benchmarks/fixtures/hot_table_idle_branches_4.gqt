@@ -30,7 +30,7 @@ branch create "idle3" from main
 --- expect ok
 
 --- query branch: main
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape
@@ -38,7 +38,7 @@ key: String
 value: I64
 
 --- query branch: idle0
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape
@@ -46,7 +46,7 @@ key: String
 value: I64
 
 --- query branch: idle1
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape
@@ -54,7 +54,7 @@ key: String
 value: I64
 
 --- query branch: idle2
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape
@@ -62,7 +62,7 @@ key: String
 value: I64
 
 --- query branch: idle3
-query current_rows() { match { $r: Hot } return { $r.key as key, $r.value as value } }
+query current_rows() { match { $r: Hot } return { $r.key as $key, $r.value as $value } }
 --- expect unordered
 {"key":"hot","value":0}
 --- expect shape

@@ -150,14 +150,16 @@ p.name: String
 
 --- mutate branch: idle from: main if_commit: $m
 query age_nobody() {
-    update Person set { age: 99 } where name = "nobody"
+    match { $x: Person, $x.name = "nobody" }
+    update $x set { age: 99 }
 }
 
 --- expect affected: nodes=0 edges=0
 
 --- mutate branch: idle from: main if_commit: $m
 query age_nobody() {
-    update Person set { age: 99 } where name = "nobody"
+    match { $x: Person, $x.name = "nobody" }
+    update $x set { age: 99 }
 }
 
 --- expect affected: nodes=0 edges=0

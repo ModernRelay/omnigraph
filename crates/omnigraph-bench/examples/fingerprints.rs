@@ -20,7 +20,7 @@ use omnigraph::{EntityKind, Session};
 use omnigraph_bench::machine::capture_machine_identity;
 use omnigraph_bench::runner::validate_durable_recording_process;
 use omnigraph_compiler::ir::ParamMap;
-use omnigraph_compiler::query::ast::Literal;
+use omnigraph_compiler::query::value::Literal;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -45,7 +45,8 @@ edge Link: Item -> Item {
 ";
 const DELETE: &str = "
 query remove($lo: I32, $hi: I32) {
-    delete Item where cohort >= $lo and cohort < $hi
+    match { $item: Item, $item.cohort >= $lo, $item.cohort < $hi }
+    delete $item
 }
 ";
 
@@ -223,7 +224,7 @@ impl Size {
                 )?;
             }
             let mode = if identity == revision {
-                LoadMode::Append
+                LoadMode::Insert
             } else {
                 LoadMode::Replace
             };

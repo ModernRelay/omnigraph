@@ -44,6 +44,7 @@ pub(crate) fn diff_state_resources(
             binding_change: metadata_change == Some(PlanMetadataChange::PolicyBindings),
             metadata_change,
             migration: None,
+            text_only: false,
             delete_root: None,
         });
     }

@@ -323,8 +323,11 @@ pub fn parse_stdout_json(output: &Output) -> Value {
 }
 
 pub fn init_graph(graph: &Path) {
-    let schema = fixture("test.pg");
-    output_success(cli().arg("init").arg("--schema").arg(&schema).arg(graph));
+    init_graph_from(graph, &fixture("test.pg"));
+}
+
+fn init_graph_from(graph: &Path, schema: &Path) {
+    output_success(cli().arg("init").arg("--schema").arg(schema).arg(graph));
 }
 
 pub fn load_fixture(graph: &Path) {
@@ -634,6 +637,25 @@ pub fn spawn_server_with_cluster(cluster_dir: &Path) -> TestServer {
     spawn_server_process(command)
 }
 
+/// Cluster boot with `RUST_MIN_STACK` removed from the server's environment,
+/// so its runtime threads get the stack the binary itself chooses rather
+/// than the test runner's, and with `envs` set.
+pub fn spawn_server_with_cluster_default_stack(
+    cluster_dir: &Path,
+    envs: &[(&str, &str)],
+) -> TestServer {
+    let mut command = server_process();
+    command
+        .arg("--cluster")
+        .arg(cluster_dir)
+        .arg("--unauthenticated")
+        .env_remove("RUST_MIN_STACK");
+    for (name, value) in envs {
+        command.env(name, value);
+    }
+    spawn_server_process(command)
+}
+
 /// Cluster boot on the storage root `root`, read through the applied cluster
 /// root `base` (`--base`): `root` holds only what this server writes.
 pub fn spawn_server_with_cluster_base(root: &Path, base: &Path) -> TestServer {
@@ -796,19 +818,29 @@ pub struct SystemGraph {
 }
 
 impl SystemGraph {
-    pub fn initialized() -> Self {
+    fn uninitialized() -> Self {
         let temp = tempdir().unwrap();
         let graph = graph_path(temp.path());
-        init_graph(&graph);
         Self { _temp: temp, graph }
     }
 
+    pub fn initialized() -> Self {
+        let graph = Self::uninitialized();
+        init_graph(graph.path());
+        graph
+    }
+
+    pub fn with_schema(source: &str) -> Self {
+        let graph = Self::uninitialized();
+        let schema = graph.write_file("schema.pg", source);
+        init_graph_from(graph.path(), &schema);
+        graph
+    }
+
     pub fn loaded() -> Self {
-        let temp = tempdir().unwrap();
-        let graph = graph_path(temp.path());
-        init_graph(&graph);
-        load_fixture(&graph);
-        Self { _temp: temp, graph }
+        let graph = Self::initialized();
+        load_fixture(graph.path());
+        graph
     }
 
     pub fn path(&self) -> &Path {
@@ -1103,7 +1135,7 @@ node Person {
         root.join("people.gq"),
         r#"
 query find_person($name: String) {
-  match { $p: Person { name: $name } }
+  match { $p: Person, $p.name = $name }
   return { $p.name, $p.age }
 }
 "#,
@@ -1232,7 +1264,7 @@ node Service {
         root.join("services.gq"),
         r#"
 query find_service($name: String) {
-  match { $s: Service { name: $name } }
+  match { $s: Service, $s.name = $name }
   return { $s.name }
 }
 "#,

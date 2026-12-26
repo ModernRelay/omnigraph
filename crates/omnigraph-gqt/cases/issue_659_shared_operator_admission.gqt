@@ -22,16 +22,16 @@ edge Likes: Person -> Person
 --- query
 set traversal_work_limit = 6;
 query selected_then_named_refuses_one_below_total() {
-    match { $a: Person { name: "a" } $a (knows | likes) $b $b likes $c }
-    return { $c.name as name }
+    match { $a: Person, $a (knows | likes) $b, $b likes $c, $a.name = "a" }
+    return { $c.name as $name }
 }
 --- expect error: traversal_work_limit
 
 --- query
 set traversal_work_limit = 7;
 query selected_then_named_accepts_exact_total() {
-    match { $a: Person { name: "a" } $a (knows | likes) $b $b likes $c }
-    return { $c.name as name }
+    match { $a: Person, $a (knows | likes) $b, $b likes $c, $a.name = "a" }
+    return { $c.name as $name }
 }
 --- expect unordered
 {"name":"c"}
@@ -41,16 +41,16 @@ name: String
 --- query
 set traversal_work_limit = 6;
 query selected_then_selected_refuses_one_below_total() {
-    match { $a: Person { name: "a" } $a (knows | likes) $b $b (likes | likes) $c }
-    return { $c.name as name }
+    match { $a: Person, $a (knows | likes) $b, $b (likes | likes) $c, $a.name = "a" }
+    return { $c.name as $name }
 }
 --- expect error: traversal_work_limit
 
 --- query
 set traversal_work_limit = 7;
 query selected_then_selected_accepts_exact_total() {
-    match { $a: Person { name: "a" } $a (knows | likes) $b $b (likes | likes) $c }
-    return { $c.name as name }
+    match { $a: Person, $a (knows | likes) $b, $b (likes | likes) $c, $a.name = "a" }
+    return { $c.name as $name }
 }
 --- expect unordered
 {"name":"c"}

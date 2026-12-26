@@ -1,0 +1,95 @@
+# issue: none
+# notes: A witness of the Lean theorems GQ.filter_cut_iff, GQ.filter_take_iff, GQ.opFilter_cut_ok (formal/GQ/Proof).
+# notes: The newest document is a draft. Taking the newest two and then keeping the published
+# notes: ones returns B; keeping the published ones and then taking the newest two returns B and
+# notes: C: the limit refills from a row the other order never returns. With a limit of three no
+# notes: row is left to refill from, and the two orders agree.
+# notes: Written by the formal_witnesses test from formal/GQ/Witness.lean, with the rows
+# notes: the Lean specification returns: change the witness there, never this file.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc { slug: String @key year: I32 published: Bool }
+
+--- seed
+{"type":"Doc","data":{"slug":"A","year":2025,"published":false}}
+{"type":"Doc","data":{"slug":"B","year":2024,"published":true}}
+{"type":"Doc","data":{"slug":"C","year":2023,"published":true}}
+
+--- query
+query published_among_the_newest_two() {
+    match {
+        from {
+            match { $d: Doc }
+            return { $d.slug as $slug, $d.published as $published, $d.year as $year }
+            order { $d.year desc }
+            limit 2
+        },
+        $published = true,
+    }
+    return { $slug as $document }
+    order { $year desc }
+}
+
+--- expect ordered
+{"document":"B"}
+
+--- expect shape
+document: String
+
+--- query
+query newest_two_published() {
+    match { $d: Doc, $d.published = true }
+    return { $d.slug as $document }
+    order { $d.year desc }
+    limit 2
+}
+
+--- expect ordered
+{"document":"B"}
+{"document":"C"}
+
+--- expect shape
+document: String
+
+--- query
+query published_among_the_newest_three() {
+    match {
+        from {
+            match { $d: Doc }
+            return { $d.slug as $slug, $d.published as $published, $d.year as $year }
+            order { $d.year desc }
+            limit 3
+        },
+        $published = true,
+    }
+    return { $slug as $document }
+    order { $year desc }
+}
+
+--- expect ordered
+{"document":"B"}
+{"document":"C"}
+
+--- expect shape
+document: String
+
+--- query
+query newest_three_published() {
+    match { $d: Doc, $d.published = true }
+    return { $d.slug as $document }
+    order { $d.year desc }
+    limit 3
+}
+
+--- expect ordered
+{"document":"B"}
+{"document":"C"}
+
+--- expect shape
+document: String

@@ -5,13 +5,13 @@ use omnigraph::Session;
 use omnigraph::db::Omnigraph;
 use omnigraph::storage::StorageAdapter;
 use omnigraph_compiler::QueryResult;
-use omnigraph_compiler::settings::{DEFINITIONS, Engine};
+use omnigraph_compiler::settings::DEFINITIONS;
 use omnigraph_gqt_core::concurrent::{ConcurrentStep, Pass, permutation};
 pub use omnigraph_gqt_core::runner_config;
 use omnigraph_gqt_core::runner_config::{Execution, SeamDirective};
 use omnigraph_gqt_core::{
-    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, Step, StepFail, canonical_json,
-    case_session, parse_case, run_session, seed_case,
+    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, ReferenceRefusal, Step,
+    StepFail, canonical_json, case_session, parse_case, run_session, seed_case,
 };
 pub use omnigraph_gqt_core::{ServerTarget, admit_served};
 use serde_json::Value;
@@ -27,6 +27,7 @@ mod concurrent;
 mod discovery;
 mod dst_runner;
 mod fixture_base;
+pub mod formal;
 mod measure;
 mod trace;
 pub use check::{check_cases, explain};
@@ -39,7 +40,6 @@ pub use dst_runner::{
 pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
 pub const DEFAULT_CASE_TIMEOUT_SECS: u64 = 10;
 pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
-pub const ENGINE_ENV: &str = "OMNIGRAPH_GQ_ENGINE";
 /// The runner's input for the engine's publisher and reader seams: a worker
 /// installs this [`SecondPublisher`] before it opens a graph.
 pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
@@ -89,13 +89,115 @@ pub(crate) const RETIRED_SETTING_ENVIRONMENT: [&str; 1] = ["OMNIGRAPH_TRAVERSAL_
 /// (`concurrent::permutation`, `Pass(0)` the declaration order).
 struct GqtHost {
     base: Option<String>,
+    /// The physical layout of a layout variant run, whose plans are not
+    /// held to the case's `--- expect plan`.
+    layout: Option<Layout>,
     pass: Pass,
 }
 
 const PLAIN_HOST: GqtHost = GqtHost {
     base: None,
+    layout: None,
     pass: Pass(0),
 };
+
+/// One read target as the oracles of the core IR read it: its catalog and
+/// its rows.
+struct Exported {
+    catalog: Arc<omnigraph_compiler::catalog::Catalog>,
+    graph: Result<omnigraph_reference::Graph, omnigraph_reference::Refusal>,
+}
+
+/// The target's rows through the engine's export, the narrowest public read
+/// of a whole branch or snapshot, with the schema the target holds: at an
+/// explicit commit the read, and the export, see the current schema as the
+/// commit holds it. A target the export cannot read is input no oracle can
+/// read.
+async fn exported(
+    session: &Session,
+    target: &omnigraph::db::ReadTarget,
+) -> Result<Exported, ReferenceRefusal> {
+    let export = session
+        .db()
+        .export_jsonl_at(target.clone(), &[])
+        .await
+        .map_err(|e| ReferenceRefusal::Input(format!("export failed: {e}")))?;
+    let catalog = omnigraph_gqt_core::read_catalog(session, target)
+        .await
+        .map_err(ReferenceRefusal::Input)?;
+    let graph = omnigraph_reference::Graph::from_export(&catalog, &export);
+    Ok(Exported { catalog, graph })
+}
+
+/// The reference interpreter's refusal as a comparable answer. A defect of
+/// the reference (`Refusal::Internal`) is no answer to compare: the case
+/// fails with it.
+fn reference_refusal(refusal: omnigraph_reference::Refusal) -> Result<ReferenceRefusal, String> {
+    Ok(match refusal {
+        omnigraph_reference::Refusal::Runtime(code, message) => ReferenceRefusal::Runtime {
+            code: code.to_string(),
+            message,
+        },
+        omnigraph_reference::Refusal::Input(message) => ReferenceRefusal::Input(message),
+        omnigraph_reference::Refusal::Unsupported(what) => ReferenceRefusal::Unsupported(what),
+        omnigraph_reference::Refusal::Internal(what) => {
+            return Err(format!("the reference interpreter failed: {what}"));
+        }
+    })
+}
+
+impl Exported {
+    /// The reference interpreter's answer: its rows, and whether their
+    /// order is the read's. The outer error is a defect of the reference.
+    fn reference_answer(
+        &self,
+        read: &omnigraph_compiler::ir::core::CoreRead,
+        params: &omnigraph_compiler::ParamMap,
+    ) -> Result<Result<(Vec<Value>, bool), ReferenceRefusal>, String> {
+        let params = params.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let answer = self.graph.as_ref().map_err(Clone::clone).and_then(|graph| {
+            omnigraph_reference::Interpreter::new(&self.catalog, graph, &params).run(read)
+        });
+        match answer {
+            Ok(answer) => Ok(Ok(answer)),
+            Err(refusal) => reference_refusal(refusal).map(Err),
+        }
+    }
+
+    /// The reference interpreter's rows.
+    fn reference_rows(
+        &self,
+        read: &omnigraph_compiler::ir::core::CoreRead,
+        params: &omnigraph_compiler::ParamMap,
+    ) -> Result<Result<Vec<Value>, ReferenceRefusal>, String> {
+        self.reference_answer(read, params)
+            .map(|answer| answer.map(|(rows, _)| rows))
+    }
+
+    /// The Lean specification's answer, where an oracle is configured
+    /// ([`formal::oracle`]) and the export was read.
+    fn formal_answer(
+        &self,
+        read: &omnigraph_compiler::ir::core::CoreRead,
+        params: &omnigraph_compiler::ParamMap,
+    ) -> Result<Option<formal::FormalAnswer>, String> {
+        let Some(oracle) = formal::oracle()? else {
+            if formal::required() {
+                return Err(format!(
+                    "{} is set and {} names no oracle: build `formal/` and name its \
+                     `.lake/build/bin/gq-oracle`",
+                    formal::REQUIRE_ENV,
+                    formal::ORACLE_ENV
+                ));
+            }
+            return Ok(None);
+        };
+        let Ok(graph) = &self.graph else {
+            return Ok(None);
+        };
+        oracle.answer(&self.catalog, graph, read, params).map(Some)
+    }
+}
 
 impl ExecutionHost for GqtHost {
     type StepGuard = Vec<dst_runner::seams::ArmedSeam>;
@@ -122,6 +224,27 @@ impl ExecutionHost for GqtHost {
     }
     fn finish_seams(&self, guard: Self::StepGuard) -> Result<(), String> {
         dst_runner::finish_seams(guard)
+    }
+    fn compares_reference(&self) -> bool {
+        !dst_runner::active()
+    }
+    fn checks_plans(&self) -> bool {
+        self.layout.is_none()
+    }
+    fn reference_rows<'a>(
+        &'a self,
+        session: &'a Session,
+        read: &'a omnigraph_compiler::ir::core::CoreRead,
+        target: &'a omnigraph::db::ReadTarget,
+        params: &'a omnigraph_compiler::ParamMap,
+    ) -> futures::future::BoxFuture<'a, Result<Result<Vec<Value>, ReferenceRefusal>, String>> {
+        async move {
+            match exported(session, target).await {
+                Ok(snapshot) => snapshot.reference_rows(read, params),
+                Err(refusal) => Ok(Err(refusal)),
+            }
+        }
+        .boxed()
     }
     fn concurrent_step<'a, O: Observer>(
         &'a self,
@@ -177,16 +300,16 @@ pub struct CaseOutcome {
     pub stem: String,
     pub elapsed: Duration,
     pub result: Result<(), String>,
+    /// The `--- reference skipped:` reasons of a run on the direct engine,
+    /// one line per step, printed under the case's result line.
+    pub notes: Vec<String>,
 }
 
 pub fn measure_model_names() -> Vec<&'static str> {
     measure::MODELS.iter().map(|model| model.name).collect()
 }
 
-async fn open_case_store(
-    case: &Case,
-    engine: Engine,
-) -> Result<(Session, String, tempfile::TempDir), String> {
+async fn open_case_store(case: &Case) -> Result<(Session, String, tempfile::TempDir), String> {
     let fixture = case
         .fixture
         .as_ref()
@@ -201,7 +324,7 @@ async fn open_case_store(
         .await
         .map_err(|e| format!("init failed: {e}"))?;
     let db = with_case_external_blob_policy(db, case)?;
-    let session = case_session(db, case, engine)?;
+    let session = case_session(db, case)?;
     seed_case(&session, fixture, case.needs_indices).await?;
     Ok((session, uri, dir))
 }
@@ -222,11 +345,9 @@ fn execute_case<'a>(
     path: &'a Path,
     bless: bool,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    let engine =
-        match engine_from_env().and_then(|engine| in_process_second_publisher().map(|()| engine)) {
-            Ok(engine) => engine,
-            Err(error) => return futures::future::ready(Err(error)).boxed(),
-        };
+    if let Err(error) = in_process_second_publisher() {
+        return futures::future::ready(Err(error)).boxed();
+    }
     let in_process = SecondPublisher::Off.catalog();
     match case.catalog().filter(|required| *required != in_process) {
         Some(required) => {
@@ -238,7 +359,7 @@ fn execute_case<'a>(
             );
             futures::future::ready(Ok(())).boxed()
         }
-        None => execute_case_on_engine(case, path, bless, engine, &[], None),
+        None => execute_case_on_engine(case, path, bless, &[], None),
     }
 }
 
@@ -265,26 +386,20 @@ fn execute_case_on_engine<'a>(
     case: &'a Case,
     path: &'a Path,
     bless: bool,
-    engine: Engine,
     roots: &'a [String],
     base: Option<&'a str>,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    execute_case_inner(case, path, bless, engine, roots, base).boxed()
+    execute_case_inner(case, path, bless, roots, base).boxed()
 }
 
 /// The graph at `root`, or with `base` the clone of that graph rooted there.
-async fn open_root(
-    case: &Case,
-    engine: Engine,
-    root: &str,
-    base: Option<&str>,
-) -> Result<Session, String> {
+async fn open_root(case: &Case, root: &str, base: Option<&str>) -> Result<Session, String> {
     let db = match base {
         Some(base) => Omnigraph::open_clone(base, root).await,
         None => Omnigraph::open(root).await,
     }
     .map_err(|e| format!("open failed: {e}"))?;
-    case_session(with_case_external_blob_policy(db, case)?, case, engine)
+    case_session(with_case_external_blob_policy(db, case)?, case)
 }
 
 /// One pass per root, each on its own; with none, every pass seeds a graph of
@@ -293,7 +408,6 @@ async fn execute_case_inner(
     case: &Case,
     path: &Path,
     bless: bool,
-    engine: Engine,
     roots: &[String],
     base: Option<&str>,
 ) -> Result<(), String> {
@@ -306,17 +420,18 @@ async fn execute_case_inner(
     for pass in 0..passes {
         let (session, uri, _dir) = match roots.get(pass) {
             Some(root) => {
-                let session = open_root(case, engine, root, base).await?;
+                let session = open_root(case, root, base).await?;
                 (session, root.clone(), None)
             }
             None => {
-                let (session, uri, dir) = open_case_store(case, engine).await?;
+                let (session, uri, dir) = open_case_store(case).await?;
                 (session, uri, Some(dir))
             }
         };
         let pass = Pass(pass);
         let host = GqtHost {
             base: base.map(str::to_owned),
+            layout: None,
             pass,
         };
         omnigraph_gqt_core::execute_steps(case, path, bless, session, &uri, None, &host, &host)
@@ -357,7 +472,6 @@ async fn execute_case_with_storage(
     path: &Path,
     uri: &str,
     storage: Arc<dyn StorageAdapter>,
-    engine: Engine,
     prepared: Option<&str>,
 ) -> Result<(), String> {
     let db = match (prepared, case.fixture.as_ref()) {
@@ -375,7 +489,7 @@ async fn execute_case_with_storage(
         (None, None) => return Err("invalid_case: DST requires schema and seed, or --store".into()),
     };
     let db = with_case_external_blob_policy(db, case)?;
-    let session = case_session(db, case, engine)?;
+    let session = case_session(db, case)?;
     if let (None, Some(fixture)) = (prepared, case.fixture.as_ref()) {
         seed_case(&session, fixture, case.needs_indices).await?;
     }
@@ -535,19 +649,6 @@ pub fn bless_from_env() -> Result<bool, String> {
     }
 }
 
-pub fn engine_from_env() -> Result<Engine, String> {
-    match std::env::var(ENGINE_ENV) {
-        Err(std::env::VarError::NotPresent) => Ok(Engine::V2),
-        Err(std::env::VarError::NotUnicode(v)) => Err(format!(
-            "invalid_case: {ENGINE_ENV} requires UTF-8, got {v:?}"
-        )),
-        Ok(v) if v.is_empty() => Ok(Engine::V2),
-        Ok(v) => Engine::from_spelling(&v).ok_or_else(|| {
-            format!("invalid_case: {ENGINE_ENV} takes v2 (or empty/unset), got `{v}`")
-        }),
-    }
-}
-
 pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
     match std::env::var(SECOND_PUBLISHER_ENV) {
         Err(std::env::VarError::NotPresent) => Ok(SecondPublisher::Off),
@@ -662,6 +763,7 @@ where
         stem: stem.to_string(),
         elapsed: started.elapsed(),
         result,
+        notes: Vec::new(),
     }
 }
 
@@ -672,3 +774,334 @@ pub async fn run_case_bounded(path: PathBuf, budget: Duration, bless: bool) -> C
 
 #[cfg(test)]
 mod tests;
+
+/// One read judged against the core reference interpreter, for the
+/// generated laws (`tests/integration/law_*.rs`): both answers rendered,
+/// and the corpus's verdict on them ([`omnigraph_gqt_core::judge_reference`]).
+#[derive(Debug)]
+pub struct ReferenceJudgment {
+    pub engine: String,
+    pub reference: String,
+    pub verdict: Result<(), String>,
+    /// The Lean specification's judgment of the same read, where an oracle
+    /// is configured ([`formal::ORACLE_ENV`]).
+    pub formal: Option<FormalJudgment>,
+}
+
+/// The Lean specification's answer for one read, and how it compares with
+/// the reference interpreter's.
+#[derive(Debug)]
+pub struct FormalJudgment {
+    /// The answer, rendered.
+    pub answer: String,
+    /// `None` where the specification does not evaluate the read yet: no
+    /// verdict, never agreement.
+    pub agreement: Option<formal::Agreement>,
+}
+
+/// One read's answers: the engine's, the reference interpreter's with its
+/// order flag, and the Lean specification's where an oracle is configured.
+#[derive(Debug)]
+pub struct Answers {
+    pub engine: Result<Vec<Value>, omnigraph_gqt_core::EngineRefusal>,
+    pub reference: Result<(Vec<Value>, bool), ReferenceRefusal>,
+    pub formal: Option<formal::FormalAnswer>,
+}
+
+/// The read `name` of `source`, checked against `session`'s catalog.
+pub fn checked_read(
+    session: &Session,
+    source: &str,
+    name: &str,
+) -> Result<omnigraph_compiler::ir::core::CoreRead, String> {
+    use omnigraph_compiler::ir::core::CoreDecl;
+    let catalog = session.catalog();
+    let checked = omnigraph_compiler::query::check::check_source(&catalog, source)
+        .map_err(|d| format!("the source does not parse: {}: {}", d.code, d.message))?;
+    match checked.into_iter().find(|(n, _)| n == name).map(|(_, r)| r) {
+        Some(Ok(checked)) => match checked.core {
+            CoreDecl::Read(read) => Ok(*read),
+            CoreDecl::Write(_) => Err(format!("`{name}` is a write")),
+        },
+        Some(Err(d)) => Err(format!(
+            "the checker refuses `{name}`: {}: {}",
+            d.code, d.message
+        )),
+        None => Err(format!("no declaration `{name}`")),
+    }
+}
+
+/// Runs the read `name` of `source` on `session`'s `main`, on the reference
+/// interpreter and, where an oracle is configured, on the Lean
+/// specification, the last two over one export of the same branch. A
+/// compile-time refusal is an error: the read has no core term, so there is
+/// nothing to compare.
+pub async fn answers(
+    session: &Session,
+    source: &str,
+    name: &str,
+    params: &omnigraph_compiler::ParamMap,
+) -> Result<Answers, String> {
+    use omnigraph_gqt_core::EngineRefusal;
+    let read = checked_read(session, source, name)?;
+    let target = omnigraph::db::ReadTarget::branch("main");
+    let engine = match session.query(target.clone(), source, name, params).await {
+        Ok(result) => match result.to_rust_json() {
+            Ok(Value::Array(rows)) => Ok(rows),
+            Ok(other) => return Err(format!("the engine rendered {other}")),
+            Err(e) => return Err(format!("the engine's rows did not render: {e}")),
+        },
+        Err(error) => match EngineRefusal::of(&error) {
+            EngineRefusal::Static => {
+                return Err(format!("the engine refused at compile time: {error}"));
+            }
+            refusal => Err(refusal),
+        },
+    };
+    let snapshot = exported(session, &target).await;
+    let reference = match &snapshot {
+        Ok(snapshot) => snapshot.reference_answer(&read, params)?,
+        Err(refusal) => Err(refusal.clone()),
+    };
+    let formal = match &snapshot {
+        Ok(snapshot) => snapshot.formal_answer(&read, params)?,
+        Err(_) => None,
+    };
+    Ok(Answers {
+        engine,
+        reference,
+        formal,
+    })
+}
+
+/// What the binding rule (`formal/GQ/Spec/Bind.lean`) says of `params` for
+/// the declarations of the read `name` of `source`, checked against
+/// `session`'s catalog: the table every reader's binding is held to. `None`
+/// where no oracle is configured.
+pub fn binding_verdict(
+    session: &Session,
+    source: &str,
+    name: &str,
+    params: &omnigraph_compiler::ParamMap,
+) -> Result<Option<formal::BindingVerdict>, String> {
+    let Some(oracle) = formal::oracle()? else {
+        return Ok(None);
+    };
+    let read = checked_read(session, source, name)?;
+    oracle.binding(&read, params).map(Some)
+}
+
+/// The claims of the Lean witness `name` that do not hold over the Lean
+/// specification's answers for the witness's reads, compiled from `sources`
+/// (each a read's name and GQ text) against `session`'s catalog and run on
+/// its `main`.
+pub async fn failed_witness_claims(
+    session: &Session,
+    name: &str,
+    sources: &[(String, String)],
+) -> Result<Vec<String>, String> {
+    let oracle =
+        formal::oracle()?.ok_or_else(|| format!("{} names no oracle", formal::ORACLE_ENV))?;
+    let reads = sources
+        .iter()
+        .map(|(read, source)| checked_read(session, source, read))
+        .collect::<Result<Vec<_>, _>>()?;
+    let target = omnigraph::db::ReadTarget::branch("main");
+    let snapshot = exported(session, &target)
+        .await
+        .map_err(|refusal| refusal.to_string())?;
+    let graph = snapshot
+        .graph
+        .as_ref()
+        .map_err(|refusal| refusal.to_string())?;
+    oracle.failed_claims(name, &snapshot.catalog, graph, &reads)
+}
+
+/// Runs the read `name` of `source` on `session`'s `main` and on the
+/// reference interpreter over the same branch, judged as the corpus judges
+/// a read step: as ordered rows when `ordered`, as bags otherwise, or as
+/// the same refusal. Where an oracle is configured the Lean specification
+/// answers too, and its answer is compared with the reference's under the
+/// same rule ([`ReferenceJudgment::formal`]).
+pub async fn judge_read_against_reference(
+    session: &Session,
+    source: &str,
+    name: &str,
+    params: &omnigraph_compiler::ParamMap,
+    ordered: bool,
+) -> Result<ReferenceJudgment, String> {
+    use omnigraph_gqt_core::judge_reference;
+    let Answers {
+        engine,
+        reference,
+        formal,
+    } = answers(session, source, name, params).await?;
+    let engine = engine.map(|rows| (rows, ordered));
+    let reference = reference.map(|(rows, _)| rows);
+    let formal = formal.map(|answer| FormalJudgment {
+        answer: answer.render(),
+        agreement: match answer {
+            formal::FormalAnswer::Rows(rows, _) => {
+                Some(formal::compare(&Ok(rows), &reference, ordered))
+            }
+            formal::FormalAnswer::Refused(refusal) => {
+                Some(formal::compare(&Err(refusal), &reference, ordered))
+            }
+            formal::FormalAnswer::Unsupported(_) => None,
+        },
+    });
+    let render_engine = match &engine {
+        Ok((rows, _)) => Value::Array(rows.clone()).to_string(),
+        Err(refusal) => format!("refused: {refusal:?}"),
+    };
+    let render_reference = match &reference {
+        Ok(rows) => Value::Array(rows.clone()).to_string(),
+        Err(refusal) => format!("refused: {refusal}"),
+    };
+    Ok(ReferenceJudgment {
+        verdict: judge_reference(&reference, &engine),
+        engine: render_engine,
+        reference: render_reference,
+        formal,
+    })
+}
+
+/// A physical layout of a case's seeded graph (the layout variants,
+/// `tests/gq_layout_tests.rs`): the same rows stored and indexed four ways,
+/// under which every direct-engine case must keep its expected rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// `a`: no index is built, so every read scans.
+    NoIndexes,
+    /// `b`: every index the schema declares is built.
+    Indexed,
+    /// `c`: every index built, then the seed's second half of keyed nodes
+    /// written again, so their rows sit in fragments no index covers and
+    /// the uncovered tail is scanned beside the index.
+    PartialCoverage,
+    /// `d`: the seed's second half and then its first quarter of keyed
+    /// nodes written again, leaving several fragments with deleted rows and
+    /// their re-inserted copies, then every index built.
+    Fragmented,
+}
+
+impl Layout {
+    pub const ALL: [Layout; 4] = [
+        Layout::NoIndexes,
+        Layout::Indexed,
+        Layout::PartialCoverage,
+        Layout::Fragmented,
+    ];
+
+    pub fn letter(self) -> char {
+        match self {
+            Layout::NoIndexes => 'a',
+            Layout::Indexed => 'b',
+            Layout::PartialCoverage => 'c',
+            Layout::Fragmented => 'd',
+        }
+    }
+
+    pub fn of_letter(letter: char) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|layout| layout.letter() == letter)
+    }
+}
+
+/// The verdict of `case` with its seed stored in `layout`: every step runs
+/// as in the corpus, the reference comparison included, except that a
+/// step's `--- expect plan` is not held (it names the case's own access
+/// path).
+pub async fn execute_with_layout(case: &Case, path: &Path, layout: Layout) -> Result<(), String> {
+    let fixture = case
+        .fixture
+        .as_ref()
+        .ok_or("invalid_case: a layout variant needs the case's schema and seed")?;
+    let dir = tempfile::tempdir().map_err(|e| format!("tempdir failed: {e}"))?;
+    let uri = dir
+        .path()
+        .to_str()
+        .ok_or_else(|| "temp path is not utf-8".to_string())?
+        .to_string();
+    let db = Omnigraph::init(&uri, &fixture.schema)
+        .await
+        .map_err(|e| format!("init failed: {e}"))?;
+    let db = with_case_external_blob_policy(db, case)?;
+    let session = case_session(db, case)?;
+    // The fixture as the corpus seeds it (its rows and declared branches),
+    // without index preparation: the layout decides the indexes.
+    seed_case(&session, fixture, false).await?;
+    let index = |session: &Session| {
+        let session = session.clone();
+        async move {
+            session
+                .ensure_indices_as(None)
+                .await
+                .map(|_| ())
+                .map_err(|e| format!("ensure_indices failed: {e}"))
+        }
+    };
+    match layout {
+        Layout::NoIndexes => {}
+        Layout::Indexed => index(&session).await?,
+        Layout::PartialCoverage => {
+            index(&session).await?;
+            rewrite_keyed_nodes(&session, &fixture.seed, |i, n| i >= n / 2).await?;
+        }
+        Layout::Fragmented => {
+            rewrite_keyed_nodes(&session, &fixture.seed, |i, n| i >= n / 2).await?;
+            rewrite_keyed_nodes(&session, &fixture.seed, |i, n| i < n.div_ceil(4)).await?;
+            index(&session).await?;
+        }
+    }
+    let host = GqtHost {
+        base: None,
+        layout: Some(layout),
+        pass: Pass(0),
+    };
+    omnigraph_gqt_core::execute_steps(case, path, false, session, &uri, None, &host, &host)
+        .await
+        .map(|_| ())
+}
+
+/// Writes again, by key (`LoadMode::Replace`), the seed lines of keyed node
+/// types that `pick(position, count)` selects: the same logical rows, moved
+/// to a new fragment with their old copies deleted. A generated seed is
+/// left as it is.
+async fn rewrite_keyed_nodes(
+    session: &Session,
+    seed: &omnigraph_gqt_core::Seed,
+    pick: impl Fn(usize, usize) -> bool,
+) -> Result<(), String> {
+    let omnigraph_gqt_core::Seed::Inline(text) = seed else {
+        return Ok(());
+    };
+    let catalog = session.catalog();
+    let keyed: Vec<&str> = text
+        .lines()
+        .filter(|line| {
+            serde_json::from_str::<Value>(line).ok().is_some_and(|row| {
+                row.get("type")
+                    .and_then(Value::as_str)
+                    .and_then(|t| catalog.node_types.get(t))
+                    .is_some_and(|node| node.key.is_some())
+            })
+        })
+        .collect();
+    let n = keyed.len();
+    let picked: Vec<&str> = keyed
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| pick(*i, n))
+        .map(|(_, line)| line)
+        .collect();
+    if picked.is_empty() {
+        return Ok(());
+    }
+    session
+        .load_jsonl(&picked.join("\n"), omnigraph::loader::LoadMode::Replace)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("layout rewrite failed: {e}"))
+}
