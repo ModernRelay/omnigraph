@@ -147,16 +147,12 @@ base_type = { "String" | "Blob" | "Bool" | "I32" | "I64" | "U32" | "U64" | "F32"
 match_clause = { "match" ~ "{" ~ clause+ ~ "}" }
 
 clause = { negation | subquery_predicate | exists_block | binding | traversal | filter }
-// Deprecated in v0.12. See compat/gq_language.deprecated.txt.
-text_search_clause = { search_call | fuzzy_call | match_text_call }
 
 // Binding: $p: Person { name: "Alice" }
 binding = { variable ~ ":" ~ type_name ~ ("{" ~ prop_match_list ~ "}")? }
 
 prop_match_list = { prop_match ~ ("," ~ prop_match)* ~ ","? }
 prop_match = { ident ~ ":" ~ expr }
-// Deprecated in v0.12. See compat/gq_language.deprecated.txt.
-match_value = { literal | variable | now_call }
 
 // Traversal: $p knows $f (directional) or $p <knows> $f (undirected —
 // matches the edge in either direction; same-endpoint-type edges only).

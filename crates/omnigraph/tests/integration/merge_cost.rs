@@ -1,27 +1,10 @@
-//! EMPIRICAL VALIDATION of the branch-merge latency analysis (investigation
-//! artifact). Two claims from the code review, measured at the object-store
-//! boundary with the shared `helpers::cost` harness:
-//!
-//!  1. `merge_validation_opens_untouched_tables` — `validate_merge_candidates`
-//!     loops EVERY catalog node/edge type and opens each (untouched tables fall
-//!     through to the target snapshot), so a merge whose delta touches ONE table
-//!     still opens ALL tables. Cost ∝ #types (whole graph), not ∝ delta.
-//!
-//!  2. `merge_manifest_cost_grows_with_history` — retained manifest probes and
-//!     coherent state+lineage decoding cap the diverged route at four manifest
-//!     opens/scans, but each surviving append-only journal fold remains
-//!     O(history). On an un-compacted graph, merge `__manifest` reads therefore
-//!     still grow with commit depth (Regime A — the production RustFS/S3 case).
-//!
-//! Both bodies run on a 64 MiB-stack thread: the debug-build merge future plus
-//! the `cost_harness`/`measure` task-local layers overflow the default 2 MiB test
-//! stack (the same reason these cost tests raise `recursion_limit`).
+//! Merge validation should open only the tables touched by the delta.
+//! The cost of reading `__manifest` should stay flat as commit history grows.
 
 use std::future::Future;
 
 use crate::helpers::cost::{
     DEEP_HISTORY_DEPTH, IoCounts, assert_flat, cost_harness, local_graph, measure,
-    measure_with_staged,
 };
 use crate::helpers::{
     MUTATION_QUERIES, collect_column_strings, commit_many, mixed_params, read_table_branch,
@@ -51,14 +34,8 @@ where
         .unwrap();
 }
 
-/// CLAIM 1 (post-#5): merge validation is Δ-scoped, not whole-graph. The fixture
-/// has 4 tables (Person, Company, Knows, WorksAt). A merge whose only change is
-/// one inserted Person must NOT open the untouched tables for validation — cost
-/// follows the delta, not the catalog. Pre-#5 this opened ~6 tables via a
-/// full-graph validation scan; the index-backed evaluator probes only the
-/// committed Person table (for uniqueness) plus the delta, and RFC-022 v4
-/// re-opens the one physical effect to prove its exact transaction history
-/// before confirmation.
+/// The graph has four tables. Only Person changes, so validating the merge
+/// can check uniqueness and transaction history without opening the other three.
 #[test]
 fn merge_validation_is_delta_scoped() {
     on_big_stack(|| async {
@@ -88,7 +65,7 @@ fn merge_validation_is_delta_scoped() {
         .unwrap();
 
         let insert_probes = MergeWriteProbes::default();
-        let (res, io, staged) = measure_with_staged(with_merge_write_probes(
+        let (res, io) = measure(with_merge_write_probes(
             insert_probes.clone(),
             db.branch_merge("feature", "main"),
         ))
@@ -114,10 +91,10 @@ fn merge_validation_is_delta_scoped() {
             io.manifest_scan_count,
             io.data_reads,
             io.manifest_reads,
-            staged.stage_append,
-            staged.stage_merge_insert,
-            staged.stage_fenced_insert,
-            staged.stage_vector_index,
+            insert_probes.stage_append_calls(),
+            insert_probes.stage_merge_insert_calls(),
+            insert_probes.stage_fenced_insert_calls(),
+            insert_probes.stage_vector_index_calls(),
             insert_probes.proven_insert_history_read_calls(),
         );
 
@@ -442,7 +419,7 @@ fn merge_back_after_three_way_merge_uses_lineage() {
     });
 }
 
-/// CLAIM 2: a merge's `__manifest` reads are flat in history on a graph that is
+/// A merge's `__manifest` reads are flat in history on a graph that is
 /// never compacted: its four coherent scans (five for a non-bound target) each
 /// read the one live fragment.
 #[test]
@@ -450,17 +427,14 @@ fn merge_manifest_cost_is_flat_in_history() {
     on_big_stack(|| cost_harness(assert_merge_manifest_cost_is_flat_in_history(false)));
 }
 
-/// CLAIM 2 for a named, non-bound target, which adds one coherent authority
-/// capture. Its own test: two fixtures cannot share one ambient `__manifest`
-/// tracker, so the variants run as separate tests instead of one after another.
+/// A named, non-bound target adds one coherent authority capture. Each fixture
+/// needs its own ambient `__manifest` tracker, so the two run separately.
 #[test]
 fn merge_manifest_cost_is_flat_in_history_for_inactive_target() {
     on_big_stack(|| cost_harness(assert_merge_manifest_cost_is_flat_in_history(true)));
 }
 
-/// The shared body of the two CLAIM 2 gates: at each depth a branch write, a
-/// control single write (logged as the merge/write ratio) and the measured
-/// merge; the handle stays bound to main whether or not the target is named.
+/// The handle stays bound to main even when the target is a named branch.
 async fn assert_merge_manifest_cost_is_flat_in_history(inactive_target: bool) {
     let dir = tempfile::tempdir().unwrap();
     let db = local_graph(&dir).await;

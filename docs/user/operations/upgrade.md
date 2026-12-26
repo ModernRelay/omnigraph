@@ -41,7 +41,16 @@ for query references such as `@id`. Bare `id`, `src` and `dst` name
 user properties. Replace `NodeType::key_property()` with
 `node.key.as_deref()` to read every property of a composite key in order.
 
+If your Rust code uses `omnigraph_compiler::query::parser::Rule`, remove
+references to `Rule::match_value` and `Rule::text_search_clause`, including
+match arms. Neither variant was reachable when parsing GQ. Existing queries
+need no edits.
+
 ## Rust storage API
+
+For [cleanup results](maintenance.md#cleanup), replace `old_versions_removed`
+with `manifests_removed` in `omnigraph::db::DatasetCleanupStats` and in each
+`datasets` entry from `omnigraph cleanup --json`. The count is unchanged.
 
 The engine and control plane use the same `omnigraph_storage::StorageAdapter`.
 Custom adapters must return `StorageResult<T>` and implement
