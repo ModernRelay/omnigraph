@@ -197,7 +197,7 @@ unchanged.
 The audited analyzer dependency set has exact pins and a resolved-lockfile
 guard. Any change needs a compatibility audit before keeping or changing the
 certificate generation. See
-[RFC 0043](../rfcs/0043-full-text-index-compatibility.md) for the decision and
+[ADR 0043](../adr/0043-full-text-index-compatibility.md) for the decision and
 [the operator procedure](../user/operations/upgrade.md#full-text-index-upgrade).
 
 ### Pushed filter simplification
@@ -576,6 +576,25 @@ retired branch that holds a protected merge base.
 **Owners:** `integration/branching.rs`, `branch_control.rs` tests,
 `integration/merge_cleanup.rs`
 
+### Branch bases
+
+Lance 15's `create_branch` and a shallow clone record the source branch's
+absolute URI as a `BasePath`, and an inherited file is read through it. A copied
+root would read its original. `omnigraph_core::branch_base` replaces each base of
+`__manifest` with the same branch under the opened root after every open and
+checkout, in memory, and refuses any other base. A table the graph reads has no
+base. A used base keeps its store in a cache that clones of the handle share, so
+the replaced handle starts with an empty one. Stored bytes do not change. A native
+branch on a table can carry any base; cleanup reads its version without this rule,
+never replaces the address, and keeps every table file unless the address is that
+table's own. Drop this rule with the storage format that adopts relative addresses.
+
+**Owners:** `omnigraph-core` `branch_base.rs` tests,
+`lance_surface_guards.rs::stock_branch_base_records_the_absolute_source_uri_issue_1233`,
+`forbidden_apis.rs::a_dataset_base_follows_the_opened_root_in_one_module_issue_1233`,
+`integration/branching.rs::a_moved_graph_serves_every_branch_from_its_own_files_issue_1233`,
+`collector.rs::borrowed_origin_tests`
+
 ### Branch ref reads
 
 Lance 15 reads a ref as `head` then `get_range(0..size)`, so a
@@ -612,13 +631,18 @@ table versions can be reclaimed across datasets.
 The engine collector discovers canonical registrations,
 including tombstoned table lifetimes. Roots include retained graph snapshots,
 selected merge bases, exact tagged graph snapshots and exact tagged table
-versions. It marks base and overlay data files, deletion files, index
+versions. Within one process cleanup also marks each still-present pin
+held by an active read and protects its native graph branch. Reader pins
+cannot extend the durable right to fork or merge. A missing pin of a
+retained snapshot still stops cleanup. A historical read may capture a
+partly reclaimed snapshot to read a surviving table.
+The collector marks base and overlay data files, deletion files, index
 directories, transaction files and Blob sidecars, preserving borrowed physical
-origins. Native tree candidates are frozen before graph capture; after table
+origins. Graph branch tree candidates are frozen before graph capture; after table
 inventories, unchanged branches, identities, heads and tag inventories must
 validate before deletion. Valid staging witnesses are judged against captured
 heads and a complete post-list live-identity cut; ambiguous ownership stays.
-Unneeded retired trees are collectible after dependency closure. Foreign
+Retired graph trees are collectible after dependency closure. Foreign
 linear versions remain untouched. Orphan objects require their own seven-day age on the store's clock. A sweep (never a plan, which writes
 nothing and dates by the host clock it is given, `OrphanClock::Advisory`)
 reads one clock per store: it writes `_omnigraph/collector_clock` beside
@@ -633,7 +657,10 @@ the manifest's (`collector::verify_staged_objects`). The proof assumes a
 store dates an object no earlier than it becomes listable; a gap there
 (the PUT's duration on S3) is milliseconds against seven days. A failed trace
 keeps its table, and incomplete origin tracing prevents physical-file
-deletion across the run.
+deletion across the run. Each table location loses all selected manifests
+before any files they reference, including files shared by several swept
+versions. If interrupted, the next run applies the orphan age rule to any
+files left without a manifest.
 
 `--keep N` retains the newest N `__manifest` versions per live branch, which is
 N graph commits, and every table version they pin; it never counts Lance
@@ -649,12 +676,7 @@ at once as the store's `io_parallelism` allows, and no other: Lance stamps a
 manifest with its writer's clock, so the times are not monotonic in the version.
 Each is classified under its listed number, and a body naming another version is
 refused. A manifest the run reads must decode or the plan fails; one it prunes
-unread is not checked, since its pins are not roots either way. `--older-than`
-also gates table fork collection using tree and native ref object timestamps
-before closing over dependencies. Any recent object retains such a fork,
-including a fresh retirement metadata update over an old tree. Ref metadata
-listings for this age check occur only during cleanup with an explicit age
-policy.
+unread is not checked, since its pins are not roots either way.
 
 **Owners:**
 `lance_surface_guards.rs::stock_cleanup_retains_detached_versions_and_their_aged_files`
@@ -700,14 +722,22 @@ No table fork is created for a graph branch: a branch write stages detached on
 the dataset and native ref its inherited registration names. Lance's
 `create_branch` accepts a detached id as the parent but leaves the branch
 headless (a linear commit on it is refused), which is why the engine forks
-nothing. When evaluating a table fork for cleanup, the collector checks
-`table_fork_owner`, owner liveness, tags, ancestry and age protections.
-Canonical ULIDs and version numbers are required for that name-based liveness
-check; generated forks with malformed or `legacy` owner components stay
-retained. Names never establish table ownership.
+nothing. Cleanup has no ownership record for independent native table
+branches. It preserves their refs and trees, even if an incarnation appears
+in the name, a ref is missing or no tag points at the tree. Before sweeping
+files it reads each native table manifest and its index section at the
+listed path, checking the version, feature flags and storage format.
+It preserves borrowed data, deletion and index origins. Both retention and
+deletion join relative paths to the same normalized Lance base. A local
+base under a different path can reach another table through a symlink, so
+the collector protects every table's payloads while that alias is in use. Managed Blob
+descriptors can reference a base even after a local rewrite, so the
+collector keeps every base of a manifest with that feature. A failed
+trace stops deletion. Retired graph
+branches on `__manifest` follow the catalog rules above.
 
-**Owners:** `lance_surface_guards.rs`, `integration/branching.rs`, metadata
-tests
+**Owners:** `lance_surface_guards.rs`, `integration/maintenance.rs`,
+`collector.rs::borrowed_origin_tests`
 
 ## Commits and the catalog
 

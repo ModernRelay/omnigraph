@@ -965,13 +965,72 @@ fn step_header_takes_only_a_branch_argument() {
         );
     }
     assert_eq!(
-        parse_step_branch("mutate", "branches: b0").unwrap_err(),
-        "`--- mutate` takes no arguments but `branch: <name>`, got `branches: b0`"
+        parse_step_branch("query", "branches: b0").unwrap_err(),
+        "`--- query` takes no arguments but `branch: <name>`, got `branches: b0`"
     );
     assert_eq!(
         parse_step_branch("query", "branch:").unwrap_err(),
         "`--- query branch:` needs a branch name"
     );
+}
+
+/// A `--- mutate` header takes `branch:`, `from:` and `if_commit:`, in any
+/// order and each once; a value may follow its key with or without a space.
+#[test]
+fn mutate_header_takes_a_branch_a_base_and_a_named_head() {
+    let target = |branch: Option<&str>, from: Option<&str>, if_commit: Option<&str>| MutateTarget {
+        branch: branch.map(str::to_string),
+        from: from.map(str::to_string),
+        if_commit: if_commit.map(str::to_string),
+    };
+    for (rest, want) in [
+        ("", target(None, None, None)),
+        ("branch: b0", target(Some("b0"), None, None)),
+        ("branch:b0", target(Some("b0"), None, None)),
+        (
+            "  branch:   review/x  ",
+            target(Some("review/x"), None, None),
+        ),
+        (
+            "branch: b0 from: main",
+            target(Some("b0"), Some("main"), None),
+        ),
+        ("from: main", target(None, Some("main"), None)),
+        (
+            "if_commit: $c from: main branch: b0",
+            target(Some("b0"), Some("main"), Some("c")),
+        ),
+        (
+            "branch: b0 if_commit:$c",
+            target(Some("b0"), None, Some("c")),
+        ),
+    ] {
+        assert_eq!(parse_mutate_target(rest).unwrap(), want, "{rest:?}");
+    }
+    for (rest, want) in [
+        (
+            "branches: b0",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `branches: b0`",
+        ),
+        (
+            "branch: b0 main",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `branch: b0 main`",
+        ),
+        ("branch:", "`--- mutate branch:` needs a branch name"),
+        ("branch: b0 from:", "`--- mutate from:` needs a branch name"),
+        (
+            "if_commit:",
+            "`--- mutate if_commit:` needs a bound name, `$name`",
+        ),
+        (
+            "if_commit: c",
+            "`--- mutate if_commit: c` must name a binding, $[a-z][a-z0-9_]*",
+        ),
+        ("branch: a branch: b", "`--- mutate` takes `branch:` once"),
+        ("from: a from: b", "`--- mutate` takes `from:` once"),
+    ] {
+        assert_eq!(parse_mutate_target(rest).unwrap_err(), want, "{rest:?}");
+    }
 }
 
 #[test]
@@ -1251,7 +1310,26 @@ fn bind_commit_refusals() {
                 "--- mutate snapshot: $c\n{}",
                 MUTATE.trim_start_matches("--- mutate\n")
             ),
-            "`--- mutate` takes no arguments but `branch: <name>`, got `snapshot: $c`",
+            "`--- mutate` takes no arguments but `branch: <name>`, `from: <base>` and `if_commit: $name`, got `snapshot: $c`",
+        ),
+        (
+            format!(
+                "--- mutate if_commit: $c\n{}",
+                MUTATE.trim_start_matches("--- mutate\n")
+            ),
+            "`if_commit: $c` is not bound; `--- bind commit $c` must precede this step",
+        ),
+        (
+            format!("{PROPOSE}{BIND}--- mutate if_commit: $c\nbranch create b\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
+        ),
+        (
+            format!("--- mutate from: main\nbranch create b\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
+        ),
+        (
+            format!("--- mutate from: main\nset merge_lineage = off;\n{EXPECT_OK}"),
+            "`from:` and `if_commit:` apply to a mutation declaration; a statement takes neither",
         ),
         (
             format!(
@@ -1445,8 +1523,10 @@ fn refuses_affected_expect_missing_a_count() {
 
 #[test]
 fn refuses_unknown_expect_mode() {
-    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}--- expect sorted\n");
-    assert!(refusal("x", &text).contains("unknown expect mode"));
+    for (prior, mode) in [("", "sorted"), (EXPECT, "same as v1")] {
+        let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{prior}--- expect {mode}\n");
+        assert!(refusal("x", &text).contains(&format!("unknown expect mode `{mode}`")));
+    }
 }
 
 #[test]
@@ -1459,72 +1539,6 @@ fn refuses_row_expect_on_a_mutate_step() {
 fn refuses_ok_expect_on_a_query_step() {
     let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT_OK}");
     assert!(refusal("x", &text).contains("a query step takes"));
-}
-
-const SAME: &str = "--- expect same as v1\n";
-
-#[test]
-fn same_as_v1_follows_a_query_steps_shape_or_plan() {
-    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{QUERY}{EXPECT}");
-    let case = parse_case("x", &text).unwrap();
-    let flags: Vec<bool> = case
-        .items
-        .iter()
-        .map(|item| match item {
-            Item::Step(Step::Query(step)) => step.same_as_v1,
-            other => panic!("expected query steps, got {other:?}"),
-        })
-        .collect();
-    assert_eq!(flags, [true, false]);
-    let after_plan = format!(
-        "{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}--- expect plan\npass projection_pushdown\n{SAME}"
-    );
-    let case = parse_case("x", &after_plan).unwrap();
-    let Some(Item::Step(Step::Query(step))) = case.items.first() else {
-        panic!("first item is the query step");
-    };
-    assert!(step.same_as_v1 && step.plan.is_some());
-}
-
-#[test]
-fn same_as_v1_is_refused_off_a_query_rows_expect() {
-    for text in [
-        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{SAME}"),
-        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}{SAME}"),
-    ] {
-        let refused = refusal("x", &text);
-        assert!(refused.contains("refused on a mutate step"), "{refused}");
-    }
-    let rows = "--- expect unordered\n{\"p.name\": \"alice\"}\n";
-    for (text, needle) in [
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{SAME}{SHAPE}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{rows}{SAME}{SHAPE}"),
-            "needs an `--- expect shape`",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}--- expect error: boom\n{SAME}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{SAME}"),
-            "must directly follow",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}{SAME}{{\"p.name\": \"alice\"}}\n"),
-            "carries no body",
-        ),
-        (
-            format!("{HDR}{SCHEMA}{SEED}{CREATE}{LIST}{SAME}"),
-            "only on a query declaration step",
-        ),
-    ] {
-        let refused = refusal("x", &text);
-        assert!(refused.contains(needle), "{needle}: {refused}");
-    }
 }
 
 #[test]
@@ -1965,6 +1979,7 @@ mod result_contract {
                 work_bytes: Estimate::Unknown,
                 retained_limit: None,
                 sources: vec![],
+                estimate: None,
             },
         );
         plan.set_root(root);
@@ -2921,6 +2936,93 @@ fn writer_header_takes_held_once_and_only_on_the_cases_own_store() {
     assert!(reason.contains("duplicate `# writer:` header"), "{reason}");
 }
 
+#[test]
+fn catalog_header_takes_chain_or_log_once() {
+    let required = |value: &str| {
+        let text = format!("{HDR}# catalog: {value}\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+        parse_case("x", &text).unwrap().catalog()
+    };
+    let plain = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    assert_eq!(parse_case("x", &plain).unwrap().catalog(), None);
+    for requirement in [CatalogRequirement::Chain, CatalogRequirement::Log] {
+        assert_eq!(required(requirement.spelling()), Some(requirement));
+    }
+
+    let text = format!("{HDR}# catalog: wal\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let reason = refusal("x", &text);
+    assert!(
+        reason.contains("`# catalog:` takes `chain` or `log`"),
+        "{reason}"
+    );
+    let twice = format!("{HDR}# catalog: chain\n# catalog: log\n{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let reason = refusal("x", &twice);
+    assert!(reason.contains("duplicate `# catalog:` header"), "{reason}");
+}
+
+const FORKS: &str = "--- branches generate: v1 seed: 0 count: 2 prefix: w from: main\ntables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: \"${branch}-\", width: 3}\n";
+
+#[test]
+fn fixture_recipe_holds_the_fixture_alone() {
+    let recipe = |text: &str, catalog| {
+        parse_case("x", text)
+            .unwrap()
+            .fixture_recipe(catalog)
+            .unwrap()
+    };
+    let chain = |text: &str| recipe(text, CatalogRequirement::Chain);
+    let text = format!("{HDR}{SCHEMA}{SEED}{QUERY}{EXPECT}");
+    let first = chain(&text);
+    for steps in [
+        format!("{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}"),
+        text.replace("10000", "20000"),
+        text.replace(HDR, "# issue: none\n# notes: another note\n"),
+        text.replace(HDR, "# issue: none\n# catalog: chain\n"),
+        text.replace("--- query", "\n\n--- query"),
+    ] {
+        assert_eq!(chain(&steps), first, "{steps}");
+    }
+
+    let changed = [
+        chain(&text.replace("\"name\":\"alice\"", "\"name\":\"bob\"")),
+        chain(&text.replace("name: String @key", "name: String @key\n    age: I32?")),
+        chain(&format!("{HDR}{SCHEMA}{SEED}{FORKS}{QUERY}{EXPECT}")),
+        chain(&text.replace(HDR, "# issue: none\n# traversal: indexed\n")),
+        recipe(&text, CatalogRequirement::Log),
+    ];
+    let distinct: HashSet<&String> = changed.iter().chain([&first]).collect();
+    assert_eq!(distinct.len(), changed.len() + 1);
+
+    let runner = SCHEMA.split("--- schema").next().unwrap();
+    let bare = parse_case("x", &format!("{HDR}{runner}{QUERY}{EXPECT}")).unwrap();
+    assert_eq!(bare.fixture_recipe(CatalogRequirement::Chain), None);
+}
+
+#[test]
+fn fixture_recipe_parses_and_binds_the_sweep() {
+    let generated = GENERATED_PERSON.replace("rows: 1", "rows: ${W}");
+    let text = block_case(SWEPT, "--- concurrent measured", "x${W}")
+        .replace(HDR, "# issue: none\n# traversal: csr\n")
+        .replace(
+            SEED,
+            &format!("--- seed generate: v1 seed: 0\n{generated}{FORKS}"),
+        );
+    let case = parse_case_at("measured", &text, Some(4)).unwrap();
+    let recipe = case.fixture_recipe(CatalogRequirement::Log).unwrap();
+    assert!(
+        recipe.contains("rows: 4\n") && !recipe.contains("${W}"),
+        "{recipe}"
+    );
+    let parsed = parse_case("fixture", &recipe).unwrap();
+    assert!(parsed.items.is_empty() && parsed.needs_indices);
+    assert_eq!(parsed.catalog(), Some(CatalogRequirement::Log));
+    assert!(parsed.fixture.as_ref().unwrap().branches.is_some());
+    assert_eq!(
+        parsed.fixture_recipe(CatalogRequirement::Log).unwrap(),
+        recipe,
+        "a recipe is its own recipe"
+    );
+}
+
 /// The `# writer: held` pin makes the case's process the writer of `main`:
 /// the runner's claim is one `__manifest` version that moves no head, and a
 /// claim after the case answers that epoch and writes nothing.
@@ -2987,6 +3089,187 @@ fn pin_violation_names_the_path_that_ran() {
     assert!(v.contains("no expand ran on it"), "{v}");
     let v = pin_violation("csr", 0, 0, true).unwrap();
     assert!(v.contains("no expand ran on it"), "{v}");
+}
+
+const PIN_QUERY: &str = "--- query\nquery friends() {\n    match {\n        $a: Person\n        $a knows $b\n    }\n    \
+                         return { $b.name }\n}\n";
+
+/// What a `--- pin` section refuses; a refused case has no `expect` form.
+#[test]
+fn pin_section_refusals_name_the_rule() {
+    let case = |header: &str, steps: &str| {
+        format!("{HDR}{header}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{steps}")
+    };
+    let pinned = |body: &str| format!("{PIN_QUERY}--- pin\n{body}{TRAVERSAL_EXPECT}");
+    let pin = "--- pin\naccess_path $b: id_lookup\n";
+    let block = "--- concurrent\nw1: query add() { insert Person { name: \"cat\" } }\nr1: query all() { match { $p: Person } return { $p.name } }\n";
+    let refused = [
+        (
+            case("", &format!("{pin}{PIN_QUERY}{TRAVERSAL_EXPECT}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{MUTATE}{pin}{PARAMS}{EXPECT_OK}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{block}{pin}{BLOCK_EXPECT}")),
+            "must directly follow a query declaration",
+        ),
+        (
+            case("", &format!("{PIN_QUERY}{pin}{pin}{TRAVERSAL_EXPECT}")),
+            "a second `--- pin`",
+        ),
+        (
+            case(
+                "",
+                &format!("{TRAVERSAL_QUERY}{pin}{TRAVERSAL_PARAMS}{TRAVERSAL_EXPECT}"),
+            ),
+            "`--- params` comes before the step's `--- pin`",
+        ),
+        (
+            case(
+                "",
+                &format!("{PIN_QUERY}--- pin plan\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}"),
+            ),
+            "unknown section `--- pin plan`",
+        ),
+        (
+            case("", &format!("{PIN_QUERY}{pin}--- expect error: boom\n")),
+            "takes `unordered` or `ordered`",
+        ),
+        (case("", &pinned("")), "holds no pin"),
+        (
+            case("", &pinned("decision access_path $b: id_lookup\n")),
+            "names a pass whose cost rule records its decision",
+        ),
+        (
+            case(
+                "",
+                &pinned("access_path $b: id_lookup, from 2 rows hash_join\n"),
+            ),
+            "names a choice of `access_path`",
+        ),
+        (
+            case("", &pinned("access_path $b: ${path}\n")),
+            "names a choice of `access_path`",
+        ),
+        (
+            case("", &pinned("expand_mode $a: csr\n")),
+            "names the decision's bindings",
+        ),
+        (
+            case(
+                "",
+                &pinned("access_path $b: id_lookup\naccess_path $b: hash_join\n"),
+            ),
+            "pins one decision twice",
+        ),
+        (
+            case(
+                "# traversal: csr\n",
+                &pinned("expand_mode $a $b: indexed_scan\n"),
+            ),
+            "would hold two pins",
+        ),
+    ];
+    for (text, message) in refused {
+        let errors = check_text("pins", &text, false);
+        assert!(
+            errors.iter().any(|error| error.message.contains(message)),
+            "{message}: {errors:?}\n{text}"
+        );
+    }
+}
+
+/// Whether a case prepares its indexes is a parsed flag no `expect` form reads.
+#[test]
+fn an_expand_mode_pin_prepares_the_indexes_without_a_traversal_header() {
+    for (pin, prepared) in [
+        ("expand_mode $a $b: csr", true),
+        ("access_path $b: id_lookup", false),
+    ] {
+        let text = format!(
+            "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\n{pin}\n{TRAVERSAL_EXPECT}"
+        );
+        let case = parse_case("pins", &text).unwrap();
+        assert_eq!(case.needs_indices, prepared, "{pin}");
+    }
+}
+
+/// Keeps every step document the executor hands over, with its step.
+#[derive(Default)]
+struct DocumentRecorder(std::sync::Mutex<Vec<(usize, Value)>>);
+
+impl Observer for DocumentRecorder {
+    fn document(&self, ordinal: usize, value: impl FnOnce() -> Value) {
+        self.0.lock().unwrap().push((ordinal, value()));
+    }
+}
+
+/// No `expect` form reads the document the runner keeps for a step.
+#[tokio::test]
+async fn a_pinned_steps_document_lists_its_pins() {
+    let text = format!(
+        "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}{PIN_QUERY}{TRAVERSAL_EXPECT}"
+    );
+    let case = parse_case("pins", &text).unwrap();
+    let (session, uri, _dir) = open_case_store(&case, Engine::V2).await.unwrap();
+    let recorder = DocumentRecorder::default();
+    execute_steps(
+        &case,
+        Path::new("unused.gqt"),
+        false,
+        session,
+        &uri,
+        None,
+        &PlainHost,
+        &recorder,
+    )
+    .await
+    .unwrap();
+    let documents = recorder.0.into_inner().unwrap();
+    let [(1, pinned), (2, unpinned)] = documents.as_slice() else {
+        panic!("one document per query step: {documents:?}");
+    };
+    assert_eq!(
+        pinned["pins"],
+        serde_json::json!([{"pass": "access_path", "bindings": ["b"], "choice": "id_lookup"}])
+    );
+    assert!(unpinned.get("pins").is_none(), "{unpinned}");
+}
+
+/// An untaken pin fails its step before any claim is read, and a loop value
+/// that is no choice of its pass fails the iteration that carries it.
+#[tokio::test]
+async fn an_untaken_pin_and_a_loop_value_that_is_no_choice_fail_their_step() {
+    let run = |steps: String| async move {
+        let text = format!("{HDR}# traversal: auto\n{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{steps}");
+        let case = parse_case("pins", &text).unwrap();
+        execute_case(&case, Path::new("unused.gqt"), false).await
+    };
+    let untaken = run(format!(
+        "{PIN_QUERY}--- pin\naccess_path $a: hash_join\n{TRAVERSAL_EXPECT}--- expect plan\nhash join $a\n"
+    ))
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        untaken.contains("pinned `access_path $a: hash_join`, but the plan did not take it"),
+        "{untaken}"
+    );
+    let looped = |values: &str| {
+        run(format!(
+            "--- foreach $mode {values}\n{PIN_QUERY}--- pin\nexpand_mode $a $b: ${{mode}}\n{TRAVERSAL_EXPECT}--- endloop\n"
+        ))
+    };
+    let no_choice = looped("csr sideways").await.unwrap_err().to_string();
+    assert!(
+        no_choice.contains("$mode=sideways")
+            && no_choice.contains("`sideways` is no choice of `expand_mode`"),
+        "{no_choice}"
+    );
+    looped("csr indexed_scan").await.unwrap();
 }
 
 #[test]
@@ -3491,12 +3774,7 @@ fn execute_case<'a>(
 #[test]
 fn core_manifest_has_no_runner_or_test_feature_dependency() {
     let manifest = include_str!("../Cargo.toml");
-    for forbidden in [
-        "omnigraph-dst",
-        "omnigraph-reference-engine",
-        "test-util",
-        "[build-dependencies]",
-    ] {
+    for forbidden in ["omnigraph-dst", "test-util", "[build-dependencies]"] {
         assert!(
             !manifest.contains(forbidden),
             "core dependency boundary: {forbidden}"
@@ -3969,6 +4247,7 @@ fn every_invalid_case_reports_the_code_and_line_its_author_wrote() {
             "substitution_placement_outside_a_loop",
             &[(SubstitutionPlacement, 16)],
         ),
+        ("unbound_name_if_commit_never_bound", &[(UnboundName, 14)]),
         ("unbound_name_snapshot_never_bound", &[(UnboundName, 14)]),
         ("unknown_expect_mode_sorted", &[(UnknownExpectMode, 16)]),
         (
@@ -4312,4 +4591,56 @@ fn a_route_admits_the_needs_it_offers() {
     for capability in Capability::ALL {
         assert!(!capability.name().is_empty());
     }
+}
+
+/// A route's refusal comes before any step, so no `expect` form holds it.
+#[test]
+fn a_pinned_step_is_refused_by_the_served_and_process_routes() {
+    let text = format!(
+        "{HDR}{TRAVERSAL_SCHEMA}{TRAVERSAL_SEED}{PIN_QUERY}--- pin\naccess_path $b: id_lookup\n{TRAVERSAL_EXPECT}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    assert_eq!(
+        case.needs()
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [(Some(1), Capability::EngineKnobs)]
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(served.contains("(pin: engine knobs)"), "{served}");
+    let process = admit_process_workload(&case, 1).unwrap_err();
+    assert!(process.contains("`--- pin` sections"), "{process}");
+}
+
+/// A plan section needs the plan capability on every step that takes one, a
+/// mutation and a `branch merge` as a query and a load, so a route that
+/// offers no plan refuses the case.
+#[test]
+fn a_plan_claim_on_a_write_needs_the_plan_capability_issue_1726() {
+    const PLAN: &str = "--- expect plan\nload write: overwrite fragments\n";
+    let text = format!(
+        "{HDR}{SCHEMA}{SEED}{MUTATE}{PARAMS}{EXPECT_OK}{PLAN}{CREATE}--- mutate\nbranch merge b0\n{EXPECT_OK}{PLAN}"
+    );
+    let case = parse_case("needs", &text).unwrap();
+    assert_eq!(
+        case.needs()
+            .iter()
+            .map(|need| (need.step, need.capability))
+            .collect::<Vec<_>>(),
+        [(Some(1), Capability::Plan), (Some(3), Capability::Plan)]
+    );
+    let served = admit_served(&case).unwrap_err();
+    assert!(
+        served.contains(
+            "omnigraph-server has no door for step 1 (expect plan on a mutation: plan), step 3 (expect plan on a branch merge: plan); it offers nothing"
+        ),
+        "{served}"
+    );
+    let process = admit_process_workload(&case, 0).unwrap_err();
+    assert!(
+        process
+            .contains("step 1 (expect plan on a mutation), step 3 (expect plan on a branch merge)"),
+        "{process}"
+    );
 }

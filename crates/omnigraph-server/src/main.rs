@@ -50,7 +50,7 @@ struct Cli {
     bootstrap_handoff: Option<PathBuf>,
     #[arg(long)]
     bind: Option<String>,
-    /// Public JSON trust for offline signed data credentials (RFC 0053).
+    /// Public JSON trust for offline signed data credentials (ADR 0053).
     /// Its canonical root must match this serving snapshot. Read once at boot.
     #[arg(long)]
     data_token_trust: Option<PathBuf>,
@@ -69,7 +69,7 @@ struct Cli {
     /// serve. Equivalent to setting `OMNIGRAPH_REQUIRE_ALL_GRAPHS=1`.
     #[arg(long)]
     require_all_graphs: bool,
-    /// Bound on graceful shutdown, in seconds (RFC 0049): readiness turns off
+    /// Bound on graceful shutdown, in seconds (ADR 0049): readiness turns off
     /// at the signal, in-flight requests drain, and at the deadline the
     /// process exits 2. Zero cuts off immediately. Equivalent to
     /// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`; default 25. The orchestrator's own

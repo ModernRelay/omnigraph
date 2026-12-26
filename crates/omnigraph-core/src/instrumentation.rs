@@ -30,7 +30,7 @@ use lance::io::WrappingObjectStore;
 
 use crate::error::{OmniError, Result};
 pub use crate::logical_calls::{LogicalCallCounter, LogicalCallCounts};
-use crate::storage::{ListDirBounds, StorageAdapter};
+use crate::storage::{ListDirBounds, StorageAdapter, StorageResult};
 
 #[macro_export]
 macro_rules! declare_engine_cargo_features {
@@ -119,8 +119,6 @@ pub struct QueryIoProbes {
     /// it.
     pub expand_indexed_runs: Arc<AtomicU64>,
     pub expand_csr_runs: Arc<AtomicU64>,
-    /// Expands stopped early by a pushed-down `limit`. Only engine v1 records it.
-    pub expand_cap_stops: Arc<AtomicU64>,
     /// Edge tables included in topology builds, summed over builds. A query that names
     /// one edge must build only that edge.
     pub graph_edges_built: Arc<AtomicU64>,
@@ -176,9 +174,6 @@ pub struct QueryIoProbes {
     pub manifest_stores: ProbedStores,
     pub history_stores: ProbedStores,
     pub table_stores: ProbedStores,
-    /// Uncapped retries after a capped BM25 scan came back short. Only engine v1
-    /// records them: engine v2's BM25 scans carry no cap.
-    pub bm25_uncapped_retries: Arc<AtomicU64>,
     /// Rows returned by BM25-ranked scans, summed over scans. A wrong cap changes this
     /// count while every result still looks right.
     pub bm25_scan_rows: Arc<AtomicU64>,
@@ -979,7 +974,7 @@ pub fn record_probe() {
 
 /// Tables whose opens are metadata opens, not data opens. Keep in sync with
 /// `omnigraph-catalog/src/layout.rs`.
-const INTERNAL_TABLE_DIRS: [&str; 2] = ["__manifest", "__history"];
+const INTERNAL_TABLE_DIRS: [&str; 2] = [crate::branch_base::MANIFEST_DIR, "__history"];
 
 fn open_is_internal(uri: &str) -> bool {
     let trimmed = uri.trim_end_matches('/');
@@ -1073,10 +1068,6 @@ pub fn record_expand_path(indexed: bool) {
     });
 }
 
-pub fn record_expand_cap_stop() {
-    let _ = current(|p| p.expand_cap_stops.fetch_add(1, Ordering::Relaxed));
-}
-
 pub fn record_pushed_filter_exprs(n: u64) {
     if n > 0 {
         let _ = current(|p| p.pushed_filter_exprs.fetch_add(n, Ordering::Relaxed));
@@ -1085,10 +1076,6 @@ pub fn record_pushed_filter_exprs(n: u64) {
 
 pub fn record_in_memory_filter() {
     let _ = current(|p| p.in_memory_filters.fetch_add(1, Ordering::Relaxed));
-}
-
-pub fn record_bm25_uncapped_retry() {
-    let _ = current(|p| p.bm25_uncapped_retries.fetch_add(1, Ordering::Relaxed));
 }
 
 pub fn record_bm25_scan_rows(rows: u64) {
@@ -1868,90 +1855,19 @@ pub use small_manifest_reads::manifest_scan_dataset;
 mod control_dataset;
 pub use control_dataset::{current_control_dataset, retain_control_dataset};
 
-/// Open a table pin (RFC 0067). A pin without a staged version opens its target. A
-/// staged pin above `last_linear_version` opens its detached version. An older staged
-/// pin, from a historical row, opens its target when that version carries the pin's
-/// transaction. It opens its staged version when the target carries another transaction
-/// or was never reached.
+/// Open only the physical version named by a graph registration. The
+/// linear HEAD is independent of a detached pin, even after reclamation.
 pub async fn open_pinned_dataset(
     uri: &str,
-    target_version: u64,
-    staged_version: Option<u64>,
-    transaction_uuid: Option<&str>,
-    last_linear_version: Option<u64>,
+    published: u64,
+    metadata: &crate::metadata::TableVersionMetadata,
     session: Option<&Arc<lance::session::Session>>,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<Dataset> {
-    let Some(staged) = staged_version else {
-        return open_dataset(uri, VersionResolution::At(target_version), session, wrapper).await;
-    };
-    if last_linear_version.is_some_and(|last| target_version > last) {
-        return open_dataset(uri, VersionResolution::At(staged), session, wrapper).await;
-    }
-    match open_dataset(
-        uri,
-        VersionResolution::At(target_version),
-        session,
-        wrapper.clone(),
-    )
-    .await
-    {
-        Ok(dataset) => {
-            let ours = crate::staging::StagedTransactionIdentity::recorded_by(&dataset)
-                .is_some_and(|identity| Some(identity.uuid.as_str()) == transaction_uuid);
-            if ours {
-                return Ok(dataset);
-            }
-            tracing::warn!(
-                uri,
-                target_version,
-                staged,
-                "pin target carries a foreign or unreadable transaction; resolving the staged version"
-            );
-            open_dataset(uri, VersionResolution::At(staged), session, wrapper).await
-        }
-        Err(error @ OmniError::HistoricalVersionReclaimed { .. }) => {
-            let latest = open_dataset(uri, VersionResolution::Latest, session, wrapper.clone())
-                .await?
-                .version()
-                .version;
-            if latest < target_version {
-                match open_dataset(uri, VersionResolution::At(staged), session, wrapper.clone())
-                    .await
-                {
-                    Ok(dataset) => return Ok(dataset),
-                    Err(OmniError::HistoricalVersionReclaimed { .. }) => {}
-                    Err(other) => return Err(other),
-                }
-            }
-            match open_dataset(
-                uri,
-                VersionResolution::At(target_version),
-                session,
-                wrapper.clone(),
-            )
-            .await
-            {
-                Ok(dataset) => {
-                    let ours = crate::staging::StagedTransactionIdentity::recorded_by(&dataset)
-                        .is_some_and(|identity| Some(identity.uuid.as_str()) == transaction_uuid);
-                    if ours {
-                        return Ok(dataset);
-                    }
-                    tracing::warn!(
-                        uri,
-                        target_version,
-                        staged,
-                        "pin target carries a foreign or unreadable transaction; resolving the staged version"
-                    );
-                    open_dataset(uri, VersionResolution::At(staged), session, wrapper).await
-                }
-                Err(OmniError::HistoricalVersionReclaimed { .. }) => Err(error),
-                Err(other) => Err(other),
-            }
-        }
-        Err(error) => Err(error),
-    }
+    let version = metadata.pinned_version(published)?;
+    let dataset = open_dataset(uri, VersionResolution::At(version), session, wrapper).await?;
+    metadata.check_pin(version, &dataset)?;
+    Ok(dataset)
 }
 
 /// Open a dataset. Every engine open goes through this module, so each one is counted
@@ -1969,26 +1885,40 @@ pub async fn open_dataset(
 ) -> Result<Dataset> {
     load_recorded(uri, version, session, wrapper)
         .await?
-        .map_err(|error| match error {
-            // These two mean reclaimed history for a pinned read: cleanup removed the
-            // version, or the whole directory of a dropped table. A bare `NotFound`
-            // does not: a live manifest names a missing object, which is corruption or
-            // a store fault, and the change feed would report it as a harmless
-            // retention gap. One case stays undetected: `DatasetNotFound` for a table
-            // that is still current looks like a dropped one. The baseline the feed
-            // then asks for still fails loudly.
-            lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. }
-                if matches!(version, VersionResolution::At(_)) =>
-            {
-                OmniError::HistoricalVersionReclaimed {
-                    published_dataset_version: match version {
-                        VersionResolution::At(version) => version,
-                        VersionResolution::Latest => 0,
-                    },
-                }
-            }
-            error => OmniError::storage(error),
-        })
+        .map_err(|error| open_error(error, version))
+}
+
+/// [`open_dataset`] for `cleanup`, which also opens versions that other tools wrote. It
+/// reads no rows from them and has to keep the files they need, so their bases stay as
+/// they are stored and none is refused ([`crate::branch_base`]).
+pub async fn open_dataset_to_retain(
+    uri: &str,
+    version: VersionResolution,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<Dataset> {
+    load_as_stored(uri, version, session, wrapper)
+        .await?
+        .map_err(|error| open_error(error, version))
+}
+
+fn open_error(error: lance::Error, version: VersionResolution) -> OmniError {
+    match (error, version) {
+        // These two mean reclaimed history for a pinned read: cleanup removed the
+        // version, or the whole directory of a dropped table. A bare `NotFound`
+        // does not: a live manifest names a missing object, which is corruption or
+        // a store fault, and the change feed would report it as a harmless
+        // retention gap. One case stays undetected: `DatasetNotFound` for a table
+        // that is still current looks like a dropped one. The baseline the feed
+        // then asks for still fails loudly.
+        (
+            lance::Error::VersionNotFound { .. } | lance::Error::DatasetNotFound { .. },
+            VersionResolution::At(published_dataset_version),
+        ) => OmniError::HistoricalVersionReclaimed {
+            published_dataset_version,
+        },
+        (error, _) => OmniError::storage(error),
+    }
 }
 
 /// [`open_dataset`] at exactly `version`, without listing `_versions/`, and with every
@@ -2020,10 +1950,25 @@ pub async fn open_dataset_if_present(
     }
 }
 
-/// The one body of every open above. The inner error is Lance's own load failure, which
-/// each caller reports in its own terms. The outer one is a failure to build the open
-/// or to reach the loaded store.
+/// The one body of every open of a dataset the graph reads. The inner error is Lance's
+/// own load failure, or the refusal of a base outside the opened root, which each caller
+/// reports in its own terms. The outer one is a failure to build the open or to reach
+/// the loaded store.
 async fn load_recorded(
+    uri: &str,
+    version: VersionResolution,
+    session: Option<&Arc<lance::session::Session>>,
+    wrapper: Option<Arc<dyn WrappingObjectStore>>,
+) -> Result<std::result::Result<Dataset, lance::Error>> {
+    Ok(
+        match load_as_stored(uri, version, session, wrapper).await? {
+            Ok(dataset) => crate::branch_base::follow_opened_root(dataset).await,
+            Err(error) => Err(error),
+        },
+    )
+}
+
+async fn load_as_stored(
     uri: &str,
     version: VersionResolution,
     session: Option<&Arc<lance::session::Session>>,
@@ -2154,12 +2099,12 @@ impl StorageAdapter for CountingStorageAdapter {
     fn read_through_mount(&self) -> Option<crate::storage::ReadThroughMount> {
         self.inner.read_through_mount()
     }
-    async fn read_text(&self, uri: &str) -> Result<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.counts.read_text.fetch_add(1, Ordering::Relaxed);
         self.inner.read_text(uri).await
     }
 
-    async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.counts
             .read_text_if_exists
             .fetch_add(1, Ordering::Relaxed);
@@ -2170,7 +2115,7 @@ impl StorageAdapter for CountingStorageAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.counts
             .read_text_if_exists
             .fetch_add(1, Ordering::Relaxed);
@@ -2181,7 +2126,7 @@ impl StorageAdapter for CountingStorageAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.counts
             .read_bytes_if_exists
             .fetch_add(1, Ordering::Relaxed);
@@ -2190,40 +2135,40 @@ impl StorageAdapter for CountingStorageAdapter {
             .await
     }
 
-    async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.counts.write_text.fetch_add(1, Ordering::Relaxed);
         self.inner.write_text(uri, contents).await
     }
 
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.counts.write_bytes.fetch_add(1, Ordering::Relaxed);
         self.inner.write_bytes(uri, contents).await
     }
 
-    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.write_text_if_absent(uri, contents).await
     }
 
-    async fn exists(&self, uri: &str) -> Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         self.counts.exists.fetch_add(1, Ordering::Relaxed);
         self.inner.exists(uri).await
     }
 
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.rename_text(from_uri, to_uri).await
     }
 
-    async fn delete(&self, uri: &str) -> Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.counts.delete.fetch_add(1, Ordering::Relaxed);
         self.inner.delete(uri).await
     }
 
-    async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.counts.list_dir.fetch_add(1, Ordering::Relaxed);
         self.inner.list_dir(dir_uri).await
     }
@@ -2233,18 +2178,31 @@ impl StorageAdapter for CountingStorageAdapter {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: ListDirBounds,
-    ) -> Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.counts.list_dir.fetch_add(1, Ordering::Relaxed);
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
 
-    async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         self.counts
             .read_text_versioned
             .fetch_add(1, Ordering::Relaxed);
         self.inner.read_text_versioned(uri).await
+    }
+
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.counts
+            .read_text_versioned
+            .fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await
     }
 
     async fn write_text_if_match(
@@ -2252,14 +2210,14 @@ impl StorageAdapter for CountingStorageAdapter {
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
 
-    async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         self.counts.mutation_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.delete_prefix(prefix_uri).await
     }

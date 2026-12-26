@@ -20,9 +20,9 @@ use crate::served::{check_read_expect, control_statement, wire_params};
 use crate::{
     Bindings, BranchReadStep, Case, ControlStep, ControlWrite, ExecutionHost, Item, ListStep,
     LoadStep, MergeExpect, MutateExpect, MutateStep, Observer, QueryExpect, QueryStep, ShowStep,
-    Step, StepFail, WriteExpect, bound_snapshot, bound_source, check_error_expect, check_rows_json,
-    expectation_evidence, merge_outcome_word, operation, record_binding, step_kind, step_label,
-    substitute_bound,
+    Step, StepFail, WriteExpect, bound_head, bound_snapshot, bound_source, check_error_expect,
+    check_rows_json, expectation_evidence, merge_outcome_word, operation, record_binding,
+    step_kind, step_label, substitute_bound,
 };
 
 /// The binary and the clone a `--store` run addresses: the product's
@@ -58,6 +58,9 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
     if !case.seams.is_empty() {
         refused.push("seam directives".to_string());
     }
+    if !case.pins.is_empty() {
+        refused.push("`--- pin` sections".to_string());
+    }
     if case.traversal.is_some() {
         refused.push("the `# traversal:` pin".to_string());
     }
@@ -89,9 +92,6 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
                 if query.plan.is_some() {
                     refused.push(format!("step {ordinal} (expect plan)"));
                 }
-                if query.same_as_v1 {
-                    refused.push(format!("step {ordinal} (expect same as v1)"));
-                }
             }
             Step::Control(control) => {
                 if !control.prefix.is_empty() {
@@ -110,6 +110,12 @@ pub fn admit_process_workload(case: &Case, measured: usize) -> Result<(), String
                 if let ControlWrite::Load { plan: Some(_), .. } = &control.write {
                     refused.push(format!("step {ordinal} (expect plan on a load)"));
                 }
+                if let ControlWrite::Merge { plan: Some(_), .. } = &control.write {
+                    refused.push(format!("step {ordinal} (expect plan on a branch merge)"));
+                }
+            }
+            Step::Mutate(mutate) if mutate.plan.is_some() => {
+                refused.push(format!("step {ordinal} (expect plan on a mutation)"));
             }
             Step::Show(show) if !show.prefix.is_empty() => {
                 refused.push(format!("step {ordinal} (show with a settings prefix)"));
@@ -606,6 +612,12 @@ async fn mutate(
     ];
     if step.branch_spelled {
         args.extend(["--branch".into(), step.branch.clone()]);
+    }
+    if let Some(base) = step.base() {
+        args.extend(["--from".into(), base.to_string()]);
+    }
+    if let Some(head) = bound_head(step, bindings).map_err(&fail)? {
+        args.extend(["--if-commit".into(), head]);
     }
     args.extend(params_argument(params).map_err(&fail)?);
     let outcome = operation(

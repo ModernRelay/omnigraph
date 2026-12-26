@@ -783,7 +783,7 @@ crates/omnigraph-cluster/src/types.rs#ClusterState [cluster.ledger]
   #[serde(default, skip_serializing_if = "Option::is_none")] next_sequence: Option<u64>,
   #[serde(default, skip_serializing_if = "Option::is_none")] outstanding: Option<crate::deployment::OutstandingDeployment>,
   #[serde(default, skip_serializing_if = "Option::is_none")] deployment_results: Option<Vec<crate::deployment::DeploymentResult>>,
-  #[serde(default)] state_revision: u64,
+  state_revision: u64,
   applied_revision: AppliedRevisionState,
   #[serde(default)] resource_statuses: BTreeMap<String, ResourceStatusRecord>,
   #[serde(default)] approval_records: BTreeMap<String, serde_json::Value>,
@@ -793,7 +793,7 @@ crates/omnigraph-cluster/src/types.rs#ClusterState [cluster.ledger]
 
 crates/omnigraph-cluster/src/types.rs#EmbeddingProviderConfig [cluster.deployment_bundle, cluster.ledger]
 #[serde(deny_unknown_fields)] struct EmbeddingProviderConfig {
-  #[serde(default, alias = "provider", skip_serializing_if = "Option::is_none")] kind: Option<String>,
+  #[serde(default, skip_serializing_if = "Option::is_none")] kind: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] base_url: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] model: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")] api_key: Option<String>,
@@ -1239,6 +1239,75 @@ crates/omnigraph-planner/src/cost.rs#EndpointProbe [plan.bound, plan.replay, pla
   Judged,
 }
 
+crates/omnigraph-planner/src/cost.rs#EstimateKind [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(rename_all = "snake_case")] enum EstimateKind {
+  Exact,
+  AtMost,
+  Estimate,
+}
+
+crates/omnigraph-planner/src/cost.rs#EstimateRecord [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct EstimateRecord {
+  rows: u64,
+  rule: EstimateRule,
+}
+
+crates/omnigraph-planner/src/cost.rs#EstimateRule [plan.bound, plan.replay, plan.rules, plan.semantics]
+#[serde(tag = "rule", content = "inputs", rename_all = "snake_case")] enum EstimateRule {
+  Scan {
+    table_rows: u64,
+    key_bound: Option<u64>,
+    unique_bound: Option<u64>,
+    factors: Vec<SelectivityFactor>,
+    unbounded_filters: u64,
+  },
+  DependentFraction {
+    input_rows: u64,
+    bound: u64,
+    table_rows: u64,
+  },
+  Fanout {
+    input_rows: u64,
+    edge_count: u64,
+    src_node_count: u64,
+    dst_node_count: u64,
+    fanout: u64,
+    hops: u32,
+    ceiling: u64,
+  },
+  PassThrough {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    narrows: bool,
+  },
+  LimitCap {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    cap: u64,
+  },
+  NearestK {
+    input_rows: u64,
+    input_kind: EstimateKind,
+    k: Option<u64>,
+  },
+  JoinProduct {
+    left_rows: u64,
+    right_rows: u64,
+  },
+  OuterRows {
+    rows: u64,
+  },
+  Constant {
+    rows: u64,
+  },
+  SourceBound {
+    source_bytes: u64,
+  },
+  DeltaRows {
+    rows: u64,
+  },
+}
+
 crates/omnigraph-planner/src/cost.rs#ExpandCostInputs [plan.bound, plan.replay, plan.rules, plan.semantics]
 struct ExpandCostInputs {
   frontier_rows: u64,
@@ -1273,6 +1342,14 @@ crates/omnigraph-planner/src/cost.rs#IndexCoverage [plan.bound, plan.replay, pla
 enum IndexCoverage {
   Indexed,
   Degraded,
+}
+
+crates/omnigraph-planner/src/cost.rs#SelectivityFactor [plan.bound, plan.replay, plan.rules, plan.semantics]
+struct SelectivityFactor {
+  property: String,
+  values: u64,
+  distinct: u64,
+  defaulted: bool,
 }
 
 crates/omnigraph-planner/src/cost.rs#ValidateAccess [plan.bound, plan.replay, plan.rules, plan.semantics]
@@ -1873,6 +1950,7 @@ struct PropertiesMirror {
   work_bytes: Estimate,
   retained_limit: Option<u64>,
   sources: Vec<StatisticSourceMirror>,
+  estimate: Option<EstimateRecord>,
 }
 
 crates/omnigraph-planner/src/mirror.rs#RankedMirror [plan.bound, plan.replay, plan.rules, plan.semantics]

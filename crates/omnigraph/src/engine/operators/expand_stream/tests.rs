@@ -222,7 +222,8 @@ async fn execute_selected(
     step: ExpandStep,
     ctx: &QueryContext,
 ) -> crate::error::Result<Vec<RecordBatch>> {
-    let plan = ExpandExec::try_new(input, step, Arc::clone(env))?;
+    let choices = Choices::of(0, &Arc::default());
+    let plan = ExpandExec::try_new(input, step, Arc::clone(env), choices)?;
     let stream = plan
         .execute(0, ctx.task_ctx())
         .map_err(|error| ctx.classify(error))?;

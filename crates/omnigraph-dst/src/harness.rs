@@ -18,7 +18,7 @@ use omnigraph::db::{InitOptions, Omnigraph, ReadTarget, SnapshotId};
 use omnigraph::error::{OmniError, Result as OmniResult};
 use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
-use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter};
+use omnigraph::storage::{ObjectStorageAdapter, StorageAdapter, StorageError, StorageResult};
 
 use crate::detectors::{self, Channel, Detector, ObservationSource, Oracle};
 use crate::environment::{UniverseEnvironment, UniverseProcess, UniverseScenario};
@@ -159,7 +159,7 @@ pub struct FaultPlan {
     /// Lost acknowledgements: a write-class call that succeeded returns a marked error.
     /// The effect is durable, unlike with `error_pct`, so this tests whether a retry is
     /// idempotent. With `lance_realm` it also applies to Lance's put, copy and per-item
-    /// delete, which include the `__manifest` commit put that publishes the graph (RFC
+    /// delete, which include the `__manifest` commit put that publishes the graph (ADR
     /// 0067).
     pub ack_loss_pct: u64,
     /// After an op fails with a lost acknowledgement, run the same op once more, as a
@@ -661,9 +661,6 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         "mutation.delete_node_pre_primary_delete" => {
             return vec![MutateMain, DeleteFixtureOnMain];
         }
-        "classify.fresh_read" | "cleanup.reconcile_fork" => {
-            return vec![EnsureBranch, DataOnBranch, DeleteBranch, CleanupMain];
-        }
         // The merge delta carries a delete. `MutateMain` runs before the branch is cut,
         // so the base holds a person with no edges that the branch can delete without a
         // predicted conflict.
@@ -683,16 +680,13 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         "branch_merge.rewrite_after_insert_pre_update" | "branch_merge.post_table_effect" => {
             return vec![EnsureBranch, DataOnBranch, MutateMain, MergeBranch];
         }
-        "cleanup.resolve_branch_snapshot" => {
-            return vec![EnsureBranch, DataOnBranch, CleanupMain];
-        }
         "cleanup.table_gc" | "cleanup.pre_gates" => {
             return vec![MutateMain, DeleteFixtureOnMain, CleanupMain];
         }
         // `setup_crash_for` stops the index build after its first table effect, which
         // leaves a detached commit whose witness records main's head. The second insert
-        // moves that head, so the next cleanup judges the staging dead and deletes its
-        // files before its manifest.
+        // moves that head, so the next cleanup judges the staging dead and
+        // reaches the seam before removing its manifest.
         "cleanup.sweep_pre_dead_manifest_delete" => {
             return vec![MutateMain, EnsureIndicesMain, MutateMain, CleanupMain];
         }
@@ -750,16 +744,13 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
          the workload sends none",
     ),
     (
+        "mutation.post_branch_create_pre_stage",
+        "crossed only by a mutation that names a base and creates its branch; \
+         the workload sends none",
+    ),
+    (
         "branch_merge.between_delete_chunks",
         "needs a merge that deletes more than one chunk of rows",
-    ),
-    (
-        "classify.fresh_read",
-        "crossed only for a table with native fork trees, a table fork from before format v11",
-    ),
-    (
-        "cleanup.resolve_branch_snapshot",
-        "crossed only for a table with native fork trees, a table fork from before format v11",
     ),
     (
         "branch_merge.adopt_after_append_pre_upsert",
@@ -1051,7 +1042,7 @@ struct Model {
     /// Name to (age, ver); `ver` is -1 for a row written without one.
     persons: BTreeMap<String, (i64, i64)>,
     /// A second insert of one pair is a second row: `Knows` has no `@key(@src, @dst)`
-    /// (RFC 0044).
+    /// (ADR 0044).
     edges: BTreeMap<EdgeRowId, (String, String)>,
     /// Pairs that are stored but hidden from traversal. The set is empty: self-loops
     /// were its only members, and they are visible edges since #474. It stays so that
@@ -1111,7 +1102,7 @@ const NOT_READY_SUFFIX: &str = " (not ready)";
 /// The same for [`BranchPhase::RetirementPending`].
 const RETIREMENT_PENDING_SUFFIX: &str = " (retirement pending)";
 
-/// Where a branch stands in the engine (RFC "Branch existence in the catalog"): its row
+/// Where a branch stands in the engine (ADR "Branch existence in the catalog"): its row
 /// and tree are live, a failed create left the row alone, or a delete tombstoned the
 /// tree and its retired row did not land. The last two refuse reads, and only a delete
 /// ends them.
@@ -2439,14 +2430,14 @@ impl FailingStorage {
 
     /// Runs on content reads only, after the per-call rolls: a bad sector lies under an
     /// object's bytes, not under a listing. A poisoned URI draws nothing.
-    fn latent_fault(&self, op: &str, uri: &str) -> OmniResult<()> {
+    fn latent_fault(&self, op: &str, uri: &str) -> StorageResult<()> {
         if self.plan.latent_read_pct == 0 || !self.active() {
             return Ok(());
         }
         if self.poisoned.lock().unwrap().contains(uri) {
             self.latent_errors
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            return Err(OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{LATENT_MARKER}: post-poison {op} {uri}"
             )));
         }
@@ -2456,7 +2447,9 @@ impl FailingStorage {
             self.latent_errors
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             println!("dst s11 damage: latent-poison {op} {uri}");
-            return Err(OmniError::manifest(format!("{LATENT_MARKER}: {op} {uri}")));
+            return Err(StorageError::Internal(format!(
+                "{LATENT_MARKER}: {op} {uri}"
+            )));
         }
         Ok(())
     }
@@ -2504,7 +2497,7 @@ impl FailingStorage {
     /// Runs after delegation, so the effect is durable when it turns a success into a
     /// marked error. `write_fault` runs before and can only model a write that never
     /// happened. The dropped value is the part of the response that never arrived.
-    async fn lose_ack<T>(&self, op: &str, uri: &str, out: OmniResult<T>) -> OmniResult<T> {
+    async fn lose_ack<T>(&self, op: &str, uri: &str, out: StorageResult<T>) -> StorageResult<T> {
         if self.plan.ack_loss_pct == 0 || !self.active() {
             return out;
         }
@@ -2516,7 +2509,7 @@ impl FailingStorage {
             self.acks_lost
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let _ = value;
-            return Err(OmniError::manifest(format!(
+            return Err(StorageError::Internal(format!(
                 "{ACK_LOSS_MARKER}: {op} {uri}"
             )));
         }
@@ -2572,11 +2565,11 @@ impl FailingStorage {
         }
     }
 
-    async fn read_fault(&self, op: &str, uri: &str) -> OmniResult<()> {
+    async fn read_fault(&self, op: &str, uri: &str) -> StorageResult<()> {
         if let Some(k) = &self.kill
             && let Err(msg) = k.refuse_if_dead(op, uri)
         {
-            return Err(OmniError::manifest(msg));
+            return Err(StorageError::Internal(msg));
         }
         if !self.active() {
             return Ok(());
@@ -2593,20 +2586,46 @@ impl FailingStorage {
             tokio::time::sleep(std::time::Duration::from_millis(lat_ms)).await;
         }
         if err_roll < self.plan.read_error_pct {
-            return Err(OmniError::manifest(format!("{FAULT_MARKER}: {op} {uri}")));
+            return Err(StorageError::Internal(format!(
+                "{FAULT_MARKER}: {op} {uri}"
+            )));
         }
         Ok(())
+    }
+
+    /// A stale versioned read must return text and token from the same tick.
+    /// Only the text can be corrupted, so a CAS still compares the original token.
+    async fn stale_versioned_read(
+        &self,
+        op: &str,
+        uri: &str,
+    ) -> StorageResult<Option<(String, String)>> {
+        self.read_fault(op, uri).await?;
+        self.latent_fault(op, uri)?;
+        self.note_persisted_read(op, uri);
+        if let Some(as_of) = self.roll_stale(self.plan.stale_read_pct)
+            && let Some((Some(text), Some(token))) = self.state_as_of(uri, as_of)
+        {
+            self.count_stale_read(op, uri, as_of);
+            return Ok(Some((text, token)));
+        }
+        Ok(None)
     }
 
     /// The order matters. A dead process does nothing, so death comes first. The kill
     /// counter comes last, because a call that an error or a lost write stopped never
     /// reached the store, and only a write that can land marks a crash state.
     /// `lose_eligible` is false for the compare-and-swap (`FaultPlan::lose_write_pct`).
-    async fn write_fault(&self, op: &str, uri: &str, lose_eligible: bool) -> OmniResult<WriteFate> {
+    async fn write_fault(
+        &self,
+        op: &str,
+        uri: &str,
+        lose_eligible: bool,
+    ) -> StorageResult<WriteFate> {
         if let Some(k) = &self.kill
             && let Err(msg) = k.refuse_if_dead(op, uri)
         {
-            return Err(OmniError::manifest(msg));
+            return Err(StorageError::Internal(msg));
         }
         // After the dead check, since a refused call is not a write. This realm tags
         // its rows with `active()` and the Lance realm with `KillState::counting()`.
@@ -2628,7 +2647,9 @@ impl FailingStorage {
             tokio::time::sleep(std::time::Duration::from_millis(lat_ms)).await;
         }
         if err_roll < self.plan.error_pct {
-            return Err(OmniError::manifest(format!("{FAULT_MARKER}: {op} {uri}")));
+            return Err(StorageError::Internal(format!(
+                "{FAULT_MARKER}: {op} {uri}"
+            )));
         }
         if lose_eligible && self.plan.lose_write_pct > 0 {
             let roll = { self.rng.lock().unwrap().below(100) };
@@ -2648,7 +2669,7 @@ impl FailingStorage {
         if let Some(k) = &self.kill
             && let Err(msg) = k.on_write(op, uri)
         {
-            return Err(OmniError::manifest(msg));
+            return Err(StorageError::Internal(msg));
         }
         Ok(WriteFate::Proceed)
     }
@@ -2707,7 +2728,7 @@ fn sidecar_phase(uri: &str, body: Option<&str>) -> Option<String> {
 
 #[async_trait::async_trait]
 impl StorageAdapter for FailingStorage {
-    async fn read_text(&self, uri: &str) -> OmniResult<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         self.read_fault("read_text", uri).await?;
         self.latent_fault("read_text", uri)?;
         self.note_persisted_read("read_text", uri);
@@ -2722,7 +2743,7 @@ impl StorageAdapter for FailingStorage {
         let out = self.inner.read_text(uri).await?;
         Ok(self.maybe_corrupt("read_text", uri, out))
     }
-    async fn read_text_if_exists(&self, uri: &str) -> OmniResult<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         self.read_fault("read_text_if_exists", uri).await?;
         self.latent_fault("read_text_if_exists", uri)?;
         let consumed = self.consume_persisted(uri);
@@ -2744,7 +2765,7 @@ impl StorageAdapter for FailingStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> OmniResult<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         self.read_fault("read_text_if_exists_bounded", uri).await?;
         self.latent_fault("read_text_if_exists_bounded", uri)?;
         self.note_persisted_read("read_text_if_exists_bounded", uri);
@@ -2766,7 +2787,7 @@ impl StorageAdapter for FailingStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> OmniResult<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         self.read_fault("read_bytes_if_exists_bounded", uri).await?;
         self.latent_fault("read_bytes_if_exists_bounded", uri)?;
         self.note_persisted_read("read_bytes_if_exists_bounded", uri);
@@ -2776,7 +2797,7 @@ impl StorageAdapter for FailingStorage {
             .read_bytes_if_exists_bounded(uri, max_bytes)
             .await
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> OmniResult<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         let targeted = self.targeted_put(uri);
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         let fate = match self.write_fault("write_text", uri, true).await {
@@ -2834,7 +2855,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("write_text", uri, out).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> OmniResult<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         let targeted = self.targeted_put(uri);
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         let fate = match self.write_fault("write_bytes", uri, true).await {
@@ -2888,7 +2909,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("write_bytes", uri, out).await
     }
-    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> OmniResult<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         let targeted = self.targeted_put(uri);
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         let fate = match self.write_fault("write_text_if_absent", uri, true).await {
@@ -2947,7 +2968,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("write_text_if_absent", uri, out).await
     }
-    async fn exists(&self, uri: &str) -> OmniResult<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         // No `read_fault`: a probe reads metadata, so errors, latency and the count of
         // consumed damage skip it. Adding them would draw from the stream in every
         // faulty universe and move every pinned seed.
@@ -2959,7 +2980,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> OmniResult<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         if let WriteFate::Lost = self.write_fault("rename_text", from_uri, true).await? {
             return Ok(());
@@ -2986,7 +3007,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("rename_text", from_uri, out).await
     }
-    async fn delete(&self, uri: &str) -> OmniResult<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         if let WriteFate::Lost = self.write_fault("delete", uri, true).await? {
             return Ok(());
@@ -2999,7 +3020,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("delete", uri, out).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> OmniResult<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         self.read_fault("list_dir", dir_uri).await?;
         let mut listed = self.inner.list_dir(dir_uri).await?;
         // A key with no history keeps its fresh membership.
@@ -3039,7 +3060,7 @@ impl StorageAdapter for FailingStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> OmniResult<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         self.read_fault("list_dir_bounded", dir_uri).await?;
         let mut listed = self
             .inner
@@ -3074,33 +3095,44 @@ impl StorageAdapter for FailingStorage {
         }
         Ok(listed)
     }
-    async fn read_text_versioned(&self, uri: &str) -> OmniResult<(String, String)> {
-        self.read_fault("read_text_versioned", uri).await?;
-        self.latent_fault("read_text_versioned", uri)?;
-        self.note_persisted_read("read_text_versioned", uri);
-        // Text and token come from the same old state, so a later compare-and-swap with
-        // that token fails cleanly at the head. Only an entry with both can serve: one
-        // recorded before the first write or by a compare-and-swap.
-        if let Some(as_of) = self.roll_stale(self.plan.stale_read_pct)
-            && let Some((Some(text), Some(token))) = self.state_as_of(uri, as_of)
-        {
-            self.count_stale_read("read_text_versioned", uri, as_of);
-            return Ok((self.maybe_corrupt("read_text_versioned", uri, text), token));
-        }
-        // Only the text is changed. A wrong token would be a fault of consistency, not
-        // of content.
-        let (text, version) = self.inner.read_text_versioned(uri).await?;
-        Ok((
-            self.maybe_corrupt("read_text_versioned", uri, text),
-            version,
-        ))
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
+        const OP: &str = "read_text_versioned";
+        let (text, token) = match self.stale_versioned_read(OP, uri).await? {
+            Some(pair) => pair,
+            None => self.inner.read_text_versioned(uri).await?,
+        };
+        Ok((self.maybe_corrupt(OP, uri, text), token))
+    }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        const OP: &str = "read_text_versioned_if_exists_bounded";
+        let out = match self.stale_versioned_read(OP, uri).await? {
+            Some((text, _)) if text.len() as u64 > max_bytes => {
+                return Err(StorageError::ResourceLimit {
+                    resource: "storage_text_bytes".into(),
+                    limit: max_bytes,
+                    actual: text.len() as u64,
+                    uri: uri.into(),
+                });
+            }
+            Some(pair) => Some(pair),
+            None => {
+                self.inner
+                    .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                    .await?
+            }
+        };
+        Ok(out.map(|(text, token)| (self.maybe_corrupt(OP, uri, text), token)))
     }
     async fn write_text_if_match(
         &self,
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> OmniResult<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         // Before `write_fault`, which parks at `k = 0` and asserts that the gauge reads
         // 1.
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
@@ -3125,7 +3157,7 @@ impl StorageAdapter for FailingStorage {
         }
         self.lose_ack("write_text_if_match", uri, out).await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> OmniResult<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         let _in_flight = self.kill.as_ref().map(|k| k.enter_write());
         if let WriteFate::Lost = self.write_fault("delete_prefix", prefix_uri, true).await? {
             return Ok(());

@@ -1,4 +1,4 @@
-//! Service-owned lifecycle operations and managed source preparation (RFC 0061).
+//! Service-owned lifecycle operations and managed source preparation (ADR 0061).
 use super::*;
 use std::path::Path;
 

@@ -75,6 +75,7 @@ crates/omnigraph-catalog/src/cleanup_release.rs ReleaseFloor.version ReleaseRef.
 crates/omnigraph-catalog/src/cleanup_release.rs read::reference.version==0 validate::floor.version==0 validate::self.version==0
 crates/omnigraph-catalog/src/commit_graph.rs GraphCommit.graph_manifest_version
 crates/omnigraph-catalog/src/graph.rs GENESIS_MANIFEST_VERSION
+crates/omnigraph-catalog/src/graph_log/log.rs BASE_VERSION_KEY
 crates/omnigraph-catalog/src/publisher.rs PublishPrecondition.ExactGraphVersion.version
 crates/omnigraph-catalog/src/schema_publication.rs check_commit_version::commit.graph_manifest_version==0 read_schema_publication_candidate_with_session::version==0
 crates/omnigraph-catalog/src/state.rs GraphLineageRow.graph_manifest_version
@@ -85,7 +86,6 @@ crates/omnigraph-cluster/src/deployment.rs valid_graph_creation::*graph_manifest
 crates/omnigraph-cluster/src/deployment.rs validate_state::*graph_manifest_version==0 validate_state::entry.observed_manifest_version==0
 crates/omnigraph-cluster/src/deployment/execution.rs prepare_graphs::GraphDeployment.observed_manifest_version:0
 crates/omnigraph-cluster/src/operations.rs Operation.input_manifest_version
-crates/omnigraph-core/src/instrumentation.rs open_dataset::OmniError::HistoricalVersionReclaimed.published_dataset_version:0
 crates/omnigraph-core/src/metadata.rs OMNIGRAPH_LAST_LINEAR_VERSION_KEY OMNIGRAPH_STAGED_VERSION_KEY TableVersionMetadata.last_linear_version TableVersionMetadata.staged_version
 crates/omnigraph-core/src/staging.rs StagedTransactionIdentity.read_version
 crates/omnigraph-planner/src/explain.rs TableSummary.version
@@ -93,6 +93,7 @@ crates/omnigraph-planner/src/logical.rs ConsultedImage.version CsvSourceSpec.ver
 crates/omnigraph-planner/src/mirror.rs ScanSpecMirror.version
 crates/omnigraph-planner/src/physical.rs DatasetPin.version
 crates/omnigraph-planner/src/validate/subset.rs ChainNode.Scan.version
+crates/omnigraph/src/db/omnigraph/collector.rs protect_native_branches::manifest.version==0
 crates/omnigraph/src/db/omnigraph/prepared_create.rs GraphCreateReconciliation.Created.graph_manifest_version
 crates/omnigraph/src/db/omnigraph/prepared_create.rs settle_prepared_graph_create_after_quiescence_with_storage::dataset.version().version==1
 crates/omnigraph/src/db/omnigraph/schema_apply.rs apply_schema_with_lock::crate::db::manifest::TableVersionExpectation.table_version:0

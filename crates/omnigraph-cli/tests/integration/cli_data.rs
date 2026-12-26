@@ -1141,6 +1141,19 @@ fn embed_seed_fills_missing_and_preserves_existing_vectors_by_default() {
     ));
     assert!(human.contains("embedded 1 records (selected 2, cleaned 0)"));
     assert!(!human.contains("embedded 1 rows"));
+
+    let output = temp.path().join("build/seed.embedded.jsonl");
+    let before = fs::read(&output).unwrap();
+    let old = fs::read_to_string(&seed)
+        .unwrap()
+        .replace("sources:\n  raw_seed:", "seed:\n  data:");
+    fs::write(&seed, old).unwrap();
+    let refusal = output_failure(cli().args(["embed", "--clean", "--seed"]).arg(&seed));
+    assert!(
+        String::from_utf8_lossy(&refusal.stderr).contains("sources"),
+        "{refusal:?}"
+    );
+    assert_eq!(fs::read(output).unwrap(), before);
 }
 
 #[test]
@@ -1710,7 +1723,6 @@ fn maintenance_refuses_server_targets_before_network() {
     for command in [
         &["index", "build"][..],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
         &["cleanup"],
     ] {
         let output = output_failure(
@@ -1836,7 +1848,6 @@ fn maintenance_positional_address_is_removed() {
         &["optimize"][..],
         &["index", "build"],
         &["index", "rebuild", "--kind", "full-text"],
-        &["rebuild-full-text-indexes"],
     ] {
         let output = output_failure(cli().args(command).arg("https://graph.example.invalid"));
         assert!(String::from_utf8_lossy(&output.stderr).contains("unexpected argument"));
@@ -1873,22 +1884,14 @@ fn index_rebuild_json_noops_without_full_text_properties_issue_840() {
     assert_eq!(rebuilt["graph_commit_id"], Value::Null);
     assert_eq!(rebuilt["rebuilt_indexes"], serde_json::json!([]));
     assert_eq!(rebuilt["warnings"], serde_json::json!([]));
-    // The retired spelling still runs the same operation for one release and
-    // says so on stderr, leaving stdout the same JSON.
-    let alias = output_success(
+    let retired = output_failure(
         cli()
             .arg("rebuild-full-text-indexes")
             .arg("--target")
-            .arg(&graph)
-            .arg("--json"),
+            .arg(&graph),
     );
-    assert_eq!(parse_stdout_json(&alias), rebuilt);
-    let alias_stderr = String::from_utf8(alias.stderr).unwrap();
-    assert!(
-        alias_stderr.contains("`rebuild-full-text-indexes` is deprecated")
-            && alias_stderr.contains("omnigraph index rebuild --kind full-text"),
-        "{alias_stderr}"
-    );
+    assert_eq!(retired.status.code(), Some(64));
+    assert!(retired.stdout.is_empty());
     let human_output = output_success(
         cli()
             .args(["index", "rebuild", "--kind", "full-text", "--target"])
@@ -3954,6 +3957,247 @@ fn mutate_if_commit_lost_cas_preserves_details_embedded_issue_365() {
     assert_eq!(parse_stdout_json(&verify)["rows"][0]["p.age"], 31);
 }
 
+/// `mutate --from` creates a missing branch before the write, under the base's
+/// head when `--if-commit` names one: a stale head exits 4 and creates
+/// nothing, and a write that fails after its create exits 2.
+#[test]
+fn mutate_from_creates_a_missing_branch_embedded() {
+    const FIND_PERSON: &str =
+        "query find($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+    const ADD: &str =
+        "query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }";
+
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    let mutate = |name: &str, branch: &str, extra: &[&str]| {
+        let mut command = cli();
+        command
+            .arg("mutate")
+            .arg("--target")
+            .arg(&graph)
+            .arg("-e")
+            .arg(ADD)
+            .arg("--params")
+            .arg(format!(r#"{{"name":"{name}","age":40}}"#))
+            .args(["--branch", branch])
+            .args(extra)
+            .arg("--json");
+        command
+    };
+    let read = output_success(
+        cli()
+            .arg("query")
+            .arg("--target")
+            .arg(&graph)
+            .arg("-e")
+            .arg(FIND_PERSON)
+            .arg("--params")
+            .arg(r#"{"name":"Alice"}"#)
+            .arg("--json"),
+    );
+    let main_head = parse_stdout_json(&read)["graph_commit_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let missing = mutate("Zoe", "review", &[]).output().unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+    assert_eq!(parse_stdout_json(&missing)["code"], "not_found");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("pass --from <BASE>"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    let read_missing = cli()
+        .arg("mutate")
+        .arg("--target")
+        .arg(&graph)
+        .arg("-e")
+        .arg(FIND_PERSON)
+        .arg("--params")
+        .arg(r#"{"name":"Alice"}"#)
+        .args(["--branch", "review", "--json"])
+        .output()
+        .unwrap();
+    assert!(!read_missing.status.success());
+    assert!(
+        !String::from_utf8_lossy(&read_missing.stderr).contains("pass --from"),
+        "a read is not told to pass a base it would be refused with: {}",
+        String::from_utf8_lossy(&read_missing.stderr)
+    );
+
+    let created = parse_stdout_json(&output_success(&mut mutate(
+        "Zoe",
+        "review",
+        &["--from", "main", "--if-commit", &main_head],
+    )));
+    assert_eq!(created["branch"], "review");
+    assert_eq!(created["branch_created"], true);
+    assert_eq!(created["base_branch"], "main");
+
+    output_success(&mut mutate("Yan", "main", &[]));
+    let stale = mutate(
+        "Xia",
+        "late",
+        &["--from", "main", "--if-commit", &main_head],
+    )
+    .output()
+    .unwrap();
+    assert_eq!(
+        stale.status.code(),
+        Some(4),
+        "stderr: {}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    let body = parse_stdout_json(&stale);
+    assert_eq!(body["precondition_failure"]["branch"], "main");
+    assert_eq!(body["precondition_failure"]["expected"], main_head);
+    assert_eq!(
+        body["disposition"],
+        serde_json::json!({"effects":"none","action":"refresh"})
+    );
+
+    let partial = mutate("Alice", "partial", &["--from", "main"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        partial.status.code(),
+        Some(2),
+        "stderr: {}",
+        String::from_utf8_lossy(&partial.stderr)
+    );
+    let body = parse_stdout_json(&partial);
+    assert!(body["key_conflict"].is_object(), "{body}");
+    assert_eq!(body["disposition"]["effects"], "partial");
+
+    let listing = parse_stdout_json(&output_success(
+        cli()
+            .args(["branch", "list", "--json", "--target"])
+            .arg(&graph),
+    ));
+    assert_eq!(
+        listing["branches"],
+        serde_json::json!(["main", "partial", "review"])
+    );
+}
+
+/// Under `--claim`, a mutation that names a base claims `main` when it creates
+/// its branch and its own branch otherwise. A refusal for its route, its own
+/// base or a missing base precedes the claim. No base: `--from` is hinted.
+#[test]
+fn a_mutation_that_creates_its_branch_claims_main() {
+    const ADD: &str =
+        "query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }";
+    const FIND: &str =
+        "query find($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
+
+    let temp = tempdir().unwrap();
+    let graph = graph_path(temp.path());
+    init_graph(&graph);
+    load_fixture(&graph);
+    output_success(
+        cli()
+            .args(["index", "build", "--claim", "--json", "--target"])
+            .arg(&graph),
+    );
+    let epoch_of = |name: &str| {
+        let listing = parse_stdout_json(&output_success(
+            cli()
+                .args(["branch", "list", "--detailed", "--json", "--target"])
+                .arg(&graph),
+        ));
+        listing["details"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|branch| branch["name"] == name)
+            .map(|branch| branch["writer_epoch"].as_u64().unwrap())
+    };
+    let mutate_fork = |name: &str, claim: &[&str]| {
+        let mut command = cli();
+        command
+            .args(["mutate", "-e", ADD, "--branch", "forked", "--from", "main"])
+            .arg("--params")
+            .arg(format!(r#"{{"name":"{name}","age":40}}"#))
+            .args(claim)
+            .arg("--json")
+            .arg("--target")
+            .arg(&graph);
+        command
+    };
+    assert_eq!(epoch_of("main"), Some(1));
+
+    let fenced = output_failure(&mut mutate_fork("Zoe", &[]));
+    assert_eq!(parse_stdout_json(&fenced)["code"], "writer_fenced");
+    assert_eq!(epoch_of("forked"), None);
+
+    output_success(&mut mutate_fork("Zoe", &["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(2), Some(0)));
+
+    output_success(&mut mutate_fork("Yan", &["--claim"]));
+    assert_eq!((epoch_of("main"), epoch_of("forked")), (Some(2), Some(1)));
+
+    for (query, params, branch, base, refusal) in [
+        (
+            ADD,
+            r#"{"name":"Xia","age":40}"#,
+            "other",
+            "nowhere",
+            "branch 'nowhere' not found",
+        ),
+        (
+            ADD,
+            r#"{"name":"Xia","age":40}"#,
+            "solo",
+            "solo",
+            "cannot be its own base",
+        ),
+        (
+            FIND,
+            r#"{"name":"Alice"}"#,
+            "reader",
+            "main",
+            "--claim requires a command that publishes",
+        ),
+    ] {
+        let refused = output_failure(
+            cli()
+                .args(["mutate", "-e", query, "--params", params])
+                .args(["--branch", branch, "--from", base, "--claim", "--json"])
+                .arg("--target")
+                .arg(&graph),
+        );
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&refused.stdout),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert!(said.contains(refusal), "{branch} from {base}: {said}");
+        assert_eq!(
+            (epoch_of("main"), epoch_of(branch)),
+            (Some(2), None),
+            "{branch} from {base} is refused before a claim on `main` and creates nothing"
+        );
+    }
+
+    let unclaimed = output_failure(
+        cli()
+            .args(["mutate", "-e", ADD, "--params"])
+            .arg(r#"{"name":"Wim","age":40}"#)
+            .args(["--branch", "absent", "--claim", "--json"])
+            .arg("--target")
+            .arg(&graph),
+    );
+    assert!(
+        String::from_utf8_lossy(&unclaimed.stderr).contains("pass --from <BASE>"),
+        "a missing branch under --claim is told of --from: {}",
+        String::from_utf8_lossy(&unclaimed.stderr)
+    );
+    assert_eq!((epoch_of("main"), epoch_of("absent")), (Some(2), None));
+}
+
 /// An older server cannot establish the current HTTP contract. Discovery must
 /// stop even a conditional mutation before its data request is dispatched.
 #[test]
@@ -4753,6 +4997,8 @@ fn remote_response_contract_errors_preserve_status_and_hide_untrusted_bodies() {
         (403, vec![(HEADER.into(), "0.11".into())]),
         (200, vec![(HEADER.into(), "0.12".into())]),
         (200, vec![(HEADER.into(), "0.13".into())]),
+        (200, vec![(HEADER.into(), "0.15".into())]),
+        (200, vec![(HEADER.into(), "1.0".into())]),
         (
             503,
             vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -5055,6 +5301,7 @@ fn ordinary_client_setup_keeps_one_operator_config_across_discovery() {
                 "query_name": "q",
                 "target": {"branch": "main"},
                 "row_count": 1,
+                "columns": ["p.name"],
                 "rows": [{"p.name": "original-server"}]
             })
         };
@@ -6417,7 +6664,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
         "graph_commit_id": "merge-a", "graph_manifest_version": 9,
         "graph_branch": null, "parent_commit_id": "target-before",
         "merged_parent_commit_id": "source-before", "actor_id": "alice",
-        "created_at": 1234567
+        "created_at": 1234567, "published": true, "kind": "published", "root_commit_id": null
     });
     let mut matrix = Vec::new();
     for statement in [false, true] {
@@ -6437,6 +6684,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
             ("parent_commit_id", Value::Null),
             ("merged_parent_commit_id", Value::Null),
             ("actor_id", json!("somebody-else")),
+            ("kind", json!("unpublished")),
         ] {
             let mut bad_commit = commit.clone();
             bad_commit[field] = value;
@@ -6479,13 +6727,7 @@ fn remote_merge_requires_consistent_receipts_without_replay() {
                 "{body}: {output:?}"
             );
             if valid {
-                let mut shown = body.clone();
-                if let Some(commit) = shown.get_mut("commit").filter(|commit| commit.is_object()) {
-                    commit["published"] = json!(true);
-                    commit["kind"] = json!("published");
-                    commit["root_commit_id"] = json!(null);
-                }
-                assert_eq!(parse_stdout_json(&output), shown);
+                assert_eq!(parse_stdout_json(&output), body);
             } else {
                 assert!(
                     !stdout_string(&output).contains("graph_commit_id"),
@@ -8487,6 +8729,7 @@ fn remote_catalogue_reads_preserve_optional_targets() {
                         "query_name": "engine",
                         "target": {"branch": null, "snapshot": null},
                         "row_count": 1,
+                        "columns": ["e.version"],
                         "rows": [{"e.version": "catalogue-reply"}]
                     })
                 };

@@ -4,10 +4,12 @@
 //! decision on `PhysicalNode::Expand`. Execution adjusts for the observed
 //! frontier and warm CSR without probing index coverage again.
 
+use std::collections::HashMap;
+
 use omnigraph_compiler::ir::{IRExpr, ValidateCheck};
 use omnigraph_compiler::query::ast::{CompOp, Literal};
 use omnigraph_compiler::types::Direction;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
 use crate::logical::{LogicalId, LogicalNode, LogicalPlan, ScanSpec};
 use crate::source::PlanSource;
@@ -85,6 +87,16 @@ pub enum AccessPath {
     HashJoin,
 }
 
+impl AccessPath {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::IdLookup => "id_lookup",
+            Self::HashJoin => "hash_join",
+        }
+    }
+}
+
 /// Reading the destination table once beats per-id lookups once the
 /// frontier is at least this fraction (one over the ratio) of the table. A
 /// lookup costs about a hundred build rows measured; the ratio stays well
@@ -113,16 +125,47 @@ pub enum Materialization {
     Late,
 }
 
+impl Materialization {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Early => "early",
+            Self::Late => "late",
+        }
+    }
+}
+
 /// `Late` above a root limit of `limit` rows, unless the binding's scan
 /// `rows` are known and at most `HYDRATE_ROW_RATIO` per kept row.
 pub fn choose_materialization(rows: Option<u64>, limit: usize) -> Materialization {
-    let threshold = u64::try_from(limit)
-        .unwrap_or(u64::MAX)
-        .saturating_mul(HYDRATE_ROW_RATIO);
-    if rows.is_some_and(|rows| rows <= threshold) {
-        Materialization::Early
-    } else {
-        Materialization::Late
+    materialization_margin(rows, limit).chosen()
+}
+
+/// The comparison `choose_materialization` makes, as it computed it: the
+/// binding's scan `rows` against `limit × HYDRATE_ROW_RATIO`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MaterializationMargin {
+    pub rows: Option<u64>,
+    pub threshold: u64,
+}
+
+impl MaterializationMargin {
+    /// `Early` when the rows are known and within the threshold.
+    pub fn chosen(&self) -> Materialization {
+        if self.rows.is_some_and(|rows| rows <= self.threshold) {
+            Materialization::Early
+        } else {
+            Materialization::Late
+        }
+    }
+}
+
+pub fn materialization_margin(rows: Option<u64>, limit: usize) -> MaterializationMargin {
+    MaterializationMargin {
+        rows,
+        threshold: u64::try_from(limit)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(HYDRATE_ROW_RATIO),
     }
 }
 
@@ -146,14 +189,48 @@ pub fn choose_access_path(
     build_bytes: Option<u64>,
     build_bytes_budget: u64,
 ) -> Option<AccessPath> {
-    let (input, rows) = (input_rows?, table_rows?);
-    let few_rows = rows <= input.saturating_mul(HASH_JOIN_RATIO);
-    let fits = build_bytes.is_some_and(|bytes| bytes <= build_bytes_budget);
-    Some(if few_rows && fits {
-        AccessPath::HashJoin
-    } else {
-        AccessPath::IdLookup
-    })
+    Some(access_path_margin(input_rows?, table_rows?, build_bytes, build_bytes_budget).chosen())
+}
+
+/// Both comparisons `choose_access_path` makes, as it computed them:
+/// `table_rows` against `row_bound`, the input rows times `HASH_JOIN_RATIO`,
+/// and the build side's bytes against the budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AccessPathMargin {
+    pub table_rows: u64,
+    pub row_bound: u64,
+    pub build_bytes: Option<u64>,
+    pub build_bytes_budget: u64,
+}
+
+impl AccessPathMargin {
+    /// `HashJoin` when the table is within the row bound and the build side
+    /// is known to fit the budget.
+    pub fn chosen(&self) -> AccessPath {
+        let few_rows = self.table_rows <= self.row_bound;
+        let fits = self
+            .build_bytes
+            .is_some_and(|bytes| bytes <= self.build_bytes_budget);
+        if few_rows && fits {
+            AccessPath::HashJoin
+        } else {
+            AccessPath::IdLookup
+        }
+    }
+}
+
+pub fn access_path_margin(
+    input_rows: u64,
+    table_rows: u64,
+    build_bytes: Option<u64>,
+    build_bytes_budget: u64,
+) -> AccessPathMargin {
+    AccessPathMargin {
+        table_rows,
+        row_bound: input_rows.saturating_mul(HASH_JOIN_RATIO),
+        build_bytes,
+        build_bytes_budget,
+    }
 }
 
 /// What a `choose_access_path` call that decided read: both row counts
@@ -181,13 +258,42 @@ pub enum AntiJoinStrategy {
     KeySet,
 }
 
+impl AntiJoinStrategy {
+    /// The serde spelling as a static word.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Correlated => "correlated",
+            Self::KeySet => "key_set",
+        }
+    }
+}
+
 /// The strategy of a correlated block from the summed row estimates of its two
 /// inner trees (`chain_rows`): the key set only when it produces fewer rows.
 pub fn choose_anti_join_strategy(correlated_rows: u64, key_set_rows: u64) -> AntiJoinStrategy {
-    if key_set_rows < correlated_rows {
-        AntiJoinStrategy::KeySet
-    } else {
-        AntiJoinStrategy::Correlated
+    AntiJoinMargin {
+        correlated_rows,
+        key_set_rows,
+    }
+    .chosen()
+}
+
+/// The comparison `choose_anti_join_strategy` makes: the summed rows of the
+/// block's two inner trees, no constant between them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct AntiJoinMargin {
+    pub correlated_rows: u64,
+    pub key_set_rows: u64,
+}
+
+impl AntiJoinMargin {
+    /// `KeySet` only when it produces fewer rows.
+    pub fn chosen(&self) -> AntiJoinStrategy {
+        if self.key_set_rows < self.correlated_rows {
+            AntiJoinStrategy::KeySet
+        } else {
+            AntiJoinStrategy::Correlated
+        }
     }
 }
 
@@ -252,16 +358,37 @@ pub struct ExpandCostInputs {
 /// CSR_BUILD_FACTOR * |V_src|`, i.e. when the frontier is a small fraction of
 /// the source vertex set, which is independent of |E|.
 pub fn choose_expand_mode(i: &ExpandCostInputs) -> ExpandMode {
-    if i.effective_max_hops > i.max_hops_cap || i.frontier_rows > i.max_frontier_cap {
-        return ExpandMode::Csr;
-    }
+    expand_mode_margin(i).chosen()
+}
 
+/// The two costs `choose_expand_mode` compares, as it computed them, and
+/// whether a hard ceiling (`max_hops_cap`, `max_frontier_cap`) chose CSR
+/// before the comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ExpandModeMargin {
+    pub indexed_cost: f64,
+    pub csr_cost: f64,
+    pub capped: bool,
+}
+
+impl ExpandModeMargin {
+    /// `IndexedScan` when it is the cheaper of the two and no ceiling applied.
+    pub fn chosen(&self) -> ExpandMode {
+        if !self.capped && self.indexed_cost < self.csr_cost {
+            ExpandMode::IndexedScan
+        } else {
+            ExpandMode::Csr
+        }
+    }
+}
+
+pub fn expand_mode_margin(i: &ExpandCostInputs) -> ExpandModeMargin {
+    let capped = i.effective_max_hops > i.max_hops_cap || i.frontier_rows > i.max_frontier_cap;
     let hops = i.effective_max_hops.max(1) as f64;
     let frontier = i.frontier_rows as f64;
     let edges = i.edge_count as f64;
     let src = i.src_node_count.max(1) as f64;
     let fanout = edges / src;
-
     let indexed_cost = match i.coverage {
         IndexCoverage::Indexed => hops * frontier * fanout * i.probe_factor,
         IndexCoverage::Degraded => hops * edges * i.probe_factor,
@@ -271,11 +398,23 @@ pub fn choose_expand_mode(i: &ExpandCostInputs) -> ExpandMode {
     } else {
         CSR_BUILD_FACTOR * edges
     };
+    ExpandModeMargin {
+        indexed_cost,
+        csr_cost,
+        capped,
+    }
+}
 
-    if indexed_cost < csr_cost {
-        ExpandMode::IndexedScan
-    } else {
-        ExpandMode::Csr
+impl ExpandCostInputs {
+    /// These inputs as the start of a costed `Expand` asks the rule again:
+    /// the first frontier the run counted in place of the estimate where it
+    /// is smaller, and a CSR the run already holds as cached.
+    pub fn at_start(&self, observed_frontier: u64, csr_ready: bool) -> Self {
+        Self {
+            frontier_rows: self.frontier_rows.min(observed_frontier),
+            csr_cached: self.csr_cached || csr_ready,
+            ..self.clone()
+        }
     }
 }
 
@@ -302,9 +441,42 @@ pub fn should_switch_to_csr(
     csr_ready: bool,
     i: &ExpandCostInputs,
 ) -> bool {
-    if observed_frontier > i.max_frontier_cap {
-        return true;
+    switch_margin(
+        observed_frontier,
+        prev_frontier,
+        remaining_hops,
+        csr_ready,
+        i,
+    )
+    .switches()
+}
+
+/// The two costs `should_switch_to_csr` compares, as it computed them, and
+/// whether the frontier ceiling (`max_frontier_cap`) switched before the
+/// comparison.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct SwitchMargin {
+    pub remaining_cost: f64,
+    pub csr_cost: f64,
+    pub capped: bool,
+}
+
+impl SwitchMargin {
+    /// Switch when the ceiling applied, or staying on the indexed path costs
+    /// more than the CSR still does.
+    pub fn switches(&self) -> bool {
+        self.capped || self.remaining_cost > self.csr_cost
     }
+}
+
+pub fn switch_margin(
+    observed_frontier: u64,
+    prev_frontier: u64,
+    remaining_hops: u32,
+    csr_ready: bool,
+    i: &ExpandCostInputs,
+) -> SwitchMargin {
+    let capped = observed_frontier > i.max_frontier_cap;
     let edges = i.edge_count as f64;
     let src = i.src_node_count.max(1) as f64;
     let fanout = edges / src;
@@ -326,7 +498,48 @@ pub fn should_switch_to_csr(
     } else {
         CSR_BUILD_FACTOR * edges
     };
-    remaining_cost > csr_cost
+    SwitchMargin {
+        remaining_cost,
+        csr_cost,
+        capped,
+    }
+}
+
+/// `switch_margin` as a one-hop `Expand` asks it before walking an input
+/// batch: the input rows read so far are the frontier, with no growth
+/// observed and the one hop left.
+pub fn switch_margin_between_batches(
+    observed_rows: u64,
+    csr_ready: bool,
+    i: &ExpandCostInputs,
+) -> SwitchMargin {
+    switch_margin(observed_rows, observed_rows, 1, csr_ready, i)
+}
+
+/// What an `exists` block with a declared `id_lookup` fallback compares once
+/// its inner tree has yielded its distinct `keys`: the access-path rule
+/// asked of counted keys in place of an estimated frontier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct OuterReadMargin {
+    pub keys: u64,
+    pub table_rows: u64,
+    pub hash_join_ratio: u64,
+}
+
+impl OuterReadMargin {
+    /// Whether the kept rows are fetched by id and the outer table is never
+    /// read: the keys times `hash_join_ratio` stay under the table's rows.
+    pub fn fetches_by_id(&self) -> bool {
+        self.keys.saturating_mul(self.hash_join_ratio) < self.table_rows
+    }
+}
+
+pub fn outer_read_margin(keys: u64, table_rows: u64) -> OuterReadMargin {
+    OuterReadMargin {
+        keys,
+        table_rows,
+        hash_join_ratio: HASH_JOIN_RATIO,
+    }
 }
 
 /// The hops an `Expand` runs for the cost model: its `max_hops`, or its
@@ -337,13 +550,19 @@ pub fn executed_hops(min_hops: u32, max_hops: Option<u32>) -> u32 {
     max_hops.unwrap_or(min_hops.max(1))
 }
 
+/// The endpoints of an edge a hop is keyed on: one for a directed traversal,
+/// both for an undirected one, which reaches every edge from each of its ends.
+fn keyed_endpoints(direction: Direction) -> u64 {
+    match direction {
+        Direction::Out | Direction::In => 1,
+        Direction::Both => 2,
+    }
+}
+
 /// Per-hop probe multiplier for the indexed path: one scan for a directed
 /// traversal and two for an undirected one.
 pub fn direction_probe_factor(direction: Direction) -> f64 {
-    match direction {
-        Direction::Out | Direction::In => 1.0,
-        Direction::Both => 2.0,
-    }
+    keyed_endpoints(direction) as f64
 }
 
 /// One equality on a property whose distinct count the source does not hold
@@ -365,6 +584,13 @@ pub const EQUALITY_SELECTIVITY_DIVISOR: u64 = 100;
 /// filter leaves the row count as it is. `None` when the source holds no row
 /// count for the type.
 pub fn scan_row_estimate(spec: &ScanSpec, source: &dyn PlanSource) -> Option<u64> {
+    scan_estimate(spec, source).map(|(rows, _)| rows)
+}
+
+/// `scan_row_estimate` with the rule that made it: the table's rows, the
+/// whole-key and unique bounds that capped them, and the selectivity factor of
+/// every other bounded property.
+pub fn scan_estimate(spec: &ScanSpec, source: &dyn PlanSource) -> Option<(u64, EstimateRule)> {
     let node_type = source.node_type(spec.table.node_type_name()?).ok()?;
     let rows = node_type.row_count?;
     let binding = spec.binding.as_deref()?;
@@ -414,18 +640,38 @@ pub fn scan_row_estimate(spec: &ScanSpec, source: &dyn PlanSource) -> Option<u64
             None => plain.push((property, *values)),
         }
     }
-    let selectivity = plain.iter().fold(1.0_f64, |product, (property, values)| {
-        let distinct = source
-            .distinct_count(&spec.table.type_key, property)
-            .unwrap_or(EQUALITY_SELECTIVITY_DIVISOR)
-            .max(1);
-        product * (*values as f64 / distinct as f64).min(1.0)
+    let factors: Vec<SelectivityFactor> = if cap == 0 {
+        Vec::new()
+    } else {
+        plain
+            .iter()
+            .map(|(property, values)| {
+                let known = source.distinct_count(&spec.table.type_key, property);
+                SelectivityFactor {
+                    property: property.to_string(),
+                    values: *values,
+                    distinct: known.unwrap_or(EQUALITY_SELECTIVITY_DIVISOR).max(1),
+                    defaulted: known.is_none(),
+                }
+            })
+            .collect()
+    };
+    let selectivity = factors.iter().fold(1.0_f64, |product, factor| {
+        product * (factor.values as f64 / factor.distinct as f64).min(1.0)
     });
-    if cap == 0 || plain.is_empty() {
-        return Some(cap);
-    }
-    let scaled = (cap as f64 * selectivity).ceil() as u64;
-    Some(scaled.clamp(1, cap))
+    let estimated = if factors.is_empty() {
+        cap
+    } else {
+        ((cap as f64 * selectivity).ceil() as u64).clamp(1, cap)
+    };
+    let rule = EstimateRule::Scan {
+        table_rows: rows,
+        key_bound: whole_key,
+        unique_bound: unique,
+        factors,
+        unbounded_filters: (filters.len() - bounded.len()) as u64,
+    };
+    Some((estimated, rule))
 }
 
 /// The property of `binding` a conjunct holds to a bounded number of values,
@@ -473,17 +719,457 @@ fn bounded_property<'a>(
 
 /// The cardinality estimate of one logical node from the node types' row
 /// counts and the edge statistics the source holds: an `Expand` multiplies
-/// its input by the edge type's average fanout per hop and saturates at the
-/// larger of the edge count and the destination type's row count (distinct
-/// inputs emit at most one row per edge; a many-to-one hop keeps its input's
-/// rows, which are not distinct destinations), so a hub can exceed it, and at
-/// its input's rows times the destination count (one input reaches at most
-/// every destination, however many hops it takes); a
-/// dependent scan keeps its input's rows scaled by its own bound
-/// (`dependent_scan_rows`). `None` where the source holds no statistic for a
-/// node the estimate depends on.
+/// its input by the edge type's average fanout per hop, an undirected hop
+/// counting every edge at both of its ends, and saturates at the larger of
+/// the destination type's row count and the edges its sources hold (distinct
+/// inputs emit at most one row per edge, and an input of more rows than the
+/// source type repeats its sources, each repeat emitting those edges again;
+/// a many-to-one hop keeps its input's rows, which are not distinct
+/// destinations), so a hub can exceed it, and at its input's rows times the
+/// destination count (one input reaches at most every destination, however
+/// many hops it takes); a dependent scan keeps its input's rows scaled by its
+/// own bound (`dependent_scan_rows`). `None` where the source holds no
+/// statistic for a node the estimate depends on.
 pub fn estimate_rows(plan: &LogicalPlan, node: LogicalId, source: &dyn PlanSource) -> Option<u64> {
-    estimate_rows_over(plan, node, source, None)
+    Estimator::new(plan, source).rows(node)
+}
+
+/// How much a row estimate claims: a count the manifest holds (`Exact`), a
+/// bound the rows never exceed (`AtMost`), or a number a rule derived from
+/// statistics (`Estimate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EstimateKind {
+    Exact,
+    AtMost,
+    Estimate,
+}
+
+/// One factor of a scan's selectivity product: the property a pushed filter
+/// holds to `values` values, the distinct count those values are divided by,
+/// and whether that count is `EQUALITY_SELECTIVITY_DIVISOR` because the
+/// source holds none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectivityFactor {
+    pub property: String,
+    pub values: u64,
+    pub distinct: u64,
+    pub defaulted: bool,
+}
+
+/// The rule that made a row estimate and the numbers it read: one variant per
+/// arm of the estimator, its fields the arm's own inputs, so a reader redoes
+/// the number from the record alone (an `Expand`'s `fanout` and `ceiling` also
+/// read the hop's direction, which is on the node). Printed as `rule` and
+/// `inputs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "rule", content = "inputs", rename_all = "snake_case")]
+pub enum EstimateRule {
+    /// A table scan: the manifest row count, capped by a whole-key or unique
+    /// bound, scaled by the other bounded properties' factors;
+    /// `unbounded_filters` counts the pushed conjuncts none of them reads.
+    Scan {
+        table_rows: u64,
+        key_bound: Option<u64>,
+        unique_bound: Option<u64>,
+        factors: Vec<SelectivityFactor>,
+        unbounded_filters: u64,
+    },
+    /// A dependent scan: its input scaled by its own bound over the table's
+    /// rows (`dependent_scan_rows`).
+    DependentFraction {
+        input_rows: u64,
+        bound: u64,
+        table_rows: u64,
+    },
+    /// An `Expand`: the input times `fanout` per hop, the edges a source holds
+    /// (both ends of each on an undirected hop), each hop saturating at the
+    /// ceiling.
+    Fanout {
+        input_rows: u64,
+        edge_count: u64,
+        src_node_count: u64,
+        dst_node_count: u64,
+        fanout: u64,
+        hops: u32,
+        ceiling: u64,
+    },
+    /// A node that keeps its input's estimate (a filter, projection, sort, diff, text
+    /// search, rank fusion, anti join, aggregate, validation or column hydration); `narrows`
+    /// marks the ones that only remove rows, so an exact input is at most.
+    PassThrough {
+        input_rows: u64,
+        input_kind: EstimateKind,
+        narrows: bool,
+    },
+    /// A `limit` or a page: the input capped at `cap` rows.
+    LimitCap {
+        input_rows: u64,
+        input_kind: EstimateKind,
+        cap: u64,
+    },
+    /// A nearest ranking: the input capped at `k` when the query sets one.
+    NearestK {
+        input_rows: u64,
+        input_kind: EstimateKind,
+        k: Option<u64>,
+    },
+    /// A join: the product of its two sides.
+    JoinProduct { left_rows: u64, right_rows: u64 },
+    /// A correlated block's outer reference: the rows of the block's input.
+    OuterRows { rows: u64 },
+    /// A node that emits a fixed number of rows: a metadata count, a fragment
+    /// write.
+    Constant { rows: u64 },
+    /// A CSV source: the bound its bytes give, every field at least one byte
+    /// and a delimiter between fields (`CsvSourceSpec::estimate_rows`).
+    SourceBound { source_bytes: u64 },
+    /// A staged delta: its rows, already in memory.
+    DeltaRows { rows: u64 },
+}
+
+impl EstimateRule {
+    /// The kind of the number this rule made, decided by the rule: a manifest
+    /// count or a delta is exact, a bound, an unread filter or a cap that
+    /// applied is at most, a product, a fraction or a fanout is an estimate,
+    /// and a pass-through keeps its input's kind unless it narrows an exact
+    /// input.
+    pub fn kind(&self) -> EstimateKind {
+        match self {
+            Self::Scan {
+                key_bound,
+                unique_bound,
+                factors,
+                unbounded_filters,
+                ..
+            } => {
+                if !factors.is_empty() {
+                    EstimateKind::Estimate
+                } else if key_bound.is_some() || unique_bound.is_some() || *unbounded_filters > 0 {
+                    EstimateKind::AtMost
+                } else {
+                    EstimateKind::Exact
+                }
+            }
+            Self::DependentFraction { .. }
+            | Self::Fanout { .. }
+            | Self::JoinProduct { .. }
+            | Self::OuterRows { .. } => EstimateKind::Estimate,
+            Self::PassThrough {
+                input_kind,
+                narrows,
+                ..
+            } => {
+                if *narrows && *input_kind == EstimateKind::Exact {
+                    EstimateKind::AtMost
+                } else {
+                    *input_kind
+                }
+            }
+            Self::LimitCap {
+                input_rows,
+                input_kind,
+                cap,
+            } => {
+                if cap < input_rows {
+                    EstimateKind::AtMost
+                } else {
+                    *input_kind
+                }
+            }
+            Self::NearestK {
+                input_rows,
+                input_kind,
+                k,
+            } => match k {
+                Some(k) if k < input_rows => EstimateKind::AtMost,
+                _ => *input_kind,
+            },
+            Self::Constant { .. } | Self::DeltaRows { .. } => EstimateKind::Exact,
+            Self::SourceBound { .. } => EstimateKind::AtMost,
+        }
+    }
+}
+
+/// The estimate of one logical node: the rows and the rule that made them;
+/// the kind is the rule's. Printed as `rows`, `kind`, `rule` and `inputs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EstimateRecord {
+    pub rows: u64,
+    pub rule: EstimateRule,
+}
+
+impl EstimateRecord {
+    pub fn kind(&self) -> EstimateKind {
+        self.rule.kind()
+    }
+
+    /// The record of a node that sends every row of the node this record
+    /// estimates and no other: a `PassThrough` of these rows, their kind kept.
+    pub(crate) fn kept(&self) -> Self {
+        Self {
+            rows: self.rows,
+            rule: EstimateRule::PassThrough {
+                input_rows: self.rows,
+                input_kind: self.kind(),
+                narrows: false,
+            },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for EstimateRecord {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Printed {
+            rows: u64,
+            #[serde(default)]
+            #[allow(dead_code)]
+            kind: Option<EstimateKind>,
+            #[serde(flatten)]
+            rule: EstimateRule,
+        }
+        let printed = Printed::deserialize(deserializer)?;
+        Ok(Self {
+            rows: printed.rows,
+            rule: printed.rule,
+        })
+    }
+}
+
+impl Serialize for EstimateRecord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Printed<'a> {
+            rows: u64,
+            kind: EstimateKind,
+            #[serde(flatten)]
+            rule: &'a EstimateRule,
+        }
+        Printed {
+            rows: self.rows,
+            kind: self.kind(),
+            rule: &self.rule,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// The row estimator of one logical plan: every node's estimate is made once
+/// and kept as an `EstimateRecord`, keyed by the node and the outer rows it
+/// was asked under, since a correlated block's chain is estimated under each
+/// outer row count it is costed for (`chain_rows`). The optimizer holds one
+/// estimator per plan so every decision reads the record explain prints, but
+/// for the rules inside a correlated block: they ask with no outer rows, and
+/// its nodes print the records made under the block's.
+pub struct Estimator<'a> {
+    plan: &'a LogicalPlan,
+    source: &'a dyn PlanSource,
+    records: HashMap<(LogicalId, Option<u64>), Option<EstimateRecord>>,
+}
+
+impl<'a> Estimator<'a> {
+    pub fn new(plan: &'a LogicalPlan, source: &'a dyn PlanSource) -> Self {
+        Self {
+            plan,
+            source,
+            records: HashMap::new(),
+        }
+    }
+
+    /// The rows of `node` outside any correlated block.
+    pub fn rows(&mut self, node: LogicalId) -> Option<u64> {
+        self.rows_under(node, None)
+    }
+
+    /// The record of `node` outside any correlated block.
+    pub fn record(&mut self, node: LogicalId) -> Option<&EstimateRecord> {
+        self.record_under(node, None)
+    }
+
+    /// The rows of `node` with `outer_rows` as the rows of an
+    /// `OuterReference` below it.
+    pub fn rows_under(&mut self, node: LogicalId, outer_rows: Option<u64>) -> Option<u64> {
+        self.record_under(node, outer_rows)
+            .map(|record| record.rows)
+    }
+
+    /// The record of `node` with `outer_rows` as the rows of an
+    /// `OuterReference` below it, made on the first call and kept.
+    pub fn record_under(
+        &mut self,
+        node: LogicalId,
+        outer_rows: Option<u64>,
+    ) -> Option<&EstimateRecord> {
+        let key = (node, outer_rows);
+        if !self.records.contains_key(&key) {
+            let record = self.estimate(node, outer_rows);
+            self.records.insert(key, record);
+        }
+        self.records.get(&key).and_then(Option::as_ref)
+    }
+
+    /// The record `node` was given outside any correlated block, when one has
+    /// been made.
+    pub fn recorded(&self, node: LogicalId) -> Option<&EstimateRecord> {
+        self.records.get(&(node, None)).and_then(Option::as_ref)
+    }
+
+    fn estimate(&mut self, node: LogicalId, outer_rows: Option<u64>) -> Option<EstimateRecord> {
+        let plan = self.plan;
+        let source = self.source;
+        let input_of = |estimator: &mut Self, input: LogicalId| {
+            let record = estimator.record_under(input, outer_rows)?;
+            Some((record.rows, record.kind()))
+        };
+        let (rows, rule) = match plan.node(node)? {
+            LogicalNode::TableScan { input, spec } => {
+                let (bound, scan) = scan_estimate(spec, source)?;
+                match input {
+                    Some(input) => {
+                        let (input_rows, _) = input_of(self, *input)?;
+                        let table_rows = source
+                            .node_type(spec.table.node_type_name()?)
+                            .ok()?
+                            .row_count?;
+                        (
+                            dependent_scan_rows(input_rows, bound, table_rows),
+                            EstimateRule::DependentFraction {
+                                input_rows,
+                                bound,
+                                table_rows,
+                            },
+                        )
+                    }
+                    None => (bound, scan),
+                }
+            }
+            LogicalNode::MetadataCount { .. } | LogicalNode::FragmentWrite { .. } => {
+                (1, EstimateRule::Constant { rows: 1 })
+            }
+            LogicalNode::Expand {
+                input,
+                edges,
+                min_hops,
+                max_hops,
+                ..
+            } => {
+                let (input_rows, _) = input_of(self, *input)?;
+                let member = edges.named()?;
+                let stats = source.expand_statistics(&member.edge_type, member.direction)?;
+                let sources = stats.src_node_count.max(1);
+                let edge_ends = stats
+                    .edge_count
+                    .saturating_mul(keyed_endpoints(member.direction));
+                let fanout = edge_ends.div_ceil(sources).max(1);
+                let hops = executed_hops(*min_hops, *max_hops);
+                let rows_per_source = input_rows.div_ceil(sources).max(1);
+                let ceiling = stats
+                    .dst_node_count
+                    .max(edge_ends.saturating_mul(rows_per_source))
+                    .min(input_rows.saturating_mul(stats.dst_node_count));
+                let mut rows = input_rows;
+                for _ in 0..hops.max(1) {
+                    let next = rows.saturating_mul(fanout).min(ceiling);
+                    if next == rows {
+                        break;
+                    }
+                    rows = next;
+                }
+                (
+                    rows,
+                    EstimateRule::Fanout {
+                        input_rows,
+                        edge_count: stats.edge_count,
+                        src_node_count: stats.src_node_count,
+                        dst_node_count: stats.dst_node_count,
+                        fanout,
+                        hops,
+                        ceiling,
+                    },
+                )
+            }
+            LogicalNode::Filter { input, .. }
+            | LogicalNode::RowDiff { input, .. }
+            | LogicalNode::TextSearch { input, .. }
+            | LogicalNode::AntiJoin { input, .. }
+            | LogicalNode::Aggregate { input, .. } => {
+                let (input_rows, input_kind) = input_of(self, *input)?;
+                (
+                    input_rows,
+                    EstimateRule::PassThrough {
+                        input_rows,
+                        input_kind,
+                        narrows: true,
+                    },
+                )
+            }
+            LogicalNode::Projection { input, .. }
+            | LogicalNode::Sort { input, .. }
+            | LogicalNode::Ordered { input, .. }
+            | LogicalNode::RankFuse { input, .. }
+            | LogicalNode::Validate { input, .. } => {
+                let (input_rows, input_kind) = input_of(self, *input)?;
+                (
+                    input_rows,
+                    EstimateRule::PassThrough {
+                        input_rows,
+                        input_kind,
+                        narrows: false,
+                    },
+                )
+            }
+            LogicalNode::Limit { input, rows, .. } | LogicalNode::Page { input, rows, .. } => {
+                let (input_rows, input_kind) = input_of(self, *input)?;
+                let cap = *rows as u64;
+                (
+                    input_rows.min(cap),
+                    EstimateRule::LimitCap {
+                        input_rows,
+                        input_kind,
+                        cap,
+                    },
+                )
+            }
+            LogicalNode::Nearest { input, k, .. } => {
+                let (input_rows, input_kind) = input_of(self, *input)?;
+                (
+                    k.map_or(input_rows, |k| k.min(input_rows)),
+                    EstimateRule::NearestK {
+                        input_rows,
+                        input_kind,
+                        k: *k,
+                    },
+                )
+            }
+            LogicalNode::Join { left, right, .. } | LogicalNode::CrossJoin { left, right } => {
+                let (left_rows, _) = input_of(self, *left)?;
+                let (right_rows, _) = input_of(self, *right)?;
+                (
+                    left_rows.saturating_mul(right_rows),
+                    EstimateRule::JoinProduct {
+                        left_rows,
+                        right_rows,
+                    },
+                )
+            }
+            LogicalNode::OuterReference { .. } => {
+                let rows = outer_rows?;
+                (rows, EstimateRule::OuterRows { rows })
+            }
+            LogicalNode::MergeClassify { .. } => return None,
+            LogicalNode::CsvSource { spec } => (
+                spec.estimated_rows,
+                EstimateRule::SourceBound {
+                    source_bytes: spec.source_bytes,
+                },
+            ),
+            LogicalNode::DeltaSource { spec } => {
+                (spec.rows, EstimateRule::DeltaRows { rows: spec.rows })
+            }
+        };
+        Some(EstimateRecord { rows, rule })
+    }
 }
 
 /// The rows a dependent scan keeps of `input_rows`: each input row keeps its
@@ -509,100 +1195,33 @@ pub fn chain_rows(
     source: &dyn PlanSource,
     outer_rows: Option<u64>,
 ) -> Option<u64> {
-    let mut total = 0u64;
-    let mut node = Some(top);
-    while let Some(id) = node {
-        total = total.saturating_add(estimate_rows_over(plan, id, source, outer_rows)?);
-        node = match plan.node(id)? {
-            LogicalNode::TableScan { input, .. } => *input,
-            LogicalNode::Expand { input, .. } | LogicalNode::Filter { input, .. } => Some(*input),
-            LogicalNode::OuterReference { .. } => None,
-            _ => return None,
-        };
-    }
-    Some(total)
+    Estimator::new(plan, source).chain_rows(top, outer_rows)
 }
 
-fn estimate_rows_over(
-    plan: &LogicalPlan,
-    node: LogicalId,
-    source: &dyn PlanSource,
-    outer_rows: Option<u64>,
-) -> Option<u64> {
-    let estimate_rows = |plan: &LogicalPlan, node: LogicalId, source: &dyn PlanSource| {
-        estimate_rows_over(plan, node, source, outer_rows)
-    };
-    match plan.node(node)? {
-        LogicalNode::TableScan { input, spec } => {
-            let bound = scan_row_estimate(spec, source)?;
-            match input {
-                Some(input) => {
-                    let input_rows = estimate_rows(plan, *input, source)?;
-                    let table_rows = source
-                        .node_type(spec.table.node_type_name()?)
-                        .ok()?
-                        .row_count?;
-                    Some(dependent_scan_rows(input_rows, bound, table_rows))
+impl Estimator<'_> {
+    /// The plan this estimator reads.
+    pub fn plan(&self) -> &LogicalPlan {
+        self.plan
+    }
+
+    /// `chain_rows` over this estimator's records: the sum from `top` down
+    /// the single-input chain to its `OuterReference` leaf under `outer_rows`.
+    pub fn chain_rows(&mut self, top: LogicalId, outer_rows: Option<u64>) -> Option<u64> {
+        let plan = self.plan;
+        let mut total = 0u64;
+        let mut node = Some(top);
+        while let Some(id) = node {
+            total = total.saturating_add(self.rows_under(id, outer_rows)?);
+            node = match plan.node(id)? {
+                LogicalNode::TableScan { input, .. } => *input,
+                LogicalNode::Expand { input, .. } | LogicalNode::Filter { input, .. } => {
+                    Some(*input)
                 }
-                None => Some(bound),
-            }
+                LogicalNode::OuterReference { .. } => None,
+                _ => return None,
+            };
         }
-        LogicalNode::MetadataCount { .. } => Some(1),
-        LogicalNode::Expand {
-            input,
-            edges,
-            min_hops,
-            max_hops,
-            ..
-        } => {
-            let input_rows = estimate_rows(plan, *input, source)?;
-            let member = edges.named()?;
-            let stats = source.expand_statistics(&member.edge_type, member.direction)?;
-            let fanout = stats
-                .edge_count
-                .div_ceil(stats.src_node_count.max(1))
-                .max(1);
-            let hops = executed_hops(*min_hops, *max_hops);
-            let ceiling = stats
-                .dst_node_count
-                .max(stats.edge_count)
-                .min(input_rows.saturating_mul(stats.dst_node_count));
-            let mut rows = input_rows;
-            for _ in 0..hops.max(1) {
-                let next = rows.saturating_mul(fanout).min(ceiling);
-                if next == rows {
-                    break;
-                }
-                rows = next;
-            }
-            Some(rows)
-        }
-        LogicalNode::Filter { input, .. }
-        | LogicalNode::Projection { input, .. }
-        | LogicalNode::Sort { input, .. }
-        | LogicalNode::Ordered { input, .. }
-        | LogicalNode::RowDiff { input, .. }
-        | LogicalNode::TextSearch { input, .. }
-        | LogicalNode::RankFuse { input, .. }
-        | LogicalNode::AntiJoin { input, .. }
-        | LogicalNode::Aggregate { input, .. } => estimate_rows(plan, *input, source),
-        LogicalNode::Limit { input, rows, .. } | LogicalNode::Page { input, rows, .. } => {
-            Some(estimate_rows(plan, *input, source)?.min(*rows as u64))
-        }
-        LogicalNode::Nearest { input, k, .. } => {
-            let input_rows = estimate_rows(plan, *input, source)?;
-            Some(k.map_or(input_rows, |k| k.min(input_rows)))
-        }
-        LogicalNode::Join { left, right, .. } | LogicalNode::CrossJoin { left, right } => Some(
-            estimate_rows(plan, *left, source)?
-                .saturating_mul(estimate_rows(plan, *right, source)?),
-        ),
-        LogicalNode::OuterReference { .. } => outer_rows,
-        LogicalNode::MergeClassify { .. } => None,
-        LogicalNode::CsvSource { spec } => Some(spec.estimated_rows),
-        LogicalNode::DeltaSource { spec } => Some(spec.rows),
-        LogicalNode::Validate { input, .. } => estimate_rows(plan, *input, source),
-        LogicalNode::FragmentWrite { .. } => Some(1),
+        Some(total)
     }
 }
 
@@ -1122,9 +1741,18 @@ mod tests {
     }
 
     #[test]
-    fn expand_mode_word_is_its_serde_spelling() {
+    fn choice_words_are_their_serde_spellings() {
         for mode in [ExpandMode::IndexedScan, ExpandMode::Csr] {
             assert_eq!(serde_json::json!(mode), mode.word());
+        }
+        for access in [AccessPath::IdLookup, AccessPath::HashJoin] {
+            assert_eq!(serde_json::json!(access), access.word());
+        }
+        for materialization in [Materialization::Early, Materialization::Late] {
+            assert_eq!(serde_json::json!(materialization), materialization.word());
+        }
+        for strategy in [AntiJoinStrategy::Correlated, AntiJoinStrategy::KeySet] {
+            assert_eq!(serde_json::json!(strategy), strategy.word());
         }
     }
 
@@ -1157,6 +1785,97 @@ mod tests {
         let i = inputs(1, 10_000_000, 1_000_000, 4, IndexCoverage::Indexed);
         assert!(!should_switch_to_csr(40, 20, 2, false, &i));
         assert!(should_switch_to_csr(40, 20, 2, true, &i));
+    }
+
+    /// A hub of 12 neighbours among 20 nodes, two hops left: 12 rows, then
+    /// the 20 the next frontier saturates at, times the fanout of 0.7, over
+    /// the build of 14 edges; one row stays, and 1025 rows cross the ceiling.
+    #[test]
+    fn hop_margin_holds_both_costs_and_the_ceiling() {
+        let i = inputs(1, 14, 20, 3, IndexCoverage::Indexed);
+        let hub = switch_margin(12, 1, 2, false, &i);
+        assert!((hub.remaining_cost - 22.4).abs() < 1e-9, "{hub:?}");
+        assert_eq!((hub.csr_cost, hub.capped), (21.0, false));
+        assert!(hub.switches());
+
+        let stays = switch_margin(1, 1, 2, false, &i);
+        assert!((stays.remaining_cost - 1.4).abs() < 1e-9, "{stays:?}");
+        assert!(!stays.switches());
+
+        let warm = switch_margin(1, 1, 2, true, &i);
+        assert_eq!(warm.csr_cost, 0.0);
+        assert!(warm.switches());
+
+        let capped = switch_margin(1_025, 1_025, 0, false, &i);
+        assert_eq!(
+            (capped.remaining_cost, capped.csr_cost, capped.capped),
+            (0.0, 21.0, true)
+        );
+        assert!(capped.switches());
+        for (observed, prev, hops, ready) in
+            [(12, 1, 2, false), (1, 1, 2, true), (1_025, 0, 3, false)]
+        {
+            assert_eq!(
+                should_switch_to_csr(observed, prev, hops, ready, &i),
+                switch_margin(observed, prev, hops, ready, &i).switches()
+            );
+        }
+    }
+
+    /// The start asks with the smaller of the estimate and the counted
+    /// frontier, and with a CSR the run holds as cached; no other input moves.
+    #[test]
+    fn start_inputs_take_the_counted_frontier_only_below_the_estimate() {
+        let planned = inputs(20, 3, 20, 2, IndexCoverage::Indexed);
+        let below = planned.at_start(1, false);
+        assert_eq!((below.frontier_rows, below.csr_cached), (1, false));
+        assert_eq!(choose_expand_mode(&planned), ExpandMode::Csr);
+        assert_eq!(choose_expand_mode(&below), ExpandMode::IndexedScan);
+
+        let above = planned.at_start(400, true);
+        assert_eq!((above.frontier_rows, above.csr_cached), (20, true));
+        assert_eq!(
+            ExpandCostInputs {
+                frontier_rows: planned.frontier_rows,
+                csr_cached: planned.csr_cached,
+                ..above
+            },
+            planned
+        );
+    }
+
+    /// The hop rule reads nothing `at_start` changes, so the margin made from
+    /// a node's inputs is the one a run compared under its start's.
+    #[test]
+    fn hop_margin_reads_nothing_the_start_corrects() {
+        let planned = inputs(20, 14, 20, 3, IndexCoverage::Indexed);
+        let corrected = planned.at_start(1, true);
+        assert_ne!(corrected, planned);
+        for (observed, prev, hops, ready) in
+            [(12, 1, 2, false), (1, 1, 2, true), (1_025, 0, 3, false)]
+        {
+            assert_eq!(
+                switch_margin(observed, prev, hops, ready, &corrected),
+                switch_margin(observed, prev, hops, ready, &planned)
+            );
+        }
+        assert_eq!(
+            switch_margin_between_batches(40, false, &corrected),
+            switch_margin_between_batches(40, false, &planned)
+        );
+    }
+
+    /// One key under 20 rows is fetched by id (16 < 20); two keys are not
+    /// (32), nor is one key under 16 rows, the bound itself.
+    #[test]
+    fn outer_read_fetches_while_sixteen_rows_per_key_stay_under_the_table() {
+        let one = outer_read_margin(1, 20);
+        assert_eq!((one.keys, one.table_rows, one.hash_join_ratio), (1, 20, 16));
+        assert!(one.fetches_by_id());
+        assert!(!outer_read_margin(2, 20).fetches_by_id());
+        assert!(!outer_read_margin(1, 16).fetches_by_id());
+        assert!(outer_read_margin(0, 1).fetches_by_id());
+        assert!(!outer_read_margin(u64::MAX, u64::MAX).fetches_by_id());
     }
 }
 

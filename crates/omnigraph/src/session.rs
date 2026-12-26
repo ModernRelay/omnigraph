@@ -12,15 +12,12 @@ use omnigraph_compiler::query::codes::Q003;
 use omnigraph_compiler::query::diagnostic::QueryDiagnostic;
 use omnigraph_compiler::query::parser::{has_settings_prefix, parse_query};
 use omnigraph_compiler::settings::{
-    DEFINITIONS, SessionSettings, SessionSettingsError, SettingId, SettingRow, SettingValue,
-    Source, Sources,
+    DEFINITIONS, DecisionPin, SessionSettings, SessionSettingsError, SettingId, SettingRow,
+    SettingValue, Source, Sources,
 };
 
 use crate::db::Omnigraph;
 use crate::error::{OmniError, Result};
-
-#[cfg(feature = "test-util")]
-use omnigraph_catalog::read_executor::ReadExecutor;
 
 /// The scope of `set`: one file at the CLI, one request at the server, one
 /// value an embedded caller builds. Never persisted; never shared between
@@ -32,8 +29,6 @@ pub struct Session {
     sources: Sources,
     baseline: SessionSettings,
     baseline_sources: Sources,
-    #[cfg(feature = "test-util")]
-    read_executor: Option<Arc<dyn ReadExecutor>>,
 }
 
 impl std::fmt::Debug for Session {
@@ -57,8 +52,6 @@ impl Omnigraph {
             baseline_sources: sources,
             settings,
             sources,
-            #[cfg(feature = "test-util")]
-            read_executor: None,
         }
     }
 }
@@ -92,22 +85,7 @@ impl Session {
             sources: self.sources,
             baseline: self.baseline,
             baseline_sources: self.baseline_sources,
-            #[cfg(feature = "test-util")]
-            read_executor: self.read_executor,
         }
-    }
-
-    /// This session with its reads run on `executor` instead of the engine's
-    /// planner; survives `detach` and `rebind`.
-    #[cfg(feature = "test-util")]
-    pub fn with_read_executor(mut self, executor: Arc<dyn ReadExecutor>) -> Self {
-        self.read_executor = Some(executor);
-        self
-    }
-
-    #[cfg(feature = "test-util")]
-    pub(crate) fn read_executor(&self) -> Option<&Arc<dyn ReadExecutor>> {
-        self.read_executor.as_ref()
     }
 
     pub fn db(&self) -> &Arc<Omnigraph> {
@@ -324,6 +302,16 @@ impl Session {
         }
         Ok(scoped)
     }
+
+    /// A copy of this session whose planner takes `pins` in place of the cost
+    /// rules they name; this session is unchanged. A harness knob: see
+    /// [`SessionSettings::with_pins`].
+    pub fn with_pins(&self, pins: Vec<DecisionPin>) -> Session {
+        Session {
+            settings: self.settings.clone().with_pins(pins),
+            ..self.clone()
+        }
+    }
 }
 
 /// A session with no handle: the settings, sources and baseline of a
@@ -335,8 +323,6 @@ pub struct Detached {
     sources: Sources,
     baseline: SessionSettings,
     baseline_sources: Sources,
-    #[cfg(feature = "test-util")]
-    read_executor: Option<Arc<dyn ReadExecutor>>,
 }
 
 impl Detached {
@@ -348,8 +334,6 @@ impl Detached {
             sources: self.sources,
             baseline: self.baseline,
             baseline_sources: self.baseline_sources,
-            #[cfg(feature = "test-util")]
-            read_executor: self.read_executor,
         }
     }
 }

@@ -1,4 +1,4 @@
-//! The RFC 0067 failure-window matrix: writer × window × fault × recovery
+//! The ADR 0067 failure-window matrix: writer × window × fault × recovery
 //! actor, one oracle over every cell.
 //!
 //! The windows are the seams a detached write crosses (after each table's
@@ -20,6 +20,7 @@
 //! process-global, so every writer × window point is one serial `#[test]`,
 //! which nextest runs as its own process.
 #![cfg(feature = "failpoints")]
+#![recursion_limit = "512"]
 
 mod helpers;
 

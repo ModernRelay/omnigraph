@@ -11,7 +11,7 @@ use crate::storage::{join_uri, storage_kind_for_uri};
 
 use super::TableIdentity;
 
-const MANIFEST_DIR: &str = "__manifest";
+pub(crate) use crate::branch_base::MANIFEST_DIR;
 const HISTORY_DIR: &str = "__history";
 /// Whether a failed checkout of a tree's latest version found no version
 /// under its `_versions/`: Lance answers that listing with `NotFound`, and a
@@ -26,7 +26,7 @@ pub(crate) fn tree_has_no_head(error: &lance::Error) -> bool {
     tree_never_written(error) || matches!(error, lance::Error::DatasetNotFound { .. })
 }
 
-/// A failed read of the tree a live row names (RFC "Branch existence in the
+/// A failed read of the tree a live row names (ADR "Branch existence in the
 /// catalog" §Readers): no version under its `_versions/` is the not-ready
 /// verdict, a row whose create wrote no tree; the rest is the read's own.
 pub(crate) fn branch_tree_error(error: lance::Error, branch: &str) -> OmniError {
@@ -56,6 +56,17 @@ pub(crate) fn branch_open_error(
 
 pub fn manifest_uri(root: &str) -> String {
     format!("{}/{}", root.trim_end_matches('/'), MANIFEST_DIR)
+}
+
+/// The graph root of a `__manifest` dataset: its URI less `__manifest` and,
+/// on a branch, less `tree/<native>` after it; `None` for another dataset.
+#[cfg(test)]
+pub(crate) fn graph_root_of(dataset: &Dataset) -> Option<String> {
+    let uri = dataset.uri().trim_end_matches('/');
+    let marker = format!("/{MANIFEST_DIR}");
+    let at = uri.rfind(&marker)?;
+    let rest = &uri[at + marker.len()..];
+    (rest.is_empty() || rest.starts_with("/tree/")).then(|| uri[..at].to_string())
 }
 
 /// The `__history` dataset of the graph at `root`, a sibling of `__manifest`
@@ -260,7 +271,7 @@ pub async fn checkout_manifest_branch(
 ) -> lance::Result<Dataset> {
     match resolution {
         VersionResolution::Latest => {
-            let result = main.checkout_branch(native).await;
+            let result = crate::branch_base::checkout(main, (native, None)).await;
             if matches!(&result, Err(lance::Error::RefNotFound { .. })) {
                 // Registration precedes both the native ref and the clone. A
                 // missing ref on a tree with existing versions is damage.
@@ -289,7 +300,9 @@ pub async fn checkout_manifest_branch(
             }
             result
         }
-        VersionResolution::At(version) => main.checkout_version((native, version)).await,
+        VersionResolution::At(version) => {
+            crate::branch_base::checkout(main, (native, version)).await
+        }
     }
 }
 
@@ -316,7 +329,7 @@ impl OpenedBranch {
     }
 }
 
-/// RFC "Branch existence in the catalog" §Readers: a chain whose head carries
+/// ADR "Branch existence in the catalog" §Readers: a chain whose head carries
 /// a tombstone refuses a reader's open and refresh with `branch_deleted`; the
 /// delete's own open and the collector's inventory read the row and go on.
 pub(crate) fn refuse_tombstoned(opened: &OpenedBranch, branch: Option<&str>) -> Result<()> {

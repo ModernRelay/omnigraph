@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field};
-use omnigraph_compiler::SystemColumns;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 use omnigraph_planner::SideId;
 
 use super::chunk::{Chunk, prefixed, side_batch, with_column};
@@ -16,8 +16,6 @@ use super::context::{EngineHooks, ExecContext, SideRow, side_name};
 use super::error::Result;
 use super::roles::{Operator, OperatorResult};
 use lance_core::is_system_column;
-
-use crate::changes::row_compare::column_name_at_vintage;
 
 fn is_blob(field: &Field) -> bool {
     lance::datatypes::Field::try_from(field).is_ok_and(|field| field.is_blob())
@@ -64,31 +62,19 @@ pub fn column_distinct(left: &ArrayRef, right: &ArrayRef) -> Result<BooleanArray
         .collect())
 }
 
-#[derive(Clone)]
-pub struct SidePair {
-    pub left: SideId,
-    pub right: SideId,
-    pub left_columns: SystemColumns,
-    pub right_columns: SystemColumns,
-    pub is_edge: bool,
-}
-
 /// `differs[i]` for every row where both sides are present; `false` where a
 /// side is absent.
 pub async fn rows_differ(
     batch: &RecordBatch,
-    pair: &SidePair,
+    left: SideId,
+    right: SideId,
     hooks: &Arc<dyn EngineHooks>,
 ) -> Result<Vec<bool>> {
     let rows = batch.num_rows();
-    let left_name = side_name(pair.left);
-    let right_name = side_name(pair.right);
-    let left_id = batch
-        .column_by_name(&prefixed(left_name, pair.left_columns.id))
-        .cloned();
-    let right_id = batch
-        .column_by_name(&prefixed(right_name, pair.right_columns.id))
-        .cloned();
+    let left_name = side_name(left);
+    let right_name = side_name(right);
+    let left_id = batch.column_by_name(&prefixed(left_name, SYSTEM_COLUMNS_V3.id));
+    let right_id = batch.column_by_name(&prefixed(right_name, SYSTEM_COLUMNS_V3.id));
     let (Some(left_id), Some(right_id)) = (left_id, right_id) else {
         return Ok(vec![false; rows]);
     };
@@ -109,10 +95,7 @@ pub async fn rows_differ(
             has_blob = true;
             continue;
         }
-        let right_column_name = prefixed(
-            right_name,
-            column_name_at_vintage(name, pair.left_columns, pair.right_columns, pair.is_edge),
-        );
+        let right_column_name = prefixed(right_name, name);
         let Some(other) = batch.column_by_name(&right_column_name) else {
             return Err(super::error::ExecError::internal(format!(
                 "schema-gated change row is missing column '{right_column_name}'"
@@ -133,12 +116,12 @@ pub async fn rows_differ(
                 let equal = hooks
                     .rows_equal(
                         SideRow {
-                            side: pair.left,
+                            side: left,
                             batch: &left_batch,
                             row,
                         },
                         SideRow {
-                            side: pair.right,
+                            side: right,
                             batch: &right_batch,
                             row,
                         },
@@ -153,22 +136,14 @@ pub async fn rows_differ(
 
 /// `RowCompare`: the parent side is the before image, the child the after.
 pub struct RowCompare {
-    pair: SidePair,
     hooks: Arc<dyn EngineHooks>,
 }
 
 impl RowCompare {
     pub fn new(ctx: &ExecContext) -> Result<Self> {
-        let parent = ctx.side(SideId::Parent)?;
-        let child = ctx.side(SideId::Child)?;
+        ctx.side(SideId::Parent)?;
+        ctx.side(SideId::Child)?;
         Ok(Self {
-            pair: SidePair {
-                left: SideId::Parent,
-                right: SideId::Child,
-                left_columns: parent.columns,
-                right_columns: child.columns,
-                is_edge: parent.is_edge,
-            },
             hooks: ctx.hooks.clone(),
         })
     }
@@ -184,25 +159,15 @@ impl Operator for RowCompare {
     async fn execute(&mut self, chunk: Chunk, out: &mut Vec<Chunk>) -> Result<OperatorResult> {
         let batch = chunk.compact()?.batch;
         let rows = batch.num_rows();
-        let parent_id = batch
-            .column_by_name(&prefixed(
-                side_name(SideId::Parent),
-                self.pair.left_columns.id,
-            ))
-            .cloned();
-        let child_id = batch
-            .column_by_name(&prefixed(
-                side_name(SideId::Child),
-                self.pair.right_columns.id,
-            ))
-            .cloned();
-        let differs = rows_differ(&batch, &self.pair, &self.hooks).await?;
+        let parent_id =
+            batch.column_by_name(&prefixed(side_name(SideId::Parent), SYSTEM_COLUMNS_V3.id));
+        let child_id =
+            batch.column_by_name(&prefixed(side_name(SideId::Child), SYSTEM_COLUMNS_V3.id));
+        let differs = rows_differ(&batch, SideId::Parent, SideId::Child, &self.hooks).await?;
         let mut ops: Vec<Option<&str>> = Vec::with_capacity(rows);
         for (row, differs) in differs.iter().enumerate() {
-            let parent_present = parent_id
-                .as_ref()
-                .is_some_and(|column| column.is_valid(row));
-            let child_present = child_id.as_ref().is_some_and(|column| column.is_valid(row));
+            let parent_present = parent_id.is_some_and(|column| column.is_valid(row));
+            let child_present = child_id.is_some_and(|column| column.is_valid(row));
             ops.push(match (parent_present, child_present) {
                 (false, true) => Some(OP_INSERT),
                 (true, false) => Some(OP_DELETE),

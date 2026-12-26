@@ -35,8 +35,8 @@ fragment, and a path that is not UTF-8, before writing anything. Move the
 directory to a path without `?`.
 
 A root may hold `#`, `%`, spaces and non-ASCII characters. Every file of the
-graph, its branches included, stays under the root, and a copy of the root
-reads back. Lance opens an empty directory at the percent-encoded spelling of
+graph, its branches included, stays under the root, and a whole copy of the
+root opens [at another location](../operations/move-a-root.md). Lance opens an empty directory at the percent-encoded spelling of
 such a name (`h%23x` beside `h#x`); it never holds a file.
 
 An `http://` or `https://` URL addresses an Omnigraph server; it is not a graph
@@ -64,8 +64,8 @@ name is reused.
 `omnigraph optimize` rewrites physical layout without deleting history.
 `omnigraph cleanup` is different: it permanently removes old storage versions,
 which can make earlier commits unreadable. Review the retention policy and
-backups before confirming it, and quiesce long-lived historical or Blob readers
-first. An unconfirmed cleanup echoes the policy but does not inspect candidates.
+backups before confirming it. Stop readers in other processes first. Embedded
+cleanup protects active reads in the same process, including Blob readers. An unconfirmed cleanup echoes the policy but does not inspect candidates.
 
 Cleanup reclaims table versions, not the graph's own catalog. Every graph
 commit adds a version of the branch's catalog, and no command removes the

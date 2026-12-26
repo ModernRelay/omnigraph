@@ -112,7 +112,7 @@ pub(crate) fn changed_table_intervals<'a>(
 
 /// Whether two registrations name one table state, the pin included: two
 /// branches staging detached on one dataset share `published_dataset_version`
-/// while their pins differ (RFC "Detached-only tables", Branches).
+/// while their pins differ (ADR "Detached-only tables").
 fn same_state(a: Option<&DatasetEntry>, b: Option<&DatasetEntry>) -> bool {
     match (a, b) {
         (None, None) => true,

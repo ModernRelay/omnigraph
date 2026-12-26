@@ -412,7 +412,7 @@ fn collect_i32_column(batches: &[RecordBatch], column: &str) -> Vec<i32> {
 }
 
 /// The one node dataset directory the live manifest does not register: the
-/// leftover of an abandoned add-type create (RFC 0067).
+/// leftover of an abandoned add-type create (ADR 0067).
 async fn unregistered_node_table_uri(db: &Omnigraph) -> String {
     let registered: std::collections::BTreeSet<String> = db
         .snapshot_of(omnigraph::db::ReadTarget::branch("main"))
@@ -436,7 +436,7 @@ async fn unregistered_node_table_uri(db: &Omnigraph) -> String {
     format!("{root}/nodes/{}", orphans[0])
 }
 
-/// RFC "Branch existence in the catalog": a create failing after its row leaves
+/// ADR "Branch existence in the catalog": a create failing after its row leaves
 /// a listed, not-ready branch; a delete failing after its tombstone leaves it
 /// listed and refusing reads as deleted; after its retired row it has deleted.
 #[tokio::test]
@@ -533,12 +533,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     );
 }
 
-/// A sweep interrupted between data deletion and manifest deletion still
-/// leaves a completed release. A historical fork gets the same refusal
-/// before and after the successor finishes deletion.
+/// A fork after cleanup has removed the manifest but before it has removed
+/// any files gets the same refusal as a fork after the retry.
 #[tokio::test]
 #[serial]
-async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
+async fn branch_start_refuses_a_released_commit_before_its_files_are_deleted() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::init_and_load(&dir).await;
@@ -567,13 +566,20 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
         .expect("Eve's insert pins a detached Person version");
     let person_uri = node_table_uri(&db, "Person").await;
 
-    {
-        let _fp = catalog::CLEANUP_SWEEP_PRE_MANIFEST_DELETE.fire_always();
-        let _ = db.cleanup_as(keep_one(), None).await;
-    }
+    let interrupted = {
+        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
+        db.cleanup_as(keep_one(), None).await.unwrap()
+    };
+    assert!(interrupted.iter().any(|row| {
+        row.type_key == "node:Person"
+            && row
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete"))
+    }));
     assert!(
-        detached_versions(&person_uri).await.contains(&eve_person),
-        "precondition: the interrupted sweep left Eve's Person manifest"
+        !detached_versions(&person_uri).await.contains(&eve_person),
+        "the interrupted sweep removed Eve's Person manifest"
     );
     let main_version = version_main(&db).await.unwrap();
     let assert_not_retained = |refused: OmniError| {
@@ -593,7 +599,7 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
     assert_not_retained(
         db.branch_create_from(at_eve.clone(), "at-eve")
             .await
-            .expect_err("a manifest whose objects are gone proves nothing"),
+            .expect_err("the release already forbids the fork"),
     );
     assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
     assert_eq!(version_main(&db).await.unwrap(), main_version);
@@ -606,7 +612,7 @@ async fn branch_start_refuses_a_commit_an_interrupted_cleanup_emptied() {
     assert!(person.error.is_none(), "the retry converges: {person:?}");
     assert!(
         !detached_versions(&person_uri).await.contains(&eve_person),
-        "the retry removes the half-swept manifest"
+        "the released manifest stays gone on retry"
     );
     assert_not_retained(
         db.branch_create_from(at_eve, "at-eve")
@@ -817,7 +823,7 @@ async fn branch_delete_acknowledges_with_staging_awaiting_cleanup() {
 
     let former_staging = staged_since(&person_uri, &before).await;
     {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.panic_at();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         main.branch_delete("feature").await.unwrap();
         assert_eq!(main.branch_list().await.unwrap(), vec!["main".to_string()]);
     }
@@ -867,12 +873,12 @@ async fn branch_recreate_completes_while_old_staging_awaits_cleanup() {
     let racer = helpers::session(Omnigraph::open(&uri).await.unwrap());
     main.branch_delete("feature").await.unwrap();
     let racer = {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.panic_at();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         let create =
             tokio::spawn(async move { racer.branch_create("feature").await.map(|()| racer) });
         tokio::time::timeout(std::time::Duration::from_secs(30), create)
             .await
-            .expect("recreate must complete without waiting for table-fork cleanup")
+            .expect("recreate must complete without waiting for cleanup")
             .expect("recreate task must not panic")
             .unwrap()
     };
@@ -910,11 +916,11 @@ async fn branch_recreate_completes_while_old_staging_awaits_cleanup() {
     );
 }
 
-/// A branch write never forks, so it never consults the cleanup classifier:
-/// it lands beside a forged orphan ref that only `cleanup` reclaims.
+/// Writes and cleanup leave a native table ref alone even when it exactly
+/// matches the graph branch's physical name.
 #[tokio::test]
 #[serial]
-async fn branch_write_ignores_unavailable_cleanup_classifier() {
+async fn branch_write_and_cleanup_preserve_the_native_table_ref() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -940,10 +946,10 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
         .unwrap();
     let row = r#"{"type":"Person","data":{"name":"Grace","age":37}}"#;
     {
-        let _fp = catalog::CLASSIFY_FRESH_READ.fire_always();
+        let _fp = catalog::CLEANUP_PRE_GATES.panic_at();
         db.load_as("feature", None, row, LoadMode::Replace, None)
             .await
-            .expect("fresh writes do not require cleanup classification");
+            .expect("the write is independent of cleanup");
     }
     assert!(helpers::recovery::sidecar_operation_ids(dir.path()).is_empty());
     let published = helpers::snapshot_branch(&db, "feature").await.unwrap();
@@ -989,8 +995,8 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
         .await
         .unwrap();
     assert!(
-        !branches.contains_key(&feature_native),
-        "cleanup reclaims the forged orphan ref"
+        branches[&feature_native].identifier == orphan_identifier,
+        "cleanup must preserve the native ref identity"
     );
     drop(db);
     let reopened = helpers::session(Omnigraph::open(&uri).await.unwrap());
@@ -1000,11 +1006,8 @@ async fn branch_write_ignores_unavailable_cleanup_classifier() {
     );
 }
 
-// cleanup is the guaranteed convergence backstop, so one table's transient
-// failure must not abort the whole sweep. Inject a one-shot version-GC failure
-// for a single table and assert: cleanup still succeeds, the failure is
-// surfaced per-table in the returned stats, and the independent reconcile pass
-// still reclaimed an orphan.
+// One table's transient failure must not abort the sweep or interfere
+// with reclamation of an independently retired graph branch.
 #[tokio::test]
 #[serial]
 async fn cleanup_isolates_single_table_failure() {
@@ -1012,13 +1015,8 @@ async fn cleanup_isolates_single_table_failure() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::init_and_load(&dir).await;
 
-    // Forge an orphaned fork on the Person table (a reconcile target).
-    let person_uri = node_table_uri(&db, "Person").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch("ghost", base, None).await.unwrap();
-    }
+    db.branch_create("retired").await.unwrap();
+    db.branch_delete("retired").await.unwrap();
 
     // One table's version GC fails once; the sweep must isolate it.
     let _fp = catalog::CLEANUP_TABLE_GC.fire_once_at(1);
@@ -1043,162 +1041,12 @@ async fn cleanup_isolates_single_table_failure() {
         "every node+edge table should still appear in the stats"
     );
 
-    // The reconcile pass is independent of the GC failure, so the orphan is gone.
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "reconcile should reclaim the orphan despite the GC failure"
-        );
-    }
-}
-
-// Companion to the version-GC isolation test, exercising the OTHER cleanup
-// loop: a force-delete failure while reconciling one orphaned fork must be
-// isolated (logged, not propagated) so the sweep continues, and a later
-// cleanup converges. This is the loop the Devin finding was about.
-#[tokio::test]
-#[serial]
-async fn cleanup_isolates_reconcile_failure() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = helpers::init_and_load(&dir).await;
-
-    // Forge an orphaned fork the reconcile pass will try to reclaim.
-    let person_uri = node_table_uri(&db, "Person").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch("ghost", base, None).await.unwrap();
-    }
-
-    // Inject a one-shot failure into the reconcile force-delete. The sweep must
-    // not abort.
-    {
-        let _fp = catalog::CLEANUP_RECONCILE_FORK.fire_once_at(1);
-        db.cleanup_as(
-            omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(1),
-                older_than: None,
-            },
-            None,
-        )
-        .await
-        .expect("a reconcile force-delete failure must not abort cleanup");
-    }
-    // The blocked orphan is still present (the failure was isolated, not retried).
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "the orphan whose reclaim was injected-to-fail should remain"
-        );
-    }
-    // A second cleanup with no injected failure converges.
-    db.cleanup_as(
-        omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "the second cleanup should reconcile the orphan"
-        );
-    }
-}
-
-/// A `classify.fresh_read` failure on a live branch leaves a
-/// manifest-unreferenced fork in place, since cleanup never deletes on an
-/// unconfirmed read; the next cleanup reclaims it.
-#[tokio::test]
-#[serial]
-async fn reconcile_skips_fork_when_fresh_recheck_is_unavailable_then_converges() {
-    let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = helpers::init_and_load(&dir).await;
-    db.branch_create("feature").await.unwrap();
-
-    // Forge a manifest-unreferenced Person fork on the live `feature` branch —
-    // a genuine orphan the reconciler would normally reclaim.
-    let person_uri = node_table_uri(&db, "Person").await;
-    let feature_native = helpers::graph_native_ref(dir.path().to_str().unwrap(), "feature").await;
-    {
-        let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
-        let base = ds.version().version;
-        ds.create_branch(&feature_native, base, None).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "precondition: forged orphan fork present"
-        );
-    }
-
-    // With the fresh re-check failing, the fork's status is Indeterminate (the
-    // branch is live but unreadable) → cleanup must SKIP it, not delete.
-    {
-        let _fp = catalog::CLASSIFY_FRESH_READ.fire_always();
-        db.cleanup_as(
-            omnigraph::db::CleanupPolicyOptions {
-                keep_versions: Some(1),
-                older_than: None,
-            },
-            None,
-        )
-        .await
-        .unwrap();
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "reconcile must NOT delete a fork whose fresh re-check is inconclusive"
-        );
-    }
-
-    // Read succeeds now → cleanup confirms the orphan and reclaims it (converges).
-    db.cleanup_as(
-        omnigraph::db::CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    {
-        let ds = lance::Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "next cleanup (fresh read available) must reclaim the confirmed orphan"
-        );
-    }
+    assert!(
+        stats.iter().any(|row| row.type_key == "__manifest"
+            && row.manifest_trees_removed == 1
+            && row.ref_files_unlinked == 1),
+        "independent retired graph branch should still be reclaimed: {stats:?}"
+    );
 }
 
 /// A fork collision is classified by the manifest authority, not by Lance
@@ -1885,8 +1733,8 @@ async fn insert_into_a_table_optimize_compacted_meanwhile_keeps_the_compaction_i
 /// An insert staged before an `optimize` publication cannot be carried once
 /// `cleanup` has collected a link of the run's chain: the links before the
 /// pinned tip are named by no `__manifest` version, so the collector deletes
-/// them (each link's files first, then its manifest), and the chain can no
-/// longer be read down to the insert's captured pin. The insert then treats
+/// their manifests and the chain can no longer be read down to the insert's
+/// captured pin. The insert then treats
 /// the table as changed and prepares again from the current pin, as it did
 /// before a chain was read, instead of failing with the missing link's
 /// storage error. A sweep interrupted before it deleted the manifests leaves
@@ -3311,6 +3159,317 @@ async fn conditional_edge_insert_loses_the_race(branch: &str) {
             "neither write reaches main"
         );
         assert_eq!(count_rows(&db, "edge:HeldBy").await, 0);
+    }
+}
+
+/// One insert on the branch `review` that names `main` as its base.
+async fn insert_on_review_from_main(
+    db: &omnigraph::Session,
+    name: &str,
+    expected_head: Option<&str>,
+) -> omnigraph::error::Result<omnigraph::MutationReceipt> {
+    db.mutate_as_with_base_receipt(
+        Some("review"),
+        "main",
+        MUTATION_QUERIES,
+        "insert_person",
+        &helpers::mixed_params(&[("$name", name)], &[("$age", 30)]),
+        None,
+        expected_head,
+    )
+    .await
+}
+
+/// Two mutations name one missing branch, one base and one commit. The one
+/// that creates the branch is held before its first attempt on it, the other
+/// lands, and the creator's failed named head reports the create before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_that_created_its_branch_can_lose_it_to_a_second_writer() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let people = count_rows(&db, "node:Person").await;
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_BRANCH_CREATE_PRE_STAGE);
+    let creator = {
+        let db = Arc::clone(&db);
+        let main_head = main_head.clone();
+        tokio::spawn(
+            async move { insert_on_review_from_main(&db, "creator", Some(&main_head)).await },
+        )
+    };
+    rendezvous.wait_until_reached().await;
+    let winner = insert_on_review_from_main(&db, "winner", Some(&main_head))
+        .await
+        .expect("the branch exists at the named head, so the second write lands");
+    assert_eq!(winner.base_branch.as_deref(), Some("main"));
+    assert!(!winner.branch_created, "the held mutation created it");
+    let winner_head = branch_head_commit_id(dir.path(), "review").await.unwrap();
+    rendezvous.release();
+
+    let error = creator
+        .await
+        .unwrap()
+        .expect_err("the creator's named head no longer holds on its branch");
+    assert!(!rendezvous.timed_out(), "the creator stayed parked");
+    let (cause, evidence) = error.into_completion_evidence();
+    assert!(
+        matches!(evidence, Some(CompletionEvidence::PartlyPublished { .. })),
+        "the failure follows the create: {evidence:?}"
+    );
+    match cause {
+        OmniError::PreconditionFailed {
+            branch,
+            expected,
+            actual,
+        } => {
+            assert_eq!(branch, "review");
+            assert_eq!(expected, main_head);
+            assert_eq!(actual.as_deref(), Some(winner_head.as_str()));
+        }
+        other => panic!("the creator must fail its named head, got: {other}"),
+    }
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "review").await.unwrap(),
+        winner_head,
+        "one write landed"
+    );
+    assert_eq!(
+        count_rows_branch(&db, "review", "node:Person").await,
+        people + 1
+    );
+    assert_eq!(
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        main_head
+    );
+}
+
+/// A mutation held on its way into the create loses the name to another
+/// creator and goes on as a write to a branch that exists: a named head then
+/// decides, with no effect left, and with the base alone both writes land.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_whose_create_loses_the_name_goes_on_as_a_write() {
+    for named_head in [true, false] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(helpers::init_and_load(&dir).await);
+        let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        let expected = named_head.then(|| main_head.clone());
+        let people = count_rows(&db, "node:Person").await;
+
+        let rendezvous =
+            helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CONTROL_PRE_GATES);
+        let late = {
+            let db = Arc::clone(&db);
+            let expected = expected.clone();
+            tokio::spawn(async move {
+                insert_on_review_from_main(&db, "late", expected.as_deref()).await
+            })
+        };
+        rendezvous.wait_until_reached().await;
+        let first = insert_on_review_from_main(&db, "first", expected.as_deref())
+            .await
+            .unwrap_or_else(|err| panic!("named_head={named_head}: the first write lands: {err}"));
+        assert!(first.branch_created, "named_head={named_head}");
+        let first_head = branch_head_commit_id(dir.path(), "review").await.unwrap();
+        rendezvous.release();
+
+        let outcome = late.await.unwrap();
+        assert!(!rendezvous.timed_out(), "named_head={named_head}");
+        if named_head {
+            let error = outcome.expect_err("the branch moved past the named head");
+            assert_eq!(
+                error.completion_evidence(),
+                None,
+                "a mutation that created nothing left no effect"
+            );
+            assert!(
+                matches!(
+                    &error,
+                    OmniError::PreconditionFailed { branch, actual, .. }
+                        if branch == "review" && actual.as_deref() == Some(first_head.as_str())
+                ),
+                "{error}"
+            );
+            assert_eq!(
+                count_rows_branch(&db, "review", "node:Person").await,
+                people + 1
+            );
+        } else {
+            let receipt = outcome.expect("with the base alone the branch is one that exists");
+            assert!(!receipt.branch_created);
+            assert_eq!(receipt.base_branch.as_deref(), Some("main"));
+            assert_eq!(
+                count_rows_branch(&db, "review", "node:Person").await,
+                people + 2
+            );
+        }
+    }
+}
+
+/// A mutation held on its way into the create loses the name to another
+/// creator while its base also moves. The create compares the base first, so
+/// the refusal names the base and leaves no effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_mutation_that_loses_the_name_beside_a_moved_base_answers_the_base() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+    let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    let people = count_rows(&db, "node:Person").await;
+
+    let rendezvous = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_CONTROL_PRE_GATES);
+    let late = {
+        let db = Arc::clone(&db);
+        let main_head = main_head.clone();
+        tokio::spawn(async move { insert_on_review_from_main(&db, "late", Some(&main_head)).await })
+    };
+    rendezvous.wait_until_reached().await;
+    insert_on_review_from_main(&db, "first", Some(&main_head))
+        .await
+        .expect("the first write creates the branch and lands");
+    db.mutate(
+        "main",
+        MUTATION_QUERIES,
+        "insert_person",
+        &helpers::mixed_params(&[("$name", "moved")], &[("$age", 30)]),
+    )
+    .await
+    .unwrap();
+    let moved_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+    rendezvous.release();
+
+    let error = late
+        .await
+        .unwrap()
+        .expect_err("the base moved past the named head");
+    assert!(!rendezvous.timed_out(), "the late mutation stayed parked");
+    assert_eq!(
+        error.completion_evidence(),
+        Some(CompletionEvidence::BeforeEffect),
+        "a create refused for its base's head left no effect"
+    );
+    let (cause, _) = error.into_completion_evidence();
+    assert!(
+        matches!(
+            &cause,
+            OmniError::PreconditionFailed { branch, expected, actual }
+                if branch == "main"
+                    && expected == &main_head
+                    && actual.as_deref() == Some(moved_head.as_str())
+        ),
+        "{cause}"
+    );
+    assert_eq!(
+        count_rows_branch(&db, "review", "node:Person").await,
+        people + 1,
+        "the first write alone is on the branch"
+    );
+}
+
+/// A branch deleted between a mutation's create and its restart is not
+/// created again: the request answers what the second open answers, marked
+/// as following its create.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_branch_deleted_after_a_mutation_created_it_is_not_created_again() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(helpers::init_and_load(&dir).await);
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_BRANCH_CREATE_PRE_STAGE);
+    let creator = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move { insert_on_review_from_main(&db, "creator", None).await })
+    };
+    rendezvous.wait_until_reached().await;
+    db.branch_delete("review").await.unwrap();
+    rendezvous.release();
+
+    let error = creator
+        .await
+        .unwrap()
+        .expect_err("the branch is gone when the attempts restart");
+    assert!(!rendezvous.timed_out(), "the creator stayed parked");
+    assert_eq!(error.missing_branch(), Some("review"), "{error}");
+    assert!(
+        matches!(
+            error.completion_evidence(),
+            Some(CompletionEvidence::PartlyPublished { .. })
+        ),
+        "the failure follows the create: {:?}",
+        error.completion_evidence()
+    );
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
+}
+
+/// A branch deleted under a mutation that had opened it is not created again
+/// from the mutation's base: only the first open of a request can find the
+/// branch missing with no effect behind it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_branch_deleted_under_a_mutation_that_had_opened_it_is_not_created_again() {
+    for (written, named_head) in [(false, false), (false, true), (true, true)] {
+        let case = format!("written={written} named_head={named_head}");
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(helpers::init_and_load(&dir).await);
+        let head = if written {
+            insert_on_review_from_main(&db, "seed", None).await.unwrap();
+            branch_head_commit_id(dir.path(), "review").await.unwrap()
+        } else {
+            db.branch_create("review").await.unwrap();
+            branch_head_commit_id(dir.path(), "main").await.unwrap()
+        };
+        let expected = named_head.then_some(head);
+
+        let rendezvous = helpers::failpoint::Rendezvous::park_first(
+            &catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
+        );
+        let held = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move {
+                insert_on_review_from_main(&db, "held", expected.as_deref()).await
+            })
+        };
+        rendezvous.wait_until_reached().await;
+        db.branch_delete("review").await.unwrap();
+        rendezvous.release();
+
+        let error = match held.await.unwrap() {
+            Ok(receipt) => panic!(
+                "{case}: the write landed, branch_created={} commit={}",
+                receipt.branch_created,
+                receipt.commit.is_some()
+            ),
+            Err(error) => error,
+        };
+        assert!(
+            !rendezvous.timed_out(),
+            "{case}: the mutation stayed parked"
+        );
+        assert_eq!(
+            error.missing_branch(),
+            Some("review"),
+            "{case}: {error} ({:?})",
+            error.completion_evidence()
+        );
+        assert_ne!(
+            error.completion_evidence(),
+            Some(CompletionEvidence::BeforeEffect),
+            "{case}: a later open cannot say the request had no effect"
+        );
+        assert_eq!(
+            db.branch_list().await.unwrap(),
+            vec!["main".to_string()],
+            "{case}: {error}"
+        );
     }
 }
 
@@ -5675,7 +5834,7 @@ async fn seed_two_productive_optimize_tables(uri: &str) {
     }
 }
 
-/// RFC 0067: a failure before Optimize publishes leaves no residue. The
+/// ADR 0067: a failure before Optimize publishes leaves no residue. The
 /// compaction rewrites are detached versions behind the pins, the manifest
 /// and every linear HEAD stay where they were, and the retry re-plans.
 #[tokio::test]
@@ -5791,7 +5950,7 @@ async fn optimize_reports_a_failed_configuration_clear_after_its_publication() {
     .expect("the run released its writer gates");
 }
 
-/// RFC 0067: a lost acknowledgement of Optimize's manifest commit reports
+/// ADR 0067: a lost acknowledgement of Optimize's manifest commit reports
 /// an error, but the detached pins are published: reads serve the compacted
 /// rows through them and nothing is left to compact.
 #[tokio::test]
@@ -5896,7 +6055,7 @@ node Embedding {
         .unwrap();
     }
 
-    // RFC 0067: a table with only pending index work publishes no pin; a
+    // ADR 0067: a table with only pending index work publishes no pin; a
     // pre-publish failure leaves nothing, and the retry reports the pending
     // work again.
     let embedding_before = db
@@ -7124,7 +7283,7 @@ async fn optimize_holds_main_gate_through_disjoint_table_effects() {
 
 /// Same as the insert cell, for a strict delete. The second handle waits for
 /// optimize; Optimize's publication then moved the graph head the delete was
-/// prepared against (RFC 0067: Optimize is an ordinary publication, not a
+/// prepared against (ADR 0067: Optimize is an ordinary publication, not a
 /// recovery barrier), so the delete prepares again and lands on the compacted
 /// pins, preserving the deletion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -8354,6 +8513,114 @@ node Document {
     );
 }
 
+async fn collect_unretained_versions(db: &Session) {
+    let rows = db.cleanup_as(keep_one_at_any_age(), None).await.unwrap();
+    assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+}
+
+/// An overwrite removes the captured rows' last live references. An append
+/// would leave their data files reachable and could hide a missing read pin.
+async fn overwrite_during_read(db: &Session, park: &helpers::failpoint::Rendezvous) {
+    park.wait_until_reached().await;
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"title":"replacement"}}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    collect_unretained_versions(db).await;
+    park.release();
+    assert!(!park.timed_out());
+}
+
+// contract: E1, read+reclaim, branch:2
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_keeps_an_expired_proposal_through_the_last_blob_range_issue_958() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+    let documents = table_uri(&db, "Document").await;
+    let proposal = db
+        .mutate_with_receipt(
+            "main",
+            r#"query propose($c: Blob) as commit { insert Document { title: "draft", content: $c } }"#,
+            "propose",
+            &params(&[("$c", "base64:T2xk")]),
+        )
+        .await
+        .unwrap()
+        .commit
+        .unwrap();
+    let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
+    let pin = db
+        .snapshot_of(target.clone())
+        .await
+        .unwrap()
+        .open_dataset("node:Document")
+        .await
+        .unwrap()
+        .published_dataset_version();
+    let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
+    let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
+    let captured = target.clone();
+    let read = tokio::spawn(async move {
+        reader
+            .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+            .await
+    });
+    overwrite_during_read(&db, &park).await;
+
+    // Drop the resolved snapshot and the graph handle. The managed reader
+    // alone must keep the proposal's files until its caller is done.
+    let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
+        panic!("expected managed Blob content");
+    };
+    let expired = db.snapshot_of(target).await.unwrap_err();
+    assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
+    collect_unretained_versions(&db).await;
+    assert_eq!(
+        reader.read_range(0..reader.len()).await.unwrap().as_ref(),
+        b"Old"
+    );
+    assert!(detached_versions(&documents).await.contains(&pin));
+    drop(reader);
+    collect_unretained_versions(&db).await;
+    assert!(!detached_versions(&documents).await.contains(&pin));
+}
+
+// contract: E1, read+reclaim
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn cleanup_keeps_the_snapshot_of_a_query_across_overwrite_issue_958() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+    let documents = table_uri(&db, "Document").await;
+    let pin = pinned_version(&db, "main", "node:Document").await;
+    let reader = helpers::session(Omnigraph::open_read_only(db.uri()).await.unwrap());
+    let park = helpers::failpoint::Rendezvous::park_first(&catalog::QUERY_INDEX_FACTS_PRE_LOAD);
+    let read = tokio::spawn(async move {
+        reader
+            .query(
+                ReadTarget::branch("main"),
+                "query titles() { match { $d: Document } return { $d.title } }",
+                "titles",
+                &params(&[]),
+            )
+            .await
+    });
+    overwrite_during_read(&db, &park).await;
+
+    let result = read.await.unwrap().unwrap();
+    assert_eq!(
+        collect_column_strings(result.batches(), "d.title"),
+        ["readme"]
+    );
+    collect_unretained_versions(&db).await;
+    assert!(!detached_versions(&documents).await.contains(&pin));
+}
+
 /// A change-feed poll captures its cut, then reopens each commit's per-branch
 /// manifest snapshot lock-free. Deleting and recreating the polled branch in
 /// that window reuses the physical path and numeric manifest version, so the
@@ -9467,7 +9734,7 @@ async fn inline_delete_overtaken_reruns_without_publishing_its_first_staging_iss
     );
 }
 
-/// Issue #554 under RFC 0067: a write that dies after its detached effect
+/// Issue #554 under ADR 0067: a write that dies after its detached effect
 /// and before publication leaves no sidecar and no drift; the next writes
 /// proceed, the failed row never appears, and every pin stays detached.
 #[tokio::test]
@@ -10069,7 +10336,7 @@ async fn person_versions(db: &Omnigraph, branch: &str) -> (u64, u64) {
     person_head_and_published(db, branch).await
 }
 
-/// RFC 0067: a merge failure anywhere between its first detached chunk and
+/// ADR 0067: a merge failure anywhere between its first detached chunk and
 /// its publication leaves the target exactly as it was: no sidecar, no
 /// linear movement, no pin; the chain is reclaimable garbage and the retry
 /// publishes the complete delta. `scenario` selects the fast-forward adopt
@@ -10733,9 +11000,9 @@ async fn branch_merge_pointer_adoption_carries_the_source_pin() {
     );
 }
 
-// Review-only repros for the RFC 0067 stack. Reuse the failure-window fixtures.
+// Review-only repros for the ADR 0067 stack. Reuse the failure-window fixtures.
 
-/// RFC 0067: a handle whose snapshot predates another handle's write holds
+/// ADR 0067: a handle whose snapshot predates another handle's write holds
 /// a stale read set: its write reprepares from the current manifest instead
 /// of being refused as a conflict.
 #[tokio::test]
@@ -11101,7 +11368,7 @@ async fn rfc_0067_cleanup_keeps_a_live_aged_detached_write() {
     );
 }
 
-/// RFC 0067 ambiguity read-back: when the `__manifest` merge-insert commits
+/// ADR 0067 ambiguity read-back: when the `__manifest` merge-insert commits
 /// durably but its acknowledgement is lost, the write is already graph-visible,
 /// so the publisher must recognize it as success rather than returning an
 /// opaque failure (which a non-idempotent retry would double-apply). The
@@ -11410,7 +11677,6 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
         ("load.post_branch_create_pre_stage", Driver::LoadFork),
         ("load.between_table_stages", Driver::LoadTwoTables),
         ("fork.before_classify", Driver::BranchMutate),
-        ("classify.fresh_read", Driver::BranchMutate),
         (
             "mutation.delete_node_pre_primary_delete",
             Driver::DeletePerson,
@@ -11426,8 +11692,6 @@ async fn live_handle_writes_after_every_write_family_seam_failure() {
             Driver::Optimize,
         ),
         ("cleanup.pre_gates", Driver::Cleanup),
-        ("cleanup.resolve_branch_snapshot", Driver::Cleanup),
-        ("cleanup.reconcile_fork", Driver::Cleanup),
         ("cleanup.table_gc", Driver::Cleanup),
         (
             catalog::BRANCH_MERGE_POST_AUTHORITY_CAPTURE.name(),
@@ -12319,69 +12583,33 @@ async fn table_path_exists(db: &Omnigraph, table_uri: &str, path: &str) -> bool 
         .unwrap()
 }
 
-/// A pass stopped before the files of its sweep deletes nothing, and the next
-/// pass plans the same sweep. One stopped after its file deletions and before
-/// the manifest that names them leaves that manifest with an index directory
-/// already gone. The next pass plans the same manifest again; deleting a
-/// directory an earlier pass removed is already done, so it removes the
-/// manifest and converges.
-async fn assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-    uri: &str,
-) {
-    let db = helpers::init_and_load_at(uri, helpers::TEST_SCHEMA).await;
+/// A historical read succeeds until its manifest is removed, then returns
+/// a typed reclamation. GQT cannot interrupt a table sweep.
+async fn assert_collector_hides_manifests_before_files(uri: &str) {
+    let db = graph_with_unbuilt_indexes(uri).await;
     let person_uri = node_table_uri(&db, "Person").await;
-    let before = detached_versions(&person_uri).await;
-    insert_person(&db, "main", "swept-first").await;
-    let first = staged_since(&person_uri, &before).await;
-    insert_person(&db, "main", "swept-second").await;
+    let loaded = version_main(&db).await.unwrap();
+    let first = pinned_version(&db, "main", "node:Person").await;
+    db.ensure_indices_as(None).await.unwrap();
+    db.load_jsonl(
+        &format!("{}\n{}", helpers::TEST_DATA, person_row("Zoe")),
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
     let rows = count_rows(&db, "node:Person").await;
-
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     let plan = main_plan(&report, "node:Person");
     assert!(plan.sweep.contains(&first), "{:?}", plan.sweep);
-    let swept_indices: Vec<_> = plan
-        .sweep_paths
-        .iter()
-        .filter(|path| path.starts_with("_indices/"))
-        .cloned()
-        .collect();
     assert!(
-        !swept_indices.is_empty(),
-        "the fixture must sweep an index directory only the pruned pin names: {:?}",
         plan.sweep_paths
+            .iter()
+            .any(|path| path.starts_with("data/"))
     );
-
-    let stats = {
-        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
-        db.cleanup_as(keep_one(), None).await.unwrap()
-    };
-    let row = stats
-        .iter()
-        .find(|row| row.type_key == "node:Person")
-        .unwrap();
     assert!(
-        row.error
-            .as_deref()
-            .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete")),
-        "the interrupted pass reports the window: {row:?}"
-    );
-    assert_eq!(
-        (row.manifests_removed, row.bytes_removed),
-        (0, 0),
-        "{row:?}"
-    );
-    for path in &swept_indices {
-        assert!(
-            table_path_exists(&db, &person_uri, path).await,
-            "the pass stopped before deleting {path}"
-        );
-    }
-    let replanned = db.cleanup_plan(keep_one()).await.unwrap();
-    let replanned = main_plan(&replanned, "node:Person");
-    assert_eq!(
-        (replanned.would_remove(), &replanned.sweep_paths),
-        (plan.would_remove(), &plan.sweep_paths),
-        "a pass stopped before its files leaves the next pass the same sweep"
+        plan.sweep_paths
+            .iter()
+            .any(|path| path.starts_with("_indices/"))
     );
 
     let stats = {
@@ -12396,61 +12624,137 @@ async fn assert_collector_retry_treats_an_index_directory_an_interrupted_pass_re
         row.error
             .as_deref()
             .is_some_and(|error| error.contains("cleanup.sweep_pre_manifest_delete")),
-        "the interrupted pass reports the window: {row:?}"
+        "{row:?}"
     );
-    assert_eq!(row.manifests_removed, 0, "{row:?}");
     assert!(detached_versions(&person_uri).await.contains(&first));
-    for path in &swept_indices {
-        assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
-        );
-    }
+    let reader = Omnigraph::open(uri).await.unwrap();
+    assert!(
+        reader
+            .entity_at("node:Person", "Alice", loaded)
+            .await
+            .unwrap()
+            .is_some(),
+        "a visible version must still have its rows"
+    );
+    drop(reader);
+    assert_eq!(
+        (row.manifests_removed, row.bytes_removed),
+        (0, 0),
+        "{row:?}"
+    );
+    let replanned = db.cleanup_plan(keep_one()).await.unwrap();
+    let replanned = main_plan(&replanned, "node:Person");
+    assert_eq!(
+        (replanned.would_remove(), &replanned.sweep_paths),
+        (plan.would_remove(), &plan.sweep_paths)
+    );
 
-    let stats = db.cleanup_as(keep_one(), None).await.unwrap();
-    assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+    let stats = {
+        let _fp = catalog::CLEANUP_SWEEP_PRE_FILE_DELETE.fire_always();
+        db.cleanup_as(keep_one(), None).await.unwrap()
+    };
     let row = stats
         .iter()
         .find(|row| row.type_key == "node:Person")
         .unwrap();
-    assert!(row.manifests_removed >= 1, "{row:?}");
     assert!(
-        !detached_versions(&person_uri).await.contains(&first),
-        "the retry removes the half-swept manifest"
+        row.error
+            .as_deref()
+            .is_some_and(|error| error.contains("cleanup.sweep_pre_file_delete")),
+        "{row:?}"
     );
-    let report = db.cleanup_plan(keep_one()).await.unwrap();
-    for plan in &report.tables {
-        assert!(plan.errors.is_empty(), "{:?}", plan.errors);
+    assert_eq!(row.manifests_removed as usize, plan.would_remove().len());
+    let remaining = detached_versions(&person_uri).await;
+    assert!(plan.sweep.iter().all(|pin| !remaining.contains(pin)));
+    let reader = Omnigraph::open(uri).await.unwrap();
+    let error = reader
+        .entity_at("node:Person", "Alice", loaded)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OmniError::HistoricalVersionReclaimed { published_dataset_version } if published_dataset_version == first),
+        "{error:?}"
+    );
+    assert_eq!(count_rows(&reader, "node:Person").await, rows);
+    drop(reader);
+
+    let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(
+        stats
+            .iter()
+            .all(|row| row.error.is_none() && row.manifests_removed == 0),
+        "{stats:?}"
+    );
+    for path in &plan.sweep_paths {
         assert!(
-            plan.would_remove().is_empty(),
-            "{}: {:?}",
-            plan.location,
-            plan.would_remove()
+            table_path_exists(&db, &person_uri, path).await,
+            "young orphan missing: {path}"
         );
     }
-    assert_eq!(
-        db.cleanup_plan_missing_paths(&report).await.unwrap(),
-        Vec::<(String, String)>::new(),
-        "every retained root's paths still exist"
+    let retry = db.cleanup_plan(keep_one()).await.unwrap();
+    for table in &retry.tables {
+        assert!(
+            table.errors.is_empty() && table.would_remove().is_empty(),
+            "{table:?}"
+        );
+    }
+    assert!(
+        db.cleanup_plan_missing_paths(&report)
+            .await
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(count_rows(&db, "node:Person").await, rows);
+
+    // Local storage lets us age the actual interrupted data, index and
+    // transaction files beyond the store's orphan threshold.
+    let base = std::path::Path::new(&person_uri);
+    if base.is_absolute() {
+        fn age(path: &std::path::Path) {
+            if path.is_dir() {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    age(&entry.unwrap().path());
+                }
+            } else {
+                std::fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+        }
+        for path in &plan.sweep_paths {
+            age(&base.join(path));
+        }
+        let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+        for path in &plan.sweep_paths {
+            assert!(
+                !table_path_exists(&db, &person_uri, path).await,
+                "aged orphan remains: {path}"
+            );
+        }
+        assert!(
+            db.cleanup_plan_missing_paths(&report)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(count_rows(&db, "node:Person").await, rows);
+    }
 }
 
 #[tokio::test]
 #[serial]
-async fn collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept() {
+async fn collector_retry_hides_manifests_before_files_issue_1094() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        dir.path().to_str().unwrap(),
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(dir.path().to_str().unwrap()).await;
 }
 
-/// A pass stopped between two manifests of its sweep has deleted every file
-/// the sweep frees, index directories included, and its first manifest only.
-/// The manifests it left still name those directories, so the next pass plans
-/// them again; it finds them gone, removes the rest and converges.
+/// A pass stopped between two manifests has deleted just the first
+/// manifest. Even files shared by several swept versions must still exist.
 async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
     uri: &str,
     scoped: bool,
@@ -12517,10 +12821,10 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
             "{version} outlives the interrupted pass: {remaining:?}"
         );
     }
-    for path in &swept_indices {
+    for path in &plan.sweep_paths {
         assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
+            table_path_exists(&db, &person_uri, path).await,
+            "a visible manifest can still name {path}"
         );
     }
 
@@ -12537,7 +12841,7 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
         swept_indices
             .iter()
             .any(|path| plan.sweep_paths.contains(path)),
-        "the next pass deletes again an index directory the interrupted one removed: {:?}",
+        "the next pass must still reclaim an index directory: {:?}",
         plan.sweep_paths
     );
 
@@ -12548,6 +12852,12 @@ async fn assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_
         .find(|row| row.type_key == "node:Person")
         .unwrap();
     assert_eq!(row.manifests_removed as usize, swept.len() - 1, "{row:?}");
+    for path in &plan.sweep_paths {
+        assert!(
+            !table_path_exists(&db, &person_uri, path).await,
+            "retry left {path}"
+        );
+    }
     let remaining = detached_versions(&person_uri).await;
     for version in &swept {
         assert!(!remaining.contains(version), "{version} is gone");
@@ -12584,10 +12894,8 @@ async fn collector_retry_after_a_pass_stopped_between_manifests_finishes_the_swe
     }
 }
 
-/// A dead staging's files are deleted before its manifest as well. A pass
-/// stopped in between leaves the dead manifest with its index directory gone;
-/// the next pass judges the staging dead again, finds the directory gone,
-/// removes the manifest and converges.
+/// A dead staging must keep its files while its manifest is still visible.
+/// A retry can still trace it and remove its private index directories.
 async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_them(
     uri: &str,
 ) {
@@ -12650,10 +12958,10 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
         stranded.is_subset(&detached_versions(&person_uri).await),
         "the dead manifests outlive the interrupted pass"
     );
-    for path in &dead_indices {
+    for path in &plan.dead_paths {
         assert!(
-            !table_path_exists(&db, &person_uri, path).await,
-            "the interrupted pass deleted the files before stopping: {path}"
+            table_path_exists(&db, &person_uri, path).await,
+            "a visible manifest can still name {path}"
         );
     }
 
@@ -12671,7 +12979,7 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
         dead_indices
             .iter()
             .any(|path| plan.dead_paths.contains(path)),
-        "the next pass deletes again an index directory the interrupted one removed: {:?}",
+        "the next pass must still reclaim an index directory: {:?}",
         plan.dead_paths
     );
 
@@ -12689,6 +12997,12 @@ async fn assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_r
     let remaining = detached_versions(&person_uri).await;
     for version in &stranded {
         assert!(!remaining.contains(version), "{version} is gone");
+    }
+    for path in &plan.dead_paths {
+        assert!(
+            !table_path_exists(&db, &person_uri, path).await,
+            "retry left {path}"
+        );
     }
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     for plan in &report.tables {
@@ -12721,9 +13035,7 @@ async fn collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_
 }
 
 /// The sweep's crash windows on RustFS/S3, when its test bucket is
-/// configured: each file fixture above on a fresh graph root. An absent
-/// `_indices/` prefix lists empty there, so a retry's directory delete
-/// removes nothing and succeeds.
+/// configured. Each file fixture above runs on a fresh graph root.
 #[tokio::test]
 #[serial]
 async fn s3_collector_retry_converges_after_every_sweep_window() {
@@ -12740,10 +13052,7 @@ async fn s3_collector_retry_converges_after_every_sweep_window() {
         return;
     };
     let _scenario = FailScenario::setup();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        &before_manifests,
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(&before_manifests).await;
     assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
         &between, false,
     )
@@ -12751,9 +13060,8 @@ async fn s3_collector_retry_converges_after_every_sweep_window() {
     assert_collector_retry_after_a_pass_stopped_before_the_dead_manifests_removes_them(&dead).await;
 }
 
-/// The sweep's crash windows on configured Azure/Azurite, where an absent
-/// `_indices/` prefix lists empty as on S3: each file fixture above on a
-/// fresh graph root, followed by fixture cleanup.
+/// The sweep's crash windows on configured Azure/Azurite. Each file
+/// fixture above runs on a fresh graph root, followed by fixture cleanup.
 #[tokio::test]
 #[serial]
 async fn azure_collector_retry_converges_after_every_sweep_window() {
@@ -12763,10 +13071,7 @@ async fn azure_collector_retry_converges_after_every_sweep_window() {
         return;
     };
     let _scenario = FailScenario::setup();
-    assert_collector_retry_treats_an_index_directory_an_interrupted_pass_removed_as_swept(
-        &before_manifests,
-    )
-    .await;
+    assert_collector_hides_manifests_before_files(&before_manifests).await;
     assert_collector_retry_after_a_pass_stopped_between_manifests_finishes_the_sweep(
         &between, false,
     )
@@ -15342,4 +15647,77 @@ async fn branch_row_cleanup_keeps_a_live_grandchilds_deleted_ancestors() {
     db.branch_delete("c").await.unwrap();
     assert_eq!(manifest_cleanup(&db).await, (3, 3));
     assert!(natives.iter().all(|native| !tree_exists(&dir, native)));
+}
+
+/// A branch whose create or delete was interrupted moves with its graph in the state it
+/// was in. At the new root a delete settles it.
+async fn interrupted_branches_move_with_their_graph(source: &str, copy: &str) {
+    let db = helpers::init_and_load_at(source, helpers::TEST_SCHEMA).await;
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("no-ref").await.unwrap_err();
+    }
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_REF.fire_always();
+        db.branch_create("no-tree").await.unwrap_err();
+    }
+    db.branch_create("retiring").await.unwrap();
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
+        db.branch_delete("retiring").await.unwrap_err();
+    }
+    db.branch_create("ready").await.unwrap();
+    drop(db);
+    let states = async |uri: &str| {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let listing = db.branch_list_detailed(&mut |_| true).await.unwrap();
+        let state = |detail: &omnigraph::db::BranchDetail| {
+            let head = detail
+                .head
+                .as_ref()
+                .map(|head| head.graph_commit_id.clone());
+            (detail.name.clone(), head, detail.retirement_pending)
+        };
+        listing.details.iter().map(state).collect::<Vec<_>>()
+    };
+    let before = states(source).await;
+    let unfinished: Vec<_> = before
+        .iter()
+        .filter(|(_, head, _)| head.is_none())
+        .map(|(name, _, pending)| (name.as_str(), *pending))
+        .collect();
+    assert_eq!(
+        unfinished,
+        [("no-ref", false), ("no-tree", false), ("retiring", true)]
+    );
+
+    helpers::moved_root::copy_root(source, copy).await;
+    helpers::moved_root::empty_root(source).await;
+    assert_eq!(states(copy).await, before);
+    let db = Omnigraph::open(copy).await.unwrap();
+    for name in ["no-ref", "no-tree", "retiring"] {
+        db.branch_delete(name).await.unwrap();
+    }
+    assert_eq!(db.branch_list().await.unwrap(), ["main", "ready"]);
+    assert_eq!(count_rows_branch(&db, "ready", "node:Person").await, 4);
+}
+
+#[tokio::test]
+#[serial]
+async fn interrupted_branches_move_with_their_graph_issue_1233() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    interrupted_branches_move_with_their_graph(&at("a.omni"), &at("b.omni")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn s3_interrupted_branches_move_with_their_graph_issue_1233() {
+    let _scenario = FailScenario::setup();
+    let Some(source) = helpers::s3_test_graph_uri("interrupted-move") else {
+        eprintln!("skipping s3 move of interrupted branches: OMNIGRAPH_S3_TEST_BUCKET is not set");
+        return;
+    };
+    interrupted_branches_move_with_their_graph(&source, &format!("{source}-moved")).await;
 }

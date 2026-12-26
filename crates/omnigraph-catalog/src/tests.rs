@@ -580,7 +580,14 @@ async fn test_init_creates_manifest_and_sub_tables() {
 
 #[tokio::test]
 async fn exact_genesis_probe_rejects_another_initialization_attempt() {
-    assert!(GenesisManifestAttempt::mint(omnigraph_compiler::SYSTEM_COLUMNS_LEGACY).is_err());
+    assert!(
+        GenesisManifestAttempt::mint(omnigraph_compiler::SystemColumns {
+            id: "id",
+            src: "src",
+            dst: "dst",
+        })
+        .is_err()
+    );
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();
     let catalog = build_test_catalog();
@@ -732,7 +739,7 @@ async fn test_commit_advances_version() {
     assert_eq!(company.entity_count, 0);
 }
 
-/// RFC 0062: a dropped identity is never re-registered. A later registration
+/// ADR 0062: a dropped identity is never re-registered. A later registration
 /// would win the clock-ordered fold and resurrect the table, so the publisher
 /// refuses it before the merge-insert.
 #[tokio::test]
@@ -875,6 +882,11 @@ async fn metadata_only_rename_preserves_identity_path_and_table_version() {
         before.published_dataset_version
     );
     assert_eq!(renamed.entity_count, before.entity_count);
+
+    assert!(renamed.same_physical_version(&before));
+    let mut incomplete = before.clone();
+    incomplete.version_metadata = incomplete.version_metadata.with_last_linear_version(None);
+    assert!(!renamed.same_physical_version(&incomplete));
 
     let stale_binding = HashMap::from([(
         before.identity,
@@ -1219,6 +1231,16 @@ async fn test_directory_namespace_direct_publish_cannot_replace_native_omnigraph
     );
 }
 
+/// A table with a base is another tool's work: the graph reads no file through it.
+fn assert_refuses_table_base(error: &OmniError) {
+    let failure = error.storage_failure().unwrap();
+    assert_eq!(failure.kind, StorageFailureKind::Permanent, "{error}");
+    assert!(
+        failure.message.contains("Omnigraph refused dataset"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn test_snapshot_at_reads_branch_pinned_historical_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -1275,16 +1297,9 @@ async fn test_snapshot_at_reads_branch_pinned_historical_state() {
         feature_entry.native_dataset_branch.as_deref(),
         Some("feature")
     );
-    assert_eq!(
-        feature_snapshot
-            .open_dataset("node:Person")
-            .await
-            .unwrap()
-            .count_rows(None)
-            .await
-            .unwrap(),
-        1
-    );
+    // The graph never makes a branch of a table, and it reads none.
+    let refused = feature_snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
 
     let main_snapshot = ManifestCoordinator::snapshot_at(uri, None, main_manifest_version)
         .await
@@ -1429,10 +1444,10 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
         .await
         .unwrap()
         .snapshot();
-    for (key, rows) in [("node:Company", 0), ("node:Person", 1)] {
-        let table = snapshot.open_dataset(key).await.unwrap();
-        assert_eq!(table.count_rows(None).await.unwrap(), rows, "{key}");
-    }
+    let table = snapshot.open_dataset("node:Company").await.unwrap();
+    assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    let refused = snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
     assert_eq!(
         company_entry.native_dataset_branch, None,
         "sanity check: company table stays inherited on feature"
@@ -1705,7 +1720,7 @@ async fn test_batch_create_table_versions_allows_identical_reregistration() {
     assert_eq!(entry.entity_count, person_entry.entity_count);
 }
 
-/// RFC 0062: a row that differs at an occupied Lance version is an ordinary
+/// ADR 0062: a row that differs at an occupied Lance version is an ordinary
 /// later registration. It replaces the table's pin under its own manifest
 /// version.
 #[tokio::test]
@@ -1777,7 +1792,7 @@ async fn test_batch_create_table_versions_later_clock_wins_at_same_lance_version
     );
 }
 
-/// RFC 0062: a registration with a LOWER Lance version number on another
+/// ADR 0062: a registration with a LOWER Lance version number on another
 /// native ref wins the fold when it was published later; the pre-v7 fold
 /// picked the greater number and never showed it.
 #[tokio::test]
@@ -1868,7 +1883,7 @@ async fn test_later_registration_with_lower_lance_version_wins_the_fold() {
     assert_eq!(folded.manifest_version, entry.manifest_version);
 }
 
-/// RFC 0062: one publish lands at one manifest version, which is the row
+/// ADR 0062: one publish lands at one manifest version, which is the row
 /// key, so a second registration of one identity in the same batch is refused
 /// before the merge-insert, whatever its Lance version number.
 #[tokio::test]
@@ -2385,7 +2400,7 @@ async fn test_commit_with_expected_rejects_stale_with_typed_details() {
     }
 }
 
-/// RFC 0062: two registrations of one identity can carry equal Lance version
+/// ADR 0062: two registrations of one identity can carry equal Lance version
 /// numbers on different native refs, so a pin naming one ref must be refused
 /// when the winner at that number sits on another.
 #[tokio::test]
@@ -4065,10 +4080,14 @@ async fn obsolete_stamps_and_upgrade_metadata_are_refused_by_open_read_and_publi
         );
         refused(
             "retained tag",
-            crate::retention::PinnedGraphManifest::from_dataset(uri, dataset.clone())
-                .await
-                .err()
-                .expect("pin must refuse"),
+            crate::retention::PinnedGraphManifest::from_dataset(
+                uri,
+                dataset.clone(),
+                &crate::reader_seam::reader(uri, &dataset.session()),
+            )
+            .await
+            .err()
+            .expect("pin must refuse"),
         );
         refused(
             "publish",
@@ -14397,7 +14416,7 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     let main = open_manifest_dataset(uri, None).await.unwrap();
     let publisher = publisher_in(uri, None, &Arc::default());
     let initial = CleanupRelease::read(&main).await.unwrap();
-    let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
+    let head = ReleaseSnapshot::from_dataset(uri, &main).await.unwrap();
     let roots = ReleaseRoots {
         floors: [head.clone().into_floor()].into(),
         ..Default::default()
@@ -14485,7 +14504,10 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         completed.encode().unwrap()
     );
     assert_ne!(reloaded.config()[RELEASE_KEY], latest.config()[RELEASE_KEY]);
-    assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
+    assert_eq!(
+        ReleaseSnapshot::from_dataset(uri, &latest).await.unwrap(),
+        head
+    );
     assert_eq!(data_files(&latest), data_files(&main));
     assert_eq!(
         crate::BranchRows::decode(latest.manifest())
@@ -14502,7 +14524,9 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     );
     let next = publish_a_commit(&publisher, None).await.unwrap();
     assert_ne!(
-        ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
+        ReleaseSnapshot::from_dataset(uri, &next.dataset)
+            .await
+            .unwrap(),
         head
     );
     assert_eq!(

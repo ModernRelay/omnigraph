@@ -9,7 +9,7 @@ version axes. Never derive one axis from another.
 | Axis | Policy | Guard |
 |---|---|---|
 | Release | Published workspace artifacts move in lockstep. | Workspace manifests, lockfile, generated metadata, release automation. |
-| CLI ↔ server wire | One v0.15 contract; coordinated client/server upgrades. Exact request admission and CLI discovery/response validation. | Shared contract header, DTOs, HTTP refusal tests and OpenAPI drift tests. |
+| CLI ↔ server wire | Contract `1` with coordinated client and server upgrades. Exact request admission and CLI discovery/response validation. | Shared contract header, DTOs, HTTP refusal tests and OpenAPI drift tests. |
 | Graph storage | Only the current stamp and schema IR. No conversion or automatic migration. | [Admission and rebuild](#storage-upgrade-support-matrix) on all branches and retained commits. |
 | Lance dependency and file format | One deliberately pinned Lance family and explicit stable file version. | Lockfile, write parameters, and Lance surface guards. |
 
@@ -73,7 +73,7 @@ root and use its writer to resolve unfinished work.
 ## Recovery sidecars
 
 There is no recovery sidecar protocol to version. Builds up to the 0.11 line
-wrote recovery sidecar schema v9 under `__recovery/`; since RFC 0067 no writer
+wrote recovery sidecar schema v9 under `__recovery/`; since ADR 0067 no writer
 arms one and no build interprets one. A read-write open refuses a graph that
 still carries a sidecar until the build that wrote it has resolved it. See
 [recovery.md](recovery.md).
@@ -118,7 +118,12 @@ so a current file can be read regardless of the package version that wrote it.
 
 ## Wire compatibility
 
-The HTTP boundary requires `Omnigraph-Http-Api: 0.15` exactly once on
+The HTTP contract uses a positive integer written as a decimal string.
+Compare it exactly. The next incompatible request, response or behavior
+change advances `1` to `2`. Compatible additions and routine releases keep
+the current number.
+
+The HTTP boundary requires `Omnigraph-Http-Api: 1` exactly once on
 protected graph and registry requests. Authentication precedes contract admission;
 missing, duplicate or unsupported values return typed 400 `api_contract_mismatch`
 before graph resolution or body execution. Ordinary responses carry the same
@@ -130,19 +135,19 @@ without credentials and with a five-second discovery bound, then validates the
 actual response header before consuming its body. Discovery failure means that
 request was not sent; a response mismatch after dispatch leaves effects unknown.
 Graph HTTP requests follow no redirects and retry nothing automatically. See the
-[HTTP admission decision](../rfcs/2026-09-30-v012-http-admission.md) and
+[HTTP admission decision](../adr/2026-09-30-v012-http-admission.md) and
 [operator guidance](../user/operations/server.md).
 
-Upgrade CLI, server and integrations together. The shared contract identifier is
-independent of package and graph-storage versions; it establishes neither support
-for another server increment nor permission to replay a write. No old-client
-fallback or negotiation framework is supported. New wire changes update shared
+Upgrade CLI, server and integrations together. The contract is independent of
+package and graph-storage versions. A match does not guarantee support for
+every feature or authorize replaying a write. Clients and servers accept a
+single value without negotiation or fallback. New wire changes update shared
 DTOs, the contract decision, OpenAPI and transport qualification together.
 
 The [HTTP API guide](http-api.md#compatibility-and-coverage) owns the field and
 SDK-name changes. The CLI access-report protocol is 2. MCP keeps its own
 protocol negotiation and tool schemas; its endpoint does not use the HTTP header.
-The [migration note](../../changelog.d/http-contract-014.breaking.md) owns the steps.
+See the [contract 1 migration note](../../changelog.d/http-contract-1.breaking.md).
 
 Server URLs identify the service root, preserving any proxy prefix. Migrate
 graph-qualified URLs to that root plus `--graph`, `default_graph` or alias `graph`;
@@ -233,7 +238,9 @@ definition.
 1. A change to what a pin or a schema-contract row records is a manifest
    format change: it takes a stamp or contract version and the
    graph-storage checklist above.
-2. A new detached transaction kind needs its twin-replay surface guard first.
+2. Guard each new detached transaction kind with a test that reopens its
+   exact detached version and verifies the transaction UUID. A logical
+   version number cannot identify an alternative linear copy.
 3. Never infer missing lifetime identity from aliases.
 
 ### Lance

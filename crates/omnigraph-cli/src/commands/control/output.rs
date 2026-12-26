@@ -35,6 +35,7 @@ pub(crate) struct QueriesParam {
 
 #[derive(serde::Serialize)]
 pub(crate) struct QueriesListItem {
+    pub(crate) graph_id: String,
     pub(crate) name: String,
     pub(crate) mcp_expose: bool,
     pub(crate) tool_name: Option<String>,
@@ -139,6 +140,7 @@ pub(super) fn write_queries_list(
             let mcp = q
                 .mcp_expose
                 .then(|| q.tool_name.as_deref().unwrap_or(&q.name));
+            write!(stdout, "[{}] ", q.graph_id)?;
             write_query_entry(
                 QueryEntry {
                     mutation: q.mutation,
@@ -303,6 +305,7 @@ mod tests {
     fn stored_query_list_preserves_annotations_and_json_fields() {
         let output = QueriesListOutput {
             queries: vec![QueriesListItem {
+                graph_id: "knowledge".into(),
                 name: "people".into(),
                 mcp_expose: true,
                 tool_name: None,
@@ -321,7 +324,7 @@ mod tests {
         assert_eq!(
             String::from_utf8(human).unwrap(),
             concat!(
-                "read  people($name: String?) [mcp: people]\n",
+                "[knowledge] read  people($name: String?) [mcp: people]\n",
                 "    description: Find people\n",
                 "                 by name\n",
                 "    instruction: \n",
@@ -332,7 +335,7 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&encoded).unwrap(),
             json!({
-                "queries": [{"name":"people", "mcp_expose":true, "tool_name":null,
+                "queries": [{"graph_id":"knowledge", "name":"people", "mcp_expose":true, "tool_name":null,
                     "mutation":false, "description":"Find people\nby name", "instruction":"",
                     "params":[{"name":"name", "type":"String", "nullable":true}]}]
             })

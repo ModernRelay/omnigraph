@@ -1,0 +1,29 @@
+# issue: none
+# notes: Colliding keyed upserts in a free-running block replay under DST: four writers, two to a key, race for two keys on main, so the overtaken writer prepares again and the host retries it. Under `--measure` the two executions of a seed agree on every session's request counts, repeat reads and waits. Which writer's level survives is the seed's schedule, the same in both executions, so the read after the block pins the count, one row per key, not the levels.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 1, 2, 3]
+
+--- schema
+node Reading { sensor: String @key level: I64 }
+
+--- seed
+{"type":"Reading","data":{"sensor":"base","level":0}}
+
+--- concurrent
+north x2: query north_put() { upsert Reading { sensor: "north", level: ${worker} } }
+south x2: query south_put() { upsert Reading { sensor: "south", level: ${worker} } }
+--- expect
+north: ok
+south: ok
+
+--- query
+query on_main() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 3}
+--- expect shape
+readings: I64

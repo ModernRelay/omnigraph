@@ -1311,7 +1311,7 @@ fn dst_unbounded_staleness_probe() {
 /// (the shim's documented "draw order binds" limitation) — so retry
 /// OUTCOMES, not just counters, can flip between same-seed runs. This is
 /// the exact leak the prepared upstream Lance deterministic-mode
-/// contribution closes (RFC 0037, Determinism: what remains, item 1);
+/// contribution closes (ADR 0037, Determinism: what remains, item 1);
 /// once it lands, assert two-run `replay_normalized` equality here.
 #[test]
 #[serial]
@@ -1343,7 +1343,7 @@ fn dst_lance_realm_faults_bite_and_oracles_hold() {
 
 /// Availability panel under a short, harsh fault plan (issue #554's
 /// descendant). The 13 seeds once wedged a live handle on its own failed
-/// attempt's recovery sidecar; since RFC 0067 no writer arms a recovery
+/// attempt's recovery sidecar; since ADR 0067 no writer arms a recovery
 /// operation, so nothing can wedge and every seed must run green under the
 /// same weather — any red here is a genuine availability or oracle
 /// regression. ops is deliberately SHORT and error_pct HIGH so retry
@@ -1376,7 +1376,7 @@ fn dst_availability_panel_survives_harsh_faults_issue_554() {
 
 // The arbitration-widening regression pin
 // (`dst_keep_serving_widened_arbitration_no_false_reds` and its seed
-// search) retired with RFC 0067's last sidecar writer: a keep-serving
+// search) retired with ADR 0067's last sidecar writer: a keep-serving
 // deferral needs a live handle refused on a pending recovery operation,
 // and no writer the workload reaches arms one any more (the 0..60 search
 // found no seed entering the shape). The keep-serving machinery itself
@@ -1423,7 +1423,7 @@ fn dst_ack_loss_bite_and_replay() {
     assert!(
         a.acks_lost > 0,
         "acknowledgements should actually be lost (acks_lost={}); the adapter realm's routine \
-         writes are Optimize's CSR persist since RFC 0067 removed the sidecars and the reaper \
+         writes are Optimize's CSR persist since ADR 0067 removed the sidecars and the reaper \
          moved to the Lance realm, so every one of them loses its ack here",
         a.acks_lost
     );
@@ -1431,7 +1431,7 @@ fn dst_ack_loss_bite_and_replay() {
 }
 
 // The ack-loss client-retry pin (`dst_ack_loss_client_retry` and its seed
-// search) retired with RFC 0067's last sidecar writer: the standard
+// search) retired with ADR 0067's last sidecar writer: the standard
 // workload's only adapter-realm write whose lost acknowledgement failed an
 // op was the recovery sidecar, so no fault seed can exercise a client
 // retry any more (the search enumerated 80 schedules with zero retries).
@@ -1444,7 +1444,7 @@ fn dst_ack_loss_bite_and_replay() {
 /// Write-class calls of Lance's own table IO — data files, txn files, and
 /// the `__manifest` dataset's commit puts, the graph-publication door
 /// itself — have their acknowledgement lost AFTER the store applied them.
-/// Under RFC 0067 nothing becomes graph-visible before the manifest
+/// Under ADR 0067 nothing becomes graph-visible before the manifest
 /// commit, a failed attempt is presumed aborted, and a promotion replay is
 /// refused over its own twin, so every schedule must land in a state the
 /// arbitration accepts ("reconcile arbitrates which picture holds"): an
@@ -2214,7 +2214,7 @@ fn dst_sensitivity_maintenance_rerun_failure_is_red() {
 /// engine ACCEPTED. Rerun exactly those census cells with the prediction
 /// reason log on (`DST_PREDICT_LOG`), so every disagreement names its
 /// rejecting rule (both-changed-differently / H-B referential; the H-A
-/// born-on-both rule is retired, RFC 0044) and its evidence — engine bug
+/// born-on-both rule is retired, ADR 0044) and its evidence — engine bug
 /// XOR wrong model belief, and the reason decides which.
 #[test]
 #[serial]
@@ -4697,15 +4697,25 @@ fn writer_claim_cost_rows(replay: &str) -> String {
 }
 
 /// A graph diff's first page and its continuation on a reopened handle, for
-/// the two-point and the branch form, beside one and nine idle branches. A
+/// the two-point form spelled by branch names and by published commit ids,
+/// and for the branch form, beside one and nine idle branches. A
 /// continuation resolves its sides again and opens each token commit through
 /// what reached it, so its rows equal at both sizes and read no more than its
-/// first page.
+/// first page. A side spelled as a commit id walks the lineage of the branch
+/// it was published on; resolving the id on the first page still reads every
+/// live branch, so only that page's rows grow with the idle branches.
 fn diff_cost_rows(replay: &str) -> String {
     use omnigraph::changes::{ChangeFeedScope, GraphDiffRequest, GraphDiffSides};
 
+    #[derive(Clone, Copy)]
+    enum Sides {
+        BranchNames,
+        CommitIds,
+        BranchForm,
+    }
+
     struct DiffCost {
-        branch_form: bool,
+        sides: Sides,
         idle: u64,
         first: &'static str,
         next: &'static str,
@@ -4745,22 +4755,31 @@ fn diff_cost_rows(replay: &str) -> String {
             for i in 0..self.idle {
                 db.branch_create(&format!("idle{i}")).await.unwrap();
             }
+            let head = async |branch: &str| {
+                db.list_commits(Some(branch)).await.unwrap()[0]
+                    .graph_commit_id
+                    .clone()
+            };
+            let (main_head, feature_head) = (head("main").await, head("feature").await);
             let detached = db.detach();
             let db = detached.attach(Arc::new(
                 Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
                     .await
                     .unwrap(),
             ));
-            let sides = if self.branch_form {
-                GraphDiffSides::Branch {
-                    source: "feature".to_string(),
-                    target: "main".to_string(),
-                }
-            } else {
-                GraphDiffSides::Between {
+            let sides = match self.sides {
+                Sides::BranchNames => GraphDiffSides::Between {
                     from: "main".to_string(),
                     to: "feature".to_string(),
-                }
+                },
+                Sides::CommitIds => GraphDiffSides::Between {
+                    from: main_head,
+                    to: feature_head,
+                },
+                Sides::BranchForm => GraphDiffSides::Branch {
+                    source: "feature".to_string(),
+                    target: "main".to_string(),
+                },
             };
             let request = |page_token: Option<String>| GraphDiffRequest {
                 sides: sides.clone(),
@@ -4785,17 +4804,39 @@ fn diff_cost_rows(replay: &str) -> String {
     }
 
     let mut rows = String::new();
-    for (branch_form, idle, first, next) in [
-        (false, 1, "DiffPageIdle1", "DiffContinuationIdle1"),
-        (false, 9, "DiffPageIdle9", "DiffContinuationIdle9"),
+    for (sides, idle, first, next) in [
         (
-            true,
+            Sides::BranchNames,
+            1,
+            "DiffPageIdle1",
+            "DiffContinuationIdle1",
+        ),
+        (
+            Sides::BranchNames,
+            9,
+            "DiffPageIdle9",
+            "DiffContinuationIdle9",
+        ),
+        (
+            Sides::CommitIds,
+            1,
+            "CommitIdDiffPageIdle1",
+            "CommitIdDiffContinuationIdle1",
+        ),
+        (
+            Sides::CommitIds,
+            9,
+            "CommitIdDiffPageIdle9",
+            "CommitIdDiffContinuationIdle9",
+        ),
+        (
+            Sides::BranchForm,
             1,
             "BranchDiffPageIdle1",
             "BranchDiffContinuationIdle1",
         ),
         (
-            true,
+            Sides::BranchForm,
             9,
             "BranchDiffPageIdle9",
             "BranchDiffContinuationIdle9",
@@ -4804,7 +4845,7 @@ fn diff_cost_rows(replay: &str) -> String {
         rows.push_str(&labeled_cost_rows_of(
             format!("shared-memory://dst-diff-cost-{replay}-{first}"),
             &DiffCost {
-                branch_form,
+                sides,
                 idle,
                 first,
                 next,
@@ -5404,6 +5445,105 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+/// Two inserts on the branch `review` of a fresh handle, each run twice. With
+/// a base: refused while the request names none, created and written, then
+/// written. Without one: `branch create`, then the same two writes.
+fn mutation_base_cost_rows(replay: &str) -> String {
+    struct MutationBaseCost {
+        with_base: bool,
+    }
+    const WITH_BASE: [&str; 3] = [
+        "MutateMissingBranch",
+        "MutateCreatesBranch",
+        "MutateWithBaseOnLiveBranch",
+    ];
+    const WITHOUT: [&str; 3] = [
+        "BranchCreateBeforeWrite",
+        "WriteAfterBranchCreate",
+        "SecondWriteAfterBranchCreate",
+    ];
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for MutationBaseCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_mutation_base_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    TEST_SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+            let person = |name: &str| mixed_params(&[("$name", name)], &[("$age", 30)]);
+            let labels = if self.with_base { WITH_BASE } else { WITHOUT };
+
+            omnigraph_dst::cost::set_label(labels[0]);
+            if self.with_base {
+                let refused = db
+                    .mutate("review", MUTATION_QUERIES, "insert_person", &person("Zoe"))
+                    .await;
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(refused.unwrap_err().missing_branch(), Some("review"));
+            } else {
+                db.branch_create_from(omnigraph::db::ReadTarget::branch("main"), "review")
+                    .await
+                    .unwrap();
+            }
+
+            for (label, name, first) in [(labels[1], "Zoe", true), (labels[2], "Yan", false)] {
+                omnigraph_dst::cost::set_label(label);
+                let written = if self.with_base {
+                    db.mutate_as_with_base_receipt(
+                        Some("review"),
+                        "main",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                        None,
+                        None,
+                    )
+                    .await
+                } else {
+                    db.mutate_with_receipt(
+                        "review",
+                        MUTATION_QUERIES,
+                        "insert_person",
+                        &person(name),
+                    )
+                    .await
+                };
+                omnigraph_dst::cost::set_label("_mutation_base_verify");
+                assert_eq!(
+                    written.unwrap().branch_created,
+                    self.with_base && first,
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    let mut rows = labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-base-cost-{replay}"),
+        &MutationBaseCost { with_base: true },
+        &WITH_BASE,
+    );
+    rows.push_str(&labeled_cost_rows_of(
+        format!("shared-memory://dst-mutation-without-base-cost-{replay}"),
+        &MutationBaseCost { with_base: false },
+        &WITHOUT,
+    ));
+    rows
+}
+
 fn direct_graph_admission_cost_rows(replay: &str) -> String {
     use omnigraph_cluster::{
         DeploymentCaller, DeploymentLookup, DirectGraphAdmissions, apply_deployment,
@@ -5590,6 +5730,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&carried_write_cost_rows("a"));
     table.push_str(&writer_claim_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
+    table.push_str(&mutation_base_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -5614,6 +5755,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&carried_write_cost_rows("b"));
     table2.push_str(&writer_claim_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
+    table2.push_str(&mutation_base_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"
@@ -6250,7 +6392,7 @@ fn dst_reborn_branch_cache_poison_minimal_shape_probe() {
 /// (edge duplication) widened to node rows under a declared `@key` —
 /// engine wrong-accept. One row = the engine resolves equal-content
 /// born-on-both exactly as the plain three-way arms predict (the H-A edge
-/// rule, since retired entirely by RFC 0044, never applied to persons).
+/// rule, since retired entirely by ADR 0044, never applied to persons).
 #[test]
 #[serial]
 #[ignore = "instrument: law-8 deciding probe — run explicitly"]
@@ -6884,7 +7026,7 @@ fn dst_v11_conservation_transfers() {
 
 /// DOUBLE-FAULT lever — CRASH-DURING-REOPEN: die in a workload window after a
 /// detached table commit, then die AGAIN inside the reopen, then let a clean
-/// reopen finish. Since RFC 0067 the reopen runs no recovery sweep over table
+/// reopen finish. Since ADR 0067 the reopen runs no recovery sweep over table
 /// effects (the unpublished detached commit is garbage), so the second fault
 /// lands on the open path itself, which every reopen crosses. Must still land
 /// atomically and replay identically.
@@ -7240,7 +7382,7 @@ fn dst_merge_duplicates_born_on_both_edge() {
                     bound_dup, 2,
                     "multiset default: an unkeyed born-on-both edge merges \
                      into two physical rows. If this is 1, unkeyed edges \
-                     started converging — a contract change beyond RFC 0044 \
+                     started converging — a contract change beyond ADR 0044 \
                      (which scopes convergence to @key(@src, @dst) types)."
                 );
                 println!(

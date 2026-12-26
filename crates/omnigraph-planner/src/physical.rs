@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::aggregate::AggregateSpec;
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
+use crate::cost::{
+    AccessPath, AntiJoinStrategy, EstimateRecord, ExpandMode, ExpandPolicy, ValidateRemoval,
+};
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
 use crate::logical::{
     ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, KeyJoinKind, LOGICAL_ID,
@@ -515,7 +517,7 @@ pub enum OrderKey {
 
 impl OrderKey {
     /// A written or score sort key: ascending keys place nulls first,
-    /// descending keys nulls last (RFC 0047, "One total order").
+    /// descending keys nulls last (ADR 0047, "One total order").
     pub fn of(ordering: &IROrdering) -> Self {
         Self::Expr {
             expr: ordering.expr.clone(),
@@ -547,6 +549,10 @@ impl std::fmt::Display for OrderKey {
 /// The properties a physical node declares: derived after selection,
 /// recomputed when a later pass changes the node, never recomputed by an
 /// executor. Each is a bound the executor adapts within, never above.
+/// `estimate` is the planner's row estimate of the logical node this one was
+/// lowered from, with the rule that made it (a hash join's build scan carries
+/// its own table read's, a column hydration its input's kept); `rows` is that number
+/// where the record exists.
 #[derive(Debug, Clone)]
 pub struct Properties {
     pub schema: SchemaRef,
@@ -555,6 +561,7 @@ pub struct Properties {
     pub work_bytes: Estimate,
     pub retained_limit: Option<u64>,
     pub sources: Vec<StatisticSource>,
+    pub estimate: Option<EstimateRecord>,
 }
 
 impl Properties {
@@ -571,6 +578,7 @@ impl Properties {
             "work_bytes": self.work_bytes,
             "retained_limit": self.retained_limit,
             "sources": self.sources,
+            "estimate": self.estimate,
         });
         if !query {
             let fields: Vec<&str> = self

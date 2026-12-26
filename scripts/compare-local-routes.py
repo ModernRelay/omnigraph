@@ -27,7 +27,7 @@ computed over every sample of a route and per pass. "process wall s per repetiti
 the empty clone root (read-through), the workers and the checks after them; on the read-through route it also
 carries one read of every frozen-fixture byte per run.
 
-The threshold of the graph shallow clone RFC reads from this output: with four passes of ten repetitions, the p50
+The graph shallow clone comparison uses four passes of ten repetitions. The p50
 of the measured step over every read-through sample is no higher than 1.05 times the p50 over every object-store
 sample. `summarize` prints that ratio as "x object-store" and a verdict line per scenario, marked as indicative
 below four passes of ten repetitions; a pass that failed or is missing is named and withholds the verdict; the

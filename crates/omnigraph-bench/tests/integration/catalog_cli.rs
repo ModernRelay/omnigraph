@@ -1169,7 +1169,7 @@ fn several_catalogs_resolve_a_name_in_the_first_that_declares_it() {
 /// the list fails naming its path; `--catalog` takes the catalog route past a
 /// local file named like the scenario.
 #[test]
-fn catalog_flags_refuse_the_conflict_a_missing_catalog_and_the_legacy_route() {
+fn catalog_flags_and_discovery_keep_names_independent_of_local_files() {
     let public = root().join("benchmarks");
     let public = public.to_str().unwrap();
     let config = root().join("benchmarks/benchmarks.yaml");
@@ -1231,10 +1231,10 @@ fn catalog_flags_refuse_the_conflict_a_missing_catalog_and_the_legacy_route() {
         "version: 2\nscenarios:\n- id: tiny-read\n  fixture: fixtures/absent.gqt\n  workload: workloads/absent.gqt\n  measured_step:\n    ordinal: 1\n    text: |\n      --- query branch: main\n      query items() { match { $i: Item } return { $i.key as key } }\n",
     )
     .unwrap();
-    let legacy = run(directory.path(), &["run", "tiny-read", "--json"], false);
+    let discovered = run(directory.path(), &["run", "tiny-read", "--json"], false);
     assert_eq!(
-        legacy["diagnostics"][0]["code"], "invalid_case_yaml",
-        "{legacy}"
+        discovered["diagnostics"][0]["code"], "invalid_scenario",
+        "{discovered}"
     );
     let catalog = run(
         directory.path(),

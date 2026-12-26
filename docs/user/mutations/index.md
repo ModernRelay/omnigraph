@@ -126,9 +126,9 @@ Every load and validation request requires a mode, including over HTTP.
 | `replace` | Clears omitted nullable properties | Replay complete records by id, including exports that omit nulls. |
 | `overwrite` | Replaces every node or edge type represented in the batch; types absent from the batch remain unchanged | Rebuild from a complete export or seed. |
 
-For a keyed edge the existing-id column applies to its derived id: `append`
-reports `key_conflict` on an already-committed pair, `upsert` edits it, and
-a supplied top-level `id` must equal the derivation exactly.
+For keyed nodes and edges, omit the top-level `id` or supply the exact string derived from the complete key.
+For example, the numeric key `42` gives `"42"`. An id of `"00042"` fails. Use the exact ids in `from` and `to`.
+All JSON loads reject duplicate members, unknown fields and mistyped values, even for nullable properties.
 
 ```bash
 omnigraph load --data batch.jsonl --mode replace --target ./graph.omni
@@ -224,7 +224,7 @@ omnigraph mutate --target dev -e 'load csv "s3://imports/knows.csv" into edge:Kn
 ```
 
 The CLI uses `--branch`; HTTP uses the request `branch`, with `main` as the
-omitted default. The statement accepts no `name`, `params` or commit
+omitted default. The statement accepts no `name`, `params`, base (`--from` or `from`) or commit
 precondition (`--if-commit` or `Omnigraph-If-Graph-Commit`). It requires
 `change` on the branch. A source that holds no records is refused. The
 response is a mutation's `ChangeOutput`: the
@@ -234,7 +234,7 @@ as it ran ([explaining a load statement](../queries/explain-load.md)).
 
 ```bash
 curl -sS http://localhost:8080/graphs/knowledge/mutate \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H 'authorization: Bearer secret-a' \
   -H 'content-type: application/json' \
   -d '{"query":"load csv \"s3://imports/person.csv\" into node:Person mode append delimiter \"|\" header","branch":"main"}'
@@ -256,9 +256,10 @@ touched types. Blob payloads have a separate allowance of the same size,
 including inline bytes, copied external bytes and carried update values.
 A later write of an entity in one mutation replaces its pending version, so it
 counts once; an update's scan holds both, so rewriting N of them needs 2 × N.
-Keyed loads also bound their parser estimate independently. A strict JSONL
-load retains its projected input check, `strict_input_arrow_bytes`.
-A vector counts its full width (dimension × 4 bytes), present or null: 12 KiB for `Vector(3072)`.
+Keyed loads bound their parser estimate independently. Every NDJSON load and every incremental
+JSON load also bounds projected Arrow bytes per type (`strict_input_arrow_bytes`).
+Every JSON load bounds each vector column by `write_max_bytes`, including streamed overwrites.
+A null vector still uses dimension × 4 bytes (12 KiB for `Vector(3072)`).
 A CSV load has no whole-statement input check; it applies `write_max_bytes` to each staged-write input instead.
 An overwrite stages the reader's 8,192-row batches, and a batch over the
 allowance refuses as `staged_write_input_bytes`.
@@ -346,4 +347,4 @@ loading them, and its [limits](../blobs.md#limits) for the bounds that apply.
 ## Conditional mutations
 
 A mutation can be made to apply only to the graph state the caller read, with
-`--if-commit`; see [conditional mutations](conditional.md).
+`--if-commit`; see [conditional mutations](conditional.md). With `--from <base>` it creates a missing branch before it writes; see [create the branch with the first write](conditional.md#create-the-branch-with-the-first-write).

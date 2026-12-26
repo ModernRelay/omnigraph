@@ -201,22 +201,22 @@ with the build that accepted their exact inputs before upgrading.
 Direct apply requires the serving owner to stop and hand off its lock. Start the
 server after apply settles to activate the applied revision.
 
-The ledger records each graph's root by name. Removing and declaring the same ID again creates a graph
-with its own files and history. Select it by cluster and graph ID. Named branches read inherited data
-at the absolute path where they were created.
+The ledger names each graph's root. Reusing a removed ID creates a new graph with its own files
+and history. Select it by cluster and graph ID. A whole root can [move to another location](../operations/move-a-root.md).
 
-If reconciliation on a copy returns `deployment_root_mismatch`, run `cluster status --deployment-id ID`
-at the original root named in the error. Reconcile there if the ID is still outstanding. If the original
-root is missing, stop writers, settle prior I/O and restore the backup at that path before checking the ID.
+On `deployment_root_mismatch`, run `cluster status --deployment-id ID` at the original root
+named in the error. Reconcile outstanding work there. If the root is missing, stop writers,
+settle prior I/O and restore the backup at that path before checking the ID.
 
-All ledger access requires v5, including `plan`, `status` and `observe`.
-On `unsupported_state_version`, preserve the root and use its original build.
-There is no in-place conversion. Deploy to a fresh root with this release.
+All ledger access requires v5, including `plan`, `status` and `observe`. On `unsupported_state_version`,
+preserve the root and use its original build. There is no in-place conversion. Deploy to a fresh root.
+Every ledger requires a positive `state_revision`, even for an empty cluster. If it is missing
+(`invalid_state_json`) or zero (`invalid_state`), stop writers, settle prior I/O and restore the
+ledger from a trusted copy. Do not guess a revision or rerun `apply` to repair it.
 
-Serving stamps `state.json` and then `operations.json`, even with recorded operations
-disabled. A successor preserves an operation update that landed between stamps.
-Direct graph commands stamp the ledger once per cluster root. Stamping preserves
-`state_revision`.
+Serving stamps `state.json` and then `operations.json`, even with recorded operations disabled.
+A successor preserves operation updates between stamps. Direct graph commands stamp the ledger once
+per cluster root. Stamping preserves `state_revision`.
 
 On `cluster_stamp_contention` or `cluster_stamp_outcome_unknown`, inspect cluster
 status and the retained lock. Settle outstanding I/O before transferring an unleased

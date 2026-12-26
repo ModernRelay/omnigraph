@@ -929,7 +929,8 @@ fn openapi_raw_graph_batch_has_ndjson_body_and_logical_result() {
         let parameters = operation["parameters"].as_array().unwrap();
         let mode = parameters.iter().find(|p| p["name"] == "mode").unwrap();
         assert_eq!(mode["required"], true, "{path}: {mode}");
-        for name in ["branch", "from", "check", "on_error", "max_rejected"] {
+        assert!(!parameters.iter().any(|p| p["name"] == "check"), "{path}");
+        for name in ["branch", "from", "on_error", "max_rejected"] {
             assert!(
                 parameters.iter().any(|parameter| parameter["name"] == name),
                 "raw graph-batch endpoint must document query parameter {name}"
@@ -1198,6 +1199,19 @@ fn health_output_schema_has_expected_fields() {
 #[test]
 fn read_output_schema_has_expected_fields() {
     let doc = openapi_json();
+    for (schema, field) in [
+        ("ReadOutput", "columns"),
+        ("SchemaOutput", "system_columns"),
+        ("SchemaOutput", "catalogue_source"),
+    ] {
+        let required = doc["components"]["schemas"][schema]["required"]
+            .as_array()
+            .unwrap();
+        assert!(
+            required.iter().any(|name| name == field),
+            "{schema} requires {field}"
+        );
+    }
     let schema = &doc["components"]["schemas"]["ReadOutput"];
     let props = schema["properties"].as_object().unwrap();
     assert!(props.contains_key("query_name"));
@@ -1371,7 +1385,7 @@ fn ingest_request_schema_has_expected_fields() {
     assert!(props.contains_key("branch"));
     assert!(props.contains_key("from"));
     assert!(props.contains_key("mode"));
-    assert!(props.contains_key("check"));
+    assert!(!props.contains_key("check"));
     assert!(props.contains_key("data"));
 }
 
@@ -1741,10 +1755,12 @@ fn commit_output_schema_has_expected_fields() {
     assert!(props.contains_key("kind"));
     assert!(props.contains_key("root_commit_id"));
     let required = schema["required"].as_array().unwrap();
-    assert!(
-        required.iter().any(|field| field.as_str() == Some("kind")),
-        "kind is required on the wire: {required:?}"
-    );
+    for name in ["kind", "published"] {
+        assert!(
+            required.iter().any(|field| field == name),
+            "{name} is required on the wire: {required:?}"
+        );
+    }
     assert_eq!(
         doc["components"]["schemas"]["CommitKind"]["enum"],
         serde_json::json!(["published", "unpublished", "unattached"])
@@ -2270,35 +2286,24 @@ fn post_endpoints_have_request_body() {
 }
 
 #[test]
-fn invoke_stored_query_request_body_is_optional() {
+fn invoke_stored_query_requires_explicit_intent() {
     let doc = openapi_json();
-    let request_body =
-        &doc["paths"]["/graphs/{graph_id}/queries/{query_name}"]["post"]["requestBody"];
-    assert!(
-        request_body.is_object(),
-        "POST /queries/{{query_name}} should document its optional request body"
-    );
-    assert!(
-        !request_body["required"].as_bool().unwrap_or(false),
-        "stored-query invocation body should be optional"
-    );
-    let schema = &request_body["content"]["application/json"]["schema"];
-    let ref_path = schema["$ref"]
-        .as_str()
-        .or_else(|| {
-            schema["oneOf"]
-                .as_array()
-                .and_then(|schemas| schemas.iter().find_map(|schema| schema["$ref"].as_str()))
-        })
-        .unwrap();
-    assert!(
-        ref_path.contains("InvokeStoredQueryRequest"),
-        "POST /queries/{{query_name}} requestBody should reference InvokeStoredQueryRequest, got {ref_path}"
-    );
-    assert_eq!(
-        doc["components"]["schemas"]["InvokeStoredQueryRequest"]["additionalProperties"], false,
-        "a stored query must reject unknown fields even though its body is optional"
-    );
+    for path in [
+        "/graphs/{graph_id}/queries/{query_name}",
+        "/graphs/{graph_id}/queries/{query_name}/if-graph-commit",
+    ] {
+        let request = &doc["paths"][path]["post"]["requestBody"];
+        assert_eq!(request["required"], true, "POST {path}");
+        assert_eq!(
+            request["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/InvokeStoredQueryRequest",
+            "POST {path}"
+        );
+    }
+    let schema = &doc["components"]["schemas"]["InvokeStoredQueryRequest"];
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["required"], serde_json::json!(["expect_mutation"]));
+    assert_eq!(schema["properties"]["expect_mutation"]["type"], "boolean");
 }
 
 // ---------------------------------------------------------------------------

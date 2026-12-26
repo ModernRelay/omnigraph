@@ -119,7 +119,9 @@ type-check against the graph's desired schema fail validation.
 
 ## Embedding providers
 
-Provider `kind` may be `openai-compatible`, `openai`, `gemini`, or `mock`.
+Set `providers.embedding.<name>.kind` to `openai-compatible`, `openai`, `gemini`,
+or `mock`. If an embedding profile uses `provider`, rename that key to `kind`
+before running `omnigraph cluster validate`.
 Real providers require `api_key: ${ENVIRONMENT_VARIABLE}`; inline secrets are
 rejected. The serving process resolves the environment variable at boot and
 during served plan and apply preflight for affected graphs. `cluster validate`,

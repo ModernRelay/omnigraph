@@ -4,8 +4,8 @@
 //! call Lance's inline-commit data-write APIs directly. The
 //! `Storage` trait (`crate::storage_layer::TableStorage`) is the canonical
 //! surface; graph rows route through the exact-id `stage_keyed_write` adapter,
-//! while the remaining staged primitives plus `commit_staged` are the only way
-//! to advance Lance HEAD. Bare `stage_append` is compiled only for private
+//! existing tables publish only detached writes. Linear commits on an
+//! existing table and bare `stage_append` are compiled only for private
 //! primitive tests, never as a graph-visible keyed route.
 //!
 //! The raw storage modules are crate-private and the trait is sealed (only
@@ -229,7 +229,7 @@ const CLEANUP_RELEASE_CAS: WriteProtocol = WriteProtocol::Exact(
 );
 const INDICES_V9: WriteProtocol = WriteProtocol::Exact("EnsureIndices v9");
 const OPTIMIZE_V9: WriteProtocol =
-    WriteProtocol::Exact("Optimize (RFC 0067 detached rewrite and exact pin CAS)");
+    WriteProtocol::Exact("Optimize (ADR 0067 detached rewrite and exact pin CAS)");
 
 #[derive(Debug, Clone, Copy)]
 struct WriteSurface {
@@ -252,11 +252,11 @@ write_surfaces! {
     "db/omnigraph/prepared_create.rs" => WriteProtocol::Exact("quiesced birth settlement: exact init claim, bounded original empty tables, no published manifest or refs") => ["settle_prepared_graph_create_after_quiescence", "settle_prepared_graph_create_after_quiescence_with_storage"],
     "db/omnigraph.rs" => WriteProtocol::Composed("read-write admission + owned local-root create-if-absent capability probe") => ["open", "open_with_storage", "open_with_io_scope", "open_clone"],
     "exec/mutation.rs" => MUTATION_V9 => ["mutate", "mutate_with_receipt", "mutate_as", "mutate_as_with_receipt", "mutate_as_with_expected_head", "mutate_as_with_expected_head_receipt", "mutate_as_with_optional_branch_receipt"],
+    "exec/mutation.rs" => WriteProtocol::Composed("optional branch create, then Mutation v9") => ["mutate_as_with_base_receipt"],
     "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "clear_blob_at_as"],
     "loader/mod.rs" => LOAD_V9 => ["load_jsonl", "load_jsonl_file", "load", "load_with_receipt", "load_file", "load_graph_batch"],
     "loader/mod.rs" => WriteProtocol::Composed("optional branch create, then Load v9") => ["load_as", "load_as_with_receipt", "load_file_as", "load_file_as_with_receipt", "load_graph_batch_as", "load_graph_batch_as_with_receipt", "load_with_options_as", "load_graph_batch_with_options_as"],
     "loader/mod.rs" => WriteProtocol::Composed("external object read under the Blob policy, then Load v9 on an existing branch") => ["load_csv_as_with_receipt"],
-    "loader/mod.rs" => WriteProtocol::Composed("branch create when absent, then Load v9 alias") => ["ingest", "ingest_as", "ingest_file", "ingest_file_as"],
     "db/omnigraph.rs" => SCHEMA_V9 => ["apply_schema", "apply_schema_as", "apply_schema_as_with_catalog_check", "apply_prepared_schema_as"],
     "db/omnigraph.rs" => WriteProtocol::Exact("schema settlement: strict numeric neutral lineage publication") => ["settle_prepared_schema_as"],
     "exec/merge.rs" => MERGE_V9 => ["branch_merge", "branch_merge_as"],
@@ -330,6 +330,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
     ("loader/mod.rs", "load_claim_branch"),
+    ("exec/mutation.rs", "mutation_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
     ("db/omnigraph.rs", "poll_change_feed"),
@@ -595,11 +596,6 @@ const LOW_LEVEL_READ_ONLY_SURFACES: &[(&str, &str, &str)] = &[
         "omnigraph-catalog/lib.rs",
         "ManifestCoordinator",
         "collector_branch_under_control_gates",
-    ),
-    (
-        "omnigraph-catalog/lib.rs",
-        "ManifestCoordinator",
-        "table_registrations_under_control_gates",
     ),
     ("omnigraph-catalog/lib.rs", "ManifestCoordinator", "refresh"),
     (
@@ -925,17 +921,8 @@ gateway_surfaces! {
     "omnigraph-core/instrumentation/small_manifest_reads.rs" => "(free fn)" => GatewayDisposition::ReadOrPure => [
         "manifest_scan_dataset",
     ],
-    "omnigraph-core/storage.rs" => "StorageAdapter" => GatewayDisposition::ReadOrPure => [
-        "binding", "io_scope", "read_through_mount", "read_text", "read_text_if_exists", "read_text_if_exists_bounded",
-        "read_bytes_if_exists_bounded", "exists",
-        "list_dir", "list_dir_bounded", "read_text_versioned",
-    ],
-    "omnigraph-core/storage.rs" => "StorageAdapter" => GatewayDisposition::Durable(WriteProtocol::Composed("object storage primitive")) => [
-        "write_text", "write_bytes", "write_text_if_absent", "rename_text", "delete",
-        "write_text_if_match", "delete_prefix",
-    ],
     "omnigraph-storage/lib.rs" => "StorageAdapter" => GatewayDisposition::ReadOrPure => [
-        "io_scope", "read_through_mount", "read_text", "read_text_if_exists", "read_text_if_exists_bounded",
+        "binding", "io_scope", "read_through_mount", "read_text", "read_text_if_exists", "read_text_if_exists_bounded",
         "read_bytes_if_exists_bounded", "read_text_versioned_if_exists_bounded", "exists",
         "list_dir", "list_dir_bounded", "read_text_versioned",
     ],
@@ -947,10 +934,9 @@ gateway_surfaces! {
         "validate_initial_empty_table",
         "transaction_identity", "row_preserving_chain",
         "open_snapshot_at_entry", "open_snapshot_at_table", "open_dataset_head",
-        "branch_identifier", "list_native_branches",
-        "ensure_expected_version", "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
-        "count_rows", "count_rows_with_staged",
-        "scan_with_staged", "scan_with_pending", "scan_with_pending_materialized_blobs",
+        "branch_identifier",
+        "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
+        "count_rows", "scan_with_pending", "scan_with_pending_materialized_blobs",
         "scan_update_matches",
         "first_row_id_for_filter", "table_state", "has_btree_index",
         "has_fts_index", "has_fts_postings", "has_vector_index", "root_uri", "dataset_uri", "scan_stream",
@@ -967,19 +953,10 @@ gateway_surfaces! {
         "stage_compaction", "stage_fragment_rewrite", "stage_index_fold", "stage_index_reconciliation",
         "rebase_staged_write",
     ],
-    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::NativeRefControl) => [
-        "force_delete_branch",
-    ],
-    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Composed("shared staged commit gateway")) => [
-        "commit_staged",
-    ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("staged create gateway")) => [
         "commit_staged_create_exact",
     ],
-    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("staged exact commit gateway")) => [
-        "commit_staged_exact",
-    ],
-    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("RFC 0067 detached staged commit gateway")) => [
+    "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("ADR 0067 detached staged commit gateway")) => [
         "commit_staged_detached",
     ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::Durable(WriteProtocol::Exact("detached full-text declaration of a schema-declared index")) => [
@@ -989,15 +966,15 @@ gateway_surfaces! {
         "session", "validate_initial_empty_table",
         "transaction_identity",
         "new", "root_uri", "dataset_uri", "open_snapshot_table", "open_at_entry",
-        "open_at_entry_verified", "open_dataset_head", "list_native_branches",
-        "named_fork_is_absent", "ensure_expected_version",
+        "open_at_entry_verified", "open_dataset_head",
+        "named_fork_is_absent",
         "scan_batches", "scan_stream_for_rewrite_bounded",
         "scan_proven_insert_delta_bounded", "include_proven_insert_blob_selection",
         "scan_stream", "scan_stream_bounded",
         "scan_stream_with", "scan_plan_with", "scan_plan_with_filter", "ordered_scan_error", "scan", "scan_with",
         "count_rows", "promotion_check",
-        "dataset_version", "table_state", "scan_with_staged", "scan_with_pending",
-        "scan_with_pending_materialized_blobs", "scan_update_matches", "count_rows_with_staged",
+        "dataset_version", "table_state", "scan_with_pending",
+        "scan_with_pending_materialized_blobs", "scan_update_matches",
         "has_btree_index", "has_fts_index", "has_fts_postings",
         "has_vector_index", "first_row_id_for_filter",
         "with_external_blob_policy", "preflight_external_blob_uris", "external_source",
@@ -1017,19 +994,10 @@ gateway_surfaces! {
         "plan_schema_evolution", "stage_delete", "stage_delete_rows", "stage_create_indices", "stage_compaction",
         "stage_fragment_rewrite", "stage_index_fold", "stage_index_reconciliation", "stage_full_text_declarations",
     ],
-    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::NativeRefControl) => [
-        "force_delete_branch",
-    ],
-    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Composed("shared staged commit gateway")) => [
-        "commit_staged",
-    ],
     "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("staged create gateway")) => [
         "commit_staged_create_exact",
     ],
-    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("staged exact commit gateway")) => [
-        "commit_staged_exact",
-    ],
-    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("RFC 0067 detached staged commit gateway")) => [
+    "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("ADR 0067 detached staged commit gateway")) => [
         "commit_staged_detached",
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::Durable(WriteProtocol::Exact("detached full-text declaration of a schema-declared index")) => [
@@ -1080,8 +1048,30 @@ gateway_surfaces! {
         "main_publisher",
         "bound_to_admission",
     ],
+    "omnigraph-catalog/publisher.rs" => "ManifestBatchPublisher" => GatewayDisposition::Durable(WriteProtocol::Exact("branch start gateway: nothing on the chain; under a second catalog implementation the fork point's rows as the branch's first entry, appended by that implementation's commit point before the branch's ref exists; the branch head is unchanged and no graph commit is recorded")) => [
+        "branch_started",
+    ],
     "omnigraph-catalog/publisher.rs" => "GraphNamespacePublisher" => GatewayDisposition::ReadOrPure => [
         "new_with_session",
+        "with_commit_point",
+        "chain",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::ReadOrPure => [
+        "new",
+        "remember",
+        "cached_rows",
+        "rekey_image",
+        "open_publish_state",
+        "read_back_claim",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's one `__manifest` version CAS of an attempt, between the two seams of the lost-acknowledgement window; the chain's commit point calls it for a claim")) => [
+        "merge_rows",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment, a schema contract or a checkpoint, then appends its own entry over the version")) => [
+        "write_version",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's config-only `__manifest` version of a row intent, the loaded fragments named again, and, where the put returned no answer, the read-back of the version it attempted by the intent's entries; the chain's commit point calls it for a branch row, and a second catalog implementation's too, then appends its own entry over the version")) => [
+        "write_row",
     ],
 }
 
@@ -1147,13 +1137,6 @@ durable_calls! {
     ("omnigraph-core/logical_calls.rs", ".abort(", 1, WriteProtocol::Composed("logical call counter forwards its caller's multipart abort")),
     ("omnigraph-core/lance_access.rs", ".put_opts(", 1, WriteProtocol::Composed("Lance-realm object-store seam forwarding (dst only)")),
     ("omnigraph-core/read_memo.rs", ".put_opts(", 1, WriteProtocol::Composed("statement read-memo forwarding: the memo intercepts immutable-path reads only and passes the caller's put untouched to the wrapped store")),
-    ("omnigraph-core/storage.rs", ".write_bytes(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".write_text(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".write_text_if_absent(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".write_text_if_match(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".rename_text(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".delete(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
-    ("omnigraph-core/storage.rs", ".delete_prefix(", 1, WriteProtocol::Composed("engine storage compatibility forwarding")),
     // Prefix deletion also removes the exact root marker after descendants;
     // callers supply deletion authority and keep writers excluded throughout.
     ("omnigraph-storage/lib.rs", ".delete(", 4, WriteProtocol::Composed("ordinary object deletion, Azure rename source retirement, prefix descendants and exact root marker removal")),
@@ -1181,32 +1164,28 @@ durable_calls! {
     ("omnigraph-storage/simulated_bucket.rs", ".abort(", 1, WriteProtocol::Composed("simulated bucket, compiled into a test or a DST build alone: its caller's multipart abort forwarded to the bucket's own `InMemory` upload, in this process and never durable")),
     ("engine/operators/memory.rs", ".abort(", 1, WriteProtocol::ReadTaskCancellation),
     ("omnigraph-storage/lib.rs", ".rename(", 1, WriteProtocol::Composed("object storage rename primitive")),
-    ("storage_layer.rs", ".force_delete_branch(", 1, WriteProtocol::NativeRefControl),
     ("storage_layer.rs", ".commit_staged_create_exact(", 1, WriteProtocol::Exact("sealed TableStorage create forwarding")),
-    ("storage_layer.rs", ".commit_staged(", 1, WriteProtocol::Composed("sealed TableStorage forwarding")),
-    ("storage_layer.rs", ".commit_staged_exact(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
     ("storage_layer.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
     ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 1, WriteProtocol::ReadOnlyAccess),
-    ("storage_layer.rs", ".dataset()", 42, WriteProtocol::Composed("sealed TableStorage forwarding")),
-    ("storage_layer.rs", ".into_arc()", 6, WriteProtocol::Composed("sealed TableStorage forwarding")),
-    ("storage_layer.rs", "SnapshotHandle::new(", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", ".dataset()", 39, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", ".into_arc()", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("storage_layer.rs", "SnapshotHandle::new(", 3, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("table_store.rs", "Dataset::write(", 2, WriteProtocol::EphemeralScratch),
     ("table_store.rs", "DeleteBuilder::from_expr(", 1, WriteProtocol::Composed("staged delete primitive")),
     ("table_store.rs", ".extend_deletions(", 1, WriteProtocol::Composed("staged delete primitive over row addresses its caller's scan captured: Lance's DeleteBuilder after its scan")),
     ("table_store.rs", "InsertBuilder::new(", 4, WriteProtocol::Composed("staged insert primitive, and the branch-merge scratch append of `append_or_create_batch`, written uncommitted and committed through `commit_builder` so the scratch commit carries the same timeout policy")),
     ("table_store.rs", "MergeInsertBuilder::try_new(", 1, WriteProtocol::Composed("staged merge primitive")),
-    ("table_store.rs", "commit_builder(", 4, WriteProtocol::Composed("staged commit primitive, and the branch-merge scratch append's commit")),
-    ("table_store.rs", ".create_index_builder(", 6, WriteProtocol::Composed("staged index primitive, RFC 0067 whole-rebuild fold and untrained full-text declaration")),
+    ("table_store.rs", "commit_builder(", 3, WriteProtocol::Composed("staged commit primitive, and the branch-merge scratch append's commit")),
+    ("table_store.rs", ".create_index_builder(", 6, WriteProtocol::Composed("staged index primitive, ADR 0067 whole-rebuild fold and untrained full-text declaration")),
     ("table_store.rs", ".execute_uncommitted(", 12, WriteProtocol::Composed("staged physical primitive, and the branch-merge scratch append's write")),
     ("table_store.rs", ".delete(", 1, WriteProtocol::Composed("discard of a refused overwrite's own uncommitted fragment files under the dataset's `data/`, named by the finished writers' transactions and referenced by no manifest; a file that stays is logged and left to cleanup, the refusal still wins")),
-    ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached merge chain")),
-    ("exec/merge.rs", ".dataset()", 2, WriteProtocol::Composed("record deleted IDs against the held table snapshot and bind merge-input tags to the captured manifest store")),
+    ("exec/merge.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached merge chain")),
+    ("exec/merge.rs", ".dataset()", 1, WriteProtocol::Composed("record deleted IDs against the held table snapshot; the merge-input tags are bound through the captured manifest probe, which hands out no dataset")),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_create_exact(", 1, SCHEMA_V9),
     ("db/omnigraph/schema_apply.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("detached metadata-only schema evolution + #721 promotion fragment rewrite + incompatible original-empty-table retry")),
-    ("db/omnigraph/table_ops.rs", ".commit_staged(", 1, WriteProtocol::Composed("shared merge/Optimize index tail")),
-    ("db/omnigraph/table_ops.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("RFC 0067 detached index batch")),
-    ("exec/staging.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("Mutation/Load detached staging (RFC 0067)")),
-    ("exec/staging.rs", ".dataset()", 2, WriteProtocol::Exact("Mutation/Load detached staging (RFC 0067)")),
+    ("db/omnigraph/table_ops.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("ADR 0067 detached index batch")),
+    ("exec/staging.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("Mutation/Load detached staging (ADR 0067)")),
+    ("exec/staging.rs", ".dataset()", 2, WriteProtocol::Exact("Mutation/Load detached staging (ADR 0067)")),
     ("exec/mutation.rs", "commit_updates_on_branch_with_expected(", 1, MUTATION_V9),
     ("loader/mod.rs", "commit_updates_on_branch_with_expected(", 1, LOAD_V9),
     ("exec/merge.rs", "commit_updates_on_branch_with_expected(", 1, MERGE_V9),
@@ -1218,20 +1197,21 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".commit_changes_with_intent_and_expected(", 1, WriteProtocol::Exact("publisher gateway")),
     ("db/graph_coordinator.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/lib.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
-    ("omnigraph-catalog/publisher_seam.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("publisher seam forwarder")),
+    ("omnigraph-catalog/publisher.rs", ".commit(", 4, WriteProtocol::Exact("the commit point of a catalog implementation, handed one record where the first writer would write the next `__manifest` version: a publication in `publish_attempts`, a claim in `put_claim`, a row intent in `put_row`, and a branch's start in `branch_started` before the ref exists; the chain's commit point writes through `ChainCommit`'s registered version writes and the graph log's through its own registered put, so each implementation's put is the durable call")),
+    ("omnigraph-catalog/graph_log/log.rs", ".put_opts(", 1, WriteProtocol::Composed("the log store: one create-only put of an entry at its position under the store's prefix, the graph's `__log/entries/`; the create is the one put-if-absent that arbitrates the position")),
+    ("omnigraph-catalog/graph_log/log.rs", ".put(", 1, WriteProtocol::Composed("the log store's hint: the position of every thirty-second entry, written after that entry outside the entries' prefix, best effort and never the authority, where a cold reader starts its one listing")),
     ("omnigraph-catalog/unpublished.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("publication of an unpublished commit: its recorded changes through the ordinary publisher under the captured authority, required to allocate the candidate's own id")),
     ("db/omnigraph/table_ops.rs", ".commit_updates_with_actor_with_expected(", 2, WriteProtocol::TestOnly),
     ("db/omnigraph.rs", ".write_text_if_absent(", 2, WriteProtocol::Composed("bootstrap init claim + owned local-root create-if-absent probe")),
     ("db/omnigraph.rs", ".delete(", 2, WriteProtocol::Composed("bootstrap init claim release + owned local-root probe removal")),
     ("db/omnigraph.rs", "GraphCoordinator::init_commit_with_session(", 1, WriteProtocol::Bootstrap),
-    ("db/omnigraph/optimize.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("RFC 0067 detached compaction rewrite, index fold and deferred index build")),
+    ("db/omnigraph/optimize.rs", ".commit_staged_detached(", 3, WriteProtocol::Exact("ADR 0067 detached compaction rewrite, index fold and deferred index build")),
     ("db/omnigraph/optimize.rs", "commit_updates_on_branch_with_expected(", 1, OPTIMIZE_V9),
     ("db/omnigraph/optimize.rs", ".update_config(", 1, WriteProtocol::PhysicalOnly),
     ("db/omnigraph.rs", ".branch_create(", 2, WriteProtocol::NativeRefControl),
     ("db/graph_coordinator.rs", ".create_branch(", 1, WriteProtocol::NativeRefControl),
     ("db/graph_coordinator.rs", ".delete_branch_through(", 1, WriteProtocol::NativeRefControl),
-    ("omnigraph-core/lance_clone.rs", ".create_branch(", 1, WriteProtocol::Composed("scoped native clone index-origin forwarding")),
-    ("omnigraph-core/lance_clone.rs", "commit_builder(", 1, WriteProtocol::Composed("the shallow-clone commit that is a branch's tree at the fork point its row on main names, with no ref written (RFC \"Branch existence in the catalog\" §Create)")),
+    ("omnigraph-core/lance_clone.rs", "commit_builder(", 1, WriteProtocol::Composed("the shallow-clone commit that is a branch's tree at the fork point its row on main names, with no ref written (ADR \"Branch existence in the catalog\" §Create)")),
     ("omnigraph-core/lance_clone.rs", ".commit(", 1, WriteProtocol::Composed("Lance commit-handler publication forwarding")),
     ("omnigraph-core/lance_clone.rs", ".delete(", 1, WriteProtocol::Composed("Lance commit-handler deletion forwarding")),
     ("omnigraph-core/branch_control.rs", ".put_if_absent(", 1, WriteProtocol::Composed("installs immutable Lance branch identity from the accepted graph branch row and verifies the receipt on an ambiguous write")),
@@ -1240,14 +1220,10 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".cas(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/cleanup_release.rs", ".publish_rows(", 1, CLEANUP_RELEASE_CAS),
     ("omnigraph-catalog/lib.rs", ".publish_rows(", 3, WriteProtocol::Composed("publish a live branch row on main, a tombstone on the retiring branch, or its retired row on main through the writer-fenced row publisher")),
-    ("omnigraph-catalog/publisher_seam.rs", ".publish_rows(", 1, WriteProtocol::Exact("publisher seam forwarder")),
     ("db/omnigraph/collector.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/cleanup_release.rs", ".complete(", 1, WriteProtocol::CleanupReleaseDecision),
     ("omnigraph-catalog/retention.rs", ".delete(", 1, WriteProtocol::Composed("release acknowledged nonce-owned merge tags or tags with proven dead target authority")),
-    ("db/omnigraph/optimize.rs", ".tags(", 1, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".tags(", 2, WriteProtocol::ReadOnlyAccess),
-    ("omnigraph-core/branch_control.rs", ".force_delete_branch(", 1, WriteProtocol::Composed("graph/data native refs")),
-    ("db/omnigraph/optimize.rs", ".force_delete_branch(", 1, WriteProtocol::PhysicalOnly),
     ("exec/merge.rs", "TableStore::create_empty_dataset(", 1, WriteProtocol::EphemeralScratch),
     ("exec/merge.rs", "TableStore::append_or_create_batch(", 1, WriteProtocol::EphemeralScratch),
     // Index metadata reads: the full-text rebuild's inventory, node and edge
@@ -1270,13 +1246,13 @@ durable_calls! {
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 26, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 20, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
-    ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: freed files, then the published manifests no retained `__manifest` version pins (links before tips) and the dead stagings; an interrupted pass is re-swept by the next")),
+    ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: unretained manifests (links before tips), then dead staging manifests, then their files. A stopped pass leaves unreferenced files subject to the orphan age")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
     // The sixth accessor reports deferred FTS coverage from an immutable
     // snapshot; it only reads index metadata and never stages or publishes.
-    ("db/omnigraph/optimize.rs", ".dataset()", 9, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage and native-fork inventory + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
+    ("db/omnigraph/optimize.rs", ".dataset()", 7, WriteProtocol::Composed("Optimize planning, including each plan's measure against its table ceilings, + read-only coverage + the configuration clear's read-back after a failed removal + physical cleanup, including the release of expired proposal tags and of expired unattached tags descendants first, each confirmed by a readback")),
     ("db/omnigraph/optimize.rs", ".into_dataset()", 3, WriteProtocol::PhysicalOnly),
     // The persisted CSR/CSC adjacency artifact (`__graph_index/csr-current.bin`):
     // derived, regenerable topology written ONLY from `optimize`'s tail (never
@@ -2719,12 +2695,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "db/omnigraph/optimize.rs",
-        ".force_delete_branch(",
-        1,
-        "cleanup reclaims a pre-v11 table fork no registration names; fork names carry a commit ULID and are never reused",
-    ),
-    (
-        "db/omnigraph/optimize.rs",
         ".write_bytes(",
         1,
         "derived topology artifact stamped with its snapshot identity; a late older copy fails the stamp check and the reader builds in memory",
@@ -2814,12 +2784,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "unlinks the physical ref of a collected lifetime; native names carry a ULID and are never reused",
     ),
     (
-        "omnigraph-core/branch_control.rs",
-        ".force_delete_branch(",
-        1,
-        "reclaims the tree of a retired branch lifetime, whose ULID name is never reused",
-    ),
-    (
         "omnigraph-core/instrumentation.rs",
         ".delete(",
         1,
@@ -2856,36 +2820,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         "commit handler forwards Lance's dataset delete to the configured handler",
     ),
     (
-        "omnigraph-core/storage.rs",
-        ".delete(",
-        1,
-        "engine adapter forwards its caller's request to the storage crate; the caller is registered",
-    ),
-    (
-        "omnigraph-core/storage.rs",
-        ".delete_prefix(",
-        1,
-        "engine adapter forwards its caller's request to the storage crate; the caller is registered",
-    ),
-    (
-        "omnigraph-core/storage.rs",
-        ".rename_text(",
-        1,
-        "engine adapter forwards its caller's request to the storage crate; the caller is registered",
-    ),
-    (
-        "omnigraph-core/storage.rs",
-        ".write_bytes(",
-        1,
-        "engine adapter forwards its caller's request to the storage crate; the caller is registered",
-    ),
-    (
-        "omnigraph-core/storage.rs",
-        ".write_text(",
-        1,
-        "engine adapter forwards its caller's request to the storage crate; the caller is registered",
-    ),
-    (
         "omnigraph-storage/lib.rs",
         ".delete(",
         4,
@@ -2902,12 +2836,6 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
         ".delete(",
         2,
         "the read-through store forwards its caller's delete to the layer and masks the frozen directory's object; it issues no delete of its own, so a late landing is the caller's, argued where that caller is registered. Under DST the layer is memory in this process and nothing lands late; in the durable form the marker that masks the directory's object is written before the forward. The second site is the delete half of the store's own rename, which runs only for a source the base does not hold, so it is the caller's rename-source delete on a clone-root key and lands late exactly as a rename on a plain store does",
-    ),
-    (
-        "storage_layer.rs",
-        ".force_delete_branch(",
-        1,
-        "trait forwarder to the branch-control reclaim, which is registered",
     ),
 ];
 
@@ -3665,8 +3593,12 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "lib.rs: omnigraph_core::dst_gate",
     "lib.rs: omnigraph_core::dst_ids",
     "lib.rs: omnigraph_core::fts_compat::ANALYZER_GENERATION as FTS_ANALYZER_GENERATION",
-    "publisher_seam.rs: omnigraph_catalog::publisher_seam::Forwarder",
+    "catalog_format.rs: omnigraph_catalog::catalog_format::CatalogFormat",
+    "catalog_format.rs: omnigraph_catalog::catalog_format::configure_default",
+    "graph_log.rs: omnigraph_catalog::graph_log::entries_appended",
     "publisher_seam.rs: omnigraph_catalog::publisher_seam::PUBLISHER",
+    "reader_seam.rs: omnigraph_catalog::reader_seam::READER",
+    "reader_seam.rs: omnigraph_catalog::reader_seam::ReadForwarder",
     "seams.rs: omnigraph_core::seams::Behavior",
     "seams.rs: omnigraph_core::seams::Counted",
     "seams.rs: omnigraph_core::seams::Decide",
@@ -3700,8 +3632,10 @@ const SPLIT_CRATE_REEXPORTS: &[&str] = &[
     "storage.rs: omnigraph_core::storage::STORAGE",
     "storage.rs: omnigraph_core::storage::StorageAdapter",
     "storage.rs: omnigraph_core::storage::StorageDestination",
+    "storage.rs: omnigraph_core::storage::StorageError",
     "storage.rs: omnigraph_core::storage::StorageIoScope",
     "storage.rs: omnigraph_core::storage::StorageKind",
+    "storage.rs: omnigraph_core::storage::StorageResult",
     "storage.rs: omnigraph_core::storage::join_uri",
     "storage.rs: omnigraph_core::storage::normalize_root_uri",
     "storage.rs: omnigraph_core::storage::redacted_storage_uri",
@@ -4321,6 +4255,225 @@ fn lance_branch_enumeration_stays_behind_retry_boundary() {
     );
 }
 
+/// Every way a dataset gets a base, opens another version or has its bases read, in the
+/// production code that can reach Lance. `branch_base` derives where a branch's inherited
+/// files are from the opened root (the relocated roots RFC). A bare checkout or a second
+/// reader of `base_paths` would use the location the branch was created at, a manifest
+/// replaced elsewhere keeps Lance's old store for a base, and the rule is safe only while
+/// no other call here can add a base.
+#[test]
+fn a_dataset_base_follows_the_opened_root_in_one_module_issue_1233() {
+    #[rustfmt::skip]
+    const SITES: &[(&str, &str, usize)] = &[
+        // The names of a dataset's bases: the rule and its accessors.
+        ("omnigraph-core/branch_base.rs", "base_paths", 4),
+        ("omnigraph-core/branch_base.rs", "manifest =", 1),
+        ("omnigraph-core/branch_base.rs", "checkout_version", 1),
+        // The one clone: a graph branch.
+        ("omnigraph-core/lance_clone.rs", "Operation::Clone", 1),
+        // `cleanup` keeps what other tools wrote: it opens their versions of a table and
+        // their tagged branches, and reads the bases as they are stored.
+        ("db/omnigraph/promotion.rs", "open_dataset_to_retain", 2),
+        ("db/omnigraph/collector.rs", "checkout_version", 1),
+        ("db/omnigraph/collector.rs", "recorded_bases", 3),
+    ];
+    let src = engine_src_root();
+    let mut found = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, true) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let mut sites = BaseSites::default();
+        sites.visit_file(&parse_rust_source(&contents, &relative));
+        for (what, count) in sites.0 {
+            found.insert((relative.clone(), what), count);
+        }
+    }
+    let expected: BTreeMap<_, _> = SITES
+        .iter()
+        .map(|(file, what, count)| ((file.to_string(), *what), *count))
+        .collect();
+    assert_eq!(
+        found, expected,
+        "open and check out graph datasets through `omnigraph_core::branch_base`"
+    );
+}
+
+#[test]
+fn the_base_guard_counts_every_spelling_in_production_code() {
+    let count = |code: &str| {
+        let mut sites = BaseSites::default();
+        sites.visit_file(&parse_rust_source(code, "sample"));
+        sites.0
+    };
+    for (code, what) in [
+        ("fn f() { ds.checkout_branch(b); }", "checkout_branch"),
+        (
+            "fn f() { Dataset::checkout_version(&ds, 1); }",
+            "checkout_version",
+        ),
+        ("fn f() { ds.manifest().base_paths.len(); }", "base_paths"),
+        (
+            "fn f() { let Manifest { base_paths, .. } = m; }",
+            "base_paths",
+        ),
+        ("fn f() { ds.manifest = m; }", "manifest ="),
+        ("fn f() { Arc::make_mut(&mut ds.manifest); }", "manifest ="),
+        (
+            "fn f() { params.with_initial_bases(b); }",
+            "with_initial_bases",
+        ),
+        (
+            "fn f() { WriteParams { target_bases: Some(b) }; }",
+            "target_bases",
+        ),
+        (
+            "fn f() { Operation::UpdateBases { new_bases }; }",
+            "Operation::UpdateBases",
+        ),
+    ] {
+        assert_eq!(count(code), BTreeMap::from([(what, 1)]), "{code}");
+        assert!(count(&format!("#[cfg(test)] {code}")).is_empty(), "{code}");
+    }
+    assert!(
+        count("fn f() { WriteParams { target_bases: None }; self.manifest = None; }").is_empty()
+    );
+}
+
+/// The calls, fields and literals `a_dataset_base_follows_the_opened_root_in_one_module_issue_1233`
+/// registers, by name.
+#[derive(Default)]
+struct BaseSites(BTreeMap<&'static str, usize>);
+
+impl BaseSites {
+    const CALLS: [&'static str; 14] = [
+        "checkout_version",
+        "checkout_branch",
+        "checkout_latest",
+        "checkout_tag",
+        "add_bases",
+        "shallow_clone",
+        "deep_clone",
+        "target_bases",
+        "target_base_names_or_paths",
+        "with_initial_bases",
+        "with_target_bases",
+        "with_target_base_names_or_paths",
+        "open_dataset_to_retain",
+        "recorded_bases",
+    ];
+    const FIELDS: [&'static str; 4] = [
+        "base_paths",
+        "initial_bases",
+        "target_bases",
+        "target_base_names_or_paths",
+    ];
+
+    fn record(&mut self, name: &str, known: &[&'static str]) {
+        if let Some(name) = known.iter().find(|known| **known == name) {
+            *self.0.entry(name).or_default() += 1;
+        }
+    }
+
+    /// `None` or `Some(..)`: an optional field of Omnigraph's own, or a base left out.
+    fn is_option(expr: &Expr) -> bool {
+        match expr {
+            Expr::Path(path) => path.path.is_ident("None"),
+            Expr::Call(call) => final_path_ident(&call.func).is_some_and(|name| name == "Some"),
+            _ => false,
+        }
+    }
+
+    fn record_manifest_write(&mut self, place: &Expr) {
+        if let Expr::Field(field) = place
+            && matches!(&field.member, syn::Member::Named(name) if name == "manifest")
+        {
+            self.record("manifest =", &["manifest ="]);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for BaseSites {
+    fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_mod(self, node);
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_fn(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+        if !cfg_requires_test(&node.attrs) {
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        self.record(&node.method.to_string(), &Self::CALLS);
+        visit::visit_expr_method_call(self, node);
+    }
+
+    fn visit_expr_call(&mut self, node: &'ast syn::ExprCall) {
+        if let Some(name) = final_path_ident(&node.func) {
+            self.record(&name, &Self::CALLS);
+        }
+        visit::visit_expr_call(self, node);
+    }
+
+    fn visit_expr_field(&mut self, node: &'ast syn::ExprField) {
+        if let syn::Member::Named(name) = &node.member {
+            self.record(&name.to_string(), &Self::FIELDS);
+        }
+        visit::visit_expr_field(self, node);
+    }
+
+    fn visit_field_pat(&mut self, node: &'ast syn::FieldPat) {
+        if let syn::Member::Named(name) = &node.member {
+            self.record(&name.to_string(), &Self::FIELDS);
+        }
+        visit::visit_field_pat(self, node);
+    }
+
+    fn visit_expr_struct(&mut self, node: &'ast syn::ExprStruct) {
+        for operation in ["Operation::Clone", "Operation::UpdateBases"] {
+            if syn_path_ends_with(&node.path, &operation.split("::").collect::<Vec<_>>()) {
+                self.record(operation, &["Operation::Clone", "Operation::UpdateBases"]);
+            }
+        }
+        for field in &node.fields {
+            if let syn::Member::Named(name) = &field.member
+                && !matches!(&field.expr, Expr::Path(path) if path.path.is_ident("None"))
+            {
+                self.record(&name.to_string(), &Self::FIELDS);
+            }
+        }
+        visit::visit_expr_struct(self, node);
+    }
+
+    fn visit_expr_assign(&mut self, node: &'ast syn::ExprAssign) {
+        if !Self::is_option(&node.right) {
+            self.record_manifest_write(&node.left);
+        }
+        visit::visit_expr_assign(self, node);
+    }
+
+    fn visit_expr_reference(&mut self, node: &'ast syn::ExprReference) {
+        if node.mutability.is_some() {
+            self.record_manifest_write(&node.expr);
+        }
+        visit::visit_expr_reference(self, node);
+    }
+}
+
 /// A branch's writer epoch has one production writer, the claim: one call
 /// records what the process holds, in `put_claim`, and one literal builds
 /// the row. A second site of either holds or raises an epoch with no claim.
@@ -4376,8 +4529,9 @@ fn branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder() {
     );
 }
 
-/// Each manifest put settles the claim captured for that attempt. A late
-/// acknowledgement or a dropped future must leave a later claim's version alone.
+/// Each manifest put settles the claim captured for that attempt, once per
+/// answer of the commit point in `publish_attempts`; a late acknowledgement
+/// leaves a later claim alone; a claim's put is the chain commit point's.
 #[test]
 fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let src = engine_src_root();
@@ -4394,8 +4548,9 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
             count("settle"),
             count("settle_claim_version")
         ),
-        (2, 1, 4, 4),
-        "{publisher}: every manifest put and held-version settlement needs an owner below"
+        (1, 1, 3, 4),
+        "{publisher}: every manifest put and held-version settlement needs an owner below; the \
+         loop settles once, on the number the commit point's answer names"
     );
 
     let within = |function: &str, method: &str| {
@@ -4406,14 +4561,16 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     for (function, method, expected) in [
         ("publish_with_precondition", "captured_claim_order", 1),
         ("publish_with_precondition", "publish_attempts", 1),
-        ("publish_attempts", "merge_rows", 1),
-        ("publish_attempts", "settle", 2), // acknowledgement and confirming read-back
+        ("publish_attempts", "commit", 1),
+        ("publish_attempts", "settle", 1),
+        ("write_version", "merge_rows", 1),
         ("loaded", "settle", 1),
         ("drop", "settle", 1),
         ("settle", "settle_claim_version", 1),
-        ("put_claim", "merge_rows", 1),
+        ("put_claim", "commit", 1),
         ("put_claim", "settle_claim_version", 1),
-        ("put_row", "merge_config", 1),
+        ("put_row", "commit", 1),
+        ("write_row", "merge_config", 1),
         ("put_row", "settle_claim_version", 2), // withdrawal and landed return
     ] {
         assert_eq!(
@@ -4422,6 +4579,27 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
             "{function} owns {method}"
         );
     }
+
+    let chain = "omnigraph-catalog/chain_commit.rs";
+    let contents = std::fs::read_to_string(guarded_path(&src, chain))
+        .expect("read omnigraph-catalog/chain_commit.rs for the claim's put");
+    let ast = parse_rust_source(&contents, chain);
+    let calls = call_inventory(&ast).counts;
+    assert_eq!(
+        (
+            calls.get("merge_rows").copied().unwrap_or(0),
+            calls.get("read_back_claim").copied().unwrap_or(0),
+        ),
+        (1, 1),
+        "{chain}: the chain's claim is one `merge_rows` with its read-back, in `commit`"
+    );
+    let owners = function_blocks(&ast, "commit");
+    assert_eq!(owners.len(), 1, "{chain} defines one `commit`");
+    assert_eq!(
+        method_call_count(&owners[0], "merge_rows"),
+        1,
+        "`commit` owns the chain's claim put"
+    );
 }
 
 /// A branch delete retires the registration in one catalog function, between the
@@ -5253,21 +5431,18 @@ fn split_crate_test_util_is_enabled_only_by_dev_dependencies() {
         violations.is_empty(),
         "a production build enables a split crate's `test-util`, so the \
          `cfg(any(test, feature = \"test-util\"))` code compiles into it; enable it from \
-         [dev-dependencies] only (`REGULAR_TEST_UTIL_ENABLES` names the two test crates \
-         exempt):\n  {}",
+         [dev-dependencies] only:\n  {}",
         violations.join("\n  ")
     );
 }
 
-/// The engine facade fences the split crates only while every other crate reaches
-/// them through `omnigraph`; the reference engine reads them directly because it
-/// may not depend on the engine.
+/// Other workspace members must reach the split crates through the engine facade.
 #[test]
 fn split_crates_are_dependencies_of_the_engine_only() {
     let violations = split_crate_dependents(&workspace_manifests());
     assert!(
         violations.is_empty(),
-        "a crate other than the engine or the reference engine depends on omnigraph-core or \
+        "a crate other than the engine depends on omnigraph-core or \
          omnigraph-catalog directly and bypasses the engine facade; depend on `omnigraph` \
          instead:\n  {}",
         violations.join("\n  ")
@@ -5294,20 +5469,10 @@ fn split_crate_dependents_pin_resolves_renames_and_workspace_aliases() {
             "[package]\nname = \"omnigraph-catalog\"\n[dependencies]\nomnigraph-core = { path = \"../core\" }\n",
         ),
     ];
-    let reference = manifest(
-        "reference/Cargo.toml",
-        "[package]\nname = \"omnigraph-reference-engine\"\n[dependencies]\n\
-         omnigraph-core = { path = \"../core\" }\nomnigraph-catalog = { path = \"../catalog\" }\n",
-    );
-    assert_eq!(
-        split_crate_dependents(&[
-            root.clone(),
-            allowed[0].clone(),
-            allowed[1].clone(),
-            reference
-        ]),
-        Vec::<String>::new(),
-        "the engine and the reference engine may depend on both split crates and the catalog on core"
+    let [engine, catalog] = allowed;
+    assert!(
+        split_crate_dependents(&[root.clone(), engine, catalog]).is_empty(),
+        "the engine may depend on both split crates and the catalog on core"
     );
     let offenders = [
         manifest(
@@ -5341,269 +5506,9 @@ fn split_crate_dependents_pin_resolves_renames_and_workspace_aliases() {
     );
 }
 
-/// The frozen engine v1 GQT's `expect same as v1` compares engine v2 against.
-const REFERENCE_ENGINE: &str = "omnigraph-reference-engine";
-
-/// v1 reaches no production build while GQT alone names it and it names
-/// neither v2's engine nor its planner. It is not in `GUARDED_CRATES`: it is
-/// test-only, and its own Lance scan copy would trip the production chokepoints.
-#[test]
-fn reference_engine_is_a_dependency_of_gqt_only() {
-    let violations = reference_engine_edges(&workspace_manifests());
-    assert!(
-        violations.is_empty(),
-        "only omnigraph-gqt may depend on omnigraph-reference-engine, and the reference \
-         engine may depend on neither omnigraph-engine nor omnigraph-planner (v1 is \
-         independent of the production engine and planner; the compiler, core and catalog \
-         crates are shared):\n  {}",
-        violations.join("\n  ")
-    );
-}
-
-#[test]
-fn reference_engine_edges_pin_resolves_renames_and_workspace_aliases() {
-    let manifest = |label: &str, text: &str| (label.to_string(), text.to_string());
-    let root = manifest(
-        "Cargo.toml",
-        "[workspace]\nmembers = []\n[workspace.dependencies]\n\
-         planner = { package = \"omnigraph-planner\", path = \"crates/planner\" }\n",
-    );
-    let allowed = [
-        manifest(
-            "gqt/Cargo.toml",
-            "[package]\nname = \"omnigraph-gqt\"\n[dependencies]\n\
-             omnigraph-reference-engine = { path = \"../reference\" }\n\
-             omnigraph = { package = \"omnigraph-engine\", path = \"../engine\" }\n",
-        ),
-        manifest(
-            "reference/Cargo.toml",
-            "[package]\nname = \"omnigraph-reference-engine\"\n[dependencies]\n\
-             omnigraph-core = { path = \"../core\" }\nomnigraph-catalog = { path = \"../catalog\" }\n",
-        ),
-    ];
-    assert_eq!(
-        reference_engine_edges(&[root.clone(), allowed[0].clone(), allowed[1].clone()]),
-        Vec::<String>::new(),
-        "GQT may depend on the reference engine, and the reference engine on the split crates"
-    );
-    let declared_root = manifest(
-        "Cargo.toml",
-        "[workspace]\nmembers = []\n[workspace.dependencies]\n\
-         v1 = { package = \"omnigraph-reference-engine\", path = \"crates/reference\" }\n",
-    );
-    let inheriting_gqt = manifest(
-        "gqt/Cargo.toml",
-        "[package]\nname = \"omnigraph-gqt\"\n[dependencies]\nv1 = { workspace = true }\n",
-    );
-    assert_eq!(
-        reference_engine_edges(&[
-            declared_root.clone(),
-            inheriting_gqt.clone(),
-            allowed[1].clone()
-        ]),
-        Vec::<String>::new(),
-        "a root [workspace.dependencies] declaration consumed only by GQT is no violation"
-    );
-    let inheriting_server = manifest(
-        "server/Cargo.toml",
-        "[package]\nname = \"server\"\n[dependencies]\nv1 = { workspace = true }\n",
-    );
-    assert_eq!(
-        reference_engine_edges(&[declared_root, inheriting_gqt, inheriting_server]),
-        ["server/Cargo.toml: [dependencies] `v1` depends on omnigraph-reference-engine"],
-        "the same declaration consumed outside GQT is refused at the consumer"
-    );
-    let offenders = [
-        manifest(
-            "server/Cargo.toml",
-            "[package]\nname = \"server\"\n[dev-dependencies]\n\
-             v1 = { package = \"omnigraph-reference-engine\", path = \"../reference\" }\n",
-        ),
-        manifest(
-            "dst/Cargo.toml",
-            "[package]\nname = \"dst\"\n[target.'cfg(unix)'.dependencies]\n\
-             omnigraph-reference-engine = { path = \"../reference\" }\n",
-        ),
-        manifest(
-            "reference/Cargo.toml",
-            "[package]\nname = \"omnigraph-reference-engine\"\n[dependencies]\n\
-             omnigraph = { package = \"omnigraph-engine\", path = \"../engine\" }\n\
-             [dev-dependencies]\nplanner = { workspace = true }\n",
-        ),
-    ];
-    assert_eq!(
-        reference_engine_edges(&[
-            root,
-            offenders[0].clone(),
-            offenders[1].clone(),
-            offenders[2].clone()
-        ]),
-        [
-            "server/Cargo.toml: [dev-dependencies] `v1` depends on omnigraph-reference-engine",
-            "dst/Cargo.toml: [target.cfg(unix).dependencies] `omnigraph-reference-engine` depends on omnigraph-reference-engine",
-            "reference/Cargo.toml: [dependencies] `omnigraph` depends on omnigraph-engine",
-            "reference/Cargo.toml: [dev-dependencies] `planner` depends on omnigraph-planner",
-        ],
-        "a dev, per-target or renamed dependency on the reference engine outside GQT, and a \
-         plain or workspace-aliased engine or planner dependency of the reference engine, are refused"
-    );
-}
-
-/// Every dependency on the reference engine outside GQT, and every dependency
-/// of the reference engine on the engine or the planner.
-fn reference_engine_edges(manifests: &[(String, String)]) -> Vec<String> {
-    let mut violations = Vec::new();
-    for (label, name, section, key, package) in dependency_entries(manifests) {
-        let named_outside_gqt =
-            package == REFERENCE_ENGINE && name.as_deref() != Some("omnigraph-gqt");
-        let reaches_v2 = name.as_deref() == Some(REFERENCE_ENGINE)
-            && matches!(package.as_str(), "omnigraph-engine" | "omnigraph-planner");
-        if named_outside_gqt || reaches_v2 {
-            violations.push(format!("{label}: [{section}] `{key}` depends on {package}"));
-        }
-    }
-    violations
-}
-
-/// Every dependency table entry of every package as `(label, package name,
-/// section, key, resolved package)`, `package =` renames and `workspace = true`
-/// aliases resolved. A `[workspace.dependencies]` declaration consumes nothing.
-fn dependency_entries(
-    manifests: &[(String, String)],
-) -> Vec<(String, Option<String>, String, String, String)> {
-    let parsed = manifests
-        .iter()
-        .map(|(label, text)| {
-            let value = toml::from_str::<toml::Value>(text)
-                .unwrap_or_else(|error| panic!("{label} is not TOML: {error}"));
-            (label.as_str(), value)
-        })
-        .collect::<Vec<_>>();
-    let sections = ["dependencies", "build-dependencies", "dev-dependencies"];
-    let workspace_packages = parsed
-        .iter()
-        .filter_map(|(_, manifest)| {
-            manifest
-                .get("workspace")?
-                .get("dependencies")?
-                .as_table()
-                .cloned()
-        })
-        .flatten()
-        .map(|(key, spec)| {
-            let package = spec
-                .get("package")
-                .and_then(toml::Value::as_str)
-                .unwrap_or(&key)
-                .to_string();
-            (key, package)
-        })
-        .collect::<BTreeMap<_, _>>();
-    let mut entries = Vec::new();
-    for (label, manifest) in &parsed {
-        let name = manifest
-            .get("package")
-            .and_then(|package| package.get("name"))
-            .and_then(toml::Value::as_str)
-            .map(str::to_string);
-        let mut tables = Vec::new();
-        for section in sections {
-            if let Some(table) = manifest.get(section).and_then(toml::Value::as_table) {
-                tables.push((section.to_string(), table.clone()));
-            }
-        }
-        for (target, spec) in manifest
-            .get("target")
-            .and_then(toml::Value::as_table)
-            .into_iter()
-            .flatten()
-        {
-            for section in sections {
-                if let Some(table) = spec.get(section).and_then(toml::Value::as_table) {
-                    tables.push((format!("target.{target}.{section}"), table.clone()));
-                }
-            }
-        }
-        for (section, table) in tables {
-            for (key, spec) in &table {
-                let inherited = spec.get("workspace").and_then(toml::Value::as_bool) == Some(true);
-                let package = spec
-                    .get("package")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_string)
-                    .or_else(|| {
-                        inherited
-                            .then(|| workspace_packages.get(key).cloned())
-                            .flatten()
-                    })
-                    .unwrap_or_else(|| key.to_string());
-                entries.push((
-                    label.to_string(),
-                    name.clone(),
-                    section.clone(),
-                    key.clone(),
-                    package,
-                ));
-            }
-        }
-    }
-    entries
-}
-
-#[test]
-fn reference_engine_source_names_neither_the_engine_nor_the_planner() {
-    let files = sibling_crate_files(&engine_src_root(), REFERENCE_ENGINE)
-        .into_iter()
-        .map(|(label, path)| {
-            let text = std::fs::read_to_string(&path)
-                .unwrap_or_else(|error| panic!("failed to read {label}: {error}"));
-            (label, text)
-        })
-        .collect::<Vec<_>>();
-    assert!(
-        files.iter().any(|(label, _)| label.ends_with("/lib.rs")),
-        "the walk found no reference-engine source: {files:?}"
-    );
-    let hits = v2_mentions(&files);
-    assert!(
-        hits.is_empty(),
-        "the reference engine names v2's code; v1 reads through omnigraph-catalog and \
-         omnigraph-core only:\n  {}",
-        hits.join("\n  ")
-    );
-    let fixture = [(
-        "fixture.rs".to_string(),
-        "use crate::query;\nuse omnigraph::engine::lower;\nuse omnigraph_planner::Plan;\n"
-            .to_string(),
-    )];
-    assert_eq!(
-        v2_mentions(&fixture),
-        [
-            "fixture.rs:2 names `engine::`",
-            "fixture.rs:3 names `omnigraph_planner`"
-        ],
-        "the lexical scan flags both spellings and nothing else"
-    );
-}
-
-/// Each `(label, text)` line that names `engine::` or `omnigraph_planner`.
-fn v2_mentions(files: &[(String, String)]) -> Vec<String> {
-    let mut hits = Vec::new();
-    for (label, text) in files {
-        for (index, line) in text.lines().enumerate() {
-            for needle in ["engine::", "omnigraph_planner"] {
-                if line.contains(needle) {
-                    hits.push(format!("{label}:{} names `{needle}`", index + 1));
-                }
-            }
-        }
-    }
-    hits
-}
-
 /// Every dependency table entry outside the engine that resolves to a split crate,
 /// `package =` renames and `workspace = true` aliases included; the catalog's own
-/// dependency on core and the reference engine's on both are the other permitted edges.
+/// dependency on core is the only other permitted edge.
 fn split_crate_dependents(manifests: &[(String, String)]) -> Vec<String> {
     let parsed = manifests
         .iter()
@@ -5639,7 +5544,7 @@ fn split_crate_dependents(manifests: &[(String, String)]) -> Vec<String> {
             .get("package")
             .and_then(|package| package.get("name"))
             .and_then(toml::Value::as_str);
-        if name == Some("omnigraph-engine") || name == Some(REFERENCE_ENGINE) {
+        if name == Some("omnigraph-engine") {
             continue;
         }
         let mut tables = Vec::new();
@@ -5938,10 +5843,7 @@ fn test_util_violations(manifests: &[(String, String)]) -> Vec<String> {
                             .any(|feature| feature.as_str() == Some("test-util"))
                     });
                 let package = package_of(key, spec);
-                let exempt = package_name(manifest).is_some_and(|name| {
-                    REGULAR_TEST_UTIL_ENABLES.contains(&(name.as_str(), package.as_str()))
-                });
-                if !dev && enables && crates.contains(&package) && !exempt {
+                if !dev && enables && crates.contains(&package) {
                     violations.push(format!("{label}: [{section}] `{key}` enables test-util"));
                 }
             }
@@ -6044,16 +5946,8 @@ fn test_util_pin_covers_the_cluster_seam() {
     );
 }
 
-/// The only regular `test-util` enables, `(enabler, enabled)`: both enablers are
-/// unpublished test crates, and `reference_engine_is_a_dependency_of_gqt_only`
-/// keeps the reference engine out of every other dependency graph.
-const REGULAR_TEST_UTIL_ENABLES: &[(&str, &str)] = &[
-    ("omnigraph-reference-engine", "omnigraph-catalog"),
-    ("omnigraph-gqt", "omnigraph-engine"),
-];
-
 #[test]
-fn test_util_pin_allows_only_the_two_test_crate_enables() {
+fn test_util_pin_rejects_regular_dependencies_from_test_harnesses() {
     let manifest = |label: &str, text: &str| (label.to_string(), text.to_string());
     let catalog = manifest(
         "catalog/Cargo.toml",
@@ -6065,44 +5959,15 @@ fn test_util_pin_allows_only_the_two_test_crate_enables() {
          test-util = [\"omnigraph-catalog/test-util\"]\n\
          [dependencies]\nomnigraph-catalog = { path = \"../catalog\" }\n",
     );
-    let reference = manifest(
-        "reference/Cargo.toml",
-        "[package]\nname = \"omnigraph-reference-engine\"\n[dependencies]\n\
-         omnigraph-catalog = { path = \"../catalog\", features = [\"test-util\"] }\n",
-    );
     let gqt = manifest(
         "gqt/Cargo.toml",
         "[package]\nname = \"omnigraph-gqt\"\n[dependencies]\n\
          omnigraph = { package = \"omnigraph-engine\", path = \"../engine\", features = [\"test-util\"] }\n",
     );
     assert_eq!(
-        test_util_violations(&[catalog.clone(), engine.clone(), reference, gqt]),
-        Vec::<String>::new(),
-        "the reference engine may enable the catalog's test-util and GQT the engine's"
-    );
-    let swapped_reference = manifest(
-        "reference/Cargo.toml",
-        "[package]\nname = \"omnigraph-reference-engine\"\n[dependencies]\n\
-         omnigraph = { package = \"omnigraph-engine\", path = \"../engine\", features = [\"test-util\"] }\n",
-    );
-    let swapped_gqt = manifest(
-        "gqt/Cargo.toml",
-        "[package]\nname = \"omnigraph-gqt\"\n[dependencies]\n\
-         omnigraph-catalog = { path = \"../catalog\", features = [\"test-util\"] }\n",
-    );
-    let server = manifest(
-        "server/Cargo.toml",
-        "[package]\nname = \"server\"\n[dependencies]\n\
-         omnigraph = { package = \"omnigraph-engine\", path = \"../engine\", features = [\"test-util\"] }\n",
-    );
-    assert_eq!(
-        test_util_violations(&[catalog, engine, swapped_reference, swapped_gqt, server]),
-        [
-            "reference/Cargo.toml: [dependencies] `omnigraph` enables test-util",
-            "gqt/Cargo.toml: [dependencies] `omnigraph-catalog` enables test-util",
-            "server/Cargo.toml: [dependencies] `omnigraph` enables test-util",
-        ],
-        "each allowance names one enabler and one enabled crate, and every other crate is refused"
+        test_util_violations(&[catalog, engine, gqt]),
+        ["gqt/Cargo.toml: [dependencies] `omnigraph` enables test-util"],
+        "a test harness cannot enable a split crate's test-util via a regular dependency"
     );
 }
 
@@ -6683,26 +6548,268 @@ struct ModuleSites {
     sites: &'static [(&'static str, usize)],
 }
 
-/// The modules a second publisher is built in or reached through. The first
-/// entry holds the publisher seam and the forwarder, which the engine
-/// re-exports for the harness to install.
-const SECOND_PUBLISHER_MODULES: &[ModuleSites] = &[ModuleSites {
-    module: "publisher_seam",
-    home: "omnigraph-catalog/publisher_seam.rs",
-    sites: &[
-        ("lib.rs", 1),
-        ("omnigraph-catalog/lib.rs", 2),
-        ("publisher_seam.rs", 1),
-    ],
-}];
+/// The modules a second catalog implementation is built in or reached through:
+/// the publisher seam, the format's module, the graph log (never named by a
+/// file of the first publisher) and the reader seam; the engine re-exports them.
+const SECOND_MODULES: &[ModuleSites] = &[
+    ModuleSites {
+        module: "catalog_format",
+        home: "omnigraph-catalog/catalog_format.rs",
+        sites: &[
+            ("catalog_format.rs", 1),
+            ("lib.rs", 1),
+            ("omnigraph-catalog/graph.rs", 2),
+            ("omnigraph-catalog/graph_log/publisher.rs", 16),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("omnigraph-catalog/reader_seam.rs", 2),
+            ("omnigraph-catalog/state.rs", 2),
+        ],
+    },
+    ModuleSites {
+        module: "publisher_seam",
+        home: "omnigraph-catalog/publisher_seam.rs",
+        sites: &[
+            ("lib.rs", 1),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("publisher_seam.rs", 1),
+        ],
+    },
+    ModuleSites {
+        module: "graph_log",
+        home: "omnigraph-catalog/graph_log.rs",
+        sites: &[
+            ("graph_log.rs", 1),
+            ("lib.rs", 1),
+            ("omnigraph-catalog/graph.rs", 1),
+            ("omnigraph-catalog/lib.rs", 2),
+            ("omnigraph-catalog/reader_seam.rs", 1),
+        ],
+    },
+    ModuleSites {
+        module: "reader_seam",
+        home: "omnigraph-catalog/reader_seam.rs",
+        sites: &[
+            ("lib.rs", 1),
+            ("omnigraph-catalog/branch_detail.rs", 3),
+            ("omnigraph-catalog/cleanup_release.rs", 1),
+            ("omnigraph-catalog/commit_graph.rs", 1),
+            ("omnigraph-catalog/graph.rs", 2),
+            ("omnigraph-catalog/graph_log/reader.rs", 1),
+            ("omnigraph-catalog/lib.rs", 20),
+            ("omnigraph-catalog/retention.rs", 4),
+            ("omnigraph-catalog/schema_publication.rs", 2),
+            ("omnigraph-catalog/state.rs", 3),
+            ("omnigraph-catalog/tests.rs", 1),
+            ("omnigraph-catalog/unattached.rs", 2),
+            ("omnigraph-catalog/unpublished.rs", 3),
+            ("reader_seam.rs", 1),
+        ],
+    },
+];
 
-/// Every second implementation of the publisher trait, by file and type.
-const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] =
-    &[("omnigraph-catalog/publisher_seam.rs", "ForwardingPublisher")];
+/// Every second implementation of the publisher trait, by file and type: none,
+/// since the graph log commits through the first writer's `CommitPoint`; the
+/// registry stays for the next implementation and for a harness forwarder.
+const SECOND_PUBLISHER_IMPLS: &[(&str, &str)] = &[];
 
-/// The first publisher's files: `publisher.rs`, `commit.rs` and the modules
-/// only those two use.
+/// Every implementation of the commit point the first writer's loop commits
+/// through, by file and type: the chain's own and the graph log's.
+const COMMIT_POINT_IMPLS: &[(&str, &str)] = &[
+    ("omnigraph-catalog/chain_commit.rs", "ChainCommit"),
+    ("omnigraph-catalog/graph_log/publisher.rs", "GraphLogCommit"),
+];
+
+/// Every second implementation of the reader trait, by file and type.
+const SECOND_READER_IMPLS: &[(&str, &str)] = &[
+    ("omnigraph-catalog/graph_log/reader.rs", "LogReader"),
+    ("omnigraph-catalog/reader_seam.rs", "ForwardingReader"),
+];
+
+/// The row readers. Outside tests only the files of `ROW_READER_MENTIONS` name
+/// one; every other file reads a served version's rows through the reader
+/// seam's chooser.
+const ROW_READERS: &[&str] = &[
+    "read_manifest_rows",
+    "read_manifest_rows_and_batch",
+    "read_manifest_rows_projected",
+    "read_manifest_rows_with_contract",
+    "read_manifest_rows_with_contract_and_batch",
+    "read_schema_contract_row",
+    "read_cold_registry",
+];
+const FIRST_READER_FILE: &str = "omnigraph-catalog/state.rs";
+
+/// How often each file that names a row reader does, tests aside: the first
+/// writer's three, whose reads are steps of a publication, the log's store,
+/// which reads the checkpoint version a pointer names, and the first reader's.
+const ROW_READER_MENTIONS: &[(&str, usize)] = &[
+    ("omnigraph-catalog/chain_commit.rs", 2),
+    ("omnigraph-catalog/commit.rs", 1),
+    ("omnigraph-catalog/graph_log/log.rs", 1),
+    ("omnigraph-catalog/publisher.rs", 5),
+    (FIRST_READER_FILE, 13),
+];
+
+/// The scans under the row readers, private to the first reader's file, with
+/// Lance's own `scan`, and how often that file names one: each definition and
+/// each reader or scan built on one.
+const SCANS_UNDER_THE_ROW_READERS: &[&str] = &[
+    "scan_manifest_rows",
+    "scan_rows_and_batches",
+    "hot_scanner",
+    "scan",
+];
+const SCAN_MENTIONS_IN_THE_FIRST_READER: usize = 12;
+
+/// How often `ast` names each of `names` outside test-only items. A macro's
+/// arguments are read as expressions when they parse as a list of them and as
+/// words otherwise, so a name inside a macro is never missed.
+fn mentions(ast: &syn::File, names: &[&str]) -> BTreeMap<String, usize> {
+    struct Mentions<'n> {
+        names: &'n [&'n str],
+        found: BTreeMap<String, usize>,
+    }
+    impl Mentions<'_> {
+        fn record(&mut self, word: &str) {
+            if self.names.contains(&word) {
+                *self.found.entry(word.to_string()).or_default() += 1;
+            }
+        }
+    }
+    impl<'ast> Visit<'ast> for Mentions<'_> {
+        fn visit_ident(&mut self, identifier: &'ast syn::Ident) {
+            self.record(&identifier.to_string());
+        }
+
+        fn visit_item_mod(&mut self, node: &'ast syn::ItemMod) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_mod(self, node);
+            }
+        }
+
+        fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_fn(self, node);
+            }
+        }
+
+        fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_impl(self, node);
+            }
+        }
+
+        fn visit_impl_item_fn(&mut self, node: &'ast syn::ImplItemFn) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_impl_item_fn(self, node);
+            }
+        }
+
+        fn visit_item_use(&mut self, node: &'ast syn::ItemUse) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_use(self, node);
+            }
+        }
+
+        fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+            if !cfg_requires_test(&node.attrs) {
+                visit::visit_item_macro(self, node);
+            }
+        }
+
+        fn visit_macro(&mut self, node: &'ast syn::Macro) {
+            match Punctuated::<Expr, Token![,]>::parse_terminated.parse2(node.tokens.clone()) {
+                Ok(arguments) => arguments
+                    .iter()
+                    .for_each(|argument| self.visit_expr(argument)),
+                Err(_) => node
+                    .tokens
+                    .to_string()
+                    .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                    .for_each(|word| self.record(word)),
+            }
+        }
+    }
+    let mut walk = Mentions {
+        names,
+        found: BTreeMap::new(),
+    };
+    walk.visit_file(ast);
+    walk.found
+}
+
+#[test]
+fn a_catalog_read_outside_the_first_reader_passes_the_reader_seam() {
+    let src = engine_src_root();
+    let mut readers = BTreeMap::new();
+    let mut scans = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, true) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        if relative == FIRST_READER_FILE {
+            scans = mentions(&ast, SCANS_UNDER_THE_ROW_READERS);
+        }
+        let named = mentions(&ast, ROW_READERS);
+        if !named.is_empty() {
+            readers.insert(relative, named);
+        }
+    }
+    let per_file = readers
+        .iter()
+        .map(|(file, named)| (file.as_str(), named.values().sum::<usize>()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(
+        per_file,
+        ROW_READER_MENTIONS
+            .iter()
+            .copied()
+            .collect::<BTreeMap<_, _>>(),
+        "a read of catalog rows goes through `reader_seam::reader`: outside tests only the \
+         first reader's file, the first writer's three and the log's store name a row reader, \
+         each as often as registered; found by file and reader:\n{readers:#?}"
+    );
+    assert_eq!(
+        scans.values().sum::<usize>(),
+        SCAN_MENTIONS_IN_THE_FIRST_READER,
+        "the first reader's file names a scan where it defines one and where a row reader or a \
+         scan is built on one; a helper of that file that reads rows asks \
+         `reader_seam::chain`:\n{scans:#?}"
+    );
+}
+
+#[test]
+fn the_reader_rule_counts_a_name_in_code_and_not_in_text_or_tests() {
+    let source = r#"
+        use crate::state::read_manifest_rows;
+        fn as_a_value() {
+            let read = read_manifest_rows;
+            let _ = futures::join!(read_cold_registry(a, b));
+        }
+        fn as_text() {
+            let _ = "read_manifest_rows(";
+            /* read_manifest_rows( */
+        }
+        #[cfg(test)]
+        mod tests {
+            fn on_a_fixture() {
+                read_manifest_rows();
+            }
+        }
+    "#;
+    assert_eq!(
+        mentions(&parse_rust_source(source, "fixture"), ROW_READERS),
+        BTreeMap::from([
+            ("read_cold_registry".to_string(), 1),
+            ("read_manifest_rows".to_string(), 2),
+        ])
+    );
+}
+
+/// The first publisher's files: `publisher.rs`, `commit.rs`, the chain's
+/// commit point and the modules only those use.
 const FIRST_PUBLISHER_FILES: &[&str] = &[
+    "omnigraph-catalog/chain_commit.rs",
     "omnigraph-catalog/commit.rs",
     "omnigraph-catalog/publisher.rs",
 ];
@@ -6737,9 +6844,9 @@ fn identifier_count(ast: &syn::File, expected: &str) -> usize {
 }
 
 #[test]
-fn a_second_publisher_module_is_named_at_its_registered_sites_alone() {
+fn a_second_module_is_named_at_its_registered_sites_alone() {
     let src = engine_src_root();
-    for registered in SECOND_PUBLISHER_MODULES {
+    for registered in SECOND_MODULES {
         let mut observed = BTreeMap::new();
         for (relative, file) in labeled_scan_files(&src, false) {
             if relative == registered.home {
@@ -6796,6 +6903,255 @@ fn impl_blocks(items: &[Item]) -> Vec<&syn::ItemImpl> {
 
 #[test]
 fn a_second_publisher_names_every_method_of_the_publisher_trait() {
+    every_method_named(
+        "omnigraph-catalog/publisher.rs",
+        "ManifestBatchPublisher",
+        SECOND_PUBLISHER_IMPLS,
+    );
+}
+
+#[test]
+fn a_second_reader_names_every_method_of_the_reader_trait() {
+    every_method_named(
+        "omnigraph-catalog/reader_seam.rs",
+        "ManifestRowsReader",
+        SECOND_READER_IMPLS,
+    );
+}
+
+/// The handles the catalog hands the engine for a graph's manifest: structs
+/// of the catalog crate, whose every file is read for what they hand out.
+const MANIFEST_HANDLE_TYPES: &[&str] = &["CapturedManifestProbe", "PinnedGraphManifest"];
+const MANIFEST_HANDLE_CRATE: &str = "omnigraph-catalog/";
+
+/// Whether `node`, visited by `visit`, names the identifier `expected`.
+fn names_identifier(expected: &str, visit: impl FnOnce(&mut dyn FnMut(&syn::Ident))) -> bool {
+    let mut found = false;
+    visit(&mut |identifier| {
+        if identifier == expected {
+            found = true;
+        }
+    });
+    found
+}
+
+/// A visitor that hands every identifier it meets to its closure.
+struct Identifiers<'a>(&'a mut dyn FnMut(&syn::Ident));
+
+impl<'ast> Visit<'ast> for Identifiers<'_> {
+    fn visit_ident(&mut self, identifier: &'ast syn::Ident) {
+        (self.0)(identifier);
+    }
+}
+
+fn type_names(ty: &Type, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| Identifiers(on_ident).visit_type(ty))
+}
+
+fn signature_names(signature: &syn::Signature, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| {
+        Identifiers(on_ident).visit_signature(signature)
+    })
+}
+
+fn path_names(path: &syn::Path, expected: &str) -> bool {
+    names_identifier(expected, |on_ident| Identifiers(on_ident).visit_path(path))
+}
+
+/// Whether a trait impl carries `expected` where a caller reaches it through
+/// the trait: the trait's path, the type, an associated type, a signature.
+fn trait_impl_surface_names(implementation: &syn::ItemImpl, expected: &str) -> bool {
+    implementation
+        .trait_
+        .as_ref()
+        .is_some_and(|(_, path, _)| path_names(path, expected))
+        || type_names(&implementation.self_ty, expected)
+        || implementation.items.iter().any(|item| match item {
+            syn::ImplItem::Type(associated) => type_names(&associated.ty, expected),
+            syn::ImplItem::Fn(function) => signature_names(&function.sig, expected),
+            _ => false,
+        })
+}
+
+/// What `files` call `Dataset`: the name, every `use … as` rename of a name
+/// already in the set and every type alias whose target names one.
+fn dataset_names(files: &[(String, syn::File)]) -> BTreeSet<String> {
+    struct Aliases<'n> {
+        known: &'n BTreeSet<String>,
+        found: BTreeSet<String>,
+    }
+    impl<'ast> Visit<'ast> for Aliases<'_> {
+        fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+            if self.known.contains(&node.ident.to_string()) {
+                self.found.insert(node.rename.to_string());
+            }
+        }
+
+        fn visit_item_type(&mut self, node: &'ast syn::ItemType) {
+            if self.known.iter().any(|name| type_names(&node.ty, name)) {
+                self.found.insert(node.ident.to_string());
+            }
+        }
+    }
+    let mut names = BTreeSet::from(["Dataset".to_string()]);
+    loop {
+        let mut aliases = Aliases {
+            known: &names,
+            found: BTreeSet::new(),
+        };
+        for (_, ast) in files {
+            aliases.visit_file(ast);
+        }
+        let found = aliases.found;
+        if found.is_subset(&names) {
+            return names;
+        }
+        names.extend(found);
+    }
+}
+
+#[test]
+fn a_rename_or_an_alias_of_the_dataset_is_one_of_its_names() {
+    let source = "use lance::Dataset as Anchor; type Opened = Arc<Anchor>; type Count = u64;";
+    let files = [("fixture".to_string(), parse_rust_source(source, "fixture"))];
+    assert_eq!(
+        dataset_names(&files),
+        BTreeSet::from(["Anchor", "Dataset", "Opened"].map(String::from))
+    );
+}
+
+/// A manifest handle's public surface names no `Dataset`, by that name or an
+/// alias of it: the engine reads a number and a branch from it and asks the
+/// catalog for the rest, so a format with no `__manifest` serves the same handle.
+#[test]
+fn a_manifest_handle_hands_the_engine_no_dataset() {
+    let src = engine_src_root();
+    let mut defined = BTreeSet::new();
+    let mut leaks = Vec::new();
+    let files = labeled_scan_files(&src, false)
+        .into_iter()
+        .map(|(file, source)| {
+            let contents = std::fs::read_to_string(&source)
+                .unwrap_or_else(|error| panic!("failed to read {file}: {error}"));
+            let ast = parse_rust_source(&contents, &file);
+            (file, ast)
+        })
+        .collect::<Vec<_>>();
+    let dataset = dataset_names(&files);
+    let handed_out = |names: &dyn Fn(&str) -> bool| dataset.iter().find(|name| names(name));
+    for (file, ast) in &files {
+        if !file.starts_with(MANIFEST_HANDLE_CRATE) {
+            continue;
+        }
+        for item in &ast.items {
+            let Item::Struct(definition) = item else {
+                continue;
+            };
+            let owner = definition.ident.to_string();
+            if !MANIFEST_HANDLE_TYPES.contains(&owner.as_str()) {
+                continue;
+            }
+            defined.insert(owner.clone());
+            for field in &definition.fields {
+                if matches!(field.vis, Visibility::Public(_))
+                    && let Some(named) = handed_out(&|name| type_names(&field.ty, name))
+                {
+                    let field = field
+                        .ident
+                        .as_ref()
+                        .map_or_else(String::new, ToString::to_string);
+                    leaks.push(format!(
+                        "{file}: public field `{field}` of {owner} names `{named}`"
+                    ));
+                }
+            }
+        }
+        for implementation in impl_blocks(&ast.items) {
+            if let Some((_, path, _)) = &implementation.trait_ {
+                let handle = MANIFEST_HANDLE_TYPES.iter().find(|handle| {
+                    type_names(&implementation.self_ty, handle) || path_names(path, handle)
+                });
+                if let Some(handle) = handle
+                    && let Some(named) =
+                        handed_out(&|name| trait_impl_surface_names(implementation, name))
+                {
+                    leaks.push(format!("{file}: a trait impl on {handle} names `{named}`"));
+                }
+                continue;
+            }
+            let Some(owner) = type_final_ident(&implementation.self_ty) else {
+                continue;
+            };
+            if !MANIFEST_HANDLE_TYPES.contains(&owner.to_string().as_str()) {
+                continue;
+            }
+            for item in &implementation.items {
+                if let syn::ImplItem::Fn(function) = item
+                    && matches!(function.vis, Visibility::Public(_))
+                    && let Some(named) = handed_out(&|name| signature_names(&function.sig, name))
+                {
+                    leaks.push(format!(
+                        "{file}: `{owner}::{}` names `{named}`",
+                        function.sig.ident
+                    ));
+                }
+            }
+        }
+    }
+    assert_eq!(
+        defined,
+        MANIFEST_HANDLE_TYPES
+            .iter()
+            .map(ToString::to_string)
+            .collect::<BTreeSet<_>>(),
+        "every manifest handle is a top-level struct of the catalog crate"
+    );
+    assert!(
+        leaks.is_empty(),
+        "a manifest handle's public surface carries the catalog's dataset, under one of the names \
+         {dataset:?}; the engine takes a number and a branch and asks the catalog for the \
+         rows:\n{}",
+        leaks.join("\n")
+    );
+}
+
+#[test]
+fn every_commit_point_names_every_method_of_the_commit_point_trait() {
+    let src = engine_src_root();
+    let mut found = BTreeSet::new();
+    for (relative, file) in labeled_scan_files(&src, false) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        for implementation in impl_blocks(&ast.items) {
+            if implementation
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| syn_path_ends_with(path, &["CommitPoint"]))
+                && let Some(owner) = type_final_ident(&implementation.self_ty)
+            {
+                found.insert((relative.clone(), owner.to_string()));
+            }
+        }
+    }
+    let registered = COMMIT_POINT_IMPLS
+        .iter()
+        .map(|(file, owner)| (file.to_string(), owner.to_string()))
+        .collect::<BTreeSet<_>>();
+    assert_eq!(
+        found, registered,
+        "every implementation of `CommitPoint` is registered in `COMMIT_POINT_IMPLS`"
+    );
+    every_method_named(
+        "omnigraph-catalog/publisher.rs",
+        "CommitPoint",
+        COMMIT_POINT_IMPLS,
+    );
+}
+
+/// Every `impl <trait> for <type>` in `impls` names every method the trait
+/// declared in `trait_file` declares, each under the trait's own `cfg`.
+fn every_method_named(trait_file: &str, trait_name: &str, impls: &[(&str, &str)]) {
     let src = engine_src_root();
     let parsed = |label: &str| {
         let file = guarded_path(&src, label);
@@ -6803,11 +7159,11 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
         parse_rust_source(&contents, label)
     };
-    let declared = parsed("omnigraph-catalog/publisher.rs")
+    let declared = parsed(trait_file)
         .items
         .iter()
         .find_map(|item| match item {
-            Item::Trait(definition) if definition.ident == "ManifestBatchPublisher" => Some(
+            Item::Trait(definition) if definition.ident == trait_name => Some(
                 definition
                     .items
                     .iter()
@@ -6822,17 +7178,19 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             ),
             _ => None,
         })
-        .expect("publisher.rs declares the publisher trait");
-    for (file, owner) in SECOND_PUBLISHER_IMPLS {
+        .unwrap_or_else(|| panic!("{trait_file} declares the trait {trait_name}"));
+    for (file, owner) in impls {
         let source = parsed(file);
         let named = impl_blocks(&source.items)
             .into_iter()
             .find(|implementation| {
-                implementation.trait_.as_ref().is_some_and(|(_, path, _)| {
-                    syn_path_ends_with(path, &["ManifestBatchPublisher"])
-                }) && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
+                implementation
+                    .trait_
+                    .as_ref()
+                    .is_some_and(|(_, path, _)| syn_path_ends_with(path, &[trait_name]))
+                    && type_final_ident(&implementation.self_ty).is_some_and(|name| name == owner)
             })
-            .unwrap_or_else(|| panic!("{file} implements the publisher trait for {owner}"))
+            .unwrap_or_else(|| panic!("{file} implements {trait_name} for {owner}"))
             .items
             .iter()
             .filter_map(|item| match item {
@@ -6845,7 +7203,7 @@ fn a_second_publisher_names_every_method_of_the_publisher_trait() {
             .collect::<BTreeSet<_>>();
         assert_eq!(
             named, declared,
-            "a trait method `{owner}` leaves out runs its default body, which answers for no second publisher"
+            "a method of {trait_name} that `{owner}` leaves out runs its default body, which answers for no second implementation"
         );
     }
 }

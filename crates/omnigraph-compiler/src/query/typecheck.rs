@@ -423,10 +423,8 @@ impl TypedExpr {
         }
     }
 
-    /// The alias an unaliased meta-field projection needs: the executor keys
-    /// a projection by its physical column, which is vintage-specific, so the
-    /// logical `var.@id` rides as the alias and result columns read as the
-    /// query wrote them.
+    /// The executor keys projections by physical column. Preserve the
+    /// logical name, such as `var.@id`, as the result alias.
     pub(crate) fn meta_field_result_key(&self) -> Option<String> {
         match self {
             Self::PropAccess {

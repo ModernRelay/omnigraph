@@ -1,5 +1,5 @@
 //! The control facts a `__manifest` version carries in its version file's
-//! `config` map (RFC "Branch existence in the catalog"). Main's chain holds
+//! `config` map (ADR "Branch existence in the catalog"). Main's chain holds
 //! one `branch` row per branch lifetime under `omnigraph.branch.<native>`; the
 //! retired row is the same key with the value `-`. A branch's tree holds its
 //! tombstone under `omnigraph.tombstone`. A branch's tree starts as a shallow
@@ -205,8 +205,8 @@ impl BranchRows {
             .and_then(|native| self.live.get(native))
     }
 
-    /// Refuse a create of `target` (RFC "Branch existence in the catalog"
-    /// §Create step 2): `BranchExists` while a live row holds the name or a
+    /// Refuse a create of `target` (ADR "Branch existence in the catalog"
+    /// §Create): `BranchExists` while a live row holds the name or a
     /// name above or below it, which would share its physical Lance path.
     pub fn refuse_create_overlap(&self, target: &str) -> Result<()> {
         let target_prefix = format!("{target}/");

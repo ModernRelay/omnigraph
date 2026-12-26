@@ -54,18 +54,21 @@ The engine integration suite is grouped by behavior, not implementation module:
 | Initialization and representative journeys | `integration/lifecycle.rs`, `integration/end_to_end.rs`, `integration/composite_flow.rs`, `integration/consistency.rs` |
 | Query results and operators | `integration/aggregation.rs`, `integration/literal_filters.rs`, `integration/ordering.rs`, `integration/traversal_indexed.rs`, `integration/traversal_adaptive.rs`, `integration/proptest_equivalence.rs`; `failpoints.rs` owns the graph index build gate (concurrent misses build once), whose seams are process-wide; the `.gqt` corpus lives in `omnigraph-gqt` (`crates/omnigraph-gqt/cases/`) |
 | V2 execution and memory | `integration/engine_v2.rs`, `integration/engine_v2_memory.rs`; `integration/repro_issue_703.rs` and `integration/repro_issue_723.rs` own ignored scale symptoms |
-| Frozen engine v1, the reference | `crates/omnigraph-reference-engine/tests/frozen.rs` pins every source file's bytes; `forbidden_apis.rs` owns that `omnigraph-gqt` is the crate's only dependent and that its source names neither the engine nor the planner; the crate has no other tests, and a `.gqt` step's `--- expect same as v1` compares v2's rows with its answer |
 | V2 plan nodes' operators and the execution report | In-source `engine/report/tests.rs` owns which operator each node builds and what its row says (`ran`, `actual_rows`, `drained`); `crates/omnigraph-planner/tests/integration/lower_walk.rs` owns the walk's order and refusals; the `ran` lines of `--- expect plan` read the report of the case's own run |
 | V2 plan sufficiency: the bound plan alone reproduces a run | `crates/omnigraph/tests/integration/engine_v2_plan_replay.rs` (see [Plan replay](#plan-replay)): one query per node kind with a switch or a ladder, replayed twice through `Session::replay_bound_plan` from its serialized replay envelope, equal rows, the same trace and the same search decisions required; `crates/omnigraph-planner/tests/integration/bound_plan.rs` owns the serialized form; in-source `engine/search.rs` tests own the declared ladder's stepping; `engine/plan_source.rs` tests own that the assumed memory limit sizes the plan, the lowering and the pool |
 | V2 plan acceptance: every read plan checked against its checked query | In-source `crates/omnigraph-planner/src/validate/tests.rs` owns one broken plan per check (binding, traversal and search identity, predicate retention and origin, block strategy, row cut, order and tie-break including fused and grouped searches, projection and score origin, hydration, declared policies, full-text prerequisites), the key-narrowing conjunct admitted only with its re-derived id, exact-fragment membership over admitted and excluded forms, the derivation's rules and rejections (hydrated members included), entry parity under an exhausted limit, and the `instrument:` derivation cost curve; `engine/plan_source/key_tests.rs` owns the narrowed key on a real snapshot and its refusal when edited; `integration/engine_v2_plan_replay.rs` owns that a saved plan failing well-formedness or a requirement is a bad request at the replay door; `validate/replay.rs` and `validate/budget.rs` tests own decoding limits, version refusals and budget charges; `integration/engine_v2.rs::every_read_door_shares_one_acceptance` owns that the run, both explain doors and the inspected run accept one plan and refuse alike; GQT cases claim the scope with `validation scope <scope>` in `--- expect plan` |
-| V2 scrubbed replay: no input beside the bound plan and the snapshot reaches execution | `engine_v2_scrubbed_replay.rs` owns the mechanism (the `std::env` grep over `crates/omnigraph/src/engine/`, the replay under an ambient memory limit and an ambient `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` the plan did not capture, `ann_nprobes` as a plan field, the `profile` rows); `integration/engine_v2_plan_replay.rs` owns the snapshot pins (an edge write or an insert after planning refuses the replay); the inventory cases `cases/v2/planner/input_*.gqt` own one input class each (`engine`, `ann_nprobes`, index build state), and the clock class is owned by `integration/engine_v2_plan_replay.rs`; `integration/engine_v2_memory.rs` owns `ran id_lookup` under a refused build |
+| V2 scrubbed replay: no input beside the bound plan and the snapshot reaches execution | `engine_v2_scrubbed_replay.rs` owns the mechanism (the `std::env` grep over `crates/omnigraph/src/engine/`, the replay under an ambient memory limit and an ambient `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` the plan did not capture, `ann_nprobes` as a plan field, the `profile` rows); `integration/engine_v2_plan_replay.rs` owns the snapshot pins (an edge write or an insert after planning refuses the replay); the inventory cases `cases/v2/planner/input_*.gqt` own one input class each (`engine`, `ann_nprobes`, index build state), and the clock class is owned by `integration/engine_v2_plan_replay.rs`; `integration/engine_v2_memory.rs` owns `ran id_lookup` under a refused build the cost rule planned from an underestimate, at scale and with the pool's probes |
 | V2 declared switches: the report names the side a run took | `cases/v2/planner/switch_ran_on_the_report.gqt` (the `ran` line of `--- expect plan`); in-source `engine/report/tests.rs` owns the switch's row and a scan whose plan declares no fallback |
 | V2 cost decisions: the explain document records each | `cases/v2/planner/cost_decisions_in_the_explain_document.gqt` (the `decision` lines of `--- expect plan`): each recording pass on both of its choices; the runner's `validate_decisions` holds every inspected query's records to the document's own physical plan; `integration/engine_v2.rs::explain_records_frontier_estimates_and_honors_the_traversal_pin` owns the row form's `decisions` row and a pinned mode's absence |
+| V2 cost decisions: a harness pins one | `cases/v2/planner/cost_decisions_pinned_from_a_case.gqt` (the `--- pin` section): each recording pass pinned to the choice its rule does not make on the fixture, the rows unchanged, one loop over both access paths, and one step without pins after a pinned one, decided by the rules; `crates/omnigraph-planner/tests/query_plan/cost.rs` owns the planner's side, each of the four sites taking its pin and pushing no record, and the `pin.` entries of the assumptions: `::a_pinned_decision_replaces_its_rule_and_the_plan_lists_it` for `expand_mode` and `access_path`, which do not fire under a pin, `::a_pinned_anti_join_strategy_replaces_its_rule_both_ways` for `anti_join_strategy`, which does not either, and `::a_pinned_late_materialization_fires_only_when_its_rewrite_runs` for `late_materialization`, the one pass a pin lists as fired, when its rewrite ran; `omnigraph-gqt-core` `tests.rs::pin_section_refusals_name_the_rule` owns the section's refusals, `::an_untaken_pin_and_a_loop_value_that_is_no_choice_fail_their_step` the untaken pin, `::an_expand_mode_pin_prepares_the_indexes_without_a_traversal_header` the index preparation, `::a_pinned_steps_document_lists_its_pins` the `pins` of the step document, `::a_pinned_step_is_refused_by_the_served_and_process_routes` the two route refusals, `plan.rs::an_untaken_pin_is_named_beside_the_decisions_the_plan_records` the untaken pin's message, and `plan.rs::decisions_are_checked_against_the_physical_plan` that a pinned decision has no record |
 | V2 cost decisions: the profile makes each again from the rows the run counted | `cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt` (the `from` of the `decision` lines of `--- expect plan`): one decision per recording pass, three of them turned by the counted rows; `cases/v2/planner/cost_decisions_made_again_under_dst_replay.gqt` owns the same clause under a DST seed, a run and its replay agreeing; `engine_v2_scrubbed_replay.rs::profile_rows_carry_the_report_in_the_explain_row_schema` owns the rows' place and keys in the profile |
+| V2 run-time choices: the profile records what a run had counted when it took a side | `cases/v2/planner/run_time_choices_in_the_profile.gqt` (the tail of the `ran` clauses of `--- expect plan`): a hop switch, a start on a CSR an earlier traversal built, a one-hop switch at an input batch, a block on both sides, and a pinned hash join whose build the pool refuses; `cases/v2/planner/cost_decisions_made_again_from_counted_rows.gqt` owns the tail of a start that leaves the planned mode, beside the decision made again from the same counted row; `cases/v2/planner/run_time_choices_under_dst_replay.gqt` owns three of the tails under a DST seed, a run and its replay agreeing; `omnigraph-planner` `cost.rs` unit tests own the margin functions (`::hop_margin_holds_both_costs_and_the_ceiling`, which also holds `should_switch_to_csr` to `switch_margin`, `::start_inputs_take_the_counted_frontier_only_below_the_estimate`, `::hop_margin_reads_nothing_the_start_corrects`, `::outer_read_fetches_while_sixteen_rows_per_key_stay_under_the_table`); `omnigraph-gqt-core` `plan.rs::ran_tails_read_the_run_time_choices_of_the_nodes_last_pass` owns what each tail reads and every failing direction, and the three claim tests the tails' refusals; `engine_v2_scrubbed_replay.rs::profile_rows_carry_the_report_in_the_explain_row_schema` owns the `switch` rows' place and keys in the profile and the margin of a start and of a hop; in-source `engine/report/tests.rs::run_time_choices_fold_by_node_within_each_pass` owns the order of the report's list; `integration/engine_v2_plan_replay.rs` owns that a replay repeats, on the nodes both runs drained, the choices of a plan with one traversal and the blocks and joins of any plan; `integration/engine_v2_memory.rs::underestimated_hash_build_retries_id_lookup` owns the refusal's record on the join the rule planned |
+| V2 row estimates: every physical node carries the planner's estimate record and each decision its margin | `cases/v2/planner/row_estimates_in_the_explain_document.gqt` (the `rows <n> <kind>` lines of `--- expect plan`): a scan's exact count, a range filter's bound, a key equality's and a key list's bounds, an expand's fanout estimate, a hash join's build scan with and without a filter of its own, the expand and the scan of a correlated block under the rows of the block's input, those of a block nested in it under its own input's; `crates/omnigraph-planner/tests/query_plan/cost.rs::a_top_k_fetches_its_return_only_column_by_row_address` owns a hydration's record, which no claim line reads; `crates/omnigraph-planner/tests/query_plan/edge_selections.rs::estimate_records_carry_the_rule_its_inputs_and_the_kind` and `::estimator_keeps_a_record_per_node_and_outer_row_count` own the record's serde form and the `(LogicalId, outer_rows)` memo; `omnigraph-gqt-core` `plan.rs::estimate_claims_read_the_properties_of_the_physical_plan` owns the claim's refusals; the runner's `validate_estimates` holds every inspected query's plan to the places a record is left out, and `plan.rs::estimates_are_left_out_only_where_no_rule_gives_one` owns its refusals |
+| V2 row estimates: an expand's rows under repeated sources and an undirected hop | `cases/v2/planner/expand_rows_count_repeated_sources_and_both_ends.gqt` (the `rows <n> estimate` lines of its expands, beside the count each query returns): an input that holds one source many times, an undirected hop and its directed twin, an undirected hop range, the rows per source rounded up; `cases/v2/planner/undirected_hop_rows_choose_the_destination_access_path.gqt` owns a choice that reads the number (the destination's `access_path`, made again from the counted rows); `crates/omnigraph-planner/tests/query_plan/edge_selections.rs::issue_659_large_finite_bounds_stop_estimation_at_a_fixed_point` owns the fixed point under large hop bounds |
 | Search and physical indexes | `search.rs`, `integration/scalar_indexes.rs`, `lance_surface_guards.rs`, `integration/rrf_prefilter_gate.rs` (the rrf plan gate's differential oracle and fences), `integration/repro_issue_563.rs` (`#[ignore]`d overflow-scale symptom tier) |
 | Writes, validation, schema, and policy | `writes.rs`, `integration/validators.rs`, `schema_apply.rs`, `policy_engine_chassis.rs` |
 | Branches, snapshots, diffs, and merges | `integration/branching.rs`, `integration/point_in_time.rs`, `integration/changes.rs`, `integration/merge_truth_table.rs`, `integration/merge_fast_forward.rs` |
-| Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the RFC 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
+| Recovery and crash windows | `integration/recovery.rs`, `failpoints.rs` (including the `live_handle_*` liveness owners: a live handle writes again once faults stop, without reopening), `detached_commit_matrix.rs` (the ADR 0067 writer × window × fault × recovery-actor matrix over the insert, multi-table, load, cleanup, ensure-indices, full-text-rebuild, merge, schema-apply, optimize and Blob put and clear writers; the same-handle liveness actor runs by default and `OMNIGRAPH_MATRIX=full` adds the other-process and cleanup actors), in-source manifest/recovery tests |
 | Writer epoch: the row, the check, the holder and the claim | In-source `crates/omnigraph-catalog/src/tests.rs` (`v17_…`) owns the row's round trip, the check's outcomes, the claim's one version, two claims racing, the branch-identity precondition, a second process being a publisher with a holder registry of its own; `failpoints.rs` (`branch_claim_…`) owns the door across two real processes through the child-process helper, since the holder is process-wide: a parked publish fenced, a claim above a late write, the race, a recreated branch, a lost acknowledgement, an in-doubt claim, a write whose future is dropped after its commit, a replaced owner's delete that matches nothing in its view and its claim left in doubt, a branch its own process deletes, and what an owner reads of a bound branch another process deleted, until its next write; `policy_engine_chassis.rs` owns the `branch_claim` gate; `integration/write_cost.rs`, `integration/write_cost_s3.rs` and `integration/branch_control_cost.rs` own that a write on a held bound branch issues the requests of an unclaimed one less its head probes, and that a claim costs one publish; `integration/warm_read_cost.rs` (`held_bound_branch_…`) owns that a read there issues no probe, that a second handle of the owner process reaches its publish without one, and that a held branch that is not the bound one is read as before its claim; in-source `v17_the_holder_version_follows_each_landed_publication` owns the version the skip compares and its withdrawal by a failed or dropped attempt; `forbidden_apis.rs` owns that the claim alone writes the row and the holder, that a held head moves only where its version is recorded or withdrawn, and that a branch is retired only where its holder is dropped; DST `WorldOp::WriterClaim` (`Scenario::writer_claims`, fault-free universes only) runs claims among random operations of one process, and the `WriterClaim` rows of the [storage-cost golden](#dst-storage-cost-golden) pin a first claim's object-store calls; the `.gqt` case `held_branch_owner_reads_its_own_writes_across_restart.gqt` owns that the branch's owner reads back its own writes before and after a restart, through the `# writer: held` header pin ([GQT README](../../crates/omnigraph-gqt/README.md#plan-expectations)), which is how a case runs on a held branch; `held_branch_owner_reads_a_write_whose_publish_stays_in_doubt.gqt`, `held_branch_contended_writes_land_and_are_read.gqt` and `held_branch_write_that_fails_before_its_publish_changes_nothing.gqt` own a held publish left in doubt, held writes under contention, and a held write that fails before its publish followed by one that matches nothing; gqt-core's `writer_header_…` tests own the pin's one value, its refusal on `--store` and the runner's claim, and the bench's `raw_dataset_plan_…` and `writer_pin_is_refused_on_a_workload_file` tests the refusal of a dataset recipe and of a workload file |
 | Maintenance and substrate fences | `integration/maintenance.rs`, `lance_surface_guards.rs`, `integration/lance_version_columns.rs`, `forbidden_apis.rs` |
 | Export and lineage | `integration/export.rs`, `integration/lineage_projection.rs` |
@@ -135,7 +138,7 @@ Run this first for every Lance change:
 cargo test -p omnigraph-engine --test lance_surface_guards
 ```
 
-The guards pin only substrate behavior Omnigraph actually depends on: version and row columns, transaction witnesses, primary-key conflict filters, branch/ref cleanup, the stock-cleanup sweep of old files used only by detached versions (with the attached manifest timestamp preceding the file and the file preceding the seven-day cutoff), index coverage and segment ownership, stable row IDs, native V2 vector ordering, Blob reads through compaction, and the detached-commit privacy, twin replay and self-conflict rules that RFC 0067 builds on. If an upstream limitation disappears, remove the workaround and replace its negative guard with the native behavior the caller now requires. A persisted layout still needs its own format decision.
+The guards pin only substrate behavior Omnigraph actually depends on: version and row columns, transaction witnesses, primary-key conflict filters, branch/ref cleanup, the stock-cleanup sweep of old files used only by detached versions (with the attached manifest timestamp preceding the file and the file preceding the seven-day cutoff), index coverage and segment ownership, stable row IDs, native V2 vector ordering, Blob reads through compaction, and the detached-commit privacy, twin replay and self-conflict rules that ADR 0067 builds on. If an upstream limitation disappears, remove the workaround and replace its negative guard with the native behavior the caller now requires. A persisted layout still needs its own format decision.
 
 Qualify a dependency bump in both debug and release profiles: upstream unstable
 capabilities can have different gates under `debug_assertions`. Run the native
@@ -365,7 +368,8 @@ terminal ledger acknowledgement, same-lifetime older manifest survivors,
 replacement refusal and corrective creation in empty local settlement residue;
 `tests/identity_recovery.rs` owns current-actor authorization and adoption of a
 persisted settlement without replacing its author. CLI
-`tests/integration/cli_cluster_e2e.rs` owns the root-only deployment round trip, and
+`tests/integration/cli_cluster_e2e.rs` owns the root-only deployment round trip and
+the move of a whole cluster to a second bucket or container, and
 `tests/integration/cli_cluster.rs` owns CLI admission. Engine `tests/schema_apply.rs` owns
 strict prepared publication and settlement proofs, with actor checks in
 `tests/policy_engine_chassis.rs`; catalog tests own numeric CAS. The storage
@@ -412,36 +416,31 @@ cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_ro
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/concurrent_read_beside_publish.gqt --measure   # a `--- concurrent scripted` block: sessions overlap under its `order:` line, one cost row per session
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- cases/dst_restart_preserves_rows.gqt --measure --baseline /tmp/gqt-cost.tsv --write-baseline   # record a cost baseline anywhere on disk; --baseline alone prints the delta
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store file:///path/to/graph /path/to/queries.gqt
+cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --store /path/to/fixtures cases/dst_restart_preserves_rows.gqt --target omnigraph-engine   # the fixture graph is built once and found by later runs
 cargo run -p omnigraph-gqt --bin omnigraph-gqt -- --check cases/   # every format error of every case, each with its code and fix; runs nothing
 ```
 
 Schema and seed are optional together; a file without them needs `--store`
 and belongs outside the automatically discovered corpus. Dataset-only files
-with schema and seed may have zero steps. `--store` opens the supplied root,
-skips fixture preparation, and runs ordinary steps, including writes and
-restart, on that root. Its backend must match the declared direct-engine
-environment; DST and server targets are refused. External-store reports
+with schema and seed may have zero steps. For a file without them, `--store`
+opens the supplied root, skips fixture preparation, and runs ordinary steps,
+including writes and restart, on that root. Its backend must match the declared
+direct-engine environment; DST reads a `file://` root through and writes nothing
+to it, and server targets are refused. For a file with schema and seed, `--store`
+names a fixture store, which keeps the declared graph as a frozen base; the
+`a_fixture_store_…`, `…_base…` and `fixture_store_…` tests of
+`crates/omnigraph-gqt/tests/runner_dispatch.rs` own its options, keys, clones,
+lease and refusals, and `fixture_store_runs_against_a_bucket` needs
+`OMNIGRAPH_S3_TEST_BUCKET`. External-store reports
 cannot replay because the data is not frozen. `--measure` requires at least
 one selected DST environment; direct-only selections fail before execution.
 
-Discovery includes every `.gqt` file below `cases/`, recursively. Shared
-cases live at its root; v2-specific cases live in `v2/`, and plan assertions
-in `v2/planner/`. Every case runs on engine v2, the one engine; a
-`set engine = v2;` line some cases carry changes nothing, and directory
-placement selects nothing.
-
-A query step may end with `--- expect same as v1`, directly after its
-`--- expect shape` or `--- expect plan`. The runner then runs the step's query
-again on a copy of the case session that carries the frozen reference engine
-(`omnigraph_reference_engine::ReferenceEngine`, installed through
-`Session::with_read_executor` under the engine's `test-util` feature) and
-compares its rows with v2's, ordered or unordered as the step's rows expect
-says. A v1 error, a v1 gate refusal included, or a row difference fails the
-step. The section is refused on a mutate step, an error expect, `show` and
-`branch list`, and the DST runner skips it. The reference answers `not { ... }`
-blocks only among the correlated blocks, and refuses count predicates and a
-string `nearest` argument, so a case using those carries no
-`expect same as v1`.
+Discovery includes every `.gqt` file below `cases/`, recursively. Every
+case uses engine v2, regardless of its directory. The engine comparison
+recorded in
+[ADR 0045](../adr/0045-gq-logic-tests.md) ended with
+[GQT format 2](../../crates/omnigraph-gqt/README.md#updating-cases-to-format-2).
+The case's expected rows and column types define the result to check.
 
 Every case is its own libtest test named `case::<relative/path>.gqt`, registered
 at run time (`datatest-stable`), so the ordinary name filter selects cases, a
@@ -671,9 +670,9 @@ names a read-set conflict and applied nothing, up to the host's bound) and
 which is not, a failed block left unsettled, a refusal that repeats a token
 reaching the parent redacted, a seeded graph whose node or edge rows differ
 from the base at the frozen cluster root's build, the planning and run-option
-refusals (the older `rebuild` level planned for its records and run no more),
-the record's round trip and projection with and without the frozen cluster
-root, and the server process's start, with and without a base, readiness,
+refusals, rejection of `reset: rebuild` cases and records, the record's
+round trip and projection, refusal of missing frozen cluster evidence,
+and the server process's start, with and without a base, readiness,
 build identity, log tails and stop. `store.rs` owns the frozen cluster root's
 entry: built once by the closure the run hands in, found by the next run,
 keyed by the base and the declaration, refused on a stray object and built in
@@ -703,16 +702,15 @@ Linux), which CI's Linux runners do not; no workflow runs them. `dataset_identit
 and contained building; `gqt_runner`, `gqt_supervisor`, and `gqt_protocol` own
 operation boundaries and worker admission. `registered_fixture`, `reset`, and
 `environment` retain byte-copy, stable-path, and backend qualification checks.
-The retired `real_graph_run` and Rust fixture builder remain test oracles,
-with no production execution route.
+`archive` checks that a mixed archive with an unsupported record fails
+verification and leaves the current projection intact. `projection`
+checks that queries refuse earlier transform versions.
 
-The slow nightly GQT workflow also explicitly selects the 21 ordinary `benchmarks/fixtures` recipes, including the
-full 800,000-row D50 dataset and its 64-commit history variant with post-build assertions. Reduced legacy parity
-cases validate generator equivalence but do not stand in for that scale.
-Dataset/query catalog parsing is a normal correctness test; selected-operation
-wall-clock and unpinned benchmark counters remain report-only. The new D50
-warm prefix is 24 authored aggregate reads, a distinct cache program from
-the retired Rust scans.
+The slow nightly GQT workflow selects 21 ordinary `benchmarks/fixtures`
+recipes, including the full 800,000-row D50 dataset and its 64-commit history
+variant with post-build assertions. `gqt_tests` checks the D50 publication
+recipe directly. Catalog parsing is a correctness test. Wall-clock measurements
+and unpinned benchmark counters remain report-only.
 
 Registered FinBench uses the ordinary `gqt-v1` suite with a logical reference,
 schema-less GQT preparation, and `--fixture ID=BUNDLE`. Current registered sources must be main-only,

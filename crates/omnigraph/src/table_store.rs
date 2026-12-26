@@ -540,7 +540,7 @@ pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool 
         })
 }
 
-/// The ids a delete commit removed, recorded at staging for change discovery (RFC
+/// The ids a delete commit removed, recorded at staging for change discovery (ADR
 /// "Detached-only tables"): a JSON array, inline up to [`DELETED_IDS_INLINE_MAX_BYTES`]
 /// and above that in the table-relative object [`DELETED_IDS_PATH_PROPERTY`] names.
 pub(crate) const DELETED_IDS_PROPERTY: &str = "omnigraph.deleted_ids";
@@ -637,9 +637,7 @@ fn resolved_data_file_key<'a>(
 ) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
-        Some(base_id) => dataset
-            .manifest
-            .base_paths
+        Some(base_id) => omnigraph_core::branch_base::bases(dataset)
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
@@ -821,8 +819,7 @@ pub(crate) async fn row_preserving_chain(
         if read_version == 0 {
             return Ok(None);
         }
-        dataset = match dataset
-            .checkout_version(read_version)
+        dataset = match omnigraph_core::branch_base::checkout(&dataset, read_version)
             .await
             .map_err(OmniError::storage)
         {
@@ -1254,6 +1251,7 @@ struct StagedCommitMetadata {
     affected_rows: Option<RowAddrTreeMap>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StagedCommitMode {
     Generic,
@@ -2438,7 +2436,9 @@ impl TableStore {
         .await?;
         match branch {
             Some(branch) if branch != "main" => {
-                ds.checkout_branch(branch).await.map_err(OmniError::storage)
+                omnigraph_core::branch_base::checkout(&ds, (branch, None))
+                    .await
+                    .map_err(OmniError::storage)
             }
             _ => Ok(ds),
         }
@@ -2478,53 +2478,6 @@ impl TableStore {
         }
         let actual = arrow_schema::Schema::from(ds.schema());
         Ok(&actual == desired.as_ref())
-    }
-
-    /// The table's named Lance branches; `main` is not one. `cleanup` compares them
-    /// with the manifest's branches to find orphaned forks.
-    pub async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>> {
-        let ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        let branches = crate::branch_control::list_branch_contents(&ds).await?;
-        Ok(branches.into_keys().collect())
-    }
-
-    /// Drop `branch` from the dataset. A branch that is already gone is a success.
-    ///
-    /// One with referencing descendants (`RefConflict`) or a live path-child (only a
-    /// legacy graph can have one) is an ordering error. Tolerating it would let cleanup
-    /// report a reclaim that Lance skipped.
-    pub async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()> {
-        let mut ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        crate::branch_control::force_delete_branch_idempotent(&mut ds, branch).await
-    }
-
-    pub fn ensure_expected_version(
-        &self,
-        ds: &Dataset,
-        type_key: &str,
-        expected_version: u64,
-    ) -> Result<()> {
-        let actual = ds.version().version;
-        if actual != expected_version {
-            return Err(OmniError::published_dataset_version_mismatch(
-                type_key,
-                expected_version,
-                actual,
-            ));
-        }
-        Ok(())
     }
 
     pub async fn scan_batches(&self, ds: &Dataset) -> Result<Vec<RecordBatch>> {
@@ -3380,7 +3333,7 @@ impl TableStore {
         Ok(lag)
     }
 
-    /// RFC 0067: stage one `CreateIndex` that rebuilds every lagging foldable index
+    /// ADR 0067: stage one `CreateIndex` that rebuilds every lagging foldable index
     /// whole under its name.
     ///
     /// Lance's own fold (`optimize_indices`) commits linearly and merges segments in a
@@ -3730,9 +3683,8 @@ impl TableStore {
     // proves its objects younger than that before it publishes
     // (`verify_committed_objects`).
     //
-    // A read in the same query can see a staged write through
-    // `Scanner::with_fragments`: Lance's filters, vector search and full-text search
-    // all respect the fragment list they are given.
+    // Mutations read pending batches before staging. Storage tests inspect staged
+    // writes directly through `Scanner::with_fragments`.
 
     /// Stage an append. `prior_stages` holds the earlier `stage_append` results of the
     /// same query against the same dataset, and nothing else: a keyed write's fragments
@@ -4623,6 +4575,7 @@ impl TableStore {
         Ok(observe_proven_insert_raw_stream(raw))
     }
 
+    #[cfg(test)]
     /// Commit a staged write on the table's linear history.
     pub async fn commit_staged(&self, ds: Arc<Dataset>, staged: StagedWrite) -> Result<Dataset> {
         self.commit_staged_with_mode(ds, staged, StagedCommitMode::Generic)
@@ -4630,6 +4583,7 @@ impl TableStore {
             .map(|(dataset, _)| dataset)
     }
 
+    #[cfg(test)]
     /// Commit a staged effect on the linear history with no conflict retry, and return
     /// the identity of the transaction that landed.
     ///
@@ -4654,7 +4608,7 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
-    /// RFC 0067: commit a staged effect as a detached version of its base, invisible
+    /// ADR 0067: commit a staged effect as a detached version of its base, invisible
     /// until a manifest pin names it.
     ///
     /// `declared_full_text` names the table's declared full-text columns. Lance applies
@@ -4833,6 +4787,7 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
+    #[cfg(test)]
     async fn commit_staged_with_mode(
         &self,
         ds: Arc<Dataset>,
@@ -4919,7 +4874,7 @@ impl TableStore {
         Ok(plan)
     }
 
-    /// RFC 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`) and stage
+    /// ADR 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`) and stage
     /// the result as one `Rewrite`, the replacement files of remapped indexes included.
     /// `None` when the plan has no task.
     ///
@@ -5329,7 +5284,7 @@ impl TableStore {
     }
 
     /// Stage a rename as an `Operation::Project` over the same field ids, with no
-    /// fragment written: the RFC 0040 system-column upgrade's effect on one table.
+    /// fragment written: the ADR 0040 system-column upgrade's effect on one table.
     /// Nullability is asserted preserved, as Lance's own `alter_columns` does for a
     /// rename.
     pub async fn stage_rename_columns(
@@ -6085,8 +6040,7 @@ impl TableStore {
     /// keyed writes that share a key are not reconciled, because each saw only the
     /// committed snapshot. Production reads its own pending rows through
     /// [`Self::scan_with_pending`] instead.
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn scan_with_staged(
         &self,
         ds: &Dataset,
@@ -6878,8 +6832,7 @@ impl TableStore {
         RecordBatch::try_new(full.clone(), columns).map_err(OmniError::arrow_internal)
     }
 
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn count_rows_with_staged(
         &self,
         ds: &Dataset,
@@ -6974,6 +6927,7 @@ impl TableStore {
     }
 }
 
+#[cfg(test)]
 /// Only for a commit with zero retries, where a contention error proves that nothing
 /// took effect. Elsewhere the same errors stay `Storage(Precondition)`.
 fn map_lance_exact_commit_error(error: lance::Error) -> OmniError {
@@ -7627,8 +7581,7 @@ async fn scan_pending_batches(
     df.collect().await.map_err(OmniError::datafusion_internal)
 }
 
-// Only the sealed `*_with_staged` methods call this.
-#[allow(dead_code)]
+#[cfg(test)]
 fn combine_committed_with_staged(ds: &Dataset, staged: &[StagedWrite]) -> Vec<Fragment> {
     let removed: std::collections::HashSet<u64> = staged
         .iter()

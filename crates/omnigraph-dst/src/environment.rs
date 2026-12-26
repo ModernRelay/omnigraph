@@ -11,6 +11,10 @@ use omnigraph::seams::{Installed, ThreadLocal};
 use crate::harness::{UNIVERSE_STACK_BYTES, clear_process_slots};
 use crate::rand::SplitMix64;
 
+mod lance_cpu;
+
+pub use lance_cpu::atomic as atomic_lance_cpu;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UniverseProcess {
     Shared,
@@ -133,6 +137,7 @@ pub fn run_universe<E: UniverseEnvironment, S: UniverseScenario<E::Resources>>(
                     crate::entropy::arm(entropy_seed);
                 }
                 rand::rng().reseed().expect("reseed DST thread entropy");
+                let _pool = lance_cpu::Universe::enter(process);
                 let mut resources = None;
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_time()
@@ -141,10 +146,14 @@ pub fn run_universe<E: UniverseEnvironment, S: UniverseScenario<E::Resources>>(
                     .rng_seed(tokio::runtime::RngSeed::from_bytes(
                         &runtime_seed.to_le_bytes(),
                     ))
+                    .on_thread_park(lance_cpu::cycle)
+                    .on_before_task_poll(|_| lance_cpu::cycle())
+                    .on_after_task_poll(|_| lance_cpu::cycle())
                     .build_local(Default::default())
                     .expect("seeded current-thread runtime");
+                lance_cpu::own_runtime(runtime.handle().clone());
 
-                let run = runtime.block_on(Box::pin(async {
+                let run = runtime.block_on(lance_cpu::atomic(async {
                     installed._ids = Some(omnigraph::dst_ids::IDS.install(std::sync::Arc::new(
                         omnigraph::dst_ids::SeededUlids::new(ulid_seed),
                     )));

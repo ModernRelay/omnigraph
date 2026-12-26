@@ -13,6 +13,7 @@
 //! - Failed mutations and loads leave the target unchanged.
 //! - Multi-statement mutations are atomic (one commit per query).
 //! - actor_id propagates through to the commit graph.
+#![recursion_limit = "512"]
 
 mod helpers;
 
@@ -637,6 +638,60 @@ edge Has: Doc -> Tag
         "{error}"
     );
     assert_eq!(head_commit_id(uri).await, head);
+
+    // A rejected replacement can name an existing node by id or by key.
+    // When they disagree, edges to either one must be rejected, in either order.
+    let stale = r#"{"edge":"Has","id":"stale","from":"ok","to":"t1"}"#;
+    let other = r#"{"edge":"Has","id":"second","from":"other","to":"t1"}"#;
+    let conflict = r#"{"type":"Doc","id":"ok","data":{"slug":"other","title":"replacement"}}"#;
+    let extra = r#"{"type":"Doc","extra":true,"data":{"slug":"ok","title":"replacement"}}"#;
+    let mistyped = r#"{"type":"Doc","id":"ok","data":{"slug":42,"title":"replacement"}}"#;
+    for records in [
+        &[stale, extra][..],
+        &[stale, mistyped],
+        &[stale, conflict, other],
+        &[other, conflict, stale],
+    ] {
+        let source = records.join("\n");
+        let total = records.len();
+        for check in [false, true] {
+            let load = |max_rejected| {
+                db.load_graph_batch_with_options_as(
+                    "main",
+                    None,
+                    &source,
+                    LoadMode::Replace,
+                    None,
+                    LoadOptions {
+                        check,
+                        ..skip(max_rejected)
+                    },
+                )
+            };
+            let report = match load(total).await.unwrap() {
+                LoadOutcome::Checked(report) if check => report,
+                LoadOutcome::NothingAccepted(report) if !check => report,
+                _ => panic!("expected all records rejected for {source}"),
+            };
+            assert_eq!(report.diagnostics.rejected_total, total);
+            assert_eq!(report.diagnostics.rejected.len(), total);
+            for (index, record) in report.diagnostics.rejected.iter().enumerate() {
+                assert_eq!(record.line, index + 1);
+                if record.line != 2 {
+                    assert_eq!(record.reason, "endpoint rejected at line 2");
+                }
+            }
+            let error = load(total - 1).await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("more than {} records were rejected", total - 1)),
+                "{error}"
+            );
+            assert_eq!(head_commit_id(uri).await, head);
+        }
+    }
+    assert_eq!(count_rows(&db, "edge:Has").await, 1);
 }
 
 /// Rust: both JSON load doors and the check/skip receipts, including the
@@ -737,7 +792,7 @@ node Unkeyed { title: String }
         assert!(rejected[1].reason.contains("title"));
         assert_eq!(rejected[2].reason, "endpoint rejected at line 3");
     }
-    // The compatibility reader uses the same mask rules as strict NDJSON.
+    // Streamed JSON and NDJSON use the same omission mask.
     db.load_jsonl(
         r#"{"type":"Doc","id":"two",
             "data":{"slug":"two","title":"final"}}
@@ -946,15 +1001,14 @@ async fn load_jsonl_source_over_load_source_max_bytes_is_refused_before_parse_is
         }
     };
 
-    // The embedded engine APIs apply no source bound of their own (the lenient loader keeps its
-    // bulk-replacement contract, the strict batch its own parse accounting): the doors do.
-    let lenient = limited
+    // Source-length limits apply at the file and transport boundaries.
+    let stream = limited
         .load("main", &oversized, LoadMode::Overwrite)
         .await
         .unwrap_err();
     assert!(
-        !matches!(lenient, OmniError::ResourceLimitExceeded { .. }),
-        "the lenient embedded loader is not source-bounded: {lenient}"
+        !matches!(stream, OmniError::ResourceLimitExceeded { .. }),
+        "the stream embedded loader is not source-bounded: {stream}"
     );
 
     // The file read the CLI door uses: a 128-byte file of invalid UTF-8 would fail the read as `Io`.
@@ -1644,6 +1698,23 @@ edge LinkZ: Zed -> Zed { n: I32? }
     );
     let before_manifest = snapshot_main(&db).await.unwrap().graph_manifest_version();
 
+    // Bulk replacement can exceed the keyed budget, but even an omitted
+    // nullable vector needs a full allocation before Arrow can store it.
+    let limited = with_setting(&db, "write_max_bytes", "4096");
+    let error = limited
+        .load_jsonl(
+            r#"{"type":"WideA","data":{"key":"omitted"}}"#,
+            LoadMode::Overwrite,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, OmniError::ResourceLimitExceeded {
+        ref resource, limit: 4096, actual: 8192
+    } if resource == "strict_input_arrow_bytes"),
+        "{error}"
+    );
+
     let mut nodes = String::new();
     let mut edges = String::new();
     for row in 0..ROWS {
@@ -1687,7 +1758,7 @@ edge LinkZ: Zed -> Zed { n: I32? }
     assert_eq!(
         refusals,
         vec![KEYED_BATCH_BYTES; 4],
-        "doors are nodes/lenient, nodes/strict, edges/lenient, edges/strict; each must refuse \
+        "doors are nodes/stream, nodes/strict, edges/stream, edges/strict; each must refuse \
          at the second wide type, before the out-of-range I32 of the last type is converted"
     );
     assert_eq!(probes.entered(), 0, "refusal must precede fragment staging");
@@ -4453,14 +4524,7 @@ query four_blob_updates($b: String) {
     );
 }
 
-/// Two `delete` ops on the same node table in one query. Pre-fix,
-/// op-2's `open_table_for_mutation` went through
-/// `open_for_mutation_on_branch` which trips `ensure_expected_version`
-/// (Lance HEAD has advanced past the manifest's pinned version after
-/// op-1's inline-commit, but the manifest hasn't moved). Post-fix,
-/// `open_table_for_mutation` reopens via `inline_committed[table_key]`
-/// at the post-delete Lance version. Test asserts both deletes succeed
-/// in one query, both rows are gone, manifest version advances by 1.
+/// Two deletes on the same node table use one pinned image and publish once.
 #[tokio::test]
 async fn multi_statement_delete_on_same_node_table() {
     let dir = tempfile::tempdir().unwrap();
@@ -4508,11 +4572,7 @@ async fn multi_statement_delete_on_same_node_table() {
     }
 }
 
-/// Cascade-then-explicit variant: deleting a node cascades to its
-/// edges, advancing Lance HEAD on the edge table. A subsequent
-/// `delete <Edge>` op in the same query must reopen at the
-/// post-cascade-commit version of the edge table — not trip
-/// `ensure_expected_version` against the manifest's pinned version.
+/// A cascade and an explicit delete on the same edge table share one pin.
 #[tokio::test]
 async fn cascade_delete_node_then_explicit_delete_edge_on_same_table() {
     const QUERY: &str = r#"
@@ -5299,21 +5359,10 @@ async fn second_sequential_update_on_same_row_succeeds() {
     );
 }
 
-// An interrupted first-write fork (create_branch succeeded, the manifest
-// publish did not) leaves a fully-formed Lance branch ref on the table that
-// the manifest never references — a "manifest-unreferenced fork". The branch
-// itself stays a valid manifest branch, so `cleanup`'s reconciler (keyed on
-// the manifest branch list) never reclaims it. Today the next write to that
-// table on that branch re-enters the fork path, `create_branch` collides, and
-// the engine wedges with "incomplete prior delete; run `omnigraph cleanup`".
-//
-// We forge that exact residue (a live `feature` branch + a directly-created
-// `feature` ref on the Person table the manifest doesn't reference) and assert
-// the next write — via both `load` and `mutate` — self-heals by reclaiming the
-// orphan fork and re-forking, rather than wedging. No process death / timing
-// needed: the forge is the post-crash state.
+// A raw table ref may have the exact name of a live graph branch. Both
+// load and mutate must stage on the inherited table without replacing it.
 #[tokio::test]
-async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
+async fn first_write_preserves_a_same_named_native_table_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -5327,27 +5376,18 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         db.uri().trim_end_matches('/'),
         person_path.trim_start_matches('/')
     );
-    {
+    let original = {
         let mut ds = lance::Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
-        ds.create_branch(&feature_native, base, None).await.unwrap();
-        assert!(
-            ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "feature")),
-            "precondition: forged orphan fork present on Person"
-        );
-    }
+        let branch = ds.create_branch(&feature_native, base, None).await.unwrap();
+        branch.branch_identifier().await.unwrap()
+    };
 
-    // load → must self-heal, not wedge with "incomplete prior delete".
     let row = r#"{"type":"Person","data":{"name":"Zoe","age":30}}"#;
     db.load_as("feature", None, row, LoadMode::Replace, None)
         .await
-        .expect("load onto a manifest-unreferenced fork must self-heal, not wedge");
+        .unwrap();
 
-    // mutate → same path, must also self-heal.
     mutate_branch(
         &db,
         "feature",
@@ -5356,9 +5396,14 @@ async fn first_write_self_heals_manifest_unreferenced_fork_on_live_branch() {
         &mixed_params(&[("$name", "Yan")], &[("$age", 41)]),
     )
     .await
-    .expect("mutate onto a manifest-unreferenced fork must self-heal");
+    .unwrap();
 
-    // The healed branch holds the new rows; main is untouched (still no Zoe/Yan).
+    let table = lance::Dataset::open(&person_uri).await.unwrap();
+    assert_eq!(
+        table.list_branches().await.unwrap()[&feature_native].identifier,
+        original
+    );
+
     let feature_people = count_rows_branch(&db, "feature", "node:Person").await;
     let main_people = count_rows(&db, "node:Person").await;
     assert!(

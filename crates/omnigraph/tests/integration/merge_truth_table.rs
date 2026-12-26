@@ -28,7 +28,7 @@
 //! * the affected graph state on `main` after a successful merge.
 //!
 //! Before the merge, every cell runs `branch_merge_dry_run` on the same
-//! inputs (RFC 0030 §8.4): it must report the merge's own outcome or conflict
+//! inputs (ADR 0030): it must report the merge's own outcome or conflict
 //! list while writing nothing to the object store and leaving `main` where it
 //! was.
 //!
@@ -626,7 +626,7 @@ fn build_case(left: OpVariant, right: OpVariant) -> MergeCase {
             InsertAliceCarol,
             Expected::Merged(GraphAssert {
                 persons: 4,
-                knows_edges: 3, // Independent ULIDs retain both unkeyed edges (RFC 0044).
+                knows_edges: 3, // Independent ULIDs retain both unkeyed edges (ADR 0044).
                 alice_age: Some(30),
                 eve_present: false,
             }),

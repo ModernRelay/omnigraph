@@ -1,0 +1,51 @@
+# issue: none
+# catalog: chain
+# notes: On a branch that exists, a mutation that names a base makes the store requests of the same
+# notes: mutation without one: the base is not read and no branch list is read. Both inserts run after a
+# notes: first write warmed the process, under the same request lines.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice"}}
+
+--- mutate
+branch create review
+
+--- expect ok
+
+--- mutate branch: review
+query warm() { insert Person { name: "bob" } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate branch: review
+query add_carol() { insert Person { name: "carol" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total = 32
+
+--- mutate branch: review from: main
+query add_dave() { insert Person { name: "dave" } }
+--- expect affected: nodes=1 edges=0
+--- expect requests
+total = 32
+
+--- query branch: review
+query people() { match { $p: Person } return { $p.name } }
+--- expect unordered
+{"p.name":"alice"}
+{"p.name":"bob"}
+{"p.name":"carol"}
+{"p.name":"dave"}
+--- expect shape
+p.name: String

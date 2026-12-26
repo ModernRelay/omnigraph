@@ -166,6 +166,9 @@ and restore the backup at the original path before checking the ID.
 Cluster inspection, deployment and serving require ledger v5. On
 `unsupported_state_version`, preserve the root and use its originating build.
 There is no in-place conversion. Use a fresh root for a new deployment.
+If an existing ledger has a missing or zero `state_revision`, stop writers,
+settle prior I/O and restore the ledger from a trusted copy. Never guess the
+revision or use `apply` to repair it.
 Retired `__cluster/recoveries/*.json` evidence blocks serving and writer admission
 for the whole cluster. Resolve it with the original build. Never remove evidence
 to force startup.
@@ -180,8 +183,8 @@ to the direct command and supply an actor permitted `branch_claim` when
 policy is installed. A direct command reuses its admission on subsequent
 opens of that root. Use `--claim` with `commit publish` when taking ownership
 to publish a proposal. Creating a proposal with `as commit` refuses the flag.
-On a cluster graph the flag claims `main` only. For a `load --from` that
-creates a branch, the actor needs `change` on the destination and
+On a cluster graph the flag claims `main` only. For a `load --from` or a
+`mutate --from` that creates a branch, the actor needs `change` on the destination and
 `branch_create` from the source to the destination before the claim.
 A merge that retires a named source with `--delete-branch` also publishes on
 `main`. A command that writes only to a named branch refuses `--claim`,
