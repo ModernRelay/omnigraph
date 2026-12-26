@@ -312,7 +312,11 @@ fn access_paths(plan: &PhysicalPlan) -> (Vec<AccessPath>, serde_json::Value) {
     let json = plan.to_json();
     let destination = &json["inputs"][0]["inputs"][0];
     let access = if destination["node"] == "HashJoin" {
-        assert_eq!(destination["fallback"], "id_lookup");
+        if destination["stream_build"] == true {
+            assert!(destination["fallback"].is_null());
+        } else {
+            assert_eq!(destination["fallback"], "id_lookup");
+        }
         serde_json::json!("hash_join")
     } else {
         assert_eq!(destination["id_restriction"], "input");

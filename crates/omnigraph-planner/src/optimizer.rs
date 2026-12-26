@@ -3346,11 +3346,25 @@ impl Lowering<'_> {
                         if let Some((rows, rule)) = scan_estimate(spec, self.source) {
                             self.estimates.insert(build, EstimateRecord { rows, rule });
                         }
+                        let stream_build = decided.is_some_and(|inputs| {
+                            crate::cost::access_path_margin(
+                                inputs.input_rows,
+                                inputs.table_rows,
+                                inputs.build_bytes,
+                                inputs.build_bytes_budget,
+                            )
+                            .stream_build()
+                        });
                         Ok(self.physical.add(PhysicalNode::HashJoin {
                             probe,
                             build,
                             binding,
-                            fallback: access.declared_fallback(),
+                            fallback: if stream_build {
+                                None
+                            } else {
+                                access.declared_fallback()
+                            },
+                            stream_build,
                         }))
                     }
                 }
@@ -4488,10 +4502,10 @@ pub fn column_statistics_needed(
             spec.projection.as_deref(),
             |_| Some(0),
         );
-        if budget == 0
-            || choose_access_path(input_rows, Some(rows), minimum, budget)
-                != Some(AccessPath::HashJoin)
-        {
+        let Some(input_rows_val) = input_rows else {
+            continue;
+        };
+        if budget == 0 || access_path_margin(input_rows_val, rows, minimum, budget).stream_build() {
             continue;
         }
         let current = build_side_bytes(
@@ -4501,8 +4515,7 @@ pub fn column_statistics_needed(
             spec.projection.as_deref(),
             |column| source.column_data_bytes(&spec.table.type_key, column),
         );
-        if choose_access_path(input_rows, Some(rows), current, budget) != Some(AccessPath::HashJoin)
-        {
+        if access_path_margin(input_rows_val, rows, current, budget).stream_build() {
             tables.insert(spec.table.type_key.clone());
         }
     }

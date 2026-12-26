@@ -890,8 +890,12 @@ physical_nodes! {
         build: NodeId,
         binding: String,
         fallback: Option<AccessPath>,
+        stream_build: bool,
     } => "HashJoin" [probe: NodeId, build: NodeId]
-        shape: PipelineShape::Streaming, sides: vec![*build], cut: None, order: order_of(*probe);
+        shape: PipelineShape::Streaming,
+        sides: vec![*build],
+        cut: None,
+        order: if *stream_build { None } else { order_of(*probe) };
     /// Fetch one side's complete rows by `_rowaddr`, one bounded chunk at a
     /// time, and re-attach them at their positions.
     HydrateByAddress {
@@ -1465,11 +1469,15 @@ impl PhysicalPlan {
                     .collect::<Vec<Value>>(),
             }),
             PhysicalNode::HashJoin {
-                binding, fallback, ..
+                binding,
+                fallback,
+                stream_build,
+                ..
             } => json!({
                 "node": "HashJoin",
                 "binding": binding,
                 "fallback": fallback,
+                "stream_build": stream_build,
             }),
             PhysicalNode::Limit { rows, .. } => json!({
                 "node": "Page", "rows": rows, "bytes": 0, "resume": null,

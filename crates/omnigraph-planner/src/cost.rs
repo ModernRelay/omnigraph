@@ -204,18 +204,26 @@ pub struct AccessPathMargin {
 }
 
 impl AccessPathMargin {
-    /// `HashJoin` when the table is within the row bound and the build side
-    /// is known to fit the budget.
+    /// `HashJoin` whenever the table is within the row bound; when the build
+    /// side exceeds `build_bytes_budget` (or its bytes are unknown), the join
+    /// streams the build side against chunked traversal keys instead of
+    /// buffering the whole destination table in memory.
     pub fn chosen(&self) -> AccessPath {
-        let few_rows = self.table_rows <= self.row_bound;
-        let fits = self
-            .build_bytes
-            .is_some_and(|bytes| bytes <= self.build_bytes_budget);
-        if few_rows && fits {
+        if self.table_rows <= self.row_bound {
             AccessPath::HashJoin
         } else {
             AccessPath::IdLookup
         }
+    }
+
+    /// Whether a chosen `HashJoin` must stream its destination (`build`)
+    /// side against chunked traversal keys because the build side's estimated
+    /// bytes exceed `build_bytes_budget` or are unknown.
+    pub fn stream_build(&self) -> bool {
+        self.table_rows <= self.row_bound
+            && !self
+                .build_bytes
+                .is_some_and(|bytes| bytes <= self.build_bytes_budget)
     }
 }
 
@@ -1697,15 +1705,19 @@ mod tests {
         assert_eq!(path(Some(1), None), None);
     }
 
-    /// A build side of exactly the budget joins; one byte more, or unknown
-    /// bytes, looks ids up; the row-ratio rule holds whatever the bytes.
+    /// Within the row bound, `HashJoin` is chosen regardless of build bytes;
+    /// `stream_build` switches on when the build side exceeds the budget or
+    /// is unknown.
     #[test]
     fn access_path_joins_only_when_the_build_side_fits_the_budget() {
         let budget = 150 * 1024 * 1024 / HASH_JOIN_POOL_DIVISOR;
         let path = |bytes| choose_access_path(Some(20_000), Some(20_000), bytes, budget);
         assert_eq!(path(Some(budget)), Some(AccessPath::HashJoin));
-        assert_eq!(path(Some(budget + 1)), Some(AccessPath::IdLookup));
-        assert_eq!(path(None), Some(AccessPath::IdLookup));
+        assert_eq!(path(Some(budget + 1)), Some(AccessPath::HashJoin));
+        assert_eq!(path(None), Some(AccessPath::HashJoin));
+        assert!(!access_path_margin(20_000, 20_000, Some(budget), budget).stream_build());
+        assert!(access_path_margin(20_000, 20_000, Some(budget + 1), budget).stream_build());
+        assert!(access_path_margin(20_000, 20_000, None, budget).stream_build());
         assert_eq!(
             choose_access_path(Some(1), Some(20), Some(0), budget),
             Some(AccessPath::IdLookup)
