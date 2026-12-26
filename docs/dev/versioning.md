@@ -13,6 +13,23 @@ version axes. Never derive one axis from another.
 | Graph storage | Only the current stamp and schema IR. No conversion or automatic migration. | [Admission and rebuild](#storage-upgrade-support-matrix) on all branches and retained commits. |
 | Lance dependency and file format | One deliberately pinned Lance family and explicit stable file version. | Lockfile, write parameters, and Lance surface guards. |
 
+## Developing against 0.19.0
+
+The next [release](../../changelog.d/release.json) after v0.18.1 is **v0.19.0**.
+Earlier edge builds used 0.18.2 as a development version. We will skip
+that patch release. Keep v0.18.1 as the base for [release notes](documentation.md#release-notes)
+so the preview includes every change since the last stable tag.
+
+When testing an integration across that boundary, check each interface
+independently.
+
+| If you maintain… | What to test |
+| --- | --- |
+| A client or SDK | Upgrade the CLI, server and HTTP client together. The [HTTP contract](#wire-compatibility) moves from `0.14` to `1`. Regenerate clients from [OpenAPI](../../openapi.json). Use the [validation routes](../user/mutations/load-check-and-report.md#check-a-load-without-writing) for load checks and send [stored query intent](../user/operations/server.md#invoke-a-stored-query) even without parameters. |
+| CLI integration tests | Settle outstanding operations with the original CLI. For v1 credential bindings, use a [fresh operator home](../user/cli/targets.md#upgrade-from-the-old-format) and restore authentication. Keep the original home intact. |
+| Importers or storage fixtures | Specify a [write mode](../user/mutations/index.md#insert-and-update-identity) on loads and checks. Exercise a fresh 0.18.1 v20 graph and rejection of a v19 graph produced by `upgrade`. Check the [storage matrix](#storage-upgrade-support-matrix) before opening a root. |
+| Query tooling | Regenerate [saved plans and replay envelopes](../user/queries/explain.md#profile). Check bound plan version 12, replay version 2 and explain version 9 separately. |
+
 ## Internal formats
 
 The [generated inventory](../../crates/omnigraph-formats/README.md) lists
