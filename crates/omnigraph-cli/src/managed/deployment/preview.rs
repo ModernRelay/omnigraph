@@ -20,6 +20,9 @@ impl Preview {
         {
             return Err(Failure::protocol());
         }
+        if body["data"]["details_withheld"] == true && !body["data"]["failure_detail"].is_null() {
+            return Err(Failure::protocol());
+        }
         let deadline = match &body["data"]["first_attempt_deadline"] {
             Value::Null if body["data"]["state"] != "capturing" => None,
             Value::String(value) => {
@@ -102,6 +105,44 @@ pub(super) async fn finish(
         "/v1/clusters/{}/plans/{}",
         context.cluster, preview.preview_id
     );
+    // A failed POST replay returns metadata. Read the original preview once
+    // under current authorization; never turn a known refusal into a new plan.
+    if body["data"]["state"] == "failed"
+        && body["data"]["failure_code"] == "native_plan_refused"
+        && Instant::now() < deadline
+    {
+        match tokio::time::timeout_at(deadline, api.request(Method::GET, &path, None, None)).await {
+            Ok(Ok(observation)) => {
+                preview
+                    .verify(&observation, context)
+                    .map_err(|error| preview.retain(error, key))?;
+                if observation["data"]["state"] != "failed"
+                    || observation["data"]["failure_code"] != body["data"]["failure_code"]
+                {
+                    return Err(preview.retain(
+                        Failure::refused(
+                            "context_mismatch",
+                            "the original preview refusal changed",
+                        ),
+                        key,
+                    ));
+                }
+                body = observation;
+            }
+            Ok(Err(error))
+                if !error.response_status.map_or_else(
+                    || error.body["type"] == "transport_failed",
+                    |status| status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+                ) =>
+            {
+                return Err(preview.retain(error, key));
+            }
+            _ => {
+                preview.diagnostic(stderr, key, format_args!("preview diagnostics unavailable; repeat with the same revision and idempotency key to read them\n"))?;
+                body["idempotency_key"] = json!(key);
+            }
+        }
+    }
     let mut observed = false;
     let mut attempted_read = false;
     loop {
@@ -194,4 +235,78 @@ pub(super) async fn finish(
             Err(_) => return preview.timed_out(body, key, stderr),
         }
     }
+}
+
+/// Human-readable only. The JSON response keeps the complete structured detail.
+pub(in crate::managed) fn human_failure(body: &Value) -> Option<String> {
+    use std::fmt::Write as _;
+
+    const MAX_LINES: usize = 32;
+    let data = &body["data"];
+    let withheld = data["details_withheld"] == true;
+    let detail = &data["failure_detail"];
+    if !withheld && !detail.is_object() {
+        return None;
+    }
+    let mut message = format!(
+        "Preview {}: {} ({})\n",
+        data["preview_id"].as_str()?,
+        data["state"].as_str()?,
+        data["failure_code"].as_str().unwrap_or("preview_failed"),
+    );
+    if withheld {
+        message.push_str("Diagnostic details withheld.\n");
+        return Some(message);
+    }
+    if data["failure_code"] == "native_intent_expired" {
+        match detail["reason"].as_str() {
+            Some("insufficient_credential_lifetime") => {
+                message.push_str(
+                    "The credential had too little time remaining to start the preview.\n",
+                );
+            }
+            Some("first_attempt_deadline_elapsed") => {
+                message.push_str("The time limit for the first preview attempt expired.\n");
+            }
+            _ => {}
+        }
+    }
+    let diagnostics = detail["diagnostics"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice);
+    for diagnostic in diagnostics.iter().take(MAX_LINES) {
+        let field = |name: &str, limit| {
+            let mut chars = diagnostic[name]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .flat_map(char::escape_debug);
+            let mut text: String = chars.by_ref().take(limit).collect();
+            if chars.next().is_some() {
+                text.push('…');
+            }
+            text
+        };
+        let severity = match diagnostic["severity"].as_str() {
+            Some("warning") => "warning",
+            Some("error") => "error",
+            _ => "diagnostic",
+        };
+        let code = field("code", 64);
+        let path = field("path", 128);
+        let description = field("message", 256);
+        if path.is_empty() {
+            let _ = writeln!(message, "  {severity} {code}: {description}");
+        } else {
+            let _ = writeln!(message, "  {severity} {code}: {description} ({path})");
+        }
+    }
+    let omitted = detail["omitted"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(diagnostics.len().saturating_sub(MAX_LINES) as u64);
+    if omitted > 0 {
+        let _ = writeln!(message, "  {omitted} more diagnostics omitted");
+    }
+    Some(message)
 }
