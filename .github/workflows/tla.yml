@@ -31,6 +31,7 @@ on:
       - "crates/omnigraph-server/src/operations.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
       - "crates/omnigraph/src/db/omnigraph/optimize.rs"
+      - "docs/rfcs/2026-11-26-graph-writes-through-one-log.md"
   push:
     branches: [main]
     paths:
@@ -54,6 +55,7 @@ on:
       - "crates/omnigraph-server/src/operations.rs"
       - "crates/omnigraph-server/src/recorded_operations.rs"
       - "crates/omnigraph/src/db/omnigraph/optimize.rs"
+      - "docs/rfcs/2026-11-26-graph-writes-through-one-log.md"
   schedule:
     - cron: "45 4 * * *"
   workflow_dispatch:
@@ -84,7 +86,7 @@ jobs:
     name: TLA+ models (full)
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
       - name: Install everystate
@@ -107,7 +109,8 @@ jobs:
       - name: Check every configuration with both checkers
         run: verification/tla/check.sh --full --checker both
       # A configuration marked `ci: manual` needs more memory than a runner
-      # holds with everystate. TLC keeps its states on disk, so it checks
-      # those here (the README states each size).
+      # can spare with everystate, or would take this job past its limit if
+      # both checkers ran it. TLC alone checks those here (the README states
+      # each size).
       - name: Check the manual configurations with TLC
         run: verification/tla/check.sh --full --manual --checker tlc
