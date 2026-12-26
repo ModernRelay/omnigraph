@@ -1833,7 +1833,7 @@
           "access"
         ],
         "summary": "What the caller's own credential may do on this graph.",
-        "description": "Evaluates the graph's installed policy for the resolved actor once per\naction, with each action's branch and target branch shaped as the route\nthat performs it shapes them. It needs no graph action itself, reads no\ngraph data, and never checks whether a named branch exists.",
+        "description": "Evaluates the graph's installed policy for the resolved actor once per\naction, with each action's branch and target branch shaped as the route\nthat performs it shapes them, and reports whether that policy protects each\nnamed branch. It needs no graph action itself, reads no graph data, and\nnever checks whether a named branch exists.",
         "operationId": "access",
         "parameters": [
           {
@@ -15230,7 +15230,7 @@
       },
       "AccessOutput": {
         "type": "object",
-        "description": "What the caller's own credential may do on one graph, by the graph's\ninstalled policy. It names actions, never the rules that allow them, and\nsays nothing about any other actor.",
+        "description": "What the caller's own credential may do on one graph, by the graph's\ninstalled policy, and whether that policy protects the branches asked\nabout. It names actions, never the rules that allow them, and says nothing\nabout any other actor.",
         "required": [
           "graph_id",
           "graph_wide",
@@ -15258,6 +15258,13 @@
             ],
             "description": "The branch asked about, when one was."
           },
+          "branch_protected": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the installed policy lists `branch` in `protected_branches`,\nthe same for every caller. Protection alone decides no action: see\n`actions`. Absent without `branch` and on a graph without a policy."
+          },
           "client_id": {
             "type": [
               "string",
@@ -15281,6 +15288,13 @@
               "null"
             ],
             "description": "The target branch asked about, when one was."
+          },
+          "target_branch_protected": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "As `branch_protected`, for `target_branch`."
           }
         }
       },

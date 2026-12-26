@@ -703,7 +703,7 @@ impl PolicyEngine {
         {
             ensure_canonical_branch_name(branch)?;
         }
-        let class = |name: Option<&str>| name.map(|name| self.protected_branches.contains(name));
+        let class = |name: Option<&str>| name.map(|name| self.is_protected(name));
         Ok(
             match self.evaluate(
                 actor_id,
@@ -746,6 +746,13 @@ impl PolicyEngine {
                 }
             },
         )
+    }
+
+    /// Whether the policy protects `branch`: whether `protected_branches`
+    /// lists that exact name. This is the class every decision gives the name,
+    /// whoever asks and whether or not the branch exists.
+    pub fn is_protected(&self, branch: &str) -> bool {
+        self.protected_branches.contains(branch)
     }
 
     /// Whether `actor_id` holds any graph-scoped action on this graph, for

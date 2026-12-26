@@ -212,6 +212,7 @@ fn snapshot_access(
         graph.to_string(),
         args.branch.clone(),
         args.target_branch.clone(),
+        engine.as_ref(),
         |access, branch, target_branch| -> Result<bool> {
             let Some(engine) = &engine else {
                 return Ok(true);
@@ -271,6 +272,7 @@ async fn store_access(
         STANDALONE_GRAPH_ID.to_string(),
         args.branch.clone(),
         args.target_branch.clone(),
+        None,
         |_, _, _| Ok::<_, color_eyre::Report>(true),
     )
 }
@@ -322,6 +324,19 @@ fn write_text(report: &AccessReport<'_>, stdout: &mut dyn Write) -> Result<()> {
     writeln!(stdout, "graph: {} ({})", access.graph_id, report.source)?;
     let graph_wide: Vec<_> = access.graph_wide.iter().collect();
     writeln!(stdout, "graph-wide: {}", names(&graph_wide))?;
+    for (branch, protected) in [
+        (&access.branch, access.branch_protected),
+        (&access.target_branch, access.target_branch_protected),
+    ] {
+        if let (Some(branch), Some(protected)) = (branch, protected) {
+            let class = if protected {
+                "protected"
+            } else {
+                "unprotected"
+            };
+            writeln!(stdout, "branch {branch}: {class}")?;
+        }
+    }
     if let Some(branch) = &access.branch {
         let (transitions, on_branch): (Vec<_>, Vec<_>) = access
             .actions

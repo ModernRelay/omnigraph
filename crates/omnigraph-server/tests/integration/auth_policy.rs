@@ -4754,7 +4754,8 @@ async fn access_reports_the_callers_own_actions_as_routes_decide_them() {
 
     // Branch-scoped grants count graph-wide only when a rule covers every
     // branch; a target-scoped grant needs its target named. Branches are
-    // judged by name: `feature` does not exist.
+    // judged by name: `feature` does not exist. Protection is the policy's
+    // class for the name, the same for both callers.
     for (token, query, expected) in [
         (
             "bruno-token",
@@ -4766,26 +4767,30 @@ async fn access_reports_the_callers_own_actions_as_routes_decide_them() {
             "bruno-token",
             "?branch=main",
             json!({"actor_id":"act-bruno","graph_id":"default","graph_wide":["read"],
-                   "branch":"main","target_branch":null,"actions":["read"]}),
+                   "branch":"main","branch_protected":true,
+                   "target_branch":null,"actions":["read"]}),
         ),
         (
             "bruno-token",
             "?branch=feature&target_branch=main",
             json!({"actor_id":"act-bruno","graph_id":"default","graph_wide":["read"],
-                   "branch":"feature","target_branch":"main","actions":["read","change"]}),
+                   "branch":"feature","branch_protected":false,
+                   "target_branch":"main","target_branch_protected":true,
+                   "actions":["read","change"]}),
         ),
         (
             "ragnor-token",
             "?branch=main",
             json!({"actor_id":"act-ragnor","graph_id":"default","graph_wide":["read","export"],
-                   "branch":"main","target_branch":null,
+                   "branch":"main","branch_protected":true,"target_branch":null,
                    "actions":["read","export","branch_delete"]}),
         ),
         (
             "ragnor-token",
             "?branch=feature&target_branch=main",
             json!({"actor_id":"act-ragnor","graph_id":"default","graph_wide":["read","export"],
-                   "branch":"feature","target_branch":"main",
+                   "branch":"feature","branch_protected":false,
+                   "target_branch":"main","target_branch_protected":true,
                    "actions":["read","export","change","branch_merge"]}),
         ),
     ] {
@@ -4814,6 +4819,8 @@ async fn access_reports_the_callers_own_actions_as_routes_decide_them() {
 
     // Each remaining action behind a scope only its own slot satisfies: a
     // route that put the branch in the other slot would report otherwise.
+    // Protection decides no action: here `change` is allowed only on the
+    // protected branch.
     let temp_slots = init_loaded_graph().await;
     let slots_policy = temp_slots.path().join("policy.yaml");
     fs::write(
@@ -4843,10 +4850,10 @@ rules:
       actors: { group: slots }
       actions: [branch_create]
       target_branch_scope: unprotected
-  - id: maintain-protected
+  - id: write-protected
     allow:
       actors: { group: slots }
-      actions: [maintain]
+      actions: [change, maintain]
       branch_scope: protected
 "#,
     )
@@ -4860,13 +4867,15 @@ rules:
         .await
         .unwrap(),
     );
-    for (query, actions) in [
+    for (query, protected, actions) in [
         (
             "?branch=main&target_branch=feature",
-            json!(["maintain", "schema_apply", "branch_create"]),
+            [true, false],
+            json!(["change", "maintain", "schema_apply", "branch_create"]),
         ),
         (
             "?branch=feature&target_branch=main",
+            [false, true],
             json!(["commit_publish", "commit_drop"]),
         ),
     ] {
@@ -4874,11 +4883,17 @@ rules:
         assert_eq!(status, StatusCode::OK, "{query}: {body}");
         assert_eq!(body["graph_wide"], json!(["invoke_query"]), "{query}");
         assert_eq!(body["actions"], actions, "{query}");
+        assert_eq!(
+            json!([body["branch_protected"], body["target_branch_protected"]]),
+            json!(protected),
+            "{query}"
+        );
     }
 
     // Without a graph policy a static token may do nothing, or only read
     // under the operator opt-in, as `authorize` decides; without
-    // authentication every graph action is open.
+    // authentication every graph action is open. No policy classifies a name,
+    // so neither reports protection.
     let temp = init_loaded_graph().await;
     let graph = graph_path(temp.path()).to_string_lossy().to_string();
     for (allow_reads, expected) in [(false, json!([])), (true, json!(["read"]))] {
@@ -4895,12 +4910,15 @@ rules:
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["graph_wide"], expected, "opt-in {allow_reads}");
         assert_eq!(body["actions"], expected, "opt-in {allow_reads}");
+        assert!(body.get("branch_protected").is_none(), "{body}");
     }
 
     let app = build_app(AppState::open(graph).await.unwrap());
     let (status, body) = access(&app, "?branch=main&target_branch=feature", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["actor_id"], Value::Null);
+    assert!(body.get("branch_protected").is_none(), "{body}");
+    assert!(body.get("target_branch_protected").is_none(), "{body}");
     assert_eq!(
         body["graph_wide"],
         json!([
