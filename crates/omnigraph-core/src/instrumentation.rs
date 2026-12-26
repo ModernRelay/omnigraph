@@ -1865,7 +1865,32 @@ pub async fn open_pinned_dataset(
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<Dataset> {
     let version = metadata.pinned_version(published)?;
-    let dataset = open_dataset(uri, VersionResolution::At(version), session, wrapper).await?;
+    let (first, hint_used) = crate::lance_clone::scope_pinned_version_location(
+        version,
+        metadata,
+        open_dataset(
+            uri,
+            VersionResolution::At(version),
+            session,
+            wrapper.clone(),
+        ),
+    )
+    .await;
+    // With an explicit manifest size, Lance skips HEAD and opens lazily; a
+    // deleted local manifest can then fail inside read_last_block as IO
+    // (`Generic ... Not found`) instead of VersionNotFound. Retry once without
+    // the hint so resolve_version_location preserves HistoricalVersionReclaimed.
+    let dataset = match first {
+        Ok(dataset) => dataset,
+        Err(error)
+            if hint_used
+                && matches!(error, OmniError::Storage(_))
+                && error.to_string().contains("failed to read manifest ") =>
+        {
+            open_dataset(uri, VersionResolution::At(version), session, wrapper).await?
+        }
+        Err(error) => return Err(error),
+    };
     metadata.check_pin(version, &dataset)?;
     Ok(dataset)
 }

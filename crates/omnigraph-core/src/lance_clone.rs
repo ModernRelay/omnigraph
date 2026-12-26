@@ -29,7 +29,76 @@ pub(crate) use tests::fresh_dataset;
 
 tokio::task_local! {
     static CLONE_CONTEXT: CloneContext;
+    static PINNED_VERSION_LOCATION: PinnedVersionLocation;
     static MANIFEST_REQUEST: (Arc<dyn CommitHandler>, ManifestRequestProbe);
+}
+
+#[derive(Clone)]
+struct PinnedVersionLocation {
+    version: u64,
+    manifest_path: String,
+    manifest_size: Option<u64>,
+    e_tag: Option<String>,
+    naming_scheme: Option<ManifestNamingScheme>,
+    used: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PinnedVersionLocation {
+    fn capture(version: u64, metadata: &crate::metadata::TableVersionMetadata) -> Self {
+        let naming_scheme = match metadata.naming_scheme() {
+            Some("V2") => Some(ManifestNamingScheme::V2),
+            Some("V1") => Some(ManifestNamingScheme::V1),
+            _ => None,
+        };
+        Self {
+            version,
+            manifest_path: metadata.manifest_path().to_string(),
+            manifest_size: metadata.manifest_size(),
+            e_tag: metadata.e_tag().map(str::to_string),
+            naming_scheme,
+            used: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn location(&self, base_path: &Path, version: u64) -> Option<ManifestLocation> {
+        if self.version != version {
+            return None;
+        }
+        let size = self.manifest_size.filter(|&size| size > 0)?;
+        let e_tag = self.e_tag.clone()?;
+        let naming_scheme = self.naming_scheme?;
+        let expected_path = naming_scheme.manifest_path(base_path, version);
+        let expected_str = expected_path.as_ref();
+        if self.manifest_path != expected_str
+            && !self.manifest_path.ends_with(&format!("/{expected_str}"))
+        {
+            return None;
+        }
+        self.used.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(ManifestLocation {
+            version,
+            path: expected_path,
+            size: Some(size),
+            naming_scheme,
+            e_tag: Some(e_tag),
+            identity: None,
+            last_modified: None,
+        })
+    }
+}
+
+/// Scope a recorded [`TableVersionMetadata`] location hint for [`open_pinned_dataset`]
+/// so Lance opens the manifest directly by size and ETag without a redundant HEAD.
+/// Returns `(output, used)` where `used` is true if the hint answered a lookup.
+pub(crate) async fn scope_pinned_version_location<F: std::future::Future>(
+    version: u64,
+    metadata: &crate::metadata::TableVersionMetadata,
+    fut: F,
+) -> (F::Output, bool) {
+    let hint = PinnedVersionLocation::capture(version, metadata);
+    let used = Arc::clone(&hint.used);
+    let output = PINNED_VERSION_LOCATION.scope(hint, fut).await;
+    (output, used.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 struct CloneContext {
@@ -461,6 +530,11 @@ impl CommitHandler for ManifestLocationCommitHandler {
         version: u64,
         object_store: &dyn RawObjectStore,
     ) -> Result<ManifestLocation> {
+        if let Ok(Some(location)) =
+            PINNED_VERSION_LOCATION.try_with(|pinned| pinned.location(base_path, version))
+        {
+            return Ok(location);
+        }
         if self.reuse_main_source_location
             && let Ok(Some(location)) =
                 CLONE_CONTEXT.try_with(|context| context.main_source_location(base_path, version))
@@ -1531,5 +1605,198 @@ mod tests {
             "{error:?}"
         );
         assert!(source.list_branches().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn issue_1250_pinned_open_uses_recorded_manifest_size_and_etag_without_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_uri = dir.path().to_str().unwrap();
+        let table_path = "nodes/doc";
+        let dataset_uri = dir.path().join(table_path);
+        let dataset_uri = dataset_uri.to_str().unwrap();
+        let dataset = fresh_dataset(dataset_uri).await;
+        let version = dataset.version().version;
+        let metadata =
+            crate::metadata::TableVersionMetadata::from_dataset(root_uri, table_path, &dataset)
+                .unwrap()
+                .with_last_linear_version(Some(version));
+        assert!(metadata.manifest_size().is_some_and(|size| size > 0));
+        assert!(metadata.e_tag().is_some());
+
+        // Verify resolve_version_location returns the recorded location without calling inner.
+        let base_path = dataset.branch_location().path;
+        let inner = Arc::new(ConfiguredBackend);
+        let handler = wrap_commit_handler(inner);
+        let raw_store = object_store::memory::InMemory::new();
+        let (resolved, used) = scope_pinned_version_location(
+            version,
+            &metadata,
+            handler.resolve_version_location(&base_path, version, &raw_store),
+        )
+        .await;
+        assert!(used);
+        let resolved = resolved.unwrap();
+        assert_eq!(resolved.version, version);
+        assert_eq!(resolved.size, metadata.manifest_size());
+        assert_eq!(resolved.e_tag.as_deref(), metadata.e_tag());
+
+        let counter = crate::logical_calls::LogicalCallCounter::default();
+        let wrapper: Arc<dyn lance::io::WrappingObjectStore> = Arc::new(counter.clone());
+        let session = Arc::new(lance::session::Session::default());
+
+        let _ = counter.take();
+        let first = crate::instrumentation::open_pinned_dataset(
+            dataset_uri,
+            version,
+            &metadata,
+            Some(&session),
+            Some(Arc::clone(&wrapper)),
+        )
+        .await
+        .unwrap();
+        let cold_counts = counter.take();
+        assert_eq!(cold_counts.head, 0, "cold pinned open must skip HEAD");
+        assert_eq!(first.version().version, version);
+        assert_eq!(
+            first.manifest_location().size,
+            metadata.manifest_size(),
+            "pinned open preserves recorded manifest size"
+        );
+        assert_eq!(first.manifest_location().e_tag.as_deref(), metadata.e_tag());
+
+        let second = crate::instrumentation::open_pinned_dataset(
+            dataset_uri,
+            version,
+            &metadata,
+            Some(&session),
+            Some(wrapper),
+        )
+        .await
+        .unwrap();
+        let warm_counts = counter.take();
+        assert_eq!(warm_counts.head, 0, "warm pinned open must skip HEAD");
+        assert_eq!(
+            warm_counts.get, 0,
+            "warm pinned open hits Lance session manifest cache"
+        );
+        assert_eq!(second.version().version, version);
+    }
+
+    #[tokio::test]
+    async fn issue_1250_pinned_open_falls_back_when_size_or_etag_missing_or_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_uri = dir.path().to_str().unwrap();
+        let table_path = "nodes/doc";
+        let dataset_uri = dir.path().join(table_path);
+        let dataset_uri = dataset_uri.to_str().unwrap();
+        let dataset = fresh_dataset(dataset_uri).await;
+        let version = dataset.version().version;
+        let base_path = dataset.branch_location().path;
+        let base_meta =
+            crate::metadata::TableVersionMetadata::from_dataset(root_uri, table_path, &dataset)
+                .unwrap()
+                .with_last_linear_version(Some(version));
+
+        // Missing size, zero size, missing e_tag, mismatched version, and mismatched path all
+        // decline the hint and fall back to inner.resolve_version_location.
+        let base_json: serde_json::Value =
+            serde_json::from_str(&base_meta.to_json_string().unwrap()).unwrap();
+        let mut no_size_json = base_json.clone();
+        no_size_json
+            .as_object_mut()
+            .unwrap()
+            .remove("manifest_size");
+        let no_size =
+            crate::metadata::TableVersionMetadata::from_json_str(&no_size_json.to_string())
+                .unwrap();
+        let mut zero_size_json = base_json.clone();
+        zero_size_json["manifest_size"] = serde_json::json!(0);
+        let zero_size =
+            crate::metadata::TableVersionMetadata::from_json_str(&zero_size_json.to_string())
+                .unwrap();
+        let mut no_etag_json = base_json.clone();
+        no_etag_json.as_object_mut().unwrap().remove("e_tag");
+        let no_etag =
+            crate::metadata::TableVersionMetadata::from_json_str(&no_etag_json.to_string())
+                .unwrap();
+        let mut wrong_path_json = base_json.clone();
+        wrong_path_json["manifest_path"] = serde_json::json!("other/table/_versions/1.manifest");
+        let wrong_path =
+            crate::metadata::TableVersionMetadata::from_json_str(&wrong_path_json.to_string())
+                .unwrap();
+        let mut wrong_scheme_json = base_json.clone();
+        wrong_scheme_json["naming_scheme"] = serde_json::json!("Unknown");
+        let wrong_scheme =
+            crate::metadata::TableVersionMetadata::from_json_str(&wrong_scheme_json.to_string())
+                .unwrap();
+
+        for bad in [&no_size, &zero_size, &no_etag, &wrong_path, &wrong_scheme] {
+            assert!(
+                PinnedVersionLocation::capture(version, bad)
+                    .location(&base_path, version)
+                    .is_none()
+            );
+        }
+        assert!(
+            PinnedVersionLocation::capture(version, &base_meta)
+                .location(&base_path, version + 1)
+                .is_none()
+        );
+
+        let counter = crate::logical_calls::LogicalCallCounter::default();
+        let wrapper: Arc<dyn lance::io::WrappingObjectStore> = Arc::new(counter.clone());
+
+        // Missing size still opens via fallback.
+        let opened = crate::instrumentation::open_pinned_dataset(
+            dataset_uri,
+            version,
+            &no_size,
+            None,
+            Some(Arc::clone(&wrapper)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.version().version, version);
+
+        // Wrong size triggers Lance's automatic retry with size=None.
+        let mut wrong_size_json = base_json;
+        wrong_size_json["manifest_size"] = serde_json::json!(17);
+        let wrong_size =
+            crate::metadata::TableVersionMetadata::from_json_str(&wrong_size_json.to_string())
+                .unwrap();
+        let opened = crate::instrumentation::open_pinned_dataset(
+            dataset_uri,
+            version,
+            &wrong_size,
+            None,
+            Some(Arc::clone(&wrapper)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.version().version, version);
+
+        // Deleted manifest preserves OmniError::HistoricalVersionReclaimed.
+        let store = dataset.object_store(None).await.unwrap();
+        store
+            .inner
+            .delete(&dataset.manifest_location().path)
+            .await
+            .unwrap();
+        let err = crate::instrumentation::open_pinned_dataset(
+            dataset_uri,
+            version,
+            &base_meta,
+            None,
+            Some(wrapper),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                crate::error::OmniError::HistoricalVersionReclaimed { .. }
+            ),
+            "expected HistoricalVersionReclaimed, got {err:?}"
+        );
     }
 }
