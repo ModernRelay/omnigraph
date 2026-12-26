@@ -33,7 +33,7 @@ use crate::error::{CompletionEvidence, OmniError, Result};
 use crate::publisher::{
     ChainCommit, ClaimIntent, CommitPoint, Committed, ForkRows, LoadedPublishState,
     PUBLISH_POST_MERGE_PRE_ACK, PUBLISH_PRE_MERGE, PUBLISH_READ_BACK, Publication, Record,
-    RowIntent, publish_outcome_in_doubt,
+    RowIntent, claim_outcome_in_doubt, publish_outcome_in_doubt,
 };
 use crate::seams::fail;
 use crate::state::{self, GraphLineageRow, ManifestRows, WriterEpochRow};
@@ -48,13 +48,13 @@ const CONTROL_ATTEMPTS: u32 = 5;
 
 /// What an entry is to the record that creates it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Create {
-    /// A publication's own entry at the number the publication took: the
-    /// entry is the commit, and a taken position loses it.
-    Exact,
-    /// A control fact's own entry (a claim, a branch's start): the entry is
-    /// the commit, at the next position after a taken one.
-    Next,
+enum Create<'a> {
+    /// A new graph commit at its assigned position.
+    Publication,
+    /// A claim leaves the graph head unchanged. Its attempt names the effect.
+    Claim(&'a str),
+    /// A branch starts on its source's existing head.
+    BranchStart,
     /// The entry over a `__manifest` version that landed: that version is
     /// the commit and crossed the publish seams, so this create crosses
     /// none; at the number the version's rows name, else the next position.
@@ -258,81 +258,58 @@ impl GraphLogCommit {
         })
     }
 
-    /// The entry at `entry`'s position after a create with no answer. A read
-    /// that fails leaves a commit in doubt, as the chain's read-back does.
-    async fn read_back(
-        store: &LogStore,
-        entry: &Entry,
-        commits: bool,
-        unanswered: &OmniError,
-    ) -> Result<Option<Entry>> {
-        store
-            .read(entry.position)
-            .await
-            .map_err(|readback_err| match commits {
-                true => publish_outcome_in_doubt(unanswered, &entry.head_commit_id, readback_err),
-                false => readback_err,
-            })
-    }
-
-    /// Create `entry` at its position, recorded as this writer's newest folded
-    /// over `full`; `false` when the position was taken. A lost acknowledgement
-    /// is read back by the head commit and, for a claim, by `attempt`'s epoch row.
+    /// Create `entry` at its position. Only a proven different winner
+    /// permits preparation at another position.
     async fn append(
         &self,
         store: &LogStore,
         entry: &Entry,
         full: &RecordBatch,
-        attempt: Option<&str>,
-        create: Create,
+        create: Create<'_>,
     ) -> Result<bool> {
         let commits = create != Create::OverLanded;
+        let encoded = entry.encode()?;
         if commits {
             fail(&PUBLISH_PRE_MERGE)
                 .map_err(|err| err.with_completion_evidence(CompletionEvidence::Unpublished))?;
         }
-        let is_ours = |back: &Entry| -> bool {
-            back.head_commit_id == entry.head_commit_id
-                && attempt.is_none_or(|attempt| {
-                    back.rows().is_ok_and(|rows| {
-                        rows.writer_epoch
-                            .as_ref()
-                            .is_some_and(|row| row.attempt_id == attempt)
-                    })
-                })
+        let put = store.append(&encoded).await;
+        let acknowledged = put.is_ok();
+        let answer = if commits {
+            put.and_then(|_| fail(&PUBLISH_POST_MERGE_PRE_ACK))
+        } else {
+            put
         };
-        match store.append(entry).await {
-            Ok(true) => {}
-            Ok(false) => {
-                store.reseed();
-                store.newest_entry().await?;
-                return Ok(false);
-            }
-            Err(err) => {
-                if commits && let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
-                    return Err(publish_outcome_in_doubt(
-                        &err,
-                        &entry.head_commit_id,
-                        readback_err,
-                    ));
+        if let Err(unanswered) = answer {
+            let resolved = async {
+                if commits {
+                    fail(&PUBLISH_READ_BACK)?;
                 }
-                match Self::read_back(store, entry, commits, &err).await? {
-                    Some(back) if is_ours(&back) => {}
-                    _ => return Err(err.with_completion_evidence(CompletionEvidence::Uncertain)),
+                store.read_back(&encoded).await
+            }
+            .await;
+            let cause = match resolved {
+                Ok(true) => None,
+                Ok(false) if !acknowledged => {
+                    store.newest_entry().await?;
+                    return Ok(false);
                 }
-            }
-        }
-        if commits && let Err(lost) = fail(&PUBLISH_POST_MERGE_PRE_ACK) {
-            if let Err(readback_err) = fail(&PUBLISH_READ_BACK) {
-                return Err(publish_outcome_in_doubt(
-                    &lost,
-                    &entry.head_commit_id,
-                    readback_err,
-                ));
-            }
-            match Self::read_back(store, entry, commits, &lost).await? {
-                Some(back) if is_ours(&back) => {}
-                _ => return Err(lost.with_completion_evidence(CompletionEvidence::Uncertain)),
+                Ok(false) => Some(OmniError::manifest_internal(format!(
+                    "log entry {} changed after acknowledgement",
+                    entry.position
+                ))),
+                Err(err) => Some(err),
+            };
+            if let Some(cause) = cause {
+                return Err(match create {
+                    Create::Publication => {
+                        publish_outcome_in_doubt(&unanswered, &entry.head_commit_id, cause)
+                    }
+                    Create::Claim(attempt) => claim_outcome_in_doubt(&unanswered, attempt, &cause),
+                    Create::BranchStart | Create::OverLanded => {
+                        cause.with_completion_evidence(CompletionEvidence::Uncertain)
+                    }
+                });
             }
         }
         store.note_appended(&entry.clone().folded_over(full.clone()));
@@ -349,8 +326,7 @@ impl GraphLogCommit {
         main: Option<&Dataset>,
         rows: &ManifestRows,
         position: Option<u64>,
-        attempt: Option<&str>,
-        create: Create,
+        create: Create<'_>,
         pointer: bool,
     ) -> Result<Option<u64>> {
         let store = self.store().await?;
@@ -395,7 +371,7 @@ impl GraphLogCommit {
                 folded: shape.since == 0 && !pointer,
                 batch: shape.batch,
             };
-            if self.append(store, &entry, &batch, attempt, create).await? {
+            if self.append(store, &entry, &batch, create).await? {
                 store.set_tail(
                     native.as_deref(),
                     Some(LogTail {
@@ -455,7 +431,7 @@ impl GraphLogCommit {
         landed: &Dataset,
         rows: &ManifestRows,
         pointer: bool,
-        create: Create,
+        create: Create<'_>,
         at: Option<u64>,
     ) -> Result<u64> {
         let main = self
@@ -464,7 +440,7 @@ impl GraphLogCommit {
             .expect("log held lock poisoned")
             .as_ref()
             .and_then(|held| held.main.clone());
-        self.append_over(landed, main.as_ref(), rows, at, None, create, pointer)
+        self.append_over(landed, main.as_ref(), rows, at, create, pointer)
             .await?
             .ok_or_else(|| Self::lost(at))
     }
@@ -648,7 +624,6 @@ impl GraphLogCommit {
                         opened.main.as_ref(),
                         &rows,
                         named,
-                        None,
                         Create::OverLanded,
                         checkpoint,
                     )
@@ -814,8 +789,7 @@ impl GraphLogCommit {
                 main.as_ref(),
                 next,
                 Some(number),
-                None,
-                Create::Exact,
+                Create::Publication,
                 false,
             )
             .await?
@@ -844,8 +818,7 @@ impl GraphLogCommit {
                 main.as_ref(),
                 rows,
                 None,
-                Some(&claim.attempt_id),
-                Create::Next,
+                Create::Claim(&claim.attempt_id),
                 false,
             )
             .await?
@@ -883,15 +856,7 @@ impl GraphLogCommit {
                 rows.branch_rows = branch_rows;
             }
             let created = self
-                .append_over(
-                    landed,
-                    main.as_ref(),
-                    rows,
-                    None,
-                    None,
-                    Create::OverLanded,
-                    false,
-                )
+                .append_over(landed, main.as_ref(), rows, None, Create::OverLanded, false)
                 .await?;
             if let Some(number) = created {
                 return Ok(number);
@@ -943,7 +908,7 @@ impl GraphLogCommit {
             .await?;
         let number = self
             .of_new_branch(native)
-            .append_first_or_next(source, &rows, pointer, Create::Next, None)
+            .append_first_or_next(source, &rows, pointer, Create::BranchStart, None)
             .await?;
         Ok(Committed::at(source.clone(), number))
     }
@@ -1068,6 +1033,7 @@ mod tests {
     use super::{GraphLogCommit, LOG_PREFIX};
     use crate::publisher::LineageIntent;
     use crate::state;
+    use crate::tests::{ManifestFault, ManifestRequestFault, file_session_with_fault};
     use crate::{HistoryReleaseBytes, ManifestCoordinator};
 
     fn any_catalog() -> Catalog {
@@ -1697,6 +1663,106 @@ mod tests {
             refused.to_string().contains("holds another entry"),
             "{refused}"
         );
+    }
+
+    async fn log_with_fault(uri: &str, fault: &ManifestRequestFault) -> ManifestCoordinator {
+        log_graph(uri).await;
+        let session = file_session_with_fault(Some(fault.clone()));
+        ManifestCoordinator::open_with_session(uri, &session)
+            .await
+            .unwrap()
+    }
+
+    /// Only the object-store boundary can hide a successful copy from the
+    /// publisher. Check its reply and the authority a fresh session sees.
+    #[tokio::test]
+    async fn recognizes_its_create_after_a_client_retry() {
+        for mode in [
+            ManifestFault::AppliedBeforeConflict,
+            ManifestFault::LostAcknowledgement,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let fault = ManifestRequestFault::new(mode);
+            let graph = log_with_fault(uri, &fault).await;
+            let intent = intent("landed");
+            let result = graph
+                .publisher()
+                .publish(&[], &HashMap::new(), Some(&intent))
+                .await;
+            assert!(fault.fired.load(std::sync::atomic::Ordering::SeqCst));
+            let reopened = ManifestCoordinator::open(uri).await.unwrap();
+            assert_eq!(reopened.version(), graph.version() + 1);
+            assert_eq!(reopened.head().graph_commit_id, intent.graph_commit_id);
+            assert_eq!(result.unwrap().number, reopened.version());
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_with_a_pending_create_preserves_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+        let graph = log_with_fault(uri, &fault).await;
+        let error = graph
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&intent("pending")))
+            .await
+            .expect_err("the position has no observable winner");
+        assert!(fault.land().await);
+        let reopened = ManifestCoordinator::open(uri).await.unwrap();
+        assert_eq!(reopened.version(), graph.version() + 1);
+        assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+        assert_eq!(
+            error.publication_id(),
+            Some(reopened.head().graph_commit_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn unsettled_claim_names_the_attempt_even_though_the_head_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+        let mut graph = log_with_fault(uri, &fault).await;
+        let error = graph.claim_writer_epoch().await.unwrap_err();
+        assert!(fault.land().await);
+        let reopened = ManifestCoordinator::open(uri).await.unwrap();
+        assert_eq!(reopened.head(), graph.head());
+        assert_eq!(reopened.version(), graph.version() + 1);
+        let store = LogStore::open(uri, &reopened.control_session(), &LOG_PREFIX)
+            .await
+            .unwrap();
+        let entry = store.read(reopened.version()).await.unwrap().unwrap();
+        let epoch = entry.rows().unwrap().writer_epoch.unwrap();
+        assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+        assert_eq!(error.publication_id(), Some(epoch.attempt_id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn read_back_checks_the_object_even_with_the_same_head_in_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        log_graph(uri).await;
+        let position = publish_many(uri, 1).await[0].number;
+        let graph = ManifestCoordinator::open(uri).await.unwrap();
+        let store = LogStore::open(uri, &graph.control_session(), &LOG_PREFIX)
+            .await
+            .unwrap();
+        let mut other = store.read(position).await.unwrap().unwrap();
+        other.base_version += 1;
+        let sent = other.encode().unwrap();
+        assert!(!store.read_back(&sent).await.unwrap());
+
+        // Leave the folded winner cached and put a real entry under the wrong name.
+        let entries = dir.path().join("__log/entries");
+        std::fs::copy(
+            entries.join(format!("{:020}", position - 1)),
+            entries.join(format!("{position:020}")),
+        )
+        .unwrap();
+        let error = store.read_back(&sent).await.unwrap_err();
+        assert!(error.to_string().contains("declares position"), "{error}");
     }
 
     /// A create the directory refuses, over a position whose object cannot be

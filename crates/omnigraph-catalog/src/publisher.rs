@@ -2026,7 +2026,7 @@ pub(crate) fn publish_outcome_in_doubt(
 /// The in-doubt outcome of a claim, which records no graph commit: keyed by
 /// the attempt id its `writer_epoch` row would carry. A later claim settles
 /// it, landing above this one if this one landed.
-fn claim_outcome_in_doubt(
+pub(crate) fn claim_outcome_in_doubt(
     original: &OmniError,
     attempt_id: &str,
     cause: &dyn std::fmt::Display,

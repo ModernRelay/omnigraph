@@ -198,3 +198,4 @@ then dated RFCs by date.
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
 | [2026-12-23](2026-12-23-lazy-branch-creation.md) | Lazy branch creation | maintainer | draft | in-progress |
 | [2026-12-23](2026-12-23-relocated-cluster-and-graph-roots.md) | Relocated cluster and graph roots | maintainer | accepted | in-progress |
+| [2026-12-25](2026-12-25-waiting-on-change-feeds.md) | Waiting on a branch change feed | maintainer | draft | not-started |
