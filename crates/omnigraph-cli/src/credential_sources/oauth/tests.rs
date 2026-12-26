@@ -145,3 +145,10 @@ fn mounted_secret_allows_oauth_characters_without_logging_or_trimming_them() {
         );
     }
 }
+
+#[test]
+fn oauth_http_client_is_reused_across_exchanges() {
+    let first = http_client().unwrap();
+    let second = http_client().unwrap();
+    assert!(std::ptr::eq(first, second));
+}
