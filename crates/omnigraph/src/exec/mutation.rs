@@ -2575,7 +2575,7 @@ impl Omnigraph {
             // `affected_edges` counts the committed edges the cascade removes;
             // the staged delete removes them at end-of-query. Exact under D₂
             // (no staged inserts can add matches mid-query). The removed node
-            // ids are read through `RemovalEdgeReads`: pushed in bounded
+            // ids are read through `KeyProbeReads`: pushed in bounded
             // chunks where an index answers them, matched in memory on the
             // fragments it leaves uncovered, never one filter over every id
             // copied per fragment (#1442). An edge that two reads find, or
@@ -2590,7 +2590,7 @@ impl Omnigraph {
                 txn.catalog.system_columns.src,
                 txn.catalog.system_columns.dst,
             );
-            let reads = crate::validate::RemovalEdgeReads::plan(
+            let reads = crate::validate::KeyProbeReads::plan(
                 edge_ds.dataset(),
                 (src, probed(src)),
                 (dst, probed(dst)),
@@ -2799,11 +2799,11 @@ async fn key_id_conjunct(
 
 /// The rows one scan of [`scan_deleted_ids`] reads: those `filter` selects on
 /// `fragments` (`None`: the whole table), or, with `matcher`, every row of
-/// `fragments` that it keeps (`crate::validate::RemovalEdgeReads`).
+/// `fragments` that it keeps (`crate::validate::KeyProbeReads`).
 struct DeletedRowsRead<'r, 'm> {
     filter: Option<Expr>,
     fragments: Option<Vec<lance_table::format::Fragment>>,
-    matcher: Option<&'r crate::validate::EndpointMatch<'m>>,
+    matcher: Option<&'r crate::validate::KeyProbeMatch<'m>>,
 }
 
 impl DeletedRowsRead<'_, '_> {

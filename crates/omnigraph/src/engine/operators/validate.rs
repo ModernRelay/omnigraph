@@ -339,7 +339,7 @@ async fn judge_after_drain(
         };
         let mut deleted = DeletedIdBudget::new(judge.write_budget);
         // What the retained-edge check holds per removed id
-        // (`validate::RemovalEdgeReads`): the id itself and its entry in the
+        // (`validate::KeyProbeReads`): the id itself and its entry in the
         // src and dst membership sets. Its pushed filters list one chunk of
         // ids per endpoint at a time, and the plan keeps the copies Lance
         // makes of them to one chunk in all, so the first chunk of ids also

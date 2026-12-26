@@ -100,29 +100,29 @@ pub(crate) enum AccessPath {
 /// and a load holds many keyed batches of `KEYED_WRITE_MAX_ROWS` rows.
 pub(crate) const PROBE_CHUNK_KEYS: usize = 8_192;
 
-/// How one node removal reads an edge table for the committed edges that
-/// touch its removed ids: the retained-edge check (an overwrite load, `load
-/// csv`, a branch merge) and the delete cascade both read through it.
+/// How a key-list read probes a Lance dataset for rows matching one or two
+/// `(column, ids)` sets: node-removal edge cascades, `@card` source counts,
+/// committed edge-id lookups, and strict-insert / upsert id probes all read
+/// through it (#1442, #1445).
 ///
 /// Lance plans a pushed filter once per fragment that no index answers it on
 /// and gives each such fragment its own copy of the filter (Lance 13
 /// `FilteredReadExec`, `plan.filters.get(&fragment_id).map(|f| (**f).clone())`),
-/// building every copy before it reads. One `src IN (every removed id)` filter
-/// therefore held removed ids times uncovered fragments, and no allowance
-/// charged it (#1442). So the removed ids are pushed to every fragment only
-/// when a BTREE on every probed endpoint covers the whole table (Lance plans
-/// no copy; [`PROBE_CHUNK_KEYS`] ids per endpoint per filter), or when one
-/// filter holds them all and the fragments that BTREE leaves uncovered, times
-/// those ids, are at most [`PROBE_CHUNK_KEYS`] copied ids per endpoint.
-/// Otherwise only the covered fragments are probed, chunk by chunk, and the
-/// uncovered ones are read once, whole, and matched in memory against the
-/// removed ids ([`EndpointMatch`]), so no uncovered fragment is read once per
-/// chunk. Memory is then one chunk's filter, at most [`PROBE_CHUNK_KEYS`]
-/// copied ids per endpoint, the removed-id sets and one batch, whatever the
-/// fragment count.
+/// building every copy before it reads. One `col IN (every id)` filter
+/// therefore held ids times uncovered fragments, and no allowance charged it.
+/// So ids are pushed to every fragment only when a BTREE on every probed
+/// column covers the whole table (Lance plans no copy; [`PROBE_CHUNK_KEYS`]
+/// ids per column per filter), or when one filter holds them all and the
+/// fragments that BTREE leaves uncovered, times those ids, are at most
+/// [`PROBE_CHUNK_KEYS`] copied ids per column. Otherwise only the covered
+/// fragments are probed, chunk by chunk, and the uncovered ones are read once,
+/// whole, and matched in memory against the id sets ([`KeyProbeMatch`]), so
+/// no uncovered fragment is read once per chunk. Memory is then one chunk's
+/// filter, at most [`PROBE_CHUNK_KEYS`] copied ids per column, the id sets
+/// and one batch, whatever the fragment count.
 /// Coverage decides cost only: every fragment is read by exactly one of the
 /// two paths, and both test the same ids.
-pub(crate) struct RemovalEdgeReads<'a> {
+pub(crate) struct KeyProbeReads<'a> {
     src: (&'a str, &'a [String]),
     dst: (&'a str, &'a [String]),
     /// The fragments the filters are pushed to: `None` for every fragment,
@@ -132,14 +132,37 @@ pub(crate) struct RemovalEdgeReads<'a> {
     matched: Vec<Fragment>,
 }
 
-impl<'a> RemovalEdgeReads<'a> {
-    /// Plan the reads of `ds` for edges whose `src.0` column holds one of
+impl<'a> KeyProbeReads<'a> {
+    /// Plan a single-column key probe of `ds` for rows whose `column` holds
+    /// one of `ids`.
+    pub(crate) async fn plan_column(
+        ds: &Dataset,
+        column: &'a str,
+        ids: &'a [String],
+    ) -> Result<Self> {
+        Self::plan(ds, (column, ids), (column, &[])).await
+    }
+
+    /// Plan the reads of `ds` for rows whose `src.0` column holds one of
     /// `src.1` or whose `dst.0` column holds one of `dst.1`.
     pub(crate) async fn plan(
         ds: &Dataset,
         src: (&'a str, &'a [String]),
         dst: (&'a str, &'a [String]),
     ) -> Result<Self> {
+        let ids = src.1.len().max(dst.1.len());
+        if ids == 0
+            || ds.fragments().is_empty()
+            || (ids <= PROBE_CHUNK_KEYS
+                && ds.fragments().len().saturating_mul(ids) <= PROBE_CHUNK_KEYS)
+        {
+            return Ok(Self {
+                src,
+                dst,
+                probed: None,
+                matched: Vec::new(),
+            });
+        }
         let probed_columns: Vec<&str> = [src, dst]
             .into_iter()
             .filter(|(_, ids)| !ids.is_empty())
@@ -159,7 +182,6 @@ impl<'a> RemovalEdgeReads<'a> {
             .iter()
             .cloned()
             .partition(|fragment| covered.contains(&fragment.id));
-        let ids = src.1.len().max(dst.1.len());
         let push_everywhere = uncovered.is_empty()
             || (ids <= PROBE_CHUNK_KEYS && uncovered.len().saturating_mul(ids) <= PROBE_CHUNK_KEYS);
         Ok(if push_everywhere {
@@ -223,7 +245,7 @@ impl<'a> RemovalEdgeReads<'a> {
 
     /// The fragments to read whole, with the matcher of their rows; `None`
     /// when every fragment is probed.
-    pub(crate) fn matched(&self) -> Option<(Vec<Fragment>, EndpointMatch<'a>)> {
+    pub(crate) fn matched(&self) -> Option<(Vec<Fragment>, KeyProbeMatch<'a>)> {
         if self.matched.is_empty() {
             return None;
         }
@@ -235,20 +257,90 @@ impl<'a> RemovalEdgeReads<'a> {
             (Some(_), false) if std::ptr::eq(self.src.1, self.dst.1) => Some((self.dst.0, None)),
             (_, false) => Some((self.dst.0, Some(set(self.dst.1)))),
         };
-        Some((self.matched.clone(), EndpointMatch { src, dst }))
+        Some((self.matched.clone(), KeyProbeMatch { src, dst }))
+    }
+
+    /// Stream every matching batch of `ds` projecting `projection`, probing
+    /// covered fragments in [`PROBE_CHUNK_KEYS`] chunks and matching uncovered
+    /// fragments in memory, stopping early if `on_batch` returns `Break(())`.
+    pub(crate) async fn scan_batches(
+        &self,
+        ds: &Dataset,
+        projection: &[&str],
+        limit_one: bool,
+        mut on_batch: impl FnMut(&RecordBatch) -> Result<std::ops::ControlFlow<()>>,
+    ) -> Result<()> {
+        for expr in self.probe_filters() {
+            let fragments = self.probe_fragments();
+            let mut stream = TableStore::scan_stream_with(
+                ds,
+                Some(projection),
+                None,
+                None,
+                false,
+                move |scanner| {
+                    scanner.filter_expr(expr);
+                    if let Some(fragments) = fragments {
+                        scanner.with_fragments(fragments);
+                    }
+                    scanner.batch_size_bytes(ID_SCAN_BATCH_BYTES);
+                    if limit_one {
+                        scanner.limit(1)?;
+                        scanner.batch_size(1);
+                        scanner.batch_readahead(1);
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                if on_batch(&batch)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        if let Some((fragments, matcher)) = self.matched() {
+            let mut stream = TableStore::scan_stream_with(
+                ds,
+                Some(projection),
+                None,
+                None,
+                false,
+                move |scanner| {
+                    scanner.with_fragments(fragments);
+                    scanner.batch_size(ID_SCAN_BATCH_ROWS);
+                    scanner.batch_size_bytes(ID_SCAN_BATCH_BYTES);
+                    Ok(())
+                },
+            )
+            .await?;
+            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+                let kept = matcher.keep(&batch)?;
+                if kept.num_rows() == 0 {
+                    continue;
+                }
+                if on_batch(&kept)?.is_break() {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
     }
 }
 
-/// The in-memory test of [`RemovalEdgeReads`] on the fragments it reads
-/// whole: an edge matches when its src is a removed src id or its dst a
-/// removed dst id, the rows the pushed filter selects elsewhere.
-pub(crate) struct EndpointMatch<'a> {
+/// The in-memory test of [`KeyProbeReads`] on the fragments it reads
+/// whole: a row matches when its probed column(s) match the probed id set(s),
+/// the rows the pushed filter selects elsewhere.
+pub(crate) struct KeyProbeMatch<'a> {
     src: Option<(&'a str, HashSet<&'a str>)>,
     /// `None` set: the src set holds the dst ids too.
     dst: Option<(&'a str, Option<HashSet<&'a str>>)>,
 }
 
-impl EndpointMatch<'_> {
+impl KeyProbeMatch<'_> {
     /// The columns a batch must carry for [`Self::keep`].
     pub(crate) fn columns(&self) -> impl Iterator<Item = &str> + '_ {
         self.src
@@ -549,8 +641,8 @@ impl<'a> CommittedState<'a> {
     }
 
     /// Committed edges `(id, src)` in `edge_table` whose id is one of `ids`,
-    /// probed in filtered scans of at most [`PROBE_CHUNK_KEYS`] ids each. An id
-    /// names at most one edge, so the result is bounded by `ids`.
+    /// read through [`KeyProbeReads`]. An id names at most one edge, so the
+    /// result is bounded by `ids`.
     async fn committed_edges_by_id(
         &self,
         edge_table: &str,
@@ -565,28 +657,31 @@ impl<'a> CommittedState<'a> {
         let Some(ds) = self.open_cardinality(edge_table).await? else {
             return Ok(Vec::new());
         };
+        let reads = KeyProbeReads::plan_column(&ds, system_columns.id, ids).await?;
         let mut out = Vec::new();
-        for chunk in ids.chunks(PROBE_CHUNK_KEYS) {
-            let expr = col(system_columns.id)
-                .in_list(chunk.iter().map(|id| lit(id.clone())).collect(), false);
-            let batches =
-                scan_filtered(&ds, &[system_columns.id, system_columns.src], expr).await?;
-            for batch in &batches {
-                let ids = string_col(batch, system_columns.id)?;
-                let srcs = string_col(batch, system_columns.src)?;
-                for i in 0..batch.num_rows() {
-                    out.push((ids.value(i).to_string(), srcs.value(i).to_string()));
-                }
-            }
-        }
+        reads
+            .scan_batches(
+                &ds,
+                &[system_columns.id, system_columns.src],
+                false,
+                |batch| {
+                    let ids = string_col(batch, system_columns.id)?;
+                    let srcs = string_col(batch, system_columns.src)?;
+                    for i in 0..batch.num_rows() {
+                        out.push((ids.value(i).to_string(), srcs.value(i).to_string()));
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+            )
+            .await?;
         Ok(out)
     }
 
     /// Committed edges of `edge_table` per source among `srcs`, an edge whose
     /// id `excluded` names (removed or re-placed by the change) left out.
-    /// The sources are probed in sorted filtered scans of at most
-    /// [`PROBE_CHUNK_KEYS`] each and the edges stream past batch by batch, so
-    /// memory holds one count per source, never the edges themselves.
+    /// Read through [`KeyProbeReads`] with sorted sources so memory holds one
+    /// chunk's filter (on covered fragments) and one count per source, never
+    /// the edges themselves or per-fragment copies of every source (#1445).
     async fn committed_source_counts(
         &self,
         edge_table: &str,
@@ -601,40 +696,32 @@ impl<'a> CommittedState<'a> {
         let Some(ds) = self.open_cardinality(edge_table).await? else {
             return Ok(counts);
         };
-        let mut sorted: Vec<&String> = srcs.iter().collect();
+        let mut sorted: Vec<String> = srcs.iter().cloned().collect();
         sorted.sort();
-        for chunk in sorted.chunks(PROBE_CHUNK_KEYS) {
-            let expr = col(system_columns.src)
-                .in_list(chunk.iter().map(|src| lit((*src).clone())).collect(), false);
-            let projection = [system_columns.id, system_columns.src];
-            let mut stream = TableStore::scan_stream_with(
+        let reads = KeyProbeReads::plan_column(&ds, system_columns.src, &sorted).await?;
+        reads
+            .scan_batches(
                 &ds,
-                Some(&projection),
-                None,
-                None,
+                &[system_columns.id, system_columns.src],
                 false,
-                move |scanner| {
-                    scanner.filter_expr(expr);
-                    Ok(())
+                |batch| {
+                    let ids = string_col(batch, system_columns.id)?;
+                    let batch_srcs = string_col(batch, system_columns.src)?;
+                    for i in 0..batch.num_rows() {
+                        if excluded(ids.value(i)) {
+                            continue;
+                        }
+                        let count = counts
+                            .entry(batch_srcs.value(i).to_string())
+                            .or_insert(0u32);
+                        *count = count.checked_add(1).ok_or_else(|| {
+                            OmniError::manifest_internal("@card edge count overflows u32")
+                        })?;
+                    }
+                    Ok(std::ops::ControlFlow::Continue(()))
                 },
             )
             .await?;
-            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-                let ids = string_col(&batch, system_columns.id)?;
-                let batch_srcs = string_col(&batch, system_columns.src)?;
-                for i in 0..batch.num_rows() {
-                    if excluded(ids.value(i)) {
-                        continue;
-                    }
-                    let count = counts
-                        .entry(batch_srcs.value(i).to_string())
-                        .or_insert(0u32);
-                    *count = count.checked_add(1).ok_or_else(|| {
-                        OmniError::manifest_internal("@card edge count overflows u32")
-                    })?;
-                }
-            }
-        }
         Ok(counts)
     }
 
@@ -674,7 +761,7 @@ impl<'a> CommittedState<'a> {
     /// Committed edges `(id, src, dst)` of `edge_table` whose src is in
     /// `src_nodes` or dst in `dst_nodes`, the edges a node removal would strand;
     /// `limit_one` reads the first alone when no delta or deletion can exempt it.
-    /// Read through [`RemovalEdgeReads`]: the removed ids are pushed in
+    /// Read through [`KeyProbeReads`]: the removed ids are pushed in
     /// bounded chunks where an index answers them, and matched in memory on
     /// the fragments it leaves uncovered, so neither memory nor the copies
     /// Lance plans grow with removed ids times fragments (#1442). An edge two
@@ -695,7 +782,7 @@ impl<'a> CommittedState<'a> {
         let Some(ds) = self.open(edge_table).await? else {
             return Ok(Vec::new());
         };
-        let reads = RemovalEdgeReads::plan(
+        let reads = KeyProbeReads::plan(
             &ds,
             (system_columns.src, src_nodes),
             (system_columns.dst, dst_nodes),
@@ -704,76 +791,29 @@ impl<'a> CommittedState<'a> {
         let projection = [system_columns.id, system_columns.src, system_columns.dst];
         let mut out = Vec::new();
         let mut found: HashSet<String> = HashSet::new();
-        let mut keep = |batch: &RecordBatch| -> Result<bool> {
-            if batch.num_rows() == 0 {
-                return Ok(false);
-            }
-            admit(batch)?;
-            let ids = string_col(batch, system_columns.id)?;
-            let srcs = string_col(batch, system_columns.src)?;
-            let dsts = string_col(batch, system_columns.dst)?;
-            for i in 0..batch.num_rows() {
-                if !found.insert(ids.value(i).to_string()) {
-                    continue;
-                }
-                out.push((
-                    ids.value(i).to_string(),
-                    srcs.value(i).to_string(),
-                    dsts.value(i).to_string(),
-                ));
-            }
-            Ok(limit_one)
-        };
-        for expr in reads.probe_filters() {
-            let fragments = reads.probe_fragments();
-            let mut stream = TableStore::scan_stream_with(
-                &ds,
-                Some(&projection),
-                None,
-                None,
-                false,
-                move |scanner| {
-                    scanner.filter_expr(expr);
-                    if let Some(fragments) = fragments {
-                        scanner.with_fragments(fragments);
+        reads
+            .scan_batches(&ds, &projection, limit_one, |batch| {
+                admit(batch)?;
+                let ids = string_col(batch, system_columns.id)?;
+                let srcs = string_col(batch, system_columns.src)?;
+                let dsts = string_col(batch, system_columns.dst)?;
+                for i in 0..batch.num_rows() {
+                    if !found.insert(ids.value(i).to_string()) {
+                        continue;
                     }
-                    if limit_one {
-                        scanner.limit(1)?;
-                        scanner.batch_size(1);
-                        scanner.batch_size_bytes(ID_SCAN_BATCH_BYTES);
-                        scanner.batch_readahead(1);
-                    }
-                    Ok(())
-                },
-            )
-            .await?;
-            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-                if keep(&batch)? {
-                    return Ok(out);
+                    out.push((
+                        ids.value(i).to_string(),
+                        srcs.value(i).to_string(),
+                        dsts.value(i).to_string(),
+                    ));
                 }
-            }
-        }
-        if let Some((fragments, matcher)) = reads.matched() {
-            let mut stream = TableStore::scan_stream_with(
-                &ds,
-                Some(&projection),
-                None,
-                None,
-                false,
-                move |scanner| {
-                    scanner.with_fragments(fragments);
-                    scanner.batch_size(ID_SCAN_BATCH_ROWS);
-                    scanner.batch_size_bytes(ID_SCAN_BATCH_BYTES);
-                    Ok(())
-                },
-            )
+                Ok(if limit_one {
+                    std::ops::ControlFlow::Break(())
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                })
+            })
             .await?;
-            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-                if keep(&matcher.keep(&batch)?)? {
-                    return Ok(out);
-                }
-            }
-        }
         Ok(out)
     }
 }
@@ -1058,7 +1098,7 @@ where
 
 #[cfg(test)]
 mod endpoint_probe_tests {
-    use super::{PROBE_CHUNK_KEYS, RemovalEdgeReads};
+    use super::{KeyProbeReads, PROBE_CHUNK_KEYS};
     use datafusion::prelude::{Expr, col, lit};
     use datafusion::scalar::ScalarValue;
 
@@ -1067,7 +1107,7 @@ mod endpoint_probe_tests {
         src: (&'a str, &'a [String]),
         dst: (&'a str, &'a [String]),
     ) -> Vec<Expr> {
-        RemovalEdgeReads {
+        KeyProbeReads {
             src,
             dst,
             probed: None,
@@ -1143,7 +1183,7 @@ mod endpoint_probe_tests {
             ]
         );
         assert!(endpoint_probe_filters(("__src", &[]), ("__dst", &[])).is_empty());
-        let none_probed = RemovalEdgeReads {
+        let none_probed = KeyProbeReads {
             src: ("__src", &one),
             dst: ("__dst", &one),
             probed: Some(Vec::new()),
@@ -1188,7 +1228,7 @@ mod endpoint_probe_tests {
         .unwrap();
         let fragment = lance_table::format::Fragment::new(0);
         let kept = |src: &[String], dst: &[String]| -> Vec<String> {
-            let reads = RemovalEdgeReads {
+            let reads = KeyProbeReads {
                 src: ("__src", src),
                 dst: ("__dst", dst),
                 probed: Some(Vec::new()),
@@ -1212,7 +1252,7 @@ mod endpoint_probe_tests {
         assert_eq!(kept(&[], &a), vec!["e3", "e4"]);
         assert_eq!(kept(&a, &b), vec!["e0", "e1"]);
         assert_eq!(kept(&a, &a), vec!["e0", "e3", "e4"]);
-        let every = RemovalEdgeReads {
+        let every = KeyProbeReads {
             src: ("__src", &a),
             dst: ("__dst", &a),
             probed: None,
@@ -1274,7 +1314,7 @@ mod endpoint_probe_tests {
             async move {
                 let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
                 let ds = snapshot.open_lance_dataset("edge:Link").await.unwrap();
-                let reads = RemovalEdgeReads::plan(&ds, ("__src", &ids), ("__dst", &ids))
+                let reads = KeyProbeReads::plan(&ds, ("__src", &ids), ("__dst", &ids))
                     .await
                     .unwrap();
                 (
@@ -1310,6 +1350,120 @@ mod endpoint_probe_tests {
             split(&one).await,
             (None, 0),
             "one id: its filter on every fragment"
+        );
+    }
+
+    /// Appending 8,192 `@card(0..1)` edges across 64 unindexed fragments routes
+    /// both the `@card` source-count probe and the strict-insert / upsert id
+    /// probes through [`KeyProbeReads`], so uncovered fragments are scanned
+    /// once and matched in memory rather than receiving per-fragment copies of
+    /// the 8,192-key filter; `@card(0..1)` and key-conflict checks still see
+    /// every committed row across both covered and uncovered fragments (#1445).
+    #[tokio::test]
+    async fn edge_append_under_card_over_unindexed_fragments_uses_coverage_split_issue_1445() {
+        use crate::db::{Omnigraph, ReadTarget};
+        use crate::loader::LoadMode;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Session::from_defaults(
+            std::sync::Arc::new(
+                Omnigraph::init(
+                    dir.path().to_str().unwrap(),
+                    "node Doc { slug: String @key }\nedge Link: Doc -> Doc @card(0..1)\n",
+                )
+                .await
+                .unwrap(),
+            ),
+            omnigraph_compiler::settings::SessionSettings::default(),
+        );
+        let total_docs = PROBE_CHUNK_KEYS + 66;
+        let nodes_jsonl: String = (0..total_docs)
+            .map(|i| format!(r#"{{"type":"Doc","data":{{"slug":"d{i:05}"}}}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.load("main", &nodes_jsonl, LoadMode::Overwrite)
+            .await
+            .unwrap();
+
+        // Create 64 unindexed edge fragments, one edge each.
+        for i in 0..64 {
+            let line = format!(r#"{{"edge":"Link","from":"d{i:05}","to":"d00000"}}"#);
+            db.load("main", &line, LoadMode::Append).await.unwrap();
+        }
+
+        let many_srcs: Vec<String> = (64..64 + PROBE_CHUNK_KEYS)
+            .map(|i| format!("d{i:05}"))
+            .collect();
+        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let ds = snapshot.open_lance_dataset("edge:Link").await.unwrap();
+        let id_plan = KeyProbeReads::plan_column(&ds, "__id", &many_srcs)
+            .await
+            .unwrap();
+        assert_eq!(id_plan.probe_fragments().map(|f| f.len()), Some(0));
+        assert_eq!(id_plan.matched().map_or(0, |(f, _)| f.len()), 64);
+        let src_plan = KeyProbeReads::plan_column(&ds, "__src", &many_srcs)
+            .await
+            .unwrap();
+        assert_eq!(src_plan.probe_fragments().map(|f| f.len()), Some(0));
+        assert_eq!(src_plan.matched().map_or(0, |(f, _)| f.len()), 64);
+
+        // Append 8,192 new @card(0..1) edges in one batch across the 64 unindexed fragments.
+        let edges_jsonl: String = (64..64 + PROBE_CHUNK_KEYS)
+            .map(|i| format!(r#"{{"edge":"Link","from":"d{i:05}","to":"d00000"}}"#))
+            .collect::<Vec<_>>()
+            .join("\n");
+        db.load("main", &edges_jsonl, LoadMode::Append)
+            .await
+            .unwrap();
+
+        // @card(0..1) still rejects a duplicate source from the unindexed fragments.
+        let dup_card = db
+            .load(
+                "main",
+                r#"{"edge":"Link","from":"d00000","to":"d00001"}"#,
+                LoadMode::Append,
+            )
+            .await;
+        assert!(dup_card.is_err(), "expected @card(0..1) violation");
+
+        // Strict insert preflight (`first_existing_id`) still catches an existing node.
+        let dup_node = db
+            .load(
+                "main",
+                r#"{"type":"Doc","data":{"slug":"d00000"}}"#,
+                LoadMode::Append,
+            )
+            .await;
+        assert!(dup_node.is_err(), "expected duplicate key refusal");
+
+        // Index the 65 fragments, then append 2 more uncovered fragments and verify the split plan.
+        db.ensure_indices_as(None).await.unwrap();
+        let tail_idx = 64 + PROBE_CHUNK_KEYS;
+        for offset in 0..2 {
+            let idx = tail_idx + offset;
+            let tail_line = format!(r#"{{"edge":"Link","from":"d{idx:05}","to":"d00000"}}"#);
+            db.load("main", &tail_line, LoadMode::Append).await.unwrap();
+        }
+
+        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let ds = snapshot.open_lance_dataset("edge:Link").await.unwrap();
+        let split_plan = KeyProbeReads::plan_column(&ds, "__src", &many_srcs)
+            .await
+            .unwrap();
+        assert_eq!(split_plan.probe_fragments().map(|f| f.len()), Some(65));
+        assert_eq!(split_plan.matched().map_or(0, |(f, _)| f.len()), 2);
+
+        // @card(0..1) also rejects a duplicate source in the uncovered tail fragment.
+        let dup_tail = db
+            .load(
+                "main",
+                &format!(r#"{{"edge":"Link","from":"d{tail_idx:05}","to":"d00001"}}"#),
+                LoadMode::Append,
+            )
+            .await;
+        assert!(
+            dup_tail.is_err(),
+            "expected @card(0..1) violation on tail fragment"
         );
     }
 
