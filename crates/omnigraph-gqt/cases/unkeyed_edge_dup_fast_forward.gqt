@@ -1,5 +1,5 @@
 # issue: none
-# notes: an unkeyed edge type is a multiset (RFC 0044): re-inserting a pair the branch inherited mints a
+# notes: an unkeyed edge type is a multiset (ADR 0044): re-inserting a pair the branch inherited mints a
 # notes: second row, the fast-forward merge carries it to main, and a restart keeps both copies.
 
 --- runner

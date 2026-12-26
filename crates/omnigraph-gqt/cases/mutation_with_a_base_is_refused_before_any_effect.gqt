@@ -1,0 +1,87 @@
+# issue: none
+# notes: A base is refused, and no branch is created, beside a mutation that does not publish to its
+# notes: branch (`as commit`, `as unattached branch`), when it is its own target, when its name is
+# notes: one no branch can have, also beside `main`, and when the new branch's name would share a
+# notes: path with a live branch.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- mutate branch: review from: main
+query propose_bob() as commit {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: a base branch applies only to a mutation that publishes to its branch
+
+--- mutate branch: review from: main
+query park_bob() as unattached branch {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: a base branch applies only to a mutation that publishes to its branch
+
+--- mutate branch: review from: review
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: branch 'review' cannot be its own base
+
+--- mutate from: old.01ARZ3NDEKTSV4RRFFQ69G5FAV
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: contains an incarnation-shaped suffix
+
+--- mutate
+branch create team
+
+--- expect ok
+
+--- mutate branch: team/a from: main
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect error: cannot create branch 'team/a' while live branch 'team' shares its physical Lance path
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "main"}
+{"name": "team"}
+
+--- expect shape
+name: String
+
+--- query
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+
+--- expect shape
+p.name: String

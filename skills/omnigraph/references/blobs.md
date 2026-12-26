@@ -89,7 +89,7 @@ in a stored URI.
 Ownership depends on the write:
 
 - `load --mode overwrite` preserves an allowed external reference;
-- insert, update, append/merge load, and branch merge copy allowed source bytes
+- insert, upsert, replace, update, incremental loads and branch merge copy allowed source bytes
   into graph-managed storage;
 - a previously stored external reference remains readable if new external
   ingress is later disabled, and exportable when it names its whole object.
@@ -125,7 +125,7 @@ CLI never follows an external URI: `get` refuses it and directs the caller to
 ## HTTP reads
 
 `GET` and `HEAD /graphs/{graph_id}/blob` take `entity`, `type`, `id`, `property`, and
-either `branch` or `snapshot`, plus the `Omnigraph-Http-Api: 0.14` header every
+either `branch` or `snapshot`, plus the `Omnigraph-Http-Api: 1` header every
 protected graph route requires (`api_contract_mismatch` without it). Managed
 values support one standard `Range`,
 `ETag`, `If-Match`, and `If-None-Match`. Treat an ETag as an opaque validator of
@@ -142,9 +142,8 @@ null cell. An admitted write finishes even if the client disconnects.
 
 ## Lifecycle
 
-A reader stays pinned to the snapshot selected when it opens. Explicit
-`cleanup` (including table versions only a deleted branch kept) can reclaim
-bytes needed by a long read, so quiesce such readers first; branch deletion and
+A managed reader keeps its captured bytes through cleanup in the same
+process. Stop readers in other processes before cleanup. Branch deletion and
 schema drops alone defer reclamation to `cleanup`. Blob-aware compaction is
 supported.
 

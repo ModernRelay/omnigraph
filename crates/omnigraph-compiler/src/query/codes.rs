@@ -1,4 +1,4 @@
-//! The catalog of query compile diagnostic codes (RFC 0047). A code is
+//! The catalog of query compile diagnostic codes (ADR 0047). A code is
 //! stable once published: its meaning is frozen, its message text may
 //! improve. `Q…` codes are the parser's, `T…` codes the typechecker's, `P…`
 //! codes the planner's; the
@@ -34,9 +34,9 @@ codes! {
     T7 = "assignment or comparison operands are invalid";
     T8 = "an aggregate argument is invalid for the aggregate function";
     T9 = "grouping is invalid or a negation block is uncorrelated";
-    T10 = "insert has no assignment";
+    T10 = "a mutation has an invalid target or no assignments";
     T11 = "a mutation property or meta-field is unavailable in this context";
-    T12 = "insert omits a required property";
+    T12 = "a mutation omits a required property or edge endpoint";
     T13 = "duplicate assignment";
     T14 = "mutation variable is not a declared parameter";
     T15 = "traversal hop bounds or nearest operands are invalid";
@@ -76,6 +76,7 @@ codes! {
     T57 = "distinct applies only to count";
     T58 = "a Boolean return item compares aggregates with constants only";
     T59 = "an rrf() ranks two bindings one traversal connects";
+    T60 = "upsert or replace targets a type without a key";
 
     // Planner. P001 and P005 are withdrawn: a ranking roots its traversal at
     // the binding it ranks, and `rrf()` arms one traversal connects are T59.

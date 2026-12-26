@@ -1,5 +1,6 @@
 # issue: none
 # notes: two readers on one handle both bind the installed state while w1 is parked at its __manifest/_versions/ put; neither waits for the writer nor for the other. After w1 returns every read sees carol.
+# catalog: chain
 
 --- runner
 timeout_ms: 10000

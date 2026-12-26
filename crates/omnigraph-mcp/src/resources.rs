@@ -39,7 +39,7 @@ pub(super) const BEST_PRACTICES: &[BestPractice] = &[
     BestPractice {
         key: "data",
         title: "Data load patterns",
-        description: "Read before calling `load`. Covers choosing `merge`, `append` or `overwrite`, the branch, load, verify, merge loop for large or risky writes, embeddings that `merge` does not recompute, and when to use `mutate` instead.",
+        description: "Read before calling `load`. Covers choosing `append`, `replace`, `upsert` or `overwrite`, the branch, load, verify, merge loop for large or risky writes, supplying precomputed embeddings, and when to use `mutate` instead.",
     },
     BestPractice {
         key: "schema",

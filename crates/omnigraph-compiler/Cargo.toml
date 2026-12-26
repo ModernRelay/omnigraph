@@ -1,6 +1,6 @@
 [package]
 name = "omnigraph-compiler"
-version = "0.18.0"
+version = "0.18.2"
 edition = "2024"
 description = "Schema/query compiler for Omnigraph. Zero Lance dependency."
 license = "MIT"
@@ -9,6 +9,7 @@ homepage = "https://github.com/ModernRelay/omnigraph"
 documentation = "https://docs.rs/omnigraph-compiler"
 
 [dependencies]
+omnigraph-formats = { path = "../omnigraph-formats", version = "0.18.2" }
 arrow-array = { workspace = true }
 arrow-ipc = { workspace = true }
 arrow-json = { workspace = true }

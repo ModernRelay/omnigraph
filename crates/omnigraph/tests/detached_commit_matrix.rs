@@ -1,4 +1,4 @@
-//! The RFC 0067 failure-window matrix: writer × window × fault × recovery
+//! The ADR 0067 failure-window matrix: writer × window × fault × recovery
 //! actor, one oracle over every cell.
 //!
 //! The windows are the seams a detached write crosses (after each table's
@@ -20,6 +20,7 @@
 //! process-global, so every writer × window point is one serial `#[test]`,
 //! which nextest runs as its own process.
 #![cfg(feature = "failpoints")]
+#![recursion_limit = "512"]
 
 mod helpers;
 
@@ -33,10 +34,7 @@ use helpers::{
     init_and_load_with_schema, mixed_params, mutate_main, read_table,
 };
 use omnigraph::BlobCell;
-use omnigraph::db::{
-    CleanupPolicyOptions, Omnigraph, PreparedSchemaApply, ReadTarget, SystemColumnUpgradeOptions,
-    SystemColumnUpgradeOutcome,
-};
+use omnigraph::db::{CleanupPolicyOptions, Omnigraph, PreparedSchemaApply, ReadTarget};
 use omnigraph::error::{ManifestErrorKind, OmniError};
 use omnigraph::loader::LoadMode;
 use omnigraph::seams::FailScenario;
@@ -55,7 +53,7 @@ const PARK_HIT_ENV: &str = "OMNIGRAPH_RFC0067_PARK_HIT";
 const PREPARED_SCHEMA_FILE: &str = "matrix-prepared-schema.json";
 /// What the child runs: one of the `Writer::child_op` strings (`insert`,
 /// `insert_and_friend`, `cleanup`, `ensure_indices`, `merge`, `schema_apply`,
-/// `prepared_schema_apply`, `optimize`, `load`, `fts_rebuild`, `system_column_upgrade`,
+/// `prepared_schema_apply`, `optimize`, `load`, `fts_rebuild`,
 /// `blob_put`, `blob_clear`).
 const OP_ENV: &str = "OMNIGRAPH_RFC0067_OP";
 
@@ -89,10 +87,6 @@ enum Writer {
     /// replaces the segments from rows through the index-maintenance
     /// machinery, so it parks on the ensure-indices seams.
     FtsRebuild,
-    /// The system-column upgrade (RFC 0040) on a graph born with the legacy
-    /// spellings: one rename-only detached Project per table, staged and
-    /// published through the schema-apply seams.
-    SystemColumnUpgrade,
     /// A Blob put replacing Alice's `photo` by exact id: one detached upsert
     /// of the carried row through the mutation seams.
     BlobPut,
@@ -176,9 +170,6 @@ impl Writer {
             Writer::Optimize => vec![PostDetached(1), PrePublish],
             Writer::Load => vec![PostDetached(1), PrePublish],
             Writer::FtsRebuild => vec![PostDetached(1), PrePublish],
-            // The upgrade stages one detached commit per table; park after
-            // the first and the second to leave a half-staged tail.
-            Writer::SystemColumnUpgrade => vec![PostDetached(1), PostDetached(2), PrePublish],
             Writer::BlobPut | Writer::BlobClear => vec![PostDetached(1), PrePublish],
             Writer::CarriedInsert => vec![PostDetached(1), PrePublish],
         }
@@ -196,7 +187,6 @@ impl Writer {
             Writer::Optimize => "optimize",
             Writer::Load => "load",
             Writer::FtsRebuild => "fts_rebuild",
-            Writer::SystemColumnUpgrade => "system_column_upgrade",
             Writer::BlobPut => "blob_put",
             Writer::BlobClear => "blob_clear",
             Writer::CarriedInsert => "carried_insert",
@@ -209,10 +199,7 @@ impl Window {
     fn seam(self, writer: Writer) -> (&'static str, u64) {
         let index = matches!(writer, Writer::EnsureIndices | Writer::FtsRebuild);
         let merge = writer == Writer::Merge;
-        let schema = matches!(
-            writer,
-            Writer::SchemaApply | Writer::PreparedSchemaApply | Writer::SystemColumnUpgrade
-        );
+        let schema = matches!(writer, Writer::SchemaApply | Writer::PreparedSchemaApply);
         let optimize = writer == Writer::Optimize;
         match self {
             Window::PostDetached(n) if optimize => {
@@ -417,10 +404,6 @@ async fn load_two(db: &Session, name: &str) -> omnigraph::error::Result<()> {
     db.load_jsonl(&payload, LoadMode::Append).await.map(|_| ())
 }
 
-fn upgrade_execute() -> SystemColumnUpgradeOptions {
-    SystemColumnUpgradeOptions { check: false }
-}
-
 fn reclaim_everything() -> CleanupPolicyOptions {
     CleanupPolicyOptions {
         keep_versions: Some(1),
@@ -508,10 +491,6 @@ fn rfc0067_matrix_child_process() {
                 "load" => load_two(&db, &name).await,
                 "fts_rebuild" => db
                     .rebuild_full_text_indices_on_as("main", None)
-                    .await
-                    .map(|_| ()),
-                "system_column_upgrade" => db
-                    .upgrade_system_columns(upgrade_execute())
                     .await
                     .map(|_| ()),
                 "blob_put" => put_photo(&db, &name).await,
@@ -618,7 +597,7 @@ async fn cleanup_retains_live_branch_staging_until_owner_recreation() {
             "feature",
             None,
             r#"{"type":"Person","data":{"name":"Grace","age":37}}"#,
-            LoadMode::Merge,
+            LoadMode::Replace,
             None,
         )
         .await;
@@ -702,19 +681,7 @@ async fn run_cell(
     let cell = format!("cell {index}: {writer:?} {window:?} {fault:?} {recovery:?}");
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap().to_string();
-    // The upgrade writer needs a graph born with the legacy system-column
-    // spellings; every other writer starts from the standard fixture.
-    let db = if writer == Writer::SystemColumnUpgrade {
-        let db = helpers::session(
-            Omnigraph::init_with_legacy_system_columns_for_tests(&root, helpers::TEST_SCHEMA)
-                .await
-                .unwrap(),
-        );
-        db.load_jsonl(helpers::TEST_DATA, LoadMode::Overwrite)
-            .await
-            .unwrap();
-        db
-    } else if matches!(writer, Writer::BlobPut | Writer::BlobClear) {
+    let db = if matches!(writer, Writer::BlobPut | Writer::BlobClear) {
         init_and_load_with_schema(&dir, &photo_schema()).await
     } else {
         init_and_load(&dir).await
@@ -763,7 +730,7 @@ async fn run_cell(
             &format!(
                 "{{\"type\": \"Person\", \"data\": {{\"name\": \"m{index}_fts\", \"city\": \"machine learning\"}}}}"
             ),
-            LoadMode::Merge,
+            LoadMode::Replace,
         )
         .await
         .unwrap();
@@ -828,10 +795,6 @@ async fn run_cell(
                 Writer::Load => load_two(&db, &write_name).await,
                 Writer::FtsRebuild => db
                     .rebuild_full_text_indices_on_as("main", None)
-                    .await
-                    .map(|_| ()),
-                Writer::SystemColumnUpgrade => db
-                    .upgrade_system_columns(upgrade_execute())
                     .await
                     .map(|_| ()),
                 Writer::BlobPut => put_photo(&db, &write_name).await,
@@ -920,10 +883,7 @@ async fn run_cell(
                 std::fs::write(barrier.join("go"), b"1").unwrap();
                 let out = child.wait_with_output().unwrap();
                 acknowledged = out.status.success();
-                if matches!(
-                    writer,
-                    Writer::SchemaApply | Writer::PreparedSchemaApply | Writer::SystemColumnUpgrade
-                ) {
+                if matches!(writer, Writer::SchemaApply | Writer::PreparedSchemaApply) {
                     assert!(
                         !acknowledged,
                         "{cell}: the schema writer must lose to the concurrent publication"
@@ -1128,48 +1088,6 @@ async fn run_cell(
         }
         drop(fresh);
     }
-    if writer == Writer::SystemColumnUpgrade {
-        // The check preflight names the graph's vintage: AlreadyCurrent
-        // exactly when the upgrade's publication became visible.
-        let check = fresh
-            .upgrade_system_columns(SystemColumnUpgradeOptions { check: true })
-            .await
-            .unwrap_or_else(|error| panic!("{cell}: upgrade check failed: {error}"));
-        assert_eq!(
-            check.outcome == SystemColumnUpgradeOutcome::AlreadyCurrent,
-            visible,
-            "{cell}: check outcome {:?} vs visible={visible}",
-            check.outcome
-        );
-        if recovery != Recovery::ReadOnly {
-            // Whatever the window left, a fresh execute converges to the
-            // current vintage and a second check finds nothing to do.
-            let converge = helpers::session(Omnigraph::open(&root).await.unwrap());
-            let executed = converge
-                .upgrade_system_columns(upgrade_execute())
-                .await
-                .unwrap_or_else(|error| panic!("{cell}: upgrade after recovery failed: {error}"));
-            assert!(
-                matches!(
-                    executed.outcome,
-                    SystemColumnUpgradeOutcome::Completed
-                        | SystemColumnUpgradeOutcome::AlreadyCurrent
-                ),
-                "{cell}: converging upgrade outcome {:?}",
-                executed.outcome
-            );
-            let again = converge
-                .upgrade_system_columns(SystemColumnUpgradeOptions { check: true })
-                .await
-                .unwrap_or_else(|error| panic!("{cell}: post-converge check failed: {error}"));
-            assert_eq!(
-                again.outcome,
-                SystemColumnUpgradeOutcome::AlreadyCurrent,
-                "{cell}: the converged graph must be current"
-            );
-            drop(converge);
-        }
-    }
     format!(
         "{cell}: ack={acknowledged} visible={visible} person pin {person_pin} head {person_head}, knows pin {knows_pin} head {knows_head} {note}"
     )
@@ -1239,9 +1157,6 @@ matrix_points! {
     rfc_0067_failure_window_matrix_load_pre_publish: Load, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_fts_rebuild_post_detached_1: FtsRebuild, Window::PostDetached(1), ALL_FAULTS;
     rfc_0067_failure_window_matrix_fts_rebuild_pre_publish: FtsRebuild, Window::PrePublish, ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_post_detached_1: SystemColumnUpgrade, Window::PostDetached(1), ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_post_detached_2: SystemColumnUpgrade, Window::PostDetached(2), ALL_FAULTS;
-    rfc_0067_failure_window_matrix_system_column_upgrade_pre_publish: SystemColumnUpgrade, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_put_post_detached_1: BlobPut, Window::PostDetached(1), ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_put_pre_publish: BlobPut, Window::PrePublish, ALL_FAULTS;
     rfc_0067_failure_window_matrix_blob_clear_post_detached_1: BlobClear, Window::PostDetached(1), ALL_FAULTS;
@@ -1265,7 +1180,6 @@ fn every_writer_window_is_a_matrix_point() {
         Writer::Optimize,
         Writer::Load,
         Writer::FtsRebuild,
-        Writer::SystemColumnUpgrade,
         Writer::BlobPut,
         Writer::BlobClear,
         Writer::CarriedInsert,

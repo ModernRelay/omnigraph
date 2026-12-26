@@ -29,7 +29,6 @@ query ordered_limit_zero_v2() {
 --- expect unordered
 --- expect shape
 p.name: String
---- expect same as v1
 
 
 --- query

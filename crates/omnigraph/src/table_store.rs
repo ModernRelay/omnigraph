@@ -1,6 +1,6 @@
 mod sort_input;
 
-use crate::storage_layer::WriteBudget;
+use crate::storage_layer::{PendingProjection, WriteBudget};
 use arrow_array::{
     Array, ArrayRef, LargeBinaryArray, RecordBatch, StringArray, StructArray, UInt64Array,
     builder::StringBuilder,
@@ -96,32 +96,31 @@ pub(crate) use omnigraph_core::staging::{
 };
 pub(crate) use omnigraph_core::staging::{StagedTransactionIdentity, StagingWitness};
 
-/// Durable proof carried by an OmniGraph insertion-only transaction.
+/// Transaction property: the commit only inserted rows. `v1` means that every key in
+/// the transaction's exact-id conflict filter was proven absent from its effective
+/// parent.
 ///
-/// `v1` means that every key encoded by the transaction's exact-id conflict
-/// filter was proven absent from the transaction's effective parent.  The
-/// branch-merge pure-insert adapter accepts the no-target-probe route only when
-/// every transaction in the complete source interval carries this exact
-/// certificate and independently passes the structural history proof. A
-/// strict insert may mint it after its exact preflight; an upsert may mint it
-/// only when Lance's completed merge statistics and transaction shape prove
-/// that the actual effect inserted every source row and updated nothing.
-pub(crate) const INSERT_ABSENCE_PROPERTY: &str = "omnigraph.insert_absence";
-pub(crate) const INSERT_ABSENCE_V1: &str = "v1";
+/// The branch-merge pure-insert route skips the target probe only when every
+/// row-changing transaction in the source interval carries this and passes
+/// [`certified_insert_absence_rows`]. A strict insert mints it after its preflight. An
+/// upsert mints it only when Lance's merge statistics and the transaction's shape prove
+/// that it inserted every source row and updated nothing.
+pub(crate) const INSERT_ABSENCE_PROPERTY: &str =
+    omnigraph_formats::catalog::INSERT_ABSENCE_PROPERTY;
+pub(crate) const INSERT_ABSENCE_V1: &str = omnigraph_formats::catalog::INSERT_ABSENCE_VALUE;
 
 const EXTERNAL_BLOB_PROBE_CONCURRENCY: usize = 8;
-/// The IVF partition count the engine builds a declared vector index with.
-/// A fold keeps an index's own count, except for an index that holds no
-/// rows (`TableStore::vector_partition_count`).
+/// The IVF partition count of a new vector index. A fold keeps the index's own count,
+/// unless the index holds no rows (`TableStore::vector_partition_count`).
 const ENGINE_VECTOR_PARTITIONS: usize = 1;
 const EXTERNAL_BLOB_REFERENCE_RESOURCE: &str = "external Blob reference cells";
 const EXTERNAL_BLOB_URI_METADATA_RESOURCE: &str = "external Blob URI metadata bytes";
 
-// Lance divides this per-writer accumulation allowance among top-level fields.
-// A complete input array can overshoot a column's threshold; nested leaves and
-// concurrent writers have independent queues. This is not an operation-wide
-// memory reservation. Keep copying slices so a small column cannot retain its
-// whole source batch. V2_2 does not enforce max_page_bytes in its encoder.
+// Lance divides `data_cache_bytes` among a writer's top-level fields. One complete
+// input array can overshoot a column's share, and nested leaves and concurrent writers
+// have their own queues, so this is no operation-wide memory bound. Slices are copied
+// so that a small column cannot retain its whole source batch. The V2_2 encoder does
+// not enforce `max_page_bytes`.
 fn budgeted_file_writer_options(write_budget: WriteBudget) -> FileWriterOptions {
     FileWriterOptions {
         data_cache_bytes: Some(write_budget.bytes()),
@@ -130,47 +129,38 @@ fn budgeted_file_writer_options(write_budget: WriteBudget) -> FileWriterOptions 
     }
 }
 
-// Lance's ordinary Scanner stream executes SortExec with an unbounded memory
-// pool and spilling disabled. Every OmniGraph-ordered scan instead uses an
-// explicitly bounded FairSpillPool and scratch quota in its Lance execution
-// context. Concurrent contexts each own that envelope; these are per-execution
-// bounds, not a process-global admission controller. Keep the values explicit
-// so ambient Lance tuning cannot silently widen one execution.
+// Lance's own scanner stream runs `SortExec` with an unbounded memory pool and no
+// spilling. Every ordered scan here runs under these bounds instead. They hold per
+// execution, not for the process, and are set explicitly so that ambient Lance tuning
+// cannot widen one.
 pub(crate) const ORDERED_SCAN_MEMORY_BYTES: u64 = 150 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_SCRATCH_BYTES: u64 = 100 * 1024 * 1024 * 1024;
 pub(crate) const ORDERED_SCAN_EXECUTION_BATCH_ROWS: usize = 8_192;
-// The sorter cannot spill its first input batch. One quarter of the
-// production pool is 37.5 MiB, above Omnigraph's 32 MiB logical write
-// envelope while leaving room for sort bookkeeping. Tests with smaller
-// pools derive the same fraction dynamically.
+// The sorter cannot spill its first input batch. A quarter of the pool is above the 32
+// MiB logical write limit and leaves room for the sort's bookkeeping.
 pub(crate) const ORDERED_SCAN_MAX_INPUT_BATCH_BYTES: u64 = ORDERED_SCAN_MEMORY_BYTES / 4;
 
 /// Soft scanner hints of the streamed id scans behind delete and Overwrite removal.
 pub(crate) const ID_SCAN_BATCH_ROWS: usize = 1024;
 pub(crate) const ID_SCAN_BATCH_BYTES: u64 = 1024 * 1024;
 
-/// The most data-file bytes, as the manifest records them, that the fragments
-/// an id BTREE leaves uncovered may hold for an all-present upsert to take
-/// Lance's indexed merge route instead of the id join. That route scans those
-/// fragments for every source column, so this bounds what the switch can read
-/// beyond the BTREE whatever the row width. One MiB is the id column alone of
-/// tens of thousands of rows, so above that table size the switch reads less
-/// than the join even at the bound, and below it the switch reads at most this
-/// much more. A narrow one-row tail, the state a write leaves between index
-/// builds, is a few KiB.
+/// An all-present upsert takes Lance's indexed merge route instead of the id join only
+/// while the fragments its id BTREE leaves uncovered hold at most this many data-file
+/// bytes, as the manifest records them. That route scans those fragments for every
+/// source column, so this bounds what the switch can read beyond the BTREE, whatever
+/// the row width. One MiB is the id column of tens of thousands of rows, so on a larger
+/// table the switch reads less than the join even at the bound. The one-row tail that a
+/// write leaves between index builds is a few KiB.
 pub(crate) const KNOWN_PRESENT_TAIL_MAX_BYTES: u64 = 1024 * 1024;
 
-/// The byte cap of one batch entering a `SortExec` under a pool of `memory_limit` bytes.
 pub(crate) fn sort_input_batch_bytes(memory_limit: u64) -> usize {
     (memory_limit / 4).clamp(1, ORDERED_SCAN_MAX_INPUT_BATCH_BYTES) as usize
 }
 
-/// `plan` with a `SortInputExec` of `input_batch_bytes` under every
-/// `SortExec`, its partitions merged into one stream: in order when the plan
-/// declares an output ordering, otherwise as they arrive.
-///
-/// Lance splits oversized batches. Omnigraph also refuses a single row that
-/// exceeds the cap before DataFusion attempts to reserve it.
+/// `plan` with a `SortInputExec` under every `SortExec`, its partitions merged into one
+/// stream: in order when the plan declares an output ordering, otherwise as they
+/// arrive. `SortInputExec` refuses a single row over the cap before DataFusion tries to
+/// reserve it.
 pub(crate) fn cap_sort_inputs_and_merge_partitions(
     plan: Arc<dyn ExecutionPlan>,
     input_batch_bytes: usize,
@@ -206,27 +196,23 @@ pub(crate) fn cap_sort_inputs_and_merge_partitions(
     })
 }
 
-/// DataFusion's sort spill reservation under a pool of `memory_limit` bytes:
-/// what a sort's merge holds from the sort's first input batch on, and the
-/// headroom DataFusion frees for the in-memory sort at every spill. A
-/// sixteenth of the pool, at least a third of it up to 512 KiB, at most
-/// DataFusion's own default of 10 MiB: a third (at most 40 MiB) sat idle
-/// beside the batches' half and left the graph work producing the sort's
-/// input a sixth (#1361), and under 1.5 MiB a sixteenth is less headroom
-/// than a spill's in-memory sort needs beside a second spilling consumer.
+/// What DataFusion reserves for a sort's merge from the first input batch on, which is
+/// also the headroom it frees for the in-memory sort at every spill. A sixteenth of the
+/// pool, up to DataFusion's default of 10 MiB: a third would sit idle beside the
+/// batches and starve the work that feeds the sort (#1361). Under 1.5 MiB a sixteenth
+/// is less than a spill's in-memory sort needs beside a second spilling consumer, so
+/// the floor is a third of the pool, up to 512 KiB.
 pub(crate) fn sort_spill_reservation_bytes(memory_limit: u64) -> usize {
     (memory_limit / 16)
         .max((memory_limit / 3).min(512 * 1024))
         .min(10 * 1024 * 1024) as usize
 }
 
-/// The codec of every spill file the engine writes, in a query's session and
-/// in an ordered scan's. A spill file counts against its scratch quota by its
-/// compressed size, and a run whose spills outgrow the quota is refused, so
-/// the codec is chosen for size: zstd. Spilled pairs repeat a row's values
-/// across a fan-out further apart than LZ4's 64 KiB window, which zstd's
-/// window still reaches, and on unique rows zstd's files are about half
-/// LZ4's for roughly one and a half times its CPU time.
+/// The codec of every spill file the engine writes. The scratch quota counts compressed
+/// size and refuses a run that outgrows it, so the codec is chosen for size. A fan-out
+/// repeats a row's values further apart than LZ4's 64 KiB window, which zstd's window
+/// still reaches. On unique rows zstd's files are about half of LZ4's, for about one
+/// and a half times the CPU time.
 pub(crate) const SPILL_COMPRESSION: datafusion::common::config::SpillCompression =
     datafusion::common::config::SpillCompression::Zstd;
 
@@ -236,30 +222,27 @@ pub(crate) type PlannedScan = (Arc<dyn ExecutionPlan>, Option<Expr>);
 /// Lance batches a pipelined read decodes ahead, which no memory pool sees.
 pub(crate) const PIPELINED_READAHEAD: usize = 2;
 
-/// Bytes Lance may hold fetched and not yet decoded for one pipelined read,
-/// which no memory pool sees either. Lance's default is 32 MiB per I/O thread
-/// (2 GiB on a cloud store), read ahead of a consumer that may stop after its
-/// first batch; two 32 MiB pages keep its throughput.
+/// Bytes Lance may hold fetched and not yet decoded for one pipelined read, which no
+/// memory pool sees either. Lance's default is 32 MiB per I/O thread (2 GiB on a cloud
+/// store), for a consumer that may stop after its first batch. Two 32 MiB pages keep
+/// the throughput.
 pub(crate) const PIPELINED_IO_BUFFER_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Configuration surface for a scan after projection, filtering, and ordering
-/// have been selected by [`TableStore::scan_stream_with`].
+/// What a caller may set on a scan whose projection, filter and ordering are chosen.
 ///
-/// Deliberately does not expose `Scanner::order_by`: ordering is a routing
-/// decision because it requires the bounded spill executor below. Keeping that
-/// method out of the callback type makes it impossible for a caller to add an
-/// ordered plan after `scan_stream_with` chose the ordinary Lance executor.
+/// `Scanner::order_by` is missing on purpose: an ordered scan needs the bounded spill
+/// executor, and [`TableStore::scan_stream_with`] picks the executor from the ordering
+/// it was given.
 pub(crate) struct ScanTuning<'a> {
     scanner: &'a mut Scanner,
     boolean_full_text: bool,
     full_text_columns: Option<HashSet<String>>,
-    /// FTS-index demand of the typed filters set through this surface, unioned
-    /// over every `filter_expr` call although Lance keeps only the last filter:
-    /// a fail-closed over-approximation.
+    /// The full-text columns the typed filters need, unioned over every `filter_expr`
+    /// call. Lance keeps only the last filter, so the union can ask for too much, which
+    /// fails closed.
     filter_demand: FtsFilterDemand,
 }
 
-/// A configured scanner and the full-text reads its validation checks.
 struct PreparedScan {
     scanner: Scanner,
     has_ordering: bool,
@@ -305,10 +288,9 @@ impl PreparedScan {
             filter_demand: FtsFilterDemand::default(),
         };
         configure(&mut tuning)?;
-        // Lance 15's Boolean FTS leaves can consume the same scalar-index
-        // prefilter more than once. With a residual predicate, one leaf can
-        // receive no IDs and discard every match. Evaluate the scalar filter
-        // from rows while retaining the text indexes and eligibility placement.
+        // Lance 15's Boolean FTS leaves can consume one scalar-index prefilter more
+        // than once. With a residual predicate, a leaf can then receive no ids and drop
+        // every match. So the scalar filter is evaluated from rows.
         if tuning.boolean_full_text {
             tuning.scanner.use_scalar_index(false);
         }
@@ -347,9 +329,6 @@ impl ScanTuning<'_> {
         self
     }
 
-    /// Scope the scan to exactly these physical fragments — a scan-input
-    /// selection like `filter_expr`, not an ordering decision, so the bounded
-    /// executor routing chosen by `scan_stream_with` is unaffected.
     pub(crate) fn with_fragments(&mut self, fragments: Vec<Fragment>) -> &mut Self {
         self.scanner.with_fragments(fragments);
         self
@@ -382,10 +361,8 @@ impl ScanTuning<'_> {
         self
     }
 
-    /// Bound what Lance decodes ([`PIPELINED_READAHEAD`]) and fetches
-    /// ([`PIPELINED_IO_BUFFER_BYTES`]) ahead of a consumer that takes one
-    /// batch at a time: an engine read's scan, and branch merge validation's
-    /// sweep of its delta. `fragment_readahead` keeps Lance's default.
+    /// For a consumer that takes one batch at a time: bounds what Lance decodes and
+    /// fetches ahead of it. `fragment_readahead` keeps Lance's default.
     pub(crate) fn pipelined(&mut self) -> &mut Self {
         self.batch_readahead(PIPELINED_READAHEAD);
         self.io_buffer_size(PIPELINED_IO_BUFFER_BYTES)
@@ -400,8 +377,8 @@ impl ScanTuning<'_> {
         &mut self,
         query: FullTextSearchQuery,
     ) -> std::result::Result<&mut Self, lance::Error> {
-        // Compound queries can mix explicit and omitted columns. Any omitted
-        // leaf allows Lance to search all FTS columns, not just named leaves.
+        // One leaf without a column lets Lance search every full-text column, whatever
+        // the other leaves name. The empty set stands for all of them.
         let columns = if query.query.is_missing_column() {
             HashSet::new()
         } else {
@@ -416,10 +393,9 @@ impl ScanTuning<'_> {
         Ok(self)
     }
 
-    /// A kNN over `column` by squared L2, the metric `nearest` promises.
-    /// Without an explicit metric Lance ranks by the metric of whatever
-    /// vector index covers the column; with one it searches an index of
-    /// another metric flat instead (Lance 13 `Scanner::create_plan`).
+    /// Ranks by squared L2, the metric `nearest` promises. Without an explicit metric,
+    /// Lance ranks by the metric of whatever vector index covers the column. With one,
+    /// it searches an index of another metric flat (`Scanner::create_plan`).
     pub(crate) fn nearest(
         &mut self,
         column: &str,
@@ -436,22 +412,16 @@ impl ScanTuning<'_> {
         self
     }
 
-    /// Whether the `nearest` set on this scanner may use a vector index
-    /// (Lance 11 `Scanner::use_index`; `false` runs the flat exact kNN over
-    /// the rows the filter admits). A no-op before `nearest` is set. A
-    /// scan-input decision, not an ordering one.
+    /// `false` makes `nearest` a flat exact kNN over the rows the filter admits. No
+    /// effect before `nearest` is set.
     pub(crate) fn use_index(&mut self, use_index: bool) -> &mut Self {
         self.scanner.use_index(use_index);
         self
     }
 
-    /// Lance calls `callback` once with the plan's execution summary after
-    /// the scan completes (partitions ranked/searched, bytes, IOPS). A
-    /// scan-input observation, not an ordering decision.
-    ///
-    /// INPUT CONTRACT: honored on the unordered `scan_stream_with` path
-    /// only; `execute_bounded_ordered_scan` builds its own plan from the
-    /// scanner and drops the callback.
+    /// Lance calls `callback` once, with the execution summary, after the scan
+    /// completes. Only an unordered `scan_stream_with` honors it:
+    /// `execute_bounded_ordered_scan` builds its own plan and drops the callback.
     pub(crate) fn scan_stats_callback(&mut self, callback: ExecutionStatsCallback) -> &mut Self {
         self.scanner.scan_stats_callback(callback);
         self
@@ -528,47 +498,59 @@ pub(crate) fn has_insert_absence_certificate(transaction: &Transaction) -> bool 
         .transaction_properties
         .as_ref()
         .and_then(|properties| properties.get(INSERT_ABSENCE_PROPERTY))
-        .is_some_and(|value| value == INSERT_ABSENCE_V1)
+        .is_some_and(|value| {
+            value == INSERT_ABSENCE_V1
+                && omnigraph_formats::catalog::insert_absence::FORMAT
+                    .admit(
+                        omnigraph_formats::Purpose("verify insert"),
+                        omnigraph_formats::catalog::insert_absence::V1,
+                    )
+                    .is_ok()
+        })
 }
 
-/// Durable provenance marker asserting that a keyed-write `Operation::Update`
-/// was produced by an OmniGraph keyed writer, whose `merge_insert` never uses a
-/// delete-capable by-source arm (Lance defaults the unmatched-by-source arm to
-/// Keep, and the `no_delete_capable_merge_arm_in_engine_source` guard forbids
-/// such an arm in engine source). It therefore removed no unmatched-by-source
-/// row, so a
-/// consumer may treat the interval as row-set-preserving. Unlike
-/// `insert_absence`, it is stamped on every **general keyed MergeInsert
-/// update** — real upserts, known-present updates, and stream strict inserts —
-/// not only pure inserts; batch/proven strict inserts carry `insert_absence`
-/// instead, which consumers accept as the same no-delete proof. It is
-/// read-advisory: a missing marker only forces a fall-back, never a
-/// correctness change. A persisted `Update` from an external Lance merge
-/// carries no marker and cannot be pruned.
-pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str = "omnigraph.no_by_source_delete";
-pub(crate) const NO_BY_SOURCE_DELETE_V1: &str = "v1";
+/// Transaction property of a keyed write's `Operation::Update`: its `merge_insert` had
+/// no delete-capable by-source arm, so it removed no unmatched row and a consumer may
+/// treat the interval as row-set-preserving. The
+/// `no_delete_capable_merge_arm_in_engine_source` guard keeps such an arm out of the
+/// engine.
+///
+/// Every general keyed merge carries it: upserts, known-present updates and stream
+/// strict inserts. Batch and proven strict inserts carry `insert_absence` instead,
+/// which consumers accept as the same proof. An upsert that only inserted carries both.
+/// A missing marker, as on an external Lance merge, only forces a fallback.
+pub(crate) const NO_BY_SOURCE_DELETE_PROPERTY: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_PROPERTY;
+pub(crate) const NO_BY_SOURCE_DELETE_V1: &str =
+    omnigraph_formats::catalog::NO_BY_SOURCE_DELETE_VALUE;
 
 pub(crate) fn has_no_by_source_delete_marker(transaction: &Transaction) -> bool {
     transaction
         .transaction_properties
         .as_ref()
         .and_then(|properties| properties.get(NO_BY_SOURCE_DELETE_PROPERTY))
-        .is_some_and(|value| value == NO_BY_SOURCE_DELETE_V1)
+        .is_some_and(|value| {
+            value == NO_BY_SOURCE_DELETE_V1
+                && omnigraph_formats::catalog::no_by_source_delete::FORMAT
+                    .admit(
+                        omnigraph_formats::Purpose("verify update"),
+                        omnigraph_formats::catalog::no_by_source_delete::V1,
+                    )
+                    .is_ok()
+        })
 }
 
-/// The ids a delete commit removed, recorded by the writer at staging time
-/// (RFC "Detached-only tables", change discovery): a JSON array inline under
-/// this key up to [`DELETED_IDS_INLINE_MAX_BYTES`], above that in the
-/// table-relative object [`DELETED_IDS_PATH_PROPERTY`] names.
+/// The ids a delete commit removed, recorded at staging for change discovery (ADR
+/// "Detached-only tables"): a JSON array, inline up to [`DELETED_IDS_INLINE_MAX_BYTES`]
+/// and above that in the table-relative object [`DELETED_IDS_PATH_PROPERTY`] names.
 pub(crate) const DELETED_IDS_PROPERTY: &str = "omnigraph.deleted_ids";
 pub(crate) const DELETED_IDS_PATH_PROPERTY: &str = "omnigraph.deleted_ids_path";
 pub(crate) const DELETED_IDS_INLINE_MAX_BYTES: usize = 64 * 1024;
 
-/// Encoded limit for a complete deleted-ids record loaded by a feed page.
-/// Larger deletes omit the record and use the unpruned scan path.
+/// A delete whose encoded ids are larger records none, and a change feed scans it
+/// unpruned.
 pub(crate) const DELETED_IDS_SPILL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Where a delete commit keeps its removed ids.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeletedIdsRecord {
     Inline(Vec<String>),
@@ -594,8 +576,8 @@ fn deleted_ids_spill_path(transaction_uuid: &str) -> String {
     format!("_omnigraph/deleted_ids/{transaction_uuid}.json")
 }
 
-/// The object-store path of a table-relative file, from the dataset's own
-/// `_versions/` location (`Dataset::base` is private).
+/// The root comes from the dataset's `_versions/` location, because `Dataset::base` is
+/// private.
 pub(crate) fn table_relative_object_path(
     dataset: &Dataset,
     relative: &str,
@@ -609,8 +591,8 @@ pub(crate) fn table_relative_object_path(
         .collect()
 }
 
-/// The ids a delete commit removed, or `None` when its transaction records
-/// none (a delete staged before the record, or a foreign transaction).
+/// `None` when the transaction records no ids, or more than
+/// [`DELETED_IDS_SPILL_MAX_BYTES`] of them.
 pub(crate) async fn load_deleted_ids(
     dataset: &Dataset,
     transaction: &Transaction,
@@ -645,9 +627,9 @@ pub(crate) async fn load_deleted_ids(
     }
 }
 
-/// A data file's physical identity, `(owning root, relative path)`, with
-/// `base_id` resolved through the manifest's base paths; `None` when that base
-/// path is missing, which callers treat as a changed fragment.
+/// A data file as `(owning root, relative path)`, its `base_id` resolved through the
+/// manifest's base paths. `None` when that base path is missing, which callers treat as
+/// a changed fragment.
 fn resolved_data_file_key<'a>(
     dataset: &'a Dataset,
     base_id: Option<u32>,
@@ -655,17 +637,15 @@ fn resolved_data_file_key<'a>(
 ) -> Option<(String, &'a str)> {
     let root = match base_id {
         None => dataset.uri(),
-        Some(base_id) => dataset
-            .manifest
-            .base_paths
+        Some(base_id) => omnigraph_core::branch_base::bases(dataset)
             .get(&base_id)
             .map(|base_path| base_path.path.as_str())?,
     };
     Some((local_location(root), path))
 }
 
-/// One local root spelled `file:///abs/path` by a dataset URI and `/abs/path`
-/// by a stored base path compares equal; a non-file scheme stays as it is.
+/// A dataset URI spells a local root `file:///abs/path` and a stored base path spells
+/// it `/abs/path`. Both come out equal here.
 fn local_location(root: &str) -> String {
     match crate::storage::LocalRoot::parse_as_written(root) {
         Ok(local) if omnigraph_storage::names_local_path(root) => local.as_storage_str().to_owned(),
@@ -673,14 +653,12 @@ fn local_location(root: &str) -> String {
     }
 }
 
-/// Whether two fragment incarnations hold byte-identical row data: same
-/// resolved data files (base-path indirection resolved on each side) and the
-/// same overlay list. Deletion state is compared separately — a deletion-file
-/// mismatch is self-correcting through the deletion-vector content diff.
-/// Overlay data files carry the same `base_id` indirection, and one `base_id`
-/// can resolve to different roots in the two manifests, so overlays compare by
-/// resolved physical identity too, never by struct equality: a false `true`
-/// here is the one direction that breaks the candidate superset.
+/// Whether two fragments hold byte-identical row data. Deletion state is not compared:
+/// a mismatch there corrects itself through the deletion-vector diff.
+///
+/// One `base_id` can resolve to different roots in the two manifests, so data and
+/// overlay files compare by resolved identity, never by struct equality. A false `true`
+/// is the one error that breaks the candidate superset.
 pub(crate) fn fragment_data_identical(
     base_dataset: &Dataset,
     base_meta: &lance_table::format::Fragment,
@@ -718,8 +696,6 @@ pub(crate) fn fragment_data_identical(
         })
 }
 
-/// Whether two data-file references name the same physical file with the same
-/// column layout, `base_id` indirection resolved on each side.
 fn data_file_identical(
     base_dataset: &Dataset,
     base_file: &lance_table::format::DataFile,
@@ -737,9 +713,8 @@ fn data_file_identical(
         }
 }
 
-/// Equal deletion descriptors refer to identical masks, whether Lance stores
-/// them in the manifest or in a file. Different descriptors are compared by
-/// reading their masks.
+/// Equal descriptors mean identical masks, whether Lance stores them in the manifest or
+/// in a file. Callers compare different descriptors by reading the masks.
 pub(crate) fn deletion_file_identical(
     base_meta: &lance_table::format::Fragment,
     side_meta: &lance_table::format::Fragment,
@@ -757,12 +732,13 @@ pub(crate) async fn fragment_deletion_vector(
         .unwrap_or_default())
 }
 
-/// Stamp [`NO_BY_SOURCE_DELETE_PROPERTY`] on a keyed-write transaction before it
-/// is committed. Unconditional: every OmniGraph keyed `merge_insert` is
-/// no-by-source-delete by construction. Mirrors `certify_insert_absence`'s
-/// property write; the two keys are distinct, so a pure-insert upsert that also
-/// earns `insert_absence` carries both.
-fn stamp_no_by_source_delete(transaction: &mut Transaction) {
+fn stamp_no_by_source_delete(transaction: &mut Transaction) -> Result<()> {
+    omnigraph_formats::catalog::no_by_source_delete::FORMAT
+        .select(
+            omnigraph_formats::Purpose("keyed merge"),
+            omnigraph_formats::catalog::no_by_source_delete::V1,
+        )
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
     let properties = transaction
         .transaction_properties
         .get_or_insert_with(|| Arc::new(HashMap::new()));
@@ -770,38 +746,29 @@ fn stamp_no_by_source_delete(transaction: &mut Transaction) {
         NO_BY_SOURCE_DELETE_PROPERTY.to_string(),
         NO_BY_SOURCE_DELETE_V1.to_string(),
     );
+    Ok(())
 }
 
-/// Whether `transaction`, read at `expected_read_version`, only changes
-/// indexes: a `CreateIndex`, such as a full-text declaration
-/// ([`TableStore::stage_full_text_declarations`]), an index build or a fold.
-/// Lance applies `CreateIndex` with every fragment of the version it read
-/// unchanged, so it moves no row; the
-/// `rfc_0067_create_index_keeps_every_fragment_of_its_read_version` guard pins
-/// that apply.
+/// Whether `transaction` only changes indexes. Lance applies a `CreateIndex` with every
+/// fragment of the version it read unchanged, so it moves no row; the
+/// `rfc_0067_create_index_keeps_every_fragment_of_its_read_version` guard pins that.
 pub(crate) fn is_index_only_commit(transaction: &Transaction, expected_read_version: u64) -> bool {
     transaction.read_version == expected_read_version
         && matches!(&transaction.operation, Operation::CreateIndex { .. })
 }
 
-/// Most links [`row_preserving_chain`] follows before it gives up. One
-/// optimize run chains at most a rewrite, an index fold and an index build
-/// per table, each possibly followed by a full-text declaration; the bound
-/// leaves room for several runs between a write's capture and its gates and
-/// keeps the walk's requests bounded. Past it the write starts over, as it
-/// did before the chain was read.
+/// Most links [`row_preserving_chain`] follows, which bounds its requests. One optimize
+/// run chains at most a rewrite, an index fold and an index build per table, each
+/// possibly followed by a full-text declaration, so this leaves room for several runs
+/// between a write's capture and its gates. Past it the write starts over.
 pub(crate) const ROW_PRESERVING_CHAIN_MAX_LINKS: usize = 32;
 
-/// The commits between a write's captured pin of a table and the table's
-/// current pin, when every one of them leaves the table's rows as they were.
+/// The commits between a write's captured pin of a table and its current pin, when none
+/// of them changed the table's rows.
 ///
-/// A link qualifies when its operation is a `Rewrite` or a `CreateIndex`.
-/// Lance's transaction specification defines a rewrite as reorganizing data
-/// without changing it (compaction, deletion materialization, dropped-column
-/// erasure all commit one), and a `CreateIndex` applies with every fragment of
-/// the version it read unchanged (`is_index_only_commit`). Those are the
-/// operations optimize and index reconciliation publish; who published a link
-/// is not consulted, only what its transaction records.
+/// Only a `Rewrite` (Lance's specification: it reorganizes data without changing it)
+/// and a `CreateIndex` ([`is_index_only_commit`]) qualify. Who published a link does
+/// not matter, only what its transaction records.
 #[derive(Debug, Clone)]
 pub(crate) struct RowPreservingChain {
     /// `(version, transaction)` of every link, lowest first: the first link
@@ -809,22 +776,16 @@ pub(crate) struct RowPreservingChain {
     links: Vec<(u64, Transaction)>,
 }
 
-/// Walk `current`'s chain of commits by `read_version` links down to
-/// `captured_version` and return it when every link preserves rows
-/// ([`RowPreservingChain`]). `None` when a link is any other operation,
-/// records no transaction, is no longer in storage, or the walk reaches
-/// neither the captured version nor a stop within
-/// [`ROW_PRESERVING_CHAIN_MAX_LINKS`]: the write must then treat the table as
-/// changed.
+/// Walk `current`'s commits by `read_version` down to `captured_version`. `None` means
+/// that the write must treat the table as changed: a link is another operation, records
+/// no transaction or is gone from storage, or the walk passed
+/// [`ROW_PRESERVING_CHAIN_MAX_LINKS`].
 ///
-/// A link below `current` is named by no `__manifest` version, so `cleanup`
-/// deletes it, and a run can do so between a write's capture and its gates.
-/// A link that is not found, at its checkout or when its transaction is read
-/// (Lance 13 reads it from the manifest's inline section, else from the
-/// transaction file the sweep deletes first), is therefore an unreadable
-/// chain, not a storage fault. `current` is the table's pin, which the
-/// collector keeps whole, so a failure to read its own transaction stays an
-/// error.
+/// No `__manifest` version names a link below `current`, so `cleanup` can delete one
+/// between a write's capture and its gates. A link not found, at its checkout or when
+/// its transaction is read, is therefore an unreadable chain and not a storage fault.
+/// `current` is the table's pin, which the collector keeps whole, so failing to read
+/// its own transaction stays an error.
 pub(crate) async fn row_preserving_chain(
     current: &Dataset,
     captured_version: u64,
@@ -858,8 +819,7 @@ pub(crate) async fn row_preserving_chain(
         if read_version == 0 {
             return Ok(None);
         }
-        dataset = match dataset
-            .checkout_version(read_version)
+        dataset = match omnigraph_core::branch_base::checkout(&dataset, read_version)
             .await
             .map_err(OmniError::storage)
         {
@@ -871,19 +831,14 @@ pub(crate) async fn row_preserving_chain(
     Ok(None)
 }
 
-/// Carry a staged write prepared on `base` over the row-preserving `chain`
-/// to `current`, the chain's last version, with Lance's own conflict
-/// resolver (`TransactionRebase`, the pass `commit_transaction` runs for a
-/// linear commit): every link is checked as a concurrent transaction, the
-/// resolver finishes against `current`, and the transaction then records
-/// `current` as the version it read, so the detached commit links to the
-/// table's current pin like any other write. Nothing is written for the
-/// operations the chain can hold, so a refusal leaves no effect.
+/// Carry a write staged on `base` over the row-preserving `chain` to `current`, the
+/// chain's last version, with Lance's own conflict resolver. The transaction then
+/// records `current` as the version it read, so the detached commit links to the
+/// table's current pin. Nothing is written for the operations a chain can hold, so a
+/// refusal leaves no effect.
 ///
-/// The inner `Ok` is the write, now reading `current`, to commit detached
-/// there; the inner `Err` is Lance's message when its conflict rules refuse
-/// to carry the write over a link (an update or delete of a fragment a
-/// rewrite replaced, for one).
+/// The inner `Err` is Lance's message when its conflict rules refuse a link, for
+/// example an update of a fragment that a rewrite replaced.
 pub(crate) async fn rebase_staged_write(
     base: &Dataset,
     staged: StagedWrite,
@@ -933,11 +888,10 @@ pub(crate) async fn rebase_staged_write(
     }))
 }
 
-/// Verify one persisted link of the insertion-absence proof chain and return
-/// its exact physical row contribution. This is intentionally stricter than a
-/// property lookup: the caller must also supply the expected parent version,
-/// exact primary-key field, and complete schema preorder observed for the
-/// source interval.
+/// Verify one persisted link of the insertion-absence proof and return the physical
+/// rows it added. The property alone is not enough: the caller supplies the parent
+/// version, the primary-key field and the schema preorder it observed for the source
+/// interval.
 pub(crate) fn certified_insert_absence_rows(
     transaction: &Transaction,
     expected_read_version: u64,
@@ -985,8 +939,8 @@ pub(crate) fn certified_insert_absence_rows(
     })
 }
 
-/// The source rows a pure-insert proof admits: the rows of the fragments a
-/// chain of detached commits added (RFC "Detached-only tables").
+/// The source rows a pure-insert proof admits: the fragments a chain of detached
+/// commits added.
 #[derive(Debug, Clone)]
 pub enum ProvenInsertInterval {
     Fragments {
@@ -1003,8 +957,6 @@ impl ProvenInsertInterval {
         }
     }
 
-    /// The proof's preconditions on `source`: pinned at its end, an exact-id
-    /// primary key.
     fn validate(
         &self,
         source: &Dataset,
@@ -1022,7 +974,6 @@ impl ProvenInsertInterval {
         Ok(())
     }
 
-    /// Restrict a scan of the source to the proven rows.
     fn select(&self, scanner: &mut ScanTuning<'_>) {
         match self {
             Self::Fragments { fragments, .. } => {
@@ -1039,29 +990,6 @@ pub struct TableState {
     pub(crate) version_metadata: TableVersionMetadata,
 }
 
-/// A Lance write that has produced fragment files on object storage but is
-/// not yet committed to the dataset's manifest. The staged-write primitives
-/// are consumed by `MutationStaging` (`exec/staging.rs`,
-/// `exec/mutation.rs`) and the bulk loader (`loader/mod.rs`). The
-/// intent: defer Lance commits to end-of-query so a mid-query failure
-/// leaves the touched table at the pre-mutation HEAD instead of
-/// drifting ahead. See `docs/dev/writes.md` for the publisher-CAS contract
-/// this builds on.
-///
-/// `transaction` and `commit_metadata` are opaque from our side — Lance owns
-/// their semantics. They must travel together so `commit_staged` can preserve
-/// Lance's row-level conflict resolution metadata for staged deletes/updates.
-///
-/// For read-your-writes within the same query, `new_fragments` and
-/// `removed_fragment_ids` together describe the post-stage view delta:
-/// `scan_with_staged` (and `count_rows_with_staged`) compose
-/// `committed - removed + new` so subsequent reads see the staged result
-/// without double-counting fragments that `Operation::Update` rewrote.
-/// Without `removed_fragment_ids`, a keyed write that rewrites
-/// existing fragments would yield duplicate rows (the original fragment
-/// stays in the committed manifest while its rewrite shows up in `new_fragments`).
-// Sealed storage surface: `new_fragments`/`removed_fragment_ids` record the
-// read-your-writes fragment delta of a staged effect.
 #[allow(dead_code)]
 /// One foldable index whose segments leave fragments uncovered.
 struct IndexLag {
@@ -1070,38 +998,33 @@ struct IndexLag {
     vector: bool,
 }
 
-/// How many BTREE index builds may run at once in one maintenance pass
-/// (#1385). Each BTREE training that spills gets its own Lance memory pool of
-/// 150 MiB per partition, one partition per core (`LANCE_MEM_POOL_SIZE`
-/// overrides it), so the bound caps how many such pools exist at once;
-/// full-text and vector builds have no such bound yet (#1296) and run alone.
+/// How many BTREE index builds one maintenance pass may run at once (#1385). Each
+/// training that spills gets its own Lance memory pool of 150 MiB per partition, one
+/// partition per core (`LANCE_MEM_POOL_SIZE` overrides it), so this caps how many such
+/// pools exist. Full-text and vector builds have no memory bound (#1296) and run alone.
 pub const INDEX_BUILD_CONCURRENCY: usize = 4;
 
-/// The heavy steps one maintenance pass may execute at once, shared by every
-/// table it stages (#1384, #1385). The pass that owns it (an `ensure_indices`
-/// or full-text rebuild pass, one `optimize` run) makes one and passes it to
-/// every step, so the bound holds across its tables. Each step takes its
-/// permits through [`Self::run`] (a compaction task: one permit) or
-/// [`Self::permit_for`] (one index build), never while it holds others, so
-/// permits cannot deadlock. A BTREE build takes enough permits that at most
-/// [`INDEX_BUILD_CONCURRENCY`] run at once; a full-text or vector build takes
-/// all of them, so it never overlaps another step. Permits are granted in
-/// request order, so a waiting full-text build is not starved by later steps.
-/// The pass never has more steps in flight than its width.
+/// The heavy steps one maintenance pass may run at once, shared by every table it
+/// stages (#1384, #1385).
+///
+/// A step takes its permits through [`Self::run`] (a compaction task: one) or
+/// [`Self::permit_for`] (an index build), and never while it holds others, so permits
+/// cannot deadlock. A BTREE build takes a share of the width, so at most
+/// [`INDEX_BUILD_CONCURRENCY`] run at once. A full-text or vector build takes all of it
+/// and never overlaps another step. Permits are granted in request order, so later
+/// steps cannot starve a waiting build.
 #[derive(Debug, Clone)]
 pub struct MaintenanceBudget {
     permits: Arc<tokio::sync::Semaphore>,
     width: u32,
 }
 
-/// The permits one index build holds while it runs.
 pub(crate) struct BuildPermit<'a> {
     _permit: tokio::sync::SemaphorePermit<'a>,
     _probe: Option<crate::instrumentation::StageWriteProbeGuard>,
 }
 
 impl MaintenanceBudget {
-    /// A budget of `width` concurrent steps; `1` runs them one after another.
     pub fn new(width: usize) -> Self {
         let width = width.clamp(
             1,
@@ -1113,12 +1036,10 @@ impl MaintenanceBudget {
         }
     }
 
-    /// The number of steps that may be in flight.
     pub fn width(&self) -> usize {
         self.width as usize
     }
 
-    /// Run one compaction task holding one permit.
     pub async fn run<T>(&self, step: impl std::future::Future<Output = Result<T>>) -> Result<T> {
         let _permit = self
             .permits
@@ -1129,11 +1050,8 @@ impl MaintenanceBudget {
         step.await
     }
 
-    /// The permits one build of `kind` holds while it runs: a share of the
-    /// width for a BTREE, so at most `INDEX_BUILD_CONCURRENCY` run at once
-    /// (exactly that many only when the width is a multiple of it), and the
-    /// whole width for any other kind, so a kind without a memory
-    /// bound never overlaps another step. Every build acquires through here.
+    /// Every build acquires through here. Fewer than `INDEX_BUILD_CONCURRENCY` BTREE
+    /// builds run at once when the width is not a multiple of it.
     pub(crate) async fn permit_for(&self, kind: IndexType) -> Result<BuildPermit<'_>> {
         let permits = if kind == IndexType::BTree {
             self.width.div_ceil(INDEX_BUILD_CONCURRENCY as u32)
@@ -1153,25 +1071,23 @@ impl MaintenanceBudget {
 }
 
 impl Default for MaintenanceBudget {
-    /// An index pass's budget: `INDEX_BUILD_CONCURRENCY` BTREE builds at once.
     fn default() -> Self {
         Self::new(INDEX_BUILD_CONCURRENCY)
     }
 }
 
-/// A staged index fold: the `CreateIndex` to commit detached, if any index
-/// lagged and could be folded, and the columns whose vector delta could not
-/// be trained.
+/// A staged index fold. `staged` is `None` when no index lagged or none could be
+/// folded. `skipped` holds each column whose vector index could not be trained, with
+/// the reason.
 #[derive(Default)]
 pub struct StagedIndexFold {
     pub staged: Option<StagedWrite>,
     pub skipped: Vec<(String, String)>,
 }
 
-/// A staged index reconciliation: one `CreateIndex` holding the declared
-/// indexes a table lacked and a whole rebuild of every lagging foldable
-/// index, if either had work, the columns whose lagging index was rebuilt,
-/// and the columns whose vector index could not be trained.
+/// One `CreateIndex` with the declared indexes a table lacked and a whole rebuild of
+/// every lagging foldable index. `staged` is `None` when neither had work; `skipped` is
+/// as in [`StagedIndexFold`].
 #[derive(Default)]
 pub struct StagedIndexReconciliation {
     pub staged: Option<StagedWrite>,
@@ -1186,8 +1102,7 @@ pub struct RefreshedIndex {
     pub vector: bool,
 }
 
-/// The segments one index batch adds and the segments they replace, all
-/// built from one pinned version and wrapped in one `CreateIndex`.
+/// Segments to add and segments they replace, all built from one pinned version.
 #[derive(Default)]
 struct IndexBatch {
     new_indices: Vec<IndexMetadata>,
@@ -1195,9 +1110,8 @@ struct IndexBatch {
 }
 
 impl IndexBatch {
-    /// Add `other`, built from the same version. Two builders that produce
-    /// one name would publish two definitions of one index; a segment both
-    /// replace is removed once.
+    /// `other` must come from the same version. Two builders that produce one name
+    /// would publish two definitions of one index.
     fn extend(&mut self, other: IndexBatch) -> Result<()> {
         for index in &other.new_indices {
             if self.new_indices.iter().any(|new| new.name == index.name) {
@@ -1235,21 +1149,18 @@ impl IndexBatch {
     }
 }
 
-/// A staged compaction: the `Rewrite` to commit detached and the metrics its
-/// tasks reported.
 pub struct StagedCompaction {
     pub staged: StagedWrite,
     pub metrics: CompactionMetrics,
 }
 
-/// Whether `fragment` still physically stores a column the current schema no
-/// longer has: a field id that one of its data or overlay files lists and
-/// `live` (the schema's field ids) lacks. A metadata-only drop keeps the
-/// dropped id in every file that also holds a surviving column; a file
-/// holding no surviving column leaves the fragment with the drop. Lance's
-/// overlay tombstone is negative and names no column, and a Blob-v2 column is
-/// listed by its own id, never by its descriptor children's, so a table
-/// without a dropped column never matches. Manifest metadata only.
+/// Whether `fragment` still stores a column the schema dropped, read from the manifest
+/// alone. `live` holds the schema's field ids.
+///
+/// A metadata-only drop keeps the dropped id in every file that also holds a surviving
+/// column; a file with no surviving column leaves the fragment with the drop. Lance's
+/// overlay tombstone is a negative id. A Blob-v2 column is listed by its own id, never
+/// by its descriptor children's, so a table with no dropped column never matches.
 fn fragment_holds_dropped_column(fragment: &Fragment, live: &HashSet<i32>) -> bool {
     fragment
         .files
@@ -1258,38 +1169,34 @@ fn fragment_holds_dropped_column(fragment: &Fragment, live: &HashSet<i32>) -> bo
         .any(|file| file.fields.iter().any(|id| *id >= 0 && !live.contains(id)))
 }
 
-/// The metadata-only commits of one table's schema evolution, planned once by
-/// [`TableStore::plan_schema_evolution`] from the dataset's manifest alone and
-/// consumed step by step by [`TableStore::stage_schema_evolution`].
+/// The metadata-only commits of one table's schema evolution, planned by
+/// [`TableStore::plan_schema_evolution`] from the manifest alone and staged step by
+/// step by [`TableStore::stage_schema_evolution`].
 #[derive(Debug, Clone)]
 pub struct SchemaEvolution {
     /// Renames and drops: the surviving columns in target order, committed as
-    /// `Operation::Project`. `None` when no column is renamed, dropped or
-    /// otherwise changed.
+    /// `Operation::Project`.
     project: Option<LanceSchema>,
-    /// Additions: the complete target schema, committed as `Operation::Merge`
-    /// over the unchanged fragments. `None` when no column is added.
+    /// Additions: the complete target schema, committed as `Operation::Merge` over the
+    /// unchanged fragments.
     merge: Option<LanceSchema>,
-    /// The `(field id, name)` columns, in order, of the dataset the next step
-    /// must be staged against: the planned base, then each step's result.
+    /// The `(field id, name)` columns the next step's dataset must have: the planned
+    /// base's, then each step's result.
     expected: Vec<(i32, String)>,
-    /// #721: a column goes from nullable to required, so the `Project` commit
-    /// must not preserve nullability. The caller has judged that no live row
-    /// holds a null.
+    /// #721: a column goes from nullable to required, so the `Project` must not
+    /// preserve nullability. The caller has checked that no live row holds a null.
     tightens: bool,
-    /// #721: fragments whose deleted rows still hold a null in a column the
-    /// evolution makes required. They are rewritten, deletions materialized,
-    /// before the `Project` ([`TableStore::stage_fragment_rewrite`]).
+    /// #721: fragments whose deleted rows hold a null in a column that becomes
+    /// required. [`TableStore::stage_fragment_rewrite`] removes those rows before the
+    /// `Project`.
     purge_fragments: Vec<u64>,
 }
 
 impl SchemaEvolution {
-    /// Record the fragments to rewrite before the evolution's first step.
     pub(crate) fn set_purge_fragments(&mut self, fragments: Vec<u64>) {
         self.purge_fragments = fragments;
     }
 
-    /// Take the fragments to rewrite; empty after the first call.
     pub(crate) fn take_purge_fragments(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.purge_fragments)
     }
@@ -1300,13 +1207,12 @@ impl SchemaEvolution {
 pub(crate) struct PromotionCheck {
     /// The first rule a live row breaks, with its stable code.
     pub(crate) violation: Option<String>,
-    /// Fragments whose deleted rows hold a null in a column about to become
-    /// required, sorted. No live row of them holds one.
+    /// Sorted fragments whose deleted rows, and no live ones, hold a null in a column
+    /// that becomes required.
     pub(crate) purge_fragments: Vec<u64>,
 }
 
-/// A schema's columns as `(field id, name)` in pre-order: the identity a
-/// staged evolution step checks its dataset against.
+/// The identity a staged evolution step checks its dataset against.
 fn schema_columns(schema: &LanceSchema) -> Vec<(i32, String)> {
     schema
         .fields_pre_order()
@@ -1314,30 +1220,29 @@ fn schema_columns(schema: &LanceSchema) -> Vec<(i32, String)> {
         .collect()
 }
 
+/// A Lance write whose files are stored and whose transaction is not committed, so a
+/// failure before the commit leaves the table as it was. `docs/dev/writes.md` has the
+/// protocol.
+///
+/// Lance owns the meaning of `transaction` and `commit_metadata`. They travel together,
+/// because the commit needs the row-level conflict metadata of a staged delete or
+/// update.
 #[derive(Debug, Clone)]
 pub struct StagedWrite {
     transaction: Transaction,
     commit_metadata: StagedCommitMetadata,
-    /// Exact ids carried by a production strict-insert batch. Kept only until
-    /// commit so an effect-free substrate conflict can be re-probed against
-    /// fresh manifest authority before it is normalized to `KeyConflict`.
-    /// Fragments to surface alongside the committed manifest in
-    /// `Scanner::with_fragments(committed - removed + new)`. For
-    /// `Operation::Append` these are the freshly-appended fragments. For
-    /// `Operation::Update` (merge_insert) these are
-    /// `updated_fragments + new_fragments` (rewrites + freshly-inserted
-    /// rows).
+    /// What a read adds to the committed fragments to see this write
+    /// (`combine_committed_with_staged`): new fragments, and those an update or a
+    /// delete rewrote. An insert or an overwrite gives its copies provisional ids
+    /// ([`assign_fragment_ids`], [`assign_row_id_meta`]), and Lance numbers the
+    /// transaction's own fragments at commit.
     new_fragments: Vec<Fragment>,
-    /// Fragment IDs that this staged write supersedes. The committed
-    /// manifest must filter these out before being combined with
-    /// `new_fragments` for read-your-writes scans, otherwise rewrites
-    /// yield duplicate rows. Empty for `stage_append` (`Operation::Append`
-    /// adds without removing anything); populated from
-    /// `Operation::Update.removed_fragment_ids` for keyed writes.
+    /// Committed fragments this write supersedes. A read that kept them would return a
+    /// rewritten row twice.
     removed_fragment_ids: Vec<u64>,
-    /// Rows `stage_delete` removes, as Lance's delete scan counted them while
-    /// staging. `None` for every other effect, including `stage_delete_rows`,
-    /// whose rows the caller supplies and Lance does not count.
+    /// Rows `stage_delete` removes, as Lance's delete scan counted them. `None` for
+    /// every other effect, including `stage_delete_rows`, whose rows the caller
+    /// supplies.
     deleted_rows: Option<u64>,
 }
 
@@ -1346,6 +1251,7 @@ struct StagedCommitMetadata {
     affected_rows: Option<RowAddrTreeMap>,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StagedCommitMode {
     Generic,
@@ -1358,8 +1264,7 @@ impl StagedCommitMetadata {
     }
 }
 
-/// One Lance detached commit of `transaction` on `ds`: no conflict pass, no
-/// HEAD movement, no auto-cleanup.
+/// A detached commit runs no conflict pass and moves no HEAD.
 async fn commit_detached(
     ds: Arc<Dataset>,
     transaction: Transaction,
@@ -1379,41 +1284,34 @@ async fn commit_detached(
         .map_err(|error| OmniError::storage(error).unpublished())
 }
 
-/// After a detached commit lands, and before anything publishes it: prove
-/// that every object the committed version added on `base` is still on the
-/// store and protected from `cleanup`'s orphan rule
-/// (`collector::verify_staged_objects`). Every table effect of an online
-/// writer passes here, through [`TableStore::commit_staged_detached`] or
-/// [`TableStore::commit_full_text_declarations`]; a refusal leaves the
-/// detached version as unpublished staging and the graph unchanged. The
-/// offline `omnigraph upgrade` conversion of `__manifest` stages and commits
-/// attached, without this check: its graph refuses every other opener, so no
-/// `cleanup` can run between its two steps.
+/// Prove, after a detached commit and before anything publishes it, that every object
+/// it added on `base` is still stored and protected from `cleanup`'s orphan rule
+/// (`collector::verify_staged_objects`). Every table effect of an online writer passes
+/// here. A refusal leaves the version as unpublished staging.
 async fn verify_committed_objects(
     base: &Dataset,
     committed: &Dataset,
     transactions: &[Transaction],
 ) -> Result<()> {
     let transactions: Vec<&Transaction> = transactions.iter().collect();
-    // Whatever stops the check, nothing is published: an opaque failure of
-    // it carries that evidence from here.
+    // Nothing is published, whatever stopped the check.
     crate::db::omnigraph::collector::verify_staged_objects(base, committed, &transactions)
         .await
         .map_err(OmniError::unpublished)
 }
 
-/// The columns of `columns` that hold no full-text segment once `effect`
-/// commits on `base` (or on `base` itself, with no effect). Decided from the
-/// base and the operation as Lance's manifest build decides, never by reading
-/// the new version's index section, so a write that keeps its segments pays
-/// no extra request (Lance's commit loads the base's indexes anyway): an
-/// `Overwrite` keeps no index, a `CreateIndex` replaces the ones it removes
-/// with the ones it adds, and every other operation keeps at least one segment
-/// of an index whose column stays in the schema, empty or not. A base without
-/// an index section holds none. Columns resolve by field id in the schema the
-/// version will have (an `Overwrite`, `Project` or `Merge` sets it), so a
-/// renamed column keeps its index; a column that version lacks, such as one a
-/// later step adds, is not reported.
+/// The columns of `columns` that hold no full-text segment once `effect` commits on
+/// `base` (or on `base` itself, with no effect).
+///
+/// Decided as Lance's manifest build decides, not by reading the new version's index
+/// section, so a write that keeps its segments pays no extra request: Lance's commit
+/// loads the base's indexes anyway. An `Overwrite` keeps no index, a `CreateIndex`
+/// replaces the ones it removes with the ones it adds, and every other operation keeps
+/// at least one segment of an index whose column stays, empty or not.
+///
+/// Columns resolve by field id in the schema the version will have, so a renamed column
+/// keeps its index. A column that version lacks, such as one a later step adds, is not
+/// reported.
 async fn full_text_columns_without_segment(
     base: &Dataset,
     effect: Option<&Operation>,
@@ -1474,8 +1372,6 @@ async fn full_text_columns_without_segment(
         .collect())
 }
 
-// Sealed storage surface: the `new_fragments`/`removed_fragment_ids`
-// accessors complete the staged-effect vocabulary.
 #[allow(dead_code)]
 impl StagedWrite {
     fn new(
@@ -1512,8 +1408,6 @@ impl StagedWrite {
         self
     }
 
-    /// Rows a `stage_delete` removes, as Lance's delete scan counted them;
-    /// `None` for any other effect, including `stage_delete_rows`.
     pub(crate) fn deleted_rows(&self) -> Option<u64> {
         self.deleted_rows
     }
@@ -1526,16 +1420,12 @@ impl StagedWrite {
         &self.removed_fragment_ids
     }
 
-    /// Identity Lance assigned when this effect was staged.
     pub fn transaction_identity(&self) -> StagedTransactionIdentity {
         StagedTransactionIdentity::from(&self.transaction)
     }
 
-    /// Record the ids this delete removes on its transaction: inline up to
-    /// [`DELETED_IDS_INLINE_MAX_BYTES`], above that in a table-relative object
-    /// written before the commit and named by the transaction's uuid, so a
-    /// rebound identity must be bound before this call; nothing above
-    /// [`DELETED_IDS_SPILL_MAX_BYTES`].
+    /// Record the ids this delete removes ([`DELETED_IDS_PROPERTY`]). The transaction's
+    /// uuid names the spill object, so bind a planned identity before this call.
     pub(crate) async fn record_deleted_ids(&mut self, ds: &Dataset, ids: &[String]) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -1570,9 +1460,8 @@ impl StagedWrite {
         Ok(())
     }
 
-    /// Bind a pre-minted transaction identity to a transaction staged after a
-    /// deferred branch fork. The operation and read version still come from
-    /// Lance; only its otherwise-random UUID is replaced.
+    /// Replace the random UUID Lance gave a transaction staged after a deferred branch
+    /// fork with the pre-minted one.
     pub(crate) fn bind_transaction_identity(
         &mut self,
         planned: &StagedTransactionIdentity,
@@ -1597,8 +1486,6 @@ struct PreflightedExternalBlob {
     version: Option<String>,
 }
 
-/// Why an external object's `HEAD` or `GET` gave no object: the URI resolves
-/// to no store, or the store answered with an error.
 enum ExternalObjectFault {
     Resolve(String),
     Store(object_store::Error),
@@ -1616,8 +1503,6 @@ impl ExternalObjectFault {
         OmniError::external_blob_source(uri, self.text())
     }
 
-    /// The store's answer as a probe verdict: no object is `Missing`, a
-    /// refused credential or action `Denied`, everything else `Error`.
     fn into_probe(self) -> ExternalSourceProbe {
         let text = self.text();
         match self {
@@ -1631,17 +1516,14 @@ impl ExternalObjectFault {
     }
 }
 
-/// What one `load csv` source answers to the engine's probe
-/// ([`TableStore::probe_external_source`]): the policy's authorization, the
-/// `HEAD` every external read starts from, then one `GET` of the first byte
-/// under the `If-Match` and version the load's reads carry.
+/// What one `load csv` source answers to [`TableStore::probe_external_source`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExternalSourceProbe {
     /// The object is readable: its size, and whether the store named a
     /// version id that every read of it is pinned to.
     Readable { size: u64, versioned: bool },
-    /// The policy refused the URI, or the store refused the credential or the
-    /// action; the refusal as the policy or the store worded it.
+    /// The policy refused the URI, or the store refused the credential or the action,
+    /// in its own words.
     Denied(String),
     /// The store has no object at the URI.
     Missing(String),
@@ -1650,8 +1532,6 @@ pub enum ExternalSourceProbe {
     Error(String),
 }
 
-/// The `HEAD` every external read starts from: the store and path the
-/// registry resolves `normalized` to, then the object's metadata.
 async fn head_external_object(
     registry: Arc<lance::io::ObjectStoreRegistry>,
     normalized: NormalizedExternalBlobUri,
@@ -1678,9 +1558,8 @@ async fn head_external_object(
     })
 }
 
-/// One external object as a `load csv` statement captured it: the bytes of
-/// one response, with the size and the validators its metadata probe
-/// reported and the read was bound to.
+/// One external object a `load csv` statement captured in one response, with the size
+/// and the validators of the probe that the read was bound to.
 #[derive(Debug, Clone)]
 pub(crate) struct CapturedSource {
     pub(crate) bytes: Arc<[u8]>,
@@ -1697,9 +1576,8 @@ fn external_object_changed(uri: &str) -> OmniError {
     )
 }
 
-/// One external object a `load csv` statement reads from: the probe's handle
-/// (store, path, size, validators), so every read of a byte range is bound
-/// to the incarnation the probe saw and a changed object refuses.
+/// One external object a `load csv` statement reads from. Every read is bound to the
+/// incarnation the probe saw, and a changed object refuses.
 #[derive(Clone)]
 pub(crate) struct ExternalSource {
     blob: Arc<PreflightedExternalBlob>,
@@ -1724,13 +1602,11 @@ impl ExternalSource {
         self.blob.normalized_uri.as_str()
     }
 
-    /// `range` of the object as one response pinned to the probe's validators.
     pub(crate) async fn read_range(&self, range: std::ops::Range<u64>) -> Result<Arc<[u8]>> {
         self.blob.read_range_pinned(range).await
     }
 
-    /// The whole object as one response pinned to the probe's validators,
-    /// `admit` called with its size before the first payload byte.
+    /// `admit` is called with the object's size before the first payload byte.
     pub(crate) async fn read_whole(
         &self,
         max_bytes: u64,
@@ -1879,8 +1755,6 @@ impl PreflightedExternalBlob {
         Ok(Arc::<[u8]>::from(bytes.as_ref()))
     }
 
-    /// `range` as one `get_opts` request under the probe's `If-Match` and
-    /// version, the store's answer as given.
     async fn get_range_pinned(
         &self,
         range: std::ops::Range<u64>,
@@ -1895,9 +1769,9 @@ impl PreflightedExternalBlob {
         self.store.inner.get_opts(&self.path, options).await
     }
 
-    /// `range` as one `get_opts` response under the probe's `If-Match` and
-    /// version, its size, validator and range checked against the probe; a
-    /// local object's range is one blocking read, never the 8 KiB chunk stream.
+    /// `range` as one response, its size, validator and range checked against the
+    /// probe. A local object's range is one blocking read, never the 8 KiB chunk
+    /// stream.
     async fn read_range_pinned(&self, range: std::ops::Range<u64>) -> Result<Arc<[u8]>> {
         let uri = self.normalized_uri.as_str();
         let length = range.end.checked_sub(range.start).ok_or_else(|| {
@@ -2001,29 +1875,26 @@ impl PreflightedExternalBlob {
     }
 }
 
-/// Effect-free, operation-wide proof for every external Blob URI admitted by
-/// an input batch. Entries retain the shared object-store client and exact
-/// observed size so keyed materialization does not repeat setup or HEAD.
+/// The external Blob URIs one operation admitted, each with the store client and the
+/// size its `HEAD` observed, so that materialization repeats neither.
 #[derive(Clone, Default)]
 pub(crate) struct ExternalBlobPreflight {
-    // The proof is cloned into bounded lazy materialization streams. Share its
-    // admitted aliases instead of cloning up to 32 MiB of URI metadata for
-    // every planning/publish pass.
+    // Shared, because every planning and publish pass clones the proof, which can hold
+    // 32 MiB of URIs.
     by_input: Arc<HashMap<String, Arc<PreflightedExternalBlob>>>,
 }
 
 pub(crate) type ExternalBlobPayloadCache = HashMap<(String, u64, Option<u64>), Arc<[u8]>>;
 
-/// The managed payloads of one Blob column, in the order of the row ids given
-/// to [`TableStore::managed_blob_payloads`]. The reader takes one per managed
-/// descriptor and then calls `finish`.
+/// The managed payloads of one Blob column, in the order of the row ids given to
+/// [`TableStore::managed_blob_payloads`]. Take one per managed descriptor, then call
+/// `finish`.
 pub(crate) struct ManagedBlobPayloads<'a> {
     column_name: &'a str,
     stream: Option<ReadBlobsStream>,
 }
 
 impl ManagedBlobPayloads<'_> {
-    /// The next managed payload, which must be `length` bytes long.
     pub(crate) async fn next(&mut self, length: u64) -> Result<bytes::Bytes> {
         let column_name = self.column_name;
         let next = match self.stream.as_mut() {
@@ -2052,7 +1923,6 @@ impl ManagedBlobPayloads<'_> {
         Ok(data)
     }
 
-    /// Refuse a read that returned more payloads than managed descriptors.
     pub(crate) async fn finish(mut self) -> Result<()> {
         if let Some(stream) = self.stream.as_mut()
             && stream
@@ -2077,9 +1947,8 @@ struct ExternalBlobRangeRequest {
     length: Option<u64>,
 }
 
-/// Descriptor-only accounting for the exact persisted Blob cells a branch
-/// merge will carry. The first pass stores only bounded external requests and
-/// a scalar managed-byte total; it never retains source rows or payloads.
+/// The persisted Blob cells a branch merge will carry, counted from descriptors alone.
+/// It never retains source rows or payloads.
 #[derive(Debug, Default)]
 pub(crate) struct PersistedBlobSelection {
     managed_payload_bytes: u64,
@@ -2188,11 +2057,9 @@ impl ExternalBlobMetadataBudget {
     }
 }
 
-/// Bounded ownership for logical external-URI cells discovered after
-/// last-write-wins folding. The source Arrow batches keep the original
-/// strings; this collector charges its one retained copy before allocation so
-/// an operation cannot build an unbounded URI vector and reject only later in
-/// preflight.
+/// The external URI cells that remain after last-write-wins folding. Each retained copy
+/// is charged before it is allocated, so an operation is refused before it builds an
+/// unbounded vector.
 #[derive(Default)]
 pub(crate) struct ExternalBlobUriCollector {
     uris: Vec<String>,
@@ -2249,10 +2116,8 @@ impl ExternalBlobPreflight {
         })
     }
 
-    /// Sum logical copied bytes with multiplicity. URI probes are deduplicated;
-    /// payload reuse is separately bounded to one materialization batch. Two
-    /// cells referencing the same object still become two managed values and
-    /// therefore consume the operation budget twice.
+    /// Bytes copied, with multiplicity: two cells that reference one object become two
+    /// managed values and count twice.
     pub(crate) fn materialized_payload_bytes<T: AsRef<str>>(&self, uris: &[T]) -> Result<u64> {
         uris.iter().try_fold(0_u64, |total, uri| {
             total
@@ -2269,22 +2134,17 @@ impl ExternalBlobPreflight {
 #[derive(Debug, Clone)]
 pub struct TableStore {
     root_uri: String,
-    /// The graph's shared Lance `Session` (one per graph — LanceDB's
-    /// one-session-per-connection pattern). Held non-optionally so every open
-    /// this store performs attaches it; the read path's handle cache shares
-    /// the same instance via `ReadCaches`.
+    /// The graph's one Lance `Session`. Not optional, so that every open attaches it;
+    /// the read path's handle cache (`ReadCaches`) shares it.
     session: Arc<lance::session::Session>,
-    /// Immutable graph-level resource policy. The default is deny; an engine
-    /// builder replaces it before exposing the handle to writers.
+    /// Denies by default. An engine builder replaces it before writers see the handle.
     external_blob_policy: Arc<ExternalBlobPolicy>,
 }
 
 decide_seam! {
-    /// The e_tag comparison in `open_at_entry_verified`. Skipping it simulates
-    /// a store whose persisted table version metadata carries no e_tag. Tests
-    /// combine it with `CHANGE_FEED_PRE_TABLE_OPEN` + a branch delete/recreate
-    /// to prove the LOGICAL post-open head re-prove still refuses the
-    /// replacement — the e_tag is defense-in-depth, not the load-bearing witness.
+    /// Skips the e_tag comparison in `open_at_entry_verified`, as on a store whose
+    /// table version metadata carries none. Tests prove with it that the check of the
+    /// logical heads still refuses a recreated branch.
     pub static CHANGE_FEED_ETAG_WITNESS = ("change_feed.etag_witness", Unreachable, [Skip]);
 }
 
@@ -2310,12 +2170,10 @@ impl TableStore {
         Ok(self)
     }
 
-    /// Authorize, normalize, deduplicate, and probe every URI before any
-    /// external payload read, target ref creation, table commit, or
-    /// graph-visible effect. Scalar-only preparation may already have produced
-    /// temporary in-memory or staged inputs. External sources retain their
-    /// independent provider registry; a selected graph destination never
-    /// overrides the source address or creates a cold client per row.
+    /// Authorize, normalize, deduplicate and probe every URI before any payload read,
+    /// target ref creation, table commit or graph-visible effect. Scalar-only
+    /// preparation may already have staged inputs. External sources keep their own
+    /// provider registry, so a graph destination never overrides a source address.
     pub(crate) async fn preflight_external_blob_uris(
         &self,
         uris: &[String],
@@ -2351,16 +2209,13 @@ impl TableStore {
             ));
         }
 
-        // At peak the caller still retains its raw URI vector while this pass
-        // owns one alias key per occurrence and two normalized strings per
-        // distinct object (the grouping key and the eventual proof entry).
-        // Charge every retained String slot plus bytes before cloning it.
+        // Charge every copy before making it. The caller still holds its raw URIs, and
+        // this pass keeps one alias per occurrence and two normalized strings per
+        // distinct object: the grouping key and the proof's entry.
         let mut metadata = ExternalBlobMetadataBudget::default();
         let mut pending: BTreeMap<String, (NormalizedExternalBlobUri, Vec<String>)> =
             BTreeMap::new();
         for uri in uris {
-            // The caller's raw URI remains live and this pass retains one
-            // alias copy. Reserve both before normalization allocates.
             metadata.retain_string(uri)?;
             metadata.retain_string(uri)?;
             let normalized = self.external_blob_policy.authorize(uri)?;
@@ -2401,15 +2256,9 @@ impl TableStore {
         })
     }
 
-    /// One external object for a `load csv` statement, probed and not read:
-    /// authorized by the graph's external Blob policy, its size from the
-    /// `HEAD` checked against `max_bytes` before any payload byte is read.
-    /// Every read through the handle is bound to the version the probe
-    /// reported (`If-Match` on its validator); an object that changed in
-    /// between refuses as an external-source error. Shares the preflight the
-    /// Blob ingress path runs, so every refusal the policy knows (`Deny`, a
-    /// URI outside every base, a `file://` target escaping its base) is the
-    /// same refusal here.
+    /// Probe one external object for a `load csv` statement and read none of it. It
+    /// takes the preflight that Blob ingress takes, so the policy refuses the same
+    /// URIs.
     pub(crate) async fn external_source(
         &self,
         uri: &str,
@@ -2432,12 +2281,10 @@ impl TableStore {
         })
     }
 
-    /// One `load csv` source as the loader would meet it, no payload read: the
-    /// policy's authorization, the `HEAD` every external read starts from,
-    /// then one `GET` of the first byte under the `If-Match` and version the
-    /// load's reads carry, so the store authorizes the exact requests a load
-    /// sends. An empty object has no byte to read, so its `HEAD` alone
-    /// answers. Nothing is parsed, staged or written.
+    /// Probe one `load csv` source without reading its payload: the `HEAD`, then one
+    /// `GET` of the first byte under the `If-Match` and version the load's reads carry,
+    /// so the store authorizes the exact requests a load sends. An empty object has no
+    /// byte to read, so its `HEAD` alone answers.
     pub(crate) async fn probe_external_source(&self, uri: &str) -> ExternalSourceProbe {
         let normalized = match self.external_blob_policy.authorize(uri) {
             Ok(normalized) => normalized,
@@ -2469,7 +2316,7 @@ impl TableStore {
         }
     }
 
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no
+    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs.
     #[allow(dead_code)]
     pub fn root_uri(&self) -> &str {
         &self.root_uri
@@ -2517,16 +2364,13 @@ impl TableStore {
         open_dataset_entry(entry, &self.root_uri, Some(&self.session)).await
     }
 
-    /// Open a table for change-feed enumeration, re-proving the branch
-    /// incarnation after the physical open. The feed captures and proves a
-    /// manifest snapshot, THEN opens the per-table datasets by (branch path,
-    /// numeric version) — a window in which a named branch delete/recreate at
-    /// the same path and version would retarget the open to the replacement
-    /// branch's rows. For a named-branch entry this opens cache-bypassing (so a
-    /// stale warm handle cannot mask the retarget) and requires the opened
-    /// dataset's manifest e_tag to match the entry's recorded incarnation; a
-    /// mismatch fails closed. Main entries cannot undergo branch-name ABA and
-    /// use the warm path unchanged.
+    /// Open a table for the change feed.
+    ///
+    /// Between the feed's snapshot and this open, a branch deleted and recreated at the
+    /// same path and version would hand back the replacement's rows. So an entry on a
+    /// named branch opens past the warm handle cache, which could hide that, and the
+    /// opened manifest's e_tag must match the entry's. Main cannot be recreated and
+    /// uses the warm path.
     pub async fn open_at_entry_verified(&self, entry: &DatasetEntry) -> Result<Dataset> {
         if entry.native_dataset_branch.is_none() {
             return self.open_at_entry(entry).await;
@@ -2535,11 +2379,9 @@ impl TableStore {
         let dataset = match open_dataset_entry(entry, &self.root_uri, Some(&fresh)).await {
             Ok(dataset) => dataset,
             Err(error @ OmniError::HistoricalVersionReclaimed { .. }) => {
-                // Cleanup can reclaim a pinned version of a live fork (a
-                // retention gap), but a fork whose ref is gone altogether was
-                // reclaimed with its deleted branch; under incarnation-suffixed
-                // refs the branch may already live on elsewhere. Prove absence
-                // from the ref listing; any other failure keeps its own class.
+                // Cleanup can reclaim a pinned version of a live fork, which is a
+                // retention gap. A fork whose ref is gone was reclaimed with its
+                // deleted branch, which may already live on under another native ref.
                 if self.named_fork_is_absent(entry).await? {
                     return Err(OmniError::manifest(format!(
                         "change feed table '{}' has no persisted native-branch incarnation \
@@ -2552,13 +2394,10 @@ impl TableStore {
             }
             Err(error) => return Err(error),
         };
-        // Defense-in-depth only: the e_tag is not a sufficient native-branch
-        // incarnation witness (a store may persist none, and equality is a
-        // content heuristic, not identity). The load-bearing witness is the
-        // LOGICAL post-open head re-prove in `plan_intervals`
-        // (`reprove_named_branch_heads`), which is store-independent. The
-        // failpoint seam simulates the e_tag-less-store configuration so tests
-        // can prove the logical witness alone refuses a branch delete/recreate.
+        // A second line of defense: a store may persist no e_tag, and equal content is
+        // not identity. The witness that must hold is the check of the logical heads
+        // after the open (`reprove_named_branch_heads` in `plan_intervals`), which
+        // depends on no store.
         let etag_witness_unavailable = skip(&CHANGE_FEED_ETAG_WITNESS);
         if !etag_witness_unavailable && !entry.version_metadata.witnesses(&dataset) {
             return Err(OmniError::manifest(format!(
@@ -2571,10 +2410,8 @@ impl TableStore {
         Ok(dataset)
     }
 
-    /// Whether a named fork the accepted snapshot places on `entry` no longer
-    /// exists as a ref on its table dataset. Absence is proven from the ref
-    /// listing so a transient or permission failure surfaces as itself rather
-    /// than as a branch-lifecycle conclusion.
+    /// Whether the named fork behind `entry` has no ref left on its table. Read from
+    /// the ref listing, so a transient or permission failure surfaces as itself.
     pub(crate) async fn named_fork_is_absent(&self, entry: &DatasetEntry) -> Result<bool> {
         let Some(native) = entry.native_dataset_branch.as_deref() else {
             return Ok(false);
@@ -2590,10 +2427,6 @@ impl TableStore {
         dataset_uri: &str,
         branch: Option<&str>,
     ) -> Result<Dataset> {
-        // Direct open by URI (O(1) latest-resolution). Routed through the one
-        // opener so a cost test counts it via the per-query `table_wrapper`
-        // (no-op in production — the task-local is unset, so this is exactly
-        // `Dataset::open(uri)`).
         let ds = crate::instrumentation::open_dataset(
             dataset_uri,
             crate::instrumentation::VersionResolution::Latest,
@@ -2603,14 +2436,16 @@ impl TableStore {
         .await?;
         match branch {
             Some(branch) if branch != "main" => {
-                ds.checkout_branch(branch).await.map_err(OmniError::storage)
+                omnigraph_core::branch_base::checkout(&ds, (branch, None))
+                    .await
+                    .map_err(OmniError::storage)
             }
             _ => Ok(ds),
         }
     }
 
-    /// Validate an original empty create for a non-destructive schema-apply retry.
-    /// Returns whether its complete Arrow schema already matches the desired one.
+    /// Validate an original empty create, so that a schema-apply retry can reuse it.
+    /// Returns whether its Arrow schema already equals the desired one.
     pub async fn validate_initial_empty_table(
         &self,
         ds: &Dataset,
@@ -2645,76 +2480,12 @@ impl TableStore {
         Ok(&actual == desired.as_ref())
     }
 
-    /// List the named Lance branches present on the dataset at `dataset_uri`.
-    /// The `cleanup` orphan reconciler diffs this against the manifest branch
-    /// set to find orphaned per-table forks. `main`/default is not a named
-    /// branch and never appears here.
-    pub async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>> {
-        let ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        let branches = crate::branch_control::list_branch_contents(&ds).await?;
-        Ok(branches.into_keys().collect())
-    }
-
-    /// Idempotently drop `branch` from the dataset at `dataset_uri`.
-    ///
-    /// This tolerates an already-absent branch — pinned Lance's native
-    /// `force_delete_branch` treats both a missing contents ref and a missing
-    /// `tree/{branch}/` directory as success, while OmniGraph also normalizes a
-    /// raced `RefNotFound` / `NotFound` around the non-atomic contents delete.
-    /// Safe to call on a possibly-orphaned or already-reclaimed fork.
-    ///
-    /// A branch that still has referencing descendants (`RefConflict`) or a
-    /// live physical path-child is NOT tolerated: those are real ordering
-    /// errors. The graph namespace prevents new path-prefix overlaps; surfacing
-    /// legacy ones keeps cleanup from falsely reporting a reclaim Lance skipped.
-    /// Used by the explicit `cleanup` orphan reconciler.
-    pub async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()> {
-        let mut ds = crate::instrumentation::open_dataset(
-            dataset_uri,
-            crate::instrumentation::VersionResolution::Latest,
-            Some(&self.session),
-            crate::instrumentation::table_wrapper(),
-        )
-        .await?;
-        crate::branch_control::force_delete_branch_idempotent(&mut ds, branch).await
-    }
-
-    pub fn ensure_expected_version(
-        &self,
-        ds: &Dataset,
-        type_key: &str,
-        expected_version: u64,
-    ) -> Result<()> {
-        let actual = ds.version().version;
-        if actual != expected_version {
-            // Use the structured PublishedDatasetVersionMismatch variant so callers
-            // (and the HTTP server) can match on details rather than parsing
-            // the message. This drift is a publisher-style OCC failure: the
-            // caller's pre-write view of the table version is stale relative
-            // to the on-disk Lance head.
-            return Err(OmniError::published_dataset_version_mismatch(
-                type_key,
-                expected_version,
-                actual,
-            ));
-        }
-        Ok(())
-    }
-
     pub async fn scan_batches(&self, ds: &Dataset) -> Result<Vec<RecordBatch>> {
         self.scan(ds, None, None, None).await
     }
 
-    /// Explicitly batch-bounded variant used by RFC-023's branch-adopt chain.
-    /// Unlike the environment-controlled default scanner size, this ceiling is
-    /// part of the chunk plan: one emitted batch becomes one strict keyed
-    /// transaction.
+    /// One emitted batch becomes one strict keyed transaction, so these ceilings are
+    /// part of the branch merge's chunk plan and not Lance's default scanner size.
     pub async fn scan_stream_for_rewrite_bounded(
         &self,
         ds: &Dataset,
@@ -2731,9 +2502,9 @@ impl TableStore {
             let arrow_schema: SchemaRef = Arc::new(ds.schema().into());
             let raw: SendableRecordBatchStream =
                 Self::scan_stream_with(ds, None, None, None, true, |scanner| {
-                    // The byte cap sees compact blob descriptors, not payload.
-                    // Materialize one descriptor row at a time; the downstream
-                    // chunk assembler combines only writer-proven bounded rows.
+                    // The byte cap sees the compact Blob descriptors, not the payload,
+                    // so materialize one row at a time. The chunk assembler downstream
+                    // combines bounded rows.
                     scanner.batch_size(1);
                     scanner.batch_size_bytes(batch_bytes);
                     Ok(())
@@ -2791,8 +2562,7 @@ impl TableStore {
         Box::pin(RecordBatchStreamAdapter::new(schema, materialized))
     }
 
-    /// Branch-merge sibling that reuses normalized external payloads only
-    /// within the caller's current bounded staging chunk.
+    /// `external_payloads` must live no longer than the caller's bounded staging chunk.
     pub(crate) async fn materialize_blob_batch_bounded_with_preflight_cache(
         &self,
         ds: &Dataset,
@@ -2850,9 +2620,8 @@ impl TableStore {
         .await
     }
 
-    /// Rebuild the Blob columns of `batch`, the `carried` projection of `ds`'s
-    /// schema, from explicit stable `row_ids`: the sibling of
-    /// `materialize_blob_batch_with_limit` for a predicate scan that omits Blobs.
+    /// Rebuild the Blob columns of `batch`, the `carried` projection of `ds`'s schema,
+    /// from the stable `row_ids` of its rows.
     async fn materialize_blob_batch_with_row_ids(
         &self,
         ds: &Dataset,
@@ -2890,10 +2659,8 @@ impl TableStore {
                 &owned_external_preflight
             }
         };
-        // Payload reuse is scoped to this already-bounded materialized batch.
-        // Keeping it out of ExternalBlobPreflight prevents a long branch merge
-        // from retaining every distinct copied object for the operation's
-        // lifetime.
+        // Payload reuse ends with this bounded batch. Kept in `ExternalBlobPreflight`,
+        // it would make a long merge retain every object it copied.
         let mut owned_external_payloads = ExternalBlobPayloadCache::new();
         let external_payloads = supplied_external_payloads.unwrap_or(&mut owned_external_payloads);
         let mut columns = Vec::with_capacity(schema.fields().len());
@@ -3048,10 +2815,8 @@ impl TableStore {
         None
     }
 
-    /// Conservative pre-read size for a persisted descriptor batch. The raw
-    /// one-row Arrow allocation already accounts every ordinary column and
-    /// descriptor buffer; adding logical payload bytes may overestimate the
-    /// smaller logical Blob descriptor, but cannot understate retained memory.
+    /// An upper bound, known before any payload is read. The raw row's Arrow allocation
+    /// already counts every ordinary column and descriptor buffer.
     pub(crate) fn predicted_materialized_blob_batch_bytes(
         &self,
         ds: &Dataset,
@@ -3097,8 +2862,13 @@ impl TableStore {
             descriptors.push(descriptor);
         }
 
-        let mut managed_blobs =
-            Self::managed_blob_payloads(ds, column_name, managed_row_ids).await?;
+        let mut managed_blobs = Self::managed_blob_payloads(
+            ds,
+            column_name,
+            managed_row_ids,
+            BLOB_READ_IO_BUFFER_BYTES,
+        )
+        .await?;
 
         for descriptor in descriptors {
             match descriptor {
@@ -3135,15 +2905,13 @@ impl TableStore {
         builder.finish().map_err(OmniError::lance_internal)
     }
 
-    /// The one batched managed Blob read (`Dataset::read_blobs`): ordered,
-    /// streamed, with the explicit I/O buffer. Materializing rewrites,
-    /// export, the change-feed baseline, change images and entity reads all
-    /// read managed payloads here. `managed_row_ids` must name managed rows
-    /// only; Lance would resolve and read an external row.
+    /// The one batched read of managed Blob payloads. `managed_row_ids` must name
+    /// managed rows only: Lance would resolve and read an external row.
     pub(crate) async fn managed_blob_payloads<'a>(
         ds: &Dataset,
         column_name: &'a str,
         managed_row_ids: Vec<u64>,
+        io_buffer_bytes: u64,
     ) -> Result<ManagedBlobPayloads<'a>> {
         let stream = if managed_row_ids.is_empty() {
             None
@@ -3155,7 +2923,7 @@ impl TableStore {
                     .map_err(OmniError::storage)?
                     .with_row_ids(managed_row_ids)
                     .preserve_order(true)
-                    .with_io_buffer_size_bytes(BLOB_READ_IO_BUFFER_BYTES)
+                    .with_io_buffer_size_bytes(io_buffer_bytes)
                     .try_into_stream()
                     .await
                     .map_err(OmniError::storage)?,
@@ -3177,12 +2945,9 @@ impl TableStore {
         Self::scan_stream_with(ds, projection, filter, order_by, with_row_id, |_| Ok(())).await
     }
 
-    /// Streaming scan with an explicit initial row estimate and approximate
-    /// decoded-byte target. Lance composes the byte target with the row setting;
-    /// neither setting is a hard limit, and Lance may emit a larger batch.
-    /// Callers that retain or
-    /// transform batches must charge the actual batch against their own hard
-    /// budget instead of treating these scanner settings as admission.
+    /// `batch_rows` and `batch_bytes` are targets, not limits: Lance may emit a larger
+    /// batch. A caller that retains or transforms batches must charge each one against
+    /// its own budget.
     pub async fn scan_stream_bounded(
         ds: &Dataset,
         projection: Option<&[&str]>,
@@ -3205,12 +2970,9 @@ impl TableStore {
         .await
     }
 
-    /// INPUT CONTRACT: every `projection` name must exist in `ds`'s schema at
-    /// its pinned version (`Scanner::project` errors typed otherwise);
-    /// `filter`/`order_by` columns need not be projected (Lance
-    /// late-materializes them); a caller whose consumers correlate rows must
-    /// project the correlating column itself — compare `scan_with_pending`,
-    /// which enforces that for its key column.
+    /// Every `projection` name must exist in `ds`'s schema. `filter` and `order_by`
+    /// columns need not be projected, because Lance materializes them late. A caller
+    /// that correlates rows must project the correlating column itself.
     pub fn scan_stream_with<F>(
         ds: &Dataset,
         projection: Option<&[&str]>,
@@ -3222,10 +2984,9 @@ impl TableStore {
     where
         F: FnOnce(&mut ScanTuning<'_>) -> Result<()>,
     {
-        // Configure synchronously, then erase the scanner-execution future.
-        // The storage and mutation futures are already deeply composed; making
-        // every closure here another generic async layer pushes otherwise
-        // ordinary integration-test crates past rustc's layout-query limit.
+        // Configure now and box only the execution. Another generic async layer per
+        // closure would push the integration-test crates past rustc's layout-query
+        // limit.
         let prepared =
             PreparedScan::configure(ds, projection, filter, order_by, with_row_id, configure);
         let dataset = ds.clone();
@@ -3251,9 +3012,8 @@ impl TableStore {
         })
     }
 
-    /// A validated scan plan for execution under the caller's TaskContext.
-    /// INPUT CONTRACT: that of [`Self::scan_stream_with`], without `order_by`:
-    /// every `projection` name must exist in `ds`'s schema at its pinned version.
+    /// A validated scan plan, to run under the caller's `TaskContext`. `projection` is
+    /// as in [`Self::scan_stream_with`].
     pub(crate) fn scan_plan_with<F>(
         ds: &Dataset,
         projection: Option<&[&str]>,
@@ -3297,9 +3057,8 @@ impl TableStore {
         scanner: Scanner,
         options: LanceExecutionOptions,
     ) -> Result<DatasetRecordBatchStream> {
-        // Lance permits LANCE_BYPASS_SPILLING to override even an explicit
-        // option. Ordered graph scans fail closed instead of falling back to
-        // an unbounded SortExec resident set.
+        // `LANCE_BYPASS_SPILLING` overrides even an explicit option. Refuse, rather
+        // than sort in unbounded memory.
         if !options.use_spilling() {
             return Err(OmniError::ResourceLimitExceeded {
                 resource: "ordered_scan_spilling_disabled".to_string(),
@@ -3319,11 +3078,9 @@ impl TableStore {
         let plan = cap_sort_inputs_and_merge_partitions(plan, input_batch_limit)
             .map_err(OmniError::datafusion_internal)?;
 
-        // Own one runtime context for this execution. Lance's general helper
-        // caches contexts; after LRU eviction an active old context can coexist
-        // with a new one, and a quota breach can poison the cached disk-usage
-        // counter. Per-operation ownership makes the envelope and its cleanup
-        // exact without maintaining another long-lived runtime view.
+        // Own the runtime of this execution. Lance's helper caches contexts: after an
+        // eviction an active old one can run beside a new one, and a quota breach can
+        // corrupt the cached disk-usage counter.
         let mut session_config = SessionConfig::new()
             .with_sort_spill_reservation_bytes(sort_spill_reservation_bytes(memory_limit))
             .with_spill_compression(SPILL_COMPRESSION);
@@ -3358,11 +3115,17 @@ impl TableStore {
         let skip_logging = options.skip_logging;
         let callback = options.execution_stats_callback;
         let plan_for_metrics = Arc::clone(&plan);
+        let spilled = crate::instrumentation::capture_query_io_probes()
+            .map(|probes| probes.ordered_scan_spilled_bytes);
         let stream = stream.finally(move || {
-            if !skip_logging || callback.is_some() {
+            if !skip_logging || callback.is_some() || spilled.is_some() {
                 let mut counts = ExecutionSummaryCounts::default();
                 collect_execution_metrics(plan_for_metrics.as_ref(), &mut counts);
                 collect_ordered_scan_spills(plan_for_metrics.as_ref(), &mut counts);
+                if let Some(counter) = spilled {
+                    let bytes = counts.all_counts.get("spilled_bytes").copied().unwrap_or_default();
+                    counter.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+                }
                 if !skip_logging {
                     let output_rows = plan_for_metrics
                         .metrics()
@@ -3397,8 +3160,7 @@ impl TableStore {
         Ok(DatasetRecordBatchStream::new(stream))
     }
 
-    /// Preserve a typed resource failure after Lance converts the DataFusion
-    /// stream error at the public Dataset boundary.
+    /// Keeps the typed resource failure that Lance wrapped in its stream error.
     pub(crate) fn ordered_scan_error(error: lance::Error) -> OmniError {
         OmniError::lance_stream(error)
     }
@@ -3454,29 +3216,27 @@ impl TableStore {
             })
     }
 
-    /// One eligibility rule for optimize planning and execution. Full-text
-    /// folding cannot establish analyzer proof; unknown kinds cannot be planned.
+    /// The one eligibility rule for optimize's planning and its execution. Folding a
+    /// full-text index cannot establish analyzer proof, and an unknown kind cannot be
+    /// planned.
     pub(crate) fn can_fold_index(index: &IndexMetadata) -> bool {
         !is_system_index(index) && index.index_details.is_some() && !is_full_text_index(index)
     }
 
-    /// Whether a foldable index is a vector index.
     pub(crate) fn index_is_vector(index: &IndexMetadata) -> bool {
         crate::dataset_index::is_vector_index(index)
     }
 
-    /// Coverage candidates for ordinary optimize: foldable index names whose
-    /// segments, taken together, leave a fragment uncovered, plus vector
-    /// indexes split into more than one segment (each segment costs a nearest
-    /// scan its own probe set). RFC 0067 folds a lagging index by rebuilding
-    /// it whole (`stage_index_fold`), which leaves one segment either way.
+    /// Whether ordinary optimize has an index to fold: one whose segments together
+    /// leave a fragment uncovered, or a vector index with more than one segment,
+    /// because each segment costs a `nearest` scan its own probe set.
     pub(crate) async fn has_foldable_unindexed_fragments(ds: &Dataset) -> Result<bool> {
         Ok(!Self::foldable_index_lag(ds).await?.is_empty())
     }
 
-    /// Whether Lance will remap any address-domain segment covered by the
-    /// selected rewrite groups. The row ceiling charges the table before
-    /// staging any fragment or replacement index files.
+    /// Whether rewriting `source` makes Lance remap an address-domain index segment.
+    /// Asked before anything is staged, so that the row ceiling can refuse the table
+    /// first.
     pub(crate) async fn compaction_remaps_index<'a>(
         ds: &Dataset,
         source: impl Clone + Iterator<Item = &'a Fragment>,
@@ -3499,15 +3259,13 @@ impl TableStore {
             }))
     }
 
-    /// The partition count a fold keeps for a vector index: the count Lance
-    /// reports for the index's segments. For an index that holds rows, a
-    /// statistics read that fails or names no positive count is an error,
-    /// not a silent rebuild with one partition. An index none of whose
-    /// `segments` covers a fragment holds no rows, and Lance reports no
-    /// statistics for it (an empty object per segment): a column patch of
-    /// the indexed column withdraws every fragment it touches. Its former
-    /// shape is not in its metadata, so it is rebuilt as a new declared
-    /// vector index is built, with [`ENGINE_VECTOR_PARTITIONS`].
+    /// The partition count a fold keeps: the one Lance reports for the index. For an
+    /// index that holds rows, missing statistics are an error, not a silent rebuild
+    /// with one partition.
+    ///
+    /// An index none of whose `segments` covers a fragment holds no rows, and Lance
+    /// reports no statistics for it: a column patch withdraws every fragment it
+    /// touches. Its former count is lost, so it gets [`ENGINE_VECTOR_PARTITIONS`].
     async fn vector_partition_count(
         ds: &Dataset,
         name: &str,
@@ -3556,16 +3314,13 @@ impl TableStore {
         for (name, segments) in by_name {
             let coverage =
                 crate::dataset_index::SegmentCoverage::of(segments.iter().copied(), &current);
-            // As on the public coverage surface, unknown coverage is not
-            // evidence of work. Such legacy inventory needs explicit handling.
+            // Unknown coverage is no evidence of work, as on the public coverage
+            // surface.
             if !coverage.known {
                 continue;
             }
             let vector = Self::index_is_vector(segments[0]);
             let complete = coverage.covers_every(&current);
-            // A scalar index whose segments together cover every fragment
-            // is current. A vector index split into segments (Lance's own
-            // fold left deltas, or a partial rebuild) is collapsed into one.
             if complete && !(vector && segments.len() > 1) {
                 continue;
             }
@@ -3578,15 +3333,13 @@ impl TableStore {
         Ok(lag)
     }
 
-    /// RFC 0067: stage one `CreateIndex` that folds every lagging foldable
-    /// index, ready to commit detached. Lance 13's own fold
-    /// (`optimize_indices`) merges the delta and previous segments through a
-    /// crate-private module (`index::append`) and commits linearly
-    /// (`apply_commit`); this rebuilds each lagging index whole under its
-    /// name with the public builder, which leaves the same single segment
-    /// Lance's merge would. A vector training refusal (Lance's `Unprocessable`)
-    /// is reported by column; any other build failure is an error. The builds
-    /// count against `limit`, which the maintenance pass owns.
+    /// ADR 0067: stage one `CreateIndex` that rebuilds every lagging foldable index
+    /// whole under its name.
+    ///
+    /// Lance's own fold (`optimize_indices`) commits linearly and merges segments in a
+    /// private module (`index::append`). A whole rebuild leaves the same single
+    /// segment. A vector training refusal (Lance's `Unprocessable`) is reported by
+    /// column, and any other build failure is an error.
     pub async fn stage_index_fold(
         &self,
         ds: &Dataset,
@@ -3599,14 +3352,11 @@ impl TableStore {
         })
     }
 
-    /// Stage, as one `CreateIndex` from `ds`, the declared indexes the table
-    /// lacks (`specs`, as [`Self::stage_create_indices`] builds them) and the
-    /// whole rebuild of every lagging foldable index (as
-    /// [`Self::stage_index_fold`] builds it): one detached commit leaves every
-    /// buildable declared index present and covering every current fragment.
-    /// Full-text coverage is not folded (`can_fold_index`).
-    /// The builds count against `limit`, which a caller staging several
-    /// tables shares across them.
+    /// Stage, as one `CreateIndex`, the declared indexes the table lacks (`specs`, as
+    /// in [`Self::stage_create_indices`]) and the rebuild of every lagging one (as in
+    /// [`Self::stage_index_fold`]). The commit leaves every buildable declared index
+    /// present and covering every current fragment, except that full-text coverage is
+    /// not folded (`can_fold_index`).
     pub async fn stage_index_reconciliation(
         &self,
         ds: &Dataset,
@@ -3633,10 +3383,8 @@ impl TableStore {
         })
     }
 
-    /// The fold batch: every lagging foldable index rebuilt whole under its
-    /// name, the columns rebuilt, and the vector columns that could not train.
-    /// The rebuilds run under `limit`, BTREEs together and vectors alone, and
-    /// join the batch in lag order.
+    /// The batch, the columns rebuilt, and the vector columns that could not train,
+    /// with the reason.
     async fn index_fold_batch(
         ds: &Dataset,
         limit: &MaintenanceBudget,
@@ -3662,9 +3410,9 @@ impl TableStore {
                 Some((item, column, segments))
             })
             .collect();
-        // Only Lance's typed vector training refusal is a pending column.
-        // Return any other failure through the stream so observing it in lag
-        // order drops outstanding builds before the batch can be staged.
+        // Only Lance's typed vector training refusal leaves a column pending. Any other
+        // failure goes through the stream, so that it drops the outstanding builds
+        // before the batch can be staged.
         let builds = items.iter().map(|(item, column, segments)| async move {
             let mut ds_clone = ds.clone();
             let columns = [column.as_str()];
@@ -3675,7 +3423,6 @@ impl TableStore {
             };
             let _permit = limit.permit_for(kind).await?;
             let built = if item.vector {
-                // Keep the index's partition count across folds.
                 let partitions = Self::vector_partition_count(ds, &item.name, segments).await?;
                 let params =
                     lance::index::vector::VectorIndexParams::ivf_flat(partitions, MetricType::L2);
@@ -3826,19 +3573,7 @@ impl TableStore {
         }
     }
 
-    /// Stage a delete without advancing Lance HEAD.
-    /// `DeleteBuilder::execute_uncommitted` writes the
-    /// per-fragment deletion files to object storage and returns an
-    /// uncommitted `Operation::Delete` transaction; HEAD does NOT advance until
-    /// `commit_staged`. A 0-row delete is a TRUE no-op: `None` (no transaction,
-    /// no fragments, no version). For a non-empty delete the returned
-    /// `StagedWrite` carries the deletion-vector-bearing `updated_fragments` as
-    /// `new_fragments` and the superseded originals (+ any fully-removed
-    /// fragments) as `removed_fragment_ids`, so `scan_with_staged`
-    /// (`committed - removed + new`) makes an in-query read see the deletion.
-    /// Like `stage_keyed_write`, this must carry Lance's `affected_rows`
-    /// metadata through to `commit_staged`; otherwise a staged transaction loses
-    /// the row-level conflict information Lance's rebase path needs.
+    /// Stage a delete. `None`, with no transaction, when no row matches.
     pub async fn stage_delete(&self, ds: &Dataset, filter: Expr) -> Result<Option<StagedWrite>> {
         let uncommitted = DeleteBuilder::from_expr(Arc::new(ds.clone()), filter)
             .execute_uncommitted()
@@ -3855,9 +3590,6 @@ impl TableStore {
                 deleted_fragment_ids,
                 ..
             } => {
-                // The originals superseded by their deletion-vector rewrites must
-                // be filtered out of the read view; `deleted_fragment_ids` are
-                // whole-fragment removals.
                 let mut removed = deleted_fragment_ids.clone();
                 removed.extend(updated_fragments.iter().map(|f| f.id));
                 (updated_fragments.clone(), removed)
@@ -3881,16 +3613,13 @@ impl TableStore {
         ))
     }
 
-    /// Stage the delete of exactly the rows at `row_addrs`, captured by the
-    /// caller's own filtered scan of `ds` at this same version, without
-    /// scanning again. This is Lance's `DeleteBuilder` after its scan:
-    /// each fragment holding an address extends its deletion vector
-    /// (`FileFragment::extend_deletions`, which drops a fragment it empties),
-    /// and the result is the same uncommitted `Operation::Delete`, with the
-    /// addresses as its `affected_rows`. `predicate` is only the transaction's
-    /// recorded predicate text, as `DeleteBuilder` records it. An empty
-    /// address set is a no-op (`None`); an address outside `ds`'s fragments
-    /// fails closed.
+    /// Stage the delete of exactly the rows at `row_addrs`, which the caller's own scan
+    /// of `ds` found at this version, without a second scan. `None` when `row_addrs` is
+    /// empty; an address outside `ds`'s fragments refuses.
+    ///
+    /// This is Lance's `DeleteBuilder` after its scan: `extend_deletions` returns
+    /// `None` for a fragment it empties. `predicate` is only the text the transaction
+    /// records.
     pub async fn stage_delete_rows(
         &self,
         ds: &Dataset,
@@ -3947,54 +3676,20 @@ impl TableStore {
 
     // ─── Staged-write API ────────────────────────────────────────────────────
     //
-    // These primitives wrap Lance's distributed-write API: each call writes
-    // fragment files to object storage but does NOT advance the dataset's
-    // HEAD or commit a manifest entry. The returned `Transaction` is held by
-    // the caller (typically `MutationStaging` or the loader's accumulator)
-    // and committed at end-of-query via `commit_staged`. On failure the
-    // fragments remain unreferenced; `cleanup`'s collector deletes them under
-    // its orphan rule once the store dates them older than Lance's
-    // unverified-object age (`collector::UNVERIFIED_THRESHOLD_DAYS`). A write
-    // whose detached commit lands proves its objects younger than that before
-    // it publishes (`verify_committed_objects`).
+    // These calls write files and commit nothing. The caller holds the transaction
+    // until the end of the query and then commits it. Until then nothing references the
+    // files. `cleanup` deletes them once the store dates them older than Lance's
+    // unverified-object age (`collector::UNVERIFIED_THRESHOLD_DAYS`), and a write
+    // proves its objects younger than that before it publishes
+    // (`verify_committed_objects`).
     //
-    // The extracted `Vec<Fragment>` is for read-your-writes within the same
-    // query: subsequent ops construct a `Scanner` and call
-    // `scanner.with_fragments(staged.clone())` to see staged data alongside
-    // the committed snapshot. Lance's filter pushdown, vector search, and
-    // FTS all respect the supplied fragment list.
+    // Mutations read pending batches before staging. Storage tests inspect staged
+    // writes directly through `Scanner::with_fragments`.
 
-    /// Stage an append: write fragment files for `batch`, return the
-    /// uncommitted Lance transaction plus the new fragments for
-    /// read-your-writes.
-    ///
-    /// `prior_stages` is the slice of staged writes already accumulated
-    /// against the **same dataset** in the same query. Pass `&[]` for the
-    /// first call; pass the accumulated stages for subsequent calls. The
-    /// primitive uses this to offset row-ID assignment so chained
-    /// `stage_append` calls don't produce overlapping `_rowid` ranges.
-    /// Mirrors `scan_with_staged`'s `&[StagedWrite]` shape — the same
-    /// slice gets passed to both.
-    ///
-    /// On stable-row-id datasets we manually populate `row_id_meta` on
-    /// the cloned `new_fragments` we expose for `scan_with_staged`.
-    /// Lance's `InsertBuilder::execute_uncommitted` produces fragments
-    /// with `row_id_meta = None`; row IDs are normally assigned by
-    /// `Transaction::assign_row_ids` during commit. Because
-    /// `scan_with_staged` reads the staged fragments *before* commit,
-    /// the scanner trips on a stable-row-id dataset
-    /// (`Error::internal("Missing row id meta")` from
-    /// `dataset/rowids.rs:22`). The transaction's internal fragment copy
-    /// stays untouched — Lance assigns IDs there independently at commit
-    /// time, and the two ID assignments don't have to agree because no
-    /// caller threads `_rowid` from the staged scan into the commit
-    /// path.
-    ///
-    /// **Contract: `prior_stages` must contain only previous
-    /// `stage_append` results against the same dataset.** Mixing
-    /// keyed writes into `prior_stages` would over-count because their
-    /// `new_fragments` can include rewrites that do not add rows. This
-    /// test-only primitive leaves that restriction to its caller.
+    /// Stage an append. `prior_stages` holds the earlier `stage_append` results of the
+    /// same query against the same dataset, and nothing else: a keyed write's fragments
+    /// include rewrites, which add no rows, so the next row id would be counted too
+    /// high.
     #[cfg(test)]
     pub async fn stage_append(
         &self,
@@ -4032,19 +3727,6 @@ impl TableStore {
                 )));
             }
         };
-        // Assign real fragment IDs. Lance's `InsertBuilder::execute_uncommitted`
-        // returns fragments with `id = 0` ("Temporary ID" — see lance-6.0.1
-        // `dataset/write.rs:1044/1712`); the real assignment happens during
-        // commit via `Transaction::fragments_with_ids`. Because we expose
-        // these fragments to `scan_with_staged` *before* commit, two staged
-        // fragments (or one staged + the seed) would collide on `id = 0`,
-        // causing Lance's scanner to mishandle the combined list (silent
-        // duplicates / dropped rows). Mirror the commit-time renumbering
-        // here, using `ds.manifest.max_fragment_id() + 1` as the base and
-        // accounting for prior stages.
-        // ds.manifest.max_fragment_id is Option<u32>; cast up to u64 because
-        // Lance's Fragment::id (and the commit-time renumbering counter in
-        // Transaction::fragments_with_ids) operate on u64.
         let next_id_base = ds.manifest.max_fragment_id.unwrap_or(0) as u64
             + 1
             + prior_stages_fragment_count(prior_stages);
@@ -4062,18 +3744,12 @@ impl TableStore {
         ))
     }
 
-    /// Stage one RFC-023 keyed write from an in-memory batch.
+    /// Stage one RFC-023 keyed write, joined on the graph's system id column. A keyed
+    /// insert has no other production route than this and
+    /// [`Self::stage_proven_strict_insert`].
     ///
-    /// This adapter fixes the join key to the graph's system id column and
-    /// derives Lance actions from a closed logical enum.
-    /// StrictInsert exact-probes its pinned parent, then stages the shared
-    /// join-free filter-bearing insertion-only `Update`; Upsert keeps Lance's
-    /// forced-v2 MergeInsert route. These are the only production
-    /// insertion-bearing routes for keyed graph tables.
-    ///
-    /// Each call stages against the supplied committed view and cannot see
-    /// another call's uncommitted fragments. `MutationStaging` combines pending
-    /// upserts by key before invoking this once per touched table.
+    /// A call stages against `ds` and sees no other call's uncommitted fragments, so
+    /// `MutationStaging` combines pending upserts by key and calls this once per table.
     pub async fn stage_keyed_write(
         &self,
         ds: Dataset,
@@ -4126,25 +3802,22 @@ impl TableStore {
                 )
                 .await;
         }
-        // Lance's insert-capable merge route joins the source against every
-        // id of the table. An upsert whose rows are all new or all present
-        // needs neither that join nor its inserted-key filter: the exact-id
-        // probe a strict insert runs decides which, through the id BTREE.
-        // All new, it stages through the absence-proven insert writer and
-        // reads no more than the probe. All present, it may stage as a
-        // known-present update, whose indexed merge reads the BTREE's pages
-        // and then scans each fragment the BTREE leaves uncovered for every
-        // source column (Lance 13 `merge_insert.rs`, the indexed route's
-        // unindexed union), where the join reads only the id column of every
-        // fragment. So it switches only while both costs of that tail are
-        // bounded: the BTREE covers more fragments than it leaves (requests),
-        // and the tail's recorded data files hold at most
-        // `KNOWN_PRESENT_TAIL_MAX_BYTES` (bytes, whatever the row width). An
-        // unrecorded file size keeps the join. A mixed batch keeps the join,
-        // and so does a table without the BTREE, where the probe itself would
-        // read every id. Lance plans the probe's IN list once per uncovered
-        // fragment, so the probe runs only while those copies hold no more
-        // ids than one keyed batch (#1225).
+        // Lance's insert-capable merge route joins the source against every id of the
+        // table. The exact-id probe that a strict insert runs, through the id BTREE,
+        // can spare an upsert that join.
+        //
+        // All new, the batch stages through the absence-proven insert writer and reads
+        // no more than the probe. All present, it can stage as a known-present update.
+        // That indexed merge reads the BTREE's pages and then, for every source column,
+        // each fragment the BTREE leaves uncovered, where the join reads only the id
+        // column of every fragment. So it switches only while that tail is bounded: in
+        // requests, when the BTREE covers more fragments than it leaves, and in bytes,
+        // by `KNOWN_PRESENT_TAIL_MAX_BYTES`. An unrecorded file size keeps the join.
+        //
+        // A table without the BTREE keeps the join, because the probe itself would read
+        // every id. Lance plans the probe's IN list once per uncovered fragment, so the
+        // probe runs only while those copies hold no more ids than one keyed batch
+        // (#1225).
         let mut indexed_insert_route = false;
         let tail = match semantics {
             KeyedWriteSemantics::Upsert => {
@@ -4182,13 +3855,12 @@ impl TableStore {
                 if present == source_ids.len() {
                     semantics = KeyedWriteSemantics::KnownPresentUpdate;
                 } else {
-                    // A mixed batch. Lance 15's indexed merge route records
-                    // the inserted-key conflict filter as the full-table join
-                    // does (lance-format/lance#10606), so the route is a cost
-                    // choice only, and `validate_exact_id_filter` still
-                    // refuses a staged write that lacks the filter. The
-                    // planner's lookup price decides: per-key index reads
-                    // against the table's id column.
+                    // A mixed batch. Lance 15's indexed merge route records the
+                    // inserted-key conflict filter as the full-table join does
+                    // (lance-format/lance#10606), so the route is a cost choice only:
+                    // per-key index reads against the table's id column.
+                    // `validate_exact_id_filter` still refuses a staged write that
+                    // lacks the filter.
                     let table_rows: u64 = ds
                         .fragments()
                         .iter()
@@ -4202,12 +3874,9 @@ impl TableStore {
             }
         }
 
-        // MergeInsertBuilder does not expose WriteParams and therefore cannot
-        // opt into Lance's `allow_external_blob_outside_bases` reference
-        // policy. Materialize URI-bearing source cells under the same byte
-        // ceiling before handing the still-logical blob array to Lance. This
-        // retains keyed fencing without an Append side door; Overwrite keeps
-        // Lance's external-reference behavior because it accepts WriteParams.
+        // `MergeInsertBuilder` takes no `WriteParams`, so it cannot be told to allow an
+        // external Blob outside the bases. Copy such cells in first, under the same
+        // byte limit. An Overwrite takes `WriteParams` and keeps the reference.
         let batch = self
             .prepare_keyed_write_batch(type_key, batch, system_columns, write_budget)
             .await?;
@@ -4230,6 +3899,7 @@ impl TableStore {
             .await?;
         if merge_stats_prove_pure_insert(&stats, merged_rows)
             && let Err(error) = certify_insert_absence(
+                omnigraph_formats::Purpose("upsert"),
                 &mut staged.transaction,
                 expected_read_version,
                 id_field_id,
@@ -4238,12 +3908,9 @@ impl TableStore {
                 "stage_keyed_write",
             )
         {
-            // The certificate is an optional optimization for Upsert. Lance's
-            // completed statistics prove this execution inserted every row,
-            // but an unfamiliar future transaction shape must disable the
-            // history shortcut rather than fail an otherwise valid logical
-            // write. StrictInsert returned above; its writer certifies every
-            // insertion unconditionally.
+            // The certificate is optional for an upsert. Lance's statistics prove that
+            // every row was inserted, so a transaction shape unknown here must disable
+            // the history shortcut, not fail a valid write.
             tracing::debug!(
                 type_key,
                 error = %error,
@@ -4253,18 +3920,12 @@ impl TableStore {
         Ok(staged)
     }
 
-    /// Stage the narrow RFC-023 pure-insert fast path.
+    /// Stage the RFC-023 pure-insert fast path.
     ///
-    /// The complete source history carries a durable proof that every batch key
-    /// was absent from its effective parent. The caller's final authority and
-    /// physical-baseline gates establish that the pinned target still equals
-    /// that parent, so this adapter does not repeat the exact target probe. It
-    /// uses Lance's public insert writer for immutable data fragments and
-    /// replaces only its uncommitted `Append` operation with the same
-    /// filter-bearing, insert-only `Update` shape emitted by pinned Lance
-    /// merge-insert. The resulting transaction inherits the certificate, so
-    /// the proof composes across later branch generations without creating a
-    /// graph-visible Append side door.
+    /// The source history proves that every key of `chunk` was absent from its
+    /// effective parent, and the caller's final gates establish that the pinned target
+    /// still equals that parent. So the target is not probed again. The transaction
+    /// inherits the certificate, so the proof composes across later branch generations.
     pub async fn stage_proven_strict_insert(
         &self,
         ds: Dataset,
@@ -4315,13 +3976,13 @@ impl TableStore {
         .await
     }
 
-    /// Stage one strict insertion whose caller has already proved every source
-    /// id absent from this exact pinned parent.
+    /// Stage a strict insertion whose caller has proved every source id absent from
+    /// this exact pinned parent: a strict insert or an all-new upsert by a probe, a
+    /// branch merge by its complete history.
     ///
-    /// The proof authority stays outside this helper: ordinary StrictInsert
-    /// supplies an exact target preflight, while BranchMerge supplies an opaque
-    /// complete-history capability. Both authorities intentionally converge on
-    /// one filter-bearing insertion-only Lance transaction shape.
+    /// Lance's insert writer writes the fragments. Its uncommitted `Append` is then
+    /// replaced by the insertion-only `Update` that Lance's merge insert emits, because
+    /// an `Append` carries no exact-id conflict filter.
     async fn stage_absence_proven_strict_insert(
         &self,
         ds: Dataset,
@@ -4379,10 +4040,9 @@ impl TableStore {
         }
         let inserted_rows_filter = filter_builder.build();
 
-        // This full pre-order field list is load-bearing. Lance's Update
-        // manifest builder uses it to keep every existing user index from
-        // claiming coverage of these newly written, not-yet-indexed fragments.
-        // An empty or top-level-only list can cause silent missing query rows.
+        // Lance's manifest build uses this list to keep every user index from claiming
+        // coverage of the new, unindexed fragments. It must be the full pre-order field
+        // list: an empty or top-level-only one silently loses query rows.
         let fields_for_preserving_frag_bitmap = schema_preorder_field_ids(&ds, context)?;
         if fields_for_preserving_frag_bitmap != expected_schema_preorder_ids {
             return Err(OmniError::manifest_internal(format!(
@@ -4433,6 +4093,7 @@ impl TableStore {
         };
         validate_transaction_exact_id_filter(&transaction, id_field_id, context)?;
         certify_insert_absence(
+            omnigraph_formats::Purpose("insert"),
             &mut transaction,
             expected_read_version,
             id_field_id,
@@ -4441,9 +4102,6 @@ impl TableStore {
             context,
         )?;
 
-        // The transaction keeps Lance's temporary fragment ids and lets commit
-        // assign target-local stable row ids. Only the read-your-writes copy is
-        // normalized now, exactly as in the test-only staged Append adapter.
         let mut visible_fragments = transaction_fragments;
         let next_id_base = ds.manifest.max_fragment_id.unwrap_or(0) as u64 + 1;
         assign_fragment_ids(&mut visible_fragments, next_id_base);
@@ -4460,13 +4118,11 @@ impl TableStore {
         ))
     }
 
-    /// Resolve any URI-bearing logical blobs into a bounded in-memory keyed
-    /// source batch without writing Lance files or advancing HEAD.
+    /// Copy the payloads of URI-bearing Blob cells into a bounded in-memory batch,
+    /// without writing a Lance file.
     ///
-    /// Deferred first-touch writes invoke this before their fork because
-    /// their actual `MergeInsertBuilder` stage must wait until the target ref
-    /// exists. Existing-table writes reach the same helper from
-    /// [`Self::stage_keyed_write`].
+    /// A deferred first-touch write calls this before its fork, because its merge
+    /// insert must wait until the target ref exists.
     pub async fn prepare_keyed_write_batch(
         &self,
         type_key: &str,
@@ -4486,9 +4142,8 @@ impl TableStore {
         .await
     }
 
-    /// Operation-wide sibling of [`Self::prepare_keyed_write_batch`]. The
-    /// caller has already admitted and probed every URI across all pending
-    /// tables, so this method must not repeat policy checks or HEAD requests.
+    /// [`Self::prepare_keyed_write_batch`] for a caller that has admitted and probed
+    /// every URI of the operation already. It repeats neither.
     pub(crate) async fn prepare_keyed_write_batch_with_preflight(
         &self,
         table_key: &str,
@@ -4515,14 +4170,12 @@ impl TableStore {
         Ok(batch)
     }
 
-    /// Rewrite retained external references to the exact canonical URI proven
-    /// by the operation-wide preflight, without reading payload bytes.
+    /// Rewrite retained external references to the canonical URI that `preflight`
+    /// proved, without reading payload.
     ///
-    /// Overwrite deliberately retains external descriptors. Persisting the
-    /// caller's lexical spelling would be unsafe for `file://`: a symlink
-    /// admitted inside a base could later be retargeted outside it. The
-    /// preflight has already resolved that spelling to one canonical regular
-    /// file, so the durable descriptor must carry the same proof target.
+    /// An Overwrite keeps external descriptors. The caller's own spelling would be
+    /// unsafe to store for `file://`: a symlink admitted inside a base could later
+    /// point outside it.
     pub(crate) fn prepare_overwrite_blob_references_with_preflight(
         &self,
         table_key: &str,
@@ -4534,10 +4187,9 @@ impl TableStore {
         canonicalize_external_blob_inputs(batch, preflight)
     }
 
-    /// Validate one physical v6 graph-table batch without staging files or
-    /// touching any Lance/manifest authority. This is deliberately separate
-    /// from [`Self::stage_keyed_write`]: Overwrite and deferred first-touch
-    /// plans must fail before native-ref creation too.
+    /// Checks one batch without staging a file or touching storage. Separate from
+    /// [`Self::stage_keyed_write`], because an Overwrite or a deferred first-touch plan
+    /// must also fail before it creates a native ref.
     pub fn validate_keyed_write_batch(
         &self,
         type_key: &str,
@@ -4553,11 +4205,6 @@ impl TableStore {
         Ok(())
     }
 
-    /// Exact existing-id check for one bounded source batch.  This probes the
-    /// same pinned `Dataset` later handed to `MergeInsertBuilder`; it neither
-    /// opens HEAD nor parses Lance/DataFusion error strings.  A structured
-    /// expression lets Lance use covered scalar-index fragments while retaining
-    /// its correctness fallback over uncovered fragments.
     async fn preflight_strict_insert_ids(
         ds: &Dataset,
         table_key: &str,
@@ -4571,11 +4218,7 @@ impl TableStore {
         Ok(())
     }
 
-    /// Probe a manifest-pinned table image for one exact member of
-    /// `source_ids`. This is shared by strict preflight and the post-conflict
-    /// fresh-authority discriminator; both paths therefore use the same
-    /// structured, scalar-index-eligible predicate and uncovered-fragment
-    /// fallback.
+    /// One member of `source_ids` that the pinned table holds, or `None`.
     pub async fn first_existing_id(
         ds: &Dataset,
         source_ids: &[String],
@@ -4598,10 +4241,9 @@ impl TableStore {
         Ok(None)
     }
 
-    /// The id column of the pinned table's rows whose id is a member of
-    /// `source_ids`: the one structured, scalar-index-eligible exact-id
-    /// predicate both id probes run, which Lance serves from a covering
-    /// BTREE and by a filtered scan of the fragments it leaves uncovered.
+    /// The ids of the pinned table that are members of `source_ids`. Lance serves this
+    /// structured predicate from a covering BTREE, and by a filtered scan of the
+    /// fragments the BTREE leaves uncovered.
     async fn exact_id_scan(
         ds: &Dataset,
         source_ids: &[String],
@@ -4625,8 +4267,6 @@ impl TableStore {
         .await
     }
 
-    /// How many members of `source_ids` the pinned table holds, through the
-    /// same exact-id predicate as [`Self::first_existing_id`].
     async fn existing_id_count(
         ds: &Dataset,
         source_ids: &[String],
@@ -4659,9 +4299,6 @@ impl TableStore {
         system_columns: SystemColumns,
         context: &'static str,
     ) -> Result<(StagedWrite, MergeStats)> {
-        // Strict insertion never reaches merge-insert: `stage_keyed_write`
-        // and `stage_proven_strict_insert` stage it through
-        // `stage_absence_proven_strict_insert`.
         let when_not_matched = match semantics {
             KeyedWriteSemantics::Upsert => WhenNotMatched::InsertAll,
             KeyedWriteSemantics::KnownPresentUpdate
@@ -4682,16 +4319,13 @@ impl TableStore {
             KeyedWriteSemantics::KnownPresentUpdate | KeyedWriteSemantics::KnownPresentColumnPatch
         );
         if !update_only && !indexed_insert_route {
-            // The upsert cost model chose the full-table key join for this
-            // batch: the id BTREE leaves an unbounded tail uncovered, and an
-            // indexed merge reads every source column of that tail.
+            // `stage_keyed_write` chose the full-table key join by cost.
             builder.use_index(false);
         }
         if semantics == KeyedWriteSemantics::KnownPresentColumnPatch {
-            // Patch the non-key source columns into the fragments holding
-            // the matched rows; the columns the source omits are neither read
-            // nor written. Lance refuses the mode, rather than falling back,
-            // when the source covers every column or carries a Blob.
+            // Write only the source's non-key columns into the fragments that hold the
+            // matched rows. Lance refuses the mode, and does not fall back, when the
+            // source covers every column or carries a Blob.
             builder.write_mode(MergeInsertWriteMode::RewriteColumns);
         }
         builder.conflict_retries(0);
@@ -4726,15 +4360,9 @@ impl TableStore {
         Ok((staged_keyed_merge_result(uncommitted, context)?, stats))
     }
 
-    /// Stream a provenance-proven pure-insert source interval in the same
-    /// 8,192-row / 32-MiB chunks accepted by [`Self::stage_keyed_write`].
-    ///
-    /// The caller proves from Lance transaction history that every commit in
-    /// `interval` is insertion-only. This adapter selects the proven rows of
-    /// the pinned source and exposes only those; it neither writes files nor
-    /// advances HEAD. Every emitted batch is compacted away from a retained
-    /// parent allocation when needed and rechecked against both hard ceilings
-    /// before it reaches the per-chunk strict keyed writer.
+    /// Stream a pure-insert interval of the pinned source in the chunks
+    /// [`Self::stage_keyed_write`] accepts. The caller has proved from Lance's
+    /// transaction history that the only row changes in `interval` are inserts.
     pub async fn scan_proven_insert_delta_bounded(
         &self,
         source: &Dataset,
@@ -4778,15 +4406,11 @@ impl TableStore {
             ));
         }
 
-        // Select the interval using only ordinary columns plus stable row
-        // ids, then take and materialize each exact matched row. The per-row
-        // `take_rows` is a redundant second read, not a substrate
-        // requirement: Lance 11 returns Blob-v2 descriptors with stable row
-        // ids from a fragment-restricted scan (pinned by the lance_surface_guards test
+        // Scan an ordinary column with stable row ids, then take and materialize one
+        // row at a time, which bounds and accounts the payload of each row. Lance does
+        // not require the second read: a fragment-restricted scan returns Blob-v2
+        // descriptors with stable row ids (pinned by the guard
         // `filtered_scan_projects_blob_descriptors_on_indexed_multi_fragment_table`).
-        // It is kept because the one-row materialization bounds payload
-        // allocation and accounting per row; the stream normalizer below then
-        // coalesces those rows into ordinary bounded transaction chunks.
         let raw = Self::scan_proven_insert_blob_row_ids(source, interval, system_columns).await?;
         let materialized = futures::stream::try_unfold(
             (
@@ -4863,20 +4487,13 @@ impl TableStore {
         ))
     }
 
-    /// Add only the Blob descriptors created in a provenance-proven source
-    /// interval to branch merge's operation-wide admission plan.
+    /// Add the Blob descriptors of a proven interval's rows to a branch merge's
+    /// admission plan.
     ///
-    /// The proof has already established that every logical change in the
-    /// interval is a new row, so a base/source ordered diff would repeat work
-    /// and defeat the certified path. Stable row ids are selected through
-    /// ordinary columns, then one exact descriptor row is taken at a time.
-    /// That second read is redundant, not a substrate requirement: Lance 11
-    /// returns Blob-v2 descriptors with stable row ids from a
-    /// fragment-restricted scan (pinned by the lance_surface_guards test
-    /// `filtered_scan_projects_blob_descriptors_on_indexed_multi_fragment_table`).
-    /// The one-row shape is kept for bounded accounting: URI limits are
-    /// charged before the selection retains a copy, and no payload or
-    /// external object is read here.
+    /// The proof shows that every change in the interval is a new row, so no ordered
+    /// diff against the base is needed. Rows are taken one at a time, as in
+    /// [`Self::scan_proven_insert_delta_bounded`], so that URI limits are charged
+    /// before a copy is kept. No payload or external object is read.
     pub(crate) async fn include_proven_insert_blob_selection(
         &self,
         source: &Dataset,
@@ -4958,29 +4575,23 @@ impl TableStore {
         Ok(observe_proven_insert_raw_stream(raw))
     }
 
-    /// Commit a previously-staged write onto `ds`, returning the new dataset
-    /// (with HEAD advanced). The staged packet owns the Lance transaction plus
-    /// any commit metadata (`affected_rows` for delete/merge rebase). Used by
-    /// the publisher at end-of-query to materialize all staged writes before
-    /// the meta-manifest commit.
+    #[cfg(test)]
+    /// Commit a staged write on the table's linear history.
     pub async fn commit_staged(&self, ds: Arc<Dataset>, staged: StagedWrite) -> Result<Dataset> {
         self.commit_staged_with_mode(ds, staged, StagedCommitMode::Generic)
             .await
             .map(|(dataset, _)| dataset)
     }
 
-    /// Commit a staged effect on the linear history with no commit-conflict
-    /// retry.
+    #[cfg(test)]
+    /// Commit a staged effect on the linear history with no conflict retry, and return
+    /// the identity of the transaction that landed.
     ///
-    /// `CommitBuilder::with_max_retries(0)` gives Lance one commit attempt. It
-    /// can still perform its initial conflict-resolution pass before that
-    /// attempt, so this method also reads back and returns the identity of the
-    /// transaction that actually landed. Callers must compare it with
-    /// [`StagedWrite::transaction_identity`] AND require the returned dataset
-    /// version to equal `read_version + 1`: Lance's preflight rebase can
-    /// preserve the transaction fields while committing at a later version.
-    /// Either mismatch is a durable post-effect outcome, not permission to
-    /// widen the prepared plan.
+    /// `with_max_retries(0)` still lets Lance run its initial conflict pass. Callers
+    /// must compare the identity with [`StagedWrite::transaction_identity`] and require
+    /// the returned version to equal `read_version + 1`, because the rebase can keep
+    /// the transaction's fields and commit at a later version. Either mismatch is an
+    /// effect already durable, not permission to widen the prepared plan.
     pub async fn commit_staged_exact(
         &self,
         ds: Arc<Dataset>,
@@ -4997,21 +4608,17 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
-    /// RFC 0067: commit a staged effect as a Lance detached
-    /// version of its base. No conflict pass runs, nothing at HEAD moves, and
-    /// the result is invisible until a manifest pin references it.
+    /// ADR 0067: commit a staged effect as a detached version of its base, invisible
+    /// until a manifest pin names it.
     ///
-    /// `declared_full_text` names the table's declared full-text columns.
-    /// Lance applies a full-text analyzer only through a segment of the
-    /// index: rows no segment covers are matched with that segment's
-    /// analyzer, and with no segment at all its flat path tokenizes bare (no
-    /// lowercasing, no stemming). A column the committed version holds no
-    /// full-text segment for (a table whose first rows land here, an
-    /// overwrite, which drops every index) gets an untrained one in a second
-    /// detached commit chained on the first under the same witness, and the
-    /// returned version is that one. So no version a writer pins leaves a
-    /// declared full-text index without its analyzer; postings still come
-    /// from explicit reconciliation.
+    /// `declared_full_text` names the table's declared full-text columns. Lance applies
+    /// a full-text analyzer only through a segment of the index: rows that no segment
+    /// covers are matched with that segment's analyzer, and with no segment at all its
+    /// flat path tokenizes bare (no lowercasing, no stemming). So a column the commit
+    /// leaves without a segment (a table's first rows, or an overwrite, which drops
+    /// every index) gets an untrained one in a second detached commit chained on the
+    /// first, and that version is returned. Postings still come from explicit
+    /// reconciliation.
     pub async fn commit_staged_detached(
         &self,
         ds: Arc<Dataset>,
@@ -5044,11 +4651,9 @@ impl TableStore {
         Ok((dataset, identity))
     }
 
-    /// Commit, detached on `ds` under `witness`, the declaration of every
-    /// column of `columns` holding no full-text segment
-    /// ([`Self::stage_full_text_declarations`]): the effect of a schema apply
-    /// that declares a full-text index on a table it does not rewrite. `None`
-    /// when every column already has a segment.
+    /// Commit, detached, an untrained full-text segment for every column of `columns`
+    /// that has none: the effect of a schema apply that declares a full-text index on a
+    /// table it does not rewrite. `None` when every column has a segment.
     pub async fn commit_full_text_declarations(
         &self,
         ds: Arc<Dataset>,
@@ -5069,9 +4674,9 @@ impl TableStore {
         Ok(Some((dataset, identity)))
     }
 
-    /// The `CreateIndex` that gives every column of `columns` an untrained,
-    /// certified full-text segment on `ds`: an empty fragment bitmap, no
-    /// postings, the engine's analyzer. `None` when `columns` is empty.
+    /// The `CreateIndex` that gives every column of `columns` an untrained, certified
+    /// full-text segment: an empty fragment bitmap, no postings, the engine's analyzer.
+    /// `None` when `columns` is empty.
     pub(crate) async fn stage_full_text_declarations(
         &self,
         ds: &Dataset,
@@ -5108,8 +4713,7 @@ impl TableStore {
         }))
     }
 
-    /// The identity of the transaction a version records (RFC 0067), read
-    /// from the manifest alone.
+    /// The identity of the transaction a version records, read from the manifest alone.
     pub fn transaction_identity(&self, ds: &Dataset) -> Result<StagedTransactionIdentity> {
         StagedTransactionIdentity::recorded_by(ds).ok_or_else(|| {
             OmniError::manifest_internal(format!(
@@ -5120,14 +4724,13 @@ impl TableStore {
         })
     }
 
-    /// Commit a staged first-touch dataset creation with no conflict retry.
+    /// Commit a staged dataset creation, which Lance models as an `Overwrite` at read
+    /// version 0.
     ///
-    /// A create transaction is Lance's `Operation::Overwrite` at
-    /// `read_version = 0`. `with_max_retries(0)` selects Lance's strict
-    /// overwrite path: if another writer created the dataset after this
-    /// transaction was staged, Lance refuses the stale read-version-0 commit
-    /// instead of rebasing it over the winner. If both writers still observe
-    /// absence, the object store's atomic manifest create admits exactly one.
+    /// `with_max_retries(0)` selects Lance's strict overwrite path: if another writer
+    /// has created the dataset since, Lance refuses instead of rebasing over the
+    /// winner. If both writers still see no dataset, the store's atomic manifest create
+    /// admits exactly one.
     pub async fn commit_staged_create_exact(
         &self,
         dataset_uri: &str,
@@ -5184,20 +4787,17 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
+    #[cfg(test)]
     async fn commit_staged_with_mode(
         &self,
         ds: Arc<Dataset>,
         staged: StagedWrite,
         mode: StagedCommitMode,
     ) -> Result<(Dataset, Option<StagedTransactionIdentity>)> {
-        // Skip Lance's auto-cleanup hook on every commit. OmniGraph owns version
-        // GC explicitly (optimize.rs::cleanup_all_datasets); Lance's hook fires off
-        // the *dataset's stored* `lance.auto_cleanup.*` config, which graphs
-        // created before the v7 bump (6.0.1 defaulted auto_cleanup ON) still
-        // carry — so `WriteParams::auto_cleanup = None` alone does NOT stop it on
-        // upgraded graphs. Skipping here covers the staged write path (the main
-        // data path) for new and legacy datasets alike, preventing Lance from
-        // GC'ing versions the __manifest still pins for snapshots/time-travel.
+        // Lance's auto-cleanup hook would collect versions that `__manifest` still
+        // pins. `WriteParams::auto_cleanup = None` does not stop it on a graph whose
+        // stored `lance.auto_cleanup.*` config turns it on, which Lance 6 wrote by
+        // default. Omnigraph collects versions itself (`cleanup_all_datasets`).
         let mut builder = crate::lance_commit::commit_builder(ds).with_skip_auto_cleanup(true);
         if mode == StagedCommitMode::EffectFreeExact {
             builder = builder.with_max_retries(0);
@@ -5207,10 +4807,6 @@ impl TableStore {
         }
         let commit = builder.execute(staged.transaction).await;
         let dataset = match mode {
-            // This private branch is reached only by `commit_staged_exact`.
-            // Its zero-retry contract is the operation-local proof that a
-            // surfaced contention result is effect-free; ordinary staged
-            // commits must retain the generic `Storage(Precondition)` meaning.
             StagedCommitMode::EffectFreeExact => commit.map_err(map_lance_exact_commit_error)?,
             StagedCommitMode::Generic => commit.map_err(OmniError::storage)?,
         };
@@ -5227,28 +4823,19 @@ impl TableStore {
         Ok((dataset, committed_identity))
     }
 
-    /// Plan a graph table's compaction: Lance's plan for `options`, plus one
-    /// task of its own for every other fragment that still physically holds
-    /// a dropped column ([`fragment_holds_dropped_column`]).
+    /// Plan a graph table's compaction: Lance's plan for `options`, plus a one-fragment
+    /// task for every other fragment that still holds a dropped column
+    /// ([`fragment_holds_dropped_column`]).
     ///
-    /// This is how a dropped property's values are erased. Schema apply drops
-    /// a property with a metadata-only `Operation::Project`, which keeps every
-    /// data file that also holds a surviving column, the dropped values
-    /// included, and Lance's planner selects fragments by size, deletions and
-    /// overlays, never by dropped columns. Planning those fragments here makes
-    /// every `optimize` rewrite them: the rewrite scans the current schema
-    /// only, so the new data files and Blob sidecars hold no dropped value,
-    /// and a later `cleanup` that no longer retains the versions before the
-    /// rewrite deletes the old files. A single-fragment task is the shape
-    /// Lance itself plans for a fragment that compacts alone (deletion
-    /// materialization), and its `Rewrite` group replaces the fragment in
-    /// place. A fragment a Lance task already rewrites, or one
-    /// `options.excluded_fragment_ids` names, gets no task of its own.
-    /// Lance applies its per-run source budgets (`max_source_fragments`,
-    /// `max_source_rows`, `max_source_bytes`) to its own tasks only, so
-    /// options that set one are refused rather than let the added tasks run
-    /// outside it. The selection reads only the manifest, so a table holding
-    /// no dropped column costs nothing beyond Lance's own planning.
+    /// This is how a dropped property's values are erased. Schema apply drops a
+    /// property in metadata only, and Lance's planner selects fragments by size,
+    /// deletions and overlays, never by dropped columns. The rewrite scans the current
+    /// schema only, so the new files and Blob sidecars hold no dropped value, and a
+    /// later `cleanup` that no longer retains the older versions deletes the old files.
+    ///
+    /// A fragment in `options.excluded_fragment_ids` gets no task. Lance applies its
+    /// per-run source budgets to its own tasks only, so options that set one are
+    /// refused.
     pub(crate) async fn plan_table_compaction(
         ds: &Dataset,
         options: &CompactionOptions,
@@ -5287,18 +4874,15 @@ impl TableStore {
         Ok(plan)
     }
 
-    /// RFC 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`)
-    /// against a pinned base and stage the result as one `Rewrite`
-    /// transaction. The caller plans once and hands that plan here, so the
-    /// plan a run measured against its ceilings is the one it executes; a
-    /// plan of another version is refused. The new fragments take ids above
-    /// the base's high-water mark, so the commit needs no `ReserveFragments`
-    /// (whose replay would not conflict with its twin). Its native address
-    /// remap and replacement index files are staged in that same transaction. `None` when the plan has no task. Every task of a
-    /// Blob table is sized before any executes, so a sizing refusal leaves no
-    /// rewritten file behind. The tasks run side by side, each holding one
-    /// permit of `limit` ([`MaintenanceBudget`]), the run's budget of heavy
-    /// steps.
+    /// ADR 0067: execute `plan` ([`Self::plan_table_compaction`]'s for `ds`) and stage
+    /// the result as one `Rewrite`, the replacement files of remapped indexes included.
+    /// `None` when the plan has no task.
+    ///
+    /// The caller passes the plan it measured against its ceilings, so that plan is the
+    /// one executed. New fragments take ids above the base's high-water mark, so the
+    /// commit needs no `ReserveFragments`, whose replay would not conflict with its
+    /// twin. Every task of a Blob table is sized before any executes, so a sizing
+    /// refusal leaves no rewritten file behind.
     pub async fn stage_compaction(
         &self,
         ds: &Dataset,
@@ -5316,12 +4900,10 @@ impl TableStore {
         Self::stage_compaction_plan(ds, plan, limit).await
     }
 
-    /// #721: rewrite exactly the fragments `fragment_ids` names, one
-    /// single-fragment task each, so the rewrite materializes their deleted
-    /// rows whatever their deleted share (Lance's own shape for deletion
-    /// materialization; `materialize_deletions_threshold` only chooses
-    /// fragments at planning). Staged like [`Self::stage_compaction`];
-    /// `None` when `fragment_ids` is empty. Refuses an id `ds` does not hold.
+    /// #721: rewrite exactly the fragments `fragment_ids` names, one task each, which
+    /// materializes their deleted rows whatever their share:
+    /// `materialize_deletions_threshold` only chooses fragments at planning. `None`
+    /// when `fragment_ids` is empty.
     pub async fn stage_fragment_rewrite(
         &self,
         ds: &Dataset,
@@ -5354,8 +4936,8 @@ impl TableStore {
         Self::stage_compaction_plan(ds, plan, &MaintenanceBudget::new(1)).await
     }
 
-    /// Decode one native rewrite task's old-to-new address inputs under the
-    /// run's shared maintenance permit.
+    /// The old-to-new row addresses of one rewrite task, as Lance's remapper takes
+    /// them.
     fn compaction_remap_group(group: &RewriteGroup, addresses: &[u8]) -> Result<GroupInput> {
         let address_width = |id: u64| {
             u32::try_from(id).map_err(|_| {
@@ -5391,8 +4973,6 @@ impl TableStore {
         })
     }
 
-    /// Execute a compaction plan against `ds` and stage its result as one
-    /// `Rewrite`; see [`Self::stage_compaction`].
     async fn stage_compaction_plan(
         ds: &Dataset,
         plan: CompactionPlan,
@@ -5433,10 +5013,9 @@ impl TableStore {
                 task.options.batch_size = Some(rows);
             }
         }
-        // Unordered, as Lance's `compact_files` runs them, so a slow task
-        // does not keep finished slots empty; sorting by task index puts the
-        // results, and the fragment ids assigned from them below, back in
-        // task order however the tasks interleave.
+        // Unordered, as Lance's `compact_files` runs them, so a slow task leaves no
+        // slot empty. The sort makes the fragment ids assigned below independent of how
+        // the tasks interleave.
         let width = if has_blob_columns { 1 } else { limit.width() };
         let mut results = futures::stream::iter(tasks.into_iter().enumerate())
             .map(|(index, task)| {
@@ -5477,12 +5056,11 @@ impl TableStore {
                 new_fragments: fresh,
             });
         }
-        // Lance 15's address-domain indices must move their entries to the
-        // detached rewrite's assigned fragment IDs. Its remapper writes the
-        // replacement index files without publishing. Stable-ID indices keep
-        // their native fragment-coverage update in the same Rewrite.
-        // Lance attaches row addresses to every task when any table index uses
-        // them. Only a segment covering a rewritten fragment needs this work.
+        // An address-domain index must point at the fragment ids assigned above.
+        // Lance's remapper writes its replacement files without publishing. A stable-id
+        // index gets its coverage update from the `Rewrite` itself. Lance attaches row
+        // addresses to every task when any index of the table uses them, but only a
+        // segment that covers a rewritten fragment needs the remap.
         let source = groups.iter().flat_map(|group| &group.old_fragments);
         let rewritten_indices = if row_addresses.iter().any(Option::is_some)
             && Self::compaction_remaps_index(ds, source).await?
@@ -5538,9 +5116,10 @@ impl TableStore {
         }))
     }
 
-    /// Most managed Blob bytes in one row of `fragments`, from descriptors (externals count
-    /// nothing); after an early stop, a lower bound that already derives one-row batches.
-    /// `None` when a nested or non-Blob-v2 Blob field cannot be sized.
+    /// Most managed Blob bytes in one row of `fragments`, from descriptors; externals
+    /// count nothing. The scan stops at a size that already means one-row batches, so
+    /// the value can be a lower bound. `None` when a nested or non-Blob-v2 Blob field
+    /// cannot be sized.
     async fn max_row_blob_bytes(ds: &Dataset, fragments: Vec<Fragment>) -> Result<Option<u64>> {
         let mut max = 0_u64;
         let sized = Self::visit_row_blob_bytes(ds, fragments, |rows| {
@@ -5551,10 +5130,10 @@ impl TableStore {
         Ok(sized.then_some(max))
     }
 
-    /// Managed Blob bytes in `fragments`, from descriptors (externals count nothing and
-    /// are never fetched); the count stops once it passes `ceiling`, so a value above
-    /// `ceiling` is a lower bound. `None` when a nested or non-Blob-v2 Blob field cannot
-    /// be sized.
+    /// Managed Blob bytes in `fragments`, from descriptors; externals count nothing and
+    /// are never fetched. The count stops once it passes `ceiling`, so a value above
+    /// `ceiling` is a lower bound. `None` when a nested or non-Blob-v2 Blob field
+    /// cannot be sized.
     pub(crate) async fn managed_blob_bytes(
         ds: &Dataset,
         fragments: Vec<Fragment>,
@@ -5569,9 +5148,9 @@ impl TableStore {
         Ok(sized.then_some(total))
     }
 
-    /// Scan the Blob descriptors of `fragments` and hand each batch's per-row managed
-    /// bytes to `visit`, which returns false to stop. Returns false, scanning nothing,
-    /// when a nested or non-Blob-v2 Blob field cannot be sized.
+    /// Hand each batch's per-row managed Blob bytes to `visit`, which returns false to
+    /// stop. Returns false, scanning nothing, when a nested or non-Blob-v2 Blob field
+    /// cannot be sized.
     async fn visit_row_blob_bytes(
         ds: &Dataset,
         fragments: Vec<Fragment>,
@@ -5629,12 +5208,8 @@ impl TableStore {
         Ok(true)
     }
 
-    /// Stage creation of a new dataset without publishing its first manifest.
-    ///
-    /// Lance models creation as an `Operation::Overwrite` transaction based on
-    /// version 0. Data files may be written by this call, but the dataset is not
-    /// readable until [`Self::commit_staged_create_exact`] atomically creates
-    /// version 1.
+    /// Stage the creation of a dataset. Nothing is readable until
+    /// [`Self::commit_staged_create_exact`] creates version 1.
     pub async fn stage_create(&self, dataset_uri: &str, batch: RecordBatch) -> Result<StagedWrite> {
         let params = WriteParams {
             mode: WriteMode::Create,
@@ -5673,10 +5248,10 @@ impl TableStore {
         Ok(StagedWrite::new(transaction, new_fragments, Vec::new()))
     }
 
-    /// The dataset schema with `renames` applied in place: each source field
-    /// keeps its id, nullability, metadata (the unenforced primary key marker
-    /// included) and indexes; only its name changes. Shared by the staged
-    /// rename primitive and the writer's preflight dry run so both build one shape.
+    /// The dataset schema with `renames` applied in place. Only the name changes: the
+    /// field keeps its id, nullability, metadata (the unenforced primary key marker
+    /// included) and indexes. The staged rename and the writer's dry run both take
+    /// their schema from here.
     pub(crate) fn renamed_schema(
         ds: &Dataset,
         renames: &[(String, String)],
@@ -5708,11 +5283,10 @@ impl TableStore {
         Ok(schema)
     }
 
-    /// Stage a rename-only column alteration: `Operation::Project` over the
-    /// same field ids, no fragment written or rewritten, nullability asserted
-    /// preserved exactly as Lance's own `alter_columns` does for a rename (the
-    /// RFC 0040 system-column upgrade's per-table effect). HEAD does NOT
-    /// advance until [`Self::commit_staged_exact`].
+    /// Stage a rename as an `Operation::Project` over the same field ids, with no
+    /// fragment written: the ADR 0040 system-column upgrade's effect on one table.
+    /// Nullability is asserted preserved, as Lance's own `alter_columns` does for a
+    /// rename.
     pub async fn stage_rename_columns(
         &self,
         ds: &Dataset,
@@ -5730,29 +5304,26 @@ impl TableStore {
         Ok(StagedWrite::new(transaction, Vec::new(), Vec::new()))
     }
 
-    /// Most memory, in estimated bytes, the keys of one `@unique` promotion
-    /// check may hold. A table whose keys need more is refused rather than
-    /// risking the process (#721).
+    /// Most estimated bytes the keys of one `@unique` promotion check may hold. A table
+    /// that needs more is refused (#721).
     pub(crate) const PROMOTION_UNIQUE_KEY_BYTES: usize = 1 << 30;
 
-    /// Estimated resident bytes of one held key: its strings plus a fixed
-    /// allowance for the set entry and the vector and string headers.
+    /// A key's strings plus a fixed allowance for the set entry and the vector and
+    /// string headers.
     fn promotion_key_bytes(key: &[String]) -> usize {
         64 + key.iter().map(|part| 24 + part.len()).sum::<usize>()
     }
 
-    /// #721: judge the rows of `ds` against the constraints a schema promotion
-    /// would add. Reads only the named columns.
+    /// #721: judge the rows of `ds` against the constraints a schema promotion would
+    /// add.
     ///
-    /// The null check reads deleted rows too (`include_deleted_rows`): a
-    /// deleted row keeps its value in the data file, and the column is about
-    /// to become non-nullable in Lance (lance#10557 is the same rule in
-    /// Lance's own `alter_columns`). A null in a live row is a violation
-    /// (`OG-MF-104`). A null only in deleted rows is not: the fragments that
-    /// hold one come back in `purge_fragments`, for the caller to rewrite
-    /// before tightening the column. The key check reads live rows only and
-    /// reports the first key two of them share (`OG-MF-108`); it holds at
-    /// most `PROMOTION_UNIQUE_KEY_BYTES` of keys and refuses a larger table.
+    /// The null check reads deleted rows too: a deleted row keeps its value in the data
+    /// file, and the column is about to become non-nullable in Lance (lance#10557 is
+    /// the same rule in Lance's own `alter_columns`). A null in a live row is a
+    /// violation (`OG-MF-104`). Fragments where only deleted rows hold one come back in
+    /// `purge_fragments`, to be rewritten before the column is tightened. The key check
+    /// reads live rows only and reports the first key that two of them share
+    /// (`OG-MF-108`).
     pub(crate) async fn promotion_check(
         ds: &Dataset,
         required: &[String],
@@ -5863,23 +5434,23 @@ impl TableStore {
         Ok(check)
     }
 
-    /// Plan the metadata-only commits that move a table from its dataset
-    /// schema to `target`, the desired physical schema in catalog order, with
-    /// `renames` naming each renamed column as `(from, to)`. Reads only the
-    /// manifest.
+    /// Plan the metadata-only commits that move a table from its dataset schema to
+    /// `target`, the desired physical schema in catalog order. `renames` pairs each old
+    /// name with its new one.
     ///
-    /// A target column maps to the dataset column it is renamed from, or to
-    /// the column of its own name, and keeps that column's field id, type,
-    /// nullability and metadata (the unenforced primary key and the Blob-v2
-    /// extension included), so the data files and indexes that reference the
-    /// id keep serving it; only its name and its
-    /// `omnigraph.stable_property_id` marker follow the target. A marker that
-    /// names another property refuses. Every other target column is new: it
-    /// must be nullable, and it takes a field id above every id the table's
-    /// data files still reference (`Manifest::max_field_id`), so a fragment
-    /// that lacks it reads it as null. A dataset column no target column maps
-    /// to is dropped. A column whose type or nullability would change refuses:
-    /// that needs a rewrite, which schema apply never plans.
+    /// - A target column maps to the dataset column it is renamed from, or to the one
+    ///   of its own name. It keeps that column's field id, type and metadata (the
+    ///   unenforced primary key and the Blob-v2 extension included), so the data files
+    ///   and indexes that reference the id keep serving it. Only its name and its
+    ///   `omnigraph.stable_property_id` marker follow the target, and a marker that
+    ///   names another property refuses.
+    /// - Any other target column is new. It must be nullable, and it takes a field id
+    ///   above every id the table's data files still reference
+    ///   (`Manifest::max_field_id`), so a fragment that lacks it reads it as null.
+    /// - A dataset column that no target column maps to is dropped.
+    /// - A nullable column can become required ([`SchemaEvolution::tightens`]). A
+    ///   changed type, or a required column made nullable, refuses: it needs a rewrite,
+    ///   which schema apply never plans.
     pub(crate) fn plan_schema_evolution(
         ds: &Dataset,
         target: &arrow_schema::Schema,
@@ -6001,8 +5572,7 @@ impl TableStore {
             fields,
             metadata: current.metadata.clone(),
         };
-        // Only the new columns (id -1) take ids, above every id the table's
-        // data files still reference.
+        // Only the new columns, whose id is -1, take ids here.
         evolved.set_field_id(Some(ds.manifest.max_field_id()));
         evolved.validate().map_err(OmniError::lance_internal)?;
 
@@ -6040,19 +5610,14 @@ impl TableStore {
         })
     }
 
-    /// Stage the next metadata-only commit of a planned schema evolution (see
-    /// [`Self::plan_schema_evolution`]) against `ds`, or `None` when no step
-    /// remains. Renames and drops stage first, as `Operation::Project`
-    /// (Lance's own rename and drop); additions follow, as `Operation::Merge`
-    /// over `ds`'s unchanged fragments (Lance's own all-null add). Lance
-    /// refuses a Merge that moves a field ID onto an occupied sibling name,
-    /// so a table with both kinds
-    /// commits the Project detached and stages the Merge against that
-    /// version: at most two commits. `ds` must have the columns the previous
-    /// step left (the planned base first), or the step refuses. Neither step
-    /// writes or rewrites a data file or reads a row; every surviving index
-    /// keeps its coverage, and an index on a dropped column leaves with it.
-    /// HEAD does NOT advance.
+    /// Stage the next commit of a planned schema evolution against `ds`, or `None` when
+    /// no step remains.
+    ///
+    /// The `Project` goes first and the `Merge` after it, staged against the version
+    /// the `Project` commits, because Lance refuses a `Merge` that moves a field id
+    /// onto an occupied sibling name. So there are at most two commits. Neither reads a
+    /// row or writes a data file. Every surviving index keeps its coverage, and an
+    /// index on a dropped column leaves with it.
     pub async fn stage_schema_evolution(
         &self,
         ds: &Dataset,
@@ -6085,32 +5650,20 @@ impl TableStore {
         Ok(Some(StagedWrite::new(transaction, Vec::new(), Vec::new())))
     }
 
-    /// Stage an overwrite from one batch; see [`Self::stage_overwrite_batches`].
     pub async fn stage_overwrite(&self, ds: &Dataset, batch: RecordBatch) -> Result<StagedWrite> {
         self.stage_overwrite_batches(ds, vec![batch], WriteBudget::default(), 1)
             .await
     }
 
-    /// Stage an overwrite (write_fragments + Operation::Overwrite { schema, fragments })
-    /// from the batches as they were produced, never concatenated, through
-    /// up to `writers` Lance writers at once. Returns a StagedWrite carrying
-    /// the replacement fragments. HEAD does NOT advance.
+    /// Stage an overwrite from `batches`, never concatenated, through up to `writers`
+    /// Lance writers at once.
     ///
-    /// Lance shape: `InsertBuilder::with_params(WriteParams { mode: Overwrite, .. })
-    /// .execute_uncommitted(batches)` produces a `Transaction` whose
-    /// `Operation::Overwrite` carries the new schema + fragments, sized by
-    /// Lance's own fragment target, and writes those files one after another.
-    /// So the batches are cut at that target into contiguous chunks, one call
-    /// per chunk with `writers` calls in flight, and the chunks' fragments
-    /// are joined in chunk order into one `Operation::Overwrite`: the files
-    /// one call would write, in the order it would write them, numbered by
-    /// Lance at commit (the staged scan view numbers them `1..=n` itself,
-    /// whatever each call numbered). A chunk that fails leaves the finished
-    /// chunks' files unreferenced, like every staged-but-unpublished write.
-    /// Zero-row batches contribute nothing; with no row at all the
-    /// transaction carries no fragment and the first batch's schema, or the
-    /// dataset's own schema when no batch was given. The transaction is
-    /// committed via `commit_staged` (same call as `stage_append`).
+    /// One Lance call writes its files one after another. So the batches are cut at
+    /// Lance's fragment target into contiguous chunks, one call per chunk, and the
+    /// chunks' fragments are joined in chunk order into one `Operation::Overwrite`: the
+    /// files one call would write, in its order. With no row at all, the transaction
+    /// has no fragment and takes the first batch's schema, or the dataset's own when
+    /// there is no batch.
     pub async fn stage_overwrite_batches(
         &self,
         ds: &Dataset,
@@ -6122,9 +5675,9 @@ impl TableStore {
             .await
     }
 
-    /// [`Self::stage_overwrite_batches`] with the chunk target spelled out; refuses
-    /// mixed schemas among the non-empty batches before any writer starts, as one
-    /// Lance call would, since an overwrite takes whatever schema each call brings.
+    /// Refuses mixed schemas among the non-empty batches before any writer starts. One
+    /// Lance call would refuse them, but an overwrite takes whatever schema each call
+    /// brings.
     async fn stage_overwrite_chunks(
         &self,
         ds: &Dataset,
@@ -6163,17 +5716,15 @@ impl TableStore {
         .await
     }
 
-    /// [`Self::stage_overwrite_batches`] over chunks as a producer cuts them:
-    /// each chunk goes to a Lance writer as it arrives, `writers` in flight,
-    /// and pulling pauses while they are; the finished calls' fragments are
-    /// joined in `order` into one `Operation::Overwrite`, whatever order the
-    /// writers returned in. A refusal from a writer waits for the writers in
-    /// flight, deletes every file the finished calls wrote, and is returned; a
-    /// producer's refusal first follows the producer to its end, dropping every
-    /// later chunk unwritten, so the operator that owns the refused row parks
-    /// its own verdict for the caller before the same deletion and return. A
-    /// drop mid-stream deletes them off the runtime. `schema` is the
-    /// transaction's when no chunk carries a row.
+    /// [`Self::stage_overwrite_batches`] over chunks as a producer cuts them, joined in
+    /// `order` whatever order the writers return in. Pulling pauses while `writers`
+    /// calls are in flight. `schema` is the transaction's when no chunk carries a row.
+    ///
+    /// A failure waits for the writers in flight, deletes every file the finished calls
+    /// wrote, and is returned. A producer's refusal first follows the producer to its
+    /// end, dropping every later chunk unwritten, so that the operator that owns the
+    /// refused row parks its own verdict for the caller. A drop in mid-stream deletes
+    /// those files in a spawned task.
     pub(crate) async fn stage_overwrite_stream(
         &self,
         ds: &Dataset,
@@ -6320,20 +5871,13 @@ impl TableStore {
                 (transaction, new_fragments)
             }
         };
-        // These IDs belong only to the pre-commit scan view. All committed
-        // fragments are removed below, so provisional fragment IDs starting
-        // at 1 and row IDs starting at 0 cannot collide within that view.
-        // Only the cloned fragments are annotated: the untouched transaction
-        // lets Lance 11 allocate committed IDs above the historical high-water
-        // marks. Staged IDs must never be treated as committed identity.
+        // The view before the commit holds no committed fragment, so fragment ids from
+        // 1 and row ids from 0 cannot collide in it.
         assign_fragment_ids(&mut new_fragments, 1);
         if ds.manifest.uses_stable_row_ids() {
             assign_row_id_meta(&mut new_fragments, 0)?;
         }
-        // Overwrite REPLACES every committed fragment. For
-        // read-your-writes via scan_with_staged, list every committed
-        // fragment in removed_fragment_ids so the post-stage view shows
-        // ONLY the staged fragments.
+        // An overwrite replaces every committed fragment.
         let removed_fragment_ids: Vec<u64> = ds.manifest.fragments.iter().map(|f| f.id).collect();
         Ok(StagedWrite::new(
             transaction,
@@ -6342,21 +5886,9 @@ impl TableStore {
         ))
     }
 
-    /// Stage a batch of full-table index builds as one Lance transaction.
-    ///
-    /// Each builder writes its immutable index artifact and returns complete
-    /// `IndexMetadata` through pinned Lance's public `execute_uncommitted` surface.
-    /// All metadata is based on the same pinned dataset version and is wrapped
-    /// in one `Operation::CreateIndex`, so committing any number of requested
-    /// BTREE, FTS, and vector indexes advances the table exactly once. HEAD does
-    /// not move during this method.
-    ///
-    /// This intentionally covers OmniGraph's current one-segment full-table
-    /// vector shape. Lance's generic multi-segment commit helper remains an
-    /// inline-commit API and is not used here.
-    ///
-    /// The builds count against `limit`, which the maintenance pass owns and
-    /// shares across the tables it stages.
+    /// Stage the full-table builds of `specs` as one `Operation::CreateIndex`, so any
+    /// number of indexes takes one commit. A vector index is built as one segment:
+    /// Lance's helper for several segments commits inline.
     pub async fn stage_create_indices(
         &self,
         ds: &Dataset,
@@ -6374,18 +5906,15 @@ impl TableStore {
                 "stage_create_indices built no index for its specifications",
             )
         })?;
-        // Preserve the existing build-count probe while moving the vector
-        // operation from inline commit to staged publication. Record only once
-        // the entire batch staged successfully.
+        // Counted only once the whole batch is staged.
         for _ in 0..vector_builds {
             crate::instrumentation::record_stage_vector_index();
         }
         Ok(staged)
     }
 
-    /// The batch `specs` build from `ds`, with the number of vector indexes
-    /// in it. Each new index replaces any index of its name and, for full
-    /// text, every full-text segment on its column.
+    /// The batch, with the number of vector indexes in it. Each new index replaces any
+    /// index of its name and, for full text, every full-text segment on its column.
     async fn create_index_batch(
         ds: &Dataset,
         specs: &[IndexBuildSpec],
@@ -6405,11 +5934,8 @@ impl TableStore {
             }
         }
 
-        // #1385: independent BTREE builds overlap under `limit`; a full-text
-        // or vector build runs alone. Each builds from the same snapshot and
-        // the results join the batch in specification order, so the batch is
-        // the one a serial loop builds. Observing a build error in that order
-        // drops outstanding builds. Files they wrote remain unreferenced.
+        // #1385: the results join the batch in specification order, so the batch is the
+        // one a serial loop builds, and a build error drops the builds still running.
         let builds = specs.iter().map(|spec| async move {
             let (column, index_type) = spec.column_and_kind();
             let mut ds_clone = ds.clone();
@@ -6420,11 +5946,9 @@ impl TableStore {
                     let columns = [column.as_str()];
                     let mut builder =
                         ds_clone.create_index_builder(&columns, IndexType::BTree, &params);
-                    // Same-snapshot builders cannot see each other's new
-                    // default names; companions need explicit distinct names
-                    // even with Lance 13's sequential collision avoidance,
-                    // which suffixes a default name only against the
-                    // committed indexes (`index/create.rs`).
+                    // Builders on one snapshot cannot see each other's default names:
+                    // Lance suffixes one only against the committed indexes
+                    // (`index/create.rs`). So companions need explicit distinct names.
                     if let Some(name) = name {
                         builder = builder.name(name.clone());
                     }
@@ -6512,39 +6036,11 @@ impl TableStore {
         ))
     }
 
-    /// Run a scan with optional uncommitted staged writes visible
-    /// alongside the committed snapshot. When `staged` is empty this is
-    /// identical to `scan(...)`.
-    ///
-    /// Composes the visible fragment list as `committed - removed + new`:
-    /// the committed manifest's fragments, minus any fragment IDs that
-    /// staged `Operation::Update`s (merge_insert rewrites) have superseded,
-    /// plus the staged new/updated fragments. Without the `removed`
-    /// filter, a merge_insert that rewrites an existing fragment would
-    /// surface twice — once via the original committed fragment, once via
-    /// the rewrite in `new_fragments`.
-    ///
-    /// **Filtered staged reads were incomplete before Lance 9.0.0.** Through
-    /// 9.0.0-rc.1, a `Some(filter)` scan pushed the predicate to per-fragment
-    /// scans with stats-based pruning, and uncommitted fragments produced by
-    /// `write_fragments_internal` lack the per-column statistics committed
-    /// fragments carry — so Lance's optimizer dropped them from the filtered
-    /// scan even when their data matched, and `scanner.use_stats(false)` did
-    /// not bypass it. Lance 9.0.0 closed that gap: matching staged rows are
-    /// now returned. `staged_tests::scan_with_staged_with_filter_returns_
-    /// matching_staged_rows` pins the current behavior.
-    ///
-    /// Combining independently staged keyed writes does not resolve their
-    /// overlapping keys: each write saw only the committed snapshot. The
-    /// keyed-write staging tests pin that limitation.
-    ///
-    /// Production never depended on either side of this. The engine's
-    /// `MutationStaging` accumulator unions in-memory pending batches with
-    /// the committed scan via DataFusion `MemTable` for read-your-writes
-    /// (see `scan_with_pending`), and no production caller passes a filter
-    /// here. This method remains on the surface for primitive-level testing.
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no
-    #[allow(dead_code)]
+    /// A scan that sees `staged` beside the committed snapshot. Independently staged
+    /// keyed writes that share a key are not reconciled, because each saw only the
+    /// committed snapshot. Production reads its own pending rows through
+    /// [`Self::scan_with_pending`] instead.
+    #[cfg(test)]
     pub async fn scan_with_staged(
         &self,
         ds: &Dataset,
@@ -6574,45 +6070,21 @@ impl TableStore {
         stream.try_collect().await.map_err(OmniError::storage)
     }
 
-    /// Scan committed via Lance + apply the same filter to in-memory
-    /// pending batches via DataFusion `MemTable`, concat the two result
-    /// streams. The replacement for `scan_with_staged` in engine code:
-    /// the staged-write writer accumulates input batches in memory and
-    /// unions them with the committed snapshot at read time,
-    /// sidestepping the `Scanner::with_fragments` filter-pushdown
-    /// limitation documented on `scan_with_staged`.
+    /// The rows of the committed table and of the mutation's in-memory pending batches
+    /// that match `filter`.
     ///
-    /// `committed_ds` should be opened at the pre-mutation
-    /// `expected_version` (the same version captured in `MutationStaging::expected_versions`
-    /// at first touch of the table). `pending_batches` are the per-table
-    /// accumulator's batches in their input shape. `pending_schema` is
-    /// the schema of the accumulated batches; passing `None` falls back
-    /// to the schema of the first pending batch.
+    /// `committed_ds` is the version the mutation captured when it first touched the
+    /// table. Without `pending_schema`, the first pending batch's schema is used.
+    /// `key_column` decides how the two sides meet:
     ///
-    /// `filter` is the Lance / DataFusion SQL predicate. It is applied
-    /// to both sides — Lance pushes it down on the committed side; the
-    /// pending side runs it through a fresh DataFusion `SessionContext`
-    /// with the batches registered as a `MemTable` named `pending`.
+    /// - `None`: every matching row of both. Correct only when they cannot share a key,
+    ///   as with generated ids.
+    /// - `Some(col)`: a committed row whose `col` value appears in any pending batch is
+    ///   left out, even when that pending row does not match `filter`. Otherwise
+    ///   `where age > 30` could match a row that an earlier `set age = 20` already
+    ///   moved out of range.
     ///
-    /// `key_column` controls how committed and pending are unioned:
-    /// - **`None` (union semantics)**: every committed row that matches
-    ///   the filter and every pending row that matches the filter is
-    ///   returned. Correct when committed and pending cannot share a
-    ///   primary key — e.g., Append-mode loads with ULID-generated ids,
-    ///   or any read where pending hasn't been used to update committed
-    ///   rows.
-    /// - **`Some(col)` (merge / shadow semantics)**: committed rows whose
-    ///   `col` value appears in any pending batch are EXCLUDED from the
-    ///   result; only pending's view of those rows is returned. Required
-    ///   for Merge-mode reads (e.g., `execute_update` on the engine path)
-    ///   so a chained `update` doesn't see stale committed values that
-    ///   a prior op already updated in pending. Without this, a predicate
-    ///   like `where age > 30` can match a row that an earlier
-    ///   `set age = 20` already moved out of range.
-    ///
-    /// The committed side is always streamed so this mutation-only helper can
-    /// enforce its resource budget incrementally, including when there are no
-    /// pending batches.
+    /// The committed side is streamed, so the budget is enforced as batches arrive.
     pub async fn scan_with_pending(
         &self,
         committed_ds: &Dataset,
@@ -6623,14 +6095,8 @@ impl TableStore {
         key_column: Option<&str>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
-        // Contract: when merge-shadow semantics are requested via
-        // `key_column`, the committed-side projection MUST include that
-        // column so we can filter committed rows whose key appears in
-        // pending. Silently dropping the shadow when projection omits
-        // the key would re-introduce union semantics behind the
-        // caller's back. Reject up front with a clear error so callers
-        // either (a) include the key in projection or (b) drop
-        // `key_column` if union is what they wanted.
+        // Without the key in the projection the committed side cannot be shadowed, and
+        // the result would silently be a union.
         if let (Some(key_col), Some(cols)) = (key_column, projection) {
             if !cols.contains(&key_col) {
                 return Err(OmniError::manifest_internal(format!(
@@ -6641,10 +6107,8 @@ impl TableStore {
             }
         }
 
-        // Pending is already bounded by MutationStaging, so evaluate its
-        // predicate first. Its complete key set (including pending rows that
-        // do not match this predicate) is retained separately and shadows the
-        // committed side before that side is charged to the output budget.
+        // `MutationStaging` already bounds the pending side, so it is evaluated and
+        // charged first. Committed rows are shadowed before they are charged.
         let pending_keys = match key_column {
             Some(key_col) => collect_string_column_values(pending_batches, key_col)?,
             None => std::collections::HashSet::new(),
@@ -6665,10 +6129,9 @@ impl TableStore {
                 if let Some(filter) = filter {
                     scanner.filter_expr(filter);
                 }
-                // Scanner byte batches are approximate, so correctness comes
-                // from the per-emission accounting below. These values keep a
-                // normal scan from decoding the entire match set before that
-                // accounting can return the typed limit.
+                // Scanner batch sizes are approximate, and the accounting below
+                // enforces the limit. These keep the scan from decoding the whole match
+                // set before it can refuse.
                 scanner.batch_size(scan_rows);
                 scanner.batch_size_bytes(scan_bytes);
                 Ok(())
@@ -6697,34 +6160,18 @@ impl TableStore {
         Ok(committed)
     }
 
-    /// Read a blob-bearing table as a full logical merge source while retaining
-    /// [`Self::scan_with_pending`]'s merge-shadow semantics.
+    /// [`Self::scan_with_pending`] for a table with Blobs, as the source of a full-row
+    /// merge.
     ///
-    /// Lance normally scans blob-v2 columns as physical descriptor structs.
-    /// Those descriptors are a read representation, not valid writer input: a
-    /// full-row merge sends them through the blob writer, which requires the
-    /// logical `Struct<data, uri>` shape and fails with `Blob struct missing
-    /// data field`. This remained hidden while an `id` BTREE forced Lance's
-    /// partial-column merge plan; once index creation became reconciler-owned,
-    /// an index-absent table correctly selected the full-scan plan and exposed
-    /// the representation mismatch.
+    /// Lance scans a Blob-v2 column as a descriptor struct, but its writer takes the
+    /// logical `Struct<data, uri>` and fails on a descriptor
+    /// (`Blob struct missing data field`). So the matched rows' payloads are rebuilt as
+    /// logical [`BlobArrayBuilder`] columns. The result is valid for either of Lance's
+    /// merge plans, which keeps the presence of an index a matter of cost.
     ///
-    /// A first scan evaluates `filter` with blob columns excluded and retains
-    /// stable row ids, so the matched rows' non-blob bytes are charged before
-    /// any descriptor is read. Full descriptor rows are then taken by those
-    /// ids without a filter, and only their payloads are rebuilt as logical
-    /// [`BlobArrayBuilder`] columns. Pending rows already carry logical blob
-    /// arrays; both sides have the dataset's full logical schema before the
-    /// existing shadow union. The resulting batch is therefore valid for either
-    /// of Lance's merge plans, making physical index presence a performance
-    /// detail rather than a correctness precondition.
-    ///
-    /// `omit_blob_columns` names Blob columns the caller replaces wholesale
-    /// (an update's assigned Blobs). Their old cells are never taken, probed,
-    /// authorized or read, and both sides return the dataset's schema without
-    /// them, in schema order. Every other Blob column is carried: a stored
-    /// external reference there must pass the graph's external Blob policy,
-    /// and a refusal names the row as [`OmniError::StoredExternalBlobDenied`].
+    /// An update replaces whole Blob columns, which are not read. A sparse upsert also
+    /// skips the columns it supplies for every row, and masks the Blob cells it
+    /// replaces before the descriptors of a mixed batch are inspected.
     pub async fn scan_with_pending_materialized_blobs(
         &self,
         committed_ds: &Dataset,
@@ -6732,50 +6179,82 @@ impl TableStore {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
-        let blob_columns = committed_ds
+        let omitted = match &projection {
+            PendingProjection::ReplaceBlobs(names) => {
+                if let Some(unknown) = names.iter().find(|name| {
+                    !committed_ds
+                        .schema()
+                        .fields
+                        .iter()
+                        .any(|f| f.is_blob() && f.name == **name)
+                }) {
+                    return Err(OmniError::manifest_internal(format!(
+                        "cannot omit '{unknown}' from a Blob-materializing scan: it is not a Blob column"
+                    )));
+                }
+                names.to_vec()
+            }
+            PendingProjection::Upsert { supplied, .. } => supplied
+                .iter()
+                .filter(|(name, mask)| Some(*name) != key_column && mask.true_count() == mask.len())
+                .map(|(name, _)| *name)
+                .collect(),
+        };
+        let kept = committed_ds
             .schema()
             .fields
             .iter()
-            .filter(|field| field.is_blob())
-            .map(|field| field.name.clone())
+            .filter(|f| !omitted.contains(&f.name.as_str()))
+            .map(|f| f.name.as_str())
             .collect::<Vec<_>>();
-        if let Some(unknown) = omit_blob_columns
+        let pending_projection = (!omitted.is_empty()).then_some(kept.as_slice());
+        if !committed_ds
+            .schema()
+            .fields
             .iter()
-            .find(|name| !blob_columns.iter().any(|blob| blob == *name))
+            .any(|field| field.is_blob())
         {
-            return Err(OmniError::manifest_internal(format!(
-                "cannot omit '{unknown}' from a Blob-materializing scan: it is not a Blob column"
-            )));
-        }
-        if blob_columns.is_empty() {
             return self
                 .scan_with_pending(
                     committed_ds,
                     pending_batches,
                     pending_schema,
-                    None,
+                    pending_projection,
                     filter,
                     key_column,
                     budget,
                 )
                 .await;
         }
+        let mut carried = if omitted.is_empty() {
+            committed_ds.schema().clone()
+        } else {
+            committed_ds
+                .schema()
+                .project(&kept)
+                .map_err(OmniError::lance_internal)?
+        };
+        // A masked descriptor is a transient null, even for a required field. The
+        // caller restores each replaced value before validation.
+        if let PendingProjection::Upsert { supplied, .. } = &projection {
+            for field in &mut carried.fields {
+                if field.is_blob()
+                    && supplied
+                        .iter()
+                        .any(|(name, mask)| *name == field.name && mask.true_count() != 0)
+                {
+                    field.nullable = true;
+                }
+            }
+        }
 
-        // Select the matched rows without blob columns, retaining stable
-        // `_rowid`, then take exactly those full descriptor rows without a
-        // filter and rebuild their logical blobs. The two-read shape is kept
-        // for its accounting order: the non-blob bytes of a match are charged
-        // before any descriptor is read. It no longer avoids a Lance defect:
-        // Lance 11 projects Blob-v2 descriptors in a filtered scan (pinned by
-        // the lance_surface_guards test
-        // `filtered_scan_projects_blob_descriptors_on_indexed_multi_fragment_table`).
-        // Payload I/O remains proportional to matched rows and independent of
-        // which merge/index plan Lance selects later.
-        let non_blob_columns = committed_ds
-            .schema()
+        // Scan the matched rows without Blob columns, then take their full descriptor
+        // rows by stable `_rowid`. Two reads, so that the non-Blob bytes of a match are
+        // charged before any descriptor is read.
+        let non_blob_columns = carried
             .fields
             .iter()
             .filter(|field| !field.is_blob())
@@ -6784,22 +6263,6 @@ impl TableStore {
         let pending_keys = match key_column {
             Some(key_col) => collect_string_column_values(pending_batches, key_col)?,
             None => std::collections::HashSet::new(),
-        };
-        let (carried, pending_projection) = if omit_blob_columns.is_empty() {
-            (committed_ds.schema().clone(), None)
-        } else {
-            let kept = committed_ds
-                .schema()
-                .fields
-                .iter()
-                .filter(|field| !omit_blob_columns.contains(&field.name.as_str()))
-                .map(|field| field.name.as_str())
-                .collect::<Vec<_>>();
-            let carried = committed_ds
-                .schema()
-                .project(&kept)
-                .map_err(OmniError::lance_internal)?;
-            (carried, Some(kept))
         };
         let pending = if pending_batches.is_empty() {
             Vec::new()
@@ -6852,9 +6315,8 @@ impl TableStore {
 
         let mut committed = Vec::new();
         while let Some(batch) = matched.try_next().await.map_err(OmniError::storage)? {
-            // Shadow before row charging and before any blob handle/read. A
-            // prior pending row owns the logical id even when it no longer
-            // matches this update predicate.
+            // Shadow before charging rows and before any Blob read. A pending row owns
+            // its id even when it no longer matches this predicate.
             let batch = if let Some(key_col) = key_column
                 && !pending_keys.is_empty()
             {
@@ -6875,14 +6337,12 @@ impl TableStore {
                 continue;
             }
 
-            // This predicate scan contains every logical non-blob column and
-            // `_rowid`, but no blob descriptors/payloads. Charge the logical
-            // columns now so an already-overwide match fails before
-            // `take_rows` performs the second full-row read. A scanner batch
-            // can share buffers with rows it does not contain, so measure a
-            // copy of the matched rows, as `PendingScanAccount::retain` does.
+            // Charge the non-Blob columns now, so that a match already too wide fails
+            // before `take_rows` reads the full rows. A scanner batch can share buffers
+            // with rows it does not contain, so measure a copy, as
+            // `PendingScanAccount::retain` does.
             let batch = copy_batch_range(&batch, 0, batch.num_rows())?;
-            let non_blob_bytes = non_blob_column_bytes(committed_ds, &batch)?;
+            let non_blob_bytes = non_blob_column_bytes(&carried, &batch)?;
             account.remaining_bytes_after(non_blob_bytes)?;
             let payload_budget = account.write_budget.bytes() - account.payload_bytes;
 
@@ -6901,6 +6361,24 @@ impl TableStore {
                 .take_rows(&row_ids, carried.clone())
                 .await
                 .map_err(OmniError::storage)?;
+            // A full-row merge rewrites a carried URI as managed bytes, but an upsert
+            // promises that an omitted property keeps its reference. Refuse before any
+            // authorization or network I/O.
+            let descriptors = if let PendingProjection::Upsert { rows, supplied } = &projection {
+                let descriptors =
+                    mask_replaced_blobs(&carried, descriptors, key_column, rows, supplied)?;
+                let mut selection = PersistedBlobSelection::default();
+                selection.include_batch(&descriptors)?;
+                if selection.external_cell_count() != 0 {
+                    return Err(OmniError::manifest(format!(
+                        "upsert on '{}' cannot preserve an omitted external Blob in a row rewrite. Use a column update or supply a complete replacement",
+                        account.table_key()
+                    )));
+                }
+                descriptors
+            } else {
+                descriptors
+            };
             let materialized = match self
                 .materialize_blob_batch_with_row_ids(
                     committed_ds,
@@ -6947,31 +6425,25 @@ impl TableStore {
         Ok(committed)
     }
 
-    /// Select the rows an `update` matches and decide how its write lands
-    /// (issue #1264): as a column patch, Lance's `RewriteColumns`, which writes
-    /// `id` and the assigned columns into a data file beside each touched
-    /// fragment and never reads or writes the `request.omitted` columns; or as
-    /// whole rows, the keyed upsert every other write uses.
+    /// Select the rows an `update` matches and decide how its write lands (issue
+    /// #1264): as a column patch, Lance's `RewriteColumns`, which writes `id` and the
+    /// assigned columns beside each touched fragment and leaves the `request.omitted`
+    /// columns alone; or as whole rows, through the keyed upsert.
     ///
-    /// One filtered scan reads the carried columns (every column but the
-    /// omitted ones) with `_rowid` and `_rowaddr`; on a table whose omitted
-    /// columns are all vectors it reads those too, so a row rewrite reads
-    /// what it always did (a patch then drops them unwritten). That fixes
-    /// [`UpdateWriteCost::patch_bytes`] and a lower bound of
-    /// [`UpdateWriteCost::rows_bytes`] (the carried columns and the vectors at
-    /// full width); a patch that beats the bound is chosen without reading any
-    /// omitted column. Otherwise the matched rows' omitted columns are taken by
-    /// `_rowid` (vectors and Blob descriptors, never a payload), which a row
-    /// rewrite needs anyway: their managed Blob lengths complete the estimate,
-    /// and a stored external reference selects the patch whatever the
-    /// estimate, because only the patch keeps it without reading or refusing
-    /// it. (On a vector-only table the bound is the whole estimate.)
+    /// One filtered scan reads the carried columns (every column but the omitted ones)
+    /// with `_rowid` and `_rowaddr`, and the omitted ones too when all of them are
+    /// vectors. That fixes [`UpdateWriteCost::patch_bytes`] and a lower bound of
+    /// [`UpdateWriteCost::rows_bytes`]. A patch that beats the bound is chosen at once.
+    /// Otherwise the matched rows' omitted columns are taken by `_rowid` (vectors and
+    /// Blob descriptors, never a payload), which a row rewrite needs anyway: their
+    /// managed Blob lengths complete the estimate. A stored external reference selects
+    /// the patch whatever the estimate, because only the patch keeps it without reading
+    /// or refusing it.
     ///
-    /// A patch returns the carried columns, schema order, for validation; the
-    /// patch source is cut from them at staging. Rows rebuild the taken Blobs,
-    /// as [`Self::scan_with_pending_materialized_blobs`] does, and return the
-    /// dataset's full logical schema. The caller holds no pending row of the
-    /// table, so this scan has no merge-shadow side.
+    /// A patch returns the carried columns in schema order, for validation; the patch
+    /// source is cut from them at staging. Rows return the dataset's full logical
+    /// schema, with the taken Blobs rebuilt. The caller holds no pending row of the
+    /// table, so nothing shadows this scan.
     pub async fn scan_update_matches(
         &self,
         ds: &Dataset,
@@ -6999,8 +6471,8 @@ impl TableStore {
                 fixed_width_row_bytes(&field.data_type())
             };
             let Some(width) = width else {
-                // A legacy Blob or a vector of non-primitive items: no patch
-                // is estimated, so the update rewrites whole rows as before.
+                // No patch is estimated for a legacy Blob or a vector of non-primitive
+                // items, so the update rewrites whole rows.
                 let batches = self
                     .scan_with_pending_materialized_blobs(
                         ds,
@@ -7008,7 +6480,7 @@ impl TableStore {
                         None,
                         Some(filter),
                         Some(&request.id_column),
-                        &[],
+                        PendingProjection::ReplaceBlobs(&[]),
                         budget,
                     )
                     .await?;
@@ -7088,11 +6560,10 @@ impl TableStore {
             .project(&omitted_names)
             .map_err(OmniError::lance_internal)?;
 
-        // With no omitted Blob, the omitted columns are vectors and a row
-        // rewrite needs nothing else: the scan projects them, so a rewrite
-        // reads exactly what it always did and a patch drops them unwritten.
-        // A separate take of them would open another reader, which on Lance
-        // 13 reads the column's metadata again.
+        // With no omitted Blob, the omitted columns are vectors and a row rewrite needs
+        // nothing else. The scan projects them, because a separate take would open
+        // another reader, which on Lance 13 reads the column's metadata again. A patch
+        // drops them unwritten.
         let scan_vectors = omitted_blobs.is_empty();
         let projection = if scan_vectors {
             schema
@@ -7131,14 +6602,12 @@ impl TableStore {
                 continue;
             }
             account.ensure_additional_rows(batch.num_rows())?;
-            // A filtered scan returns the matched rows as a slice of a batch
-            // decoded from their fragment, which pins that batch's buffers.
-            // Copied into their own buffers before they are charged or kept,
-            // the rows hold, and are charged, only their own bytes, whatever
-            // else their fragment stores or the scan's batch size was.
+            // A filtered scan returns the matched rows as a slice of a decoded batch.
+            // Copy them before they are charged or kept, as
+            // `PendingScanAccount::retain` does.
             let batch = copy_batch_range(&batch, 0, batch.num_rows())?;
-            // Admission charges the carried columns alone, what a patch
-            // retains, whichever mode the update then takes.
+            // Admission charges the carried columns alone, which a patch retains,
+            // whichever mode the update then takes.
             let rows = predicate_rows_as(&carried, &batch)?;
             carried_bytes = carried_bytes
                 .checked_add(rows.get_array_memory_size() as u64)
@@ -7159,8 +6628,8 @@ impl TableStore {
                         "expected a Utf8 id column in an update's match scan",
                     )
                 })?;
-            // The offsets bound this batch's values: a slice shares its
-            // parent's whole values buffer.
+            // A slice shares its parent's whole values buffer, so the offsets bound
+            // this batch's values.
             let offsets = ids.value_offsets();
             let id_values = offsets[offsets.len() - 1] - offsets[0];
             cost.id_bytes = cost
@@ -7196,8 +6665,8 @@ impl TableStore {
             })
             .unwrap_or(u64::MAX);
 
-        // The Blob lengths only add to a row rewrite's bytes: a patch that
-        // beats the bound without them beats it with them.
+        // Blob lengths only add to a row rewrite's bytes, so a patch that beats the
+        // bound without them beats it with them.
         let patch = |scanned: Vec<(RecordBatch, Vec<u64>)>,
                      account: &mut PendingScanAccount,
                      cost: UpdateWriteCost|
@@ -7216,9 +6685,8 @@ impl TableStore {
             return patch(scanned, &mut account, cost);
         }
         if scan_vectors {
-            // A row rewrite that does not fit the write budget takes the
-            // patch, which always fits when the carried columns do, so the
-            // budget constrains the choice and never decides admission.
+            // Over the write budget, take the patch. It fits whenever the carried
+            // columns do, and those were charged above.
             let mut trial = account.clone();
             let mut batches = Vec::with_capacity(scanned_whole.len());
             for whole in scanned_whole {
@@ -7238,8 +6706,6 @@ impl TableStore {
             });
         }
 
-        // Take the matched rows' omitted columns: vectors and Blob
-        // descriptors, no payload.
         let mut taken = Vec::with_capacity(scanned.len());
         for (_, row_ids) in &scanned {
             let omitted = ds
@@ -7273,13 +6739,10 @@ impl TableStore {
             return patch(scanned, &mut account, cost);
         }
 
-        // Rows: rebuild the taken Blobs and join them to the carried columns.
-        // A row rewrite that does not fit the write budget takes the patch,
-        // which fits whenever the carried columns do (they were charged
-        // above), so the budget constrains the choice and never decides the
-        // outcome. Payload lengths are known from the descriptors, so an
-        // overrun is found before any payload is read; the rows are charged
-        // to a trial account, kept only when every batch fits.
+        // Rebuild the taken Blobs and join them to the carried columns. The descriptors
+        // give the payload lengths, so an overrun is found before any payload is read.
+        // A trial account takes the charges, so that a fallback to the patch starts
+        // from the real one.
         let payload_fits = account
             .payload_bytes
             .checked_add(cost.managed_blob_bytes)
@@ -7321,9 +6784,8 @@ impl TableStore {
         })
     }
 
-    /// One batch of an update's matched rows, whole: the carried `rows` joined
-    /// to their `omitted` columns, whose Blobs are rebuilt as logical values
-    /// within what remains of `account`'s payload budget.
+    /// One batch of an update's matched rows, whole. Its Blobs are rebuilt within what
+    /// remains of `account`'s payload budget.
     #[allow(clippy::too_many_arguments)]
     async fn rows_with_omitted(
         &self,
@@ -7370,12 +6832,7 @@ impl TableStore {
         RecordBatch::try_new(full.clone(), columns).map_err(OmniError::arrow_internal)
     }
 
-    /// `count_rows` variant that respects staged writes. Used for
-    /// edge-cardinality validation that needs to see staged edges before
-    /// commit. Same `committed - removed + new` composition as
-    /// `scan_with_staged`.
-    // Sealed storage surface, pinned by name in tests/forbidden_apis.rs; no
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub async fn count_rows_with_staged(
         &self,
         ds: &Dataset,
@@ -7470,9 +6927,9 @@ impl TableStore {
     }
 }
 
-/// Translate only the zero-retry exact staged-commit conflict vocabulary into
-/// the engine's effect-free replay signal. Generic Lance classification keeps
-/// these variants as `Storage(Precondition)`.
+#[cfg(test)]
+/// Only for a commit with zero retries, where a contention error proves that nothing
+/// took effect. Elsewhere the same errors stay `Storage(Precondition)`.
 fn map_lance_exact_commit_error(error: lance::Error) -> OmniError {
     match error {
         error @ (lance::Error::RetryableCommitConflict { .. }
@@ -7483,8 +6940,6 @@ fn map_lance_exact_commit_error(error: lance::Error) -> OmniError {
     }
 }
 
-/// Count fragments from earlier `stage_append` calls against the same dataset.
-/// Keyed writes are not append history: their fragments can include rewrites.
 #[allow(dead_code)]
 fn prior_stages_fragment_count(prior_stages: &[StagedWrite]) -> u64 {
     prior_stages
@@ -7493,28 +6948,24 @@ fn prior_stages_fragment_count(prior_stages: &[StagedWrite]) -> u64 {
         .sum()
 }
 
-/// The rows one overwrite chunk holds: Lance's file target, so a chunk is
-/// the file one call would cut there; a test pins it lower through
-/// `with_overwrite_chunk_rows`.
+/// The rows of one overwrite chunk: Lance's file target, so that a chunk is the file
+/// one call would cut there. A test lowers it through `with_overwrite_chunk_rows`.
 pub(crate) fn overwrite_chunk_rows() -> usize {
     crate::instrumentation::overwrite_chunk_rows()
         .unwrap_or_else(|| WriteParams::default().max_rows_per_file)
 }
 
-/// One overwrite chunk as a producer hands it to
-/// [`TableStore::stage_overwrite_stream`]: the batches one Lance call writes,
-/// their place in the source (`order`: the source partition, then the chunk's
-/// index within it), and whatever the producer holds for them until the
-/// writer returns.
+/// The batches one Lance call writes for [`TableStore::stage_overwrite_stream`].
+/// `order` is the source partition, then the chunk's index within it. `lease` is
+/// whatever the producer holds for the batches until the writer returns.
 pub(crate) struct OverwriteChunk {
     pub(crate) order: (u32, u64),
     pub(crate) batches: Vec<RecordBatch>,
     pub(crate) lease: Option<Box<dyn Send>>,
 }
 
-/// The overwrite chunks whose Lance calls returned, with the files they wrote:
-/// taken whole by the join, deleted by a refusal, and deleted off the runtime
-/// when the staging is dropped before either.
+/// The overwrite chunks whose Lance calls returned. Dropped before the join takes them,
+/// it deletes the files they wrote in a spawned task.
 struct WrittenChunks {
     ds: Arc<Dataset>,
     transactions: Vec<((u32, u64), Transaction)>,
@@ -7555,9 +7006,8 @@ impl Drop for WrittenChunks {
     }
 }
 
-/// Delete the data files the finished overwrite calls wrote under the
-/// dataset's `data/`; a file that stays is logged and left to cleanup, the
-/// refusal that brought us here still wins.
+/// A file that stays is logged and left to cleanup: the refusal that led here still
+/// wins.
 async fn delete_overwrite_files(ds: &Dataset, transactions: &[((u32, u64), Transaction)]) {
     let store = match ds.object_store(None).await {
         Ok(store) => store,
@@ -7580,9 +7030,8 @@ async fn delete_overwrite_files(ds: &Dataset, transactions: &[((u32, u64), Trans
     }
 }
 
-/// Cut `batches` into contiguous runs of exactly `chunk_rows` rows, the last
-/// run shorter, a batch straddling the target sliced without a copy,
-/// zero-row batches dropped.
+/// Cut `batches` into contiguous runs of exactly `chunk_rows` rows, the last one
+/// shorter. A batch that straddles the target is sliced without a copy.
 fn overwrite_chunks(batches: Vec<RecordBatch>, chunk_rows: usize) -> Vec<Vec<RecordBatch>> {
     let chunk_rows = chunk_rows.max(1);
     let mut chunks = Vec::new();
@@ -7607,8 +7056,6 @@ fn overwrite_chunks(batches: Vec<RecordBatch>, chunk_rows: usize) -> Vec<Vec<Rec
     chunks
 }
 
-/// The first field on which two overwrite batches' schemas differ, both
-/// types named, for the one-schema refusal.
 fn first_schema_difference(
     expected: &arrow_schema::Schema,
     found: &arrow_schema::Schema,
@@ -7638,13 +7085,10 @@ fn first_schema_difference(
     }
 }
 
-/// Assign sequential fragment IDs starting at `start_id`. Mirrors Lance's
-/// commit-time `Transaction::fragments_with_ids` (lance-6.0.1
-/// `dataset/transaction.rs:1456`) — fragments produced by
-/// `InsertBuilder::execute_uncommitted` start with `id = 0` as a temporary
-/// placeholder; we renumber here so they don't collide with committed
-/// fragments (or with each other across chained stages) when the slice is
-/// passed to `Scanner::with_fragments`.
+/// Number staged fragments. Lance leaves them at the placeholder `id = 0` until the
+/// commit (`Transaction::fragments_with_ids`). In `Scanner::with_fragments` they would
+/// then collide with each other or with a committed fragment, and the scan would
+/// silently drop or duplicate rows.
 fn assign_fragment_ids(fragments: &mut [Fragment], start_id: u64) {
     for (i, fragment) in fragments.iter_mut().enumerate() {
         if fragment.id == 0 {
@@ -7653,7 +7097,6 @@ fn assign_fragment_ids(fragments: &mut [Fragment], start_id: u64) {
     }
 }
 
-/// Sum the physical rows from earlier `stage_append` calls against one dataset.
 #[allow(dead_code)]
 fn prior_stages_row_count(prior_stages: &[StagedWrite]) -> Result<u64> {
     let mut total: u64 = 0;
@@ -7670,15 +7113,10 @@ fn prior_stages_row_count(prior_stages: &[StagedWrite]) -> Result<u64> {
     Ok(total)
 }
 
-/// Assign sequential row IDs to fragments that lack them, starting from
-/// `start_row_id`. Mirrors the relevant arm of Lance's
-/// `Transaction::assign_row_ids` (lance-6.0.1 `dataset/transaction.rs:2682`)
-/// for the `row_id_meta = None` case — fragments produced by
-/// `InsertBuilder::execute_uncommitted` against a stable-row-id dataset.
-///
-/// Used by staged appends, strict inserts and overwrites for read-your-writes.
-/// These provisional IDs never become committed identity; Lance assigns the
-/// transaction's IDs at commit.
+/// Give fragments without `row_id_meta` sequential row ids. Lance assigns them only at
+/// commit (`Transaction::assign_row_ids`), and an earlier scan of a stable-row-id
+/// dataset fails without them (`Missing row id meta`). These ids never become committed
+/// identity.
 fn assign_row_id_meta(fragments: &mut [Fragment], start_row_id: u64) -> Result<()> {
     let mut next_row_id = start_row_id;
     for fragment in fragments {
@@ -7699,29 +7137,24 @@ fn assign_row_id_meta(fragments: &mut [Fragment], start_row_id: u64) -> Result<(
     Ok(())
 }
 
-/// What [`TableStore::scan_update_matches`] needs from the update.
 #[derive(Debug, Clone)]
 pub struct UpdateMatchRequest {
-    /// The graph's system id column, the patch's join key.
+    /// The patch's join key.
     pub id_column: String,
     /// The assigned columns, none a Blob, each with the bytes one row's
     /// value occupies in the patch source.
     pub assigned: Vec<(String, u64)>,
-    /// Unassigned Blob and fixed-width vector columns: a column patch neither
-    /// reads nor writes them.
+    /// Unassigned Blob and fixed-width vector columns, which a column patch does not
+    /// write.
     pub omitted: Vec<String>,
-    /// Whether the update may rewrite whole rows. A mutation that writes
-    /// another table shares one write budget with it, and a row rewrite
-    /// charges carried payload a patch does not, so there the update patches
-    /// and its charge does not depend on the mode. The caller sets it only for
-    /// a mutation of one statement (`ir.ops.len() == 1`), so every update in
-    /// a mutation of several statements patches whatever [`UpdateWriteCost`]
-    /// estimates: the estimate chooses the mode for single-statement
-    /// mutations alone, and tuning it changes nothing for the others.
+    /// Whether the update may rewrite whole rows. A mutation that writes another table
+    /// shares one write budget with it, and a row rewrite charges carried payload that
+    /// a patch does not, so there the update patches and its charge does not depend on
+    /// the mode. The caller sets it only for a mutation of one statement, so the
+    /// estimate of [`UpdateWriteCost`] changes nothing for the others.
     pub rows_allowed: bool,
 }
 
-/// How an update's matched rows reach Lance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateWriteMode {
     /// `id` and the assigned columns, patched into the touched fragments
@@ -7731,18 +7164,16 @@ pub enum UpdateWriteMode {
     Rows,
 }
 
-/// The facts an update's write mode is chosen from, in bytes. A column patch
-/// writes a column file covering every row of each touched fragment, so its
-/// size is the touched rows times the source row (`id` plus the assigned
-/// values) and barely falls as fewer rows match; a row rewrite reads and
-/// writes each matched row whole, its carried columns, vectors and managed
-/// Blob payloads. Both read about what they write, and both write one object
-/// per touched fragment (a patch file or a deletion vector), so the object
-/// count does not separate them.
+/// The facts an update's write mode is chosen from, in bytes.
 ///
-/// The choice is a physical plan decision and never decides the outcome:
-/// admission charges the carried columns, which both modes hold, and a row
-/// rewrite that would exceed the write budget takes the patch
+/// A column patch writes a column file over every row of each touched fragment, so its
+/// size barely falls as fewer rows match. A row rewrite reads and writes each matched
+/// row whole: its carried columns, vectors and managed Blob payloads. Both read about
+/// what they write, and both write one object per touched fragment (a patch file or a
+/// deletion vector), so the object count does not separate them.
+///
+/// The choice never decides admission, which charges only the carried columns that both
+/// modes hold. A row rewrite over the write budget takes the patch
 /// (`rows_over_budget`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UpdateWriteCost {
@@ -7759,10 +7190,10 @@ pub struct UpdateWriteCost {
     pub vector_bytes: u64,
     /// The matched rows' managed Blob payloads in omitted columns.
     pub managed_blob_bytes: u64,
-    /// Bytes one row's values occupy in the assigned columns an index covers.
-    /// A patch withdraws every touched fragment from such an index until the
-    /// next reconciliation, so reads of the column scan those fragments: one
-    /// read of the column over them is added to the patch's cost.
+    /// Bytes one row's values occupy in the assigned columns an index covers. A patch
+    /// withdraws every touched fragment from such an index until the next
+    /// reconciliation, so one read of those columns over the fragments is added to the
+    /// patch's cost.
     pub indexed_assigned_row_bytes: u64,
     /// An omitted Blob column of a matched row holds an external reference.
     pub external_blob: bool,
@@ -7773,8 +7204,6 @@ pub struct UpdateWriteCost {
 }
 
 impl UpdateWriteCost {
-    /// The bytes a column patch costs: the source row times the touched rows,
-    /// plus a read of each indexed assigned column over the touched rows.
     pub fn patch_bytes(&self) -> u128 {
         if self.matched_rows == 0 {
             return 0;
@@ -7784,16 +7213,12 @@ impl UpdateWriteCost {
             + u128::from(self.indexed_assigned_row_bytes) * u128::from(self.touched_rows)
     }
 
-    /// The bytes a row rewrite writes: every matched row whole.
     pub fn rows_bytes(&self) -> u128 {
         u128::from(self.carried_bytes)
             + u128::from(self.vector_bytes)
             + u128::from(self.managed_blob_bytes)
     }
 
-    /// A stored external reference takes the patch, which keeps it unread;
-    /// so does a mutation that writes another table, or a row rewrite over
-    /// the write budget. Otherwise the smaller cost wins.
     pub fn mode(&self) -> UpdateWriteMode {
         if self.external_blob
             || self.rows_disallowed
@@ -7807,8 +7232,8 @@ impl UpdateWriteCost {
     }
 }
 
-/// An update's matched rows in the shape its write mode stages: the carried
-/// columns for a patch, the full logical rows otherwise.
+/// An update's matched rows: the carried columns for a patch, the full logical rows
+/// otherwise.
 #[derive(Debug)]
 pub struct UpdateMatches {
     pub mode: UpdateWriteMode,
@@ -7816,9 +7241,8 @@ pub struct UpdateMatches {
     pub batches: Vec<RecordBatch>,
 }
 
-/// Bytes per row of a fixed-width vector column (`FixedSizeList` of a
-/// primitive), `None` for any other type.
-fn fixed_width_row_bytes(data_type: &arrow_schema::DataType) -> Option<u64> {
+/// `None` for any type but a `FixedSizeList` of a primitive.
+pub(crate) fn fixed_width_row_bytes(data_type: &arrow_schema::DataType) -> Option<u64> {
     match data_type {
         arrow_schema::DataType::FixedSizeList(item, length) => {
             let width = item.data_type().primitive_width()?;
@@ -7830,7 +7254,7 @@ fn fixed_width_row_bytes(data_type: &arrow_schema::DataType) -> Option<u64> {
     }
 }
 
-/// Bytes the values of `batch` occupy, slices counted at their length.
+/// A slice counts at its own length.
 fn value_bytes(batch: &RecordBatch) -> u64 {
     batch
         .columns()
@@ -7839,16 +7263,10 @@ fn value_bytes(batch: &RecordBatch) -> u64 {
         .fold(0_u64, u64::saturating_add)
 }
 
-/// Incremental resource accounting for a pending-aware update scan.
-///
-/// The retained `Vec<RecordBatch>` never grows past this account: pending
-/// results are charged first, and each committed scanner emission is charged
-/// only after pending-key shadowing. Every kept batch goes through
-/// [`Self::retain`], so neither the charge nor the memory held depends on the
-/// rows stored beside a match. `initial_rows` represents this table's
-/// retained batches, while `initial_bytes` represents every table retained by
-/// `MutationStaging`, so a chained cross-table update receives only the
-/// remaining graph-operation byte budget.
+/// What a pending-aware scan holds against its budget. `rows` starts at this table's
+/// retained batches, but `bytes` starts at those of every table in `MutationStaging`,
+/// so a chained update on another table gets only what remains of the operation's byte
+/// budget.
 #[derive(Clone)]
 struct PendingScanAccount {
     table_key: String,
@@ -7878,7 +7296,6 @@ impl PendingScanAccount {
         &self.table_key
     }
 
-    /// [`Self::retain`] each batch in order.
     fn retain_all(&mut self, batches: Vec<RecordBatch>) -> Result<Vec<RecordBatch>> {
         batches
             .into_iter()
@@ -7886,20 +7303,15 @@ impl PendingScanAccount {
             .collect()
     }
 
-    /// The one way a pending-aware scan keeps a batch, and the only method
-    /// that charges one: copy its rows into buffers of their own, then charge
-    /// the copy, and return the copy to keep.
+    /// Copy the batch's rows into buffers of their own, charge the copy and return it
+    /// to keep.
     ///
-    /// A Lance scanner batch can share buffers with rows it does not contain,
-    /// so charging (or keeping) it as emitted could count rows stored beside
-    /// a match. Copying first makes both the charge and the memory held
-    /// depend only on the kept rows, never on storage layout (issue #1303).
-    /// There is deliberately no separate batch charge method. Only `new` and
-    /// `retain` call `add_usage`, by convention rather than by the compiler,
-    /// so a new retention point should keep its batches through `retain`, and
-    /// must not charge an uncopied batch through `add_usage`. The copy is
-    /// made before the charge: its size is bounded by the input batch, not by
-    /// the budget, so an over-budget copy is made and then refused.
+    /// A Lance scanner batch can share buffers with rows it does not contain. Charged
+    /// or kept as emitted, it would count rows stored beside a match (issue #1303). The
+    /// copy is made before it can be refused; the input batch bounds its size, not the
+    /// budget. Nothing in the types stops a caller from charging an uncopied batch
+    /// through `add_usage`, so a new retention point must keep its batches through
+    /// here.
     fn retain(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
         let batch = copy_batch_range(&batch, 0, batch.num_rows())?;
         let rows = u64::try_from(batch.num_rows())
@@ -7991,11 +7403,53 @@ impl PendingScanAccount {
     }
 }
 
-/// Exact Arrow bytes already present in the eventual logical output before
-/// blob payload arrays are rebuilt. This lets the blob-size preflight consume
-/// only the true remaining table budget before any `BlobFile::read`.
-fn non_blob_column_bytes(ds: &Dataset, batch: &RecordBatch) -> Result<u64> {
-    ds.schema()
+/// Null the descriptors of the Blob cells the input replaces, matched to the scan's
+/// rows by id. A null descriptor suppresses both the URI preflight and the managed
+/// payload read, so one scan serves every combination of omitted properties.
+fn mask_replaced_blobs(
+    carried: &LanceSchema,
+    descriptors: RecordBatch,
+    id: Option<&str>,
+    rows: &std::collections::HashMap<&str, usize>,
+    supplied: &[(&str, &arrow_array::BooleanArray)],
+) -> Result<RecordBatch> {
+    let keys = id
+        .and_then(|name| descriptors.column_by_name(name))
+        .and_then(|c| c.as_any().downcast_ref::<StringArray>())
+        .ok_or_else(|| OmniError::manifest_internal("upsert descriptor scan missing id"))?;
+    let input = keys
+        .iter()
+        .map(|key| {
+            key.and_then(|key| rows.get(key).copied()).ok_or_else(|| {
+                OmniError::manifest_internal("upsert descriptor scan returned unknown id")
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut fields = descriptors.schema().fields().to_vec();
+    let mut columns = descriptors.columns().to_vec();
+    for field in carried.fields.iter().filter(|field| field.is_blob()) {
+        let Some((_, mask)) = supplied
+            .iter()
+            .find(|(name, mask)| *name == field.name && mask.true_count() != 0)
+        else {
+            continue;
+        };
+        let index = descriptors
+            .schema()
+            .index_of(&field.name)
+            .map_err(OmniError::arrow_internal)?;
+        let replace =
+            arrow_array::BooleanArray::from_iter(input.iter().map(|&row| Some(mask.value(row))));
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_nullable(true));
+        columns[index] = arrow_select::nullif::nullif(columns[index].as_ref(), &replace)
+            .map_err(OmniError::arrow_internal)?;
+    }
+    RecordBatch::try_new(Arc::new(arrow_schema::Schema::new(fields)), columns)
+        .map_err(OmniError::arrow_internal)
+}
+
+fn non_blob_column_bytes(schema: &LanceSchema, batch: &RecordBatch) -> Result<u64> {
+    schema
         .fields
         .iter()
         .filter(|field| !field.is_blob())
@@ -8012,9 +7466,8 @@ fn non_blob_column_bytes(ds: &Dataset, batch: &RecordBatch) -> Result<u64> {
         })
 }
 
-/// The predicate scan's rows as a batch of `carried`, a projection that holds
-/// no Blob column: every carried column is already in `batch`, bound here by
-/// name, so the scan needs no second read of the matched rows.
+/// The scan's rows as a batch of `carried`, a projection without Blob columns. Every
+/// carried column is already in `batch`, so no second read is needed.
 fn predicate_rows_as(carried: &SchemaRef, batch: &RecordBatch) -> Result<RecordBatch> {
     let columns = carried
         .fields()
@@ -8028,10 +7481,6 @@ fn predicate_rows_as(carried: &SchemaRef, batch: &RecordBatch) -> Result<RecordB
     RecordBatch::try_new(carried.clone(), columns).map_err(OmniError::arrow_internal)
 }
 
-/// Collect the set of values in a Utf8 column across multiple batches.
-/// Used by `scan_with_pending`'s merge-semantic path to identify
-/// committed rows that are shadowed by pending writes. NULL values are
-/// skipped.
 fn collect_string_column_values(
     batches: &[RecordBatch],
     column: &str,
@@ -8060,14 +7509,6 @@ fn collect_string_column_values(
     Ok(out)
 }
 
-/// Drop rows from `batches` whose Utf8 `column` value is in `excluded`.
-/// Used by `scan_with_pending`'s merge-semantic path to shadow committed
-/// rows that pending has already updated. Returns the surviving rows.
-///
-/// `scan_with_pending` validates up front that the projection contains
-/// `column`, so a missing column here is a programmer error — error
-/// loudly instead of silently passing batches through (which would
-/// re-introduce the union semantics the caller asked us to avoid).
 fn filter_out_rows_where_string_in(
     batches: Vec<RecordBatch>,
     column: &str,
@@ -8109,9 +7550,9 @@ fn filter_out_rows_where_string_in(
     Ok(out)
 }
 
-/// `filter`, the typed expression Lance's scanner evaluates on the committed
-/// side, then `projection` over the non-empty pending batches through a fresh
-/// DataFusion `SessionContext`: `scan_with_pending`'s read-your-writes side.
+/// The pending side of `scan_with_pending`: `filter`, the same expression Lance
+/// evaluates on the committed side, then `projection`. `pending_batches` must not be
+/// empty.
 async fn scan_pending_batches(
     pending_batches: &[RecordBatch],
     pending_schema: Option<SchemaRef>,
@@ -8140,9 +7581,7 @@ async fn scan_pending_batches(
     df.collect().await.map_err(OmniError::datafusion_internal)
 }
 
-// Staged-write helper retained alongside the sealed storage surface; its
-// only callers are the equally-unused `*_with_staged` methods.
-#[allow(dead_code)]
+#[cfg(test)]
 fn combine_committed_with_staged(ds: &Dataset, staged: &[StagedWrite]) -> Vec<Fragment> {
     let removed: std::collections::HashSet<u64> = staged
         .iter()
@@ -8163,9 +7602,9 @@ fn combine_committed_with_staged(ds: &Dataset, staged: &[StagedWrite]) -> Vec<Fr
 
 pub(crate) const MATERIALIZED_BLOB_PAYLOAD_BYTES: &str = "materialized blob payload bytes";
 
-/// Row data includes Arrow bookkeeping and URI descriptors. Only the data
-/// buffer of a typed logical Blob is excluded: payload bytes are admitted in
-/// their own account, so a payload at the allowance can accompany a small row.
+/// `rows` includes Arrow bookkeeping and URI descriptors, but not the data buffer of a
+/// logical Blob. Payload has its own allowance, so a payload at the limit can accompany
+/// a small row.
 #[derive(Debug, Default)]
 pub(crate) struct WriteBatchBytes {
     pub(crate) rows: u64,
@@ -8254,10 +7693,8 @@ fn logical_blob_input<'a>(
     Ok(LogicalBlobInput { data, uris })
 }
 
-/// Add persisted Blob-v2 descriptors to a bounded, descriptor-only operation
-/// selection without opening a target object. Managed lengths and exact
-/// external ranges survive this pass so branch merge neither undercounts
-/// carried bytes nor charges a small range as the whole external object.
+/// Keeps managed lengths and exact external ranges, so that a branch merge neither
+/// undercounts carried bytes nor charges a small range as the whole external object.
 fn append_persisted_blob_selection(
     selection: &mut PersistedBlobSelection,
     batch: &RecordBatch,
@@ -8297,9 +7734,8 @@ fn append_persisted_blob_selection(
     Ok(())
 }
 
-/// Validate the exact logical Blob input shape and visit URI cells with
-/// multiplicity. Raw length is checked before the visitor can retain a copy.
-/// This function performs no object-store I/O.
+/// Visit the URI cells with multiplicity. A URI's raw length is checked before `visit`
+/// can retain a copy.
 fn visit_external_blob_uris<'a>(
     batch: &'a RecordBatch,
     mut visit: impl FnMut(&'a str) -> Result<()>,
@@ -8351,18 +7787,14 @@ fn visit_external_blob_uris<'a>(
     Ok(())
 }
 
-/// Validate and collect one batch's external URI cells under the same bounded
-/// ownership contract used by graph-operation staging.
 pub(crate) fn collect_external_blob_uris(batch: &RecordBatch) -> Result<Vec<String>> {
     let mut collector = ExternalBlobUriCollector::default();
     collector.include_batch(batch)?;
     Ok(collector.into_vec())
 }
 
-/// Replace each logical URI cell with the canonical spelling admitted by the
-/// preflight while preserving parent validity and the original data child.
-/// This is descriptor-only: no external payload is read and inline values are
-/// not copied into a new binary buffer.
+/// Replace each logical URI cell with the canonical spelling the preflight admitted. No
+/// payload is read and inline values are not copied.
 fn canonicalize_external_blob_inputs(
     batch: RecordBatch,
     preflight: &ExternalBlobPreflight,
@@ -8391,8 +7823,8 @@ fn canonicalize_external_blob_inputs(
             if input.uris.is_null(row) {
                 uris.append_null();
             } else if descriptions.is_null(row) {
-                // Parent validity is the sole null signal. Preserve ignored
-                // child state exactly instead of consulting policy for it.
+                // Parent validity is the only null signal, so keep the ignored child as
+                // it is and do not ask the policy about it.
                 uris.append_value(input.uris.value(row));
             } else {
                 let raw = input.uris.value(row);
@@ -8409,9 +7841,8 @@ fn canonicalize_external_blob_inputs(
     RecordBatch::try_new(schema, columns).map_err(OmniError::arrow_internal)
 }
 
-/// Materialize logical external-URI Blob cells before keyed merge-insert.
-/// Preflight owns policy, normalization, shared-client setup, and HEAD. This
-/// pass charges every URI occurrence before its first payload read.
+/// Replace each external URI cell with the object's bytes. Every occurrence is charged
+/// before the first payload read.
 async fn materialize_external_blob_inputs(
     batch: RecordBatch,
     max_payload_bytes: u64,
@@ -8475,12 +7906,9 @@ async fn materialize_external_blob_inputs(
     RecordBatch::try_new(schema, columns).map_err(OmniError::arrow_internal)
 }
 
-/// The provenance scanner copies every source blob into a logical in-memory
-/// value before the proof-only adapter is selected. Refuse any prepared blob-v2
-/// descriptor or remaining URI here: Lance treats prepared descriptors as a
-/// passthrough, so `allow_external_blob_outside_bases = false` alone would not
-/// stop a future caller from smuggling a source-branch file reference into the
-/// target dataset.
+/// Refuse a prepared Blob-v2 descriptor or a remaining URI. Lance passes a prepared
+/// descriptor through, so `allow_external_blob_outside_bases = false` alone would let a
+/// source branch's file reference into the target dataset.
 fn ensure_proven_insert_blobs_are_materialized(batch: &RecordBatch, table_key: &str) -> Result<()> {
     for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
         let lance_field =
@@ -8542,21 +7970,17 @@ fn ensure_proven_insert_blobs_are_materialized(batch: &RecordBatch, table_key: &
     Ok(())
 }
 
-/// Managed Blob bytes one compaction scanner batch may materialize: Lance 13
-/// never binary-copies a table with a Blob column
-/// (`can_use_binary_copy_current`) and rewrites it through a scanner whose
-/// every batch has its managed payloads read (`transform_blob_v2_batch`), so
-/// `stage_compaction` sizes each task's batches against this, per row (a row
-/// sums its Blob columns; one over the budget is a one-row batch).
+/// Managed Blob bytes one compaction batch may materialize. Lance never
+/// binary-copies a table with a Blob column (`can_use_binary_copy_current`) and reads
+/// the managed payloads of every scanner batch (`transform_blob_v2_batch`), so
+/// `stage_compaction` sizes each task's batches against this. A row sums its Blob
+/// columns, and one over the budget is a batch of its own.
 const COMPACTION_BLOB_BATCH_BYTES: u64 = KEYED_WRITE_MAX_BYTES;
-/// Most rows a Blob table's compaction batch may hold: Lance's own fallback
-/// default. `stage_compaction` always sets the derived size on a Blob table,
-/// so it takes precedence over `LANCE_DEFAULT_BATCH_SIZE` there.
+/// Most rows in a Blob table's compaction batch: Lance's own fallback default.
+/// `stage_compaction` always sets a size on a Blob table, which wins over
+/// `LANCE_DEFAULT_BATCH_SIZE` there.
 const COMPACTION_MAX_BATCH_ROWS: usize = lance::dataset::scanner::BATCH_SIZE_FALLBACK;
 
-/// Scanner rows per compaction batch for fragments whose largest row carries
-/// `max_row_blob_bytes` Blob bytes: as many rows as fit the byte budget, at
-/// least one, at most Lance's fallback batch size.
 pub(crate) fn compaction_blob_batch_rows(max_row_blob_bytes: u64) -> usize {
     if max_row_blob_bytes == 0 {
         return COMPACTION_MAX_BATCH_ROWS;
@@ -8652,10 +8076,9 @@ fn validate_keyed_write_batch_ids(
     Ok(source_ids)
 }
 
-/// Assert the exact RFC-023 substrate proof carried by pinned Lance's v2
-/// merge-insert route.  Checking both public copies makes a future Lance
-/// refactor that drops the transaction's inserted-row key filter fail closed;
-/// the insertion-absence certificate and the merge proof read that filter.
+/// Checks both public copies of the inserted-row key filter, so that a Lance release
+/// that drops the transaction's copy fails closed. The insertion-absence certificate
+/// and the merge proof read that copy.
 fn validate_exact_id_filter(
     uncommitted: &UncommittedMergeInsert,
     id_field_id: i32,
@@ -8728,11 +8151,9 @@ fn validate_known_present_update(
     Ok(())
 }
 
-/// The shape a known-present column patch must stage: every source id
-/// matched once and updated in place, nothing inserted or deleted, and one
-/// `Update { RewriteColumns }` that only attaches data files to existing
-/// fragments (no new or removed fragment, no inserted-row filter) and lists
-/// the offsets it patched, which `build_manifest` restamps.
+/// A known-present column patch must match every source id once and only attach data
+/// files to existing fragments. It must list the offsets it patched, because Lance's
+/// `build_manifest` restamps them.
 fn validate_known_present_column_patch(
     uncommitted: &UncommittedMergeInsert,
     expected_rows: u64,
@@ -8784,10 +8205,8 @@ fn validate_known_present_column_patch(
     }
 }
 
-/// The staged packet of a column patch: the patched fragments replace their
-/// committed selves in a read-your-writes view (`committed - removed + new`),
-/// so they are both the removed and the new fragments. It removes no row, so
-/// it carries the same no-by-source-delete marker as every keyed update.
+/// The patched fragments replace their committed selves, so they are both the removed
+/// and the new ones.
 fn staged_column_patch_result(
     mut uncommitted: UncommittedMergeInsert,
     context: &'static str,
@@ -8805,7 +8224,7 @@ fn staged_column_patch_result(
         .iter()
         .map(|fragment| fragment.id)
         .collect();
-    stamp_no_by_source_delete(&mut uncommitted.transaction);
+    stamp_no_by_source_delete(&mut uncommitted.transaction)?;
     Ok(StagedWrite::with_commit_metadata(
         uncommitted.transaction,
         StagedCommitMetadata::affected_rows(None),
@@ -8830,16 +8249,14 @@ fn validate_transaction_exact_id_filter(
     transaction_exact_id_filter(transaction, id_field_id, context).map(|_| ())
 }
 
-/// Validate and mint the inductive insertion-absence certificate.
+/// Mint the insertion-absence certificate ([`INSERT_ABSENCE_PROPERTY`]).
 ///
-/// A strict preflight or an all-new MergeInsert result proves absence at the
-/// transaction's pinned parent. This post-stage check binds that proof to the
-/// exact transaction that can later be observed in Lance history: it must be a
-/// pure insertion-only `Update`, carry an exact-id filter containing precisely
-/// every source key, and describe the same number of physical rows. The proven
-/// branch-merge adapter invokes the same validator from an inherited history
-/// proof. We preserve any unrelated Lance properties.
+/// A preflight, an all-new merge result or an inherited history proves absence at the
+/// pinned parent. This binds that proof to the transaction that Lance history will
+/// show: an insertion-only `Update` whose filter holds precisely the source keys and
+/// whose fragments hold as many rows.
 fn certify_insert_absence(
+    purpose: omnigraph_formats::Purpose,
     transaction: &mut Transaction,
     expected_read_version: u64,
     id_field_id: i32,
@@ -8941,6 +8358,9 @@ fn certify_insert_absence(
             "{context}: insertion-absence certificate property already contains an unsupported value"
         )));
     }
+    omnigraph_formats::catalog::insert_absence::FORMAT
+        .select(purpose, omnigraph_formats::catalog::insert_absence::V1)
+        .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
     let properties = transaction
         .transaction_properties
         .get_or_insert_with(|| Arc::new(HashMap::new()));
@@ -8982,12 +8402,11 @@ fn transaction_exact_id_filter<'a>(
     Ok(filter)
 }
 
-/// Normalize scanner output into the exact per-transaction boundaries accepted
-/// by the keyed writer. Lance's byte target is approximate, strict row sizing
-/// can be overridden by process configuration, and blob materialization emits
-/// one safe row at a time. This layer therefore splits oversized emissions,
-/// compacts retained-parent slices, and coalesces small emissions before the
-/// chunk planner observes any boundary.
+/// Cut scanner output at the keyed writer's per-transaction limits. Lance's byte target
+/// is approximate, its strict row sizing can be overridden by process configuration,
+/// and Blob materialization emits one row at a time. So this splits oversized batches,
+/// compacts slices that retain a parent and joins small batches before the chunk
+/// planner sees a boundary.
 fn bounded_proven_insert_stream(
     schema: SchemaRef,
     raw: SendableRecordBatchStream,
@@ -9170,13 +8589,9 @@ fn observe_proven_insert_raw_stream(raw: SendableRecordBatchStream) -> SendableR
     Box::pin(RecordBatchStreamAdapter::new(schema, observed))
 }
 
-/// Produce only the next bounded candidate from one scanner emission.
-///
-/// A scanner batch can be wider than either hard writer boundary, and an Arrow
-/// slice can retain every buffer owned by its parent. Copy partial ranges as
-/// they are requested so downstream retention keeps only the selected rows.
-/// Crucially, the caller holds at most this one copied candidate: it never
-/// materializes a queue containing every split of a large source batch.
+/// The next bounded candidate of one scanner batch, and the rows it consumed. A partial
+/// range is copied, so that it does not retain the whole batch. The caller holds at
+/// most this one copy, never a queue of every split of a large batch.
 fn next_proven_insert_batch(
     batch: &RecordBatch,
     offset: usize,
@@ -9196,9 +8611,8 @@ fn next_proven_insert_batch(
     loop {
         let is_whole_batch = offset == 0 && rows == batch.num_rows();
         let retained_bytes = u64::try_from(batch.get_array_memory_size()).unwrap_or(u64::MAX);
-        // ArrayData's logical slice measure excludes the backing capacity held
-        // by an Arrow slice. Preserve an already-compact whole scanner batch,
-        // but copy any selected prefix or obvious retained-parent emission.
+        // The logical size leaves out the backing capacity a slice retains. Keep a
+        // whole batch that is already compact, and copy everything else.
         let retained_parent_slop = 64_u64 * 1024;
         let keeps_only_logical_slice =
             retained_bytes <= logical_bytes.saturating_add(retained_parent_slop);
@@ -9236,10 +8650,9 @@ fn next_proven_insert_batch(
     }
 }
 
-/// Select the largest row prefix whose logical Arrow buffers fit the byte
-/// ceiling without copying it first. Physical `get_array_memory_size` counts a
-/// sliced array's complete backing buffers; `ArrayData::get_slice_memory_size`
-/// instead approximates the compact buffers for just the selected rows.
+/// The largest row prefix whose logical Arrow buffers fit the budget, with its size,
+/// found without a copy. `get_array_memory_size` would count a slice's complete backing
+/// buffers.
 fn largest_proven_insert_prefix(
     batch: &RecordBatch,
     offset: usize,
@@ -9289,11 +8702,10 @@ fn largest_proven_insert_prefix(
     Ok((low, batch_slice_memory_size(batch, offset, low)?))
 }
 
-/// The bytes `rows` rows of `batch` from `offset` span in their buffers
-/// (`ArrayData::get_slice_memory_size`): every slot's offset range, a null's
-/// included. A Lance scan can return a null whose offsets span a neighbouring
-/// row's bytes in a shared decode buffer, so this counts what a `concat` of
-/// the rows would copy, not what they hold ([`column_logical_bytes`]).
+/// The bytes `rows` rows of `batch` from `offset` span in their buffers, a null's
+/// offset range included. A Lance scan can return a null whose offsets span a
+/// neighbouring row's bytes in a shared decode buffer, so this counts what a `concat`
+/// would copy, not what the rows hold ([`column_logical_bytes`]).
 pub(crate) fn batch_slice_memory_size(
     batch: &RecordBatch,
     offset: usize,
@@ -9328,17 +8740,14 @@ fn finish_proven_insert_batch(
     Ok(batch)
 }
 
-/// The bytes `column`'s rows hold: every non-null value's bytes plus the
-/// column's offsets or views and its validity, which is what a
-/// [`copy_batch_range`] of the rows holds and what a fact built from them
-/// can copy. A null counts no value bytes, whatever range its offsets span
-/// ([`batch_slice_memory_size`] counts that range, and so does the
-/// allocation). A view array keeps a value of at most 12 bytes inside its
-/// 16-byte view, so only longer values add bytes; it is measured here but not
-/// compacted by [`copy_batch_range`], which keeps its data buffers, so a copy
-/// of a view array is no smaller than the slice it copies. A fixed-width or
-/// nested column counts its slice, or its whole allocation where that is
-/// unavailable.
+/// The bytes `column`'s rows hold: every non-null value, the offsets or views, and the
+/// validity. A null counts no value bytes, whatever range its offsets span
+/// ([`batch_slice_memory_size`] counts that range, and so does the allocation).
+///
+/// A view array keeps a value of at most 12 bytes inside its 16-byte view, so only
+/// longer values add bytes. [`copy_batch_range`] keeps a view array's data buffers, so
+/// such a copy is no smaller than the slice. A fixed-width or nested column counts its
+/// slice, or its whole allocation where that is unavailable.
 pub(crate) fn column_logical_bytes(column: &dyn Array) -> usize {
     use arrow_array::cast::AsArray;
     use arrow_schema::DataType;
@@ -9346,7 +8755,6 @@ pub(crate) fn column_logical_bytes(column: &dyn Array) -> usize {
     fn sum(lengths: impl Iterator<Item = usize>) -> usize {
         lengths.fold(0, usize::saturating_add)
     }
-    // A view of at most this many bytes stores the value inline.
     const VIEW_INLINE_BYTES: usize = 12;
     let outlined = |length: usize| {
         if length > VIEW_INLINE_BYTES {
@@ -9400,7 +8808,6 @@ pub(crate) fn column_logical_bytes(column: &dyn Array) -> usize {
     values.saturating_add(framing).saturating_add(validity)
 }
 
-/// The bytes `batch`'s rows hold, column by column ([`column_logical_bytes`]).
 pub(crate) fn batch_logical_bytes(batch: &RecordBatch) -> u64 {
     batch.columns().iter().fold(0_u64, |total, column| {
         total.saturating_add(
@@ -9409,11 +8816,10 @@ pub(crate) fn batch_logical_bytes(batch: &RecordBatch) -> u64 {
     })
 }
 
-/// `rows` rows of `batch` from `offset`, copied into buffers of their own: an
-/// Arrow slice keeps every buffer of its parent alive, a copy only its rows.
-/// `take` copies a variable-width column's valid values alone, so a null
-/// whose offsets span a neighbour's bytes is not copied with them; a view
-/// array keeps its data buffers.
+/// Copy `rows` rows of `batch` from `offset` into buffers of their own: an Arrow slice
+/// keeps every buffer of its parent alive. `take` copies only the valid values of a
+/// variable-width column, so a null whose offsets span a neighbour's bytes does not
+/// bring them along. A view array keeps its data buffers.
 pub(crate) fn copy_batch_range(
     batch: &RecordBatch,
     offset: usize,
@@ -9451,8 +8857,6 @@ fn validate_proven_insert_source_batch(
     Ok(())
 }
 
-/// Preserve all conflict metadata Lance returned while exposing the physical
-/// fragment delta needed by read-your-writes scans.
 fn staged_keyed_merge_result(
     mut uncommitted: UncommittedMergeInsert,
     context: &'static str,
@@ -9475,13 +8879,7 @@ fn staged_keyed_merge_result(
             )));
         }
     };
-    // This is the single chokepoint for every general OmniGraph keyed
-    // `merge_insert` Update (upsert, known-present update, stream strict
-    // insert), none of which use a by-source-delete arm. Stamp the durable
-    // no-by-source-delete marker before the transaction is committed, so the CDC
-    // candidate-pruning classifier can trust this persisted `Update` removed no
-    // rows (an external Lance merge carries no marker).
-    stamp_no_by_source_delete(&mut uncommitted.transaction);
+    stamp_no_by_source_delete(&mut uncommitted.transaction)?;
     Ok(StagedWrite::with_commit_metadata(
         uncommitted.transaction,
         StagedCommitMetadata::affected_rows(uncommitted.affected_rows),
@@ -9495,10 +8893,6 @@ mod tests {
     use super::*;
     use arrow_array::{StringArray, UInt8Array, UInt32Array};
 
-    /// A row's logical bytes count its non-null values: a null whose offsets
-    /// span a neighbour's bytes in a shared buffer counts none of them, as no
-    /// copy or fact holds them (#1427); a view counts a value inline in it
-    /// once; a fixed-width column counts its slice.
     #[test]
     fn column_logical_bytes_count_values_not_their_buffers_issue_1427() {
         use arrow_array::{BinaryViewArray, Int64Array, StringViewArray};
@@ -9582,9 +8976,9 @@ mod tests {
             ..point
         };
         assert_eq!(all.mode(), UpdateWriteMode::ColumnPatch);
-        // An index on the assigned column adds a read of it over the touched
-        // rows to the patch: still cheaper than rewriting a 1 MiB Blob, not
-        // than rewriting a narrow row that the patch already loses to.
+        // An index on the assigned column adds a read of it over the touched rows to
+        // the patch. The patch still beats rewriting a 1 MiB Blob, but loses to
+        // rewriting narrow rows that it would beat without the index.
         let indexed = UpdateWriteCost {
             indexed_assigned_row_bytes: 4,
             ..blob
@@ -9600,9 +8994,7 @@ mod tests {
             ..point
         };
         assert_eq!(indexed_all.mode(), UpdateWriteMode::Rows);
-        // A stored external reference, a mutation writing another table, and
-        // a row rewrite over the write budget take the patch whatever the
-        // estimate.
+        // These take the patch whatever the estimate.
         for cost in [point, indexed_all] {
             for forced in [
                 UpdateWriteCost {
@@ -9642,8 +9034,6 @@ mod tests {
         RecordBatch::try_new(schema, vec![col]).unwrap()
     }
 
-    /// Issue #1297: a fold keeps a vector index's partition count, and a
-    /// statistics read that names none is an error, not one partition.
     #[tokio::test]
     async fn vector_partition_count_reads_the_index_or_refuses_issue_1297() {
         use arrow_array::{FixedSizeListArray, Float32Array};
@@ -9685,9 +9075,8 @@ mod tests {
                 .is_err(),
             "a failed statistics read must not fold the index with one partition"
         );
-        // A segment that covers no fragment holds no rows and has no
-        // statistics; an index of only such segments is rebuilt as the
-        // engine builds a new one.
+        // A segment that covers no fragment has no statistics, so an index of only such
+        // segments gets a new index's count.
         let mut emptied = indices[0].clone();
         emptied.fragment_bitmap.as_mut().unwrap().clear();
         assert_eq!(
@@ -9902,9 +9291,6 @@ mod tests {
         assert!(deleted_ids_record(&unrecorded.transaction).is_none());
     }
 
-    /// `FtsFilterDemand::from_filter` names the columns a typed filter reads
-    /// through `contains_tokens`, at any nesting; a call whose first argument
-    /// is not a plain column fails closed to every column.
     #[test]
     fn fts_filter_demand_names_contains_tokens_columns_and_fails_closed() {
         use datafusion::logical_expr::{Cast, expr::ScalarFunction};
@@ -9957,9 +9343,9 @@ mod tests {
 
         let ids = (0..ROWS)
             .rev()
-            // Keep the ordering key itself larger than the test pool. Lance
-            // can late-materialize non-ordering payload columns below Take,
-            // so a wide payload alone would not prove SortExec spilled.
+            // The ordering key itself must be larger than the pool. Lance can
+            // materialize the other columns after the sort, so a wide payload would not
+            // prove a spill.
             .map(|row| format!("{row:08}-{row:0248}"))
             .collect::<Vec<_>>();
         let payloads = (0..ROWS)
@@ -9992,18 +9378,22 @@ mod tests {
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".to_string())]))
             .unwrap();
         scanner.batch_size(1_024);
-        let mut stream = TableStore::execute_bounded_ordered_scan(
-            scanner,
-            LanceExecutionOptions {
-                use_spilling: true,
-                mem_pool_size: Some(2 * 1024 * 1024),
-                max_temp_directory_size: Some(64 * 1024 * 1024),
-                batch_size: Some(1_024),
-                execution_stats_callback: Some(Arc::new(move |counts| {
-                    *summary_for_callback.lock().unwrap() = Some(counts.clone());
-                })),
-                ..Default::default()
-            },
+        let probes = crate::instrumentation::QueryIoProbes::default();
+        let mut stream = crate::instrumentation::with_query_io_probes(
+            probes.clone(),
+            TableStore::execute_bounded_ordered_scan(
+                scanner,
+                LanceExecutionOptions {
+                    use_spilling: true,
+                    mem_pool_size: Some(2 * 1024 * 1024),
+                    max_temp_directory_size: Some(64 * 1024 * 1024),
+                    batch_size: Some(1_024),
+                    execution_stats_callback: Some(Arc::new(move |counts| {
+                        *summary_for_callback.lock().unwrap() = Some(counts.clone());
+                    })),
+                    ..Default::default()
+                },
+            ),
         )
         .await
         .unwrap();
@@ -10029,6 +9419,12 @@ mod tests {
         assert_eq!(observed, ROWS);
 
         let summary = summary.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            probes
+                .ordered_scan_spilled_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            summary.all_counts["spilled_bytes"] as u64,
+        );
         for metric in ["spill_count", "spilled_bytes", "spilled_rows"] {
             assert!(
                 summary.all_counts.get(metric).copied().unwrap_or_default() > 0,
@@ -10036,9 +9432,8 @@ mod tests {
             );
         }
 
-        // A fresh per-operation context with an impossible scratch quota must
-        // fail before a globally sorted row can be emitted, and the Lance
-        // stream boundary must preserve the typed resource classification.
+        // An impossible scratch quota must fail before a sorted row is emitted, and the
+        // error must stay typed across Lance's stream.
         let mut scanner = dataset.scan();
         scanner
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".to_string())]))
@@ -10101,13 +9496,11 @@ mod tests {
         ));
     }
 
-    /// An indivisible decoded row over the hard cap must surface the byte
-    /// count of the copied row, including its Arrow overhead. The input has
-    /// two wide rows, so measuring their shared allocation would overreport.
+    /// The input has two wide rows, so measuring their shared allocation instead of the
+    /// copied row would overreport.
     #[tokio::test]
     async fn ordered_scan_single_row_cap_reports_measured_bytes() {
         const WIDE_BYTES: usize = 3 * 1024 * 1024;
-        // input_batch_limit = mem_pool / 4.
         const POOL_BYTES: u64 = 4 * 1024 * 1024;
         const CAP_BYTES: u64 = POOL_BYTES / 4;
 
@@ -10414,7 +9807,6 @@ mod tests {
             .unwrap(),
         ])
         .unwrap();
-        // The graph root must lie outside every external base.
         let graph_root = tempfile::tempdir().unwrap();
         let store = TableStore::new(
             graph_root.path().to_string_lossy().as_ref(),

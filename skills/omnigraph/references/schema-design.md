@@ -5,6 +5,43 @@ them: the classic criteria, a design flow, and the principles that matter once
 many agents read and write the same graph. For syntax, decorators and
 evolution mechanics, see [`schema.md`](schema.md).
 
+## In short
+
+Omnigraph schemas are ontologies, and when many agents share one graph the
+schema is their coordinate system: it decides where a fact goes, what a stored
+value means, and which paths agents reason along. Design for **convergence**:
+two agents given the same input should write the same graph and read the same
+meaning back. Decide conservatively what to model; once modeled, constrain
+precisely, because changing a commitment later is a rebuild (adding
+`@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
+type, raising an edge's `@card` minimum or lowering its maximum, removing a
+constraint from a property that stays, and `T` → `T?` are refused; `@index`
+additions, nullable additions, enum widening, widening a `@card` range,
+renames, drops, `T?` → `T` and a node `@unique` apply in place, the last two
+only when the stored rows already satisfy them).
+
+In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
+encoding bias · minimal commitment) · neither too loose (one meaning, many
+encodings) nor too tight (a meaning with no encoding): tight where agents must
+converge, open at declared extension points · write the questions as `.gq`
+first ·
+design identity first (`@key`, keyed edges, find before create) · kinds are
+types, roles are edges · put a fact on what determines it · keep attribution,
+justification, confidence and time on separate axes · provenance is structural
+(`Claim` → fact, `Actor`, `Source`), never a free-text `source` field · layer
+extracted and synthesized knowledge over raw spans, with lineage back to them,
+keyed per fact (span + extractor + statement digest) · store decisions, compute
+derived facts · narrow types and closed vocabularies · constraints in the
+schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
+against, including an orphan check per required link (`@card` counts a node
+only when a write touches it) · compose around shared identities (modules add
+facets, never modify the core) from general primitives that combine · optimize
+retrieval: links for recall, specific edges, filters and answer-sized units for
+precision · write names, `@description` and `@instruction` for a reader without
+context · never repurpose a field · measure convergence with two independent
+encoders. Full text with Omnigraph
+mappings: [`references/schema-design.md`](schema-design.md).
+
 ## Contents
 
 - [Foundations: Gruber's five criteria](#foundations-grubers-five-criteria)
@@ -157,8 +194,8 @@ things.
   harder: the same proposition arrives in different words.
 
 **In Omnigraph:** use `@key` on a semantic slug or a composite `@key(a, b)`;
-give edges `@key(@src, @dst[, prop])` so repeated inserts upsert instead of
-duplicating, and load with `--mode merge`. Put an `@embed` vector on text that
+give edges `@key(@src, @dst[, prop])` to make repeated edits address the same pair,
+and load partial records with `--mode upsert`. Put an `@embed` vector on text that
 agents must deduplicate, populate it with `omnigraph embed`, and have writers
 run a `nearest(...)` lookup before inserting. Use `@rename_from` so a rename
 keeps identity and history.
@@ -171,7 +208,7 @@ node Customer {
     name: String
     name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
 }
-edge Attended: Person -> Meeting { @key(@src, @dst) }   // recording the same attendance twice upserts
+edge Attended: Person -> Meeting { @key(@src, @dst) }   // use upsert for repeated attendance records
 ```
 
 ### 2. Kinds are types; roles are edges

@@ -38,11 +38,10 @@ five more changes like this one?**
 
 3. **Every operation uses one coherent accepted view.** A read holds one
    immutable snapshot for its lifetime. A writer captures schema, catalog,
-   branch, graph head, branch identity (the identifier of the branch's row in
-   `main`'s catalog at or above format 18, of its native ref below), and table
-   baselines from one attempt, then revalidates that complete authority before
-   effects. A retry
-   starts a new attempt; it never combines fresh and stale facts.
+   branch, graph head, branch identity and table baselines from one attempt.
+   A named branch's identifier comes from its registration on `main`. The writer
+   revalidates the complete authority before effects. Each retry starts a new
+   attempt.
 
 4. **A mutation publishes once.** `mutate`, `load`, schema apply, merge, and
    equivalent multi-table operations stage all participants and publish once.
@@ -55,9 +54,9 @@ five more changes like this one?**
    collector reclaims such a version only when the publication authority
    its transaction properties record is provably gone; age does not prove
    abandonment. The two explicitly requested exceptions are the publishable
-   proposal (`as commit`, [RFC](../rfcs/2026-10-10-unpublished-graph-commits.md))
+   proposal (`as commit`, [ADR](../adr/2026-10-10-unpublished-graph-commits.md))
    and the nonpublishable snapshot (`as unattached branch`,
-   [RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): each writes a
+   [ADR](../adr/2026-10-11-unattached-graph-branches.md)): each writes a
    detached `__manifest` version reachable by its graph commit id through a
    reserved tag, `unpublished_<id>` for the proposal and
    `unattached_<root>_<C>` for the snapshot, which acknowledges durable
@@ -69,12 +68,15 @@ five more changes like this one?**
    remains. There is no side record to classify. The collector holds two properties
    on every run: safety, that every pin of every retained `__manifest`
    version on every live branch still opens and every path its manifest
-   lists still exists after the run; and progress, that a table version no
-   retained `__manifest` version names is gone after a run that retains
-   nothing else, except unpublished staging whose recorded publication
+   lists still exists after the run. Cleanup also protects the available pins
+   of reads admitted in this process through the last use of the captured view.
+   For progress, a table version no retained snapshot or active reader needs
+   is gone after a run that retains nothing else, except unpublished staging whose recorded publication
    authority is still current at the run's cut, which a write in flight may
-   yet publish. A staged file that no manifest names yet is the one effect
-   reclaimed by age: once the store dates it more than the unverified-object
+   yet publish. Cleanup removes all selected manifests of one location before
+   any of their files. Files left without a manifest by a stopped sweep follow
+   the same age rule as uncommitted files. Both become eligible when the store
+   dates them more than the unverified-object
    age before the store time the run read ahead of listing the table's
    manifests. Age alone still never makes a publishable effect unreachable: a
    write proves, after its detached commit lands and before it publishes,
@@ -171,13 +173,13 @@ different:
   durable graph visibility;
 - maintained parallel truth or cold full-history reconstruction per request.
 
-Cases an RFC has argued: the flat locator objects and legacy data files under
-`__history/legacy/`, written once by the storage upgrade (from stamp 8, 9 or 13), in the
-[RFC 0068 amendment](../rfcs/0068-graph-commit-record.md#why-this-is-not-a-deny-list-shape).
-
 ## Current support boundaries
 
-- The server is cluster-only. Serving and writing require ledger v5, which
+- All reads and writes require the current internal format for their
+  operation. Refuse obsolete inputs before interpreting their bodies or
+  attempting recovery. Preserve the original bytes for the owning build.
+
+- The server is cluster-only. All ledger access requires v5, which
   records each writer admission's lock ID and generation and the name of each
   applied graph's root. A new creation of the same graph ID gets a fresh root.
   Server-owned apply activates schemas, queries, policies, provider/Blob bindings
@@ -209,14 +211,14 @@ Cases an RFC has argued: the flat locator objects and legacy data files under
   admission claims each graph's `main` before opening it to writes. Its
   admission generation fences a delayed claim from an earlier owner.
   Direct publishers can explicitly claim under their own admission.
-  Branch create and delete are fenced through `main`'s
-  epoch at or above format 18: the branch row and the retired row are
-  publications on `main`, and the tombstone on the branch's chain asserts no
-  epoch. Cleanup checks `main` before it sweeps. Each delete and the removal
-  of a retired row's entry carry no epoch assertion, so a later takeover
-  can overlap the sweep. At format 20 cleanup commits its retention decision before deleting historical versions. A new fork or merge cannot use a snapshot that decision released. `optimize`'s configuration commit, the stamp-only
-  route of `omnigraph upgrade`, and below format 18 the ref metadata and ref
-  deletes are not fenced. The process that holds its handle's bound branch
+  The writer epoch on `main` fences the publication of a branch registration
+  and its retirement. The tombstone on the branch's chain asserts no epoch.
+  Cleanup commits its retention decision before deleting historical versions.
+  A new fork or merge cannot use a snapshot that decision released.
+  Cleanup checks `main` before it sweeps. Individual deletes and the removal
+  of a retired entry carry no epoch assertion, so a takeover can overlap the
+  sweep. The configuration commit of `optimize` has no fence.
+  The process that holds its handle's bound branch
   reads it, and opens and revalidates its writes on
   it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process

@@ -1,0 +1,1 @@
+- Filters, updates and deletes now distinguish `-0.0` from `0.0` just as projections do. A comparison with `-0.0` could match integer zero and delete the wrong rows.

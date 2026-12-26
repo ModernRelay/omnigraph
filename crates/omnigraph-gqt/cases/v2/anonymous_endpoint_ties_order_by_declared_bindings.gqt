@@ -1,6 +1,6 @@
 # issue: none
 # notes: The implicit tie-break orders by every declared binding's identity in
-# notes: binding-name order (RFC 0047, "One total order"). An anonymous `$_`
+# notes: binding-name order (ADR 0047, "One total order"). An anonymous `$_`
 # notes: endpoint is no declared binding: its identity may only follow the
 # notes: declared ones. `a` and `b` tie on rank; `a` reaches doc `y` and `b`
 # notes: reaches doc `x`, so ordering by the anonymous endpoint first would

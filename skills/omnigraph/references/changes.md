@@ -12,9 +12,42 @@ An effectful data `mutate --json` or `load --json` returns `commit` with the exa
 commit published by that attempt; a no-op mutation returns `"commit": null`.
 
 Protect a mutation derived from a read with `--if-commit <graph_commit_id>`.
-Any intervening branch commit fails without effects (HTTP `412`; CLI exit `4`,
-through a server or a direct `--target` open).
-Re-read and decide again rather than retrying the stale mutation.
+Any intervening branch commit makes the mutation fail and write nothing (HTTP
+`412`; CLI exit `4`, through a server or a direct `--target` open). Its
+`precondition_failure` names the `branch` whose head was compared.
+Re-read that branch and decide again rather than retrying the stale mutation.
+
+## A branch created by its first write
+
+`mutate` writes to a branch that exists; a missing branch is refused as not
+found. Add `--from <base>` (HTTP and MCP: `from`) to let the mutation create
+the branch first:
+
+```bash
+omnigraph mutate add_person --query queries.gq --target ./graph.omni \
+  --params '{"name":"Ada"}' \
+  --branch review --from main --if-commit <graph_commit_id> --json
+```
+
+- With `--if-commit`, a missing branch is created only while the head of
+  `--from` is that commit, and it starts there. A base that moved refuses the
+  write (exit `4`, `precondition_failure.branch` is the base) and creates
+  nothing: read the base again.
+- A branch that exists is written as it is; `--if-commit` then compares the
+  branch's own head. So one request shape serves every write: the first names
+  the commit read on the base, each later one names the commit the write
+  before it returned.
+- The answer carries `base_branch` and `branch_created`. The create and the
+  write are two steps: a write that fails after the create leaves the branch
+  (CLI exit `2`), with `effects: partial` for a typed refusal and `unknown`
+  for any other failure.
+- Without `--if-commit` nothing is compared: a retry writes twice. Name the
+  head on every write that names a base.
+- Under a policy, naming a base needs `branch_create` from the base to the
+  branch, whether or not the branch exists.
+- `--from` is refused on a statement, on a read query, on a mutation declared
+  `as commit` or `as unattached branch`, on a stored read, and when it names
+  its own branch. Beside `--branch main` it is ignored.
 
 ## Branch statements
 
@@ -45,8 +78,8 @@ carry endpoints. Filter with repeatable `--kind`, `--type`, and `--op`.
 
 Images retain null-valued property keys: `null` means a null cell, while absence
 means that property was outside the commit's schema. Dates and floats use
-current JSON spelling. A changed user schema is still a refused schema-boundary
-diff; the system-column spelling change alone preserves that user schema.
+current JSON spelling. A changed user schema causes a schema-boundary
+diff refusal.
 
 Large results use `next_page_token`. The CLI normally follows every page;
 `--page-token` fetches exactly one. A page token continues one commit result and
@@ -99,6 +132,19 @@ A feed that reaches a user-schema change returns the blocks completed before it
 with `caught_up: false`; the next poll returns `409 change_diff_refusal`
 (`reason: schema_boundary`). Capture a new baseline, as for a retention gap.
 
+HTTP polls and the MCP `changes_poll` tool require `read` on the requested
+branch and each commit's authoring branch. A fork can inherit commits from
+a branch the caller cannot read. If the first commit is denied, the poll
+fails with `403`. Otherwise the server returns the blocks completed before
+the denial with a cursor and `caught_up: false`. The next poll from that
+cursor fails with `403` while access remains denied.
+
+For a replica, regain access and resume from the cursor or install a new
+baseline for the same branch and filters. If you lack `export`, ask an
+authorized operator for the snapshot and matching `resume_cursor`. To
+follow only changes since the fork, use `after:<commit-id>` with the
+creation receipt's `from_commit_id`.
+
 ## Recover from retention gaps
 
 Cleanup can reclaim history needed by a cursor. A `410 change_feed_gap` cannot
@@ -120,8 +166,8 @@ HTTP uses `GET /graphs/{id}/changes` for polling and
 records use the export envelope with top-level `id`, separate from user `data`.
 
 On POSIX, CLI `--out` syncs and atomically replaces the snapshot file before it
-prints the handshake to JSON stdout. Baselines require Cedar `export`; commit
-changes and feed polling require `read`.
+prints the handshake to JSON stdout. Baselines require Cedar `export`.
+Commit changes require `read` on the branch that wrote the commit.
 
 Canonical contracts: [change feeds](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/branching/changes.md)
 and [conditional mutations](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/mutations/conditional.md).

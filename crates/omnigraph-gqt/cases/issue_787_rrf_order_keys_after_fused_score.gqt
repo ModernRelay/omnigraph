@@ -1,6 +1,6 @@
 # issue: 787
 # red_on: 2026-10-09, upstream main: every step returned the primary arm's row order; RankFuseExec sorted by the fused sum alone and truncated entities, so keys after a leading rrf() never reached a Sort.
-# notes: Keys after a leading rrf() apply as secondary sorts, then the entity id breaks ties (RFC 0047 §One total order; docs/user/queries/index.md, search/index.md Hybrid ranking).
+# notes: Keys after a leading rrf() apply as secondary sorts, then the entity id breaks ties (ADR 0047 §One total order; docs/user/queries/index.md, search/index.md Hybrid ranking).
 # notes: aa and zz swap ranks between the alpha and beta arms, so they tie exactly on the fused score; step 1 orders the tie by `$d.slug desc` (zz), step 2 by the id alone (aa).
 # notes: Step 3: one fused entity fans out to two rows, which `$c.slug desc` must order (zz) before the limit.
 

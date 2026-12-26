@@ -17,7 +17,8 @@ graphs:
     queries: queries/            # discover every `query <name>` in queries/*.gq
 ```
 
-`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map; an unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name across files fails `cluster validate`. A relative `queries` path must stay inside the config
+`queries` also accepts an explicit file list (`[a.gq, b.gq]`) or a fine-grained `name: { file: … }` map.
+An unparseable `.gq`, a query that does not type-check against the graph's desired schema, or a duplicate query name within one graph fails `cluster validate`. A relative `queries` path must stay inside the config
 directory: a `..` segment fails with `config_path_escape`, and a symbolic link
 on the path (or a symlinked discovered `.gq` file) fails with
 `config_path_symlink`. `cluster apply` publishes them to the content-addressed catalog, and the `--target` server type-checks and serves every applied query. Every applied query is listed.
@@ -45,12 +46,16 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
   edits. Registry drift or duplicate names quarantine the affected graph by
   default while healthy graphs serve; startup is fatal when no healthy graph
   remains or `--require-all-graphs` is set.
-- Both commands take a local cluster root `--target LOCAL_PATH`; `--graph` narrows the
-  operation to one declared graph. `queries list` also takes a server or managed target,
+- At a local cluster root (`--target LOCAL_PATH`), both commands accept
+  `--graph` to select one applied graph and fail on an unknown graph.
+  `queries list` returns an empty list for a graph with no queries.
+  The same query name can occur on multiple graphs. Each entry shows
+  `[graph_id]` before its signature, even with `--graph`. In JSON, identify
+  entries by the pair `graph_id` and `name`.
+- `queries list` also takes a server or managed target,
   where `--graph` or the target's `default_graph` selects the graph and `--json`
-  prints the route's body: its parameters carry `kind` (`string`, `int`, `list`
-  with `item_kind`, `vector` with `vector_dim`, ...) rather than the root
-  form's GQ `type`.
+  prints the route's body. Its parameters carry `kind` (`string`, `int`, `list`
+  with `item_kind`, `vector` with `vector_dim`, ...). The root form uses GQ `type`.
 - `queries` is distinct from `lint` — `lint` validates a single `.gq` file you point it at; `queries validate` validates the registry the server will actually serve.
 
 ## HTTP surface
@@ -58,13 +63,18 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
 | Route | Gate | Purpose |
 |-------|------|---------|
 | `GET /graphs/{graph_id}/queries` | `read` | Typed tool catalog of the served queries. Graph-wide (branch-independent; `read` authorized against `main`). |
-| `POST /graphs/{graph_id}/queries/{query_name}` | `invoke_query` (+ `change` for a stored mutation) | Invoke a named query. Body carries params only — **never** `.gq` source. A stored mutation cannot target a `snapshot` (`400`); a param type error is a structured `400` naming the param. |
-| `POST /graphs/{graph_id}/queries/{query_name}/strict` | `invoke_query` (+ `change` for a stored mutation) | Fail-closed form of `/queries/{query_name}` that rejects unknown top-level JSON fields (`400`). |
+| `POST /graphs/{graph_id}/queries/{query_name}` | `invoke_query` (+ `change` for a stored mutation, + `branch_create` when it names `from`) | Invoke a named query. The server supplies the `.gq` source. A stored mutation cannot target a `snapshot` (`400`). |
 
-The JSON body carries `params` and optionally `branch` (default `main`; the
-write target for a stored mutation) or `snapshot` (reads only); `branch` and
-`snapshot` are mutually exclusive. There are no `?branch=`/`?snapshot=` query
-parameters. Branch/snapshot access stays enforced by the inner `read`/`change`
+Send a JSON body with `expect_mutation` even for parameterless calls.
+Use `false` for a read or `true` for a mutation, including conditional writes.
+Missing or mismatched intent returns `400` before execution. The CLI and MCP
+set this field from the verb. Optional inputs are `params` and either
+`branch` (default `main`, also the write target) or `snapshot` (reads only).
+A stored mutation also takes `from`, the branch a missing `branch` is created
+from before the write; see [`changes.md`](changes.md).
+Unknown fields, URL parameters and undeclared names inside `params`
+return `400`. Omit a nullable parameter to bind null.
+Branch/snapshot access stays enforced by the inner `read`/`change`
 gate (`invoke_query` itself is graph-scoped, not branch-scoped). The
 conditional form is `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`
 (or `/queries/{query_name}/strict/if-graph-commit` to reject unknown top-level
@@ -79,7 +89,7 @@ are omitted from JSON rows, and DateTime strings are UTC without a trailing
 ## Policy gating (`invoke_query`)
 
 - **`invoke_query`** is a per-graph Cedar action gating the whole stored-query invocation surface. Grant it like any other action (see [`server-policy.md`](server-policy.md)).
-- **Stored mutations are double-gated:** the caller needs `invoke_query` to reach the query **and** `change` for the write. An actor with `invoke_query` but not `change` gets `403` on a stored mutation.
+- **Stored mutations are double-gated:** the caller needs `invoke_query` to reach the query **and** `change` for the write. An actor with `invoke_query` but not `change` gets `403` on a stored mutation. A call that names `from` and a branch other than `main` also needs `branch_create` from it to that branch, whether or not the branch exists.
 - **Deny == unknown:** for a caller *lacking* `invoke_query`, a denial and an unknown query name return the **same 404** (identical body) — the catalog can't be probed. A caller who *holds* `invoke_query` may still get a `403` from the inner gate for a query it can't `read`/`change`, so existence is visible to grant-holders by design.
 - **Default-deny mode** (bearer tokens, no policy bundle) permits nothing
   (`read` only under the server's `OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY=1`), so
@@ -93,7 +103,8 @@ MCP `queries` tool returns whole (`mutation: true` marks a stored mutation).
 MCP's `query` tool takes either a stored read's `name` (gated `invoke_query`,
 then `read`) or GQ source in `query` (gated `read`, like `POST /query`), and
 refuses a stored mutation. `mutate` runs a stored mutation when given its
-`name` and no `query` (`invoke_query`, then `change`), through the conditional
+`name` and no `query` (`invoke_query`, then `change`, plus `branch_create` when
+the call names `from`), through the conditional
 route when `if_graph_commit` is given. `/mcp` lists every tool whatever the
 caller's policy; a denied call returns the route's refusal.
 There is no per-query `mcp:` flag in cluster mode.

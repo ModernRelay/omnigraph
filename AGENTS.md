@@ -1,8 +1,8 @@
 # Omnigraph agent guide
 
 This file is the always-on map for coding agents. Keep it short: current detail
-belongs in `docs/`, exact behavior in code and tests, decisions in RFCs, and
-open work in issues.
+belongs in `docs/`, exact behavior in code and tests, proposals in RFCs,
+decisions in ADRs, and open work in issues.
 
 ## Required reading
 
@@ -63,22 +63,24 @@ Workspace members live under `crates/`, plus `skills/` and
 
 - **Language:** `omnigraph-compiler` (parse, typecheck, IR, lowering) and
   `omnigraph-planner` (logical/physical plans and optimizer).
+- **Internal formats:** `omnigraph-formats` owns the [encoding inventory](crates/omnigraph-formats/README.md).
 - **Engine:** `omnigraph-engine` (directory `crates/omnigraph`);
   `omnigraph-core`, the engine's shared base (`OmniError`, Lance dataset
   access, request instrumentation, Lance native ref control
   (`branch_control`), dataset addressing); `omnigraph-catalog`, the
   `__manifest` catalog (graph branch registrations and lineage, the publish);
   `omnigraph-storage` (control-object storage); `omnigraph-seams` (the one seam
-  type every test-time substitution uses; RFC 0066).
+  type every test-time substitution uses; ADR 0066).
 - **Policy and serving:** `omnigraph-policy`, `omnigraph-api-types`,
   `omnigraph-cluster`, `omnigraph-server`, `omnigraph-mcp` (MCP protocol and
   catalog), `omnigraph-azure-admission` (Azure admission wrapper).
-- **Clients:** `omnigraph-cli` and `omnigraph-skill` (rooted at `skills/`;
+- **Clients:** `omnigraph-cli`, `omnigraph-config` (the operator file's one
+  reader, shared with Studio) and `omnigraph-skill` (rooted at `skills/`;
   embeds the `skills/omnigraph` agent skill in the CLI and MCP).
 - **GQT:** `omnigraph-gqt` (the `.gqt` logic-test corpus and its runner; one
   libtest test per case), `omnigraph-gqt-core` (the GQT format and its
   execution), `omnigraph-gqt-served` (the corpus against an in-process
-  server), `omnigraph-reference-engine` (engine v1, frozen).
+  server).
 - **Other test infrastructure:** `omnigraph-dst` (deterministic
   simulation testing; needs `--cfg tokio_unstable`, set by the workspace
   `.cargo/config.toml` for every build; the workspace test gate excludes the
@@ -102,7 +104,8 @@ authority model.
 | Understand atomic writes and crashes | [Write path](docs/dev/writes.md) and [recovery](docs/dev/recovery.md) |
 | Understand query execution | [Execution](docs/dev/execution.md) |
 | Understand clusters and serving | [Control plane](docs/dev/control-plane.md) |
-| Propose or inspect a decision | [RFC registry](docs/rfcs/README.md) |
+| Propose a decision | [RFC registry](docs/rfcs/README.md) |
+| Inspect a past decision | [ADR index](docs/adr/README.md) |
 | Write documentation | [Documentation guide](docs/dev/documentation.md) |
 | Review shipped history | [Release notes](docs/releases/) |
 | Cut a release | [Release checklist](docs/dev/documentation.md#release-checklist) |
@@ -253,6 +256,10 @@ Set `OMNIGRAPH_UPDATE_OPENAPI=1` only when the drift is intentional.
   workload revises [the work](docs/dev/workload.md) in the same pull request.
 - Preserve unrelated work in a dirty tree. Never discard user changes.
 - Make the smallest coherent change that closes the behavior and test surface.
+- A code comment says why, or states what the code cannot show: an invariant, an
+  external fact, a consequence elsewhere. Say it once, at the place that owns it.
+  Delete a comment that repeats a name or the next line, and leave out history and
+  private ticket ids.
 - Never weaken, skip or delete a check to make a change pass. A test, guard,
   golden or pin changes only when what it guards changes, and the pull request
   says so.
@@ -278,13 +285,6 @@ Set `OMNIGRAPH_UPDATE_OPENAPI=1` only when the drift is intentional.
   `.github/workflows/tests-slow-nightly.yml`, the nightly job that runs them
   with `--run-ignored only` and refuses a run in which an enrolled name did
   not pass.
-- Engine v1 is frozen: every file under
-  `crates/omnigraph-reference-engine/src/` is pinned by
-  `crates/omnigraph-reference-engine/tests/frozen.rs`. v1 is reachable only
-  through GQT's `--- expect same as v1`, which compares a query step's v2
-  rows with v1's. A defect seen on v1 is fixed on v2
-  (`crates/omnigraph/src/engine/`); a v1 edit needs the pin updated in the
-  same PR and a reviewer's eyes.
 - A change to what an operation reads or writes in storage adds or updates
   its row in the DST storage-cost golden,
   `crates/omnigraph-dst/cost_table.txt`, and the pull request explains every
@@ -296,7 +296,7 @@ Set `OMNIGRAPH_UPDATE_OPENAPI=1` only when the drift is intentional.
   adds, alters or removes. `omnigraph skill export` ships it with the binary,
   so a stale skill instruction is a user-facing bug.
 - Update current developer guides when architecture or support boundaries
-  change. Put rationale/history in one RFC, not a copied design note.
+  change. Put rationale/history in one RFC or ADR, not a copied design note.
 - Add a permanent `changelog.d/<slug>.<category>.md` note for user-visible changes;
   follow [release-note authoring](docs/dev/documentation.md#release-notes).
   Keep private tickets and planning shorthand out of public history.

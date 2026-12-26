@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Index body_fts with UUID 11111111-1111-4111-8111-111111111111, part_0_tokens.lance (256 bytes) and metadata.lance (128 bytes)."
+expected = "The current analyzer accepts precisely this index UUID and artifact digest."
+varying = "none"
+
+[files]
+"certificate.json" = "8be587d9e9de8dd6524d97e3c56087b836c993ceafc344347d62688a64c65d3b"

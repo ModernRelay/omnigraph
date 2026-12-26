@@ -1221,11 +1221,18 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
             "dropped commit {graph_commit_id} on {}",
             output.branch
         )?,
-        None => writeln!(
-            writer,
-            "changed {} via {}: {} nodes, {} edges",
-            output.branch, output.query_name, output.affected_nodes, output.affected_edges
-        )?,
+        None => {
+            if output.branch_created == Some(true)
+                && let Some(Some(base)) = &output.base_branch
+            {
+                writeln!(writer, "branch {} created from {}", output.branch, base)?;
+            }
+            writeln!(
+                writer,
+                "changed {} via {}: {} nodes, {} edges",
+                output.branch, output.query_name, output.affected_nodes, output.affected_edges
+            )?;
+        }
     }
     if let Some(actor_id) = &output.actor_id {
         writeln!(writer, "actor_id: {}", actor_id)?;
@@ -2684,7 +2691,7 @@ mod tests {
             "loaded graph on branch work with append: 2 entities across 1 node types and 0 edge types\n\
              timings: parse 0 ms, validate 0 ms, commit 0 ms, total 0 ms\n\
              branch work created from main\n\
-             Loads do not generate embeddings. Supplied vectors are preserved; omitted vectors follow schema nullability. Supply vectors in the input or prepare them with omnigraph embed.\n",
+             Loads do not generate embeddings. An upsert keeps omitted vectors on existing rows. Otherwise an omitted vector becomes null or fails if required. Supply vectors in the input or prepare them with omnigraph embed.\n",
             |writer| super::write_load_human("graph", &output, writer),
         );
         output.branch_created = false;
@@ -2720,7 +2727,7 @@ mod tests {
             branch: "main".to_string(),
             base_branch: None,
             branch_created: false,
-            mode: omnigraph::loader::LoadMode::Merge,
+            mode: omnigraph::loader::LoadMode::Replace,
             nodes: vec![omnigraph_api_types::GraphBatchDeclarationOutput {
                 name: "Doc".to_string(),
                 entities_loaded: 2,
@@ -2746,7 +2753,7 @@ mod tests {
             },
         };
         assert_human_format(
-            "checked graph on branch main with merge: 2 entities across 1 node types and 0 edge types would load; nothing was written\n\
+            "checked graph on branch main with replace: 2 entities across 1 node types and 0 edge types would load; nothing was written\n\
              1 records rejected:\n\
              \x20 line 3: unknown node type 'Nope'\n\
              timings: parse 1 ms, validate 2 ms, commit 0 ms, total 3 ms\n",

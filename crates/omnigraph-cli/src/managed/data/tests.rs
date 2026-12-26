@@ -107,7 +107,7 @@ async fn loaded_data_credential_expiry_is_rechecked_after_discovery() {
             let client = resolve_loaded(graph, &context, credential).unwrap();
             let result = if graph.is_some() {
                 client
-                    .invoke_named::<Value>("write", true, None, None, None, None)
+                    .invoke_named::<Value>("write", true, None, None, None, None, None)
                     .await
             } else {
                 client.list_graphs().await.map(|_| Value::Null)
@@ -792,6 +792,62 @@ async fn invocation_credentials_require_verified_identity_and_exact_resource_exc
 }
 
 #[tokio::test]
+async fn format_specimen_data_credential() {
+    let mut selected = context();
+    let cp = IntentApiFixture::with_origin(|origin| {
+        selected.api = origin.into();
+        let fake = identity_credential(&selected, "https://data.example");
+        let mut response = fake.metadata();
+        response["token"] = json!(fake.token);
+        vec![IntentReply::json(
+            200,
+            json!({"data":response,"meta":{"cluster_id":selected.cluster,"incarnation":"incarnation-a"}}),
+        )]
+    });
+    let store = MemoryStore::default();
+    crate::operator_routing::test_transport_scope(&[&cp.origin], async {
+        let api = Api::new(cp.origin.clone(), Some("provider-access".into())).unwrap();
+        issue_for_principal(&store, &selected, &api, 3600, Some("alice"))
+            .await
+            .unwrap();
+        cp.assert_complete();
+    })
+    .await;
+    let written = store.get(&key(&selected)).unwrap().unwrap();
+    let original = crate::local_record::sample(
+        "cli.credential",
+        2,
+        written.as_bytes(),
+        "Cache the test issuer's fake data token for alice in a memory store",
+        "Decode the original credential and preserve its cluster incarnation and actor",
+        "api uses a loopback port, expires_at and the fake token's iss, iat and exp follow the test issuer",
+    );
+    let raw = std::str::from_utf8(&original).unwrap();
+    let old = decode_credential(raw).unwrap();
+    let current = load_credential(&store, &selected).unwrap();
+
+    // Reconstruct the fake tokens at their exact captured expiry. This checks
+    // the entire payload without treating the old token as fresh or renewable.
+    for credential in [&old, &current] {
+        let origin = url::Url::parse(&credential.api).unwrap();
+        assert_eq!(origin.host_str(), Some("127.0.0.1"));
+        assert_eq!(origin.scheme(), "https");
+        let mut ctx = context();
+        ctx.api.clone_from(&credential.api);
+        let mut fixture = identity_credential(&ctx, "https://data.example");
+        let expires = OffsetDateTime::parse(&credential.expires_at, &Rfc3339).unwrap();
+        set_identity_expiry(&mut fixture, expires.unix_timestamp());
+        assert_eq!(credential.token, fixture.token);
+        assert_eq!(credential.expires_at, fixture.expires_at);
+    }
+    let normalized = raw
+        .replace(&old.api, &current.api)
+        .replace(&old.token, &current.token)
+        .replace(&old.expires_at, &current.expires_at);
+    assert_eq!(normalized, written);
+}
+
+#[tokio::test]
 async fn ordinary_graph_command_acquires_missing_or_expired_identity_once_before_submission() {
     for expired in [false, true] {
         let mut context = context();
@@ -1172,6 +1228,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
     let changed = client
         .mutate(
             Some("main"),
+            None,
             "mutation m() {}",
             Some("m"),
             None,
@@ -1183,7 +1240,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
         .unwrap();
     assert_eq!(changed.actor_id.as_deref(), Some("principal:alice"));
     let _: omnigraph_api_types::ReadOutput = client
-        .invoke_named("q", false, None, Some("main".into()), None, None)
+        .invoke_named("q", false, None, Some("main".into()), None, None, None)
         .await
         .unwrap();
     let requests = data.workflow_requests();
@@ -1320,7 +1377,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
                         "review",
                         Some("main"),
                         batch.to_str().unwrap(),
-                        crate::cli::CliLoadMode::Append,
+                        omnigraph::loader::LoadMode::Append,
                         &[],
                         &mut Vec::new(),
                     )
@@ -1680,7 +1737,7 @@ async fn managed_data_transport_refuses_redirect_and_bounds_body() {
                                 "main",
                                 None,
                                 batch.path().to_str().unwrap(),
-                                crate::cli::CliLoadMode::Append,
+                                omnigraph::loader::LoadMode::Append,
                                 &[],
                                 &mut Vec::new(),
                             )
@@ -1852,7 +1909,7 @@ async fn managed_data_errors_redact_reflected_credentials_including_precondition
                                 "main",
                                 None,
                                 batch.path().to_str().unwrap(),
-                                crate::cli::CliLoadMode::Append,
+                                omnigraph::loader::LoadMode::Append,
                                 &[],
                                 &mut Vec::new(),
                             )
@@ -1869,6 +1926,7 @@ async fn managed_data_errors_redact_reflected_credentials_including_precondition
                         _ => client
                             .mutate(
                                 Some("main"),
+                                None,
                                 "mutation m() {}",
                                 Some("m"),
                                 None,
@@ -1967,7 +2025,7 @@ async fn managed_load_sends_exact_ndjson_and_preserves_the_server_receipt() {
                 "review",
                 Some("main"),
                 batch.to_str().unwrap(),
-                crate::cli::CliLoadMode::Append,
+                omnigraph::loader::LoadMode::Append,
                 &[],
                 &mut Vec::new(),
             )
@@ -2017,7 +2075,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Append,
+                    omnigraph::loader::LoadMode::Append,
                     &[],
                     &mut Vec::new(),
                 )
@@ -2033,7 +2091,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Append,
+                    omnigraph::loader::LoadMode::Append,
                     &[],
                     &mut Vec::new(),
                 )
@@ -2074,7 +2132,7 @@ async fn managed_load_refuses_local_overflow_before_io_and_never_replays_failed_
                             "review",
                             Some("main"),
                             file.path().to_str().unwrap(),
-                            crate::cli::CliLoadMode::Append,
+                            omnigraph::loader::LoadMode::Append,
                             &[],
                             &mut Vec::new(),
                         )
@@ -2103,7 +2161,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
     let success = IntentReply::json(
         200,
         json!({
-            "branch":"review","base_branch":"main","branch_created":false,"mode":"merge",
+            "branch":"review","base_branch":"main","branch_created":false,"mode":"replace",
             "nodes":[],"edges":[],"total_entities":0,"embedding_generation":null,
             "status":"nothing_published","commit":null
         }),
@@ -2174,7 +2232,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                     "review",
                     Some("main"),
                     file.path().to_str().unwrap(),
-                    crate::cli::CliLoadMode::Merge,
+                    omnigraph::loader::LoadMode::Replace,
                     &[],
                     &mut Vec::new(),
                 ),
@@ -2194,7 +2252,7 @@ async fn managed_load_retries_only_settled_uploads_with_the_captured_request_iss
                 assert_eq!(request.method, "POST");
                 assert_eq!(
                     request.path,
-                    "/graphs/knowledge/load/ndjson?branch=review&mode=merge&from=main"
+                    "/graphs/knowledge/load/ndjson?branch=review&mode=replace&from=main"
                 );
                 assert_eq!(
                     request.headers["authorization"],

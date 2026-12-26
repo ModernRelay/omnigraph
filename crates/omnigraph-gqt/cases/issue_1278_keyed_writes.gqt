@@ -1,0 +1,147 @@
+# issue: 1278
+# red_on: b28cd8b0, keyed insert silently replaces the row instead of refusing the existing key.
+# notes: Exercise both sources of omitted cells, the pinned snapshot and an earlier statement.
+# notes: A later update must never weaken an insert's create-only check on the same table.
+# notes: generated_load_preserves_branch_and_restart covers reopened snapshots outside the HTTP runner.
+# notes: A supplied list must not silently turn incompatible numeric values into null elements.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [42]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    title: String
+    n: I64?
+    emb: Vector(2)?
+    xs: [I64]?
+}
+edge Cites: Doc -> Doc {
+    weight: I64
+    note: String?
+    @key(@src, @dst)
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"a","title":"old","n":7,"emb":[1.0,2.0],"xs":[1,2]}}
+{"type":"Doc","data":{"slug":"b","title":"second","n":8,"xs":[3]}}
+{"edge":"Cites","from":"a","to":"b","data":{"weight":1,"note":"original"}}
+
+--- mutate
+query collision() {
+    insert Doc { slug: "a", title: "would erase" }
+}
+
+--- expect error: already has
+
+--- mutate
+query mixed() {
+    insert Doc { slug: "a", title: "conflict" }
+    update Doc set { title: "also wrong" } where slug = "b"
+}
+
+--- expect error: already has
+
+--- mutate
+query strict_after_replace() {
+    replace Doc { slug: "c", title: "staged" }
+    insert Doc { slug: "c", title: "conflict" }
+}
+
+--- expect error: already has
+
+--- mutate
+query wrong_list($xs: [F64]) {
+    upsert Doc { slug: "a", xs: $xs }
+}
+
+--- params
+{"xs":[1.25,3.5]}
+
+--- expect error: list element does not match Int64
+
+--- mutate
+query retitle($clear: I64?, $items: [I64]?) {
+    upsert Doc { slug: "a", title: "new" }
+    upsert Doc { slug: "b", n: $clear, xs: $items }
+    insert Doc { slug: "c", title: "third", n: 9 }
+    upsert Doc { slug: "c", title: "third amended" }
+    upsert Doc { slug: "d", title: "created" }
+    upsert Cites { from: "a", to: "b", weight: 4 }
+}
+
+--- params
+{"clear":null,"items":null}
+
+--- expect affected: nodes=5 edges=1
+
+--- query
+query docs() {
+    match { $d: Doc }
+    return { $d.slug, $d.title, $d.n, $d.emb, $d.xs }
+}
+
+--- expect unordered
+{"d.slug":"a","d.title":"new","d.n":7,"d.emb":[1.0,2.0],"d.xs":[1,2]}
+{"d.slug":"b","d.title":"second"}
+{"d.slug":"c","d.title":"third amended","d.n":9}
+{"d.slug":"d","d.title":"created"}
+
+--- expect shape
+d.slug: String
+d.title: String
+d.n: I64?
+d.emb: Vector(2)?
+d.xs: [I64]?
+
+--- query
+query notes() {
+    match { $a: Doc $a $e:cites $b }
+    return { $e.weight, $e.note }
+}
+
+--- expect unordered
+{"e.weight":4,"e.note":"original"}
+
+--- expect shape
+e.weight: I64
+e.note: String?
+
+--- mutate
+query incomplete() {
+    upsert Doc { slug: "missing", n: 3 }
+}
+
+--- expect error: required property
+
+--- mutate
+query complete_image() {
+    replace Doc { slug: "a", title: "complete" }
+    replace Cites { from: "a", to: "b", weight: 5 }
+}
+
+--- expect affected: nodes=1 edges=1
+
+--- query
+query replacement() {
+    match { $a: Doc $a $e:cites $b }
+    return { $a.title, $a.n, $a.emb, $e.weight, $e.note }
+}
+
+--- expect unordered
+{"a.title":"complete","e.weight":5}
+
+--- expect shape
+a.title: String
+a.n: I64?
+a.emb: Vector(2)?
+e.weight: I64
+e.note: String?

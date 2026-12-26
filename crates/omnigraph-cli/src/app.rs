@@ -42,6 +42,27 @@ pub(crate) fn sync_dir(_dir: &std::path::Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The line every failed invocation ends with on stderr, after its own report:
+/// where the guide to the query language, commands and errors is. An agent
+/// that read the skill passes about twice as often as one that guesses, and
+/// one that never reads it rarely finds it on its own.
+pub const SKILL_HINT: &str = "hint: `omnigraph skill show` prints the guide to Omnigraph's query language, commands and errors";
+
+/// Whether a failed invocation with these arguments ends with [`SKILL_HINT`]:
+/// every one except a parsed `omnigraph skill`, whose own refusal lists the
+/// skill's files. A refused command line carries it, `skill`'s included.
+/// Parsing reads no configuration, credentials or input.
+pub fn hints_skill<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match invocation::parse_from(args) {
+        Ok(parsed) => !matches!(parsed.cli.command, Command::Skill { .. }),
+        Err(_) => true,
+    }
+}
+
 /// Invoke the CLI without installing process hooks or terminating the caller.
 /// Clap keeps its original output stream for help and refusals; a refused
 /// command line exits 64.
@@ -556,11 +577,6 @@ async fn run_resolved(
                     | Command::Index {
                         command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
                     }
-                    | Command::RebuildFullTextIndexes(_)
-                    | Command::Schema {
-                        command: SchemaCommand::UpgradeSystemColumns { check: false, .. },
-                        ..
-                    }
             );
         let drops_commit = matches!(
             cli.command,
@@ -694,7 +710,7 @@ async fn dispatch(
             .await?
         }
         Command::Config { command } => {
-            commands::targets::run_config(&operator, target.as_ref(), command, stdout, stderr)?
+            commands::targets::run_config(&operator, command, stdout, stderr)?
         }
         Command::Credential { command } => {
             commands::targets::run_credential(
@@ -750,6 +766,7 @@ async fn dispatch(
             );
         }
         Command::Skill { command } => commands::local::run_skill(command, stdout)?,
+        Command::Formats { json } => commands::local::run_formats(json, stdout)?,
         Command::Version { json } => commands::local::run_version(json, stdout)?,
         Command::Embed(args) => commands::local::run_embed(args, stdout).await?,
         Command::Init(args) => {
@@ -974,21 +991,6 @@ async fn dispatch(
             )
             .await;
         }
-        Command::Upgrade(args) => {
-            return commands::maintenance::run_upgrade(
-                args,
-                commands::maintenance::MaintenanceScope {
-                    operator: &operator,
-                    target: required_target(),
-                    graph: cli.graph.as_deref(),
-                    actor: cli.as_actor.as_deref(),
-                    yes: cli.yes,
-                },
-                stdout,
-                stderr,
-            )
-            .await;
-        }
         Command::Optimize(args) => {
             return commands::maintenance::run_optimize(
                 args,
@@ -1007,21 +1009,6 @@ async fn dispatch(
         Command::Index { command } => {
             return commands::maintenance::run_index(
                 command,
-                commands::maintenance::MaintenanceScope {
-                    operator: &operator,
-                    target: required_target(),
-                    graph: cli.graph.as_deref(),
-                    actor: cli.as_actor.as_deref(),
-                    yes: cli.yes,
-                },
-                stdout,
-                stderr,
-            )
-            .await;
-        }
-        Command::RebuildFullTextIndexes(args) => {
-            return commands::maintenance::run_full_text_rebuild(
-                args,
                 commands::maintenance::MaintenanceScope {
                     operator: &operator,
                     target: required_target(),

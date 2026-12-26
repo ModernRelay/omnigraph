@@ -39,7 +39,6 @@ impl std::io::Write for CountedBytes {
     }
 }
 
-/// Whether `value` encodes as JSON within `limit` bytes.
 pub(super) fn encodes_within<T: Serialize>(value: &T, limit: usize) -> bool {
     serde_json::to_writer(&mut CountedBytes { written: 0, limit }, value).is_ok()
 }

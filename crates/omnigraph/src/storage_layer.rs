@@ -1,4 +1,4 @@
-//! Storage trait surface — MR-793.
+//! Storage trait surface.
 //!
 //! `TableStorage` is the engine-internal trait that exposes the
 //! staged-write primitives (`stage_keyed_write`, `stage_overwrite`,
@@ -6,12 +6,8 @@
 //! Graph-table effects commit detached before one manifest publication;
 //! staging never advances Lance HEAD.
 //!
-//! `delete_where` was the final data-write residual until MR-A: Lance 7.0's
-//! `DeleteBuilder::execute_uncommitted` (#6658) made delete a staged write
-//! (`TableStorage::stage_delete` → `commit_staged`), so delete no longer
-//! advances Lance HEAD inline. Pinned Lance's public full-table index
-//! `execute_uncommitted` shape now does the same for BTREE, FTS, and vector
-//! index builds. There is no separate inline-commit storage surface left.
+//! Deletes and full-table index builds are staged writes too, so no storage surface
+//! commits inline.
 //!
 //! The forbidden-API guard test catches direct lance::* misuse outside the
 //! storage layer.
@@ -29,15 +25,6 @@
 //! `pub(crate)` — engine code outside `table_store` cannot reach
 //! through. This aligns with the storage-boundary invariant:
 //! `lance::Dataset` does not appear in trait signatures.
-//!
-//! ## Migration status
-//!
-//! Phases 1a / 2 / 4 / 5 / 6 landed in MR-793 PR #70 (trait scaffolding,
-//! staged primitives, migration of `ensure_indices` / `branch_merge` /
-//! `schema_apply` onto the staged surface). Phase 1b (call-site
-//! conversion) and Phase 9 landed in MR-854, which made `db.storage()`
-//! staged-only. The exact EnsureIndices adapter later retired the final
-//! inline-commit residual. Phase 8 (index reconciler) is tracked as MR-848.
 
 pub(crate) use omnigraph_core::lance_clone;
 
@@ -159,7 +146,7 @@ impl DeletedIdBudget {
     }
 }
 
-/// Scheduler I/O buffer of every batched managed Blob read; Lance's default is
+/// Maximum scheduler I/O buffer for a batched managed Blob read. Lance's default is
 /// 32 MiB times the store's I/O parallelism. Lance plans the reads in
 /// request-order batches no larger than this, a larger value alone, and reads a
 /// batch when the stream reaches it, so a reader that takes values one at a
@@ -173,6 +160,16 @@ pub(crate) struct PendingUsage {
     pub(crate) rows: u64,
     pub(crate) bytes: u64,
     pub(crate) payload_bytes: u64,
+}
+
+/// Which columns of a stored row are still needed. A sparse load may
+/// replace a Blob on one row and need the very same column on another.
+pub(crate) enum PendingProjection<'a> {
+    ReplaceBlobs(&'a [&'a str]),
+    Upsert {
+        rows: std::collections::HashMap<&'a str, usize>,
+        supplied: Vec<(&'a str, &'a arrow_array::BooleanArray)>,
+    },
 }
 
 /// Resource budget for a pending-aware keyed scan that will feed one mutation
@@ -431,7 +428,6 @@ impl SnapshotHandle {
         self.inner.version().version
     }
 
-    /// Whether the underlying dataset uses stable row IDs.
     pub fn uses_stable_row_ids(&self) -> bool {
         self.inner.manifest.uses_stable_row_ids()
     }
@@ -441,7 +437,7 @@ impl SnapshotHandle {
 /// index build) that has not yet advanced HEAD.
 ///
 /// Produced by `TableStorage::stage_*`, consumed by
-/// `TableStorage::commit_staged`. Carries the underlying `StagedWrite`
+/// `TableStorage::commit_staged_detached`. Carries the underlying `StagedWrite`
 /// (transaction + commit metadata + read-your-writes deltas) behind
 /// `pub(crate)`.
 #[derive(Debug, Clone)]
@@ -454,7 +450,7 @@ impl StagedHandle {
         Self { inner: staged }
     }
 
-    /// Take ownership of the inner `StagedWrite`. Used by `commit_staged`.
+    /// Take ownership of the inner `StagedWrite`.
     pub(crate) fn into_staged(self) -> StagedWrite {
         self.inner
     }
@@ -498,20 +494,6 @@ impl ExactCommitOutcome {
     pub fn into_snapshot(self) -> SnapshotHandle {
         self.snapshot
     }
-}
-
-/// Helper: clone the inner `StagedWrite` out of each `StagedHandle` and
-/// collect into a `Vec<StagedWrite>` for handing to
-/// `TableStore::stage_append`'s `prior_stages` parameter. The result is
-/// owned (not borrowed) — callers that already had a `&[StagedHandle]`
-/// pay a clone cost per element. `StagedWrite::clone` is cheap because
-/// `Transaction`, commit metadata, and `Vec<Fragment>` are shallow-clone
-/// friendly.
-// Staged-write helper retained alongside the sealed storage surface (it
-// adapts `StagedHandle`s for `stage_append`'s `prior_stages`).
-#[allow(dead_code)]
-pub(crate) fn staged_handles_as_writes(handles: &[StagedHandle]) -> Vec<StagedWrite> {
-    handles.iter().map(|h| h.inner.clone()).collect()
 }
 
 // ─── TableStorage trait ────────────────────────────────────────────────────
@@ -559,28 +541,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         snapshot: &SnapshotHandle,
     ) -> Result<lance::dataset::refs::BranchIdentifier>;
 
-    /// Idempotent branch-tree reclaim used by the best-effort fork cleanup
-    /// under branch delete (`db/omnigraph.rs::cleanup_deleted_branch_tables`)
-    /// and by the orphan-fork reconciler in `optimize`. Beta.21 makes an
-    /// already-absent native branch/ref tree a success; OmniGraph additionally
-    /// normalizes a raced `RefNotFound` / `NotFound` from the non-atomic native
-    /// branch-contents delete. A still-referenced branch (`RefConflict`) or live
-    /// physical path-child remains an error.
-    async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()>;
-
-    /// List the named Lance branches present on the dataset at `dataset_uri`.
-    /// The `cleanup` orphan reconciler diffs this against the manifest
-    /// branch set to find orphaned per-table forks. `main`/default is not a
-    /// named branch and never appears here.
-    async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>>;
-
-    fn ensure_expected_version(
-        &self,
-        snapshot: &SnapshotHandle,
-        table_key: &str,
-        expected_version: u64,
-    ) -> Result<()>;
-
     // ── Reads (no HEAD advance) ────────────────────────────────────────
 
     async fn scan(
@@ -625,21 +585,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
 
     async fn count_rows(&self, snapshot: &SnapshotHandle, filter: Option<String>) -> Result<usize>;
 
-    async fn count_rows_with_staged(
-        &self,
-        snapshot: &SnapshotHandle,
-        staged: &[StagedHandle],
-        filter: Option<String>,
-    ) -> Result<usize>;
-
-    async fn scan_with_staged(
-        &self,
-        snapshot: &SnapshotHandle,
-        staged: &[StagedHandle],
-        projection: Option<&[&str]>,
-        filter: Option<&str>,
-    ) -> Result<Vec<RecordBatch>>;
-
     async fn scan_with_pending(
         &self,
         snapshot: &SnapshotHandle,
@@ -652,8 +597,8 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     ) -> Result<Vec<RecordBatch>>;
 
     /// Blob-aware sibling of `scan_with_pending` for mutation updates; see
-    /// `TableStore::scan_with_pending_materialized_blobs`. `omit_blob_columns`
-    /// names the Blobs the caller replaces, which are never read or returned.
+    /// `TableStore::scan_with_pending_materialized_blobs`. Never fetch or
+    /// authorize a Blob payload the caller replaces.
     async fn scan_with_pending_materialized_blobs(
         &self,
         snapshot: &SnapshotHandle,
@@ -661,7 +606,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>>;
 
@@ -701,7 +646,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     /// [`Self::commit_staged_create_exact`] succeeds.
     async fn stage_create(&self, dataset_uri: &str, batch: RecordBatch) -> Result<StagedHandle>;
 
-    /// RFC 0067: stage one detached-ready compaction rewrite of the pinned
+    /// ADR 0067: stage one detached-ready compaction rewrite of the pinned
     /// base from `plan`, the plan `TableStore::plan_table_compaction` made
     /// for that base, or `None` when it has no task. Its tasks run within
     /// `limit`, the run's shared budget of heavy steps.
@@ -721,7 +666,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         fragment_ids: &[u64],
     ) -> Result<Option<StagedHandle>>;
 
-    /// RFC 0067: stage one detached-ready fold of every foldable index whose
+    /// ADR 0067: stage one detached-ready fold of every foldable index whose
     /// coverage lags the fragments, each rebuilt whole under its name; `None`
     /// when every index is current. The second value names the vector
     /// columns whose index could not be trained. The builds count against
@@ -801,14 +746,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         system_columns: SystemColumns,
     ) -> Result<()>;
 
-    #[cfg(test)]
-    async fn stage_append(
-        &self,
-        snapshot: &SnapshotHandle,
-        batch: RecordBatch,
-        prior_stages: &[StagedHandle],
-    ) -> Result<StagedHandle>;
-
     /// Stage one RFC-023 fenced keyed write from an in-memory batch.
     ///
     /// This production adapter accepts only the graph `id` key and checks that
@@ -863,21 +800,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         write_budget: WriteBudget,
     ) -> Result<SendableRecordBatchStream>;
 
-    async fn commit_staged(
-        &self,
-        snapshot: SnapshotHandle,
-        staged: StagedHandle,
-    ) -> Result<SnapshotHandle>;
-
-    /// Commit one staged effect with Lance conflict retries disabled and expose
-    /// the transaction identity that actually landed. Other linear callers
-    /// retain `commit_staged`.
-    async fn commit_staged_exact(
-        &self,
-        snapshot: SnapshotHandle,
-        staged: StagedHandle,
-    ) -> Result<ExactCommitOutcome>;
-
     /// The commits from `current` down to `captured_version` when every one
     /// leaves the table's rows unchanged (`table_store::row_preserving_chain`).
     async fn row_preserving_chain(
@@ -897,7 +819,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         chain: &crate::table_store::RowPreservingChain,
     ) -> Result<std::result::Result<StagedHandle, String>>;
 
-    /// RFC 0067: commit one staged effect as a detached version, stamped
+    /// ADR 0067: commit one staged effect as a detached version, stamped
     /// with the authority it was staged against, declaring every full-text
     /// column of `declared_full_text` the version holds no segment for
     /// (`TableStore::commit_staged_detached`).
@@ -927,13 +849,13 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         )>,
     >;
 
-    /// RFC 0067: the identity of the transaction a version records.
+    /// ADR 0067: the identity of the transaction a version records.
     fn transaction_identity(
         &self,
         snapshot: &SnapshotHandle,
     ) -> Result<crate::table_store::StagedTransactionIdentity>;
 
-    /// Stage an overwrite (Operation::Overwrite). MR-793 Phase 2.
+    /// Stage an overwrite (Operation::Overwrite).
     async fn stage_overwrite(
         &self,
         snapshot: &SnapshotHandle,
@@ -964,7 +886,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
     ) -> Result<StagedHandle>;
 
     /// Stage a rename-only column alteration; see
-    /// `TableStore::stage_rename_columns`. Committed through `commit_staged_exact`.
+    /// `TableStore::stage_rename_columns`. Committed through `commit_staged_detached`.
     async fn stage_rename_columns(
         &self,
         snapshot: &SnapshotHandle,
@@ -1002,7 +924,7 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
 
     /// Stage every requested full-table index in one Lance transaction.
     /// Building the index files does not advance HEAD; the returned handle is
-    /// committed through `commit_staged` or `commit_staged_exact`. The builds
+    /// committed through `commit_staged_detached`. The builds
     /// count against `limit`, which the maintenance pass owns and shares
     /// across the tables it stages.
     async fn stage_create_indices(
@@ -1108,23 +1030,6 @@ impl TableStorage for TableStore {
             .map_err(OmniError::storage)
     }
 
-    async fn force_delete_branch(&self, dataset_uri: &str, branch: &str) -> Result<()> {
-        TableStore::force_delete_branch(self, dataset_uri, branch).await
-    }
-
-    async fn list_native_branches(&self, dataset_uri: &str) -> Result<Vec<String>> {
-        TableStore::list_native_branches(self, dataset_uri).await
-    }
-
-    fn ensure_expected_version(
-        &self,
-        snapshot: &SnapshotHandle,
-        table_key: &str,
-        expected_version: u64,
-    ) -> Result<()> {
-        TableStore::ensure_expected_version(self, snapshot.dataset(), table_key, expected_version)
-    }
-
     async fn scan(
         &self,
         snapshot: &SnapshotHandle,
@@ -1214,28 +1119,6 @@ impl TableStorage for TableStore {
         TableStore::count_rows(self, snapshot.dataset(), filter).await
     }
 
-    async fn count_rows_with_staged(
-        &self,
-        snapshot: &SnapshotHandle,
-        staged: &[StagedHandle],
-        filter: Option<String>,
-    ) -> Result<usize> {
-        let staged_writes = staged_handles_as_writes(staged);
-        TableStore::count_rows_with_staged(self, snapshot.dataset(), &staged_writes, filter).await
-    }
-
-    async fn scan_with_staged(
-        &self,
-        snapshot: &SnapshotHandle,
-        staged: &[StagedHandle],
-        projection: Option<&[&str]>,
-        filter: Option<&str>,
-    ) -> Result<Vec<RecordBatch>> {
-        let staged_writes = staged_handles_as_writes(staged);
-        TableStore::scan_with_staged(self, snapshot.dataset(), &staged_writes, projection, filter)
-            .await
-    }
-
     async fn scan_with_pending(
         &self,
         snapshot: &SnapshotHandle,
@@ -1266,7 +1149,7 @@ impl TableStorage for TableStore {
         pending_schema: Option<SchemaRef>,
         filter: Option<Expr>,
         key_column: Option<&str>,
-        omit_blob_columns: &[&str],
+        projection: PendingProjection<'_>,
         budget: PendingScanBudget,
     ) -> Result<Vec<RecordBatch>> {
         TableStore::scan_with_pending_materialized_blobs(
@@ -1276,7 +1159,7 @@ impl TableStorage for TableStore {
             pending_schema,
             filter,
             key_column,
-            omit_blob_columns,
+            projection,
             budget,
         )
         .await
@@ -1447,19 +1330,6 @@ impl TableStorage for TableStore {
         TableStore::validate_keyed_write_batch(self, table_key, batch, system_columns)
     }
 
-    #[cfg(test)]
-    async fn stage_append(
-        &self,
-        snapshot: &SnapshotHandle,
-        batch: RecordBatch,
-        prior_stages: &[StagedHandle],
-    ) -> Result<StagedHandle> {
-        let staged_writes = staged_handles_as_writes(prior_stages);
-        TableStore::stage_append(self, snapshot.dataset(), batch, &staged_writes)
-            .await
-            .map(StagedHandle::new)
-    }
-
     async fn stage_keyed_write(
         &self,
         snapshot: SnapshotHandle,
@@ -1525,17 +1395,6 @@ impl TableStorage for TableStore {
             write_budget,
         )
         .await
-    }
-
-    async fn commit_staged(
-        &self,
-        snapshot: SnapshotHandle,
-        staged: StagedHandle,
-    ) -> Result<SnapshotHandle> {
-        let ds_arc = snapshot.into_arc();
-        TableStore::commit_staged(self, ds_arc, staged.into_staged())
-            .await
-            .map(SnapshotHandle::new)
     }
 
     async fn row_preserving_chain(
@@ -1608,22 +1467,6 @@ impl TableStorage for TableStore {
                 .await?
                 .map(|(dataset, identity)| (SnapshotHandle::new(dataset), identity)),
         )
-    }
-
-    async fn commit_staged_exact(
-        &self,
-        snapshot: SnapshotHandle,
-        staged: StagedHandle,
-    ) -> Result<ExactCommitOutcome> {
-        let planned_transaction = staged.transaction_identity();
-        let ds_arc = snapshot.into_arc();
-        let (dataset, committed_transaction) =
-            TableStore::commit_staged_exact(self, ds_arc, staged.into_staged()).await?;
-        Ok(ExactCommitOutcome {
-            snapshot: SnapshotHandle::new(dataset),
-            planned_transaction,
-            committed_transaction,
-        })
     }
 
     async fn stage_overwrite(

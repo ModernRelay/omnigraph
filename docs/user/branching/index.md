@@ -49,7 +49,7 @@ create of a held name, ready or not, refuses with `branch_exists`.
 
 Creating a branch defaults to `main` when `--from` is omitted; `--from-commit`
 starts it at a past commit (see [start a branch at a commit](#start-a-branch-at-a-commit));
-a load creates a missing target branch with `--branch <name>` and `--from <base>`.
+a load or a mutation creates a missing target branch with `--branch <name>` and `--from <base>` ([create the branch with the first write](../mutations/conditional.md#create-the-branch-with-the-first-write)).
 
 Each branch operation is also a GQ statement, so a client that already sends
 `.gq` source needs no second transport. The three control writes go to
@@ -92,8 +92,8 @@ after review. Live branches keep the history they depend on from `cleanup`.
 A new branch name holds letters, digits (`é` too), `.`, `-`, `_` and `/` in non-empty segments. A `.` segment, `..` anywhere and a trailing `.` are refused.
 The encoded native name can take 211 bytes including its lifetime suffix, allowing up to 184 ASCII letters or digits.
 Live names must not be path prefixes of one another (`review`, `review/alice`);
-`main` is reserved. Deleting a parent keeps its descendants. A segment ending in
-`.` and 26 upper-case letters and digits is reserved; `release.1.2` is fine.
+`main` is reserved. Deleting a parent keeps its descendants. A segment with a nonempty prefix followed by `.` and a
+canonical uppercase ULID is reserved, as in `review.01M8EF3NW9Q574XBHNVE3Z54A9`. `release.1.2` is valid.
 
 A branch name is used exactly as written, never trimmed: `main ` does not name
 `main`. A name that is empty, has leading or trailing whitespace, or contains a
@@ -190,15 +190,17 @@ branch was forked off in `from`, for a commit start the branch that wrote the
 commit, and the commit it starts at in `from_commit_id`. Every receipt carries
 `from_commit_id`: for a start from a branch it is that branch's head when the
 branch was created. A branch starts only at a commit whose whole snapshot is
-available under the graph's current schema. On a v20 graph, a commit outside the completed cleanup release returns `410 snapshot_released` even while its files still exist. Choose a retained commit. If a cleanup is still deciding whether to release that commit, refresh and retry after cleanup completes. If data is missing for an eligible commit, check the graph and your backup. Other branch-start refusals carry `branch_start_refusal` and `action: fix`.
+available under the graph's current schema. A commit outside the completed cleanup release returns `410 snapshot_released` even while its files still exist. Choose a retained commit. If a cleanup is still deciding whether to release that commit, refresh and retry after cleanup completes. If data is missing for an eligible commit, check the graph and your backup. Other branch-start refusals carry `branch_start_refusal` and `action: fix`.
 
 | `from_commit` names | Answer | `branch_start_refusal.reason` |
 |---|---|---|
 | A commit written under an earlier schema than the graph's | `409` | `schema_changed` |
-| A commit written before the storage upgrade | `409` | `earlier_storage_format` |
 | A commit of a branch that was deleted, even if a branch has since been created under its name | `409` | `branch_deleted`, with the branch in `branch` |
 | An [unpublished commit](#unpublished-commits) | `409` | `unpublished_commit`; publish it, then start at the published commit |
 | An [unattached snapshot](#unattached-branches) | `409` | `unattached_snapshot`; it never becomes branch history |
+
+An unsupported [storage format](../operations/upgrade.md#storage-upgrade) prevents the graph from
+opening. The branch API no longer returns `earlier_storage_format`.
 
 While the new branch lives, `cleanup` keeps the commit's table versions, so a
 later start at the same commit succeeds too.
