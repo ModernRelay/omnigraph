@@ -11529,8 +11529,7 @@ async fn proposal_reader_reads_are_independent_of_the_unattached_population() {
     }
 }
 
-/// What [`ManifestRequestFault`] does to the publication requests of
-/// `__manifest`. Every other request passes through.
+/// What [`ManifestRequestFault`] does to a catalog publication request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManifestFault {
     /// The `_transactions/*.txn` put fails before Lance sends the manifest:
@@ -11558,6 +11557,9 @@ enum ManifestFault {
     /// A store client has already retried an abandoned create: the reply
     /// forwarded for this first handler call is a conflict with that copy.
     InFlightConflict,
+    /// The store accepts the first copy. The client forwards only the
+    /// conditional failure of its own second copy.
+    AppliedBeforeConflict,
     /// A tag create succeeds after an internal retry, while an earlier copy
     /// remains pending. Its authority probe fails, and the test lands the
     /// earlier copy after the publisher has deleted the acknowledged tag.
@@ -11688,11 +11690,19 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             && name.as_ref().ends_with(".manifest")
             && !name.as_ref().starts_with('d')
             && matches!(options.mode, object_store::PutMode::Create);
+        let log_create = directory.as_ref() == "entries"
+            && matches!(options.mode, object_store::PutMode::Create);
         if numbered_manifest {
             self.fault.manifest_puts.fetch_add(1, Ordering::SeqCst);
         }
         let first = |hit: bool| hit && !self.fault.fired.swap(true, Ordering::SeqCst);
         match self.fault.fault {
+            ManifestFault::AppliedBeforeConflict if first(log_create) => {
+                self.original
+                    .put_opts(location, payload.clone(), options.clone())
+                    .await?;
+                self.original.put_opts(location, payload, options).await
+            }
             ManifestFault::CandidateTagReplay if first(candidate_tag) => {
                 // Model a remote client's internal retry: one copy is
                 // acknowledged, but the earlier identical request can still
@@ -11712,7 +11722,7 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             ManifestFault::TransactionPut if first(transaction) => Err(ambiguous_store_error(
                 "<Code>SlowDown</Code><Message>Please reduce your request rate.</Message>",
             )),
-            ManifestFault::LostAcknowledgement if first(numbered_manifest) => {
+            ManifestFault::LostAcknowledgement if first(numbered_manifest || log_create) => {
                 self.original.put_opts(location, payload, options).await?;
                 Err(ambiguous_store_error("connection reset after the request"))
             }
@@ -11727,7 +11737,8 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                 Err(ambiguous_store_error("503 Service Unavailable"))
             }
             ManifestFault::LandsAfterGiveUp | ManifestFault::InFlightConflict
-                if numbered_manifest && !self.fault.healed.load(Ordering::SeqCst) =>
+                if (numbered_manifest || log_create)
+                    && !self.fault.healed.load(Ordering::SeqCst) =>
             {
                 if first(true) {
                     *self.fault.deferred.lock().unwrap() = Some((
@@ -12162,7 +12173,10 @@ async fn unknown_publication_lands_before_the_next_publication_or_never_issue_10
 /// publisher session, so native filesystem shortcuts cannot bypass the read
 /// fault. The fixture and its verification still open the same files normally.
 #[derive(Debug)]
-struct FileObjectStoreProvider(Arc<dyn lance_io::object_store::ObjectStoreProvider>);
+struct FileObjectStoreProvider {
+    provider: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+    fault: Option<ManifestRequestFault>,
+}
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
@@ -12173,11 +12187,18 @@ impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
     ) -> lance::Result<lance_io::object_store::ObjectStore> {
         let url =
             url::Url::parse(&url.as_str().replacen("file:", "file-object-store:", 1)).unwrap();
-        self.0.new_store(url, params).await
+        let mut store = self.provider.new_store(url, params).await?;
+        if let Some(fault) = &self.fault {
+            store.inner = Arc::new(ManifestRequestFaultStore {
+                original: store.inner,
+                fault: fault.clone(),
+            });
+        }
+        Ok(store)
     }
 
     fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
-        self.0.extract_path(url)
+        self.provider.extract_path(url)
     }
 }
 
@@ -12342,10 +12363,98 @@ async fn manifest_create_by_rename_survives_a_missing_final_head_issue_1067() {
 }
 
 fn file_object_store_session() -> Arc<lance::session::Session> {
+    file_session_with_fault(None)
+}
+
+fn file_session_with_fault(fault: Option<ManifestRequestFault>) -> Arc<lance::session::Session> {
     let registry = lance::io::ObjectStoreRegistry::default();
     let provider = registry.get_provider("file-object-store").unwrap();
-    registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
+    registry.insert(
+        "file",
+        Arc::new(FileObjectStoreProvider { provider, fault }),
+    );
     Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
+}
+
+async fn log_with_fault(uri: &str, fault: &ManifestRequestFault) -> ManifestCoordinator {
+    crate::catalog_format::configure(uri, crate::catalog_format::CatalogFormat::Log);
+    ManifestCoordinator::init(uri, &build_test_catalog())
+        .await
+        .unwrap();
+    let session = file_session_with_fault(Some(fault.clone()));
+    ManifestCoordinator::open_with_session(uri, &session)
+        .await
+        .unwrap()
+}
+
+/// Only the object-store boundary can hide a successful copy from the
+/// publisher. Check its reply and the authority a fresh session sees.
+#[tokio::test]
+async fn graph_log_recognizes_its_create_after_a_client_retry() {
+    for mode in [
+        ManifestFault::AppliedBeforeConflict,
+        ManifestFault::LostAcknowledgement,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let fault = ManifestRequestFault::new(mode);
+        let graph = log_with_fault(uri, &fault).await;
+        let intent = lineage_intent(None, None);
+        let result = graph
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&intent))
+            .await;
+        assert!(fault.fired.load(std::sync::atomic::Ordering::SeqCst));
+        let reopened = ManifestCoordinator::open(uri).await.unwrap();
+        assert_eq!(reopened.version(), graph.version() + 1);
+        assert_eq!(reopened.head().graph_commit_id, intent.graph_commit_id);
+        assert_eq!(result.unwrap().number, reopened.version());
+    }
+}
+
+#[tokio::test]
+async fn graph_log_conflict_with_a_pending_create_preserves_its_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+    let graph = log_with_fault(uri, &fault).await;
+    let error = graph
+        .publisher()
+        .publish(&[], &HashMap::new(), Some(&lineage_intent(None, None)))
+        .await
+        .expect_err("the position has no observable winner");
+    assert!(fault.land().await);
+    let reopened = ManifestCoordinator::open(uri).await.unwrap();
+    assert_eq!(reopened.version(), graph.version() + 1);
+    assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+    assert_eq!(
+        error.publication_id(),
+        Some(reopened.head().graph_commit_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn graph_log_unsettled_claim_names_the_attempt_even_though_the_head_did_not_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+    let mut graph = log_with_fault(uri, &fault).await;
+    let error = graph.claim_writer_epoch().await.unwrap_err();
+    assert!(fault.land().await);
+    let reopened = ManifestCoordinator::open(uri).await.unwrap();
+    assert_eq!(reopened.head(), graph.head());
+    assert_eq!(reopened.version(), graph.version() + 1);
+    let store = crate::graph_log::log::LogStore::open(
+        uri,
+        &reopened.control_session(),
+        &crate::graph_log::publisher::LOG_PREFIX,
+    )
+    .await
+    .unwrap();
+    let entry = store.read(reopened.version()).await.unwrap().unwrap();
+    let epoch = entry.rows().unwrap().writer_epoch.unwrap();
+    assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+    assert_eq!(error.publication_id(), Some(epoch.attempt_id.as_str()));
 }
 
 /// A successful tag deletion does not fence an earlier conditional create

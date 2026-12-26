@@ -22,6 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::Schema;
+use bytes::Bytes;
 use futures::StreamExt as _;
 use lance::dataset::builder::DatasetBuilder;
 use object_store::path::Path;
@@ -124,6 +125,13 @@ pub(crate) struct Entry {
     pub(crate) folded: bool,
 }
 
+/// Freeze the create once. A cached entry may already be folded and even
+/// encoding the same batch again need not preserve the metadata order.
+pub(super) struct EncodedEntry {
+    position: u64,
+    bytes: Bytes,
+}
+
 impl Entry {
     /// The rows of a folded entry.
     pub(crate) fn rows(&self) -> Result<ManifestRows> {
@@ -153,7 +161,7 @@ impl Entry {
         self
     }
 
-    fn encode(&self) -> Result<Vec<u8>> {
+    pub(super) fn encode(&self) -> Result<EncodedEntry> {
         let schema = self.batch.schema();
         let mut metadata = schema.metadata().clone();
         metadata.insert(POSITION_KEY.to_string(), self.position.to_string());
@@ -205,12 +213,15 @@ impl Entry {
                 .finish()
                 .map_err(|e| OmniError::manifest_internal(format!("log entry finish: {e}")))?;
         }
-        Ok(bytes)
+        Ok(EncodedEntry {
+            position: self.position,
+            bytes: bytes.into(),
+        })
     }
 
     /// An entry from its bytes; every header is required, so a truncated or
     /// foreign object under the prefix is an error and never a main entry.
-    fn decode(bytes: &[u8]) -> Result<Self> {
+    fn decode(at: u64, bytes: &[u8]) -> Result<Self> {
         let reader =
             datafusion::arrow::ipc::reader::StreamReader::try_new(Cursor::new(bytes), None)
                 .map_err(|e| OmniError::manifest_internal(format!("log entry reader: {e}")))?;
@@ -223,6 +234,11 @@ impl Entry {
                 .ok_or_else(|| OmniError::manifest_internal(format!("log entry misses {key}")))
         };
         let position = number(POSITION_KEY)?;
+        if position != at {
+            return Err(OmniError::manifest_internal(format!(
+                "log entry {at} declares position {position}"
+            )));
+        }
         let snapshot = number(SNAPSHOT_KEY)?;
         let branches: BTreeMap<String, u64> = serde_json::from_str(
             metadata
@@ -573,32 +589,23 @@ impl LogStore {
         gate.lock_owned().await
     }
 
-    /// Create the entry at its position; `false` when the position is taken.
+    /// Create the entry at its position. Even a first conflict may be a
+    /// store client's retry of a copy that landed. Leave it for read-back.
     /// Every [`HINT_EVERY`]th position also writes the hint, after the create.
-    pub(crate) async fn append(&self, entry: &Entry) -> Result<bool> {
-        let bytes = entry.encode()?;
-        match self
-            .store
+    pub(super) async fn append(&self, entry: &EncodedEntry) -> Result<()> {
+        self.store
             .put_opts(
                 &self.entry_path(entry.position),
-                bytes.into(),
+                entry.bytes.clone().into(),
                 PutOptions {
                     mode: PutMode::Create,
                     ..Default::default()
                 },
             )
             .await
-        {
-            Ok(_) => {}
-            Err(object_store::Error::AlreadyExists { .. })
-            | Err(object_store::Error::Precondition { .. }) => return Ok(false),
-            Err(e) => {
-                return Err(OmniError::manifest_internal(format!(
-                    "log entry {} put: {e}",
-                    entry.position
-                )));
-            }
-        }
+            .map_err(|e| {
+                OmniError::manifest_internal(format!("log entry {} put: {e}", entry.position))
+            })?;
         if entry.position.is_multiple_of(HINT_EVERY) {
             let hint = Hint {
                 position: entry.position,
@@ -609,7 +616,28 @@ impl LogStore {
                 tracing::debug!("log hint not written: {error}");
             }
         }
-        Ok(true)
+        Ok(())
+    }
+
+    /// Only a different, readable occupant excludes a late copy at this
+    /// immutable position. A missing object leaves the outcome open.
+    pub(super) async fn read_back(&self, sent: &EncodedEntry) -> Result<bool> {
+        let position = sent.position;
+        let bytes = self.read_bytes(position).await?.ok_or_else(|| {
+            OmniError::manifest_internal(format!("log entry {position} has no visible winner"))
+        })?;
+        if bytes == sent.bytes {
+            return Ok(true);
+        }
+        let winner = self.fold(Entry::decode(position, &bytes)?).await?;
+        if winner.rows()?.head.graph_commit_id != winner.head_commit_id {
+            return Err(OmniError::manifest_internal(format!(
+                "log entry {position} disagrees with its folded head"
+            )));
+        }
+        self.cache(&winner);
+        self.learn(&winner);
+        Ok(false)
     }
 
     /// The hint's position, `None` when no hint was written yet.
@@ -738,27 +766,33 @@ impl LogStore {
         if let Some(entry) = self.with_state(|state| state.entries.get(&position).cloned()) {
             return Ok(Some(entry));
         }
-        let entry = match self.store.get(&self.entry_path(position)).await {
-            Ok(result) => {
-                let bytes = result.bytes().await.map_err(|e| {
-                    OmniError::manifest_internal(format!("log entry {position} body: {e}"))
-                })?;
-                Entry::decode(&bytes)?
-            }
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(e) => {
-                return Err(OmniError::manifest_internal(format!(
-                    "log entry {position} get: {e}"
-                )));
-            }
+        let Some(bytes) = self.read_bytes(position).await? else {
+            return Ok(None);
         };
+        let entry = Entry::decode(position, &bytes)?;
+        self.cache(&entry);
+        Ok(Some(entry))
+    }
+
+    async fn read_bytes(&self, position: u64) -> Result<Option<Bytes>> {
+        match self.store.get(&self.entry_path(position)).await {
+            Ok(result) => result.bytes().await.map(Some).map_err(|e| {
+                OmniError::manifest_internal(format!("log entry {position} body: {e}"))
+            }),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(OmniError::manifest_internal(format!(
+                "log entry {position} get: {e}"
+            ))),
+        }
+    }
+
+    fn cache(&self, entry: &Entry) {
         self.with_state(|state| {
-            state.entries.insert(position, entry.clone());
+            state.entries.insert(entry.position, entry.clone());
             while state.entries.len() > ENTRY_CACHE {
                 state.entries.pop_first();
             }
         });
-        Ok(Some(entry))
     }
 
     fn learn(&self, entry: &Entry) {
