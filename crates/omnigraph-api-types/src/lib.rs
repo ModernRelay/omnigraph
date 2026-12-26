@@ -2203,6 +2203,47 @@ pub struct InvokeStoredQueryRequest {
     pub expect_mutation: bool,
 }
 
+/// Fail-closed body for `POST /queries/{name}/strict` and
+/// `POST /queries/{name}/strict/if-graph-commit`: rejects unknown top-level
+/// fields so misspelled `branch`, `params`, `snapshot`, or `expect_mutation`
+/// keys fail with HTTP 400 instead of silently altering target or parameters.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StrictInvokeStoredQueryRequest {
+    /// JSON object whose keys match the stored query's declared parameters.
+    #[serde(default)]
+    pub params: Option<Value>,
+    /// Branch to run against. Defaults to `main`; for a stored mutation the
+    /// write targets this branch.
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Base branch `branch` is created from when it does not exist, before
+    /// a stored mutation runs on it (stored mutations only: rejected for a
+    /// read query). The rules are those of `from` on `POST /mutate`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    /// Snapshot id to read from (read queries only — rejected for a stored
+    /// mutation). Mutually exclusive with `branch`.
+    #[serde(default)]
+    pub snapshot: Option<String>,
+    /// The kind the caller expects (`Some(false)` for read, `Some(true)` for
+    /// mutation).
+    #[serde(default)]
+    pub expect_mutation: Option<bool>,
+}
+
+impl From<StrictInvokeStoredQueryRequest> for InvokeStoredQueryRequest {
+    fn from(req: StrictInvokeStoredQueryRequest) -> Self {
+        Self {
+            params: req.params,
+            branch: req.branch,
+            from: req.from,
+            snapshot: req.snapshot,
+            expect_mutation: req.expect_mutation.unwrap_or(false),
+        }
+    }
+}
+
 /// Response for `POST /queries/{name}`: the read envelope for a stored
 /// read, or the mutation envelope for a stored mutation. Serialized
 /// **untagged**, so the wire shape is exactly [`ReadOutput`] or
@@ -4807,6 +4848,62 @@ mod tests {
         }))
         .unwrap_err();
         assert!(error.to_string().contains("unknown field `table_keys`"));
+    }
+
+    #[test]
+    fn request_dtos_deny_unknown_fields_issue_528() {
+        // BranchCreateRequest
+        let err = serde_json::from_value::<BranchCreateRequest>(json!({
+            "name": "b1",
+            "unknown": 1,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `unknown`"));
+
+        // BranchMergeRequest
+        let err = serde_json::from_value::<BranchMergeRequest>(json!({
+            "source": "feat",
+            "dryRun": true,
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `dryRun`"));
+
+        // ChangeBaselineRequest
+        let err = serde_json::from_value::<ChangeBaselineRequest>(json!({
+            "branch": "main",
+            "unknown": "val",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `unknown`"));
+
+        // Both StrictInvokeStoredQueryRequest and InvokeStoredQueryRequest reject unknown fields.
+        let err = serde_json::from_value::<StrictInvokeStoredQueryRequest>(json!({
+            "branchh": "probe",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `branchh`"));
+        let err = serde_json::from_value::<InvokeStoredQueryRequest>(json!({
+            "branch": "main",
+            "expect_mutation": false,
+            "unknown": "val",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `unknown`"));
+
+        // GraphBatchLoadQuery rejects unknown query parameters.
+        let err = serde_json::from_value::<GraphBatchLoadQuery>(json!({
+            "branchh": "probe",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `branchh`"));
+
+        // IngestRequest
+        let err = serde_json::from_value::<IngestRequest>(json!({
+            "data": "{}",
+            "unknown": "val",
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown field `unknown`"));
     }
 
     #[test]

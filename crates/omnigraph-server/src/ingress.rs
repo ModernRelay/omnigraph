@@ -47,7 +47,10 @@ pub(crate) fn graph_grant(method: &Method, route: &str) -> crate::handlers::Grap
         *method == Method::POST
             && matches!(
                 route,
-                "/queries/{query_name}" | "/queries/{query_name}/if-graph-commit"
+                "/queries/{query_name}"
+                    | "/queries/{query_name}/if-graph-commit"
+                    | "/queries/{query_name}/strict"
+                    | "/queries/{query_name}/strict/if-graph-commit"
             ),
     )
 }

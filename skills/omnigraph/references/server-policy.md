@@ -57,7 +57,7 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `GET /cluster/deployments/{id}` | Poll with current deployment permission. Only the owner or authenticated initiator can read the retained receipt |
 | `/graphs/{graph_id}/query`, `/mutate` | Inline GQ reads and writes |
 | `/graphs/{graph_id}/mutate/if-graph-commit` | Conditional inline mutation (header `Omnigraph-If-Graph-Commit`) |
-| `/graphs/{graph_id}/queries` | List/invoke stored queries; `/queries/{query_name}/if-graph-commit` for conditional writes |
+| `/graphs/{graph_id}/queries` | List/invoke stored queries (`/queries/{query_name}/strict` rejects unknown fields; `/if-graph-commit` variants for conditional writes) |
 | `/graphs/{graph_id}/load`, `/load/ndjson` | Bounded atomic loads |
 | `/graphs/{graph_id}/load/check`, `/load/ndjson/check` | [Validate without writing](data.md) with the same permissions |
 | `/graphs/{graph_id}/blob` | GET/HEAD one Blob cell; PUT/DELETE replace or clear it (`change`) |

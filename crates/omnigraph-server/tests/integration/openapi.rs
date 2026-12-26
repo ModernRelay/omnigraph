@@ -212,6 +212,8 @@ const EXPECTED_PATHS: &[&str] = &[
     "/graphs/{graph_id}/queries",
     "/graphs/{graph_id}/queries/{query_name}",
     "/graphs/{graph_id}/queries/{query_name}/if-graph-commit",
+    "/graphs/{graph_id}/queries/{query_name}/strict",
+    "/graphs/{graph_id}/queries/{query_name}/strict/if-graph-commit",
     "/graphs/{graph_id}/schema",
     "/graphs/{graph_id}/load",
     "/graphs/{graph_id}/load/check",

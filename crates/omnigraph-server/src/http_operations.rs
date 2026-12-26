@@ -157,6 +157,11 @@ pub(crate) fn graph() -> HttpRoutes {
             "query invoke if graph commit",
             handlers::server_invoke_query_if_graph_commit,
         )
+        .route("query invoke strict", handlers::server_invoke_query_strict)
+        .route(
+            "query invoke strict if graph commit",
+            handlers::server_invoke_query_strict_if_graph_commit,
+        )
         .route("schema show", handlers::server_schema_get)
         .route_with("load", handlers::server_load, json_load_limit)
         .route_with("load check", handlers::server_load_check, json_load_limit)
