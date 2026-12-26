@@ -71,6 +71,7 @@ pub struct SortMergeJoinFields<'p> {
 pub struct HashJoinFields<'p> {
     pub binding: &'p str,
     pub fallback: Option<AccessPath>,
+    pub stream_build: bool,
     pub spec: &'p ScanSpec,
 }
 
@@ -407,6 +408,7 @@ impl PhysicalPlan {
                 build,
                 binding,
                 fallback,
+                stream_build,
             } => {
                 let spec = match self.node(*build) {
                     Some(PhysicalNode::Scan {
@@ -433,6 +435,7 @@ impl PhysicalPlan {
                 let fields = HashJoinFields {
                     binding,
                     fallback: *fallback,
+                    stream_build: *stream_build,
                     spec,
                 };
                 l.hash_join(id, fields, probe, build)

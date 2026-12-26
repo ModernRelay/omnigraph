@@ -744,7 +744,14 @@ impl Lower for Walk<'_, '_> {
             .into());
         }
         let choices = Choices::of(id, &self.choices);
-        let join = HashJoinExec::try_new(probe, build, fields.fallback, lookup, choices)?;
+        let join = HashJoinExec::try_new(
+            probe,
+            build,
+            fields.fallback,
+            fields.stream_build,
+            lookup,
+            choices,
+        )?;
         self.built(id, join)
     }
 
@@ -1692,6 +1699,7 @@ mod tests {
             build: 1,
             binding: String::new(),
             fallback: None,
+            stream_build: false,
         };
         assert_eq!(declared_shape(&join), Some(PipelineShape::Streaming));
         let sink = PhysicalNode::FragmentWrite {

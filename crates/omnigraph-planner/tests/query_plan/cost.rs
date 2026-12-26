@@ -563,8 +563,15 @@ fn access_path_looks_ids_up_when_the_build_side_does_not_fit_the_pool() {
                 .expect("lower traversal")
         };
         let (paths, json) = access_paths(&optimized.physical);
-        assert_eq!(paths, vec![AccessPath::IdLookup]);
-        assert_eq!(json, "id_lookup");
+        assert_eq!(paths, vec![AccessPath::HashJoin]);
+        assert_eq!(json, "hash_join");
+        assert!(
+            optimized
+                .physical
+                .to_json()
+                .to_string()
+                .contains("\"stream_build\":true")
+        );
         assert!(optimized.fired.contains(&"access_path"));
         assert!(
             optimized
@@ -652,7 +659,8 @@ fn access_path_sizes_only_projected_columns() {
 
     let wide = source.with_column_data_bytes("node:T", "slug", 40 * 1024 * 1024);
     let (plan, _) = physical(&op, &wide);
-    assert_eq!(access_paths(&plan).0, vec![AccessPath::IdLookup]);
+    assert_eq!(access_paths(&plan).0, vec![AccessPath::HashJoin]);
+    assert!(plan.to_json().to_string().contains("\"stream_build\":true"));
 }
 
 #[test]

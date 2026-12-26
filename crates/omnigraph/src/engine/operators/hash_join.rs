@@ -64,6 +64,7 @@ pub(crate) struct HashJoinExec {
     probe: Arc<dyn ExecutionPlan>,
     build: Arc<dyn ExecutionPlan>,
     fallback: Option<AccessPath>,
+    stream_build: bool,
     lookup: Arc<LookupSpec>,
     choices: Choices,
     shape: Streaming,
@@ -75,6 +76,7 @@ impl HashJoinExec {
         probe: Arc<dyn ExecutionPlan>,
         build: Arc<dyn ExecutionPlan>,
         fallback: Option<AccessPath>,
+        stream_build: bool,
         lookup: LookupSpec,
         choices: Choices,
     ) -> Result<Self> {
@@ -100,6 +102,7 @@ impl HashJoinExec {
             probe,
             build,
             fallback,
+            stream_build,
             lookup: Arc::new(lookup),
             choices,
             shape: Streaming::new(schema),
@@ -120,6 +123,9 @@ impl fmt::Debug for HashJoinExec {
 impl DisplayAs for HashJoinExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "HashJoinExec: on={}", self.lookup.id_column())?;
+        if self.stream_build {
+            write!(f, ", stream_build=true")?;
+        }
         match self.fallback {
             Some(AccessPath::IdLookup) => write!(f, ", fallback=id_lookup"),
             Some(AccessPath::HashJoin) | None => write!(f, ", fallback=none"),
@@ -222,6 +228,7 @@ impl ExecutionPlan for HashJoinExec {
                 probe,
                 build,
                 self.fallback,
+                self.stream_build,
                 LookupSpec::clone(&self.lookup),
                 self.choices.clone(),
             )
@@ -238,6 +245,18 @@ impl ExecutionPlan for HashJoinExec {
         let memory = work(Arc::clone(&ctx), "HashJoinExec", &self.metrics)?;
         memory.metric("input_rows", 0);
         let probe = Arc::clone(&self.probe);
+        if self.stream_build {
+            let build = Arc::clone(&self.build);
+            let id_column = self.lookup.id_column();
+            let declared = self.schema();
+            let site = self.choices.on(&self.metrics);
+            return Ok(self
+                .shape
+                .drive(memory, &self.metrics, move |memory, sender| async move {
+                    site.took(Switch::HashJoin);
+                    drive_stream_build(probe, build, id_column, declared, ctx, memory, sender).await
+                }));
+        }
         let body = Probe {
             build: Arc::clone(&self.build),
             lookup: Arc::clone(&self.lookup),
@@ -401,4 +420,223 @@ impl Streamed for Probe {
             }
         })
     }
+}
+
+/// Sentinel index marking the end of a probe group's intrusive row chain.
+const NO_ROW: u32 = u32::MAX;
+
+/// One memory-bounded chunk of traversal (`probe`) rows indexed by join key.
+struct ProbeChunk {
+    batch: RecordBatch,
+    probe_columns: Vec<usize>,
+    ids: KeyGroups,
+    head_of_group: Vec<u32>,
+    next_in_group: Vec<u32>,
+    _memory: WorkMemory,
+}
+
+impl ProbeChunk {
+    fn from_batches(
+        batches: Vec<RecordBatch>,
+        id_column: &str,
+        chunk_mem: WorkMemory,
+    ) -> DfResult<Self> {
+        let batch = if batches.len() == 1 {
+            batches.into_iter().next().expect("one batch")
+        } else {
+            let schema = batches[0].schema();
+            datafusion::arrow::compute::concat_batches(&schema, &batches)
+                .map_err(DataFusionError::from)?
+        };
+        let rows = batch.num_rows();
+        u32::try_from(rows).map_err(|_| {
+            external(OmniError::manifest_internal(
+                "traversal chunk exceeds row index range",
+            ))
+        })?;
+        let id_index = batch
+            .schema()
+            .index_of(id_column)
+            .map_err(|error| external(OmniError::manifest_internal(error.to_string())))?;
+        let probe_columns: Vec<usize> = (0..batch.num_columns())
+            .filter(|index| *index != id_index)
+            .collect();
+        let ids = batch
+            .column(id_index)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .ok_or_else(|| {
+                external(OmniError::manifest_internal(
+                    "traversal output IDs must be Utf8",
+                ))
+            })?;
+        KeyGroups::charge(&chunk_mem, rows)?;
+        chunk_mem.entries::<u32>(rows.saturating_mul(2))?;
+        let (ids, row_groups) = KeyGroups::build_numbered(ids)?;
+        let mut head_of_group = vec![NO_ROW; rows];
+        let mut next_in_group = vec![NO_ROW; rows];
+        for (row, group) in row_groups.into_iter().enumerate() {
+            let Some(group) = group else {
+                continue;
+            };
+            let g = group as usize;
+            next_in_group[row] = head_of_group[g];
+            head_of_group[g] = row as u32;
+        }
+        Ok(Self {
+            batch,
+            probe_columns,
+            ids,
+            head_of_group,
+            next_in_group,
+            _memory: chunk_mem,
+        })
+    }
+}
+
+/// Streams `build` (`ScanExec`) batch-by-batch against memory-bounded chunks of
+/// `probe` keys so a destination table larger than the query pool is read once
+/// (or once per probe chunk) with bounded memory instead of falling back to
+/// per-slice `id_lookup`.
+#[allow(clippy::too_many_arguments)]
+async fn drive_stream_build(
+    probe: Arc<dyn ExecutionPlan>,
+    build: Arc<dyn ExecutionPlan>,
+    id_column: String,
+    declared: SchemaRef,
+    ctx: Arc<TaskContext>,
+    memory: Arc<WorkMemory>,
+    sender: BatchSender,
+) -> DfResult<()> {
+    use futures::StreamExt;
+
+    let mut probe_stream = probe.execute(0, Arc::clone(&ctx))?;
+    let chunk_budget =
+        usize::try_from((memory.pool_bytes() / omnigraph_planner::HASH_JOIN_POOL_DIVISOR).max(1))
+            .unwrap_or(usize::MAX);
+    let mut pending: Option<RecordBatch> = None;
+
+    loop {
+        let chunk_mem = memory.child("hash join probe chunk")?;
+        let mut batches = Vec::new();
+        let mut total_rows = 0usize;
+
+        if let Some(batch) = pending.take() {
+            chunk_mem.hold(&batch)?;
+            total_rows += batch.num_rows();
+            batches.push(batch);
+        }
+
+        while let Some(next) = probe_stream.next().await {
+            let batch = next?;
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            memory.metric("input_rows", batch.num_rows());
+            let next_rows = total_rows.saturating_add(batch.num_rows());
+            let index_overhead = KeyGroups::group_bytes(next_rows)
+                .saturating_add(next_rows.saturating_mul(std::mem::size_of::<u32>() * 2));
+            let batch_bytes = batch.get_array_memory_size();
+            if !batches.is_empty()
+                && chunk_mem
+                    .charged()
+                    .saturating_add(batch_bytes)
+                    .saturating_add(index_overhead)
+                    > chunk_budget
+            {
+                pending = Some(batch);
+                break;
+            }
+            chunk_mem.hold(&batch)?;
+            total_rows = next_rows;
+            batches.push(batch);
+        }
+
+        if batches.is_empty() {
+            break;
+        }
+
+        let chunk = ProbeChunk::from_batches(batches, &id_column, chunk_mem)?;
+        stream_build_against_chunk(
+            &build, &id_column, &declared, &chunk, &ctx, &memory, &sender,
+        )
+        .await?;
+        drop(chunk);
+
+        if pending.is_none() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn stream_build_against_chunk(
+    build: &Arc<dyn ExecutionPlan>,
+    id_column: &str,
+    declared: &SchemaRef,
+    chunk: &ProbeChunk,
+    ctx: &Arc<TaskContext>,
+    memory: &Arc<WorkMemory>,
+    sender: &BatchSender,
+) -> DfResult<()> {
+    use futures::StreamExt;
+
+    let mut build_stream = build.execute(0, Arc::clone(ctx))?;
+    let output_rows = memory.batch_rows().max(1024);
+    let mut hashes = Vec::new();
+    let mut probe_rows = Vec::new();
+    let mut build_rows = Vec::new();
+
+    while let Some(next) = build_stream.next().await {
+        let batch = next?;
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let ids = batch
+            .column_by_name(id_column)
+            .and_then(|column| column.as_any().downcast_ref::<StringArray>())
+            .ok_or_else(|| {
+                external(OmniError::manifest_internal(format!(
+                    "destination scan must return Utf8 '{id_column}'"
+                )))
+            })?;
+        u32::try_from(ids.len()).map_err(|_| {
+            external(OmniError::manifest_internal(
+                "destination batch exceeds row index range",
+            ))
+        })?;
+        chunk.ids.hash(ids, &mut hashes)?;
+        probe_rows.clear();
+        build_rows.clear();
+        for (b_row, &hash) in hashes.iter().enumerate() {
+            if ids.is_null(b_row) {
+                continue;
+            }
+            if let Some(group) = chunk.ids.group_of(hash, ids.value(b_row)) {
+                let mut p_row = chunk.head_of_group[group as usize];
+                while p_row != NO_ROW {
+                    probe_rows.push(p_row);
+                    build_rows.push(b_row as u32);
+                    p_row = chunk.next_in_group[p_row as usize];
+                }
+            }
+        }
+        if probe_rows.is_empty() {
+            continue;
+        }
+        let probe_projected = chunk.batch.project(&chunk.probe_columns)?;
+        for start in (0..probe_rows.len()).step_by(output_rows) {
+            let end = (start + output_rows).min(probe_rows.len());
+            let work = Arc::new(memory.child(OUTPUT)?);
+            let p_idx = UInt32Array::from(probe_rows[start..end].to_vec());
+            let b_idx = UInt32Array::from(build_rows[start..end].to_vec());
+            let p_side = work.take_once(&probe_projected, &p_idx, OUTPUT)?;
+            let b_side = work.take_once(&batch, &b_idx, OUTPUT)?;
+            let output = hconcat_batches(&p_side, &b_side).map_err(external)?;
+            let output = declared_columns(&output, declared).map_err(external)?;
+            work.hold(&output)?;
+            sender.send_bounded(output, work).await?;
+        }
+    }
+    Ok(())
 }
