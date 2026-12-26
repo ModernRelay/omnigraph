@@ -150,8 +150,12 @@ fn event(error: ProtocolError, write: bool) -> Option<Value> {
 #[test]
 fn complete_tool_result_including_legacy_text_has_one_byte_bound() {
     let service = test_service(ReadBudget::DEFAULT);
-    let small = json!({"rows":[{"name":"Alice"}]});
+    let small = json!({"rows":[{"name":"Alice"}], "error":{"code":"caller_value"}});
     let (result, status) = service.deliver(Answer::Output(Encoded::new(&small)), false);
+    assert!(matches!(
+        ToolOutcome::from_result(&result),
+        ToolOutcome::Succeeded
+    ));
     assert_eq!(result.is_error, Some(false));
     assert_eq!(result.structured_content, Some(small));
     assert_eq!(status, None);
@@ -183,6 +187,8 @@ fn complete_tool_result_including_legacy_text_has_one_byte_bound() {
             ] {
                 assert_eq!(result.is_error, Some(true));
                 assert_eq!(result.structured_content, event(expected, write));
+                assert!(matches!(ToolOutcome::from_result(&result),
+                    ToolOutcome::Refused(body) if body == &event(expected, write).unwrap()["error"]));
                 assert!(serde_json::to_vec(&result).unwrap().len() <= RESULT_BYTES);
             }
             // The replacement carries no status: it is the protocol's own.
