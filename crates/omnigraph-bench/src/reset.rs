@@ -2265,7 +2265,6 @@ mod tests {
             evicted.resident_after_bytes, 0,
             "a page stayed resident after the advice: {evicted:?}"
         );
-        assert_eq!(fs::read(root.join("a.lance")).unwrap(), chunk);
 
         let again = evict_page_cache(&root, limits).unwrap();
         assert_eq!(
@@ -2273,6 +2272,7 @@ mod tests {
             (0, 0),
             "a tree already out of the page cache is cold, not a failure: {again:?}"
         );
+        assert_eq!(fs::read(root.join("a.lance")).unwrap(), chunk);
 
         fs::write(root.join("warm.lance"), &chunk).unwrap();
         let file = File::open(root.join("warm.lance")).unwrap();
