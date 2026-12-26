@@ -1033,6 +1033,7 @@ mod tests {
     use super::{GraphLogCommit, LOG_PREFIX};
     use crate::publisher::LineageIntent;
     use crate::state;
+    use crate::tests::{ManifestFault, ManifestRequestFault, file_session_with_fault};
     use crate::{HistoryReleaseBytes, ManifestCoordinator};
 
     fn any_catalog() -> Catalog {
@@ -1662,6 +1663,80 @@ mod tests {
             refused.to_string().contains("holds another entry"),
             "{refused}"
         );
+    }
+
+    async fn log_with_fault(uri: &str, fault: &ManifestRequestFault) -> ManifestCoordinator {
+        log_graph(uri).await;
+        let session = file_session_with_fault(Some(fault.clone()));
+        ManifestCoordinator::open_with_session(uri, &session)
+            .await
+            .unwrap()
+    }
+
+    /// Only the object-store boundary can hide a successful copy from the
+    /// publisher. Check its reply and the authority a fresh session sees.
+    #[tokio::test]
+    async fn recognizes_its_create_after_a_client_retry() {
+        for mode in [
+            ManifestFault::AppliedBeforeConflict,
+            ManifestFault::LostAcknowledgement,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let fault = ManifestRequestFault::new(mode);
+            let graph = log_with_fault(uri, &fault).await;
+            let intent = intent("landed");
+            let result = graph
+                .publisher()
+                .publish(&[], &HashMap::new(), Some(&intent))
+                .await;
+            assert!(fault.fired.load(std::sync::atomic::Ordering::SeqCst));
+            let reopened = ManifestCoordinator::open(uri).await.unwrap();
+            assert_eq!(reopened.version(), graph.version() + 1);
+            assert_eq!(reopened.head().graph_commit_id, intent.graph_commit_id);
+            assert_eq!(result.unwrap().number, reopened.version());
+        }
+    }
+
+    #[tokio::test]
+    async fn conflict_with_a_pending_create_preserves_its_identity() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+        let graph = log_with_fault(uri, &fault).await;
+        let error = graph
+            .publisher()
+            .publish(&[], &HashMap::new(), Some(&intent("pending")))
+            .await
+            .expect_err("the position has no observable winner");
+        assert!(fault.land().await);
+        let reopened = ManifestCoordinator::open(uri).await.unwrap();
+        assert_eq!(reopened.version(), graph.version() + 1);
+        assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+        assert_eq!(
+            error.publication_id(),
+            Some(reopened.head().graph_commit_id.as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn unsettled_claim_names_the_attempt_even_though_the_head_did_not_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let fault = ManifestRequestFault::new(ManifestFault::InFlightConflict);
+        let mut graph = log_with_fault(uri, &fault).await;
+        let error = graph.claim_writer_epoch().await.unwrap_err();
+        assert!(fault.land().await);
+        let reopened = ManifestCoordinator::open(uri).await.unwrap();
+        assert_eq!(reopened.head(), graph.head());
+        assert_eq!(reopened.version(), graph.version() + 1);
+        let store = LogStore::open(uri, &reopened.control_session(), &LOG_PREFIX)
+            .await
+            .unwrap();
+        let entry = store.read(reopened.version()).await.unwrap().unwrap();
+        let epoch = entry.rows().unwrap().writer_epoch.unwrap();
+        assert!(error.is_manifest_publish_in_doubt(), "{error:?}");
+        assert_eq!(error.publication_id(), Some(epoch.attempt_id.as_str()));
     }
 
     #[tokio::test]
