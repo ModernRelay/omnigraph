@@ -5,7 +5,7 @@ license: MIT (see LICENSE at repo root)
 compatibility: Covers the current CLI and server with HTTP contract 1, graph storage v20, schema IR v5 and cluster ledger v5. Upgrade the CLI, server and HTTP integrations together.
 metadata:
   author: ModernRelay
-  version: "0.18.2"
+  version: "0.19.0"
   repository: https://github.com/ModernRelay/omnigraph
 ---
 
