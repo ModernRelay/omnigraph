@@ -1231,6 +1231,16 @@ async fn test_directory_namespace_direct_publish_cannot_replace_native_omnigraph
     );
 }
 
+/// A table with a base is another tool's work: the graph reads no file through it.
+fn assert_refuses_table_base(error: &OmniError) {
+    let failure = error.storage_failure().unwrap();
+    assert_eq!(failure.kind, StorageFailureKind::Permanent, "{error}");
+    assert!(
+        failure.message.contains("Omnigraph refused dataset"),
+        "{error}"
+    );
+}
+
 #[tokio::test]
 async fn test_snapshot_at_reads_branch_pinned_historical_state() {
     let dir = tempfile::tempdir().unwrap();
@@ -1287,16 +1297,9 @@ async fn test_snapshot_at_reads_branch_pinned_historical_state() {
         feature_entry.native_dataset_branch.as_deref(),
         Some("feature")
     );
-    assert_eq!(
-        feature_snapshot
-            .open_dataset("node:Person")
-            .await
-            .unwrap()
-            .count_rows(None)
-            .await
-            .unwrap(),
-        1
-    );
+    // The graph never makes a branch of a table, and it reads none.
+    let refused = feature_snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
 
     let main_snapshot = ManifestCoordinator::snapshot_at(uri, None, main_manifest_version)
         .await
@@ -1441,10 +1444,10 @@ async fn test_branch_manifest_namespace_uses_entry_owner_branch_for_latest_table
         .await
         .unwrap()
         .snapshot();
-    for (key, rows) in [("node:Company", 0), ("node:Person", 1)] {
-        let table = snapshot.open_dataset(key).await.unwrap();
-        assert_eq!(table.count_rows(None).await.unwrap(), rows, "{key}");
-    }
+    let table = snapshot.open_dataset("node:Company").await.unwrap();
+    assert_eq!(table.count_rows(None).await.unwrap(), 0);
+    let refused = snapshot.open_dataset("node:Person").await;
+    assert_refuses_table_base(&refused.unwrap_err());
     assert_eq!(
         company_entry.native_dataset_branch, None,
         "sanity check: company table stays inherited on feature"
@@ -4077,10 +4080,14 @@ async fn obsolete_stamps_and_upgrade_metadata_are_refused_by_open_read_and_publi
         );
         refused(
             "retained tag",
-            crate::retention::PinnedGraphManifest::from_dataset(uri, dataset.clone())
-                .await
-                .err()
-                .expect("pin must refuse"),
+            crate::retention::PinnedGraphManifest::from_dataset(
+                uri,
+                dataset.clone(),
+                &crate::reader_seam::reader(uri, &dataset.session()),
+            )
+            .await
+            .err()
+            .expect("pin must refuse"),
         );
         refused(
             "publish",
@@ -14409,7 +14416,7 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     let main = open_manifest_dataset(uri, None).await.unwrap();
     let publisher = publisher_in(uri, None, &Arc::default());
     let initial = CleanupRelease::read(&main).await.unwrap();
-    let head = ReleaseSnapshot::from_dataset(&main).await.unwrap();
+    let head = ReleaseSnapshot::from_dataset(uri, &main).await.unwrap();
     let roots = ReleaseRoots {
         floors: [head.clone().into_floor()].into(),
         ..Default::default()
@@ -14497,7 +14504,10 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
         completed.encode().unwrap()
     );
     assert_ne!(reloaded.config()[RELEASE_KEY], latest.config()[RELEASE_KEY]);
-    assert_eq!(ReleaseSnapshot::from_dataset(&latest).await.unwrap(), head);
+    assert_eq!(
+        ReleaseSnapshot::from_dataset(uri, &latest).await.unwrap(),
+        head
+    );
     assert_eq!(data_files(&latest), data_files(&main));
     assert_eq!(
         crate::BranchRows::decode(latest.manifest())
@@ -14514,7 +14524,9 @@ async fn cleanup_release_cas_preserves_content_and_rejects_a_changed_capture_iss
     );
     let next = publish_a_commit(&publisher, None).await.unwrap();
     assert_ne!(
-        ReleaseSnapshot::from_dataset(&next.dataset).await.unwrap(),
+        ReleaseSnapshot::from_dataset(uri, &next.dataset)
+            .await
+            .unwrap(),
         head
     );
     assert_eq!(

@@ -43,12 +43,15 @@ not. The constant between the sides is the record's own (`hash_join_ratio`,
 | `late_materialization` | `rows` against `threshold` (`limit` times `hydrate_row_ratio`); `early` when the rows are known and within it |
 | `anti_join_strategy` | none beside the record's own `correlated_rows` and `key_set_rows`, the two sides |
 
-A choice no cost rule made has no record: a traversal mode the harness
-pinned, one a work budget admitted, one chosen without edge statistics; an
+A choice no cost rule made has no record: a decision a test harness pinned
+(the plan's `assumptions` list it under `settings`: one decision as
+`pin.<pass>.<bindings>`, the mode of every traversal as `traversal`), a
+traversal mode a work budget admitted, one chosen without edge statistics; an
 access path whose input or table has no row estimate (the scan keeps
-`id_lookup`); a block with no `key_set` form, or with no estimate for one of
-its trees. The records cover a query's four cost rules. The cost rules of a
-branch diff, a merge and a load record nothing.
+`id_lookup`); a block with no `key_set` form, with no estimate for one of its
+trees, or nested in a `correlated` block, whose rules are asked without its
+outer rows ([row estimates](#row-estimates)). The records cover a query's four
+cost rules. The cost rules of a branch diff, a merge and a load record nothing.
 
 ## Row estimates
 
@@ -67,8 +70,8 @@ the number is redone from the document alone:
 |---|---|---|
 | `scan` | `table_rows`, the manifest count; `key_bound` and `unique_bound`, the bound a whole-key or unique equality or list membership gives (`null` without one; the server's plan source reports no unique properties yet, so `unique_bound` is `null` and a `@unique` equality is priced as a factor); `factors`, one per other bounded property: `property`, `values`, `distinct` (the source's distinct count, or 100 when `defaulted`); `unbounded_filters`, the pushed conjuncts none of them reads (a range, a comparison of two columns) | `exact` with no bound, no factor and no unbounded filter; `at_most` under a bound or an unbounded filter, which only removes rows; `estimate` under factors |
 | `dependent_fraction` | `input_rows`, `bound`, `table_rows`: a traversal's destination keeps its input scaled by its own bound over the table | `estimate` |
-| `fanout` | `input_rows`, `edge_count`, `src_node_count`, `dst_node_count`, `fanout` (edges per source, at least one), `hops`, `ceiling` | `estimate` |
-| `pass_through` | `input_rows`, `input_kind`: a filter, projection, sort, diff, text search, rank fusion, anti join, aggregate or validation keeps its input's estimate; `narrows` is true for the ones that only remove rows (filter, diff, text search, anti join, aggregate) | the input's; `at_most` when a narrowing node has an `exact` input |
+| `fanout` | `input_rows`, `edge_count`, `src_node_count`, `dst_node_count`, `fanout`, `hops`, `ceiling`: each hop multiplies its rows by `fanout`, the edges per source (at least one; an undirected hop counts every edge at both of its ends, and the hop's direction is read from the node's `edges`, not from these inputs), and stops at `ceiling`, the larger of `dst_node_count` and the edges counted the same way times the input's rows per source (`input_rows` over `src_node_count`, rounded up), never above `input_rows` times `dst_node_count`. An edge type that stores both directions of a pair is counted twice on an undirected hop, which returns each neighbour once. A document before `explain_version` 9 counts an undirected hop's edges once in both keys, and its `ceiling` has no rows-per-source factor | `estimate` |
+| `pass_through` | `input_rows`, `input_kind`: a filter, projection, sort, diff, text search, rank fusion, anti join, aggregate, validation or column hydration keeps its input's estimate; `narrows` is true for the ones that only remove rows (filter, diff, text search, anti join, aggregate) | the input's; `at_most` when a narrowing node has an `exact` input |
 | `limit_cap`, `nearest_k` | `input_rows`, `input_kind`, `cap` or `k` | `at_most` when the cap is below the input's rows, else the input's (a cap equal to an exact input leaves the rows exact) |
 | `join_product` | `left_rows`, `right_rows` | `estimate` |
 | `outer_rows` | `rows`, the rows of a correlated block's input | `estimate` |
@@ -76,9 +79,23 @@ the number is redone from the document alone:
 | `source_bound` | `source_bytes`: a CSV source's bound, every field at least one byte | `at_most` |
 | `delta_rows` | `rows`: a staged delta, already in memory | `exact` |
 
-A node lowering introduced with no logical origin (a hash join's build scan, a
-hydration) carries `null`. A saved plan keeps each record with its node's
-properties, so a replay prints the same document. The
+Lowering adds some nodes beside the one a logical node became, and each
+carries the record its rows follow from: a hash join's build scan the `scan`
+record of its own table read (the `HashJoin` above it keeps the destination's
+estimate), a `HydrateColumns` the `pass_through` of its input. The second
+input of a `correlated` block is estimated under the rows of the block's
+input: its `OuterReference` carries them as `outer_rows`, and the nodes above
+it carry the estimates made from them, the numbers an `anti_join_strategy`
+decision sums into `correlated_rows`. The `expand_mode`, `access_path` and
+`anti_join_strategy` rules inside such a block are not asked with those rows:
+the `expand_mode` record of a hop that starts from them holds `frontier_rows`
+`18446744073709551615`, its destination keeps `id_lookup`, and a block nested
+in it stays `correlated` with no record. `null` is left where no rule gives a
+number: a type the snapshot holds no count for, an `Expand` over an edge
+selection and every node estimated from its rows, the second arm of an `rrf`
+(a copy of the first), and every node of a branch diff or a merge. A `.gqt`
+run holds every inspected query's plan to that list. A saved plan keeps each
+record with its node's properties, so a replay prints the same document. The
 [profile](explain.md#profile) prints the same `estimate` on each node row
 beside the rows that flowed, and a `.gqt` case claims it with `scan <Type>[ as
 $var]: rows <n> <kind>` and `expand $src <Edge> $dst: rows <n> <kind>`.
@@ -110,3 +127,52 @@ does not reach the rows after it. When `drained` is not `true` the count is a
 lower bound, and so is what the rule chooses from it. An `anti_join_strategy`
 decision has no row, since a run executes one of the block's two inner trees.
 A decision under an `rrf` fusion is made again from its first arm's rows.
+
+## Run-time choices
+
+A plan declares where a run may leave the planned side: an `Expand`'s
+`alternatives`, the `fallback` of a `HashJoin` or of an `exists` block. The
+run takes the other side when a cost rule, asked again with a number the run
+counted, says so, or when the memory pool refuses a hash join's build. Each
+such ask or refusal is one `node` `switch` row of the
+[profile](explain.md#profile), after the node rows and before the `decision`
+rows. Its `detail` holds the node's `id`, the pass's `rung`, the place under
+`switch`, and what the run had counted there:
+
+| `switch` | The run asks | Rows | Other `detail` keys |
+|---|---|---|---|
+| `expand_start` | the `expand_mode` rule before the first hop, with the first frontier in place of `frontier_rows` where it is smaller, and a CSR the query already built as cached | one when the rule is asked: the plan chose `indexed_scan`, or it chose `csr` and the first frontier is below its estimate | `planned`, `started`, `observed_frontier`, `csr_ready`, `margin` (`indexed_cost`, `csr_cost`, `capped`) |
+| `expand_hop` | whether to leave the indexed scan, at the top of each hop after the first while the traversal is on it | one per ask | `hop`, `observed_frontier`, `prev_frontier`, `remaining_hops`, `csr_ready`, `switched`, `margin` (`remaining_cost`, `csr_cost`, `capped`) |
+| `expand_batch` | the same, before a one-hop traversal walks an input batch, the first included, of the input rows read so far | one at the switch; an ask that stays leaves none, since the plan does not bound the batches | `observed_rows`, `csr_ready`, `margin` |
+| `outer_read` | whether an `exists` block fetches its kept rows by id: `keys` times `hash_join_ratio` under `table_rows` | one per run of the block | `keys`, `table_rows`, `hash_join_ratio`, `chosen` (`id_lookup` or `sequential`) |
+| `build_refused` | nothing: the pool refused the join's build, and the join looked ids up | one | `refused_bytes`, the demand the pool could not admit (what it held plus the request), and `limit_bytes`, the pool |
+
+The first frontier is the first input batch of a one-hop traversal and the
+whole input of a longer one. `csr_ready` says whether the query had built the
+CSR when the rule was asked.
+`margin` is the rule's comparison, made from the row's own numbers and the
+cost inputs of the node's `expand_mode` decision, both sides as the rule
+computes them; a start's is made from the smaller of `frontier_rows` and
+`observed_frontier`:
+
+```json
+{"id":1,"rung":0,"switch":"expand_hop","hop":2,"observed_frontier":12,"prev_frontier":1,"remaining_hops":2,"csr_ready":false,"switched":true,"margin":{"remaining_cost":22.4,"csr_cost":21.0,"capped":false}}
+```
+
+Here a traversal planned on the indexed scan reached twelve nodes at its
+second hop with two hops left; staying was priced at 22.4 against a CSR build
+of 21, and it switched.
+
+Two of these numbers can differ between runs of one plan, as a `spill` row
+can. `refused_bytes` follows what else the query held when the pool refused.
+Where one traversal builds the CSR while another runs, the second one's
+`csr_ready` and the batch at which it leaves its indexed scan follow the
+schedule.
+
+A traversal whose mode was pinned, chosen without statistics or admitted by a
+work budget asks no rule and has no row, as it has no decision record. Neither
+does a `csr` plan whose first frontier is at least its estimate. A `.gqt` case
+claims a row with the tail of a `ran` clause: `expand $src <Edge> $dst: mode
+<m> ran <m>, at <start|hop <n>|batch> from <n> rows`, `anti join $var:
+<strategy> ran <side>, from <n> keys` and `hash join $var ran id_lookup,
+refused under <n> bytes`, which names the pool.

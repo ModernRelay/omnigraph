@@ -2628,10 +2628,12 @@ async fn manifest_tree_inventory(db: &Omnigraph, full_path: &str) -> Result<Mani
     // A ref follows its registration. Snapshot every candidate key before
     // reloading main so a concurrently created branch cannot lose its ref.
     let ref_files = crate::branch_control::branch_ref_names(&dataset).await?;
-    dataset
-        .checkout_latest()
-        .await
-        .map_err(OmniError::storage)?;
+    dataset = omnigraph_core::branch_base::checkout(
+        &dataset,
+        lance::dataset::refs::Ref::Version(None, None),
+    )
+    .await
+    .map_err(OmniError::storage)?;
     let rows = crate::db::manifest::BranchRows::decode(dataset.manifest())?;
     crate::db::manifest::migrations::guard_stamp(&dataset)?;
     let can_remove_tree = |native: &str| {
@@ -2731,12 +2733,13 @@ async fn collect_manifest_trees(
         if !visited.insert(native.clone()) {
             continue;
         }
-        let head = match dataset.checkout_branch(&native).await {
-            Ok(head) => head,
-            Err(lance::Error::NotFound { .. }) => continue,
-            Err(error) => return Err(OmniError::storage(error)),
-        };
-        for base in head.manifest().base_paths.values() {
+        let head =
+            match omnigraph_core::branch_base::checkout(&dataset, (native.as_str(), None)).await {
+                Ok(head) => head,
+                Err(lance::Error::NotFound { .. }) => continue,
+                Err(error) => return Err(OmniError::storage(error)),
+            };
+        for base in omnigraph_core::branch_base::bases(&head).values() {
             let path = base
                 .extract_path(dataset.session().store_registry())
                 .map_err(OmniError::storage)?;

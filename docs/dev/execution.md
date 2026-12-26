@@ -209,7 +209,11 @@ when opened; empty input need not open it. Bound plans use a versioned envelope
 and require regeneration when the stored version is unsupported.
 The current envelope version is `BOUND_PLAN_VERSION` (`omnigraph-planner`
 `bound.rs`, which lists what each version added); a plan saved under any other
-version must be regenerated before replay.
+version must be regenerated before replay. The replay envelope around a plan
+carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
+when a field of the envelope changes meaning, a field of the plan it nests
+under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
+version asks for the query again.
 
 ### Expand path selection
 
@@ -221,9 +225,11 @@ Expand's input (`estimate_rows`: the node type's `entity_count`, reduced
 to one for equality on an `@key` or unique property and to one part in
 `EQUALITY_SELECTIVITY_DIVISOR` (100) per equality on any other property, or
 one part in the property's distinct count when the source holds one, then
-multiplied per hop by the edge type's average fanout and capped at the
-larger of its edge count and its destination count and at the input's rows
-times that destination count, a dependent scan
+multiplied per hop by the edge type's average fanout, an undirected hop
+counting each edge at both of its ends, and capped at the larger of its
+destination count and its edge count, the edges counted once for every row a
+source has in an input of more rows than the source type, and at the input's
+rows times that destination count, a dependent scan
 keeping its input's rows scaled by its own bound; this is an estimate, not
 an upper bound; one `Estimator` per plan makes each number once and keeps it
 as an `EstimateRecord`, the rule, its inputs and the kind of the number,
@@ -246,7 +252,8 @@ every indexed hop after the first re-decides with the observed frontier
 (`should_switch_to_csr`). Every input of those re-decisions is on the node
 (`inputs`, the two ceilings included) or is data of the run (the observed
 frontier, the CSR this run built); the report row's
-`ran` names the mode the traversal ended on.
+`ran` names the mode the traversal ended on, and the report's `switches` hold
+each re-decision with that data ([run-time choice records](#run-time-choice-records)).
 
 `coverage_provenance: pinned_index_facts` means coverage was derived from the
 pinned catalog and is never probed again. A costed expansion that omits
@@ -259,6 +266,7 @@ contract](architecture.md#index-facts-in-read-planning) owns catalog normalizati
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_FRONTIER` | `1024` | A larger estimated input frontier always selects CSR before the cost comparison. It is read once by `QuerySource::gather`, carried on every `Expand`'s cost inputs and recorded in the plan's `assumptions.env`; the run reads the plan's value. |
 | `OMNIGRAPH_EXPAND_INDEXED_MAX_HOPS` | `6` | A larger effective maximum hop count always selects CSR before the cost comparison. Read and carried like the frontier ceiling. |
 | the expand path | cost model | No session setting names it: the cost model chooses, and only the harness forces one through `SessionSettings::with_traversal` (`Traversal::Indexed` for per-hop BTREE scans, `Traversal::Csr` for the in-memory path), as the GQT `# traversal:` header pin does; the pin is read at plan time (`PlanSource::traversal`) and the engine runs a forced mode without the runtime corrections. |
+| one cost decision | cost model | No session setting names it either: only the harness fixes one, through `SessionSettings::with_pins`, as a GQT `--- pin` section does. Each of the four recording passes asks `PlanSource::pinned_choice` before its rule; a pin it takes replaces the rule, leaves no decision record, and is listed in the plan's `assumptions.settings` as `pin.<pass>.<bindings>`. The planner never fails a query over a pin: one that names no decision site of the plan is not taken, and the harness reads that from the list. A pinned `Expand` runs as under the traversal pin; a pinned hash join keeps its declared fall to id lookups. |
 
 The hop cap is a plan-time cap (the hop count is fully known when the plan is
 built). A missing or nonnumeric value uses its default; a zero hop cap also
@@ -297,10 +305,17 @@ and lowers the `key_set` tree only when it produces fewer rows; an unknown
 estimate keeps `correlated`. Each hop is priced at its edge type's average
 degree, so a hub root is under-priced: with a tiny outer side, `key_set` can
 read every edge of the hub, bounded by that root's neighbourhood and never by
-the outer rows. The recorded estimates make such a choice visible. The logical
-plan keeps the correlated tree as the block's meaning; the strategy is the
-physical `AntiJoin`'s `strategy` and the GQT line `anti join $x: key_set`. Plan
-acceptance refuses a strategy its inner tree does not have (check `block
+the outer rows. The recorded estimates make such a choice visible, and the
+tree that is lowered prints them node by node: the `correlated` tree's records
+are made under the outer input's rows (`Estimator::record_under`, the
+`OuterReference` leaf under the rule `outer_rows`), the `key_set` tree's by
+its own estimator. The `expand_mode`, `access_path` and `anti_join_strategy`
+rules of a correlated tree are still asked with no outer rows: a hop that
+starts from them is priced with no frontier estimate, its destination keeps
+`id_lookup`, and a block nested in it stays `correlated` with no record. The
+logical plan keeps the correlated tree as the block's meaning; the strategy is
+the physical `AntiJoin`'s `strategy` and the GQT line `anti join $x: key_set`.
+Plan acceptance refuses a strategy its inner tree does not have (check `block
 strategy`), so an edited saved plan fails before it runs.
 
 An `exists` block under `key_set` whose input is the unranked table scan of
@@ -861,7 +876,8 @@ during synchronous optimization. Async scan
   `indexed_scan`, the mode the traversal ended on, `sequential` / `id_lookup`);
   an operator with a declared switch that polled but took no side (an empty
   probe) reports `true`. The GQT lines `hash join $d ran id_lookup`, `expand … : mode csr ran
-  csr` and `anti join $p: key_set ran id_lookup` read it from the report of the same run, joined by node `id`.
+  csr` and `anti join $p: key_set ran id_lookup` read it from the report of the same run, joined by node `id`;
+  the tail of a `ran` clause reads the node's [run-time choice records](#run-time-choice-records).
 - A pre-pass is a `Prefilter` on the node it serves: `RankFuse.prefilter`
   feeds the `bm25` arms' scans, `RankedAccess.prefilter` on a standalone
   `nearest` scan feeds that scan. It names the ranked type, the required
@@ -1000,6 +1016,50 @@ arm's records. A new cost pass takes the same steps: a
 decision, a row in the
 [cost decisions guide](../user/queries/cost-decisions.md), and its node in
 that check.
+
+### Run-time choice records
+
+A run takes the other side of a declared switch in the engine, and the rule
+that says so is a function in `omnigraph_planner::cost`: `choose_expand_mode`
+over `ExpandCostInputs::at_start` before an `Expand`'s first hop
+(`decide_expand_start`), `should_switch_to_csr` at the top of each later
+indexed hop, its form before each input batch of one hop
+(`switch_margin_between_batches`), and `outer_read_margin` for an `exists`
+block's outer read. Where an operator asks one, it records what it had counted
+as a `RunChoice` (`engine/operators/mod.rs`) through its `SwitchSite`, the
+handle that also sets the node's `switch` gauge: integers and sides only. A hash join whose build the pool
+refuses records the refusal's demand and limit, and asks no rule. One ask is
+one record where the plan bounds the asks (a start, a hop, a block); the ask
+before an input batch records at the switch alone. A start that asks twice,
+once to leave a planned CSR and once before it opens the indexed scan, leaves
+one record with the readiness of the CSR at the second ask.
+
+`ExecutionReport::choose` folds each pass's list into the report's `switches`,
+beside the search decisions: by node, each node's records in the order it made
+them, so operators that ran side by side leave one list whatever their
+interleaving. `Executed::profile` prints each record as a
+`switch` row and asks the planner's margin function again
+(`expand_mode_margin`, `switch_margin`) with the record's numbers and the cost
+inputs on the node's `ExpandPolicy`, as it asks a cost decision's again; the
+report holds no cost. A costed start never probes index coverage
+(`ModeOrigin::runtime_coverage`), so those inputs are the ones the start asked
+with. A later hop or batch asks with the start's corrected inputs, which
+differ from the node's in `frontier_rows` and `csr_cached` alone, and the hop
+rule reads neither (a `cost.rs` unit test holds that). `csr_ready` reads the
+query's own `GraphIndexHandle`, which every run and every replay starts empty
+and which turns ready when any operator of the query builds the CSR. A query
+with one traversal repeats its choices in a replay. Where one traversal builds
+the CSR while another runs, the readiness the second reads, and the batch at
+which it leaves its indexed scan, follow the schedule: a DST seed repeats
+them, two runs on real threads need not. The bytes of a refused build follow
+what else the query held at that instant and need not repeat, under a seed
+either. An operator a consumer stopped early may have asked fewer times, as
+its `actual_rows` is then a lower bound. A new
+run-time ask takes the same steps: a margin function in `cost.rs` with no
+input beside its arguments, a `RunChoice` variant recorded where the engine
+asks, a row in the
+[cost decisions guide](../user/queries/cost-decisions.md#run-time-choices),
+and a tail on its node's `ran` clause.
 
 
 

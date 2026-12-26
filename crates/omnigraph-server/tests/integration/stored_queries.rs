@@ -1279,6 +1279,115 @@ async fn invoke_stored_mutation_graph_commit_precondition_issue_365() {
     assert_receipt_commit_matches_get(&app, &body, "t-full").await;
 }
 
+/// A stored mutation takes `from` on both of its routes, under the rules of
+/// `POST /mutate`: the creation grant is asked, a missing branch is created,
+/// and a named head covers the create. A stored read refuses the field.
+#[tokio::test(flavor = "multi_thread")]
+async fn invoke_stored_mutation_with_from_creates_a_missing_branch() {
+    let specs: &[(&str, &str, bool)] = &[
+        ("find_person", FIND_PERSON_GQ, false),
+        (
+            "add_person",
+            "query add_person($name: String) { insert Person { name: $name } }",
+            false,
+        ),
+    ];
+    let add = |name: &str, branch: &str, from: Option<&str>| {
+        let mut body = json!({
+            "expect_mutation": true,
+            "params": { "name": name },
+            "branch": branch,
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        body
+    };
+
+    let (_temp, app) =
+        app_with_stored_queries(specs, &[("act-full", "t-full")], INVOKE_POLICY_YAML).await;
+    let (status, body) = json_response(
+        &app,
+        invoke_request("add_person", "t-full", add("Eve", "review", Some("main"))),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "`act-full` may change every branch and create none: {body}"
+    );
+
+    let policy = format!(
+        "{INVOKE_POLICY_YAML}  - id: full-can-create\n    allow:\n      actors: {{ group: full }}\n      actions: [branch_create]\n      target_branch_scope: any\n"
+    );
+    let (_temp, app) = app_with_stored_queries(specs, &[("act-full", "t-full")], &policy).await;
+
+    let (status, body) = json_response(
+        &app,
+        invoke_request("add_person", "t-full", add("Eve", "review", None)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"],
+        "branch 'review' not found; pass `from` to create it"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        invoke_request("add_person", "t-full", add("Eve", "review", Some("main"))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], true);
+    assert_eq!(body["base_branch"], "main");
+
+    let (status, rows) = json_response(
+        &app,
+        invoke_request(
+            "find_person",
+            "t-full",
+            json!({ "expect_mutation": false, "params": { "name": "Alice" } }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    let head = rows["graph_commit_id"].as_str().unwrap().to_string();
+    let conditional = axum::http::Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(g("/queries/add_person/if-graph-commit"))
+        .method(axum::http::Method::POST)
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer t-full")
+        .header("omnigraph-if-graph-commit", &head)
+        .body(Body::from(
+            serde_json::to_vec(&add("Fay", "cond", Some("main"))).unwrap(),
+        ))
+        .unwrap();
+    let (status, body) = json_response(&app, conditional).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], true);
+
+    let (status, body) = json_response(
+        &app,
+        invoke_request(
+            "find_person",
+            "t-full",
+            json!({
+                "expect_mutation": false,
+                "params": { "name": "Alice" },
+                "from": "main",
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "a base branch applies only to stored mutations; drop `from`"
+    );
+}
+
 const OLDER_OR_NAMED_GQ: &str = "query older_or_named($name: String) { match { $p: Person  $p.age > 30 or $p.name = $name } return { $p.name } }";
 
 /// [`app_with_stored_queries`] with the process defaults every invocation's

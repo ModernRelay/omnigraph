@@ -20,7 +20,7 @@ use crate::cost::{
     ValidateAccess, ValidateCostInputs, ValidateIndexCoverage, ValidateRemoval, access_path_margin,
     chain_rows, choose_access_path, choose_anti_join_strategy, choose_expand_mode,
     choose_validate_access, coverage_validate_access, direction_probe_factor, estimate_rows,
-    executed_hops, expand_mode_margin, hydrate_chunk_bytes, materialization_margin,
+    executed_hops, expand_mode_margin, hydrate_chunk_bytes, materialization_margin, scan_estimate,
     scan_row_estimate,
 };
 use crate::decision::CostDecision;
@@ -1581,6 +1581,7 @@ pub(crate) fn physical_plan_with(
         key_sets: &key_sets,
         estimator: Estimator::new(plan, source),
         estimates: HashMap::new(),
+        outer_rows: None,
         physical: PhysicalPlan::new(),
         late_materialization: false,
         join_algorithm: false,
@@ -2504,6 +2505,20 @@ fn settle_block_fallbacks(physical: &mut PhysicalPlan) {
     }
 }
 
+/// The choice the session pins for the decision of `pass` at `bindings`, among
+/// `choices`. Asking takes it: the plan's assumptions list the pin from then on.
+fn pinned<C: Copy, const N: usize>(
+    source: &dyn PlanSource,
+    pass: PassId,
+    bindings: &[&str],
+    choices: [C; N],
+    word: fn(C) -> &'static str,
+) -> Option<C> {
+    let words = choices.map(word);
+    let taken = source.pinned_choice(pass, bindings, &words)?;
+    choices.get(taken).copied()
+}
+
 /// Pass 6: a return column only the output reads leaves its binding's scan
 /// (row address instead) for a `HydrateColumns` above the root `Limit` when
 /// the scan estimates over `HYDRATE_ROW_RATIO` rows per kept row; a fusion's two arms together.
@@ -2676,26 +2691,38 @@ fn materialize_returns_late(
         if columns.is_empty() {
             continue;
         }
-        let rows = scan_row_estimate(spec, source);
-        decisions.push(StatisticSource {
-            statistic: format!("hydrate_rows({binding})"),
-            value: format!(
-                "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
-                rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
-            ),
-            origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
-        });
-        let margin = materialization_margin(rows, limit);
-        let chosen = margin.chosen();
-        records.push(CostDecision::LateMaterialization {
-            rows_of: scan,
-            binding: binding.clone(),
-            chosen,
-            rows,
-            limit,
-            hydrate_row_ratio: HYDRATE_ROW_RATIO,
-            margin,
-        });
+        let chosen = match pinned(
+            source,
+            PassId::LateMaterialization,
+            &[binding.as_str()],
+            [Materialization::Early, Materialization::Late],
+            Materialization::word,
+        ) {
+            Some(chosen) => chosen,
+            None => {
+                let rows = scan_row_estimate(spec, source);
+                decisions.push(StatisticSource {
+                    statistic: format!("hydrate_rows({binding})"),
+                    value: format!(
+                        "{} rows, limit {limit}, ratio {HYDRATE_ROW_RATIO}",
+                        rows.map_or_else(|| "unknown".to_string(), |rows| rows.to_string())
+                    ),
+                    origin: "manifest row count, at most one row per bound value of a key or unique property, one in the distinct count or 100 per bound value of any other".to_string(),
+                });
+                let margin = materialization_margin(rows, limit);
+                let chosen = margin.chosen();
+                records.push(CostDecision::LateMaterialization {
+                    rows_of: scan,
+                    binding: binding.clone(),
+                    chosen,
+                    rows,
+                    limit,
+                    hydrate_row_ratio: HYDRATE_ROW_RATIO,
+                    margin,
+                });
+                chosen
+            }
+        };
         if chosen == Materialization::Early {
             continue;
         }
@@ -2842,6 +2869,10 @@ struct Lowering<'a> {
     /// taken from the estimator that costed it: the plan's own, or a key-set
     /// tree's while that tree is lowered.
     estimates: HashMap<NodeId, EstimateRecord>,
+    /// The estimated rows of the input of the correlated block whose inner
+    /// tree is being lowered, which that tree's records are made under
+    /// (`Estimator::record_under`); `None` outside one.
+    outer_rows: Option<u64>,
     physical: PhysicalPlan,
     late_materialization: bool,
     join_algorithm: bool,
@@ -3248,12 +3279,12 @@ impl Lowering<'_> {
         Some(keys)
     }
 
-    /// Lower `id` and keep the current estimator's record for it under the
-    /// physical node it became: a key-set tree's nodes take the tree
-    /// estimator's records, never the plan's, whose ids they overlap.
+    /// Lower `id` and keep the current estimator's record for it, made under
+    /// `outer_rows`, on the physical node it became: a key-set tree's nodes take
+    /// the tree estimator's records, never the plan's, whose ids they overlap.
     fn lower(&mut self, id: LogicalId) -> Result<NodeId, PlanError> {
         let lowered = self.lower_node(id)?;
-        if let Some(record) = self.estimator.record(id) {
+        if let Some(record) = self.estimator.record_under(id, self.outer_rows) {
             self.estimates.insert(lowered, record.clone());
         }
         Ok(lowered)
@@ -3312,6 +3343,9 @@ impl Lowering<'_> {
                             )
                         })?;
                         let build = self.physical.add(scan(ScanInput::Table));
+                        if let Some((rows, rule)) = scan_estimate(spec, self.source) {
+                            self.estimates.insert(build, EstimateRecord { rows, rule });
+                        }
                         Ok(self.physical.add(PhysicalNode::HashJoin {
                             probe,
                             build,
@@ -3412,8 +3446,14 @@ impl Lowering<'_> {
                 ..
             } => {
                 let lowered = self.lower(*input)?;
-                let (mode, frontier_estimate, policy) =
-                    self.expand_mode(*input, edges, src_type, *min_hops, *max_hops)?;
+                let (mode, frontier_estimate, policy) = self.expand_mode(
+                    *input,
+                    [src.as_str(), dst.as_str()],
+                    edges,
+                    src_type,
+                    *min_hops,
+                    *max_hops,
+                )?;
                 if let (ExpandPolicy::Costed { inputs }, Some(member)) = (&policy, edges.named()) {
                     self.records.push(CostDecision::ExpandMode {
                         rows_of: lowered,
@@ -3489,7 +3529,11 @@ impl Lowering<'_> {
                         lowered?
                     }
                     _ => {
-                        let lowered = self.lower(*inner)?;
+                        let block_rows = self.estimator.rows_under(*input, self.outer_rows);
+                        let outer_rows = std::mem::replace(&mut self.outer_rows, block_rows);
+                        let lowered = self.lower(*inner);
+                        self.outer_rows = outer_rows;
+                        let lowered = lowered?;
                         self.csr_cached = true;
                         lowered
                     }
@@ -4092,12 +4136,13 @@ impl Lowering<'_> {
         )
     }
 
-    /// Pass 8, the traversal mode: the session's pin, else the cost model over
-    /// the input's row-count estimate and the edge statistics (`Csr` and no
-    /// estimate without them); the `ExpandPolicy` says what the run may do.
+    /// Pass 8, the traversal mode: the pin of `ends` or of the session, else
+    /// the cost model over the input's row-count estimate and the edge statistics
+    /// (`Csr` and no estimate without them); the `ExpandPolicy` says what the run may do.
     fn expand_mode(
         &mut self,
         input: LogicalId,
+        ends: [&str; 2],
         edges: &EdgeSelection,
         src_type: &str,
         min_hops: u32,
@@ -4119,11 +4164,18 @@ impl Lowering<'_> {
         })?;
         let edge_type = &member.edge_type;
         let direction = member.direction;
-        let forced = match self.source.traversal() {
+        let forced = pinned(
+            self.source,
+            PassId::ExpandMode,
+            &ends,
+            [ExpandMode::Csr, ExpandMode::IndexedScan],
+            ExpandMode::word,
+        )
+        .or_else(|| match self.source.traversal() {
             Traversal::Indexed => Some(ExpandMode::IndexedScan),
             Traversal::Csr => Some(ExpandMode::Csr),
             Traversal::Auto => None,
-        };
+        });
         let input_rows = self.estimator.rows(input);
         let columns = self.source.node_type(src_type)?.columns;
         let facts = self.source.index_facts(&format!("edge:{edge_type}"));
@@ -4168,13 +4220,24 @@ impl Lowering<'_> {
     }
 
     /// Pass 9, a dependent scan's access path with what the cost model decided
-    /// from: the input's row estimate, the table's rows and its build-side
-    /// bytes against the pool; `IdLookup` and `None` when a count is unknown.
+    /// from: the input's row estimate, the table's rows and its build-side bytes
+    /// against the pool. A pinned path, and `IdLookup` on an unknown count, carry `None`.
     fn access_path(
         &mut self,
         input: LogicalId,
         spec: &ScanSpec,
     ) -> Result<(AccessPath, Option<AccessCostInputs>), PlanError> {
+        if let Some(binding) = spec.binding.as_deref()
+            && let Some(access) = pinned(
+                self.source,
+                PassId::AccessPath,
+                &[binding],
+                [AccessPath::IdLookup, AccessPath::HashJoin],
+                AccessPath::word,
+            )
+        {
+            return Ok((access, None));
+        }
         let input_rows = self.estimator.rows(input);
         let node_type = node_type_of(spec, self.source)?;
         let rows = node_type.row_count;
@@ -4222,6 +4285,15 @@ impl Lowering<'_> {
         outer_var: &str,
         tree: &KeySetTree,
     ) -> AntiJoinStrategy {
+        if let Some(strategy) = pinned(
+            self.source,
+            PassId::AntiJoinStrategy,
+            &[outer_var],
+            [AntiJoinStrategy::Correlated, AntiJoinStrategy::KeySet],
+            AntiJoinStrategy::word,
+        ) {
+            return strategy;
+        }
         let outer_rows = self.estimator.rows(input);
         let (Some(correlated), Some(key_set)) = (
             self.estimator.chain_rows(inner, outer_rows),
@@ -4510,9 +4582,9 @@ pub fn derived_order(plan: &PhysicalPlan, id: NodeId) -> Option<Vec<OrderKey>> {
     node_order(plan.node(id)?, |input| derived_order(plan, input))
 }
 
-/// Stage 3. Bottom-up: output schema, ordering, row estimate, estimated work
-/// bytes, retained-memory limit and the statistic each derives from; a node in
-/// `estimates` prints that record as its `estimate` and its `rows`.
+/// Stage 3. Bottom-up: output schema, ordering, row estimate, estimated work bytes,
+/// retained-memory limit and the statistic each derives from; a node in `estimates` prints
+/// that record as its `estimate` and `rows`, a column hydration its input's as a `PassThrough`.
 fn derive_properties(
     plan: &mut PhysicalPlan,
     source: &dyn PlanSource,
@@ -4695,7 +4767,7 @@ fn derive_properties(
                     schema: input.schema.clone(),
                     ordering: input.ordering.clone(),
                     rows: input.rows,
-                    estimate: None,
+                    estimate: input.estimate.as_ref().map(EstimateRecord::kept),
                     work_bytes: Estimate::Unknown,
                     retained_limit: Some(retained),
                     sources: vec![StatisticSource {
