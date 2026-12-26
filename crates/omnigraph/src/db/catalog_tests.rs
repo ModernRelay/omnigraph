@@ -134,8 +134,8 @@ edge Knows: Person -> Person {}
         .unwrap();
     assert!(!Arc::ptr_eq(&left_index, &right_index));
     assert_ne!(
-        left_index.type_index("Person").unwrap().ids(),
-        right_index.type_index("Person").unwrap().ids()
+        left_index.type_index("Person").unwrap().ids_array(),
+        right_index.type_index("Person").unwrap().ids_array()
     );
     crate::graph_index::persist::save(
         &left.snapshot,
