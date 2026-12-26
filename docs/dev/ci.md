@@ -126,8 +126,10 @@ of the GQT test binary and 13 s the laws. Its 90-minute budget covers that
 build three times over.
 
 `Cross-Version Comparison` (`cross_version` in `ci.yml`) runs wherever
-`run_gqt` is true and blocks `main` through `CI Gate`. It builds the GQT runner
-of the commit pinned in `.github/gq-2-commit`, the merge base with `main` that the GQ 3 break
+`run_gqt` is true and blocks `main` through `CI Gate`. It shares only the
+[scripted concurrency gate](test-ownership.md#cross-version-comparison)
+between the runners, restoring the temporary source after the build.
+It builds the predecessor runner from the commit pinned in `.github/gq-2-commit`, the merge base with `main` that the GQ 3 break
 was measured against, in a detached worktree into the job's target directory
 (inside that checkout, so its `tokio_unstable` cfg applies), copies the binary
 and the commit's `omnigraph` CLI out, cleans the path-package artifacts

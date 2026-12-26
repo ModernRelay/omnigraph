@@ -939,6 +939,12 @@ jobs:
           git fetch --no-tags --depth=1 origin "$GQ_2_SOURCE_COMMIT"
           git worktree add --detach "$gq2_source" "$GQ_2_SOURCE_COMMIT"
           test "$(git -C "$gq2_source" rev-parse HEAD)" = "$GQ_2_SOURCE_COMMIT"
+          # Use one scripted request gate for both runners. The old gate
+          # grants overlapping requests the same turn under --measure.
+          # Only the test scheduler is shared. Restore the pinned file
+          # before inspecting the predecessor corpus.
+          gate=crates/omnigraph-gqt/src/concurrent.rs
+          cp "$gate" "$gq2_source/$gate"
           # Run inside the predecessor checkout so its workspace configuration
           # (the `tokio_unstable` cfg the simulation needs) applies.
           (cd "$gq2_source" && cargo build --locked \
@@ -947,6 +953,8 @@ jobs:
             --bin omnigraph-gqt \
             --bin omnigraph \
             --target-dir "$GITHUB_WORKSPACE/target")
+          git -C "$gq2_source" restore -- "$gate"
+          git -C "$gq2_source" diff --exit-code HEAD
           cp "$GITHUB_WORKSPACE/target/debug/omnigraph-gqt" "$gq2_bin"
           cp "$GITHUB_WORKSPACE/target/debug/omnigraph" "$gq2_cli"
           test -x "$gq2_bin"

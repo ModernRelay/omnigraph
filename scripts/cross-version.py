@@ -2,9 +2,9 @@
 """Compare every GQT case the GQ 2 merge base and this tree share.
 
 The GQ 2 side is the `omnigraph-gqt` runner built from the pinned merge
-base with main (`.github/gq-2-commit`); it
-links that commit's engine, so it answers every case exactly as main did. The
-current side is this tree's runner. For each case path present at both
+base with main (`.github/gq-2-commit`), sharing only the scripted request
+gate with this tree's runner (docs/dev/test-ownership.md). Each side links
+its own engine. For each case path present at both
 commits, each side runs its own text of the case: the merge base's case with
 the GQ 2 runner, this tree's case with the current one. GQ 2 text
 written after the merge base lives in this tree under `GQ_2_DIR`, each
@@ -129,16 +129,6 @@ COSTS = {
 # the key leaves this list when the RFC's Compatibility section decides it
 # (adds a bullet, which a row then cites) or the branch reverts the change.
 OPEN: dict[str, str] = {}
-
-# A failed step's label is its kind followed by a prefix of its text, cut at
-# a fixed length, and the respelling changes the text (for example,
-# `delete T where` now starts with `match`), so two failures are the same when their messages
-# are equal and their steps are of one kind.
-def same_failure(old: tuple[str, str] | None, new: tuple[str, str] | None) -> bool:
-    if not old or not new:
-        return False
-    return old[1] == new[1] and old[0].split(":", 1)[0] == new[0].split(":", 1)[0]
-
 
 DIAGNOSTIC_CODE = re.compile(r"\b([QTPL]\d{1,3})\b")
 
@@ -529,6 +519,15 @@ class SideResult:
     costs: dict = field(default_factory=dict)
 
 
+def only_request_replays_failed(*sides: SideResult) -> bool:
+    """A cost replay warning must never hide a failed assertion or timeout."""
+    failed = [side for side in sides if side.status != "passed"]
+    return bool(failed) and all(
+        side.status == "failed" and side.failure is None and "replay_mismatch" in side.message
+        for side in failed
+    )
+
+
 def run_side(
     runner: Path,
     text: str,
@@ -719,9 +718,7 @@ def run(args: argparse.Namespace) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         for relative, old, new in pool.map(compare_case, cases):
             case = relative.removeprefix(CASES_DIR + "/")
-            if args.measure and any(
-                side.status == "failed" and "replay_mismatch" in side.message for side in (old, new)
-            ):
+            if args.measure and only_request_replays_failed(old, new):
                 # The simulation's two runs of the seed measured different
                 # store requests (seen on 4-CPU runners for a CSV load and a
                 # concurrent block): the counts are not deterministic, so the
@@ -733,16 +730,11 @@ def run(args: argparse.Namespace) -> int:
                     "its requests are not compared"
                 )
                 continue
-            if old.status == new.status == "failed" and same_failure(old.failure, new.failure):
-                shared_failures.append(
-                    f"{case}: both versions fail step {old.failure[0]} under simulation with "
-                    f"`{short(old.failure[1], 200)}`; the steps after it are not compared"
-                )
-            else:
-                for label, side in (("GQ 2", old), ("current", new)):
-                    if side.status != "passed":
-                        why = f"step {side.failure[0]}: {short(side.failure[1], 400)}; " if side.failure else ""
-                        unrunnable.append(f"{case}: {label} {side.status}: {why}{side.message}")
+            # Identical runner failures still leave the rest of the case unchecked.
+            for label, side in (("GQ 2", old), ("current", new)):
+                if side.status != "passed":
+                    why = f"step {side.failure[0]}: {short(side.failure[1], 400)}; " if side.failure else ""
+                    unrunnable.append(f"{case}: {label} {side.status}: {why}{side.message}")
             pairs = align(old.order, new.order)
             matched_old = set(pairs.values())
             for key, sig in old.order:
@@ -883,6 +875,18 @@ class SelfTest(unittest.TestCase):
         "# issue: none\n--- runner\ntimeout_ms: 1000\nenvironments:\n"
         "  - target: omnigraph-engine\n    storage: local-filesystem\n--- schema\nnode A {}\n"
     )
+
+    def test_missing_results_are_not_a_request_replay_warning(self):
+        passed = SideResult("passed", {}, [])
+        replay = SideResult("failed", {}, [], message="replay_mismatch")
+        assertion = SideResult("failed", {}, [], failure=("Concurrent", "missing park"))
+        timeout = SideResult("timeout", {}, [])
+        self.assertFalse(only_request_replays_failed(passed, passed))
+        self.assertTrue(only_request_replays_failed(replay, passed))
+        self.assertTrue(only_request_replays_failed(replay, replay))
+        self.assertFalse(only_request_replays_failed(assertion, assertion))
+        self.assertFalse(only_request_replays_failed(replay, assertion))
+        self.assertFalse(only_request_replays_failed(timeout, replay))
 
     def test_runner_section_becomes_one_simulated_environment(self):
         text = simulated(self.CASE)

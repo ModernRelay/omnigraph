@@ -610,8 +610,18 @@ with it. `scripts/cross-version.py` makes "the respelled corpus answers as
 GQ 2 did" a check: for every `.gqt` case present at the pinned GQ 2
 commit (`.github/gq-2-commit`, the merge base with `main`) and
 in this tree, under the same path or one git's rename detection pairs, it runs
-the commit's text of the case with that commit's `omnigraph-gqt` and this
-tree's text with this tree's runner. GQ 2 text found after that commit,
+each version's text with its own compiler, engine and GQT runner. The
+one shared test component is the scripted concurrency gate
+(`crates/omnigraph-gqt/src/concurrent.rs`). Two requests from the same
+session can overlap while a measured request sleeps. Each request claims
+one turn at grant and advances the script on completion or cancellation.
+The predecessor gate could count both as one, so the script stopped before
+the publication it was meant to test. Use the same gate on both sides,
+then restore the temporary checkout before inspecting its sources.
+The schema, case text, expected results and cost accounting come from
+each version independently.
+
+GQ 2 text found after that commit,
 such as a repro of a respelling defect, lives in this tree under
 `crates/omnigraph-gqt/gq-2/`: each case there is the GQ 2 side of the
 case of the same path under `cases/`, its hand rewrite, and a case there with
@@ -636,14 +646,18 @@ does not fail the job, which prints it as a warning, and the key leaves the
 list when the RFC decides it. The report counts these warnings under `open`
 separately from `sanctioned`. The `unsanctioned` list holds unlisted
 differences that fail the job. The report also records gaps in simulation
-coverage under `shared_failures`. A case both versions fail at the same step with
-the same message under the simulation is a warning, its later steps
-uncompared; any other run failure is an error.
+coverage under `shared_failures`. A failed assertion or timeout fails the
+comparison even when both runners stop at the same step with the same
+message. The later steps would otherwise go unchecked. Only a measured
+request replay mismatch without another failure can produce that warning.
 
 ```bash
 GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"
 git worktree add --detach /tmp/gq2 "$GQ_2_SOURCE_COMMIT"
+gate=crates/omnigraph-gqt/src/concurrent.rs
+cp "$gate" "/tmp/gq2/$gate"
 (cd /tmp/gq2 && cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt --target-dir /tmp/gq2-target)
+git -C /tmp/gq2 restore -- "$gate"
 cargo build --locked -p omnigraph-gqt --bin omnigraph-gqt
 python3 scripts/cross-version.py run --gq-2-runner /tmp/gq2-target/debug/omnigraph-gqt \
   --current-runner target/debug/omnigraph-gqt --base-ref "$GQ_2_SOURCE_COMMIT" --work /tmp/cross-version
