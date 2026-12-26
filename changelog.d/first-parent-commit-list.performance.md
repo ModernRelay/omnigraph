@@ -1,0 +1,1 @@
+- A cold `commit list` reads only the history of the branch's own first parents, so its reads no longer grow with the number of branches merged into it.
