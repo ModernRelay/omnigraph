@@ -110,7 +110,7 @@ struct FeedScope {
 impl FeedScope {
     fn mint_cursor(&self, after_commit_id: &str) -> Result<String> {
         token::encode_token(&FeedCursorV1 {
-            version: token::TOKEN_VERSION,
+            version: token::output_version(KIND_FEED_CURSOR)?,
             kind: KIND_FEED_CURSOR.to_string(),
             graph_identity: self.graph_identity.clone(),
             genesis_commit_id: self.genesis.clone(),
@@ -130,7 +130,7 @@ impl FeedScope {
         key: &ContinuationKey,
     ) -> Result<String> {
         token::encode_token(&FeedPageTokenV1 {
-            version: token::TOKEN_VERSION,
+            version: token::output_version(KIND_FEED_PAGE)?,
             kind: KIND_FEED_PAGE.to_string(),
             graph_identity: self.graph_identity.clone(),
             genesis_commit_id: self.genesis.clone(),

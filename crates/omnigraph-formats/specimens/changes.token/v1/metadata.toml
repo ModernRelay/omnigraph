@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Graph named 'graph' with default filters, row alice in table 3:7, a diff from feature to main, a feature commit list and a main feed."
+expected = "The fixture array holds the exact commit page, diff page, commit list page, feed cursor and feed page continuations in that order. Each resumes its original position."
+varying = "none"
+
+[files]
+"tokens.json" = "94d36b9cac1b78c9a94949637c07093defb301d35b758f09a8f92bd83d1e053a"

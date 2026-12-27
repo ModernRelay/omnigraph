@@ -1,3 +1,5 @@
+mod graph_census;
+
 use omnigraph_cluster::test_support::applied_graph_path;
 use std::env;
 use std::fs;
@@ -294,7 +296,10 @@ fn local_cli_end_to_end_init_load_read_change_read_flow() {
 
 #[test]
 fn local_cli_end_to_end_branch_change_merge_flow() {
-    let graph = SystemGraph::loaded();
+    let graph = SystemGraph::initialized();
+    graph_census::check(graph.path(), "init");
+    load_fixture(graph.path());
+    graph_census::check(graph.path(), "load");
     let mutation_file = insert_person_query(&graph, "system-local-change.gq");
 
     output_success(
@@ -307,6 +312,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("main")
             .arg("feature"),
     );
+    graph_census::check(graph.path(), "branch create");
 
     let change_payload = parse_stdout_json(&output_success(
         cli()
@@ -321,6 +327,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg(r#"{"name":"Zoe","age":33}"#)
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "mutate");
     assert_eq!(change_payload["branch"], "feature");
     assert_eq!(change_payload["affected_nodes"], 1);
     assert!(change_payload["commit"]["graph_commit_id"].is_string());
@@ -351,6 +358,7 @@ fn local_cli_end_to_end_branch_change_merge_flow() {
             .arg("feature")
             .arg("--json"),
     ));
+    graph_census::check(graph.path(), "branch merge");
     assert_eq!(merge_payload["target"], "main");
 
     let main_read = parse_stdout_json(&output_success(
@@ -1485,7 +1493,7 @@ fn local_cli_direct_store_write_is_unpoliced_regardless_of_actor() {
     assert_eq!(allowed["actor_id"], "act-bruno");
 }
 
-// ─── MR-722 PR A: CLI×writer matrix ───────────────────────────────────────
+// ─── CLI×writer matrix ────────────────────────────────────────────────────
 //
 // The change writer is covered above by `local_cli_change_enforces_engine_layer_policy`.
 // These tests extend the engine-layer-policy assertion to the other 6
@@ -1888,7 +1896,7 @@ fn local_cli_actor_flag_records_explicit_actor() {
     assert_eq!(result["actor_id"], "act-bruno");
 }
 
-/// Phase 5 (RFC-005): "applied means serving" — converge a cluster with the
+/// "Applied means serving" (ADR 0005): converge a cluster with the
 /// CLI, boot the real omnigraph-server binary with --cluster, and serve the
 /// applied stored query over HTTP with zero omnigraph.yaml involvement.
 #[test]
@@ -1964,7 +1972,7 @@ graphs:
             "{}/graphs/knowledge/queries/find_person",
             server.base_url
         ))
-        .json(&serde_json::json!({"params": {"name": "Ada"}}))
+        .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
         .send()
         .unwrap();
     assert!(response.status().is_success(), "{:?}", response.status());
@@ -2087,7 +2095,7 @@ fn local_applied_empty_cluster_serves_exact_witness_and_empty_inventory() {
     }
 }
 
-// ---- Comprehensive full-cycle cluster e2e (Phases 1-5 composed) ----
+// ---- Comprehensive full-cycle cluster e2e ----
 
 /// Run a `cluster` subcommand and return its JSON output. Deliberately does
 /// NOT assert a zero exit code: deployment refusals emit structured diagnostics
@@ -2179,7 +2187,7 @@ fn invoke_query(
 ) -> (u16, serde_json::Value) {
     let response = client
         .post(format!("{base_url}/graphs/{graph}/queries/{query}"))
-        .json(&serde_json::json!({ "params": params }))
+        .json(&serde_json::json!({ "expect_mutation": false, "params": params }))
         .send()
         .unwrap();
     let status = response.status().as_u16();
@@ -2215,8 +2223,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
     let dir = temp.path();
     write_two_graph_cluster(dir);
 
-    // Phase 1-2: declare + record.
-    // Phase 3-4: one apply creates both graphs and publishes the catalog.
+    // One apply creates both graphs and publishes the catalog.
     let converge = cluster_cli(dir, &["apply"]);
     assert_eq!(converge["result"]["converged"], true, "{converge}");
     seed_graph(
@@ -2230,7 +2237,7 @@ fn local_cluster_full_lifecycle_declare_serve_evolve_delete() {
         "{\"type\":\"Service\",\"data\":{\"name\":\"billing\"}}\n",
     );
 
-    // Phase 5: serve the applied revision.
+    // Serve the applied revision.
     let client = graph_http_client();
     {
         let server = spawn_server_with_cluster(dir);
@@ -2487,7 +2494,7 @@ policies:
                 server.base_url
             ))
             .bearer_auth(token)
-            .json(&serde_json::json!({"params": {"name": "Ada"}}))
+            .json(&serde_json::json!({"expect_mutation": false, "params": {"name": "Ada"}}))
             .send()
             .unwrap()
     };

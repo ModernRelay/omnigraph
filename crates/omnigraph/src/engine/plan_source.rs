@@ -16,12 +16,12 @@ use omnigraph_compiler::CheckedRead;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{IRExpr, IROp, ParamMap, QueryIR};
 use omnigraph_compiler::query::ast::Literal;
-use omnigraph_compiler::settings::{RrfPlan, SessionSettings, Traversal};
+use omnigraph_compiler::settings::{DecisionPin, RrfPlan, SessionSettings, Traversal};
 use omnigraph_compiler::types::Direction;
 use omnigraph_planner::{
     AcceptInput, AcceptedBoundPlan, AcceptedPlan, AdjacencyProof, Bounds, DatasetPin,
     EXPAND_INDEXED_MAX_FRONTIER_ENV, EXPAND_INDEXED_MAX_HOPS_ENV, ExpandStatistics, Explain,
-    FragmentStat, FullTextCoverage, GatePolicy, IndexFact, KeyIds, NodeTypeSpec, Operation,
+    FragmentStat, FullTextCoverage, GatePolicy, IndexFact, KeyIds, NodeTypeSpec, Operation, PassId,
     PlanError, PlanSource, PrefilterMode, ReplayEnvelope, ReplayRefusal, SideId, TableRef,
     Unrouted, ValidationLimits,
 };
@@ -532,6 +532,10 @@ impl PlanSource for QuerySource<'_> {
 
     fn traversal(&self) -> Traversal {
         self.settings.traversal()
+    }
+
+    fn pinned_choice(&self, pass: PassId, bindings: &[&str], choices: &[&str]) -> Option<usize> {
+        DecisionPin::choice_among(self.settings.pins(), pass.name(), bindings, choices)
     }
 
     fn ann_nprobes(&self) -> Option<usize> {

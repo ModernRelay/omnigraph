@@ -142,6 +142,22 @@ cleaned. A source value that is not a string is refused.
 
 By default it fills missing vectors. Use `--reembed-all` to replace selected
 vectors or `--clean` to remove them. `--type` and `--select` restrict the
-records processed. A seed manifest can be supplied with `--seed` instead of
-separate input, output, and spec paths; its `embeddings` entry takes the same
-shape as the spec.
+records processed.
+
+To keep the paths and spec together, run `omnigraph embed --seed embed-config.yaml`
+with a manifest like this one.
+
+```yaml
+sources:
+  raw_seed: raw.jsonl
+artifacts:
+  embedded_seed: embedded.jsonl
+embeddings:
+  dimension: 1536
+  types:
+    Document: {target: embedding, fields: [body]}
+```
+
+The manifest requires `sources.raw_seed` and `embeddings`. Move any input path
+from `seed.data` to `sources.raw_seed`. Omit `artifacts` to write to
+`./build/seed.embedded.jsonl`. Relative paths start at the manifest's directory.

@@ -54,6 +54,11 @@ pub(crate) struct Request {
     pub class: String,
     pub dataset: String,
     pub path: String,
+    /// Which object of that name within one run, from 1, in the order the run
+    /// first logged a request on each object whose name redacts to `path`;
+    /// absent where `path` is the object's own name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub object: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub range: Option<String>,
     pub bytes: u64,
@@ -398,7 +403,8 @@ pub(crate) fn finish() -> Vec<Group> {
     let Some(measure) = MEASURE.get() else {
         return Vec::new();
     };
-    let requests = std::mem::take(&mut *measure.ledger.lock().unwrap());
+    let mut requests = std::mem::take(&mut *measure.ledger.lock().unwrap());
+    number_objects(&mut requests);
     let waits = std::mem::take(&mut *measure.waits.lock().unwrap());
     let mut order = std::mem::take(&mut *measure.labels.lock().unwrap());
     let mut groups: BTreeMap<Label, Vec<Request>> = BTreeMap::new();
@@ -416,6 +422,21 @@ pub(crate) fn finish() -> Vec<Group> {
                 .with_waits(waits.iter().filter(|wait| wait.label == label)),
         })
         .collect()
+}
+
+/// Number the objects that share a redacted name, in the order the ledger
+/// first has a request on each. A name redaction left whole is the tail of
+/// the real one and has no object to tell apart.
+fn number_objects(requests: &mut [Request]) {
+    let mut seen: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for request in requests
+        .iter_mut()
+        .filter(|request| !request.raw_path.ends_with(request.path.as_str()))
+    {
+        let of_name = seen.entry(request.path.clone()).or_default();
+        let next = of_name.len() as u64 + 1;
+        request.object = Some(*of_name.entry(request.raw_path.clone()).or_insert(next));
+    }
 }
 
 /// The requests step `step` has made under its own label, counted per
@@ -889,6 +910,7 @@ impl Measure {
             class: object.class,
             dataset: object.dataset,
             path: object.path,
+            object: None,
             range,
             bytes,
             tick: started.start_us / (TICK.as_micros() as u64),
@@ -993,6 +1015,52 @@ struct MeasureStore {
 impl fmt::Display for MeasureStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "GqtMeasured({})", self.inner)
+    }
+}
+
+impl MeasureStore {
+    /// A listing of `prefix`, whole or of the keys after `offset`. One request
+    /// per page of [`LIST_PAGE`] keys the store yields: the first page is asked
+    /// for before the stream yields, every further page as it crosses into it.
+    fn paged(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: Option<&OsPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let measure = Arc::clone(&self.measure);
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        futures::stream::once(async move {
+            let path = prefix
+                .as_ref()
+                .map(|p| p.as_ref())
+                .unwrap_or_default()
+                .to_string();
+            let started = Started::enter(&measure, 0).await;
+            let first_page = measure.note(&started, "list", &path, 0, None);
+            let pages = Arc::clone(&measure);
+            let keys = match &offset {
+                Some(offset) => inner.list_with_offset(prefix.as_ref(), offset),
+                None => inner.list(prefix.as_ref()),
+            };
+            keys.enumerate().then(move |(index, item)| {
+                let measure = Arc::clone(&pages);
+                let path = path.clone();
+                async move {
+                    if index == 0 && item.is_err() {
+                        measure.relabel(first_page, failed("list"));
+                    }
+                    if index > 0 && index % LIST_PAGE == 0 {
+                        let started = Started::enter(&measure, 0).await;
+                        measure.note(&started, "list", &path, 0, None);
+                    }
+                    item
+                }
+            })
+        })
+        .flatten()
+        .boxed()
     }
 }
 
@@ -1140,45 +1208,21 @@ impl ObjectStore for MeasureStore {
             .boxed()
     }
 
-    /// One request per page of [`LIST_PAGE`] keys: the first page is asked
-    /// for before the stream yields, every further page as the stream
-    /// crosses into it.
     fn list(
         &self,
         prefix: Option<&OsPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let measure = Arc::clone(&self.measure);
-        let inner = Arc::clone(&self.inner);
-        let prefix = prefix.cloned();
-        futures::stream::once(async move {
-            let path = prefix
-                .as_ref()
-                .map(|p| p.as_ref())
-                .unwrap_or_default()
-                .to_string();
-            let started = Started::enter(&measure, 0).await;
-            let first_page = measure.note(&started, "list", &path, 0, None);
-            let pages = Arc::clone(&measure);
-            inner
-                .list(prefix.as_ref())
-                .enumerate()
-                .then(move |(index, item)| {
-                    let measure = Arc::clone(&pages);
-                    let path = path.clone();
-                    async move {
-                        if index == 0 && item.is_err() {
-                            measure.relabel(first_page, failed("list"));
-                        }
-                        if index > 0 && index % LIST_PAGE == 0 {
-                            let started = Started::enter(&measure, 0).await;
-                            measure.note(&started, "list", &path, 0, None);
-                        }
-                        item
-                    }
-                })
-        })
-        .flatten()
-        .boxed()
+        self.paged(prefix, None)
+    }
+
+    /// The keys after `offset` as S3 answers `start-after`, so a listing that
+    /// yields nothing costs its first page alone.
+    fn list_with_offset(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: &OsPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.paged(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(
@@ -1233,6 +1277,7 @@ mod tests {
             class: class.to_string(),
             dataset: dataset.to_string(),
             path: String::new(),
+            object: None,
             range: None,
             bytes: 0,
             tick,
@@ -1255,6 +1300,7 @@ mod tests {
             class: classify(path),
             dataset: dataset(path),
             path: redact(path),
+            object: None,
             range: range.map(str::to_string),
             bytes: 0,
             tick,
@@ -1661,6 +1707,47 @@ mod tests {
         assert_eq!(lists, 4);
     }
 
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn a_listing_after_an_offset_costs_the_pages_it_returns() {
+        use futures::StreamExt as _;
+        use object_store::path::Path;
+        use object_store::{ObjectStore, ObjectStoreExt as _};
+        let base: std::sync::Arc<dyn ObjectStore> =
+            std::sync::Arc::new(object_store::memory::InMemory::new());
+        let keys = 2 * super::LIST_PAGE + 1;
+        for i in 0..keys {
+            base.put(&Path::from(format!("d/{i:04}")), vec![0u8; 1].into())
+                .await
+                .unwrap();
+        }
+        let measure = measuring(Model::named("unit").unwrap());
+        let store = crate::concurrent::gated(std::sync::Arc::new(super::MeasureStore {
+            inner: base,
+            measure: std::sync::Arc::clone(&measure),
+        }));
+        let lists = || {
+            let ledger = measure.ledger.lock().unwrap();
+            ledger.iter().filter(|r| r.verb == "list").count()
+        };
+        let dir = Path::from("d");
+        let key = |i: usize| Path::from(format!("d/{i:04}"));
+        let after_the_newest = store
+            .list_with_offset(Some(&dir), &key(keys - 1))
+            .count()
+            .await;
+        assert_eq!(
+            (after_the_newest, lists()),
+            (0, 1),
+            "no key follows the newest: the listing is its first page alone"
+        );
+        let after_the_first = store.list_with_offset(Some(&dir), &key(0)).count().await;
+        assert_eq!(
+            (after_the_first, lists()),
+            (2 * super::LIST_PAGE, 3),
+            "two full pages follow the first key: two requests more, and no third for an empty page"
+        );
+    }
+
     #[test]
     fn uuids_are_redacted_and_versions_kept() {
         assert_eq!(
@@ -1672,6 +1759,58 @@ mod tests {
             "t/_transactions/12-<uuid>.txn"
         );
         assert_eq!(redact("t/_versions/12.manifest"), "t/_versions/12.manifest");
+    }
+
+    /// Rust, not a case: no section of the case format reads the request log.
+    /// In each pair the object touched first has the later name, so a count
+    /// in the order of the names fails here.
+    #[test]
+    fn objects_of_one_redacted_name_are_numbered_in_the_order_first_touched() {
+        let first = "t/data/1a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9.lance";
+        let second = "t/data/0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9.lance";
+        let other_table = "u/data/2a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9.lance";
+        let lettered = "nodes/000000000000000b-000000000000006b/data/3a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9.lance";
+        let lettered_too = "nodes/000000000000000a-000000000000006a/data/4a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9.lance";
+        assert_eq!(
+            redact(lettered),
+            redact(lettered_too),
+            "a table directory with a hex letter in its first half is redacted too"
+        );
+        let mut log = vec![
+            read(first, None, 0),
+            read(second, Some("0-4"), 1),
+            read(first, Some("0-4"), 2),
+            read("t/_versions/12.manifest", None, 3),
+            read(other_table, None, 4),
+            read(second, None, 5),
+            read(lettered, None, 6),
+            read(lettered_too, None, 7),
+        ];
+        super::number_objects(&mut log);
+        let objects: Vec<Option<u64>> = log.iter().map(|request| request.object).collect();
+        assert_eq!(
+            objects,
+            [
+                Some(1),
+                Some(2),
+                Some(1),
+                None,
+                Some(1),
+                Some(2),
+                Some(1),
+                Some(2)
+            ],
+            "the objects of one redacted name count together, whichever table they are in, and a name with no uuid has no object to tell apart"
+        );
+        let shown = serde_json::to_value(&log[1]).unwrap();
+        assert_eq!(shown["path"], "t/data/<uuid>.lance");
+        assert_eq!(shown["object"], 2);
+        assert!(
+            serde_json::to_value(&log[3])
+                .unwrap()
+                .get("object")
+                .is_none()
+        );
     }
 
     /// A class is report output a case cannot assert.

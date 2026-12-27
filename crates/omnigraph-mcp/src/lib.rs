@@ -313,7 +313,6 @@ impl<H: Host> GraphTools<H> {
         Ok((result, status))
     }
 
-    /// A refused call's tool result.
     fn refusal_result(&self, refusal: Refusal, write: bool) -> CallToolResult {
         let error = refusal.host_error(&self.host, write);
         self.deliver(Answer::Refusal(error), write).0

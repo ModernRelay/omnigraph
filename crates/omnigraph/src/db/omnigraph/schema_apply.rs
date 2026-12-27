@@ -12,10 +12,7 @@ fn resolve_desired_schema_ir(
     accepted_ir: &SchemaIR,
     desired_schema_source: &str,
 ) -> Result<SchemaIR> {
-    let desired_shape = crate::db::omnigraph::read_schema_shape_for_vintage(
-        desired_schema_source,
-        accepted_ir.system_columns(),
-    )?;
+    let desired_shape = read_schema_shape_from_source(desired_schema_source)?;
     let resolution = omnigraph_compiler::resolve_schema_ir(accepted_ir, &desired_shape)
         .map_err(|error| OmniError::manifest(error.to_string()))?;
     let source_hash = omnigraph_compiler::schema_shape_hash(&desired_shape)
@@ -203,11 +200,10 @@ pub(super) async fn apply_schema<F>(
 where
     F: FnOnce(&Catalog) -> Result<()>,
 {
-    // Engine-layer policy gate (MR-722 chassis core).
+    // Engine-layer policy gate.
     //
     // Fires BEFORE acquiring the schema-apply lock or doing any other
-    // work. When no PolicyChecker is installed this is a no-op and
-    // the apply path behaves exactly as it did before MR-722. When
+    // work. When no PolicyChecker is installed this is a no-op. When
     // a PolicyChecker IS installed and the actor is None, this is a
     // hard error — see Omnigraph::enforce's docstring for the
     // forget-the-actor-footgun reasoning.
@@ -237,7 +233,7 @@ pub(super) async fn apply_prepared_schema(
     actor: Option<&str>,
 ) -> Result<SchemaApplyResult> {
     prepared::authorize(db, actor)?;
-    prepared.validate_envelope(db, actor)?;
+    prepared.validate_envelope(db, actor, omnigraph_formats::Purpose("apply"))?;
     let _export_exclusion = db.reserve_export_destructive_control()?;
     let _schema_gate = db.write_queue().acquire_schema_exclusive().await?;
     apply_schema_with_lock(
@@ -412,7 +408,7 @@ where
             // addition (every other added constraint plans as
             // UnsupportedChange). It records intent
             // in the desired catalog/IR; the physical index is built off the
-            // critical path by ensure_indices/optimize (iss-848), so the apply
+            // critical path by ensure_indices/optimize, so the apply
             // does no table work for it — a pure metadata change like the two
             // metadata steps below.
             // ExtendEnum is a pure widening (planner-verified superset): every

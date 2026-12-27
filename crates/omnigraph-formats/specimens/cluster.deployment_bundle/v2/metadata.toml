@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "management policy for principal:owner, fresh s3://bootstrap-tests/root"
+expected = "Captured immutable policy bundle and config semantics"
+varying = "none"
+
+[files]
+"body.json" = "318fb6e2e69e1abdd2664081170562d601f1e593770d4e6e29bd158d5ce97aa2"

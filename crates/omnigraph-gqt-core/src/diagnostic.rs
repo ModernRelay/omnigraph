@@ -121,7 +121,7 @@ impl CaseErrorCode {
                 "every line before the first section is a header `# <key>: <value>`"
             }
             CaseErrorCode::UnknownHeaderKey => {
-                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer"
+                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, catalog"
             }
             CaseErrorCode::DuplicateHeader => "a header key appears at most once",
             CaseErrorCode::MissingIssue => {
@@ -159,10 +159,10 @@ impl CaseErrorCode {
                 "an expect mode is ok, unordered, ordered, error: <needle>, affected: nodes=<N> edges=<M> or outcome: <word>"
             }
             CaseErrorCode::ExpectModeForStep => {
-                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape`, `plan` and `same as v1` on a read's rows expect"
+                "an expect mode fits its step: rows modes on a read, `ok`, `error:` and `affected:` on a write, `outcome:` on a merge, `shape` and `plan` on a read's rows expect"
             }
             CaseErrorCode::ExpectWithoutStep => {
-                "every `--- expect` follows the step it completes, and `shape`, `plan` and `same as v1` follow the expect they extend"
+                "every `--- expect` follows the step it completes, and `shape` and `plan` follow the expect they extend"
             }
             CaseErrorCode::MissingExpect => "every step is followed by its `--- expect` section",
             CaseErrorCode::MissingShape => {
@@ -181,7 +181,7 @@ impl CaseErrorCode {
                 "`--- bind commit $name` follows a write expected to succeed, once per name, with no body"
             }
             CaseErrorCode::UnboundName => {
-                "a `${name}` operand, a `snapshot: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
+                "a `${name}` operand, a `snapshot: $name`, an `if_commit: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
             }
             CaseErrorCode::SubstitutionPlacement => {
                 "`${...}` appears only in a params or expect body and names the enclosing loop's variable or a bound commit, or is `${branch}` in a branches recipe; a `${` in the branches header is refused as on any section header; a `# <key>: <value>` header before the first section is outside this rule; the name a `--- bench` section sweeps is replaced by its value before anything is parsed"

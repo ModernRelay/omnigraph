@@ -10,10 +10,11 @@ use arrow_schema::{Field, Schema};
 use arrow_select::nullif::nullif;
 use arrow_select::take::take_record_batch;
 use arrow_select::zip::zip;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 use omnigraph_planner::SideId;
 
 use super::chunk::{Chunk, KEY, prefixed};
-use super::compare::{SidePair, rows_differ};
+use super::compare::rows_differ;
 use super::context::{EngineHooks, ExecContext, side_name};
 use super::error::{ExecError, Result};
 use super::roles::{Operator, OperatorResult};
@@ -173,32 +174,16 @@ fn select_image(
 /// side) hydrated in one chunk; out come the changed ids with the selected
 /// image under the table's own column names, `_outcome` and `_side`.
 pub struct ClassifyThreeWay {
-    source_base: SidePair,
-    target_base: SidePair,
-    source_target: SidePair,
     hooks: Arc<dyn EngineHooks>,
-    id_col: &'static str,
 }
 
 impl ClassifyThreeWay {
     pub fn new(ctx: &ExecContext) -> Result<Self> {
-        let base = ctx.side(SideId::Base)?;
-        let source = ctx.side(SideId::Parent)?;
-        let target = ctx.side(SideId::Child)?;
-        let pair =
-            |left: &super::context::SideContext, right: &super::context::SideContext| SidePair {
-                left: left.side,
-                right: right.side,
-                left_columns: left.columns,
-                right_columns: right.columns,
-                is_edge: left.is_edge,
-            };
+        ctx.side(SideId::Base)?;
+        ctx.side(SideId::Parent)?;
+        ctx.side(SideId::Child)?;
         Ok(Self {
-            source_base: pair(source, base),
-            target_base: pair(target, base),
-            source_target: pair(source, target),
             hooks: ctx.hooks.clone(),
-            id_col: base.columns.id,
         })
     }
 }
@@ -209,7 +194,7 @@ impl Operator for ClassifyThreeWay {
         let batch = chunk.compact()?.batch;
         let rows = batch.num_rows();
         let present = |side: SideId| -> Vec<bool> {
-            match batch.column_by_name(&prefixed(side_name(side), self.id_col)) {
+            match batch.column_by_name(&prefixed(side_name(side), SYSTEM_COLUMNS_V3.id)) {
                 Some(column) => (0..rows).map(|row| column.is_valid(row)).collect(),
                 None => vec![false; rows],
             }
@@ -217,9 +202,9 @@ impl Operator for ClassifyThreeWay {
         let base = present(SideId::Base);
         let source = present(SideId::Parent);
         let target = present(SideId::Child);
-        let source_base = rows_differ(&batch, &self.source_base, &self.hooks).await?;
-        let target_base = rows_differ(&batch, &self.target_base, &self.hooks).await?;
-        let source_target = rows_differ(&batch, &self.source_target, &self.hooks).await?;
+        let source_base = rows_differ(&batch, SideId::Parent, SideId::Base, &self.hooks).await?;
+        let target_base = rows_differ(&batch, SideId::Child, SideId::Base, &self.hooks).await?;
+        let source_target = rows_differ(&batch, SideId::Parent, SideId::Child, &self.hooks).await?;
         let mut outcomes = Vec::with_capacity(rows);
         let mut kept: Vec<u32> = Vec::new();
         for row in 0..rows {

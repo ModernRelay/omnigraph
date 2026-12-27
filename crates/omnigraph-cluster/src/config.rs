@@ -486,30 +486,6 @@ pub(crate) fn state_resource_digests(state: &ClusterState) -> BTreeMap<String, S
         .collect()
 }
 
-#[cfg(test)]
-pub(crate) fn initial_import_state(desired: &DesiredCluster) -> ClusterState {
-    ClusterState {
-        version: 1,
-        admission_stamp: None,
-        ledger_id: None,
-        next_sequence: None,
-        outstanding: None,
-        deployment_results: None,
-        state_revision: 0,
-        applied_revision: AppliedRevisionState {
-            graph_roots: BTreeMap::new(),
-            schema_contracts: None,
-            result_revision: None,
-            config_digest: Some(desired.config_digest.clone()),
-            resources: BTreeMap::new(),
-        },
-        resource_statuses: BTreeMap::new(),
-        approval_records: BTreeMap::new(),
-        recovery_records: BTreeMap::new(),
-        observations: BTreeMap::new(),
-    }
-}
-
 pub(crate) async fn observe_declared_graphs(
     desired: &DesiredCluster,
     backend: &ClusterStore,

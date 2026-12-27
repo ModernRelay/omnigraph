@@ -222,11 +222,12 @@ recovery evidence. A completed request without an explicit key is not silently
 submitted again. Use `cluster operation ID` to observe; supplying the retained
 key explicitly resubmits only that same idempotent request.
 
-Preserve legacy pending and accepted lifecycle evidence. Use the explicit
-[operation-evidence recovery command](targets.md#upgrade-from-the-old-format)
-for old folder records; it does not convert config or submit operations. Resume
-with the original verified principal and original idempotency key. Never delete
-uncertain evidence to force a new submission.
+Keep pending and accepted lifecycle evidence with the CLI that recorded it.
+Verify the operation ID or original idempotency key with that build and the
+original principal before [moving operator homes](targets.md#upgrade-from-the-old-format).
+The CLI cannot import those records. Retained accepted history from an old
+migration requires an explicit `--idempotency-key`, including on retries.
+Never delete uncertain evidence to force a new submission.
 
 JSON output is one response on stdout; progress and idempotency information use
 stderr. A local deadline exits 5 and retains the latest operation response.

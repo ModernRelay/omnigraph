@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
+expected = "The schema contract head validates against the captured creation token"
+varying = "none"
+
+[files]
+"body.json" = "09999a24a0a5b5f602bf9a0ed57626475242e7ec89e7637a115a826608e2b578"

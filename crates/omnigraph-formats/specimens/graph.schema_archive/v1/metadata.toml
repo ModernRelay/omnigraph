@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Catalog test schema with Person, Company, Knows and WorksAt, domain 01ARZ3NDEKTSV4RRFFQ69G5FAV and empty source."
+expected = "Both direct archive lookup and the genesis snapshot recover the identical head, source and bound schema IR."
+varying = "none"
+
+[files]
+"contract.schema" = "2590f2eb379e100d646181501ed22e0e03880831375762969d44a40987da755d"

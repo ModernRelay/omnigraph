@@ -262,6 +262,8 @@ mod tests {
             affected_edges: 0,
             actor_id: None,
             commit: None,
+            base_branch: None,
+            branch_created: None,
             outcome: None,
             executed: None,
             indexes_not_current: None,

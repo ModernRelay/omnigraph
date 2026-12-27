@@ -542,7 +542,6 @@ fn block_end(contents: &str, from: usize) -> Option<usize> {
     None
 }
 
-/// The first double-quoted string in `text`.
 fn quoted(text: &str) -> Option<&str> {
     let open = text.find('"')? + 1;
     let close = text[open..].find('"')? + open;

@@ -1,0 +1,1 @@
+- `omnigraph-gqt` runs a branch read in process under the `set` lines above it. A route that reads no plan refuses `--- expect plan` on a mutation or a `branch merge`.

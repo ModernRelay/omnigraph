@@ -11,18 +11,16 @@ use omnigraph_compiler::catalog::Catalog;
 use omnigraph_core::graph_commit_id::canonical_ulid;
 
 use crate::error::{OmniError, Result};
+use crate::reader_seam::ManifestRowsReader;
 
-use super::layout::{
-    manifest_uri, open_manifest_branch_with_identifier, open_manifest_dataset_at_with_session,
-};
+use super::layout::{manifest_uri, open_manifest_branch_with_identifier};
 use super::metadata::TableVersionMetadata;
 use super::migrations::{guard_stamp, stamp_entry, stamp_for_system_columns};
 use super::state::{
     GraphLineageRow, ManifestRows, ManifestState, TablePin, TableRow, TableState,
-    read_manifest_state, read_manifest_state_and_rows,
+    read_manifest_state_and_rows,
 };
 use super::{TableIdentity, TableRegistration, table_path_for_identity};
-use crate::history::ExtentCache;
 use crate::record::{compact_to_storage, manifest_storage_schema};
 use crate::seams::{decide_seam, fail};
 
@@ -213,6 +211,12 @@ pub(crate) async fn init_manifest_graph(
     // caller can classify the returned Dataset as proof of commitment.
     fail(&INIT_MANIFEST_CREATE_POST_NATIVE)
         .map_err(ManifestInitError::ManifestCreateOutcomeUnknown)?;
+    #[cfg(any(test, feature = "dst"))]
+    if crate::catalog_format::configured(root) == crate::catalog_format::CatalogFormat::Log {
+        crate::graph_log::genesis(root, control_session, &dataset, &genesis)
+            .await
+            .map_err(ManifestInitError::ManifestCreateOutcomeUnknown)?;
+    }
     Ok(dataset)
 }
 
@@ -223,9 +227,10 @@ pub(crate) async fn open_exact_genesis_manifest(
     root_uri: &str,
     attempt: &GenesisManifestAttempt,
     control_session: &Arc<lance::session::Session>,
+    reader: &dyn ManifestRowsReader,
 ) -> Result<OpenedManifest> {
     fail(&INIT_MANIFEST_CREATE_PROBE)?;
-    let opened = open_manifest_graph(root_uri, None, control_session).await?;
+    let opened = open_manifest_graph(root_uri, None, control_session, reader).await?;
     let OpenedManifest {
         dataset,
         known_state,
@@ -326,6 +331,7 @@ pub(crate) async fn open_manifest_graph(
     root_uri: &str,
     branch: Option<&str>,
     control_session: &Arc<lance::session::Session>,
+    reader: &dyn ManifestRowsReader,
 ) -> Result<OpenedManifest> {
     let opened = open_manifest_branch_with_identifier(
         root_uri.trim_end_matches('/'),
@@ -340,7 +346,9 @@ pub(crate) async fn open_manifest_graph(
         native_branch,
         main,
     } = opened;
-    let (known_state, rows) = read_manifest_state_and_rows(&dataset).await?;
+    let at = reader.opened_at(&dataset).await?;
+    let rows = reader.rows_projected(&dataset, at).await?;
+    let known_state = rows.state(at, native_branch.as_deref())?;
     Ok(OpenedManifest {
         dataset,
         known_state,
@@ -351,40 +359,20 @@ pub(crate) async fn open_manifest_graph(
     })
 }
 
-/// What one `__manifest` version is read from: its own rows, or the record
-/// the legacy history of an upgraded root holds for it.
-pub(crate) enum VersionState {
-    Rows(ManifestState),
-    Legacy(crate::legacy::LegacyAt),
-}
-
 pub(crate) async fn snapshot_state_at(
     root_uri: &str,
     branch: Option<&str>,
     version: u64,
-    history: &ExtentCache,
     control_session: &Arc<lance::session::Session>,
-) -> Result<(Dataset, VersionState)> {
+    reader: &dyn ManifestRowsReader,
+) -> Result<(Dataset, ManifestState)> {
     let root = root_uri.trim_end_matches('/');
-    let dataset =
-        open_manifest_dataset_at_with_session(root, branch, version, control_session).await?;
-    let state = version_state(root, &dataset, history, control_session).await?;
+    let crate::reader_seam::Resolved { dataset, at } = reader
+        .resolve(root, branch, version, control_session)
+        .await?;
+    let rows = reader.rows_projected(&dataset, at).await?;
+    let state = rows.state(at, dataset.manifest().branch.as_deref())?;
     Ok((dataset, state))
-}
-
-/// What the checked-out `__manifest` version `dataset` is read from.
-pub(crate) async fn version_state(
-    root: &str,
-    dataset: &Dataset,
-    history: &ExtentCache,
-    control_session: &Arc<lance::session::Session>,
-) -> Result<VersionState> {
-    Ok(
-        match crate::legacy::at_version(root, control_session, history, dataset).await? {
-            None => VersionState::Rows(read_manifest_state(dataset).await?),
-            Some(at) => VersionState::Legacy(at),
-        },
-    )
 }
 
 async fn build_initial_entries(

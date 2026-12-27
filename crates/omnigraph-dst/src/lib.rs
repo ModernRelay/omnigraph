@@ -67,5 +67,5 @@ pub mod write_census;
 #[cfg(tokio_unstable)]
 pub use environment::{
     UniverseEnvironment, UniversePhase, UniverseProcess, UniverseRun, UniverseScenario,
-    run_universe,
+    atomic_lance_cpu, run_universe,
 };

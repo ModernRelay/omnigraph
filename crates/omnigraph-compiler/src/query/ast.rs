@@ -359,7 +359,7 @@ impl QueryFile {
 }
 
 /// A top-level branch statement: a control write, `branch list`, or a
-/// control read that compares or previews branches (RFC 0030 §8). Only a
+/// control read that compares or previews branches (ADR 0030). Only a
 /// control write changes a branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BranchStmt {
@@ -754,7 +754,6 @@ pub enum Expr {
 }
 
 impl Expr {
-    /// `left <op> right` as one comparison node.
     pub fn comparison(left: Expr, op: CompOp, right: Expr) -> Self {
         Expr::Binary {
             left: Box::new(left),
@@ -963,12 +962,12 @@ pub const DISTANCE_COLUMN: &str = "_distance";
 /// See [`DISTANCE_COLUMN`].
 pub const SCORE_COLUMN: &str = "_score";
 /// The fused score `RankFuse` appends under the primary arm's binding
-/// (`{var}._rrf`, RFC 0047 §One total order), reserved like the two above.
+/// (`{var}._rrf`, ADR 0047 §One total order), reserved like the two above.
 pub const RRF_COLUMN: &str = "_rrf";
 
 impl Expr {
     /// The `(binding, column)` a projected rank expression reads: the score
-    /// the executed retrieval wrote for that binding (RFC 0047 §Metric
+    /// the executed retrieval wrote for that binding (ADR 0047 §Metric
     /// projection); an `rrf()` reads the fused score under its primary arm's
     /// binding. `None` for every expression that is not a rank expression
     /// over a property.
@@ -1182,6 +1181,13 @@ pub enum Mutation {
     Delete(DeleteMutation),
 }
 
+/// The namespace a mutation target names with `node:` or `edge:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    Node,
+    Edge,
+}
+
 /// The intent of a row write. Only `insert` admits an unkeyed target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InsertMode {
@@ -1206,6 +1212,7 @@ impl InsertMode {
 #[derive(Debug, Clone)]
 pub struct InsertMutation {
     pub mode: InsertMode,
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
 }
@@ -1215,6 +1222,7 @@ pub struct InsertMutation {
 /// (the parser spells a bare `name` that way; see [`Expr::mutation_property`]).
 #[derive(Debug, Clone)]
 pub struct UpdateMutation {
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
     pub predicate: Expr,
@@ -1223,6 +1231,7 @@ pub struct UpdateMutation {
 /// `delete T where <predicate>`, the predicate shaped as in [`UpdateMutation`].
 #[derive(Debug, Clone)]
 pub struct DeleteMutation {
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub predicate: Expr,
 }

@@ -41,6 +41,5 @@ Nothing enforces the first two:
 
 ## Status
 
-The option comes from the draft
-[graph shallow clone RFC](../../rfcs/2026-11-10-graph-shallow-clone.md). It has
-no test on S3 yet and carries no stability promise until that RFC is accepted.
+The option is a preview. It has no test on S3 yet and carries no stability
+promise.

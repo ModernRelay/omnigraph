@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "S3 apply on an empty root"
+expected = "Released apply marker at the same key"
+varying = "lock_id, created_at, pid, release_id"
+
+[files]
+"body.json" = "64cc0aaea42a09adbf812b9ec68a5a13402af16503f54f70e2d85f2d15c9a9aa"

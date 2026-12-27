@@ -483,7 +483,7 @@ pub(super) async fn invocations() {
                 actor,
                 "read",
                 "/queries/find_person",
-                json!({"params":{"name":"Alice"}}),
+                json!({"expect_mutation":false,"params":{"name":"Alice"}}),
                 read,
             )
             .await;
@@ -495,7 +495,7 @@ pub(super) async fn invocations() {
                 actor,
                 "change",
                 "/queries/add_person",
-                json!({"params":{"name":actor}}),
+                json!({"expect_mutation":true,"params":{"name":actor}}),
                 write,
             )
             .await;

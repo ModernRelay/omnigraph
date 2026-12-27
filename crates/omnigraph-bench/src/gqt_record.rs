@@ -1,9 +1,10 @@
-//! Scenario-specific GQT authority records; legacy serializers stay unchanged.
+//! Canonical records for measured GQT operations and concurrent blocks.
 use crate::case::{Backend, ResetMode};
 use crate::dataset_cache::{DatasetManifestV1, validate_manifest_evidence};
 use crate::driver::Driver;
 use crate::gqt_case::{
-    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, Target, started_server, validate_point_spec,
+    BlockRun, GqtPointIdentityV1, MAX_EXPANDED_STEPS, PageCacheTreatment, Target,
+    validate_point_spec,
 };
 use crate::gqt_evidence::PreparationProofV2;
 use crate::gqt_runner::{
@@ -406,7 +407,7 @@ pub fn build_any(
     };
     let record = assemble(execution, invocation, terminal)?;
     let record = ConcurrentRunRecordV1 {
-        format_version: 1,
+        format_version: RUN_RECORD_FORMAT_VERSION,
         driver: Driver::ClosedLoop,
         claim_grade: false,
         warmup_seconds: run.warmup_seconds,
@@ -562,10 +563,10 @@ fn assemble(
         }
     };
     Ok(GqtRunRecordV1 {
-        format_version: 1,
+        format_version: RUN_RECORD_FORMAT_VERSION,
         invocation,
         run: GqtRunIdentityV1 {
-            point_identity_version: 1,
+            point_identity_version: crate::POINT_IDENTITY_VERSION,
             point_id: execution.point_id.clone(),
             point_name: execution.point_name.clone(),
             case_id: execution.case_id.clone(),
@@ -595,14 +596,14 @@ fn assemble(
         measurements: GqtMeasurementsV1 {
             wall_clock: summarize(&execution.samples)?,
             raw_samples: execution.samples.clone(),
-            layer_presence: layer_presence(execution.bound.identity.environment.target),
+            layer_presence: layer_presence(&execution.bound.identity),
             claim_policy: ClaimPolicyV1 {
                 floor_multiplier_millis: DEFAULT_FLOOR_MULTIPLIER_MILLIS,
             },
         },
     })
 }
-fn summarize(samples: &[GqtRepObservation]) -> RecordResult<WallClockSummaryV1> {
+pub(crate) fn summarize(samples: &[GqtRepObservation]) -> RecordResult<WallClockSummaryV1> {
     if samples.is_empty() {
         return Err(error("empty acquisition"));
     }
@@ -670,9 +671,9 @@ fn validate_concurrent_with_proof(r: &ConcurrentRunRecordV1) -> RecordResult<Pre
     let spec = &r.record.run.run_spec;
     let runs_a_block = match spec.environment.target {
         Target::Engine => spec.protocol.reset != ResetMode::Clone,
-        Target::Server => started_server(Target::Server, spec.protocol.reset),
+        Target::Server => spec.protocol.reset == ResetMode::Clone,
     };
-    if r.format_version != 1
+    if r.format_version != RUN_RECORD_FORMAT_VERSION
         || r.driver != Driver::ClosedLoop
         || r.claim_grade
         || r.sweep != spec.sweep
@@ -735,8 +736,8 @@ fn validate_with_proof(
     let point = typed_sha256(&r.run.run_spec).map_err(error)?;
     let spec = &r.run.run_spec;
     validate_point_spec(spec).map_err(error)?;
-    if r.format_version != 1
-        || r.run.point_identity_version != 1
+    if r.format_version != RUN_RECORD_FORMAT_VERSION
+        || r.run.point_identity_version != crate::POINT_IDENTITY_VERSION
         || spec.identity_version != 1
         || point != r.run.point_id
         || r.run.point_name
@@ -784,12 +785,22 @@ fn validate_with_proof(
         _ => return Err(error("invalid acquisition terminal")),
     }
     if r.measurements.wall_clock != summarize(&r.measurements.raw_samples)?
-        || r.measurements.layer_presence != layer_presence(spec.environment.target)
+        || r.measurements.layer_presence != layer_presence(spec)
         || r.measurements.claim_policy.floor_multiplier_millis != DEFAULT_FLOOR_MULTIPLIER_MILLIS
     {
         return Err(error("measurement summary or presence mismatch"));
     }
+    let evicted = spec.environment.page_cache == PageCacheTreatment::Evicted;
     for (i, s) in r.measurements.raw_samples.iter().enumerate() {
+        match s.page_cache {
+            Some(witness) if evicted && witness.cold() => {}
+            None if !evicted => {}
+            _ => {
+                return Err(error(
+                    "a page-cache-cold sample carries the eviction's witness with files advised and no byte of them left resident, and no other sample carries one",
+                ));
+            }
+        }
         if let (Some(logical), Some(control)) = (&s.logical_store_calls, &s.control_store_calls) {
             validate_call_totals(i, logical.manifest, logical.table, control)?;
         }
@@ -888,9 +899,9 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
         GqtEvidence::Served(sut) => {
             let receipt = &sut.receipt;
             sut.validate()?;
-            if started_server(Target::Server, spec.protocol.reset) {
+            if spec.protocol.reset != ResetMode::None {
                 return Err(error(
-                    "a deployment receipt names a server an operator provisioned, and reset: clone (or the older reset: rebuild) a server the run starts",
+                    "a deployment receipt requires reset: none for a provisioned server. A server the run starts uses reset: clone",
                 ));
             }
             if receipt.backend != spec.environment.backend
@@ -942,15 +953,15 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
             if base.recipe_sha256 != spec.dataset_recipe_sha256
                 || base.summary.logical_content_sha256 != spec.dataset_logical_digest
                 || base.summary.algorithm != spec.dataset_identity_algorithm
-                || !started_server(Target::Server, spec.protocol.reset)
-                || base.cluster.is_some() != (spec.protocol.reset == ResetMode::Clone)
+                || spec.protocol.reset != ResetMode::Clone
+                || base.cluster.is_none()
                 || r.measurements
                     .raw_samples
                     .iter()
                     .any(|sample| sample.peak_rss_bytes.is_none())
             {
                 return Err(error(
-                    "base binding mismatch (a server point under reset: clone names its frozen cluster root, one under the older reset: rebuild names none), or a sample without its server's peak memory",
+                    "base binding mismatch (a server point under reset: clone names its frozen cluster root), or a sample without its server's peak memory",
                 ));
             }
             Ok(PreparationProofV2::OwnedServer { server_sha256 })
@@ -958,9 +969,14 @@ fn validate_target_evidence(r: &GqtRunRecordV1) -> RecordResult<PreparationProof
     }
 }
 
-pub(crate) fn layer_presence(target: Target) -> MeasurementLayerPresenceV1 {
+/// The record's presence statements for the point: the server target exposes
+/// no counters, and the page-cache eviction is observed on exactly the points
+/// whose run asked for it and otherwise not requested, the unwritten default
+/// an earlier record of any target or store reads as.
+pub(crate) fn layer_presence(spec: &GqtPointIdentityV1) -> MeasurementLayerPresenceV1 {
     let mut presence = v1_layer_presence();
-    if target == Target::Server {
+    let environment = &spec.environment;
+    if environment.target == Target::Server {
         let absent = MeasurementPresenceV1::Absent {
             reason: MeasurementAbsenceReasonV1::ServerCountersNotExposed,
         };
@@ -970,35 +986,38 @@ pub(crate) fn layer_presence(target: Target) -> MeasurementLayerPresenceV1 {
         presence.physical.request_timing = absent;
         presence.physical.concurrency_witness = absent;
     }
+    presence.page_cache_eviction = match environment.page_cache {
+        PageCacheTreatment::Evicted => MeasurementPresenceV1::Observed,
+        PageCacheTreatment::Uncontrolled => page_cache_eviction_not_requested(),
+    };
     presence
 }
 
-/// Closed archive dispatch keeps the exact historical field ordering intact.
+/// A measurement contains either one selected operation or a concurrent block.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "expected a GQT operation or concurrent block benchmark record"
+)]
 pub enum AnyRunRecordV1 {
-    Legacy(Box<RunRecordV1>),
     Gqt(Box<GqtRunRecordV1>),
     Concurrent(Box<ConcurrentRunRecordV1>),
 }
 impl AnyRunRecordV1 {
-    pub fn invocation(&self) -> &InvocationIdentityV1 {
+    pub fn record(&self) -> &GqtRunRecordV1 {
         match self {
-            Self::Legacy(r) => &r.invocation,
-            Self::Gqt(r) => &r.invocation,
-            Self::Concurrent(r) => &r.record.invocation,
+            Self::Gqt(r) => r,
+            Self::Concurrent(r) => &r.record,
         }
     }
+    pub fn invocation(&self) -> &InvocationIdentityV1 {
+        self.record().invocation()
+    }
     pub fn point_id(&self) -> &str {
-        match self {
-            Self::Legacy(r) => &r.run.point_id,
-            Self::Gqt(r) => &r.run.point_id,
-            Self::Concurrent(r) => &r.record.run.point_id,
-        }
+        self.record().point_id()
     }
     pub fn validate(&self) -> RecordResult<()> {
         match self {
-            Self::Legacy(r) => validate_run_record(r),
             Self::Gqt(r) => validate(r),
             Self::Concurrent(r) => validate_concurrent(r),
         }
@@ -1007,14 +1026,6 @@ impl AnyRunRecordV1 {
 pub trait AuthorityRecord: Serialize {
     fn invocation(&self) -> &InvocationIdentityV1;
     fn validate_authority(&self) -> RecordResult<()>;
-}
-impl AuthorityRecord for RunRecordV1 {
-    fn invocation(&self) -> &InvocationIdentityV1 {
-        &self.invocation
-    }
-    fn validate_authority(&self) -> RecordResult<()> {
-        validate_run_record(self)
-    }
 }
 impl AuthorityRecord for GqtRunRecordV1 {
     fn invocation(&self) -> &InvocationIdentityV1 {
@@ -1062,11 +1073,6 @@ pub fn parse(bytes: &[u8]) -> RecordResult<AnyRunRecordV1> {
         return Err(error("record is not canonical"));
     }
     Ok(record)
-}
-impl From<RunRecordV1> for AnyRunRecordV1 {
-    fn from(r: RunRecordV1) -> Self {
-        Self::Legacy(Box::new(r))
-    }
 }
 impl From<GqtRunRecordV1> for AnyRunRecordV1 {
     fn from(r: GqtRunRecordV1) -> Self {

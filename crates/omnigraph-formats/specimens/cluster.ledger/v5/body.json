@@ -1,0 +1,1 @@
+{"version":5,"admission_stamp":{"lock_id":"01JBQZ0000000000000000ABCE","generation":1},"ledger_id":"01JBQZ0000000000000000ABCD","next_sequence":1,"deployment_results":[],"state_revision":1,"applied_revision":{"schema_contracts":{},"result_revision":0,"config_digest":null,"resources":{}},"resource_statuses":{},"approval_records":{},"recovery_records":{},"observations":{}}

@@ -1,5 +1,5 @@
 //! The durable read-through contract as test bodies over a caller's stores:
-//! the rows of the graph shallow clone RFC's storage contract that hold on
+//! the rows of the graph shallow clone ADR's storage contract that hold on
 //! every instance, written once and run by the local tests of this crate and
 //! by the engine's S3 integration tests (`s3_storage::`) over a bucket. A
 //! [`Fixture`] gives each body a fresh base holding named objects and a fresh,

@@ -45,6 +45,53 @@ that crosses a schema boundary returns `409` with reason
 `schema_boundary`; take a new baseline instead of treating either response
 as an empty change.
 
+## Compare copies in Rust
+
+The embedded Rust SDK can check a rebuilt graph against its source, even
+when they have different commit histories. Open each root separately.
+
+```rust
+use omnigraph::db::{ReadTarget, SnapshotId};
+
+let source = original.fingerprint(ReadTarget::branch("main")).await?;
+let copy = rebuilt.fingerprint(ReadTarget::branch("main")).await?;
+assert_eq!(source.algorithm, copy.algorithm);
+assert_eq!(source.graph_digest, copy.graph_digest);
+
+let pinned = ReadTarget::snapshot(SnapshotId::new(&source.commit_id));
+let again = original.fingerprint(pinned).await?;
+assert_eq!(source.graph_digest, again.graph_digest);
+```
+
+Compare the algorithm first. Different algorithms are incomparable. For
+`og-logical-v1`, a matching graph digest gives cryptographic evidence that
+the accepted schema and every logical row agree. On a mismatch, compare
+`schema_digest` and the entries in `types`. Each entry gives the kind,
+name, live row count and content digest, including for empty types.
+
+Generated IDs, key order, edge direction and managed Blob bytes matter.
+An external Blob contributes only its URI, offset and length. The read
+never opens the external object. Keep reports private because they reveal
+row counts and content equality.
+
+Each result names the captured commit. A branch selection also records
+its name and the lifetime ID when available. A later write can advance the
+branch during the read. For multiple branches, check the branch inventory,
+lifetimes and heads separately. There is no atomic cut across roots or
+branches. A historical read uses the schema accepted at that commit and
+fails if the complete view is unavailable.
+
+Each handle can reuse earlier reads by branch or commit ID. For a set of
+related branches, fingerprint their common base first on each root, then
+read the pinned commits on those same handles. Allow for a full scan when
+the engine cannot prove which rows changed.
+
+A fingerprint shares the local export slot with exports and change
+baselines. The operation returns a resource error on contention, after
+15 minutes, or above the memory budgets of 256 MiB per decoded batch
+including Blob buffers and 512 MiB per fingerprint tree across all types.
+A failed read returns no report.
+
 ## Compare two points
 
 ```bash
@@ -91,7 +138,9 @@ fragments that hold them, not the table's size, and stays flat across a
 compaction. That pairing applies when the `from` side is on the `to` side's
 history with no merge commit after it: a branch review whose merge base is on
 the source's first-parent history, and a two-point diff whose `to` names a
-branch whose first-parent chain holds `from`. A merge, a fast forward included,
+branch, or a published commit of a live branch, whose first-parent chain holds
+`from`. A `to` that names an unpublished proposal, an unattached snapshot or a
+commit whose branch was deleted compares every row. A merge, a fast forward included,
 can give a type the merged branch's rows, whose history never passed through
 `from`. A diff of two diverged heads compares every row of each changed type,
 and so do a review of a branch that has merged its target since the fork, a

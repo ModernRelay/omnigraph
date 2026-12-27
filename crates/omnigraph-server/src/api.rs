@@ -1,5 +1,5 @@
 //! HTTP wire DTOs. The types and their engine-result -> DTO mappings live
-//! in the shared `omnigraph-api-types` crate (RFC-009 Phase 2) so the CLI
+//! in the shared `omnigraph-api-types` crate (RFC-009) so the CLI
 //! and server share one definition; re-exported here so every
 //! `omnigraph_server::api::*` path (handlers, the OpenApi schema list,
 //! CLI imports) keeps resolving unchanged. Only `query_catalog_entry`

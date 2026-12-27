@@ -24,7 +24,6 @@ impl TypeIndex {
         }
     }
 
-    /// Get or insert a string ID, returning its dense index.
     pub(crate) fn get_or_insert(&mut self, id: &str) -> u32 {
         if let Some(&idx) = self.id_to_dense.get(id) {
             return idx;

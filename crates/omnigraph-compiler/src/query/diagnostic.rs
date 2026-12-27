@@ -1,4 +1,4 @@
-//! The one shape every query compile diagnostic takes (RFC 0047, "Diagnostics
+//! The one shape every query compile diagnostic takes (ADR 0047, "Diagnostics
 //! contract"): a stable code, where the failure is (a source position, or the
 //! stage and expression when it is post-parse), what was expected or
 //! violated, and one concrete fix. The reader is an agent that treats an

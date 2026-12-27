@@ -1,4 +1,4 @@
-//! Stored shape (internal-schema stamp 14). A row is three columns: `object_id`,
+//! Stored shape. A row is three columns: object_id,
 //! `object_type`, and `record`, a Lance packed struct holding every other field
 //! of [`manifest_schema`] row-major in one column, so a scan reads one column's
 //! pages for the record instead of one per field. Lance's packed struct has no
@@ -18,8 +18,7 @@
 //! of a `table` row and `replaced_at`; a `history_block` row fills `block_id`,
 //! `first_slot`, `last_slot`, `generation` and `parent_commit_id`, a
 //! `history_merge` row `block_id`, `first_slot`, `last_slot`, `generation` and
-//! `merged_parent_commit_id`; the fields of the other row types are null. A
-//! stamp-14 record lacks the three registry children, read as null.
+//! merged_parent_commit_id. The fields of the other row types are null.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -44,7 +43,7 @@ pub(crate) const PACKED_STRUCT_KEY: &str = "lance-encoding:packed";
 
 /// The two top-level columns holding the schema contract's texts on the
 /// `schema_contract` row: the `.pg` source and the IR JSON, byte-exact. Null on
-/// every other row; absent from the flat shape and from stamp 12.
+/// every other row.
 pub const SCHEMA_CONTENT_COLUMNS: [&str; 2] = ["schema_source", "schema_ir"];
 
 fn schema_content_field(name: &str) -> Field {
@@ -85,7 +84,6 @@ impl FieldType {
     }
 }
 
-/// The fields of a `table` row.
 pub(crate) const TABLE_FIELDS: [(&str, FieldType); 10] = [
     ("location", FieldType::Utf8),
     ("metadata", FieldType::Utf8),
@@ -126,7 +124,7 @@ pub(crate) const REPLACED_FIELDS: [(&str, FieldType); 2] = [
 /// The fields a `history_block` or `history_merge` row holds beside the
 /// commit fields it reuses: the block, and the run of slots the row describes
 /// (a merge row's one slot is both ends). Stamp 15 added them after
-/// [`REPLACED_FIELDS`], so a stamp-14 record lacks exactly these children.
+/// REPLACED_FIELDS.
 pub(crate) const REGISTRY_FIELDS: [(&str, FieldType); 3] = [
     ("block_id", FieldType::Utf8),
     ("first_slot", FieldType::UInt64),
@@ -428,16 +426,6 @@ pub(crate) fn expand_record(
     for (bit, (name, field_type)) in fields.iter().enumerate() {
         let mask = 1u32 << bit;
         let Some(child) = record.column_by_name(name) else {
-            if REGISTRY_FIELDS.iter().any(|(registry, _)| registry == name) {
-                columns.push(match field_type {
-                    FieldType::Utf8 => Arc::new(StringArray::new_null(present.len())) as ArrayRef,
-                    FieldType::UInt64 => {
-                        Arc::new(arrow_array::UInt64Array::new_null(present.len()))
-                    }
-                    FieldType::Int64 => Arc::new(arrow_array::Int64Array::new_null(present.len())),
-                });
-                continue;
-            }
             return Err(OmniError::manifest_internal(format!(
                 "manifest record struct is missing child '{name}'"
             )));

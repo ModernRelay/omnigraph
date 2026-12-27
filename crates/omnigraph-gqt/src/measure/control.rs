@@ -5,8 +5,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use omnigraph::error::{OmniError, Result as OmniResult};
-use omnigraph::storage::{ListDirBounds, StorageAdapter};
+use omnigraph::storage::{ListDirBounds, StorageAdapter, StorageError, StorageResult};
 
 use super::{LIST_PAGE, MEASURE, Measure, Object, Started, failed, verb_of};
 
@@ -74,13 +73,13 @@ impl MeasuredAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-        result: OmniResult<Option<T>>,
+        result: StorageResult<Option<T>>,
         started: Started,
         len: impl FnOnce(&T) -> usize,
-    ) -> OmniResult<Option<T>> {
+    ) -> StorageResult<Option<T>> {
         let (verb, bytes) = match &result {
             Ok(Some(value)) => ("get", len(value) as u64),
-            Err(OmniError::ResourceLimitExceeded { actual, .. }) => ("get", *actual),
+            Err(StorageError::ResourceLimit { actual, .. }) => ("get", *actual),
             Ok(None) | Err(_) => ("get_failed", 0),
         };
         let range = Some(format!("0-{}", max_bytes.saturating_add(1)));
@@ -91,9 +90,9 @@ impl MeasuredAdapter {
     /// A listing: one `list` per page of the entries it returned, at least
     /// one, `list_failed` when the store refused it (a bound the adapter
     /// enforced after a served listing is not a refusal).
-    async fn note_listing(&self, started: Started, uri: &str, result: &OmniResult<Vec<String>>) {
+    async fn note_listing(&self, started: Started, uri: &str, result: &StorageResult<Vec<String>>) {
         let served = match result {
-            Ok(_) | Err(OmniError::ResourceLimitExceeded { .. }) => true,
+            Ok(_) | Err(StorageError::ResourceLimit { .. }) => true,
             Err(_) => false,
         };
         self.note(&started, verb_if("list", served), uri, 0);
@@ -107,7 +106,7 @@ impl MeasuredAdapter {
 
 #[async_trait]
 impl StorageAdapter for MeasuredAdapter {
-    async fn read_text(&self, uri: &str) -> OmniResult<String> {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         let started = self.begin(0).await;
         let result = self.inner.read_text(uri).await;
         let bytes = result.as_ref().map_or(0, |text| text.len() as u64);
@@ -116,7 +115,7 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
-    async fn read_text_if_exists(&self, uri: &str) -> OmniResult<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         let started = self.begin(0).await;
         let result = self.inner.read_text_if_exists(uri).await;
         let (verb, bytes) = match &result {
@@ -131,7 +130,7 @@ impl StorageAdapter for MeasuredAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> OmniResult<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let started = self.begin(0).await;
         let result = self.inner.read_text_if_exists_bounded(uri, max_bytes).await;
         self.note_bounded_read(uri, max_bytes, result, started, String::len)
@@ -142,7 +141,7 @@ impl StorageAdapter for MeasuredAdapter {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> OmniResult<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         let started = self.begin(0).await;
         let result = self
             .inner
@@ -152,7 +151,7 @@ impl StorageAdapter for MeasuredAdapter {
             .await
     }
 
-    async fn write_text(&self, uri: &str, contents: &str) -> OmniResult<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         let bytes = contents.len() as u64;
         let started = self.begin(bytes).await;
         let result = self.inner.write_text(uri, contents).await;
@@ -160,7 +159,7 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> OmniResult<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         let bytes = contents.len() as u64;
         let started = self.begin(bytes).await;
         let result = self.inner.write_bytes(uri, contents).await;
@@ -170,7 +169,7 @@ impl StorageAdapter for MeasuredAdapter {
 
     /// One conditional `put`; the store refusing it (the object exists) is
     /// `put_failed`.
-    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> OmniResult<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         let bytes = contents.len() as u64;
         let started = self.begin(bytes).await;
         let result = self.inner.write_text_if_absent(uri, contents).await;
@@ -179,7 +178,7 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
-    async fn exists(&self, uri: &str) -> OmniResult<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         let started = self.begin(0).await;
         let result = self.inner.exists(uri).await;
         let verb = verb_if("head", matches!(result, Ok(true)));
@@ -193,7 +192,7 @@ impl StorageAdapter for MeasuredAdapter {
 
     /// The in-memory store has no rename: a `copy` then the `delete` of the
     /// source. A refusal is logged as the copy's.
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> OmniResult<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         let started = self.begin(0).await;
         let result = self.inner.rename_text(from_uri, to_uri).await;
         self.note(&started, verb_of("copy", &result), from_uri, 0);
@@ -204,14 +203,14 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
-    async fn delete(&self, uri: &str) -> OmniResult<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         let started = self.begin(0).await;
         let result = self.inner.delete(uri).await;
         self.note(&started, verb_of("delete", &result), uri, 0);
         result
     }
 
-    async fn list_dir(&self, dir_uri: &str) -> OmniResult<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         let started = self.begin(0).await;
         let result = self.inner.list_dir(dir_uri).await;
         self.note_listing(started, dir_uri, &result).await;
@@ -223,7 +222,7 @@ impl StorageAdapter for MeasuredAdapter {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: ListDirBounds,
-    ) -> OmniResult<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         let started = self.begin(0).await;
         let result = self
             .inner
@@ -233,7 +232,7 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
-    async fn read_text_versioned(&self, uri: &str) -> OmniResult<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         let started = self.begin(0).await;
         let result = self.inner.read_text_versioned(uri).await;
         let bytes = result.as_ref().map_or(0, |(text, _)| text.len() as u64);
@@ -242,12 +241,33 @@ impl StorageAdapter for MeasuredAdapter {
         result
     }
 
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        // A versioned read uses a plain GET. An oversized object is
+        // refused from its metadata before the body is read.
+        let started = self.begin(0).await;
+        let result = self
+            .inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await;
+        let (verb, bytes) = match &result {
+            Ok(Some((text, _))) => ("get", text.len() as u64),
+            Err(StorageError::ResourceLimit { .. }) => ("get", 0),
+            Ok(None) | Err(_) => ("get_failed", 0),
+        };
+        self.note_read(started, verb, uri, bytes, None).await;
+        result
+    }
+
     async fn write_text_if_match(
         &self,
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> OmniResult<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let bytes = contents.len() as u64;
         let started = self.begin(bytes).await;
         let result = self
@@ -261,7 +281,7 @@ impl StorageAdapter for MeasuredAdapter {
 
     /// Logged as its listing alone: the deletes that follow are as many as
     /// the listing found, unknown here (README, the control realm's limits).
-    async fn delete_prefix(&self, prefix_uri: &str) -> OmniResult<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         let started = self.begin(0).await;
         let result = self.inner.delete_prefix(prefix_uri).await;
         self.note(&started, verb_of("list", &result), prefix_uri, 0);
@@ -334,6 +354,30 @@ mod tests {
             .read_text_versioned("r/__init_claim.json")
             .await
             .unwrap();
+        assert_eq!(
+            adapter
+                .read_text_versioned_if_exists_bounded("r/__init_claim.json", 2)
+                .await
+                .unwrap(),
+            Some(("{}".to_owned(), version.clone()))
+        );
+        assert!(matches!(
+            adapter
+                .read_text_versioned_if_exists_bounded("r/__init_claim.json", 1)
+                .await,
+            Err(super::StorageError::ResourceLimit {
+                actual: 2,
+                limit: 1,
+                ..
+            })
+        ));
+        assert!(
+            adapter
+                .read_text_versioned_if_exists_bounded("r/_schema.ir.json", 4)
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(
             adapter
                 .write_text_if_match("r/__init_claim.json", "{ }", &version)
@@ -420,6 +464,9 @@ mod tests {
                     2
                 ),
                 ("get", "control_claim", "r/__init_claim.json", None, 2),
+                ("get", "control_claim", "r/__init_claim.json", None, 2),
+                ("get", "control_claim", "r/__init_claim.json", None, 0),
+                ("get_failed", "control_schema", "r/_schema.ir.json", None, 0),
                 ("put", "control_claim", "r/__init_claim.json", None, 3),
                 (
                     "put_failed",

@@ -32,7 +32,7 @@ edits.
 
 > **Remote checks.** Use `POST /graphs/{graph_id}/load/ndjson/check` for raw NDJSON
 > (the CLI route) or `POST /graphs/{graph_id}/load/check` for a JSON envelope.
-> Both routes only validate. Omit the `check` flag. Servers through 0.18.1 refuse
+> HTTP requests with a `check` flag are rejected. Servers through 0.18.1 refuse
 > these routes. Upgrade both ends and never fall back to a write route.
 > The 0.18.0 and 0.18.1 CLIs send `check=true` to a write route. Servers before
 > 0.18.0 can ignore it and **publish the batch**, even under HTTP contract `0.14`.
@@ -46,7 +46,9 @@ edits.
 > (`on_error=skip` on either NDJSON route) rejects each fault one record carries by line (a bad line, an
 > unknown type or property, a missing required property or key, a value its type or `@range`,
 > `@check` or an enum refuses) and each edge to a rejected node (`endpoint rejected at line N`),
-> and loads the rest as one commit, refusing entirely past `N`. A load that rejects every record
+> and loads the rest as one commit, refusing entirely past `N`. If a rejected node's explicit
+> `id` and `@key` identify different nodes, edges to either ID are rejected, even when an
+> older node exists. Each rejected record counts once. A load that rejects every record
 > makes no commit (`status: nothing_published`): read `status`, not the exit code, to know data
 > loaded. A fault of the set (duplicate key, an edge whose endpoint exists nowhere) is never
 > skipped, and `skip` is refused with `--mode overwrite`. Every JSONL door answers one report:
@@ -67,7 +69,8 @@ edits.
 > ids than that is refused and cannot be split. The strict NDJSON
 > input path also limits its request body and decoded Arrow memory to 32 MiB,
 > including `overwrite`; ordinary streamed overwrite can exceed the keyed
-> envelope. Check the selected transport's limits before splitting an import.
+> envelope. Every JSON load still caps each vector column at `write_max_bytes`,
+> even when all its cells are null.
 > A JSONL source over `load_source_max_bytes` (default 32 MiB) is refused from
 > its length before it is read or parsed, at every door (CLI file, HTTP load
 > and check routes, MCP `load`), as `resource_limit` `load_source_bytes`;
@@ -132,11 +135,12 @@ JSONL format:
   string such as `["alice","bob"]`; omit `id` or supply exactly that value. An
   unkeyed edge gets a generated id unless top-level `id` supplies one.
 
-`data` holds user properties. On new graphs, `data.id` is a declared user
-property and `data.__id` is refused. A legacy graph (physical `id`/`src`/`dst`)
-also accepts `data.id` as identity when top-level `id` is absent; supplying
-both identity placements is refused.
-Exports put entity `id` at the top level on both vintages.
+`data` holds user properties. Use `data.id` only for a declared property.
+`data.__id` is refused. Load and export use top-level `id` for identity.
+Use exact node ids in `from` and `to`. Imports never rewrite endpoints or
+accept padded numeric ids for numeric keys. All modes reject duplicate
+members, unknown fields and mistyped nullable values. Use explicit null to
+clear a nullable property.
 
 `Date` accepts integer day counts or calendar-date strings; a datetime string is
 refused. `DateTime` accepts integer millisecond counts or datetime strings; a
@@ -234,11 +238,13 @@ Use `--from` for anything you want reviewed before it touches `main`.
 
 Long-lived branches compound merge risk. The usual flow is: create → load →
 verify → `merge --delete-branch`, all in the same session. Source deletion only
-happens after a successful merge publication.
+happens after a successful merge publication, and keeps a branch that took a
+write during the merge (`branch_deleted: false`, code `precondition_failed`).
 
 Deleting a parent branch is supported while descendants remain. Logical deletion
 retains the native history descendants need; only explicit `cleanup` reclaims
-unretained table versions, deleted branches' refs and table forks.
+unretained table versions and retired graph branches' refs and trees.
+Native Lance branches on individual tables stay intact.
 `optimize` does not perform that collection.
 
 ### Merge conflicts

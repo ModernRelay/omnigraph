@@ -12,7 +12,7 @@ discussion: https://github.com/ModernRelay/omnigraph/issues/1713
 supersedes: []
 superseded_by: []
 blocked_on:
-  - "Enforcement requires an upgrade that excludes unsupported writers, including already-open handles."
+  - "Enforcement requires a new graph format, so existing graphs must be rebuilt by export and load."
   - "Installation requires crash recovery and historical resolution of the exact accepted assertion revision."
 ---
 
@@ -78,7 +78,7 @@ first rely on the result.
 | Branch integration | Configure [lakeFS pre-merge hooks](#lakefs-actions-and-hooks) or inspect [Dolt merge constraint violations](https://www.dolthub.com/docs/sql-reference/version-control/dolt-system-tables/) | A hook can block promotion. Dolt exposes violations introduced by combining edits so the author can resolve them |
 
 In Omnigraph today, a team can give one trusted service exclusive permission
-to publish. Where an operation supports an [unpublished commit](2026-10-10-unpublished-graph-commits.md),
+to publish. Where an operation supports an [unpublished commit](../adr/2026-10-10-unpublished-graph-commits.md),
 the service can run stored reads against its ID and publish that ID only
 on success. This approach leaves a gap for a [merge that changes only
 lineage](#which-merges-need-a-decision). The service must also control
@@ -690,9 +690,9 @@ Enforcement cannot depend on creating an unpublished commit.
    with the same head and authority can retain the decision. Preserve
    stricter version checks where already required, including schema apply.
 
-Mutations, loads and Blob writes need a new comparison. They can carry a
-prepared write onto a newer head when no row changed, and installing a
-rule changes no row. Capture the requirement revision with the write's
+Mutations, loads and Blob writes need a new comparison. They can [carry a
+prepared write](../adr/2026-11-10-writes-carried-over-row-preserving-publications.md)
+onto a newer head when no row changed, and installing a rule changes no row. Capture the requirement revision with the write's
 other authority and refuse the carry when it differs. A merge and a
 proposal publication already require the exact head they prepared against.
 
@@ -724,7 +724,7 @@ schema checks. A dry run takes neither branch gate.
 
 When a write creates its destination, branch creation and publication
 are separate operations (D14). This applies to [loads with `--from`](../user/branching/index.md)
-and, where supported, [mutations that create a branch](https://github.com/ModernRelay/omnigraph/blob/f058f13c28e5a1cfa0dcf04591a4c727a90b8706/docs/user/mutations/conditional.md#create-the-branch-with-the-first-write).
+and [mutations that create a branch](../user/mutations/conditional.md#create-the-branch-with-the-first-write).
 A checked load simulates a new branch over the selected base without
 inheriting the base's requirements. If the real load creates the branch
 and then fails, the branch remains and the response reports partial
@@ -864,18 +864,27 @@ A later compiler or grammar change (D25, D26) must preserve those
 semantics, explicitly migrate the rule under review or refuse to
 evaluate it. An unreadable rule cannot become an empty result.
 
-Installing definitions requires a graph format boundary that every
-unsupported reader and writer refuses, including direct and offline
-clients. Prove refusal for already-open handles as well as fresh opens.
-Use the coordinated upgrade model (D23). Drain old processes and
-in-flight attempts, exclude their return and cover every writable branch
-before admitting traffic. A [stamp on main alone](#which-recovery-assumptions-have-evidence)
-cannot fence an independent branch publication. Preserve exclusion
-through interrupted activation and recovery. A server capability cannot
-protect direct writes. Follow the [storage upgrade rules](../dev/versioning.md#graph-storage).
-Normal publication cannot raise a storage stamp. Where an explicit
-upgrade is unavailable, refuse installation on the older format. Until
-predecessor tests pass, ship file audits only.
+Every writer on a graph must check its rules, including direct and offline
+clients. [One that does not](#which-recovery-assumptions-have-evidence)
+invalidates later decisions as well as its own. A server capability cannot
+protect direct writes. A stamp raised on `main` cannot stop a handle that
+is already open from publishing to another branch.
+
+Therefore introduce enforcement with a new [graph format
+stamp](../dev/versioning.md#graph-storage). A release accepts only its
+current stamp, and there is no in-place conversion. Only a release that
+checks rules can create or open such a graph, so an unaware writer never
+holds a handle to one. Land the stamp and the checks together, since a
+stamp identifies an encoding and not a release (G16). Initialization writes
+an explicit empty revision. Every commit then has a revision, and a missing
+one is always an error.
+
+This costs existing users a [rebuild](../dev/versioning.md#rebuild) by
+export and load, which drops history, other branches and schema identity.
+Batch it with another format change if one is due. Converting graphs in
+place would keep their history. It would also have to exclude old writers
+on every branch through an interrupted activation. File audits need no new
+format and ship first.
 
 Removing a requirement uses the same deployment workflow. Older software
 may still reject retained revisions. A downgrade by export and reload
@@ -915,7 +924,7 @@ The next deployment could silently undo it. Keep one configuration owner.
 A standalone `main=FILE` flag would be short for one unfiltered file.
 Selecting a single declaration or adding a filter would require a second
 grammar. One explicit YAML value works for both deployment paths without
-reviving [implicit project configuration](0008-retire-omnigraph-yaml.md).
+reviving [implicit project configuration](../adr/0008-retire-omnigraph-yaml.md).
 
 ### A separate assertion declaration
 
@@ -1258,7 +1267,7 @@ The same revision gave these results on local storage.
 | Install a different revision under the same intent | Today's settlement evidence accepted it. Comparing the revision refused it |
 | Corrupt the GQ files after installation, then reopen | The stored rules still decided every write |
 | Read rules by commit ID after 40 more commits and `cleanup --keep 1` | The exact manifest version returned the original rules. The in-memory snapshot for that ID had none |
-| Read rules from a commit older than the first installation | Indistinguishable from a lost revision |
+| Read rules from a commit older than the first installation | Indistinguishable from a lost revision. An explicit empty revision at initialization removes the case |
 
 The prototype stores the revision as test-only manifest metadata. It has
 no storage stamp, ledger entry or rule-only intent. Nothing here covers
@@ -1291,7 +1300,7 @@ overflowed the default thread stack. It passed with the [CI stack setting](../..
 The [current ledger entry](../../crates/omnigraph-cluster/src/deployment.rs)
 records one outcome per graph. Branch-level recovery remains untested.
 
-For activation we gave a catalog writer a valid epoch and confirmed it
+To test activation in place we gave a catalog writer a valid epoch and confirmed it
 could publish. We then raised one manifest's stamp from 20 to a synthetic
 unsupported 21. We did this either before the next attempt or just after
 the [publisher](../../crates/omnigraph-catalog/src/publisher.rs) checked
@@ -1307,12 +1316,12 @@ behaved as follows.
 The later revision [checks main when opening a branch](https://github.com/ModernRelay/omnigraph/blob/971f44c9109f4c20fce4192dadc285e2d640e0f2/crates/omnigraph-catalog/src/layout.rs#L194-L211).
 A later change to main cannot invalidate a compare-and-set on a separate
 branch manifest. These tests force an ordering inside one process. They
-simulate an unreadable stamp, without defining a format or testing a
-real upgrade.
+simulate an unreadable stamp. They show why raising a stamp in place on
+`main` would not be enough.
 
 A stored revision alone protects nothing. With the citation rule stored
 on a disposable graph, the prototype refused an uncited claim and the
-unmodified 0.18.2 CLI published it. The revision was carried forward
+unmodified CLI from `main` published it. The revision was carried forward
 unchanged. The prototype then skipped the rule on an unrelated write,
 because pruning assumes every earlier publication was checked. Only a
 full audit found the claim. One unsupported writer therefore invalidates
@@ -1335,9 +1344,9 @@ full evaluation of the same final rows.
 | Proposals and history | Reopen prepared direct and merge commits. Use recorded origin even after source movement. Audit the same ID before and after successful publication. Reject expired IDs with and without source and require supplied reads for unattached snapshots |
 | Catalog and schema | Race a rule edit with a keyed write, a disjoint edit and metadata contention. Check rule-only feed blocks, archived revisions and non-inheritance after reopening a fork. Rebind supported renames for future writes while preserving historical refusals |
 | Deployment | Exercise source edits without YAML changes, omission, stale review, grant changes and promotion on dirty data. Advance only data and recheck on apply. Remove an invalid or over-budget rule while branches remain open |
-| Failpoints and recovery | Lose an install reply. Crash on both sides of publication, settlement and activation. Race late publication with settlement. Recover one verified revision without duplicate effects. Disconnect an admitted writer |
+| Failpoints and recovery | Lose an install reply. Crash on both sides of publication and settlement. Race late publication with settlement. Recover one verified revision without duplicate effects. Disconnect an admitted writer |
 | Policy | Refuse an effective rule edit with only `deploy`. Audit a permitted file and installed set without `invoke_query`. Deny unauthorized inspection and redact write evidence when any participating read grant is absent |
-| Predecessor journey | Race activation with a held writer on every writable branch. Interrupt the upgrade. Prove unsupported embedded, served and offline writers cannot publish after activation |
+| Format admission | Refuse the previous and next stamps on `main` and on named branches before any effect, embedded, served and direct. Find an explicit empty revision on a fresh graph's first commit. Export from the previous format, load and install rules |
 | Payment support | Before claiming support, compare each total to its payment, reject 120 against 100, allow equality, distinguish adjacent integers above the F64 precision boundary and refuse overflow |
 
 Extend the [DST storage-cost golden](../dev/testing.md#dst-storage-cost-golden).
@@ -1356,7 +1365,8 @@ deletes, cascades, Blob-only edits, missing indexes and merges.
    source at this stage. No persisted definitions or enforcement.
 2. Ship installed inspection and audits, configuration deployment,
    preview parity, pruning and enforcement on `main` together after
-   compatibility, recovery and contention tests pass. Reject unsupported
+   compatibility, recovery and contention tests pass. Raise the graph
+   format stamp in the same release. Reject unsupported
    destinations explicitly. Every path that can publish to `main` must
    honor the same requirements before installation is enabled.
 
@@ -1366,12 +1376,9 @@ remains open until GQ can express it exactly.
 
 ## Unresolved questions
 
-Which storage revision and archive representation will retain each
-commit's governing definitions? Activation could write an explicit empty
-revision, so that absence after it is always an error. How would a reader
-then recognize a commit from before activation? How will activation exclude already-open writers
-through interruption and restart? Resolve both before accepting the
-durable format. Supplied audits are independent of these choices.
+Which storage representation will retain each commit's governing
+definitions, including in the archive and after cleanup? Resolve this
+before accepting the durable format. Supplied audits are independent of it.
 
 ## Decision log
 
@@ -1380,6 +1387,10 @@ durable format. Supplied audits are independent of these choices.
   Install against an exact manifest version and record removal as an
   explicit empty revision. A combined prototype showed the failure each
   rule prevents.
+- 2026-12-27 — Introduce enforcement with a new format stamp instead of
+  activating it on existing graphs. Releases now accept one stamp and have
+  no upgrade command, so the stamp excludes every unaware writer. Existing
+  graphs need a rebuild.
 - 2026-12-27 — Select GQ files directly, with an optional declaration
   name and operation filter. Keep registration separate. Use the same
   YAML value for cluster and standalone deployment. Replace the earlier

@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Bind one work profile with fixed owner and auth UUIDs"
+expected = "Resolve the original owner, profile and generation"
+varying = "none"
+
+[files]
+"body.json" = "95ac703cd6a61ff69e2fede4635982369873cbb346e1a0dd2320edcc3f655a5e"

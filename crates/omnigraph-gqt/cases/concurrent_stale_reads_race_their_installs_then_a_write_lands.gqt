@@ -1,5 +1,6 @@
 # issue: none
 # notes: r1 and r2 park at their manifest listing holding the pre-publish coordinator; w1 publishes and installs; r2 then r1 refresh clones and install in turn. The later update and the final rows pin that no late install left an older state bound.
+# catalog: chain
 
 --- runner
 timeout_ms: 10000

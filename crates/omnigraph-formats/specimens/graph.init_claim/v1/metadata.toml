@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
+expected = "A standalone claim cannot authorize prepared cleanup"
+varying = "/attempt_id"
+
+[files]
+"body.json" = "eb17f4dbe786ddc343280f274d25fb6dc34982d505782c66c892b5f9214e1a17"

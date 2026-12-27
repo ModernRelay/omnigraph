@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Save a fake org_test session to an empty memory store"
+expected = "Restore principal_one and its expired fake tokens"
+varying = "none"
+
+[files]
+"body.json" = "820e893a79c479533d5d97458f739ace0e7c340526bdddaa32d82b8d8562c91f"

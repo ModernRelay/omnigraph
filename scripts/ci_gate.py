@@ -40,7 +40,6 @@ JOBS = {
     "fmt": PR_QUEUE_FULL_CI,
     "lint": PR_QUEUE_MAIN_PUSH_FULL_CI,
     "test": FULL_CI,
-    "storage_upgrade_compatibility": ALWAYS,
     "test_aws_feature": ALWAYS,
 }
 EVENTS = ("pull_request", "merge_group", "push", "workflow_dispatch")

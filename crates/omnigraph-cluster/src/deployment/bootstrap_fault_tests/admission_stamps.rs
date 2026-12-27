@@ -142,6 +142,57 @@ fn add_operation(record: &mut crate::OperationRecord) -> String {
 }
 
 #[tokio::test(start_paused = true)]
+async fn recovery_listing_failure_retains_its_cause_before_admission() {
+    use crate::{CLUSTER_RECOVERIES_DIR, DiagnosticSeverity};
+    use omnigraph_storage::{StorageFailure, StorageFailureKind};
+
+    let (_dir, bundle, store, adapter) = fixture();
+    initial_owner(&bundle, &store)
+        .await
+        .release_after_settlement()
+        .await
+        .unwrap();
+    adapter.writes.lock().unwrap().clear();
+    for (kind, cause) in [
+        (StorageFailureKind::Transient, "list timed out"),
+        (StorageFailureKind::Configuration, "list permission denied"),
+    ] {
+        *adapter.recovery_list_failure.lock().unwrap() = Some(StorageFailure::new(kind, cause));
+        let error = crate::serve::read_snapshot_with_store(&store)
+            .await
+            .unwrap_err();
+        let [error] = error.as_slice() else {
+            panic!("expected just the listing failure: {error:?}");
+        };
+        assert_eq!(error.code, "recovery_sidecar_read_error");
+        assert_eq!(error.path, CLUSTER_RECOVERIES_DIR);
+        assert_eq!(error.severity, DiagnosticSeverity::Error);
+        assert_eq!(error.storage_failure, Some(kind));
+        assert!(error.message.contains(cause), "{error:?}");
+        for purpose in [
+            ClusterAdmissionPurpose::Serve,
+            ClusterAdmissionPurpose::GraphOperation,
+            ClusterAdmissionPurpose::Deployment,
+        ] {
+            let refusal = acquire_with_store(&store, purpose).await.unwrap_err();
+            assert_eq!(&refusal, error);
+        }
+
+        let mut warnings = Vec::new();
+        crate::warn_pending_recovery_sidecars(&store, &mut warnings).await;
+        assert_eq!(
+            warnings,
+            [Diagnostic {
+                severity: DiagnosticSeverity::Warning,
+                ..error.clone()
+            }]
+        );
+        assert!(adapter.writes.lock().unwrap().is_empty());
+        adapter.assert_no_forbidden_calls().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn crash_between_control_stamps_preserves_the_winning_record_issue_1589() {
     for late_wins in [true, false] {
         let (_dir, bundle, store, adapter) = fixture();

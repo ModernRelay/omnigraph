@@ -4,7 +4,6 @@ use crate::ReadBudget;
 
 /// Comma-separated environment equivalent of repeated `--mcp-allowed-host`.
 pub const MCP_ALLOWED_HOSTS_ENV: &str = "OMNIGRAPH_MCP_ALLOWED_HOSTS";
-/// Environment equivalent of `--mcp-setup-url`.
 pub const MCP_SETUP_URL_ENV: &str = "OMNIGRAPH_MCP_SETUP_URL";
 
 /// Process boot settings for `/mcp`. Every tool is listed and admitted; the

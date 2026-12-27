@@ -125,7 +125,7 @@ impl EmbeddingConfig {
     }
 
     /// Build a config from explicit parts — the cluster `providers.embedding` profile path
-    /// (RFC-012 Phase 5). `provider`/`base_url`/`model` default exactly as
+    /// (RFC-012). `provider`/`base_url`/`model` default exactly as
     /// `from_env` does (shared `provider_profile`); `api_key` is already resolved
     /// (the cluster path resolves a `${NAME}` ref before calling this).
     pub fn from_parts(

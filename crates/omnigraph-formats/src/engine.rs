@@ -1,0 +1,34 @@
+//! Graph schemas and derived data, issued continuations and saved plans.
+
+pub const TRAVERSAL_MAGIC: &[u8; 8] = b"OGCSRIDX";
+
+formats! {
+    schema_ir("graph.schema_ir", "omnigraph-compiler", Nested("schema contract IR"), Json("ir_version"), Immutable) {
+        V5 = 5 => ["validate"], ["accept with features"], [Specimen];
+    }
+    schema_identity("graph.schema_identity", "omnigraph-engine", Nested("schema contract identity"), Custom("schema_identity_version"), Immutable) {
+        V2 = 2 => ["validate"], ["accept"], [Specimen];
+    }
+    traversal_index("graph.traversal_index", "omnigraph-engine", Graph("__graph_index/csr-current.bin"), MagicU32(super::TRAVERSAL_MAGIC), Derived) {
+        V3 = 3 => ["load"], ["optimize"], [Specimen];
+    }
+    token("changes.token", "omnigraph-engine", Artifact("checksummed continuation"), Json("version"), Immutable) {
+        V1: u8 = 1 =>
+            ["commit-page", "diff-page", "commit-list-page", "feed-cursor", "feed-page"],
+            ["commit-page", "diff-page", "commit-list-page", "feed-cursor", "feed-page"],
+            [Synthetic("tokens_round_trip"), Specimen];
+    }
+
+    bound("plan.bound", "omnigraph-planner", Artifact("saved bound plan"), Json("bound_plan_version"), Immutable) {
+        V12 = 12 => ["load"], ["save"], [Specimen];
+    }
+    replay("plan.replay", "omnigraph-planner", Artifact("replay envelope"), Json("replay_version"), Immutable) {
+        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+    }
+    rules("plan.rules", "omnigraph-planner", Nested("plan.replay"), Json("rules_version"), Immutable) {
+        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+    }
+    semantics("plan.semantics", "omnigraph-planner", Nested("plan.replay"), Json("semantics_version"), Immutable) {
+        V4 = 4 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+    }
+}

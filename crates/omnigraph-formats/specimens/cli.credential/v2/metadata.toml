@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Cache the test issuer's fake data token for alice in a memory store"
+expected = "Decode the original credential and preserve its cluster incarnation and actor"
+varying = "api uses a loopback port, expires_at and the fake token's iss, iat and exp follow the test issuer"
+
+[files]
+"body.json" = "15c9913c0ee93f9cd69c27278e78efe52d73c2e8735933980ceb6097a41d948c"

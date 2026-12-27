@@ -1,0 +1,154 @@
+# issue: none
+# notes: Six consecutive publications around the sixteenth each lose their acknowledgement. Each is read back and
+# notes: answers success, and its unkeyed edge is stored once, warm and after a restart.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- loop $i 1 12
+--- mutate
+query bump($n: I32) { update Person set { age: $n } where name = "alice" }
+--- params
+{"n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w1() {
+    insert Person { name: "w1", age: 101 }
+    insert Knows { from: "alice", to: "w1" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w2() {
+    insert Person { name: "w2", age: 102 }
+    insert Knows { from: "alice", to: "w2" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w3() {
+    insert Person { name: "w3", age: 103 }
+    insert Knows { from: "alice", to: "w3" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w4() {
+    insert Person { name: "w4", age: 104 }
+    insert Knows { from: "alice", to: "w4" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w5() {
+    insert Person { name: "w5", age: 105 }
+    insert Knows { from: "alice", to: "w5" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query w6() {
+    insert Person { name: "w6", age: 106 }
+    insert Knows { from: "alice", to: "w6" }
+}
+--- expect affected: nodes=1 edges=1
+
+--- query
+query edges_warm() {
+    match { $p: Person $p $e:knows $q }
+    return { $p.name, $q.name }
+}
+--- expect unordered
+{"p.name": "alice", "q.name": "w1"}
+{"p.name": "alice", "q.name": "w2"}
+{"p.name": "alice", "q.name": "w3"}
+{"p.name": "alice", "q.name": "w4"}
+{"p.name": "alice", "q.name": "w5"}
+{"p.name": "alice", "q.name": "w6"}
+--- expect shape
+p.name: String
+q.name: String
+
+--- restart
+
+--- query
+query edges_cold() {
+    match { $p: Person $p $e:knows $q }
+    return { $p.name, $q.name }
+}
+--- expect unordered
+{"p.name": "alice", "q.name": "w1"}
+{"p.name": "alice", "q.name": "w2"}
+{"p.name": "alice", "q.name": "w3"}
+{"p.name": "alice", "q.name": "w4"}
+{"p.name": "alice", "q.name": "w5"}
+{"p.name": "alice", "q.name": "w6"}
+--- expect shape
+p.name: String
+q.name: String
+
+--- query
+query people_cold() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 11}
+{"p.name": "w1", "p.age": 101}
+{"p.name": "w2", "p.age": 102}
+{"p.name": "w3", "p.age": 103}
+{"p.name": "w4", "p.age": 104}
+{"p.name": "w5", "p.age": 105}
+{"p.name": "w6", "p.age": 106}
+--- expect shape
+p.name: String
+p.age: I32

@@ -5420,7 +5420,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-api-types"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-schema",
  "omnigraph-compiler",
@@ -5433,7 +5433,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-azure-admission"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -5453,13 +5453,11 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-bench"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
- "arrow-array",
  "arrow-schema",
  "assert_cmd",
  "async-trait",
- "bytes",
  "clap",
  "futures",
  "lance",
@@ -5483,7 +5481,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-catalog"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5502,6 +5500,7 @@ dependencies = [
  "object_store 0.14.2",
  "omnigraph-compiler",
  "omnigraph-core",
+ "omnigraph-formats",
  "omnigraph-seams",
  "omnigraph-storage",
  "serde",
@@ -5516,7 +5515,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-cli"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
@@ -5538,6 +5537,7 @@ dependencies = [
  "omnigraph-compiler",
  "omnigraph-config",
  "omnigraph-engine",
+ "omnigraph-formats",
  "omnigraph-policy",
  "omnigraph-server",
  "omnigraph-skill",
@@ -5562,13 +5562,14 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-cluster"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "ctor",
  "omnigraph-compiler",
  "omnigraph-config",
  "omnigraph-engine",
+ "omnigraph-formats",
  "omnigraph-policy",
  "omnigraph-seams",
  "omnigraph-storage",
@@ -5588,13 +5589,14 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-compiler"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "arrow-ipc",
  "arrow-json",
  "arrow-schema",
  "arrow-select",
+ "omnigraph-formats",
  "pest",
  "pest_derive",
  "serde",
@@ -5606,7 +5608,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-config"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "libyaml-rs",
  "serde",
@@ -5617,7 +5619,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-core"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5638,6 +5640,7 @@ dependencies = [
  "lance-tokenizer",
  "object_store 0.14.2",
  "omnigraph-compiler",
+ "omnigraph-formats",
  "omnigraph-seams",
  "omnigraph-storage",
  "serde",
@@ -5656,13 +5659,14 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-dst"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "async-trait",
  "bytes",
  "ctor",
  "futures",
+ "lance-core",
  "lance-io",
  "object_store 0.14.2",
  "omnigraph-cluster",
@@ -5681,7 +5685,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-engine"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "ahash",
  "aho-corasick",
@@ -5715,6 +5719,7 @@ dependencies = [
  "omnigraph-catalog",
  "omnigraph-compiler",
  "omnigraph-core",
+ "omnigraph-formats",
  "omnigraph-planner",
  "omnigraph-policy",
  "omnigraph-seams",
@@ -5740,18 +5745,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "omnigraph-formats"
+version = "0.19.0"
+dependencies = [
+ "quote",
+ "serde_json",
+ "sha2 0.10.9",
+ "syn 2.0.118",
+ "toml",
+ "walkdir",
+]
+
+[[package]]
 name = "omnigraph-gqt"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "datatest-stable",
  "futures",
  "object_store 0.14.2",
+ "omnigraph-bench",
  "omnigraph-compiler",
  "omnigraph-dst",
  "omnigraph-engine",
  "omnigraph-gqt-core",
- "omnigraph-reference-engine",
  "omnigraph-storage",
  "serde",
  "serde_json",
@@ -5764,7 +5781,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-gqt-core"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -5788,7 +5805,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-gqt-served"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "axum",
  "datatest-stable",
@@ -5805,7 +5822,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-mcp"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "axum",
  "color-eyre",
@@ -5819,13 +5836,15 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-planner"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arrow-schema",
  "futures",
  "omnigraph-compiler",
+ "omnigraph-formats",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "syn 2.0.118",
  "tempfile",
  "thiserror",
@@ -5833,7 +5852,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-policy"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "cedar-policy",
  "clap",
@@ -5845,32 +5864,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "omnigraph-reference-engine"
-version = "0.18.2"
-dependencies = [
- "arrow-array",
- "arrow-cast",
- "arrow-ord",
- "arrow-schema",
- "arrow-select",
- "arrow-string",
- "chrono",
- "datafusion",
- "futures",
- "lance",
- "lance-datafusion",
- "lance-index",
- "omnigraph-catalog",
- "omnigraph-compiler",
- "omnigraph-core",
- "sha2 0.10.9",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "omnigraph-seams"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "syn 2.0.118",
  "tempfile",
@@ -5880,7 +5875,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-server"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5933,11 +5928,11 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-skill"
-version = "0.18.2"
+version = "0.19.0"
 
 [[package]]
 name = "omnigraph-storage"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5953,7 +5948,7 @@ dependencies = [
 
 [[package]]
 name = "omnigraph-vocabulary-guard"
-version = "0.18.2"
+version = "0.19.0"
 dependencies = [
  "clap",
  "proc-macro2",

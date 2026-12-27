@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Retain one invitation for a fake organization under the work profile"
+expected = "Resume invite-one with the original path and body"
+varying = "none"
+
+[files]
+"body.json" = "0c1390e9292b338018877f9ed80bd9d8db6f6d5a37837c5428a05e6d5a514a85"

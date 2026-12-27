@@ -207,6 +207,28 @@ kind: String
 person: String
 
 --- query
+query count_named_edge_types() {
+    match { $p: Person $p $e:knows $f }
+    return { count($e.@type) as n }
+}
+--- expect unordered
+{"n":1}
+
+--- expect shape
+n: I64
+
+--- query
+query named_type_in_exists() {
+    match { $p: Person exists { $p $e:knows $f $e.@type = "Knows" } }
+    return { $p.name as person }
+}
+--- expect unordered
+{"person":"p"}
+
+--- expect shape
+person: String
+
+--- query
 query undirected_cross_type_wildcard() {
     match { $c: Company $p: Person $c <*> $p }
     return { $c.name }

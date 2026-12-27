@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "S3 serve after clean release"
+expected = "Held serving lock with a lease"
+varying = "lock_id, created_at, pid, lease_seconds"
+
+[files]
+"body.json" = "74cbc10763b097b16c34bf6ce32973785f37f2fbcfd4e4b9bcfa982312e24aeb"

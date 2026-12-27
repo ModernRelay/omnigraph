@@ -1,4 +1,4 @@
-//! Engine v2 behaviour that differs from the frozen engine v1 by design.
+//! Plan execution, resource limits, and query inspection.
 
 use arrow_array::{Array, Int64Array};
 use serial_test::serial;

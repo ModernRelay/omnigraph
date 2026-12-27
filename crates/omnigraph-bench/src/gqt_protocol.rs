@@ -15,9 +15,9 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::gqt_case::BoundGqt as CaseV1;
+use crate::gqt_case::BoundGqt;
 pub use crate::gqt_evidence::{PreparationProofV2, RepetitionInputV2};
-use crate::gqt_runner::GqtRepObservation as RepObservation;
+use crate::gqt_runner::GqtRepObservation;
 use crate::machine::MachineIdentityV1;
 use crate::runner::EffectiveEnvironmentValue;
 /// Attested build facts reported by an honest worker from its own process.
@@ -57,7 +57,6 @@ pub struct WorkerBuildV1 {
     pub executable_sha256: String,
 }
 
-/// The only worker protocol understood by this build.
 pub const WORKER_PROTOCOL_VERSION: u32 = 2;
 
 /// Maximum compact JSON payload bytes in one frame, excluding its newline.
@@ -78,7 +77,7 @@ const EXECUTABLE_DIGEST_BUFFER_BYTES: usize = 1024 * 1024;
 #[serde(deny_unknown_fields)]
 pub struct WorkerRequestV2 {
     pub repetition: u32,
-    pub case: CaseV1,
+    pub case: BoundGqt,
     pub expected_point_id: String,
     pub expected_case_digest: String,
     pub execution: RepetitionInputV2,
@@ -156,7 +155,7 @@ pub enum ChildFrameV2 {
         protocol_version: u32,
         point_id: String,
         case_digest: String,
-        sample: Box<RepObservation>,
+        sample: Box<GqtRepObservation>,
     },
     /// Failure evidence can retain a closed operation clock without admitting a successful sample.
     Failed {
@@ -165,7 +164,7 @@ pub enum ChildFrameV2 {
         code: String,
         message: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        settled_sample: Option<Box<RepObservation>>,
+        settled_sample: Option<Box<GqtRepObservation>>,
     },
 }
 
@@ -399,5 +398,189 @@ pub fn validate_protocol_version(observed: u32) -> Result<(), WorkerProtocolErro
             expected: WORKER_PROTOCOL_VERSION,
             observed,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use crate::gqt_supervisor::test_support::run_fifo_operation_with_deadline;
+    use std::io::{BufReader, Cursor};
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_executable_reader_rejects_fifo_without_blocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("worker.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        let error = run_fifo_operation_with_deadline(&fifo, |path| {
+            open_and_digest_worker_executable(&path)
+        })
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("regular file"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_executable_reader_rejects_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("worker");
+        let link = directory.path().join("worker-link");
+        std::fs::write(&target, b"worker-bytes").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        open_and_digest_worker_executable(&link).unwrap_err();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worker_executable_reader_rejects_character_device() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let null = Path::new("/dev/null");
+        assert!(
+            std::fs::symlink_metadata(null)
+                .unwrap()
+                .file_type()
+                .is_char_device()
+        );
+
+        let error = open_and_digest_worker_executable(null).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("regular file"), "{error}");
+    }
+
+    #[derive(Default)]
+    struct FlushWitness {
+        bytes: Vec<u8>,
+        flushes: usize,
+    }
+
+    impl Write for FlushWitness {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn multiple_frames_do_not_consume_each_other() {
+        let first = ParentFrameV2::Begin {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            repetition: 1,
+        };
+        let second = ParentFrameV2::Begin {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            repetition: 2,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &first).unwrap();
+        write_frame(&mut bytes, &second).unwrap();
+
+        let mut reader = BufReader::with_capacity(7, Cursor::new(bytes));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(first));
+        assert_eq!(read_frame(&mut reader).unwrap(), Some(second));
+        assert_eq!(read_frame::<_, ParentFrameV2>(&mut reader).unwrap(), None);
+    }
+
+    #[test]
+    fn every_written_frame_is_newline_delimited_and_flushed() {
+        let frame = ParentFrameV2::Begin {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            repetition: 1,
+        };
+        let mut witness = FlushWitness::default();
+        write_frame(&mut witness, &frame).unwrap();
+
+        assert_eq!(witness.flushes, 1);
+        assert_eq!(witness.bytes.last(), Some(&b'\n'));
+        assert!(!witness.bytes[..witness.bytes.len() - 1].contains(&b'\n'));
+    }
+
+    #[test]
+    fn writer_rejects_oversized_frames_before_writing() {
+        let frame = ChildFrameV2::Failed {
+            protocol_version: WORKER_PROTOCOL_VERSION,
+            stage: WorkerStageV1::Protocol,
+            code: "oversized".to_string(),
+            message: "x".repeat(MAX_WORKER_FRAME_BYTES),
+            settled_sample: None,
+        };
+        let mut bytes = Vec::new();
+        let error = write_frame(&mut bytes, &frame).unwrap_err();
+        assert!(matches!(error, WorkerProtocolError::FrameTooLarge { .. }));
+        assert!(bytes.is_empty());
+    }
+
+    #[test]
+    fn reader_bounds_an_unterminated_or_delimited_oversized_frame() {
+        for suffix in [b"".as_slice(), b"\n".as_slice()] {
+            let mut bytes = vec![b'x'; MAX_WORKER_FRAME_BYTES + 1];
+            bytes.extend_from_slice(suffix);
+            let mut reader = BufReader::with_capacity(1024, Cursor::new(bytes));
+            let error = read_frame::<_, ParentFrameV2>(&mut reader).unwrap_err();
+            assert!(matches!(error, WorkerProtocolError::FrameTooLarge { .. }));
+        }
+    }
+
+    #[test]
+    fn clean_eof_empty_and_unterminated_frames_are_distinct() {
+        let mut clean = BufReader::new(Cursor::new(Vec::<u8>::new()));
+        assert_eq!(read_frame::<_, ParentFrameV2>(&mut clean).unwrap(), None);
+
+        let mut empty = BufReader::new(Cursor::new(b"\n".to_vec()));
+        assert!(matches!(
+            read_frame::<_, ParentFrameV2>(&mut empty).unwrap_err(),
+            WorkerProtocolError::EmptyFrame
+        ));
+
+        let mut unterminated = BufReader::new(Cursor::new(b"{}".to_vec()));
+        assert!(matches!(
+            read_frame::<_, ParentFrameV2>(&mut unterminated).unwrap_err(),
+            WorkerProtocolError::UnterminatedFrame { bytes: 2 }
+        ));
+    }
+
+    #[test]
+    fn malformed_or_extended_frames_fail_closed() {
+        let mut malformed = BufReader::new(Cursor::new(b"not-json\n".to_vec()));
+        assert!(matches!(
+            read_frame::<_, ParentFrameV2>(&mut malformed).unwrap_err(),
+            WorkerProtocolError::Decode(_)
+        ));
+
+        let source = format!(
+            r#"{{"frame":"begin","protocol_version":{},"repetition":1,"extra":true}}"#,
+            WORKER_PROTOCOL_VERSION
+        );
+        let mut source = source.into_bytes();
+        source.push(b'\n');
+        let mut extended = BufReader::new(Cursor::new(source));
+        assert!(matches!(
+            read_frame::<_, ParentFrameV2>(&mut extended).unwrap_err(),
+            WorkerProtocolError::Decode(_)
+        ));
+    }
+
+    #[test]
+    fn unsupported_versions_are_typed_errors() {
+        validate_protocol_version(WORKER_PROTOCOL_VERSION).unwrap();
+        assert!(matches!(
+            validate_protocol_version(WORKER_PROTOCOL_VERSION + 1).unwrap_err(),
+            WorkerProtocolError::UnsupportedVersion {
+                expected: WORKER_PROTOCOL_VERSION,
+                observed
+            } if observed == WORKER_PROTOCOL_VERSION + 1
+        ));
     }
 }

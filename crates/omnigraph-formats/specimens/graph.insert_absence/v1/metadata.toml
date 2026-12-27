@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Insert bob, age 25, by keyed upsert into a table containing only alice, age 30."
+expected = "The persisted property key and value certify that the inserted id was absent in the parent."
+varying = "none"
+
+[files]
+"property.json" = "0d59d4893d76e3d6736d7f6e5da7d9209e995c2422c36efaf5b3eee4c1661863"

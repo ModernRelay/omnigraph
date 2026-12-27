@@ -1,16 +1,15 @@
-//! RFC 0040 Historical reads: the system roles of a pinned image are read
-//! from the image itself, never from the current catalog's spelling.
+//! Check the physical roles of a pinned image before using it.
 
 use std::sync::Arc;
 
-use crate::changes::row_compare::{RawRow, rows_equal_across_vintages, user_schema_fingerprint};
+use crate::changes::row_compare::{RawRow, rows_equal, user_schema_fingerprint};
 use arrow_array::{RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance::dataset::{ColumnAlteration, WriteMode, WriteParams};
 use lance::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
-use omnigraph_compiler::{SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_V3};
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
 use crate::db::manifest::system_columns_at_image;
 
@@ -56,11 +55,9 @@ fn rename(from: &str, to: &str) -> ColumnAlteration {
     ColumnAlteration::new(from.to_string()).rename(to.to_string())
 }
 
-/// The primary-key role marker survives the upgrade's rename, so each version
-/// of one incarnation decodes as the vintage it spells: the pre-rename image
-/// as legacy, the post-rename image as current.
+/// Renaming the live columns cannot make an old pinned image readable.
 #[tokio::test]
-async fn system_roles_resolve_from_each_image_across_a_rename() {
+async fn system_roles_require_the_current_spelling_on_every_pin() {
     for table_key in ["edge:Knows", "node:Person"] {
         let is_edge = table_key.starts_with("edge:");
         let dir = tempfile::tempdir().unwrap();
@@ -72,13 +69,22 @@ async fn system_roles_resolve_from_each_image_across_a_rename() {
         }
         dataset.alter_columns(&renames).await.unwrap();
         let pinned = dataset.checkout_version(1).await.unwrap();
+        let rejected = system_columns_at_image(pinned.schema(), table_key).unwrap_err();
+        assert!(
+            rejected.to_string().contains("expected '__id'"),
+            "{rejected}"
+        );
+        let pinned = dataset
+            .checkout_version(dataset.version().version)
+            .await
+            .unwrap();
         let from_columns = system_columns_at_image(pinned.schema(), table_key).unwrap();
         let to_columns = system_columns_at_image(dataset.schema(), table_key).unwrap();
-        assert_eq!(from_columns, SYSTEM_COLUMNS_LEGACY);
+        assert_eq!(from_columns, SYSTEM_COLUMNS_V3);
         assert_eq!(to_columns, SYSTEM_COLUMNS_V3);
         assert_eq!(
-            user_schema_fingerprint(&pinned, from_columns, is_edge),
-            user_schema_fingerprint(&dataset, to_columns, is_edge),
+            user_schema_fingerprint(&pinned),
+            user_schema_fingerprint(&dataset),
         );
         let before = pinned
             .scan()
@@ -100,69 +106,27 @@ async fn system_roles_resolve_from_each_image_across_a_rename() {
             .unwrap();
         let left = RawRow::single(&pinned, &before, 0, from_columns.id).unwrap();
         let right = RawRow::single(&dataset, &after, 0, to_columns.id).unwrap();
-        assert!(
-            rows_equal_across_vintages(
-                &pinned,
-                &left,
-                &dataset,
-                &right,
-                from_columns,
-                to_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
-        );
-        assert!(
-            rows_equal_across_vintages(
-                &dataset,
-                &right,
-                &pinned,
-                &left,
-                to_columns,
-                from_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
-        );
+        assert!(rows_equal(&pinned, &left, &dataset, &right,).await.unwrap());
+        assert!(rows_equal(&dataset, &right, &pinned, &left,).await.unwrap());
         let mut changed_columns = after.columns().to_vec();
         changed_columns[3] = Arc::new(UInt64Array::from(vec![2_u64]));
         let changed = RecordBatch::try_new(after.schema(), changed_columns).unwrap();
         let changed = RawRow::single(&dataset, &changed, 0, to_columns.id).unwrap();
         assert!(
-            !rows_equal_across_vintages(
-                &pinned,
-                &left,
-                &dataset,
-                &changed,
-                from_columns,
-                to_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
+            !rows_equal(&pinned, &left, &dataset, &changed,)
+                .await
+                .unwrap()
         );
         assert!(
-            !rows_equal_across_vintages(
-                &dataset,
-                &changed,
-                &pinned,
-                &left,
-                to_columns,
-                from_columns,
-                is_edge
-            )
-            .await
-            .unwrap()
+            !rows_equal(&dataset, &changed, &pinned, &left,)
+                .await
+                .unwrap()
         );
     }
 }
 
-/// A spelling outside the two vintages, or endpoints of the other vintage,
-/// is refused rather than decoded under any catalog's spelling.
 #[tokio::test]
-async fn system_roles_refuse_a_spelling_outside_the_two_vintages() {
+async fn system_roles_refuse_mixed_or_unknown_spellings() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().join("edge_knows");
     let uri = uri.to_str().unwrap();
@@ -192,19 +156,19 @@ async fn system_roles_refuse_a_spelling_outside_the_two_vintages() {
     );
 
     dataset
-        .alter_columns(&[rename("src", "__src")])
+        .alter_columns(&[rename("id", "__id"), rename("src", "__src")])
         .await
         .unwrap();
     let err = system_columns_at_image(dataset.schema(), TABLE)
         .unwrap_err()
         .to_string();
     assert!(
-        err.contains("lacks the 'src'/'dst' endpoints"),
+        err.contains("lacks the '__src'/'__dst' endpoints"),
         "got: {err}"
     );
 
     dataset
-        .alter_columns(&[rename("id", "ident")])
+        .alter_columns(&[rename("__id", "ident")])
         .await
         .unwrap();
     let err = system_columns_at_image(dataset.schema(), TABLE)

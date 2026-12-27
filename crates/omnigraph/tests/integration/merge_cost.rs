@@ -87,7 +87,6 @@ fn merge_validation_is_delta_scoped() {
         .await
         .unwrap();
 
-        // Measure the merge.
         let insert_probes = MergeWriteProbes::default();
         let (res, io, staged) = measure_with_staged(with_merge_write_probes(
             insert_probes.clone(),

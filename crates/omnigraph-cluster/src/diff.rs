@@ -3,106 +3,50 @@
 
 use super::*;
 
-pub(crate) fn diff_resources(
-    prior: &BTreeMap<String, String>,
-    desired: &BTreeMap<String, String>,
-) -> Vec<PlanChange> {
-    let mut changes = Vec::new();
-    for (address, after) in desired {
-        match prior.get(address) {
-            None => changes.push(PlanChange {
-                resource: address.clone(),
-                operation: PlanOperation::Create,
-                before_digest: None,
-                after_digest: Some(after.clone()),
-                disposition: None,
-                reason: None,
-                binding_change: false,
-                metadata_change: None,
-                migration: None,
-                delete_root: None,
-            }),
-            Some(before) if before != after => changes.push(PlanChange {
-                resource: address.clone(),
-                operation: PlanOperation::Update,
-                before_digest: Some(before.clone()),
-                after_digest: Some(after.clone()),
-                disposition: None,
-                reason: None,
-                binding_change: false,
-                metadata_change: None,
-                migration: None,
-                delete_root: None,
-            }),
-            Some(_) => {}
-        }
-    }
-    for (address, before) in prior {
-        if !desired.contains_key(address) {
-            changes.push(PlanChange {
-                resource: address.clone(),
-                operation: PlanOperation::Delete,
-                before_digest: Some(before.clone()),
-                after_digest: None,
-                disposition: None,
-                reason: None,
-                binding_change: false,
-                metadata_change: None,
-                migration: None,
-                delete_root: None,
-            });
-        }
-    }
-    changes.sort_by(|a, b| a.resource.cmp(&b.resource));
-    changes
-}
-
-/// The same normalized resource projection drives captured and file plans.
+/// Captured and file plans use the same address order. A digest change
+/// takes precedence over metadata that changed with the file.
 pub(crate) fn diff_state_resources(
     prior: &BTreeMap<String, StateResource>,
     desired: &BTreeMap<String, StateResource>,
 ) -> Vec<PlanChange> {
-    let digests = |resources: &BTreeMap<String, StateResource>| {
-        resources
-            .iter()
-            .map(|(address, resource)| (address.clone(), resource.digest.clone()))
-            .collect()
-    };
-    let mut changes = diff_resources(&digests(prior), &digests(desired));
-    for (address, after) in desired {
-        let Some(before) = prior.get(address) else {
-            continue;
-        };
-        if changes.iter().any(|change| &change.resource == address) {
-            continue;
-        }
-        let metadata_change = match resource_kind(address) {
-            ResourceKind::Policy(_) if before.applies_to != after.applies_to => {
-                Some(PlanMetadataChange::PolicyBindings)
+    let addresses: BTreeSet<_> = prior.keys().chain(desired.keys()).collect();
+    let mut changes = Vec::new();
+    for address in addresses {
+        let before = prior.get(address);
+        let after = desired.get(address);
+        let (operation, metadata_change) = match (before, after) {
+            (None, Some(_)) => (PlanOperation::Create, None),
+            (Some(_), None) => (PlanOperation::Delete, None),
+            (Some(old), Some(new)) if old.digest != new.digest => (PlanOperation::Update, None),
+            (Some(old), Some(new)) => {
+                let change = match resource_kind(address) {
+                    ResourceKind::Policy(_) if old.applies_to != new.applies_to => {
+                        PlanMetadataChange::PolicyBindings
+                    }
+                    ResourceKind::EmbeddingProvider(_)
+                        if old.embedding_profile != new.embedding_profile =>
+                    {
+                        PlanMetadataChange::EmbeddingProfile
+                    }
+                    _ => continue,
+                };
+                (PlanOperation::Update, Some(change))
             }
-            ResourceKind::EmbeddingProvider(_)
-                if before.embedding_profile != after.embedding_profile =>
-            {
-                Some(PlanMetadataChange::EmbeddingProfile)
-            }
-            _ => None,
+            (None, None) => unreachable!("address came from the prior or desired resources"),
         };
-        if let Some(metadata_change) = metadata_change {
-            changes.push(PlanChange {
-                resource: address.clone(),
-                operation: PlanOperation::Update,
-                before_digest: Some(before.digest.clone()),
-                after_digest: Some(after.digest.clone()),
-                disposition: None,
-                reason: None,
-                binding_change: metadata_change == PlanMetadataChange::PolicyBindings,
-                metadata_change: Some(metadata_change),
-                migration: None,
-                delete_root: None,
-            });
-        }
+        changes.push(PlanChange {
+            resource: address.clone(),
+            operation,
+            before_digest: before.map(|resource| resource.digest.clone()),
+            after_digest: after.map(|resource| resource.digest.clone()),
+            disposition: None,
+            reason: None,
+            binding_change: metadata_change == Some(PlanMetadataChange::PolicyBindings),
+            metadata_change,
+            migration: None,
+            delete_root: None,
+        });
     }
-    changes.sort_by(|a, b| a.resource.cmp(&b.resource));
     changes
 }
 

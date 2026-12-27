@@ -1,0 +1,186 @@
+# issue: none
+# catalog: log
+# notes: A branch forked from main while main's tail stands past its newest checkpoint reads the same rows cold as
+# notes: warm: the fork's first entry stands on the source's fold, not on the source's checkpoint version alone, so
+# notes: a reopen folds the fork over every publication of main up to the fork, and the fork's own writes over
+# notes: that. `branch delete` ends the branch in the log's map, and a branch created again under the name starts
+# notes: from main's rows, without the deleted lifetime's own write.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+  - target: omnigraph-engine-dst
+    storage: s3-compatible
+    seeds: [0]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+{"type":"Person","data":{"name":"bob","age":40}}
+
+--- mutate
+query p1() { insert Person { name: "p1", age: 1 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p2() { insert Person { name: "p2", age: 2 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p3() { insert Person { name: "p3", age: 3 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p4() { insert Person { name: "p4", age: 4 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p5() { insert Person { name: "p5", age: 5 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p6() { insert Person { name: "p6", age: 6 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p7() { insert Person { name: "p7", age: 7 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p8() { insert Person { name: "p8", age: 8 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p9() { insert Person { name: "p9", age: 9 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p10() { insert Person { name: "p10", age: 10 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p11() { insert Person { name: "p11", age: 11 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p12() { insert Person { name: "p12", age: 12 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p13() { insert Person { name: "p13", age: 13 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p14() { insert Person { name: "p14", age: 14 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p15() { insert Person { name: "p15", age: 15 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query p16() { insert Person { name: "p16", age: 16 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch create fix
+
+--- expect ok
+
+--- mutate branch: fix
+query f1() { insert Person { name: "f1", age: 101 } }
+
+--- expect affected: nodes=1 edges=0
+
+--- restart
+
+--- query branch: fix
+query fork_count() {
+    match { $p: Person }
+    return { count($p) as n }
+}
+
+--- expect unordered
+{"n": 19}
+
+--- expect shape
+n: I64
+
+--- query branch: fix
+query fork_edges() {
+    match {
+        $p: Person
+        $p.age > 15
+    }
+    return { $p.name, $p.age }
+}
+
+--- expect unordered
+{"p.name": "alice", "p.age": 30}
+{"p.name": "bob", "p.age": 40}
+{"p.name": "p16", "p.age": 16}
+{"p.name": "f1", "p.age": 101}
+
+--- expect shape
+p.name: String
+p.age: I32
+
+--- query
+query main_count() {
+    match { $p: Person }
+    return { count($p) as n }
+}
+
+--- expect unordered
+{"n": 18}
+
+--- expect shape
+n: I64
+
+--- mutate
+branch delete fix
+
+--- expect ok
+
+--- mutate
+branch create fix
+
+--- expect ok
+
+--- query branch: fix
+query fork_again() {
+    match { $p: Person }
+    return { count($p) as n }
+}
+
+--- expect unordered
+{"n": 18}
+
+--- expect shape
+n: I64

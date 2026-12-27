@@ -468,7 +468,9 @@ async fn cluster_boot_serves_applied_state() {
             .method(Method::POST)
             .uri("/graphs/knowledge/queries/find_person")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"params":{"name":"nobody"}}"#))
+            .body(Body::from(
+                r#"{"expect_mutation":false,"params":{"name":"nobody"}}"#,
+            ))
             .unwrap(),
     )
     .await;

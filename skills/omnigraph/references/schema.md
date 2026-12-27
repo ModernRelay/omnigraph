@@ -51,24 +51,13 @@ target explicitly; nullable targets may remain null. See [`search.md`](search.md
 
 Use `@id`, `@src`, and `@dst` for system fields in queries. Edge constraints may
 name `@src`/`@dst`; no constraint may name `@id` (identity is already the row
-key). Name rules depend on the graph's vintage:
+key). Schema IR v5 requires `system-columns`. The physical names are
+`__id`, `__src` and `__dst`. Ordinary properties may use `id`, `src` and `dst`.
+Every name beginning `_` is reserved. Edge types also reserve `from` and `to`
+for endpoint arguments.
 
-- **New graphs** store system fields as `__id`, `__src`, and `__dst`,
-  and may declare ordinary properties named `id`, `src`, or `dst`. Every
-  property name beginning `_` is reserved.
-- **Legacy graphs** (spellings kept by `omnigraph upgrade`) retain physical
-  `id`/`src`/`dst` and refuse `id` and `__id` on any type, `src`/`dst` and
-  `__src`/`__dst` on edges, and Lance's virtual column names (`_rowid`,
-  `_rowaddr`, …). Other `_` names are still accepted there, but they block
-  `schema upgrade-system-columns`.
-- **All vintages:** Edge types reserve `from` and `to` for endpoint arguments.
-  All types reserve `_distance` and `_score`.
-
-Inspect `system_columns` in `schema show --json` rather than inferring the
-graph vintage from the binary. Writing bare `src` in an edge constraint on a
-new graph fails at `init`/`schema plan` (offline `lint` does not catch it) with
-`unknown property reference 'Knows.src'; the system field is '@src'`; respell
-local `.pg` files after `schema upgrade-system-columns`.
+Inspect `system_columns` in `schema show --json`. Bare `src` in an edge constraint
+names a user property. To constrain the source endpoint, use `@src`.
 
 ### Edge constraints go inside a body block
 

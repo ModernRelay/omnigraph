@@ -1,4 +1,4 @@
-//! The ranking an accepted plan orders its rows by (RFC 0047, "The ranking a
+//! The ranking an accepted plan orders its rows by (ADR 0047, "The ranking a
 //! read reports"): the search function, the returned columns that hold its
 //! score, and the `nearest` scans whose run decides whether the search was
 //! exhaustive. Derived from the plan alone, so a replay of the plan reports

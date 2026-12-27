@@ -268,7 +268,7 @@ pub struct IoCounts {
     /// domain, not the opener).
     pub data_scan_reads: u64,
     /// `__manifest` registry scans (publish state; includes the graph-lineage rows
-    /// folded into `__manifest` by RFC-013 Phase 7).
+    /// folded into `__manifest`, RFC-013).
     pub manifest_reads: u64,
     /// `__manifest` object-store writes: published versions, transaction files
     /// and tags (merge-input holds and proposals among them).
@@ -804,7 +804,7 @@ pub async fn measure_insert(db: &omnigraph::Session, tag: &str) -> IoCounts {
 
 /// Like [`measure_insert`] but carries an actor — the authenticated (server/CLI)
 /// write path. The actor is written inline with the graph-lineage rows in
-/// `__manifest` (RFC-013 Phase 7), so its scan is part of `IoCounts::manifest_reads`.
+/// `__manifest` (RFC-013), so its scan is part of `IoCounts::manifest_reads`.
 pub async fn measure_insert_as(db: &omnigraph::Session, tag: &str, actor: &str) -> IoCounts {
     let (res, io) = measure(db.mutate_as(
         "main",

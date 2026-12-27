@@ -47,10 +47,7 @@ use lance_table::format::Fragment;
 
 use crate::error::{OmniError, Result};
 use crate::manifest_request::ManifestRequestProbe;
-use crate::migrations::{
-    BLOCK_REGISTRY_STAMP, CONTROL_FACTS_STAMP, guard_stamp, require_branch_rows,
-    stamp_after_publish, stamp_entry, supports_control_facts,
-};
+use crate::migrations::{guard_stamp, stamp_after_publish, stamp_entry};
 use crate::publisher::map_lance_publish_error;
 use crate::record::{compact_to_storage, manifest_storage_schema};
 use crate::state::{self, LineageRegistry, ManifestRows};
@@ -85,16 +82,25 @@ const DETACHED_VERSION_RETRIES: u32 = 20;
 
 /// Write `rows` as the hot row set of `dataset`'s version + 1, and `cold` as
 /// a cold fragment of that version. The schema metadata carries over from
-/// `dataset`, a served stamp, and the new version keeps the stamp `dataset`
-/// was loaded at, a v14 or v15 branch taking 16 in the CAS that writes its
-/// first rows ([`stamp_after_publish`]); a control fact is refused below its
-/// stamp. Returns the hot batch beside the new version.
+/// the admitted graph. Returns the hot batch beside the new version.
+#[cfg(test)]
 pub(crate) async fn overwrite(
     dataset: Dataset,
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
 ) -> Result<(Dataset, RecordBatch)> {
-    overwrite_placed(dataset, rows, cold, Placement::Linear).await
+    overwrite_placed(dataset, rows, cold, Placement::Linear, &[]).await
+}
+
+/// [`overwrite`] with `metadata` entries set on the new version's schema, the
+/// commit point's own keys: none on the chain.
+pub(crate) async fn overwrite_with_metadata(
+    dataset: Dataset,
+    rows: &ManifestRows,
+    cold: Option<&LineageRegistry>,
+    metadata: &[(String, String)],
+) -> Result<(Dataset, RecordBatch)> {
+    overwrite_placed(dataset, rows, cold, Placement::Linear, metadata).await
 }
 
 /// Write `rows` as the hot row set of a detached version of `dataset`'s
@@ -106,7 +112,7 @@ pub(crate) async fn overwrite_detached(
     rows: &ManifestRows,
     properties: HashMap<String, String>,
 ) -> Result<(Dataset, RecordBatch)> {
-    overwrite_placed(dataset, rows, None, Placement::Detached { properties }).await
+    overwrite_placed(dataset, rows, None, Placement::Detached { properties }, &[]).await
 }
 
 /// Write `entries` into the config map of `dataset`'s version + 1 over `rows`,
@@ -127,6 +133,7 @@ pub(crate) async fn overwrite_config(
             entries,
             properties,
         },
+        &[],
     )
     .await
 }
@@ -136,9 +143,10 @@ async fn overwrite_placed(
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
     placement: Placement,
+    metadata: &[(String, String)],
 ) -> Result<(Dataset, RecordBatch)> {
     let probe = ManifestRequestProbe::new();
-    overwrite_probed(dataset, rows, cold, placement, probe.clone())
+    overwrite_probed(dataset, rows, cold, placement, metadata, probe.clone())
         .await
         .map_err(|error| {
             // Every failure before the conditional manifest create, and one
@@ -158,31 +166,20 @@ async fn overwrite_probed(
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
     placement: Placement,
+    extra_metadata: &[(String, String)],
     probe: ManifestRequestProbe,
 ) -> Result<(Dataset, RecordBatch)> {
     let loaded = guard_stamp(&dataset)?;
-    let written = stamp_after_publish(loaded);
-    if rows
-        .writer_epoch
-        .as_ref()
-        .and_then(|row| row.admission)
-        .is_some()
-    {
-        crate::migrations::require_admission_claim(written)?;
-    }
-    if rows.writer_epoch.is_some() && !supports_control_facts(written) {
-        return Err(OmniError::manifest_internal(format!(
-            "a `__manifest` version stamped v{written} cannot hold a control fact; control \
-             facts need v{CONTROL_FACTS_STAMP}"
-        )));
-    }
+    let written = stamp_after_publish(loaded)?;
     let config_only = matches!(placement, Placement::ConfigOnly { .. });
-    if config_only && dataset.manifest().branch.is_none() {
-        require_branch_rows(written)?;
-    }
     let mut metadata = dataset.schema().metadata.clone();
     let (stamp_key, stamp_value) = stamp_entry(written);
     metadata.insert(stamp_key, stamp_value);
+    #[cfg(any(test, feature = "dst"))]
+    metadata.remove(crate::migrations::DRAINED_THROUGH_KEY);
+    for (key, value) in extra_metadata {
+        metadata.insert(key.clone(), value.clone());
+    }
     let schema = manifest_storage_schema(metadata.clone());
     let batch = compact_to_storage(&rows.to_batch()?, &schema)?;
     let dataset = Arc::new(dataset);
@@ -191,10 +188,7 @@ async fn overwrite_probed(
         schema.metadata = metadata;
         (dataset.fragments().to_vec(), schema)
     } else {
-        let mut fragments = match loaded >= BLOCK_REGISTRY_STAMP {
-            true => state::cold_fragments(&dataset),
-            false => Vec::new(),
-        };
+        let mut fragments = state::cold_fragments(&dataset);
         if let Some(cold) = cold {
             let repacked = fragments_to_repack(&fragments, cold.len());
             let mut cold = cold.clone();
@@ -311,35 +305,9 @@ fn fragments_to_repack(cold: &[Fragment], rows_written: usize) -> Vec<Fragment> 
     repack
 }
 
-/// Create `uri` with `batch` as its first version, stamped by the batch's schema
-/// metadata: the birth of a `__manifest` fixture of an older stamp.
-#[cfg(any(test, feature = "test-util"))]
-pub(crate) async fn create_for_test(uri: &str, batch: RecordBatch) -> Result<Dataset> {
-    let schema = batch.schema();
-    let params = WriteParams {
-        mode: WriteMode::Create,
-        store_params: Some(crate::storage::lance_store_params_for_uri(uri)?),
-        enable_stable_row_ids: true,
-        data_storage_version: Some(LanceFileVersion::V2_2),
-        auto_cleanup: None,
-        skip_auto_cleanup: true,
-        ..Default::default()
-    };
-    let params = crate::lance_clone::write_params(uri, params)
-        .await
-        .map_err(crate::error::OmniError::storage)?;
-    Dataset::write(
-        arrow_array::RecordBatchIterator::new(vec![Ok(batch)], schema),
-        uri,
-        Some(params),
-    )
-    .await
-    .map_err(crate::error::OmniError::storage)
-}
-
 /// Commit `batches` as the whole stored row set at `dataset`'s version + 1, in
 /// one fragment (the module doc: zero retries, the version number is the CAS).
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(test)]
 pub(crate) async fn commit_overwrite(
     dataset: Dataset,
     batches: Vec<RecordBatch>,

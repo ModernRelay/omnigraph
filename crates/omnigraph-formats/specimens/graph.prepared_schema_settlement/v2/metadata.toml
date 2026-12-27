@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery"
+expected = "The settlement binds the exact intent and inspection finds no publication"
+varying = "/original_digest, /lineage/graph_commit_id, /lineage/created_at"
+
+[files]
+"body.json" = "c3fc53ddf47f5c27aa8b18593f13b18ebcffbff7ea36cf2a818f9b9025946967"

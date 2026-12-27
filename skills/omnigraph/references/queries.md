@@ -211,7 +211,7 @@ query busy_signals($least: I64) {
 
 Use `$p.@id` for a node's identity and `$w.@id`, `$w.@src`, `$w.@dst` for a
 bound edge's identity and endpoints. These meta-fields work in filters,
-projections, and ordering on both current and legacy graphs. `$p.id` always
+projections, and ordering. `$p.id` always
 means a declared user property named `id`; it is not an identity shorthand.
 `$w.@type` is a bound edge's schema type name (read-only).
 
@@ -416,6 +416,12 @@ A propertyless edge needs only `from` and `to`, which are logical endpoint IDs.
 GQ has no nested `data {}` block. These assignments are distinct from the
 endpoint meta-fields used in filters: `delete FormsPattern where @src = $signal`.
 
+When a node type and an edge type share a name, write `node:` or `edge:`
+before it in `insert`, `upsert`, `replace`, `update` and `delete`:
+`insert edge:Link { from: $a, to: $b }`. The bare name is refused with
+``T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link` ``.
+Every other type name needs no prefix.
+
 ### Update
 
 ```gq
@@ -504,7 +510,7 @@ one containing `/`, `-`, or `.`. Run the writes (`branch create|delete|merge`,
 (`POST /mutate`) and the reads (`branch list|diff|merge-base`,
 `merge … dry run`, `show`, `explain`) with `omnigraph query -e '…'`
 (`POST /query`); the wrong verb is refused. A branch or commit statement takes
-no name, `--params`, `--branch`, `--snapshot`, or `--if-commit` (`load csv`
+no name, `--params`, `--branch`, `--snapshot`, `--from`, or `--if-commit` (`load csv`
 takes `--branch` as its target), and has no `--delete-branch` form: follow a
 merge with `branch delete`. `lint` and stored-query registries reject statement files.
 Outcome and receipt semantics differ from data mutations; see

@@ -1,6 +1,7 @@
 # issue: none
 # notes: A writer on main parked inside its freshness probe, the `__manifest/_versions/` heads taken beside its staging
 # notes: puts before any gate is held, while a branch writer publishes: main's head is unmoved, so the probe serves under the gates.
+# catalog: chain
 
 --- runner
 timeout_ms: 6000

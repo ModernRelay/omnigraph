@@ -4,6 +4,8 @@
 //! an uncertain storage response.
 #[path = "bootstrap_fault_tests/admission_stamps.rs"]
 mod admission_stamps;
+#[path = "../tests/bootstrap_format_coverage.rs"]
+mod bootstrap_format_coverage;
 use super::*;
 use omnigraph_storage::{
     ListDirBounds, ObjectStorageAdapter, Result as StorageResult, StorageAdapter,
@@ -49,6 +51,7 @@ struct Controlled {
     allow_fixture_setup: bool,
     writes: Mutex<Vec<Write>>,
     forbidden_calls: AtomicUsize,
+    recovery_list_failure: Mutex<Option<omnigraph_storage::StorageFailure>>,
     fault: Mutex<Option<(Point, Fault)>>,
     stamps: Mutex<admission_stamps::StampRequests>,
     committed: Notify,
@@ -63,6 +66,7 @@ impl Controlled {
             allow_fixture_setup: false,
             writes: Mutex::default(),
             forbidden_calls: AtomicUsize::new(0),
+            recovery_list_failure: Mutex::default(),
             fault: Mutex::default(),
             stamps: Mutex::default(),
             committed: Notify::new(),
@@ -210,6 +214,11 @@ impl StorageAdapter for Controlled {
             .await
     }
     async fn list_dir(&self, uri: &str) -> StorageResult<Vec<String>> {
+        if uri.ends_with(crate::CLUSTER_RECOVERIES_DIR)
+            && let Some(failure) = self.recovery_list_failure.lock().unwrap().clone()
+        {
+            return Err(omnigraph_storage::StorageError::Backend(failure));
+        }
         self.inner.list_dir(self.key(uri)).await.map(|entries| {
             entries
                 .into_iter()

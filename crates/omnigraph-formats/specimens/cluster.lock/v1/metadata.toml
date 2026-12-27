@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "S3 apply on an empty root"
+expected = "Held apply lock"
+varying = "lock_id, created_at, pid"
+
+[files]
+"body.json" = "44e6c55b1a9c2e6ec18d28ec2904a9eaf2d029ab812e0dfb9033df2f057be466"

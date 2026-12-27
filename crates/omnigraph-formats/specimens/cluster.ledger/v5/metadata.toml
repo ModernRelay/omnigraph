@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "ledger_id 01JBQZ0000000000000000ABCD and initial lock_id 01JBQZ0000000000000000ABCE"
+expected = "First stamped ledger at revision 1 with no deployments"
+varying = "none"
+
+[files]
+"body.json" = "9a4d20c434dd9f9e5b63ef09b99d4a0d9c98a9fdfa6619a6858eb58efa925d13"

@@ -1,0 +1,214 @@
+# issue: 921
+# red_on: main @ 91990504; before the fix `insert Link {from: ..., to: ...}` is refused with `T11: type 'Link' has no property 'from'`, because the node namespace shadows the edge namespace.
+# notes: A node type and an edge type may share a name. A mutation names the namespace it means with `node:` or `edge:`, the spelling `load csv` already uses.
+# notes: A bare name both namespaces declare is refused instead of silently selecting one of them; a qualified name resolves in its namespace only, so a name the other namespace declares is unknown there.
+# notes: The rule holds for every statement that names a type: insert, upsert, replace, update and delete. One ambiguous statement refuses the whole query; a qualified target keeps its namespace's own rules (no update on an edge, no `@src` on a node, a key for upsert and replace).
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Link {
+    slug: String @key
+    label: String?
+}
+edge Link: Link -> Link
+node Tag {
+    slug: String @key
+}
+edge Follows: Link -> Link
+
+--- seed
+{"type":"Link","data":{"slug":"a"}}
+
+--- mutate
+query insert_link_edge() {
+    insert edge:Link { from: "a", to: "a" }
+}
+
+--- expect affected: nodes=0 edges=1
+
+--- mutate
+query insert_link_node() {
+    insert node:Link { slug: "b" }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+query link_edge_is_read_back() {
+    match { $x: Link $x $e:link $y }
+    return { $x.slug }
+}
+
+--- expect unordered
+{"x.slug": "a"}
+
+--- expect shape
+x.slug: String
+
+--- mutate
+query insert_ambiguous_link() {
+    insert Link { slug: "c" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query insert_tag_as_edge() {
+    insert edge:Tag { from: "a", to: "a" }
+}
+
+--- expect error: T4: unknown edge type `Tag`
+
+--- mutate
+query insert_follows_as_node() {
+    insert node:Follows { slug: "d" }
+}
+
+--- expect error: T1: unknown node type `Follows`
+
+--- mutate
+query update_link_node() {
+    update node:Link set { label: "second" } where slug = "b"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query update_link_edge_is_refused() {
+    update edge:Link set { label: "x" } where @src = "a"
+}
+
+--- expect error: T16: update mutation for edge type `Link` is not supported
+
+--- mutate
+query update_ambiguous_link() {
+    update Link set { label: "x" } where slug = "b"
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query upsert_link_node() {
+    upsert node:Link { slug: "b", label: "third" }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query replace_link_edge_needs_a_key() {
+    replace edge:Link { from: "a", to: "a" }
+}
+
+--- expect error: T60: replace requires an `@key` on `Link`
+
+--- mutate
+query upsert_ambiguous_link() {
+    upsert Link { slug: "b", label: "fourth" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- query
+query upserted_label_is_read_back() {
+    match { $x: Link { slug: "b" } }
+    return { $x.label }
+}
+
+--- expect unordered
+{"x.label": "third"}
+
+--- expect shape
+x.label: String?
+
+--- mutate
+query delete_ambiguous_link() {
+    delete Link where slug = "b"
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query delete_link_node_by_src_is_refused() {
+    delete node:Link where @src = "a"
+}
+
+--- expect error: T11: type `Link` has no meta-field `@src`
+
+--- mutate
+query one_ambiguous_statement_refuses_the_query() {
+    insert node:Link { slug: "c" }
+    insert Link { slug: "d" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query insert_link_node_c() {
+    insert node:Link { slug: "c" }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query delete_link_node_c() {
+    delete node:Link where slug = "c"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query insert_link_node_d() {
+    insert node:Link { slug: "d" }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query insert_link_edge_from_d() {
+    insert edge:Link { from: "d", to: "a" }
+}
+
+--- expect affected: nodes=0 edges=1
+
+--- mutate
+query delete_link_node_d_takes_its_link_edge() {
+    delete node:Link where slug = "d"
+}
+
+--- expect affected: nodes=1 edges=1
+
+--- mutate
+query delete_link_edge() {
+    delete edge:Link where @src = "a"
+}
+
+--- expect affected: nodes=0 edges=1
+
+--- query
+query link_edge_is_gone() {
+    match { $x: Link $x $e:link $y }
+    return { $x.slug }
+}
+
+--- expect unordered
+
+--- expect shape
+x.slug: String
+
+--- query
+query link_nodes_remain() {
+    match { $x: Link }
+    return { $x.slug }
+}
+
+--- expect unordered
+{"x.slug": "a"}
+{"x.slug": "b"}
+
+--- expect shape
+x.slug: String

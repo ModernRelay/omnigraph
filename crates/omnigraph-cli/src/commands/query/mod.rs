@@ -132,6 +132,7 @@ pub(crate) async fn run_query(
         name: name.as_deref(),
         has_params: params_json.is_some(),
         has_target,
+        has_base: false,
         has_expected_head: false,
         has_settings: !settings.is_empty(),
     };
@@ -197,7 +198,15 @@ pub(crate) async fn run_query(
                 ReadTarget::Snapshot(snapshot) => (None, Some(snapshot.as_str().to_string())),
             };
             client
-                .invoke_named(name, false, params_json.as_ref(), branch, snapshot, None)
+                .invoke_named(
+                    name,
+                    false,
+                    params_json.as_ref(),
+                    branch,
+                    None,
+                    snapshot,
+                    None,
+                )
                 .await?
         }
         ReadOperation::BranchList(source) => {
@@ -234,6 +243,7 @@ pub(crate) async fn run_mutate(
         query_string,
         params,
         branch,
+        from,
         if_commit,
         settings,
         json,
@@ -257,6 +267,7 @@ pub(crate) async fn run_mutate(
             name: name.as_deref(),
             has_params: params_json.is_some(),
             has_target: branch.is_some(),
+            has_base: from.is_some(),
             has_expected_head: if_commit.is_some(),
             has_settings: !settings.is_empty(),
         },
@@ -268,6 +279,7 @@ pub(crate) async fn run_mutate(
             client
                 .mutate(
                     branch.as_deref(),
+                    from.as_deref(),
                     source,
                     name.as_deref(),
                     params_json.as_ref(),
@@ -284,6 +296,7 @@ pub(crate) async fn run_mutate(
                     true,
                     params_json.as_ref(),
                     branch,
+                    from,
                     None,
                     if_commit.as_deref(),
                 )
@@ -434,6 +447,7 @@ async fn execute_operator_alias(
             &alias.query,
             false,
             (!params.is_empty()).then_some(&Value::Object(params)),
+            None,
             None,
             None,
             None,

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum TableSource {
-    /// The dataset and its native Lance branch (RFC 0067 and detached-only
+    /// The dataset and its native Lance branch (ADR 0067 and detached-only
     /// tables), so a routed plan reads exactly the owner the executor reads.
     Dataset {
         dataset_path: String,

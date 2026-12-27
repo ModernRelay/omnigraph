@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 use crate::changes::EntityKind;
 use crate::db::manifest::open_dataset_entry;
+use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, ReadTarget, ResolvedTarget};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
@@ -169,11 +170,12 @@ impl fmt::Display for RangedExternalBlob {
 ///
 /// The Lance dataset and Blob handle remain private so callers cannot recover
 /// a writable dataset or substrate-specific API from this graph-level facade.
-/// Pinning prevents retargeting; it is not a durable lease, so branch-tree or
-/// version reclamation may make an uncached later range fail loudly.
+/// A reader keeps the captured version through cleanup in this process.
+/// A separate process must coordinate cleanup with readers externally.
 #[derive(Clone)]
 pub struct BlobReader {
     _dataset: Arc<Dataset>,
+    _pin: Option<Arc<crate::db::write_queue::ReadPin>>,
     file: Arc<BlobFile>,
     length: u64,
 }
@@ -1491,21 +1493,9 @@ impl Omnigraph {
                 .open_lance_dataset(&resolved_cell.table_key)
                 .await?
         });
-        let actual_table_version = dataset.version().version;
-        // RFC 0067: a pending pin resolves to its staged version.
-        let pending_staged = entry.version_metadata.staged_version() == Some(actual_table_version);
-        if actual_table_version != expected_table_version && !pending_staged {
-            return Err(OmniError::blob_integrity(format!(
-                "selected dataset for {} type '{}' opened at Lance version {}, expected published dataset version {}",
-                entity_label(cell.entity),
-                cell.type_name,
-                actual_table_version,
-                expected_table_version
-            )));
-        }
         if entry.native_dataset_branch.is_some() {
             // A named Lance branch can be deleted and recreated at the same
-            // path and numeric version. Neither V6 graph entries nor Lance's
+            // path and numeric version. Neither the table counter nor Lance's
             // local manifest e-tag persist a branch-incarnation witness strong
             // enough to distinguish that ABA. Re-proving the effective current
             // graph head *after* the table open therefore covers both explicit
@@ -1541,7 +1531,17 @@ impl Omnigraph {
                 )));
             }
         }
-        if !entry.version_metadata.witnesses(&dataset) {
+        // The version that has no transaction is compared with the schema of its own
+        // commit. For a snapshot `catalog` is the current one, which can have other columns.
+        let declared = if entry.version_metadata.transaction_uuid().is_none() {
+            let (then, _) = self
+                .accepted_catalog_for_snapshot(&resolved_target.snapshot)
+                .await?;
+            schema_for_table_key(&then, &entry.type_key)?
+        } else {
+            schema_for_table_key(&catalog, &resolved_cell.table_key)?
+        };
+        if !entry.witnesses(&dataset, &declared) {
             return Err(OmniError::blob_integrity(format!(
                 "selected dataset for {} type '{}' opened a different Lance manifest incarnation at published dataset version {}",
                 entity_label(cell.entity),
@@ -1605,11 +1605,7 @@ impl Omnigraph {
                 if live_cell.stable_table_id != resolved_cell.stable_table_id
                     || live_cell.table_incarnation_id != resolved_cell.table_incarnation_id
                     || live_cell.stable_property_id != resolved_cell.stable_property_id
-                    || live_entry.published_dataset_version != entry.published_dataset_version
-                    || live_entry.native_dataset_branch != entry.native_dataset_branch
-                    || !live_entry
-                        .version_metadata
-                        .same_read_witness(&entry.version_metadata)
+                    || !live_entry.same_physical_version(entry)
                 {
                     return Err(OmniError::manifest(format!(
                         "Blob property '{}.{}' has no persisted property-lifetime witness at the selected target",
@@ -1694,6 +1690,7 @@ impl Omnigraph {
                     etag,
                     reader: BlobReader {
                         _dataset: Arc::clone(&dataset),
+                        _pin: resolved_target.snapshot.read_pin(),
                         file: Arc::new(file),
                         length,
                     },

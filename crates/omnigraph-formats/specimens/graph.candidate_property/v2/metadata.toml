@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Root of an unattached chain on feature with actor alice and timestamp 7."
+expected = "An unattached root with parent equal to the captured head."
+varying = "none"
+
+[files]
+"property.json" = "014f35ba6ebd03baabfcc8c1406f7a0d8042f826755a42b3086bc56bcaabad7b"

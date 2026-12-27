@@ -106,7 +106,7 @@ async fn cleanup_sweep_delete_requests_on_s3_issue_1252() {
     helpers::cost::assert_sweep_delete_requests_flat_in_files(&curve);
 }
 
-/// RFC-033's external-source cost gate runs against the real S3-compatible
+/// ADR 0033's external-source cost gate runs against the real S3-compatible
 /// provider. A fixed batch of normalized aliases must cause one source metadata
 /// request and one payload read, not one cold setup/HEAD/GET per row.
 #[tokio::test]

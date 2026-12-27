@@ -6,18 +6,20 @@
 ignore-hidden = false # workflows, issue templates and .cargo/ hold prose too
 extend-exclude = [
   ".git/",
+  "crates/omnigraph-formats/specimens/**/*.json", # exact writer bytes include base64 tokens and random ids
   ".typos.toml", # names the tokens it exempts
 ]
 
 [default]
-# The "mis-" prefix (mis-renamed, mis-estimate); a bare "mis" still fires.
-extend-ignore-re = ['\bmis-\w+']
+# The "mis-" prefix (mis-renamed, mis-estimate); a bare "mis" still fires. The
+# second entry is a seal in the index of docs/adr/README.md, 16 hex
+# digits whose letter runs can look like misspelled words.
+extend-ignore-re = ['\bmis-\w+', '`[0-9a-f]{16}`']
 
 # Tokens that occur in prose and code alike.
 [default.extend-words]
 AIMD = "AIMD"               # additive-increase/multiplicative-decrease retry policy; Lance's lance_aimd_max_retries option
-AKS = "AKS"                 # Azure Kubernetes Service (RFC 0029 assets)
-BA = "BA"                   # AB/BA measurement-order labels (RFCs 0023, 0031); also the hex fragment of the short commit SHAs 2aab48ba (RFC 0019) and da466ba (vocabulary guard test). Cost: a bare "ba" typed for "by" passes
+BA = "BA"                   # AB/BA measurement-order labels (ADR 0023); also the hex fragment of the short commit SHAs 2aab48ba (ADR 0019) and da466ba (vocabulary guard test). Cost: a bare "ba" typed for "by" passes
 fof = "fof"                 # friend-of-friend: pattern variable in test queries and the query reference
 unparseable = "unparseable" # accepted variant; appears in operator-facing error strings and docs
 

@@ -5,13 +5,14 @@ use std::pin::Pin;
 use arrow_schema::SchemaRef;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::ir::IRExpr;
-use omnigraph_compiler::settings::Traversal;
+use omnigraph_compiler::settings::{DecisionPin, Traversal};
 use omnigraph_compiler::types::Direction;
 use serde::{Deserialize, Serialize};
 
 use crate::error::PlanError;
 use crate::logical::{RuntimeInput, ScanAccess, ScanSpec};
 use crate::operation::TableRef;
+use crate::passes::PassId;
 use crate::physical::{DatasetPin, GatePolicy};
 
 /// The source's answer to `PlanSource::index_split`, awaited by the
@@ -265,6 +266,13 @@ pub trait PlanSource {
         Traversal::Auto
     }
 
+    /// The session's harness-only pin of one cost decision: which of
+    /// `choices` a case fixed for `pass` at `bindings`, taken in place of the
+    /// pass's rule. `None` leaves the decision to the rule.
+    fn pinned_choice(&self, _pass: PassId, _bindings: &[&str], _choices: &[&str]) -> Option<usize> {
+        None
+    }
+
     /// The finite query-wide traversal allowance; present only for statements
     /// using edge selections, including selections inside correlated blocks.
     fn traversal_work_limit(&self) -> Option<u64> {
@@ -375,6 +383,7 @@ pub struct MemorySource {
     expand_statistics: Vec<(String, Direction, ExpandStatistics)>,
     edge_datasets: HashMap<String, DatasetPin>,
     traversal: Option<Traversal>,
+    pins: Vec<DecisionPin>,
     traversal_work_limit: Option<u64>,
     ann_nprobes: Option<usize>,
     table_data_bytes: HashMap<String, u64>,
@@ -505,6 +514,16 @@ impl MemorySource {
         self
     }
 
+    /// Pin the decision of `pass` at `bindings` to `choice`.
+    pub fn with_pin(mut self, pass: PassId, bindings: &[&str], choice: &str) -> Self {
+        self.pins.push(DecisionPin {
+            pass: pass.name().to_string(),
+            bindings: bindings.iter().map(|binding| binding.to_string()).collect(),
+            choice: choice.to_string(),
+        });
+        self
+    }
+
     pub fn with_traversal_work_limit(mut self, limit: u64) -> Self {
         self.traversal_work_limit = Some(limit);
         self
@@ -597,6 +616,10 @@ impl PlanSource for MemorySource {
 
     fn traversal(&self) -> Traversal {
         self.traversal.unwrap_or(Traversal::Auto)
+    }
+
+    fn pinned_choice(&self, pass: PassId, bindings: &[&str], choices: &[&str]) -> Option<usize> {
+        DecisionPin::choice_among(&self.pins, pass.name(), bindings, choices)
     }
 
     fn traversal_work_limit(&self) -> Option<u64> {

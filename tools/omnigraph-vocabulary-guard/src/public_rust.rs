@@ -32,6 +32,7 @@ const INTERNAL_LIBRARY_PACKAGES: &[&str] = &[
     "omnigraph-catalog",
     "omnigraph-core",
     "omnigraph-dst",
+    "omnigraph-formats",
     "omnigraph-gqt",
     "omnigraph-vocabulary-guard",
 ];
@@ -523,6 +524,7 @@ pub fn omnigraph::ordinary(value: usize)
                 "omnigraph-catalog",
                 "omnigraph-core",
                 "omnigraph-dst",
+                "omnigraph-formats",
                 "omnigraph-gqt",
                 "omnigraph-vocabulary-guard"
             ]

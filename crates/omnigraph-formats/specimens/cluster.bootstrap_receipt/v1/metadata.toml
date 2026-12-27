@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "management policy for principal:owner, fresh s3://bootstrap-tests/root"
+expected = "Exact handoff of the retained bootstrap lock at revision 3"
+varying = "bootstrap_lock_id, bootstrap_lock_version, ledger_id, deployment_id, state_cas"
+
+[files]
+"body.json" = "1f99a27d9af088f861fd7cd64b95899cb4ea123a6765f10f546fda6d2dac0e26"

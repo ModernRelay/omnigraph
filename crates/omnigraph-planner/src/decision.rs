@@ -7,8 +7,9 @@
 use serde::Serialize;
 
 use crate::cost::{
-    AccessCostInputs, AccessPath, AntiJoinStrategy, ExpandCostInputs, ExpandMode, Materialization,
-    choose_access_path, choose_expand_mode, choose_materialization,
+    AccessCostInputs, AccessPath, AccessPathMargin, AntiJoinStrategy, ExpandCostInputs, ExpandMode,
+    ExpandModeMargin, Materialization, MaterializationMargin, choose_access_path,
+    choose_expand_mode, choose_materialization,
 };
 use crate::mirror::DirectionMirror;
 use crate::physical::NodeId;
@@ -24,7 +25,9 @@ pub enum CostChoice {
 
 /// One decision of a cost rule. `pass` is the pass whose rule decided, and
 /// `rows_of` the plan node whose output rows the row estimate stands for:
-/// the `id` a run's report counts them under.
+/// the `id` a run's report counts them under. `margin` is the comparison the
+/// rule made, both sides as it computed them, so a reader sees how close the
+/// choice was without running the alternative.
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "pass", rename_all = "snake_case")]
 pub enum CostDecision {
@@ -38,6 +41,7 @@ pub enum CostDecision {
         #[serde(flatten)]
         inputs: AccessCostInputs,
         hash_join_ratio: u64,
+        margin: AccessPathMargin,
     },
     /// A costed `Expand`'s traversal mode (`choose_expand_mode`);
     /// `frontier_rows` estimates the rows of `rows_of`, the Expand's input.
@@ -51,6 +55,7 @@ pub enum CostDecision {
         #[serde(flatten)]
         inputs: ExpandCostInputs,
         csr_build_factor: f64,
+        margin: ExpandModeMargin,
     },
     /// A correlated block's strategy (`choose_anti_join_strategy`), from the
     /// row estimates of its two inner trees, of which a run executes one.
@@ -70,6 +75,7 @@ pub enum CostDecision {
         rows: Option<u64>,
         limit: usize,
         hydrate_row_ratio: u64,
+        margin: MaterializationMargin,
     },
 }
 

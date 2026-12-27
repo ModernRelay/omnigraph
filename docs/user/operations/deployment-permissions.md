@@ -37,7 +37,7 @@ Keep waiting while `in_progress` is true. A mismatched ID, another ledger
 or an expired result reveals no receipt. The authenticated initiator can
 still read the exact retained receipt after losing deployment access.
 Reading another actor's receipt requires `config_manage`. Delegation
-does not authorize bootstrap, ledger upgrades or stopped-writer recovery.
+does not authorize bootstrap or stopped-writer recovery.
 
 ## Example
 

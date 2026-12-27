@@ -41,6 +41,9 @@ impl Ran {
 /// complete (`drained`) or a floor left by a consumer that stopped early.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub(crate) struct Attempt {
+    /// The pass: 0 the first, then the overfetch rung a rerun took.
+    #[serde(default)]
+    pub(crate) rung: u64,
     pub(crate) ran: Ran,
     #[serde(default)]
     pub(crate) actual_rows: Option<u64>,
@@ -122,6 +125,11 @@ pub(crate) struct Report {
     search: Vec<SearchDecision>,
     #[serde(default)]
     ann_metrics: Vec<AnnMetrics>,
+    /// The run-time choices at the plan's declared switches, as the engine
+    /// spells each: the node's `id`, the pass's `rung`, the site under
+    /// `switch` and what the run had counted there.
+    #[serde(default)]
+    pub(crate) switches: Vec<Value>,
     /// The `detail` of every `decision` row of the same run's profile.
     #[serde(skip)]
     pub(crate) decisions: Vec<Value>,

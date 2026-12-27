@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Update alice from age 30 to 31 by keyed upsert."
+expected = "The persisted property key and value identify a merge without a delete-by-source arm."
+varying = "none"
+
+[files]
+"property.json" = "1b7c1391bb915810a7988bb394c604132b3d8c3936916f8ecd70ea48522a6386"

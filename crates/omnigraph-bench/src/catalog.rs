@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::case::{
     Attribution, Backend, LocalFilesystem, LocalStorageClass, NetworkPosition, Protocol, ResetMode,
-    Schedule, Timer, ValidatedCase,
+    Schedule, Timer,
 };
 use crate::gqt_case::{self, GqtEnvironment, GqtFixture, MeasuredStep, PlannedGqt, ScenarioCase};
 use crate::model::{Diagnostic, declared_version, read_yaml_file, strict_yaml, valid_kebab_id};
@@ -186,6 +186,7 @@ pub fn served_environment(backend: Backend, network_position: NetworkPosition) -
         backend,
         target: crate::gqt_case::Target::Server,
         network_position,
+        page_cache: crate::gqt_case::PageCacheTreatment::Uncontrolled,
     }
 }
 
@@ -406,7 +407,7 @@ impl Catalog {
                 runs.push(ResolvedRun {
                     case_path: self.path.clone(),
                     repetitions,
-                    case: ValidatedCase::Gqt(plan),
+                    case: plan,
                 });
             }
         }

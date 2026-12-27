@@ -1,4 +1,4 @@
-//! The finite limits acceptance runs under (RFC 0047, "Evidence has bounded
+//! The finite limits acceptance runs under (ADR 0047, "Evidence has bounded
 //! size and checking work"). Every check charges its work before doing it,
 //! so the same query, values, facts, evidence and limits always produce the
 //! same accept, violation or exhaustion; wall time decides nothing here.

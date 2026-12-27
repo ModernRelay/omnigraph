@@ -362,8 +362,6 @@ fn branch_start_at_a_commit_probes_once_per_pinned_object() {
     });
 }
 
-/// A writer epoch claim is one `__manifest` publish that touches no data
-/// table, and the owner's repeat of it writes nothing.
 #[test]
 fn branch_claim_is_one_publish_and_the_owners_repeat_writes_nothing() {
     on_big_stack(|| {

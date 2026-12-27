@@ -1,5 +1,5 @@
 # issue: none
-# notes: A later open finds the clone's own state (the graph shallow clone RFC, What a caller observes). Run with --store <clone root> --base <base> on the clone root writes_behave_as_on_an_ordinary_root wrote bob into and deleted the base's branch feature from; the restart reopens that root over the same base.
+# notes: A later open finds the clone's own state (the graph shallow clone ADR). Run with --store <clone root> --base <base> on the clone root writes_behave_as_on_an_ordinary_root wrote bob into and deleted the base's branch feature from; the restart reopens that root over the same base.
 --- runner
 timeout_ms: 10000
 environments:

@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Incarnation digest of 32 ab bytes, head 01ARZ3NDEKTSV4RRFFQ69G5FAV and nonce 01ARZ3NDEKTSV4RRFFQ69G5FAW."
+expected = "Retention recovers the exact incarnation digest and graph head."
+varying = "none"
+
+[files]
+"tag.txt" = "8d3d1aa2546696d1cd8893858419defc5e19285f8bc7618cce37fa61afb6319e"

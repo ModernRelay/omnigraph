@@ -1,0 +1,56 @@
+# issue: 1726
+# red_on: `cargo test -p omnigraph-gqt --test gq_logic_tests` on main at b0f5a758: the runner dropped the `set` line, so the dry run under it succeeded.
+# notes: A `set` line above a merge dry run applies to that one statement. Under `write_max_bytes = 1`
+# notes: every row of a merge that writes rows exceeds the allowance, so the refusal is forced by the
+# notes: line. The same dry run without the line answers the merge's outcome, so the line left the
+# notes: session as it was.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+{"type":"Person","data":{"name":"bob","age":40}}
+
+--- mutate
+branch create feature
+
+--- expect ok
+
+--- mutate branch: feature
+query alice_ages() {
+    update Person set { age: 31 } where name = "alice"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query dave_joins() {
+    insert Person { name: "dave", age: 50 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+set write_max_bytes = 1;
+branch merge feature dry run
+
+--- expect error: resource limit exceeded for branch-merge
+
+--- query
+branch merge feature dry run
+
+--- expect ordered
+{"source": "feature", "target": "main", "outcome": "merged"}

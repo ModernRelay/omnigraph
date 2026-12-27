@@ -297,7 +297,7 @@ fn assert_worker_second_publisher(dst: bool) {
     let case = directory.path().join("second_publisher.gqt");
     seeded_case(&case, dst);
     let mut measured = Vec::new();
-    for value in [None, Some("off"), Some("forwarder")] {
+    for value in [None, Some("off"), Some("graph_log")] {
         let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
         command.arg(&case);
         if dst {
@@ -324,13 +324,28 @@ fn assert_worker_second_publisher(dst: bool) {
                 .filter(|event| event["kind"] == "second_publisher")
                 .map(|event| &event["value"])
                 .collect::<Vec<_>>();
-            if value == Some("forwarder") {
-                assert_eq!(attempt["input"]["second_publisher"], "forwarder");
+            if value == Some("graph_log") {
+                assert_eq!(attempt["input"]["second_publisher"], "graph_log");
                 assert_eq!(evidence.len(), 1);
-                assert_eq!(evidence[0]["value"], "forwarder");
+                assert_eq!(evidence[0]["value"], "graph_log");
                 assert!(
-                    evidence[0]["publications"].as_u64().unwrap() >= 2,
-                    "the seed and the insert each publish: {evidence:?}"
+                    evidence[0]["entries"].as_u64().unwrap() >= 3,
+                    "the genesis, the seed and the insert each append an entry: {evidence:?}"
+                );
+                assert_eq!(
+                    evidence[0]["findings"], 0,
+                    "a graph of a process told the log appends entries: {evidence:?}"
+                );
+                let reads = attempt["outcome"]["Ok"]["measurements"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["kind"] == "second_publisher_reads")
+                    .map(|row| row["reads"].as_u64().unwrap())
+                    .expect("the read count rides the measurements");
+                assert!(
+                    reads >= 1,
+                    "the open after the restart reads the catalog through the forwarding reader"
                 );
             } else {
                 assert!(
@@ -343,21 +358,22 @@ fn assert_worker_second_publisher(dst: bool) {
     }
     if dst {
         assert!(measured[0].iter().all(|steps| !steps.is_empty()));
-        assert_eq!(
+        assert!(measured[2].iter().all(|steps| !steps.is_empty()));
+        assert_ne!(
             measured[2], measured[0],
-            "the forwarder makes the requests of the `__manifest` publisher it wraps"
+            "the log is a second catalog whose requests are its own: entries in place of `__manifest` versions"
         );
     }
 }
 
 #[test]
-fn direct_worker_publishes_through_the_forwarder() {
+fn direct_worker_publishes_through_the_log() {
     assert_worker_second_publisher(false);
 }
 
 #[cfg(tokio_unstable)]
 #[test]
-fn dst_worker_publishes_through_the_forwarder() {
+fn dst_worker_publishes_through_the_log() {
     assert_worker_second_publisher(true);
 }
 

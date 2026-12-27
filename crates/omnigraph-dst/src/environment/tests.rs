@@ -1,5 +1,6 @@
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -38,6 +39,18 @@ struct Environment {
     events: Arc<Mutex<Vec<Event>>>,
     setup_error: bool,
     teardown_error: bool,
+    /// `UniverseProcess::Isolated`: the universe holds Lance's CPU pool as
+    /// the GQT runner's worker does.
+    isolated: bool,
+}
+
+impl Environment {
+    fn isolated() -> Self {
+        Self {
+            isolated: true,
+            ..Self::default()
+        }
+    }
 }
 
 impl UniverseEnvironment for Environment {
@@ -48,7 +61,11 @@ impl UniverseEnvironment for Environment {
     }
 
     fn process(&self) -> UniverseProcess {
-        UniverseProcess::Shared
+        if self.isolated {
+            UniverseProcess::Isolated
+        } else {
+            UniverseProcess::Shared
+        }
     }
 
     async fn setup(&self) -> Result<Resources, String> {
@@ -251,5 +268,191 @@ fn pending_local_tasks_drop_before_universe_returns() {
             Event::TaskDropped,
             Event::ResourceDropped,
         ]
+    );
+}
+
+/// One job on Lance's CPU pool that takes 20 ms of wall time, beside a future
+/// with 50 one-millisecond sleeps pending on the paused clock.
+#[derive(Clone, Copy, Debug)]
+enum LanceCpuJob {
+    /// The job awaited the way the engine awaits one.
+    Awaited,
+    /// The job's caller under `atomic_lance_cpu`, beside a future that acts on
+    /// its first poll.
+    Atomic,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct JobSeen {
+    took: Duration,
+    order: Vec<&'static str>,
+}
+
+impl UniverseScenario<Resources> for LanceCpuJob {
+    type Output = JobSeen;
+
+    async fn run(&self, resources: &mut Resources, _workload_seed: u64) -> JobSeen {
+        resources.value.set(resources.value.get() + 1);
+        let order = std::cell::RefCell::new(Vec::new());
+        let started = tokio::time::Instant::now();
+        let job = async {
+            lance_core::utils::tokio::spawn_cpu(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                Ok::<_, std::convert::Infallible>(())
+            })
+            .await
+            .unwrap_or_else(|never| match never {});
+            order.borrow_mut().push("job");
+            started.elapsed()
+        };
+        let other = async {
+            order.borrow_mut().push("other");
+            for _ in 0..50 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        let (took, ()) = match self {
+            Self::Awaited => futures::join!(job, other),
+            Self::Atomic => futures::join!(atomic_lance_cpu(job), other),
+        };
+        JobSeen {
+            took,
+            order: order.into_inner(),
+        }
+    }
+}
+
+fn takes_no_virtual_time(environment: &Environment) {
+    let run = run_universe(environment, &LanceCpuJob::Awaited);
+    run.cleanup.unwrap().unwrap();
+    assert_eq!(run.result.unwrap().unwrap().took, Duration::ZERO);
+}
+
+fn caller_goes_on_first(environment: &Environment) {
+    let run = run_universe(environment, &LanceCpuJob::Atomic);
+    run.cleanup.unwrap().unwrap();
+    assert_eq!(
+        run.result.unwrap().unwrap(),
+        JobSeen {
+            took: Duration::ZERO,
+            order: vec!["job", "other"],
+        }
+    );
+}
+
+/// The clock is the model's alone: a job on Lance's CPU pool takes no virtual
+/// time, however many sleeps end while it runs.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_job_takes_no_virtual_time() {
+    takes_no_virtual_time(&Environment::default());
+}
+
+/// The same with the pool held, as the GQT runner's worker holds it.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_job_takes_no_virtual_time_in_an_isolated_process() {
+    takes_no_virtual_time(&Environment::isolated());
+}
+
+/// A call onto Lance's CPU pool is atomic under the paused clock: its caller
+/// goes on before the next future is polled, whenever the job ends.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_caller_goes_on_before_the_next_future_is_polled() {
+    caller_goes_on_first(&Environment::default());
+}
+
+/// The same with the pool held.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_caller_goes_on_first_in_an_isolated_process() {
+    caller_goes_on_first(&Environment::isolated());
+}
+
+/// A job queued while the universe's thread works for 20 ms of wall time,
+/// which reports whether that work was still going on when it ran.
+#[derive(Clone, Copy, Debug)]
+struct JobWhileBusy;
+
+impl UniverseScenario<Resources> for JobWhileBusy {
+    type Output = bool;
+
+    async fn run(&self, resources: &mut Resources, _workload_seed: u64) -> bool {
+        resources.value.set(resources.value.get() + 1);
+        let busy = Arc::new(AtomicBool::new(true));
+        let seen = Arc::clone(&busy);
+        let job = lance_core::utils::tokio::spawn_cpu(move || {
+            Ok::<_, std::convert::Infallible>(seen.load(Ordering::SeqCst))
+        });
+        let until = std::time::Instant::now() + Duration::from_millis(20);
+        while std::time::Instant::now() < until {
+            std::hint::spin_loop();
+        }
+        busy.store(false, Ordering::SeqCst);
+        job.await.unwrap_or_else(|never| match never {})
+    }
+}
+
+/// Twenty Lance jobs each submitted from a task of the universe's own blocking
+/// pool, as a query operator's body submits one; counts how many had ended by
+/// the time the task that awaited the blocking task was polled again.
+#[derive(Clone, Copy, Debug)]
+struct JobsFromBlockingPool;
+
+impl UniverseScenario<Resources> for JobsFromBlockingPool {
+    type Output = usize;
+
+    async fn run(&self, resources: &mut Resources, _workload_seed: u64) -> usize {
+        resources.value.set(resources.value.get() + 1);
+        let mut ended = 0;
+        for _ in 0..20 {
+            let job = tokio::task::spawn_blocking(|| {
+                lance_core::utils::tokio::spawn_cpu(|| Ok::<(), std::convert::Infallible>(()))
+            })
+            .await
+            .expect("the blocking task ran");
+            let mut job = Box::pin(job);
+            if futures::poll!(job.as_mut()).is_ready() {
+                ended += 1;
+            } else {
+                job.await.unwrap_or_else(|never| match never {});
+            }
+        }
+        ended
+    }
+}
+
+fn jobs_from_the_blocking_pool_have_ended(environment: &Environment) {
+    let run = run_universe(environment, &JobsFromBlockingPool);
+    run.cleanup.unwrap().unwrap();
+    assert_eq!(run.result.unwrap().unwrap(), 20);
+}
+
+/// A job a blocking task of the universe's own runtime submitted has ended by
+/// the time the universe polls again: the hooks wait for that pool first.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_job_from_the_blocking_pool_has_ended_at_the_next_poll() {
+    jobs_from_the_blocking_pool_have_ended(&Environment::default());
+}
+
+/// The same with the pool held.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_job_from_the_blocking_pool_has_ended_in_an_isolated_process() {
+    jobs_from_the_blocking_pool_have_ended(&Environment::isolated());
+}
+
+/// In an isolated process the pool is held, so a job runs only while the
+/// universe's thread is stopped: queued during a poll, it sees that poll over.
+#[test]
+#[serial_test::serial]
+fn lance_cpu_job_runs_only_while_an_isolated_universe_waits() {
+    let run = run_universe(&Environment::isolated(), &JobWhileBusy);
+    run.cleanup.unwrap().unwrap();
+    assert!(
+        !run.result.unwrap().unwrap(),
+        "the job ran beside the universe's thread"
     );
 }

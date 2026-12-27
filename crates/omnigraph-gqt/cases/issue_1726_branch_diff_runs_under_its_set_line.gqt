@@ -1,0 +1,78 @@
+# issue: 1726
+# red_on: `cargo test -p omnigraph-gqt --test gq_logic_tests` on main at b0f5a758: the runner dropped both `set` lines, so each diff ran under the session's `verify` and read eight and then six data objects.
+# notes: A `set` line above a branch read applies to that one statement, as it does above a query.
+# notes: `change_lineage` decides which data objects a diff over a window of two commits reads, so
+# notes: the data reads of each diff tell which method ran: four under the method its line names,
+# notes: `on` and then `off`, against eight and then six under the session's `verify`, which runs
+# notes: both methods. The session still holds `verify` after the two diffs.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+{"type":"Person","data":{"name":"bob","age":40}}
+
+--- mutate
+query mark() {
+    insert Person { name: "start", age: 0 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $start
+
+--- mutate
+query alice_ages() {
+    update Person set { age: 31 } where name = "alice"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query alice_ages_again() {
+    update Person set { age: 32 } where name = "alice"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+set change_lineage = verify;
+
+--- expect ok
+
+--- query
+set change_lineage = on;
+branch diff "${start}" to main
+
+--- expect ordered
+{"after":{"properties":{"age":32,"name":"alice"}},"before":{"properties":{"age":30,"name":"alice"}},"id":"alice","kind":"node","op":"update","type":"Person"}
+
+--- expect requests
+table_data.get = 4
+
+--- query
+set change_lineage = off;
+branch diff "${start}" to main
+
+--- expect ordered
+{"after":{"properties":{"age":32,"name":"alice"}},"before":{"properties":{"age":30,"name":"alice"}},"id":"alice","kind":"node","op":"update","type":"Person"}
+
+--- expect requests
+table_data.get = 4
+
+--- query
+show change_lineage;
+
+--- expect unordered
+{"name": "change_lineage", "value": "verify", "default": "on", "source": "file", "scope": "request"}

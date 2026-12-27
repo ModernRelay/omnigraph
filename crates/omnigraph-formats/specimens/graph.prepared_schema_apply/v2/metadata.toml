@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Load test.pg and test data, then prepare optional Person.nickname as deployer and settlement as recovery"
+expected = "The settlement binds the exact intent and inspection finds no publication"
+varying = "/root, /authority/head_commit_id, /base_contract/schema_identity_domain, /base_contract/schema_ir_hash, /desired_contract/schema_identity_domain, /desired_contract/schema_ir_hash, /lineage/graph_commit_id, /lineage/created_at"
+
+[files]
+"body.json" = "0f189f04566393f26d9390efe5331de363a8ff399d9622f80dca3100a945f4e1"

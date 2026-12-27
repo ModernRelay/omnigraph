@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import html
 import re
 import subprocess
@@ -43,6 +44,34 @@ RFC_IMPLEMENTATION = {
     "n/a",
 }
 
+# An architecture decision record is a row of the ADR index. The row carries
+# the page's seal, the first 16 hex digits of the SHA-256 of its bytes, so a
+# page cannot change without a visible change to the index.
+ADR_ROW = re.compile(
+    r"^\| \[(\d{4}-\d{2}-\d{2}|\d{4})\]\(([^)]+)\) \| (.*?) \| "
+    r"(accepted|rejected|superseded) \| ([^|]+?) \| `([0-9a-f]{16})` \|$",
+    re.MULTILINE,
+)
+ADR_NOTICE = "> **Decision record. Do not edit.**"
+ADR_FIELDS = ("- **Proposed:** ", "- **Outcome:** ")
+# Proposal appears only when the proposal was not adopted: an accepted
+# decision has none, a rejected one has it, and a superseded one may have
+# either, since it was adopted or not before something replaced it.
+ADOPTED_SECTIONS = ("Context", "Decision", "Alternatives", "Consequences")
+UNADOPTED_SECTIONS = ("Context", "Proposal", "Decision", "Alternatives", "Consequences")
+ADR_SECTIONS = {
+    "accepted": (ADOPTED_SECTIONS,),
+    "rejected": (UNADOPTED_SECTIONS,),
+    "superseded": (ADOPTED_SECTIONS, UNADOPTED_SECTIONS),
+}
+# A link into this repository's files on a branch, which moves. An ADR may
+# link a file only at a commit (`blob/<sha>/...`), which does not.
+MOVING_REPOSITORY_FILE = re.compile(
+    r"(?:https?:)?//(?:(?:www\.)?github\.com/ModernRelay/omnigraph/(?:blob|tree|raw)"
+    r"|raw\.githubusercontent\.com/ModernRelay/omnigraph)/(?![0-9a-f]{7,40}(?:[/?#]|$))[^/?#\s)]+",
+    re.IGNORECASE,
+)
+
 # Leftover merge-conflict markers at line start. git always labels them; the
 # `\s|$` arm also catches hand-mangled label-less leftovers. A lone `=======`
 # is excluded (legal setext heading underline). CI's diff-scoped companion
@@ -57,7 +86,7 @@ USER_FORBIDDEN = {
     r"\bprotocol_v\d+\b": "recovery protocol versions belong in developer docs",
     r"\brecovery-v\d+\b": "recovery protocol versions belong in developer docs",
     r"\bReserveFragments\b": "substrate operations belong in developer docs",
-    r"\bRFC[- ]0\d{3}\b": "project design history belongs in RFCs, not user docs",
+    r"\b(?:RFC|ADR)[- ]0\d{3}\b": "project design history belongs in RFCs and ADRs, not user docs",
     r"\bPhase \d+[A-Z]?\b": "implementation phases do not belong in user docs",
 }
 
@@ -148,12 +177,33 @@ def heading_anchors_text(text: str) -> set[str]:
     return anchors
 
 
+OWN_RFC_URL = re.compile(
+    r"(?:https?:)?//(?:www\.github|github|raw\.githubusercontent)\.com"
+    r"/ModernRelay/omnigraph/[^?#]*\bdocs/(?:rfcs|adr)(?:[/?#]|$)",
+    re.IGNORECASE,
+)
+
+
+def names_own_rfc(source: Path, destination: str) -> bool:
+    """True when a link names an RFC or an ADR, which user pages never cite."""
+    if OWN_RFC_URL.match(destination):
+        return True
+    path = (source.parent / re.split(r"[?#]", destination, maxsplit=1)[0]).resolve()
+    return any(path.is_relative_to(ROOT / "docs" / kind) for kind in ("rfcs", "adr"))
+
+
 def check_links(files: list[Path], errors: list[str]) -> None:
     anchor_cache: dict[Path, set[str]] = {}
     for source in files:
         text = source.read_text(encoding="utf-8")
+        user_page = source.is_relative_to(ROOT / "docs" / "user")
         for line, raw in local_link_targets(text):
             destination = markdown_destination(raw)
+            if user_page and names_own_rfc(source, destination):
+                errors.append(
+                    f"{source.relative_to(ROOT)}:{line}: user pages must not link to RFCs or ADRs: {raw}"
+                )
+                continue
             if "NNNN" in destination or "<" in destination or ">" in destination:
                 continue
             if destination.startswith("//") or re.match(
@@ -246,16 +296,17 @@ NUMBERED_RFCS = frozenset(
 )
 
 
-def rfc_id_of(path: Path, errors: list[str]) -> tuple[str, str] | None:
-    """Return (id, prefix) for an RFC filename, or None after recording the error.
+def rfc_id_of(path: Path, errors: list[str], kind: str = "RFC") -> tuple[str, str] | None:
+    """Return (id, prefix) for an RFC or ADR filename, or None after recording the error.
 
-    Numbered RFCs (0001 to 0066) keep the number as id; dated RFCs use the
-    whole stem, so the date prefix alone never has to be unique.
+    Numbered ids (0001 to 0068) keep the number; dated ids use the whole stem,
+    so the date prefix alone never has to be unique. An ADR keeps the id of the
+    RFC it records.
     """
     name = RFC_FILENAME.fullmatch(path.name)
     if not name:
         errors.append(
-            f"{path.relative_to(ROOT)}: RFC filename must be YYYY-MM-DD-kebab-title.md"
+            f"{path.relative_to(ROOT)}: {kind} filename must be YYYY-MM-DD-kebab-title.md"
         )
         return None
     prefix = name.group(1)
@@ -268,7 +319,7 @@ def rfc_id_of(path: Path, errors: list[str]) -> tuple[str, str] | None:
             return None
         return prefix, prefix
     if not valid_date(prefix):
-        errors.append(f"{path.relative_to(ROOT)}: RFC filename date is not a real date")
+        errors.append(f"{path.relative_to(ROOT)}: {kind} filename date is not a real date")
         return None
     return path.stem, prefix
 
@@ -281,7 +332,120 @@ def valid_date(value: str) -> bool:
     return True
 
 
-def check_rfcs(errors: list[str]) -> None:
+def check_adr(path: Path, number: str, row: tuple[str, ...], errors: list[str]) -> None:
+    label, title, status, implementation, seal = row
+    relative = path.relative_to(ROOT)
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest()[:16] != seal:
+        errors.append(
+            f"{relative}: an ADR was changed. Restore it: a new decision is a new RFC"
+        )
+    text = data.decode("utf-8")
+    numbered = len(number) == 4
+    heading = f"# ADR {number}: " if numbered else "# ADR: "
+    first = text.split("\n", 1)[0]
+    if not first.startswith(heading) or re.sub(
+        r"[`*_]", "", first[len(heading) :]
+    ).strip() != re.sub(r"[`*_]", "", title).strip():
+        errors.append(f"{relative}: an ADR must start with '{heading}' and its index title")
+    if label != (number if numbered else number[:10]):
+        errors.append(f"{relative}: index label {label!r} disagrees with the filename")
+    if implementation.strip() not in RFC_IMPLEMENTATION:
+        errors.append(f"{relative}: invalid implementation state {implementation!r}")
+    if ADR_NOTICE not in text:
+        errors.append(f"{relative}: an ADR must carry '{ADR_NOTICE}'")
+    clean = strip_fenced_code(text)
+    preamble = clean.split("\n## ", 1)[0]
+    for field in ADR_FIELDS:
+        if not re.search(rf"^{re.escape(field)}\S", preamble, re.MULTILINE):
+            errors.append(f"{relative}: an ADR must open with a filled '{field.strip()}' line")
+    parts = re.split(r"^## (.+?)\s*$", clean, flags=re.MULTILINE)
+    sections = tuple(parts[1::2])
+    shapes = ADR_SECTIONS[status]
+    if sections not in shapes:
+        expected = " or ".join(" / ".join(shape) for shape in shapes)
+        errors.append(
+            f"{relative}: a {status} ADR has sections "
+            f"{' / '.join(sections) or 'missing'}; expected {expected}"
+        )
+    for name, body in zip(parts[1::2], parts[2::2]):
+        if not any(line.strip() and not line.lstrip().startswith("#") for line in body.splitlines()):
+            errors.append(f"{relative}: ADR section '{name}' is empty")
+    for line, raw in local_link_targets(clean):
+        if normalize_link(raw) is not None:
+            errors.append(
+                f"{relative}:{line}: an ADR must not link to a repository file, "
+                f"which can move while the page cannot: {raw}"
+            )
+    for match in MOVING_REPOSITORY_FILE.finditer(clean):
+        line = clean.count("\n", 0, match.start()) + 1
+        errors.append(
+            f"{relative}:{line}: an ADR must not link to a repository file on a branch, "
+            f"which moves; link it at a commit: {match.group(0)}"
+        )
+
+
+def check_adrs(errors: list[str]) -> dict[str, Path]:
+    """Check every ADR against its index row; return the ADRs by id."""
+    adr_dir = ROOT / "docs" / "adr"
+    readme = adr_dir / "README.md"
+    index = readme.read_text(encoding="utf-8") if readme.exists() else ""
+    rows: dict[str, tuple[str, ...]] = {}
+    for match in ADR_ROW.finditer(index):
+        label, filename, title, status, implementation, seal = match.groups()
+        if filename in rows:
+            errors.append(f"docs/adr/README.md: duplicate index row for {filename}")
+        rows[filename] = (label, title, status, implementation, seal)
+    seen: dict[str, Path] = {}
+    for path in sorted(adr_dir.glob("*.md")):
+        if path.name == "README.md":
+            continue
+        identity = rfc_id_of(path, errors, "ADR")
+        if identity is None:
+            continue
+        number = identity[0]
+        if number in seen:
+            errors.append(
+                f"{path.relative_to(ROOT)}: duplicate ADR {number}; also "
+                f"{seen[number].relative_to(ROOT)}"
+            )
+        seen.setdefault(number, path)
+        row = rows.pop(path.name, None)
+        if row is None:
+            errors.append(f"{path.relative_to(ROOT)}: ADR is missing from docs/adr/README.md")
+            continue
+        check_adr(path, number, row, errors)
+    for filename in rows:
+        errors.append(f"docs/adr/README.md: index references missing ADR {filename}")
+    return seen
+
+
+def check_adr_citations(files: list[Path], adrs: dict[str, Path], errors: list[str]) -> None:
+    """A decision that has its ADR is cited as `ADR NNNN`, not by its old RFC name.
+
+    ADRs themselves are exempt: a page is sealed, and its citations were right
+    when it was written. So are release notes, published or pending, and
+    internal notes.
+    """
+    numbered = {number for number in adrs if len(number) == 4}
+    for path in files:
+        relative = path.relative_to(ROOT)
+        if relative.parts[:1] == ("changelog.d",) or relative.parts[:2] in {
+            ("docs", "adr"),
+            ("docs", "releases"),
+            ("docs", "internal"),
+        }:
+            continue
+        text = strip_fenced_code(path.read_text(encoding="utf-8"))
+        for match in re.finditer(r"\bRFCs?\s+(\d{4})\b", text):
+            if match.group(1) in numbered:
+                line = text.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"{relative}:{line}: RFC {match.group(1)} is decided; cite it as ADR {match.group(1)}"
+                )
+
+
+def check_rfcs(errors: list[str], adrs: dict[str, Path]) -> None:
     readme = RFC_DIR / "README.md"
     registry = readme.read_text(encoding="utf-8") if readme.exists() else ""
     seen: dict[str, Path] = {}
@@ -301,6 +465,10 @@ def check_rfcs(errors: list[str]) -> None:
                 f"{path.relative_to(ROOT)}: duplicate RFC {number}; also {seen[number].relative_to(ROOT)}"
             )
         seen[number] = path
+        if number in adrs:
+            errors.append(
+                f"{path.relative_to(ROOT)}: RFC {number} has its ADR; delete the RFC"
+            )
 
         text = path.read_text(encoding="utf-8")
         values, body = frontmatter(text, path, errors)
@@ -368,7 +536,7 @@ def check_rfcs(errors: list[str]) -> None:
             )
 
     for path, key, target in references:
-        if target not in seen:
+        if target not in seen and target not in adrs:
             errors.append(
                 f"{path.relative_to(ROOT)}: {key} references missing RFC {target}"
             )
@@ -429,11 +597,11 @@ def check_locations(files: list[Path], errors: list[str]) -> None:
             errors.append(f"{relative}: project RFCs must live directly in docs/rfcs/")
         if relative.parts and relative.parts[0] == "docs" and "internal" not in relative.parts:
             text = path.read_text(encoding="utf-8")
-            if re.search(r"\bRFC-\d{1,4}\b", text) or re.search(
-                r"\bRFC \d{1,3}\b", text
+            if re.search(r"\b(?:RFC|ADR)-\d{1,4}\b", text) or re.search(
+                r"\b(?:RFC|ADR) \d{1,3}\b", text
             ):
                 errors.append(
-                    f"{relative}: RFC references must use the four-digit 'RFC NNNN' form"
+                    f"{relative}: RFC and ADR references must use the four-digit 'RFC NNNN' or 'ADR NNNN' form"
                 )
 
 
@@ -543,7 +711,9 @@ def main() -> int:
         or path in {ROOT / "AGENTS.md", ROOT / "README.md"}
     ]
     check_links(link_files, errors)
-    check_rfcs(errors)
+    adrs = check_adrs(errors)
+    check_rfcs(errors, adrs)
+    check_adr_citations(files, adrs, errors)
     check_conflict_markers(files, errors)
     check_user_boundary(files, errors)
     check_skill_version(errors)

@@ -1,9 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use omnigraph_compiler::schema::parser::parse_persisted_schema_contract;
+use omnigraph_compiler::schema::parser::parse_schema;
 use omnigraph_compiler::{
     SchemaIR, SchemaIdentityDomain, SchemaShape, compile_schema_shape, schema_ir_hash,
     schema_ir_pretty_json, schema_shape_hash, schema_shape_hash_from_ir, validate_schema_ir,
+};
+use omnigraph_formats::{
+    Purpose,
+    engine::{schema_identity, schema_ir},
 };
 use serde::Deserialize;
 
@@ -13,12 +17,11 @@ use crate::db::manifest::{
 };
 use crate::error::{OmniError, Result};
 
-pub(crate) const SCHEMA_IDENTITY_VERSION: u32 = 2;
+pub(crate) const SCHEMA_IDENTITY_VERSION: u32 = omnigraph_formats::engine::schema_identity::V2;
 
-/// Refuse a newer schema contract before open builds anything from it. Only
-/// the version envelope of the `schema_contract` row's IR text is inspected;
-/// a partial or malformed row remains subject to the complete row validation.
-pub(crate) fn refuse_unsupported_schema_versions(live_ir: &str) -> Result<()> {
+/// Check only the version first, even if a future IR changes the type of
+/// `features`. Both accepted contract loaders do this before typed decoding.
+pub(crate) fn probe_schema_ir(live_ir: &str, location: &str) -> Result<()> {
     #[derive(Deserialize)]
     struct VersionEnvelope {
         ir_version: u32,
@@ -30,16 +33,15 @@ pub(crate) fn refuse_unsupported_schema_versions(live_ir: &str) -> Result<()> {
         features: BTreeSet<String>,
     }
 
-    let Ok(envelope) = serde_json::from_str::<VersionEnvelope>(live_ir) else {
-        return Ok(());
-    };
-    if !omnigraph_compiler::is_supported_ir_version(envelope.ir_version) {
+    let envelope: VersionEnvelope = serde_json::from_str(live_ir).map_err(|err| {
+        schema_lock_conflict(format!(
+            "accepted compiled schema contract in {location} is invalid: {err}"
+        ))
+    })?;
+    if let Err(error) = schema_ir::FORMAT.admit(Purpose("validate"), envelope.ir_version) {
         return Err(schema_lock_conflict(format!(
-            "unsupported ir_version {} in the schema_contract row (supported {}, {} and {}); open will not recover or migrate this schema",
-            envelope.ir_version,
-            omnigraph_compiler::SCHEMA_IR_VERSION,
-            omnigraph_compiler::SCHEMA_IR_VERSION_EDGE_KEYS,
-            omnigraph_compiler::SCHEMA_IR_VERSION_FEATURES,
+            "accepted compiled schema is not a valid identity-bearing IR: unsupported ir_version {} in {location}: {error}; use a build that supports this schema before recovery or migration",
+            envelope.ir_version
         )));
     }
     let Ok(envelope) = serde_json::from_str::<FeatureEnvelope>(live_ir) else {
@@ -51,7 +53,7 @@ pub(crate) fn refuse_unsupported_schema_versions(live_ir: &str) -> Result<()> {
         .find(|name| !omnigraph_compiler::is_known_feature(name))
     {
         return Err(schema_lock_conflict(format!(
-            "schema feature '{unknown}' in the schema_contract row is unknown to this build; upgrade omnigraph before opening this graph; open will not recover or migrate this schema"
+            "schema feature '{unknown}' in {location} is unknown to this build; upgrade omnigraph before opening this graph; open will not recover or migrate this schema"
         )));
     }
     Ok(())
@@ -85,7 +87,10 @@ impl SchemaContractIdentity {
         Ok(Self {
             schema_ir_hash: schema_ir_hash(schema_ir)
                 .map_err(|error| schema_lock_conflict(error.to_string()))?,
-            schema_identity_version: SCHEMA_IDENTITY_VERSION,
+            schema_identity_version: schema_identity::FORMAT
+                .select(Purpose("accept"), SCHEMA_IDENTITY_VERSION)
+                .map_err(|e| schema_lock_conflict(e.to_string()))?
+                .number(),
             schema_identity_domain: schema_ir.schema_identity_domain.as_str().to_string(),
         })
     }
@@ -134,6 +139,8 @@ pub(crate) fn render_schema_contract(
 pub(crate) fn validate_schema_contract_row(
     row: &SchemaContractRow,
 ) -> Result<(SchemaIR, SchemaContractIdentity)> {
+    probe_schema_ir(&row.ir, "the schema_contract row")?;
+    validate_identity_envelope(&row.head)?;
     let current_source_shape = compile_schema_source(&row.source)?;
     let ir = serde_json::from_str::<SchemaIR>(&row.ir).map_err(|err| {
         schema_lock_conflict(format!(
@@ -141,7 +148,6 @@ pub(crate) fn validate_schema_contract_row(
         ))
     })?;
     let identity = SchemaContractIdentity::from_ir(&ir)?;
-    validate_identity_envelope(&row.head)?;
     if identity.schema_ir_hash != row.head.schema_ir_hash {
         return Err(schema_lock_conflict(format!(
             "schema_contract row schema_ir_hash {} is not the hash of its IR text ({}); accepted compiled schema does not match the recorded schema state",
@@ -274,9 +280,11 @@ pub(crate) fn validate_schema_ir_against_entries<'a>(
 /// The identity envelope every served contract carries: this build's
 /// identity version and a well-formed identity domain.
 pub(crate) fn validate_identity_envelope(head: &SchemaContractHead) -> Result<()> {
-    if head.schema_identity_version != SCHEMA_IDENTITY_VERSION {
+    if let Err(error) =
+        schema_identity::FORMAT.admit(Purpose("validate"), head.schema_identity_version)
+    {
         return Err(schema_lock_conflict(format!(
-            "graph schema identity version {} is unsupported",
+            "graph schema identity version {} is unsupported: {error}; use a build supporting this identity version",
             head.schema_identity_version
         )));
     }
@@ -286,44 +294,26 @@ pub(crate) fn validate_identity_envelope(head: &SchemaContractHead) -> Result<()
     Ok(())
 }
 
-/// The `.pg` source must compile to the semantic shape of the accepted IR,
-/// canonicalized at the IR's system-column vintage.
+/// The source must compile to the exact shape of the accepted IR.
 pub(crate) fn validate_current_source_matches(
     ir: &SchemaIR,
     current_source_shape: &SchemaShape,
 ) -> Result<()> {
-    let current_source_shape = current_source_shape.canonicalized_for_system_columns(
-        omnigraph_compiler::system_columns_for_features(&ir.features),
-    );
-    let current_hash = schema_shape_hash(&current_source_shape)
+    let current_hash = schema_shape_hash(current_source_shape)
         .map_err(|err| schema_lock_conflict(err.to_string()))?;
     let accepted_hash =
         schema_shape_hash_from_ir(ir).map_err(|err| schema_lock_conflict(err.to_string()))?;
     if current_hash == accepted_hash {
         return Ok(());
     }
-    // Older admission treated every `..max` as `min..`. A stored contract
-    // retains that meaning only when the complete historical shape matches
-    // its already validated IR, never by mixing endpoint interpretations.
-    if let Some(historical) = current_source_shape.with_historical_range_endpoints() {
-        let historical_hash =
-            schema_shape_hash(&historical).map_err(|err| schema_lock_conflict(err.to_string()))?;
-        if historical_hash == accepted_hash {
-            return Ok(());
-        }
-    }
     Err(schema_lock_conflict(
         "schema-contract source no longer matches the accepted compiled schema",
     ))
 }
 
-/// Compile a persisted `.pg` source with the compatibility parser, so a root
-/// admitted with body-level @unique(Blob) or an integer range bound stored as
-/// Float remains openable; init and the desired side of a schema apply use
-/// the strict parser. Historical range endpoint roles are checked separately
-/// against the complete accepted IR by `validate_current_source_matches`.
+/// Compile stored and new sources under the same rules.
 pub(crate) fn compile_schema_source(source: &str) -> Result<SchemaShape> {
-    let schema = parse_persisted_schema_contract(source).map_err(|err| {
+    let schema = parse_schema(source).map_err(|err| {
         schema_lock_conflict(format!(
             "schema-contract source is not a valid accepted schema definition: {}",
             err

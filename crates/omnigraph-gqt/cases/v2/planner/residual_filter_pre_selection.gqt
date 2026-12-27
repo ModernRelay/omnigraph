@@ -5,8 +5,7 @@
 # notes: batch is evaluated alone. Rows are complete when no pair survives the
 # notes: first condition (rank is below every age, so the right side of `and` sees
 # notes: an empty selection), when a few do, and when nulls reach `or` and `and`.
-# notes: The frozen reference engine refuses compound predicates, so the rows are
-# notes: written out. The mechanism is pinned by
+# notes: The mechanism is pinned by
 # notes: and_skips_the_rows_its_left_operand_removed_issue_1336 and
 # notes: later_conjunct_skips_the_rows_an_earlier_one_removed_issue_1336.
 

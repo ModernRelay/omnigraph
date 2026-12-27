@@ -1,4 +1,4 @@
-//! The catalog of query compile diagnostic codes (RFC 0047). A code is
+//! The catalog of query compile diagnostic codes (ADR 0047). A code is
 //! stable once published: its meaning is frozen, its message text may
 //! improve. `Q…` codes are the parser's, `T…` codes the typechecker's, `P…`
 //! codes the planner's; the
@@ -77,6 +77,7 @@ codes! {
     T58 = "a Boolean return item compares aggregates with constants only";
     T59 = "an rrf() ranks two bindings one traversal connects";
     T60 = "upsert or replace targets a type without a key";
+    T62 = "a bare mutation target names both a node type and an edge type";
 
     // Planner. P001 and P005 are withdrawn: a ranking roots its traversal at
     // the binding it ranks, and `rrf()` arms one traversal connects are T59.

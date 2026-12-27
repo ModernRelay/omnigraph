@@ -26,23 +26,22 @@ omnigraph load --mode replace --check --json --data people.jsonl --target standa
 For remote checks the updated CLI sends raw NDJSON to
 `POST /graphs/{graph_id}/load/ndjson/check`. For a JSON body with the NDJSON
 in its `data` field, use `POST /graphs/{graph_id}/load/check`. Both routes
-only validate. Omit `check` here. Even `false` cannot enable writes, and
-the server refuses a malformed boolean. Servers through 0.18.1 lack these
-routes and refuse the request. The CLI never falls back to a write route.
+only validate. Remove the `check` query parameter and JSON field from
+checks and writes alike. The server rejects either with `400 bad_request`,
+even when set to `false`. Servers through 0.18.1 lack the check routes and
+refuse those requests. The CLI never falls back to a write route.
 
 ```bash
 curl -fsS "$SERVER/graphs/knowledge/load/ndjson/check?mode=replace" \
-  -H 'Omnigraph-Http-Api: 0.15' \
+  -H 'Omnigraph-Http-Api: 1' \
   -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/x-ndjson' \
   --data-binary @people.jsonl
 ```
 
-For compatibility with older clients, servers since 0.18.0 still honor
-`check=true` in the query string of `POST /load/ndjson` and `"check": true`
-in the JSON body of `POST /load`. Never retry a check on either write route.
-
-In the MCP `load` tool, pass `check: true`.
+Preserve the `/check` suffix through proxies. Removing it can publish the
+batch. Never retry a check on either write route. In the MCP `load` tool,
+pass `check: true`.
 
 A check parses the source, types each record, resolves every key and edge
 endpoint against the branch, and judges the whole set against the schema
@@ -81,11 +80,11 @@ whichever step of the load notices them:
   a constraint on its own values: `@range`, `@check` or an enum;
 - an edge whose endpoint node was rejected. It is rejected with the reason
   `endpoint rejected at line N` and counts against the bound, because the
-  rejected node is the cause. Only a rejected record that named its id (an `id`,
-  or its `@key` values) can be matched; an edge to a record that did not parse
-  is left to the set-wide check below. An edge to a rejected node is rejected
-  even when an older node of that id is stored: the load asked to replace that
-  node and did not.
+  rejected node is the cause. If the rejected node's explicit `id` differs
+  from the ID derived from its `@key`, the loader rejects edges to either ID,
+  even if the edge came first or an older node with that ID exists. Each
+  rejected record counts once. If the node record could not be parsed, the
+  set-wide check below still applies.
 
 Each such record is rejected and listed by its 1-based source line, in line
 order, with the reason. The accepted records load as **one atomic commit**, so

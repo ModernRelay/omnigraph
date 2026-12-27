@@ -9,9 +9,7 @@ mod stamps;
 pub use command::DirectGraphAdmissions;
 
 use stamps::{StampBudget, check_lock, check_record};
-pub(crate) use stamps::{
-    claim_bootstrap_stamp, refused_for_version, require_current_version, superseded,
-};
+pub(crate) use stamps::{claim_bootstrap_stamp, refused_for_version, superseded};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -21,6 +19,7 @@ use crate::types::{AdmissionStamp, ClusterState};
 
 use omnigraph::db::SchemaContractDigest;
 
+use crate::gate;
 use crate::state_lock::StateLockGuard;
 use crate::store::ClusterStore;
 use crate::{CLUSTER_STATE_FILE, Diagnostic};
@@ -34,6 +33,14 @@ pub enum ClusterAdmissionPurpose {
 }
 
 impl ClusterAdmissionPurpose {
+    fn ledger_purpose(&self) -> omnigraph_formats::Purpose {
+        match self {
+            Self::Serve => gate::SERVE,
+            Self::GraphOperation => gate::GRAPH,
+            Self::Deployment | Self::Reconcile { .. } => gate::UPDATE,
+        }
+    }
+
     fn operation(&self) -> &'static str {
         match self {
             Self::Serve => "serve",
@@ -276,7 +283,10 @@ impl ClusterAdmission {
         let snapshot = self
             .owner()
             .store
-            .read_state(&mut self.owner().store.observations())
+            .read_state_for(
+                &mut self.owner().store.observations(),
+                self.owner().purpose.ledger_purpose(),
+            )
             .await?;
         let state = snapshot.state.ok_or_else(|| {
             Diagnostic::error(
@@ -530,7 +540,7 @@ impl ClusterAdmission {
         }
         let store = self.store();
         let state = store
-            .read_state(&mut store.observations())
+            .read_state_for(&mut store.observations(), gate::GRAPH)
             .await?
             .state
             .ok_or_else(missing_state)?;
@@ -556,7 +566,7 @@ impl ClusterAdmission {
     ) -> Result<Option<Arc<omnigraph_policy::PolicyEngine>>, Diagnostic> {
         let store = self.store();
         let state = store
-            .read_state(&mut store.observations())
+            .read_state_for(&mut store.observations(), gate::GRAPH)
             .await?
             .state
             .ok_or_else(missing_state)?;
@@ -763,10 +773,17 @@ pub(crate) async fn acquire_with_store_checked(
     authorize: impl AsyncFnMut(&ClusterState, &str) -> Result<(), Diagnostic>,
 ) -> Result<Option<(ClusterAdmission, String)>, Diagnostic> {
     let mut observations = store.observations();
-    let Some(state) = store.read_state(&mut observations).await?.state else {
+    let Some(state) = store
+        .read_state_for(&mut observations, purpose.ledger_purpose())
+        .await?
+        .state
+    else {
         return Ok(None);
     };
-    stamps::require_current_version(&state)?;
+    gate::ledger(gate::STAMP, state.version)?;
+    // Refuse retired recovery evidence before any lock, ledger or operation
+    // record can be changed. Keys contain no trustworthy graph identity.
+    crate::authorization::refuse_pending_recovery(store).await?;
     let canonical_root = store.canonical_root()?;
     let mut guard = store
         .acquire_lock(purpose.operation(), &mut observations)
@@ -964,6 +981,12 @@ mod tests {
         // 6 stands for a version a later build wrote.
         for version in [1, 2, 3, 4, 6] {
             let dir = state_fixture(version, false);
+            let ledger = dir.path().join(CLUSTER_STATE_FILE);
+            if version > 2 {
+                std::fs::write(&ledger, format!(r#"{{"extra":true,"version":{version}}}"#))
+                    .unwrap();
+            }
+            let unchanged = std::fs::read(&ledger).unwrap();
             let graph = dir.path().join(KNOWLEDGE_ROOT);
             assert_eq!(
                 acquire_graph_admission(graph.to_str().unwrap(), ClusterAdmissionPurpose::Serve)
@@ -986,6 +1009,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(by_path, by_id, "v{version}");
+            assert!(by_id.message.contains("cluster.ledger"), "{by_id:?}");
+            assert_eq!(std::fs::read(&ledger).unwrap(), unchanged);
             assert!(
                 acquire_graph_admission(
                     dir.path().join("standalone.omni").to_str().unwrap(),
@@ -1352,6 +1377,18 @@ mod tests {
                 crate::operations::encode(&foreign).unwrap(),
             ),
             ("operation_record_invalid", "{broken".to_owned()),
+            (
+                "operation_record_invalid",
+                r#"{"future":true,"version":2}"#.to_owned(),
+            ),
+            (
+                "operation_record_invalid",
+                r#"{"future":true,"version":1}"#.to_owned(),
+            ),
+            (
+                "operation_record_invalid",
+                r#"{"version":2,"version":1}"#.to_owned(),
+            ),
         ] {
             let dir = state_fixture(crate::types::STAMPED_LEDGER_VERSION, false);
             let record = dir.path().join(crate::CLUSTER_OPERATIONS_FILE);
@@ -1379,6 +1416,11 @@ mod tests {
             );
             let error = owner.peek_operations().await.unwrap_err();
             assert_eq!(error.code, code);
+            assert_eq!(
+                error.message.contains("cluster.operations version 2"),
+                bytes == r#"{"future":true,"version":2}"#,
+                "{error:?}"
+            );
             assert_eq!(std::fs::read_to_string(record).unwrap(), bytes);
             owner.release_after_settlement().await.unwrap();
         }

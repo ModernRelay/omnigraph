@@ -1,4 +1,4 @@
-//! Helpers for the contracts that outlived the recovery sidecars (RFC 0067):
+//! Helpers for the contracts that outlived the recovery sidecars (ADR 0067):
 //! tests assert that `__recovery/` stays empty and read a branch's head commit.
 
 use std::path::Path;

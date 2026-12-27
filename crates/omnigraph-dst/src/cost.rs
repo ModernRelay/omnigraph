@@ -1,10 +1,5 @@
-//! BENCH HARNESS v1 (design authority RFC-031) —
-//! the COUNTING PASS: deterministic seam-event tallies, per op kind, both
-//! storage realms. The profile-independent half of benchmarking: the sim
-//! cannot measure wall clock, but it counts storage actions EXACTLY, so
-//! "merge's PUT count went 12 -> 17" becomes a named regression in a
-//! golden diff instead of a number nobody re-checks
-//! (`QueryIoProbes`/`assert_flat` lineage engine-side).
+//! Deterministic storage call counts by operation (ADR 0037).
+//! The cost golden makes changes to these counts visible across runs.
 //!
 //! Slot-armed and default-None: zero draws, zero behavior change, near
 //! zero cost for every other test. Verbs are prefixed by realm —
@@ -15,6 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, RwLock};
+
+use omnigraph::storage::{StorageAdapter, StorageResult};
 
 /// One logged call: (label, verb, object path).
 pub type LoggedCall = (String, &'static str, String);
@@ -166,7 +163,7 @@ pub fn cluster_request(method: &'static str, key: &str) {
 /// ledger is armed — so counting sees exactly the calls that reach the
 /// store, once, with real payload sizes in both directions.
 pub struct CostStorage {
-    inner: std::sync::Arc<dyn omnigraph::storage::StorageAdapter>,
+    inner: Arc<dyn StorageAdapter>,
 }
 
 impl std::fmt::Debug for CostStorage {
@@ -176,14 +173,14 @@ impl std::fmt::Debug for CostStorage {
 }
 
 impl CostStorage {
-    pub fn new(inner: std::sync::Arc<dyn omnigraph::storage::StorageAdapter>) -> Self {
+    pub fn new(inner: Arc<dyn StorageAdapter>) -> Self {
         Self { inner }
     }
 }
 
 #[async_trait::async_trait]
-impl omnigraph::storage::StorageAdapter for CostStorage {
-    async fn read_text(&self, uri: &str) -> omnigraph::error::Result<String> {
+impl StorageAdapter for CostStorage {
+    async fn read_text(&self, uri: &str) -> StorageResult<String> {
         let out = self.inner.read_text(uri).await;
         tally_at(
             "a.get",
@@ -192,7 +189,7 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         );
         out
     }
-    async fn read_text_if_exists(&self, uri: &str) -> omnigraph::error::Result<Option<String>> {
+    async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
         let out = self.inner.read_text_if_exists(uri).await;
         tally_at(
             "a.get",
@@ -209,7 +206,7 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         let out = self.inner.read_text_if_exists_bounded(uri, max_bytes).await;
         tally_at(
             "a.get",
@@ -226,7 +223,7 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         &self,
         uri: &str,
         max_bytes: u64,
-    ) -> omnigraph::error::Result<Option<Vec<u8>>> {
+    ) -> StorageResult<Option<Vec<u8>>> {
         let out = self
             .inner
             .read_bytes_if_exists_bounded(uri, max_bytes)
@@ -242,35 +239,31 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         );
         out
     }
-    async fn write_text(&self, uri: &str, contents: &str) -> omnigraph::error::Result<()> {
+    async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
         tally_at("a.put", contents.len() as u64, uri);
         self.inner.write_text(uri, contents).await
     }
-    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> omnigraph::error::Result<()> {
+    async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
         tally_at("a.put", contents.len() as u64, uri);
         self.inner.write_bytes(uri, contents).await
     }
-    async fn write_text_if_absent(
-        &self,
-        uri: &str,
-        contents: &str,
-    ) -> omnigraph::error::Result<bool> {
+    async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
         tally_at("a.put_if_absent", contents.len() as u64, uri);
         self.inner.write_text_if_absent(uri, contents).await
     }
-    async fn exists(&self, uri: &str) -> omnigraph::error::Result<bool> {
+    async fn exists(&self, uri: &str) -> StorageResult<bool> {
         tally_at("a.exists", 0, uri);
         self.inner.exists(uri).await
     }
-    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> omnigraph::error::Result<()> {
+    async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
         tally_at("a.rename", 0, from_uri);
         self.inner.rename_text(from_uri, to_uri).await
     }
-    async fn delete(&self, uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete(&self, uri: &str) -> StorageResult<()> {
         tally_at("a.delete", 0, uri);
         self.inner.delete(uri).await
     }
-    async fn list_dir(&self, dir_uri: &str) -> omnigraph::error::Result<Vec<String>> {
+    async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
         tally_at("a.list", 0, dir_uri);
         self.inner.list_dir(dir_uri).await
     }
@@ -279,13 +272,13 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         dir_uri: &str,
         matching_suffix: &str,
         bounds: omnigraph::storage::ListDirBounds,
-    ) -> omnigraph::error::Result<Vec<String>> {
+    ) -> StorageResult<Vec<String>> {
         tally_at("a.list", 0, dir_uri);
         self.inner
             .list_dir_bounded(dir_uri, matching_suffix, bounds)
             .await
     }
-    async fn read_text_versioned(&self, uri: &str) -> omnigraph::error::Result<(String, String)> {
+    async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
         let out = self.inner.read_text_versioned(uri).await;
         tally_at(
             "a.get",
@@ -294,18 +287,35 @@ impl omnigraph::storage::StorageAdapter for CostStorage {
         );
         out
     }
+    async fn read_text_versioned_if_exists_bounded(
+        &self,
+        uri: &str,
+        max_bytes: u64,
+    ) -> StorageResult<Option<(String, String)>> {
+        let out = self
+            .inner
+            .read_text_versioned_if_exists_bounded(uri, max_bytes)
+            .await;
+        let bytes = match &out {
+            Ok(Some((text, _))) => text.len() as u64,
+            _ => 0,
+        };
+        tally_at("a.get", bytes, uri);
+        out
+    }
+
     async fn write_text_if_match(
         &self,
         uri: &str,
         contents: &str,
         expected_version: &str,
-    ) -> omnigraph::error::Result<Option<String>> {
+    ) -> StorageResult<Option<String>> {
         tally_at("a.cas", contents.len() as u64, uri);
         self.inner
             .write_text_if_match(uri, contents, expected_version)
             .await
     }
-    async fn delete_prefix(&self, prefix_uri: &str) -> omnigraph::error::Result<()> {
+    async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
         tally_at("a.delete_prefix", 0, prefix_uri);
         self.inner.delete_prefix(prefix_uri).await
     }

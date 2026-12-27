@@ -1,5 +1,5 @@
 # issue: none
-# notes: Graph diff refusals (RFC 0030 §8): a side naming nothing is a typed not-found, a merge dry run
+# notes: Graph diff refusals (ADR 0030): a side naming nothing is a typed not-found, a merge dry run
 # notes: answers a conflicting merge's own conflict list and writes nothing, and a missing branch has no
 # notes: merge base.
 

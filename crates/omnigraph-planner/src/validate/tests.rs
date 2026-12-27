@@ -18,6 +18,9 @@ use crate::operation::TableRef;
 use crate::physical::{PhysicalNode, PhysicalPlan};
 use crate::source::{MemorySource, NodeTypeSpec};
 
+#[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
+mod specimen;
+
 const SCHEMA: &str = r#"
 node Doc {
     slug: String @key
@@ -145,7 +148,6 @@ impl Fixture {
         accept(plan, &input, derivation)
     }
 
-    /// The check that refuses `plan`, which must be refused.
     fn refused(&self, plan: PhysicalPlan) -> (&'static str, String) {
         match self.accept(plan) {
             Err(ValidationError::Violated { check, detail }) => (check, detail),
@@ -181,6 +183,71 @@ fn filtered() -> Fixture {
 
 fn ranked() -> Fixture {
     Fixture::new(RANKED, &[("q", Literal::String("graph".into()))])
+}
+
+#[test]
+fn stored_writer_specimens() {
+    use omnigraph_formats::engine;
+
+    let fixture = filtered();
+    let accepted = fixture.accept(fixture.plan()).unwrap().bind(ValueTable {
+        params: Arc::new(fixture.params.clone()),
+        ..ValueTable::default()
+    });
+    let input = format!("Schema {SCHEMA} with table versions 1, min = 2001 and {FILTERED}");
+    let check = |id: &str, version: u32, bytes: &[u8], expected: &str| {
+        let original = specimen::specimen(
+            id,
+            version,
+            "body.json",
+            bytes,
+            specimen::Description {
+                input: &input,
+                expected,
+                varying: "none",
+            },
+        );
+        assert_eq!(bytes, original, "{id} writer changed");
+        original
+    };
+    let bound = check(
+        engine::bound::FORMAT.id,
+        crate::bound::BOUND_PLAN_VERSION,
+        &serde_json::to_vec(accepted.bound()).unwrap(),
+        "The decoded physical plan and its bound minimum year equal the accepted plan",
+    );
+    assert_eq!(
+        &serde_json::from_slice::<BoundPlan>(&bound).unwrap(),
+        accepted.bound()
+    );
+
+    // Rules and semantics are carried by the replay envelope. Capture the
+    // whole carrier for each version so replay exercises the production gates.
+    let envelope = ReplayEnvelope::new(
+        FILTERED,
+        "q",
+        accepted.bound().clone(),
+        accepted.evidence(),
+        catalog_digest(&fixture.catalog),
+    );
+    let encoded = envelope.to_bytes();
+    for (id, version) in [
+        (engine::replay::FORMAT.id, envelope.replay_version),
+        (engine::rules::FORMAT.id, envelope.rules_version),
+        (engine::semantics::FORMAT.id, envelope.semantics_version),
+    ] {
+        let original = check(
+            id,
+            version,
+            &encoded,
+            "Replay accepts the same filtered plan and values in the exact subset",
+        );
+        let decoded = decode_replay(&original, ValidationLimits::DEFAULT).unwrap();
+        assert_eq!(decoded, envelope);
+        let replayed = accept_replay(decoded, &fixture.input()).unwrap();
+        assert_eq!(replayed.evidence().scope(), ValidationScope::ExactSubset);
+        assert_eq!(replayed.bound(), accepted.bound());
+    }
 }
 
 #[test]
@@ -334,7 +401,6 @@ fn a_dropped_conjunct_fails_predicate_retention() {
     assert_eq!(check, "predicate retention", "{detail}");
 }
 
-/// The strategy of every block of `plan` set to `strategy`.
 fn relabel_blocks(plan: &mut PhysicalPlan, strategy: crate::AntiJoinStrategy) {
     for id in node_ids(plan, |node| matches!(node, PhysicalNode::AntiJoin { .. })) {
         if let Some(PhysicalNode::AntiJoin {
@@ -1021,7 +1087,6 @@ fn nearest() -> Fixture {
     )
 }
 
-/// The ranked scan of `plan` and its access, mutably.
 fn ranked_access(plan: &mut PhysicalPlan) -> &mut crate::physical::RankedAccess {
     let id = node_ids(plan, |node| node.ranked().is_some())[0];
     match plan.node_mut(id) {

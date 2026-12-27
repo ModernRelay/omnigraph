@@ -1,0 +1,244 @@
+# Compatibility obligations of formats that predate the carrier rules.
+# Never regenerate this file as a side effect of changing the registry.
+# An intentional retirement needs a review against the recorded lifetime.
+
+["changes.token"]
+location = 'Artifact("checksummed continuation")'
+locator = 'Json("version")'
+lifetime = 'Immutable'
+width = 'u8'
+readers.1 = ["commit-page", "diff-page", "commit-list-page", "feed-cursor", "feed-page"]
+
+["cli.binding"]
+location = 'Operator("auth-state/<sha256>.json")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.2 = ["resolve", "recover rename"]
+
+["cli.credential"]
+location = 'Operator("data credential by cluster incarnation")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u8'
+readers.2 = ["lookup"]
+
+["cli.lifecycle"]
+location = 'Operator("lifecycle/<sha256>/pending-lifecycle.json and accepted-lifecycle.json requests")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.1 = ["resume"]
+
+["cli.m2m"]
+location = 'Operator("organization/<sha256>/m2m-applications.json entries")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u8'
+readers.1 = ["resume"]
+
+["cli.organization"]
+location = 'Operator("organization/<sha256>/requests.json entries")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u8'
+readers.1 = ["resume"]
+
+["cli.session"]
+location = 'Operator("keychain credential:<sha256>")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u8'
+readers.2 = ["restore"]
+
+["cli.session_index"]
+location = 'Operator("keychain origin")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u8'
+readers.2 = ["lookup"]
+
+["cli.skill"]
+location = 'Artifact(".omnigraph-skill.json")'
+locator = 'Json("format")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.1 = ["export"]
+
+["cluster.bootstrap_receipt"]
+location = 'Artifact("BootstrapServingReceipt")'
+locator = 'Json("version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.1 = ["claim bootstrap"]
+
+["cluster.deployment_authorization"]
+location = 'Nested("cluster.ledger.outstanding.authorization")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.2 = ["validate ledger"]
+
+["cluster.deployment_bundle"]
+location = 'Cluster("__cluster/resources/deployment/<digest>.json")'
+locator = 'Json("version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.2 = ["deploy", "recover"]
+
+["cluster.ledger"]
+location = 'Cluster("__cluster/state.json")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.5 = ["Rust status_config_dir", "plan comparison", "plan read authorization", "observe metadata", "CLI status", "deployment inspection", "deployment preflight", "live observation", "graph access", "serve", "admission stamp", "update"]
+
+["cluster.lock"]
+location = 'Cluster("__cluster/lock.json")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.1 = ["inspect", "acquire", "release", "unlock", "bootstrap handoff"]
+readers.2 = ["inspect", "acquire", "release", "unlock", "bootstrap handoff"]
+readers.3 = ["inspect", "acquire", "release", "unlock", "bootstrap handoff", "takeover"]
+
+["cluster.operations"]
+location = 'Cluster("__cluster/operations.json")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.1 = ["admission stamp", "operation"]
+
+["cluster.plan_authorization"]
+location = 'Artifact("PlanAuthorization")'
+locator = 'Json("version")'
+lifetime = 'Immutable'
+width = 'u8'
+readers.1 = ["apply plan"]
+
+["graph.branch_entry"]
+location = 'Nested("__manifest config omnigraph.branch.* and omnigraph.tombstone")'
+locator = 'Custom("first pipe-delimited field, except retired marker -")'
+lifetime = 'Immutable'
+readers.1 = ["branch lookup"]
+
+["graph.candidate_property"]
+location = 'Nested("omnigraph.unpublished_graph_commit")'
+locator = 'Json("version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.1 = ["proposal"]
+readers.2 = ["unattached branch"]
+
+["graph.catalog"]
+location = 'Graph("__manifest/")'
+locator = 'Metadata("omnigraph:internal_schema_version")'
+lifetime = 'Immutable'
+readers.20 = ["open", "publish"]
+
+["graph.fts_compat"]
+location = 'Graph("_indices/<uuid>/omnigraph_fts_compat.json")'
+locator = 'Json("format_version")'
+lifetime = 'Derived'
+width = 'u32'
+readers.1 = ["verify"]
+
+["graph.init_claim"]
+location = 'Graph("__init_claim.json")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.3 = ["match claim"]
+
+["graph.insert_absence"]
+location = 'Nested("omnigraph.insert_absence")'
+locator = 'Custom("transaction property vN")'
+lifetime = 'Immutable'
+readers.1 = ["verify insert"]
+
+["graph.merge_input_tag"]
+location = 'Graph("__manifest/_refs/tags/<name>.json")'
+locator = 'Prefix("__omnigraph_merge_input_v1_")'
+lifetime = 'Rewritten'
+readers.1 = ["retention"]
+
+["graph.no_by_source_delete"]
+location = 'Nested("omnigraph.no_by_source_delete")'
+locator = 'Custom("transaction property vN")'
+lifetime = 'Immutable'
+readers.1 = ["verify update"]
+
+["graph.prepared_create"]
+location = 'Nested("cluster.ledger.outstanding.graphs.*.create")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.1 = ["validate", "apply", "reconcile"]
+
+["graph.prepared_schema_apply"]
+location = 'Nested("cluster.ledger.outstanding.graphs.*.intent")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.2 = ["validate", "apply", "reconcile", "settle"]
+
+["graph.prepared_schema_settlement"]
+location = 'Nested("cluster.ledger.outstanding.graphs.*.settlement")'
+locator = 'Json("version")'
+lifetime = 'Rewritten'
+width = 'u32'
+readers.2 = ["inspect", "settle"]
+
+["graph.schema_archive"]
+location = 'Graph("__history/schemas/<sha256>.schema")'
+locator = 'magic OGSC0001'
+lifetime = 'Immutable'
+readers.1 = ["history"]
+
+["graph.schema_identity"]
+location = 'Nested("schema contract identity")'
+locator = 'Custom("schema_identity_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.2 = ["validate"]
+
+["graph.schema_ir"]
+location = 'Nested("schema contract IR")'
+locator = 'Json("ir_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.5 = ["validate"]
+
+["graph.traversal_index"]
+location = 'Graph("__graph_index/csr-current.bin")'
+locator = 'magic OGCSRIDX + u32le'
+lifetime = 'Derived'
+readers.3 = ["load"]
+
+["plan.bound"]
+location = 'Artifact("saved bound plan")'
+locator = 'Json("bound_plan_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.12 = ["load"]
+
+["plan.replay"]
+location = 'Artifact("replay envelope")'
+locator = 'Json("replay_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.2 = ["replay"]
+
+["plan.rules"]
+location = 'Nested("plan.replay")'
+locator = 'Json("rules_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.2 = ["replay"]
+
+["plan.semantics"]
+location = 'Nested("plan.replay")'
+locator = 'Json("semantics_version")'
+lifetime = 'Immutable'
+width = 'u32'
+readers.4 = ["replay"]

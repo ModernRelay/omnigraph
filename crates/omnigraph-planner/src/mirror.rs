@@ -14,15 +14,15 @@ use omnigraph_compiler::ir::{
 use omnigraph_compiler::query::ast::{AggFunc, BinaryOp, CompOp, Literal};
 use omnigraph_compiler::traversal::{EdgeMember, EdgeSelection};
 use omnigraph_compiler::types::Direction;
-use omnigraph_compiler::{
-    SYSTEM_COLUMNS_LEGACY, SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns,
-};
+use omnigraph_compiler::{SYSTEM_COLUMNS_META, SYSTEM_COLUMNS_V3, SystemColumns};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::aggregate::AggregateSpec;
 use crate::bound::{BoundPlan, ValueTable};
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
+use crate::cost::{
+    AccessPath, AntiJoinStrategy, EstimateRecord, ExpandMode, ExpandPolicy, ValidateRemoval,
+};
 use crate::error::PlanError;
 use crate::logical::{
     ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, GqFilter, KeyJoinKind, Predicate,
@@ -361,7 +361,6 @@ pub enum NodeMirror {
         input: NodeId,
         table: String,
         checks: Vec<ValidateSpec>,
-        #[serde(default)]
         removal: ValidateRemoval,
         max_workers: u32,
     },
@@ -1050,8 +1049,8 @@ impl TryFrom<ScanSpecMirror> for ScanSpec {
     }
 }
 
-/// The three spellings a scan binds; read back by matching the compiler's
-/// constants, since the spelling is a `&'static str`.
+/// A scan binds current stored columns or metadata references. Bare names
+/// can identify user fields and cannot stand for system columns.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SystemColumnsMirror {
     pub id: String,
@@ -1073,14 +1072,12 @@ impl TryFrom<SystemColumnsMirror> for SystemColumns {
     type Error = PlanError;
 
     fn try_from(mirror: SystemColumnsMirror) -> Result<Self, PlanError> {
-        [
-            SYSTEM_COLUMNS_V3,
-            SYSTEM_COLUMNS_META,
-            SYSTEM_COLUMNS_LEGACY,
-        ]
-        .into_iter()
-        .find(|known| known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst)
-        .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
+        [SYSTEM_COLUMNS_V3, SYSTEM_COLUMNS_META]
+            .into_iter()
+            .find(|known| {
+                known.id == mirror.id && known.src == mirror.src && known.dst == mirror.dst
+            })
+            .ok_or_else(|| internal(format!("unknown system-column spelling {mirror:?}")))
     }
 }
 
@@ -1936,13 +1933,13 @@ impl From<OrderKeyMirror> for OrderKey {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PropertiesMirror {
     pub schema: Vec<FieldMirror>,
-    #[serde(default)]
     pub schema_metadata: HashMap<String, String>,
     pub ordering: Option<Vec<OrderKeyMirror>>,
     pub rows: Estimate,
     pub work_bytes: Estimate,
     pub retained_limit: Option<u64>,
     pub sources: Vec<StatisticSourceMirror>,
+    pub estimate: Option<EstimateRecord>,
 }
 
 impl From<&Properties> for PropertiesMirror {
@@ -1967,6 +1964,7 @@ impl From<&Properties> for PropertiesMirror {
                 .iter()
                 .map(StatisticSourceMirror::from)
                 .collect(),
+            estimate: properties.estimate.clone(),
         }
     }
 }
@@ -1994,6 +1992,7 @@ impl TryFrom<PropertiesMirror> for Properties {
                 .into_iter()
                 .map(StatisticSource::from)
                 .collect(),
+            estimate: mirror.estimate,
         })
     }
 }

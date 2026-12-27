@@ -28,7 +28,6 @@ use std::ffi::CString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-/// Version of the persisted machine-identity contract.
 pub const MACHINE_IDENTITY_FORMAT_VERSION: u32 = 1;
 /// Version of the fixed resource-limit set covered by the persisted digest.
 pub const RESOURCE_LIMIT_SCOPE_VERSION: u32 = 1;

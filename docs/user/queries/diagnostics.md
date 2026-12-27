@@ -142,3 +142,9 @@ bindings one traversal connects is the type error `T59`
 
 `T60` means `upsert` or `replace` targeted a type without `@key`. Use
 `insert` to create an unkeyed row. See [write operations](../mutations/index.md#insert-and-update-identity).
+
+## Mutation targets
+
+`T62` means a mutation named a type that both a node type and an edge type
+declare, without saying which. Write `node:Name` or `edge:Name`. See
+[node and edge types that share a name](../mutations/shared-type-names.md).

@@ -683,9 +683,7 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only("schema plan", STORAGE),
     cli_only("schema apply", STORAGE),
-    cli_only("schema upgrade-system-columns", STORAGE),
     cli_only("init", STORAGE),
-    cli_only("upgrade", STORAGE),
     cli_only("index build", STORAGE),
     cli_only("index rebuild", STORAGE),
     cli_only("cleanup", STORAGE),
@@ -697,7 +695,6 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only("cluster observe", APPLIED),
     cli_only("cluster force-unlock", APPLIED),
-    cli_only("cluster upgrade-ledger", APPLIED),
     cli_only("cluster create", MANAGED),
     cli_only("cluster list", MANAGED),
     cli_only("cluster members list", MANAGED),
@@ -740,7 +737,6 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     cli_only("config rename-profile", OPERATOR),
     cli_only("config rename-target", OPERATOR),
     cli_only("config recover-rename", OPERATOR),
-    cli_only("config recover-operations", OPERATOR),
     cli_only(
         "mcp",
         "Relays the MCP protocol to an existing server; --write opts into write tools. It is not a graph HTTP command.",
@@ -751,6 +747,7 @@ pub const CLI_ONLY_OPERATIONS: &[CliOnlyOperation] = &[
     ),
     cli_only("skill export", LOCAL),
     cli_only("skill show", LOCAL),
+    cli_only("formats", LOCAL),
     cli_only("version", LOCAL),
 ];
 

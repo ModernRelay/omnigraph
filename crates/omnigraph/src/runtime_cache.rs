@@ -321,6 +321,7 @@ pub struct ReadCaches {
     pub accepted_catalog: AcceptedCatalogMemo,
     /// Named queries compiled against an accepted catalog.
     pub compiled_queries: CompiledQueryCache,
+    pub(crate) fingerprints: crate::db::omnigraph::fingerprint::Cache,
 }
 
 /// One accepted row and catalog, with the immutable image that was validated.

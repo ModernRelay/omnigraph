@@ -1,0 +1,11 @@
+# Record each new format and its current readers. Update the pin when
+# explicitly retiring a version. Use readers = {} for write-only formats.
+#
+# ["example.record"]
+# location = 'Cluster("__cluster/example.json")'
+# locator = 'Json("format_version")'
+# width = 'u32'
+# lifetime = 'Rewritten'
+# readers.1 = ["recover"]
+# retire_when = "All supported readers have settled pending records."
+# metadata_map = "schema"  # Only for a Lance metadata locator.

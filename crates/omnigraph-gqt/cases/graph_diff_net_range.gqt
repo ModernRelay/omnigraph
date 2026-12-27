@@ -1,5 +1,5 @@
 # issue: none
-# notes: A graph diff compares its endpoints and never folds history (RFC 0030 §8.2): a reverted update,
+# notes: A graph diff compares its endpoints and never folds history (ADR 0030): a reverted update,
 # notes: an insert later deleted and an equal reinsert produce nothing; a changed reinsert is one update;
 # notes: an insert later updated is one insert with the final image. A diff from a commit's parent is its change.
 

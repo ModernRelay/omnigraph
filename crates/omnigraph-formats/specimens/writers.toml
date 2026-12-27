@@ -1,0 +1,6 @@
+# The commit that wrote each set of pre-merge samples. To recover a writer
+# after squash, fetch its exact SHA from https://github.com/ModernRelay/omnigraph.git
+# or fetch refs/pull/<number>/head and check out the recorded commit.
+pr-1735 = "a2988bcf7c3ec488bfcbd38c5619ae2d7dbdcdef"
+pr-1771 = "07576b131084979ec36fd1eabf3c1d263b2a3ef1"
+pr-1784 = "373d745aa4187bc0384d512dfe7498657ae4bdaf"

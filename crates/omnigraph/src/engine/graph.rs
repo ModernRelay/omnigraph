@@ -7,18 +7,17 @@ use futures::StreamExt;
 use omnigraph_compiler::traversal::{EDGE_TYPE_COLUMN, EdgeMember, common_edge_properties};
 use omnigraph_planner::{ExpandCostInputs, ExpandMode, choose_expand_mode, should_switch_to_csr};
 
-use datafusion::physical_plan::metrics::Gauge;
-
 use crate::error::missing_graph_type_at_snapshot;
 
 use super::operators::memory::WorkMemory;
 use super::operators::{
-    ExpandExecution, ExpandStep, GraphEnv, NamedExpand, RowCountPredicate, Switch,
+    ExpandExecution, ExpandStep, GraphEnv, NamedExpand, RowCountPredicate, RunChoice, Switch,
+    SwitchSite,
 };
 use super::*;
 
 /// Bundles the per-handle embedding client cell with the optional injected
-/// config (RFC-012 Phase 5) so the lazy init uses the injected config when
+/// config (RFC-012) so the lazy init uses the injected config when
 /// present, else `EmbeddingClient::from_env()`. Threaded through the query path
 /// in place of the bare cell, preserving laziness (a graph that never embeds
 /// builds no client and needs no key).
@@ -91,7 +90,7 @@ pub(super) fn fused_schema(
 /// Rank each entity once, sum `1 / (k + rank)` over the arms that hold it,
 /// and emit every one of its rows with that sum in `fused_score`; the
 /// `Sort` above orders by the sum and the query's `limit` cuts rows there
-/// (RFC 0047 §Total order).
+/// (ADR 0047 §Total order).
 pub(super) fn fuse_arms(
     primary_batch: &RecordBatch,
     secondary_batch: &RecordBatch,
@@ -561,7 +560,7 @@ pub(super) async fn execute_expand<F>(
     env: &GraphEnv,
     step: &ExpandStep,
     prepared: Option<&[PreparedEdge]>,
-    switch: &Gauge,
+    site: &SwitchSite,
     memory: &WorkMemory,
     emit: impl FnMut(ExpandedPairs) -> F + Send,
 ) -> Result<()>
@@ -592,18 +591,19 @@ where
         }
         ExpandExecution::Named(named) => {
             let start = decide_expand_start(
-                Some(wide.num_rows()),
+                wide.num_rows(),
                 &env.graph_index,
                 &env.snapshot,
                 &env.catalog,
                 step,
                 named,
+                site,
                 memory,
             )
             .await?;
             match start {
                 ExpandStart::Csr => {
-                    Switch::Csr.record(switch);
+                    site.took(Switch::Csr);
                     (None, HopPolicy::Off)
                 }
                 ExpandStart::Indexed {
@@ -611,7 +611,7 @@ where
                     hop_policy,
                     pushdown,
                 } => {
-                    Switch::IndexedScan.record(switch);
+                    site.took(Switch::IndexedScan);
                     (
                         Some((
                             vec![(
@@ -633,7 +633,7 @@ where
         step,
         start_indexed,
         hop_policy,
-        switch,
+        site,
         memory,
         emit,
     )
@@ -664,9 +664,7 @@ impl ModeOrigin {
         &self,
         probe: impl Future<Output = Result<crate::table_store::IndexCoverage>>,
     ) -> Option<Result<crate::table_store::IndexCoverage>> {
-        if matches!(self, Self::Costed(inputs)
-            if inputs.coverage_provenance == omnigraph_planner::CoverageProvenance::PinnedIndexFacts)
-        {
+        if matches!(self, Self::Costed(_)) {
             None
         } else {
             Some(probe.await)
@@ -675,14 +673,16 @@ impl ModeOrigin {
 }
 
 /// Correct the recorded mode for the observed frontier and warm CSR, probing
-/// coverage only for legacy plans. The indexed start retains its per-hop policy.
+/// coverage only when no cost inputs are available. The indexed start retains its per-hop policy.
+/// A start that asked the cost rule records the ask on `site`.
 pub(super) async fn decide_expand_start(
-    frontier_rows: Option<usize>,
+    frontier_rows: usize,
     graph_index: &GraphIndexHandle,
     snapshot: &Snapshot,
     catalog: &Catalog,
     step: &ExpandStep,
     named: &NamedExpand,
+    site: &SwitchSite,
     memory: &WorkMemory,
 ) -> Result<ExpandStart> {
     let member = &named.member;
@@ -697,14 +697,26 @@ pub(super) async fn decide_expand_start(
         )));
     }
 
-    let observed_indexed = match (&named.origin, frontier_rows, named.mode) {
-        (ModeOrigin::Costed(inputs), Some(observed), ExpandMode::Csr)
-            if (observed as u64) < inputs.frontier_rows =>
+    let observed_frontier = frontier_rows as u64;
+    let mut csr_ready_at_last_ask: Option<bool> = None;
+    let started = |mode: ExpandMode, csr_ready_at_last_ask: Option<bool>| {
+        if let Some(csr_ready) = csr_ready_at_last_ask {
+            site.chose(RunChoice::ExpandStart {
+                planned: named.mode,
+                started: mode,
+                observed_frontier,
+                csr_ready,
+            });
+        }
+    };
+    let observed_indexed = match (&named.origin, named.mode) {
+        (ModeOrigin::Costed(inputs), ExpandMode::Csr)
+            if observed_frontier < inputs.frontier_rows =>
         {
-            let mut inputs = inputs.clone();
-            inputs.frontier_rows = observed as u64;
-            inputs.csr_cached = inputs.csr_cached || graph_index.is_built();
-            choose_expand_mode(&inputs) == ExpandMode::IndexedScan
+            let csr_ready = graph_index.is_built();
+            csr_ready_at_last_ask = Some(csr_ready);
+            choose_expand_mode(&inputs.at_start(observed_frontier, csr_ready))
+                == ExpandMode::IndexedScan
         }
         _ => false,
     };
@@ -721,6 +733,7 @@ pub(super) async fn decide_expand_start(
         );
         crate::instrumentation::record_expand_path(false);
         memory.metric("expand_csr", 1);
+        started(ExpandMode::Csr, csr_ready_at_last_ask);
         return Ok(ExpandStart::Csr);
     }
 
@@ -755,14 +768,12 @@ pub(super) async fn decide_expand_start(
 
     let corrected = match &named.origin {
         ModeOrigin::Costed(inputs) => {
-            let mut inputs = inputs.clone();
-            if let Some(observed) = frontier_rows {
-                inputs.frontier_rows = inputs.frontier_rows.min(observed as u64);
-            }
+            let csr_ready = graph_index.is_built();
+            csr_ready_at_last_ask = Some(csr_ready);
+            let mut inputs = inputs.at_start(observed_frontier, csr_ready);
             if let Some(coverage) = &coverage {
                 inputs.coverage = coverage_for_decision(coverage);
             }
-            inputs.csr_cached = inputs.csr_cached || graph_index.is_built();
             Some(inputs)
         }
         ModeOrigin::Pinned | ModeOrigin::Uncosted => None,
@@ -783,6 +794,7 @@ pub(super) async fn decide_expand_start(
         );
         crate::instrumentation::record_expand_path(false);
         memory.metric("expand_csr", 1);
+        started(ExpandMode::Csr, csr_ready_at_last_ask);
         return Ok(ExpandStart::Csr);
     }
 
@@ -816,6 +828,7 @@ pub(super) async fn decide_expand_start(
             ));
         }
     };
+    started(ExpandMode::IndexedScan, csr_ready_at_last_ask);
     Ok(ExpandStart::Indexed {
         edge_ds: Box::new(edge_ds),
         hop_policy,
@@ -1229,7 +1242,7 @@ pub(super) async fn execute_expand_bfs<F>(
     step: &ExpandStep,
     start_indexed: Option<IndexedStart>,
     hop_policy: HopPolicy,
-    side: &Gauge,
+    site: &SwitchSite,
     memory: &WorkMemory,
     mut emit: impl FnMut(ExpandedPairs) -> F + Send,
 ) -> Result<()>
@@ -1373,13 +1386,28 @@ where
         if hop > 1 && matches!(active, ActiveExpandSource::Indexed(_)) {
             let switch = match &hop_policy {
                 HopPolicy::Off => false,
-                HopPolicy::Full(inputs) => should_switch_to_csr(
-                    union_dense.len() as u64,
-                    prev_union_len as u64,
-                    max - hop + 1,
-                    graph_index.is_built(),
-                    inputs,
-                ),
+                HopPolicy::Full(inputs) => {
+                    let (observed_frontier, prev_frontier) =
+                        (union_dense.len() as u64, prev_union_len as u64);
+                    let remaining_hops = max - hop + 1;
+                    let csr_ready = graph_index.is_built();
+                    let switched = should_switch_to_csr(
+                        observed_frontier,
+                        prev_frontier,
+                        remaining_hops,
+                        csr_ready,
+                        inputs,
+                    );
+                    site.chose(RunChoice::ExpandHop {
+                        hop,
+                        observed_frontier,
+                        prev_frontier,
+                        remaining_hops,
+                        csr_ready,
+                        switched,
+                    });
+                    switched
+                }
             };
             if switch {
                 let (edge_def, member) = csr_details.ok_or_else(|| {
@@ -1388,7 +1416,7 @@ where
                 crate::instrumentation::record_traversal_mid_switch();
                 crate::instrumentation::record_expand_path(false);
                 memory.metric("expand_csr", 1);
-                Switch::Csr.record(side);
+                site.took(Switch::Csr);
                 let gi = graph_index.get().await?.ok_or_else(|| {
                     OmniError::manifest("graph index required for CSR traversal".to_string())
                 })?;
@@ -1968,7 +1996,7 @@ mod coverage_tests {
     #[tokio::test]
     async fn pinned_facts_never_poll_the_runtime_probe() {
         for coverage in [IndexCoverage::Indexed, IndexCoverage::Degraded] {
-            let mut inputs = ExpandCostInputs {
+            let inputs = ExpandCostInputs {
                 frontier_rows: 1,
                 edge_count: 10,
                 src_node_count: 10,
@@ -1981,19 +2009,14 @@ mod coverage_tests {
                 probe_factor: 1.0,
             };
             assert!(
-                ModeOrigin::Costed(inputs.clone())
+                ModeOrigin::Costed(inputs)
                     .runtime_coverage(async {
                         panic!("pinned index facts must not trigger a runtime metadata probe")
                     })
                     .await
                     .is_none()
             );
-            inputs.coverage_provenance = CoverageProvenance::LegacyAssumed;
-            for origin in [
-                ModeOrigin::Costed(inputs),
-                ModeOrigin::Pinned,
-                ModeOrigin::Uncosted,
-            ] {
+            for origin in [ModeOrigin::Pinned, ModeOrigin::Uncosted] {
                 let probe = origin
                     .runtime_coverage(async { Ok(crate::table_store::IndexCoverage::Indexed) })
                     .await;

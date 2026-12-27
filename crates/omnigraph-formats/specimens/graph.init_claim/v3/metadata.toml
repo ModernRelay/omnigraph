@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Omnigraph initialization with TEST_SCHEMA, standalone and with a prepared creation token"
+expected = "Only the captured creation token owns this claim"
+varying = "/attempt_id, /root, /graph_commit_id, /prepared_digest"
+
+[files]
+"body.json" = "e8847f9a43e6d2da676c43a098d4e802db8fdd05be4a8d442063c05fcce7bf49"

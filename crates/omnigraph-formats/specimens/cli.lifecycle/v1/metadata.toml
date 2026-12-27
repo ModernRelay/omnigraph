@@ -1,0 +1,7 @@
+writer = "pr-1735"
+input = "Prepare a create request with key-one in an empty directory"
+expected = "Resume the pending request under the same principal and key"
+varying = "none"
+
+[files]
+"body.json" = "515c5d7e56f6ad59843aab32dbfce56413a2bd63fc2cfbbc175e966600df96c6"

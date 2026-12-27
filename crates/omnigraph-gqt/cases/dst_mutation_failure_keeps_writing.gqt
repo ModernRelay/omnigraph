@@ -1,5 +1,5 @@
 # issue: none
-# notes: A mutation that fails after its detached table effect and before publication leaves the same Omnigraph writable: nothing is graph-visible, nothing is armed, and the branch reads and writes as before (RFC 0067).
+# notes: A mutation that fails after its detached table effect and before publication leaves the same Omnigraph writable: nothing is graph-visible, nothing is armed, and the branch reads and writes as before (ADR 0067).
 --- runner
 timeout_ms: 10000
 environments:

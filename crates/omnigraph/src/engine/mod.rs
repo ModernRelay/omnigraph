@@ -65,7 +65,7 @@ use expr::*;
 use scan::*;
 use search::*;
 use typed_value::{check_array_type, typed_literal_to_array};
-pub(crate) use typed_value::{fill_declared_params, validate_params};
+pub(crate) use typed_value::{check_stored_schema, fill_declared_params, validate_params};
 
 use bind::bind;
 pub(crate) use constant::evaluate_constant;
@@ -79,8 +79,8 @@ pub(crate) use plan_source::{
     accept_replay, engine_bounds, replay_refused, replayed_coverage_holds,
 };
 pub(crate) use planned_scans::PlannedScans;
+use report::ExecutionReport;
 pub(crate) use report::{Executed, PlanRun};
-use report::{ExecutionReport, ReportRow};
 use run::{pass_rows, run_plan};
 #[cfg(test)]
 pub(crate) use scan::lance_filter_support;
@@ -222,7 +222,6 @@ pub(crate) fn plan_traverses(plan: &PhysicalPlan) -> bool {
         .any(|(_, node)| matches!(node, PhysicalNode::Expand { .. }))
 }
 
-/// The table key of an edge type's dataset.
 pub(crate) fn edge_table_key(edge_type: &str) -> String {
     format!("edge:{edge_type}")
 }
@@ -248,15 +247,16 @@ pub(crate) fn plan_edge_types(
         .collect()
 }
 
-/// One pass of the tree under `pass`: lower it, run it under `ctx`, and read
-/// the pass's report rows back as rung `rung`. `execute` reruns it under a
-/// widened pass when a capped search under-fills.
+/// One pass of the tree under `pass`: lower it, run it under `ctx`, and fold
+/// its report rows and run-time choices into `executed` as rung `rung`.
+/// `execute` reruns it under a widened pass when a capped search under-fills.
 async fn run_once(
     lowering: &Lowering<'_>,
     ctx: &QueryContext,
     pass: &Pass,
     rung: usize,
-) -> Result<(RecordBatch, ScanReports, Vec<ReportRow>)> {
+    executed: &mut ExecutionReport,
+) -> Result<(RecordBatch, ScanReports)> {
     let lowered = lowering.lower_query(pass)?;
     lowered.record_in_memory_filters();
     let batch = run_plan(&lowered, lowering.plan, ctx).await?;
@@ -265,8 +265,9 @@ async fn run_once(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let rows = pass_rows(&lowered, lowering.plan, rung)?;
-    Ok((batch, report, rows))
+    executed.record(pass_rows(&lowered, lowering.plan, rung)?);
+    executed.choose(rung, lowered.choices.made());
+    Ok((batch, report))
 }
 
 /// The standalone `nearest` scan of a search order: what the plan declares
@@ -617,6 +618,7 @@ async fn execute_with_context(
         lowered.record_in_memory_filters();
         let fused = Box::pin(run_plan(&lowered, &bound.plan, ctx)).await?;
         executed.record(pass_rows(&lowered, &bound.plan, 0)?);
+        executed.choose(0, lowered.choices.made());
         // Each nearest arm's probe ladder, by its scan, after the fusion's gate.
         let reports = lowered
             .report
@@ -657,8 +659,8 @@ async fn execute_with_context(
         pass = next;
     }
 
-    let (result_batch, reports, rows) = Box::pin(run_once(&lowering, ctx, &pass, 0)).await?;
-    executed.record(rows);
+    let (result_batch, reports) =
+        Box::pin(run_once(&lowering, ctx, &pass, 0, &mut executed)).await?;
     let nearest_report = |reports: &ScanReports| {
         nearest
             .as_ref()
@@ -733,9 +735,8 @@ async fn execute_with_context(
                         pass.with_exact_nearest(id, k)
                     }
                 };
-                let (retried, retried_reports, rows) =
-                    Box::pin(run_once(&lowering, ctx, &wider, rung)).await?;
-                executed.record(rows);
+                let (retried, retried_reports) =
+                    Box::pin(run_once(&lowering, ctx, &wider, rung, &mut executed)).await?;
                 let retried_report = nearest_report(&retried_reports);
                 executed.record_probes(id, rung, &retried_report);
                 result_batch = retried;

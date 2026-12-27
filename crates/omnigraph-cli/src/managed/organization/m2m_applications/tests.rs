@@ -200,6 +200,74 @@ fn each_write_derives_its_own_key_from_one_bounded_request_key() {
     assert_ne!(step_key("k", "application"), step_key("k", "secret"));
 }
 
+#[tokio::test]
+async fn format_specimen_binding_and_organization_journals() {
+    use crate::local_record::restore_file;
+    use crate::operator_routing::{AUTH, specimen_profile};
+
+    let home = tempfile::tempdir().unwrap();
+    let input = crate::operator::InvocationConfig::at(Some(home.path().into()), None);
+    let selection = crate::managed::auth::tests::specimen_selection();
+    let binding = Binding {
+        api: "https://control.example".into(),
+        organization_id: Some(selection.account_id.clone()),
+        cluster: None,
+        control_auth: ControlAuth::HumanDevice,
+    };
+    let profile = specimen_profile(&input, &binding.api);
+    let mut api = Api::new(binding.api.clone(), None).unwrap();
+    api.selection = Some(selection);
+    AUTH.scope(Some(profile), async {
+        let operation = Operation::Send {
+            email: "operator@example.test".into(),
+            role: Some("reader".into()),
+        };
+        let invitation = resolve(&api, &operation).await.unwrap();
+        let request = Request::Delete {
+            selector: "client_one".into(),
+        };
+        let progress = Progress::Delete {
+            client_id: "client_one".into(),
+            actor_id: "principal:01PRINCIPAL".into(),
+            name: "ci bot".into(),
+        };
+        let directory = {
+            let mut journal = Journal::open(&input, &binding, &api).unwrap();
+            journal
+                ._organization
+                .retain("invite-one", operation.clone(), invitation.clone())
+                .unwrap();
+            journal.save("remove-one", &request, &progress).unwrap();
+            journal.directory.clone()
+        };
+        restore_file(
+            &directory.join("requests.json"),
+            "cli.organization",
+            1,
+            "Retain one invitation for a fake organization under the work profile",
+            "Resume invite-one with the original path and body",
+        );
+        restore_file(
+            &directory.join(RECORDS),
+            "cli.m2m",
+            1,
+            "Record deletion progress for one fake application under the work profile",
+            "Resume remove-one for client_one without retaining a secret",
+        );
+        let reopened = Journal::open(&input, &binding, &api).unwrap();
+        let retained = reopened
+            ._organization
+            .retained("invite-one", &operation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.path, invitation.path);
+        assert_eq!(retained.body, invitation.body);
+        assert!(matches!(reopened.retained("remove-one", &request).unwrap(),
+            Some(Progress::Delete { client_id, .. }) if client_id == "client_one"));
+    })
+    .await;
+}
+
 #[test]
 fn a_retained_request_records_progress_and_never_a_secret() {
     let request = Request::Rotate {

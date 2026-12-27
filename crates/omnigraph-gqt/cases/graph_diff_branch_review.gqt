@@ -1,5 +1,5 @@
 # issue: none
-# notes: Reviewing a branch with the branch control reads (RFC 0030 §8): the merge base, the branch diff
+# notes: Reviewing a branch with the branch control reads (ADR 0030): the merge base, the branch diff
 # notes: from it to the source head, the two-point diff of the heads, and a dry run that writes nothing.
 
 --- runner

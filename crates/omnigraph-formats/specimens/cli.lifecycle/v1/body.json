@@ -1,0 +1,1 @@
+{"version":1,"api":"https://control.example","path":"/v1/clusters","request_digest":"af6bf43bb7b4c96ee01f4c4b676ca365b4a0148cb1f60e5a81e0f354e772282c","principal_id":"principal-one","account_id":"org_one","idempotency_key":"key-one"}
