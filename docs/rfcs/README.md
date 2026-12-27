@@ -198,3 +198,4 @@ then dated RFCs by date.
 | [2026-12-13](2026-12-13-rust-package-publication.md) | Rust package publication | maintainer | draft | not-started |
 | [2026-12-23](2026-12-23-lazy-branch-creation.md) | Lazy branch creation | maintainer | draft | in-progress |
 | [2026-12-23](2026-12-23-relocated-cluster-and-graph-roots.md) | Relocated cluster and graph roots | maintainer | accepted | in-progress |
+| [2026-12-27](2026-12-27-graphql-as-the-query-language.md) | GraphQL as the query language | maintainer | draft | not-started |
