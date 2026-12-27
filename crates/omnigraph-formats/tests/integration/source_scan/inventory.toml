@@ -54,7 +54,7 @@ crates/omnigraph/src/changes/token.rs DiffPageTokenV1.version FeedCursorV1.versi
 
 "cli.binding" = "crates/omnigraph-cli/src/operator_routing.rs BindingState.version"
 "cli.skill" = "crates/omnigraph-cli/src/skill.rs RECORD_FORMAT ExportRecord.format ExportHeader.format"
-"cli.session" = "crates/omnigraph-cli/src/managed/auth/renewal.rs Session.version"
+"cli.session" = "crates/omnigraph-cli/src/managed/auth/renewal.rs Session.version SessionV2.version"
 "cli.session_index" = "crates/omnigraph-cli/src/managed/auth/renewal.rs Index.version"
 "cli.credential" = "crates/omnigraph-cli/src/managed/data.rs Credential.version"
 "cli.lifecycle" = "crates/omnigraph-cli/src/managed/lifecycle/pending.rs Pending.version"
