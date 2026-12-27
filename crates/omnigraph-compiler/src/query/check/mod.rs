@@ -230,7 +230,10 @@ fn check_source_all_scoped(catalog: &Catalog, source: &str) -> Vec<QueryDiagnost
     if let Err(refused) = crate::query::depth::check_query_nesting(source) {
         return vec![refused];
     }
-    let (file, mut refusals) = crate::query::syntax::parse::parse_source_all(source);
+    let (file, mut refusals) = crate::query::syntax::parse::parse_source_all_with(
+        source,
+        Some(&|name| write_type(catalog, None, name).is_ok()),
+    );
     let Some(file) = file else {
         return refusals;
     };
@@ -243,9 +246,19 @@ fn check_source_all_scoped(catalog: &Catalog, source: &str) -> Vec<QueryDiagnost
     refusals
 }
 
+pub(super) fn parse_with_catalog(
+    catalog: &Catalog,
+    source: &str,
+) -> Result<SourceFile, QueryDiagnostic> {
+    crate::query::syntax::parse::parse_source_with(
+        source,
+        Some(&|name| write_type(catalog, None, name).is_ok()),
+    )
+}
+
 /// Parse a source and type-check it.
 pub fn check_source(catalog: &Catalog, source: &str) -> Result<CheckedDecls, QueryDiagnostic> {
-    let file = crate::query::syntax::parse::parse_source(source)?;
+    let file = parse_with_catalog(catalog, source)?;
     Ok(check_file(catalog, &file))
 }
 
@@ -5515,13 +5528,13 @@ impl Ctx<'_> {
                         ),
                     ));
                 }
-                let target = insert_type(self.catalog, *kind, type_name)?;
+                let target = write_type(self.catalog, *kind, type_name)?;
                 if assignments.is_empty() {
                     return Err(err(T10, format!("{word} requires at least one assignment")));
                 }
                 dup_assignments(assignments)?;
                 match target {
-                    InsertType::Node(node) => {
+                    WriteType::Node(node) => {
                         if let Some(e) =
                             self.keyless_mode(mode, *kind, type_name, node.key.is_some(), at)
                         {
@@ -5617,7 +5630,7 @@ impl Ctx<'_> {
                             WriteClass::Constructive,
                         ))
                     }
-                    InsertType::Edge(edge) => {
+                    WriteType::Edge(edge) => {
                         if let Some(e) =
                             self.keyless_mode(mode, *kind, type_name, edge.key.is_some(), at)
                         {
@@ -8422,18 +8435,14 @@ fn endpoint_respelling(end: &str, at: &SourceSpan) -> E {
     E::D(d)
 }
 
-enum InsertType<'a> {
+enum WriteType<'a> {
     Node(&'a crate::catalog::NodeType),
     Edge(&'a crate::catalog::EdgeType),
 }
 
 /// Resolve before inspecting assignments. A property named `from` or `to`
 /// may be legitimate node data or a legacy edge endpoint.
-fn insert_type<'a>(
-    catalog: &'a Catalog,
-    kind: Option<TargetKind>,
-    name: &str,
-) -> R<InsertType<'a>> {
+fn write_type<'a>(catalog: &'a Catalog, kind: Option<TargetKind>, name: &str) -> R<WriteType<'a>> {
     let node = catalog.node_types.get(name);
     let edge = catalog.edge_types.get(name);
     match (kind, node, edge) {
@@ -8445,8 +8454,8 @@ fn insert_type<'a>(
         )),
         (Some(TargetKind::Node), None, _) => Err(err(T1, format!("unknown node type `{name}`"))),
         (Some(TargetKind::Edge), _, None) => Err(err(T4, format!("unknown edge type `{name}`"))),
-        (None | Some(TargetKind::Node), Some(node), _) => Ok(InsertType::Node(node)),
-        (None | Some(TargetKind::Edge), _, Some(edge)) => Ok(InsertType::Edge(edge)),
+        (None | Some(TargetKind::Node), Some(node), _) => Ok(WriteType::Node(node)),
+        (None | Some(TargetKind::Edge), _, Some(edge)) => Ok(WriteType::Edge(edge)),
         (None, None, None) => Err(err(
             T10,
             format!(

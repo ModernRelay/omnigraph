@@ -9,7 +9,7 @@ use crate::query::codes::Q004;
 use crate::query::descriptor::{QueryOperationDescriptor, describe_core_operation};
 use crate::query::diagnostic::{Applicability, QueryDiagnostic, QueryDiagnosticKind, Suggestion};
 use crate::query::file::QueryDecl;
-use crate::query::parser::parse_query_diagnostic;
+use crate::query::syntax::parse::into_query_file;
 
 const L201_CODE: &str = "L201";
 const L219_CODE: &str = "L219";
@@ -138,17 +138,18 @@ pub fn lint_query_file(
     schema_source: QueryLintSchemaSource,
 ) -> QueryLintOutput {
     let query_path = query_path.into();
-    let parsed = match parse_query_diagnostic(query_source) {
-        Ok(file) => file
-            .body
-            .into_read_declarations()
-            .map_err(|message| vec![(Q004.as_str().to_string(), message, None, None)]),
-        Err(diagnostic) => Err(diagnostic
-            .all()
-            .into_iter()
-            .map(front_door_finding)
-            .collect()),
-    };
+    let parsed =
+        match crate::query::check::parse_with_catalog(catalog, query_source).map(into_query_file) {
+            Ok(file) => file
+                .body
+                .into_read_declarations()
+                .map_err(|message| vec![(Q004.as_str().to_string(), message, None, None)]),
+            Err(diagnostic) => Err(diagnostic
+                .all()
+                .into_iter()
+                .map(front_door_finding)
+                .collect()),
+        };
     match parsed {
         Ok(queries) => {
             let queries_processed = queries.len();
