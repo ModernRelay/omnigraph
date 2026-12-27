@@ -26,11 +26,11 @@ const RETRY_BACKOFF: [Duration; 2] = [Duration::from_millis(250), Duration::from
 /// The seconds a fresh device token must still have for its verification:
 /// [`RENEWAL_DEADLINE`] and the [`RENEW_AHEAD`] a saved token is renewed ahead of.
 const VERIFY_MARGIN: i64 = RENEWAL_DEADLINE.as_secs() as i64 + RENEW_AHEAD.whole_seconds();
-/// The first wait after a stage's attempts in one command ran out; each
-/// further such command doubles it, up to [`MAX_DEFERRAL`].
+/// The first backoff ceiling after a stage's attempts in one command ran out; each
+/// further such command doubles it, up to [`MAX_BACKOFF`].
 const DEFERRAL_BASE: Duration = Duration::from_secs(2);
-/// The longest a stage is deferred, whatever `Retry-After` asks for.
-const MAX_DEFERRAL: Duration = Duration::from_secs(120);
+/// Only the local backoff is capped.
+const MAX_BACKOFF: Duration = Duration::from_secs(120);
 
 /// The wall clock every renewal decision reads. A test installs its own on
 /// its thread; production reads the system clock.
@@ -418,9 +418,8 @@ fn validate(saved: &Session, origin: &str) -> Result<()> {
     validate_token(&saved.refresh_token)
         .map_err(|_| invalid("a saved refresh token is empty, too long or not printable ASCII"))?;
     let now = now();
-    if timestamp(&saved.refresh_expires_at)?
-        > now + HUMAN_SESSION_LIFETIME + MAX_METADATA_CLOCK_SKEW
-    {
+    let expires = timestamp(&saved.refresh_expires_at)?;
+    if expires > now + HUMAN_SESSION_LIFETIME + MAX_METADATA_CLOCK_SKEW {
         return Err(invalid(
             "a saved session's sign-in deadline is more than 30 days away; check this machine's clock",
         ));
@@ -434,12 +433,16 @@ fn validate(saved: &Session, origin: &str) -> Result<()> {
         }
         Renewal::LoginRequired => None,
     };
-    if let Some(deferral) = deferred
-        && (deferral.failures == 0
-            || timestamp(&deferral.not_before)? > now + MAX_DEFERRAL + MAX_METADATA_CLOCK_SKEW)
-    {
+    if let Some(deferral) = deferred {
+        check_deferral(deferral, expires)?;
+    }
+    Ok(())
+}
+
+fn check_deferral(deferral: &Deferral, expires: OffsetDateTime) -> Result<()> {
+    if deferral.failures == 0 || timestamp(&deferral.not_before)? > expires {
         return Err(invalid(
-            "a saved renewal is deferred further than this CLI ever defers one; check this machine's clock",
+            "a saved renewal has no failures or is deferred past the sign-in deadline",
         ));
     }
     Ok(())
@@ -758,9 +761,9 @@ impl From<Failure> for Unfinished {
     }
 }
 
-/// The wait one `Retry-After` asks for; an ambiguous one asks for the most.
+/// The wait one `Retry-After` asks for; ambiguous values use the local ceiling.
 fn requested_wait(retry_after: &[reqwest::header::HeaderValue]) -> Duration {
-    retry_delay(retry_after, Duration::ZERO).unwrap_or(MAX_DEFERRAL)
+    retry_delay(retry_after, Duration::ZERO).unwrap_or(MAX_BACKOFF)
 }
 
 async fn verify(
@@ -984,7 +987,7 @@ async fn retry_pause(
 ) -> bool {
     let Some(delay) = RETRY_BACKOFF
         .get(attempt)
-        .and_then(|delay| retry_delay(retry_after, *delay))
+        .and_then(|delay| retry_delay(retry_after, jitter(*delay)))
     else {
         return false;
     };
@@ -1164,16 +1167,32 @@ async fn verify_session_response(
     })
 }
 
-/// The deferral after a command whose attempts at a stage ran out: the wait
-/// the service asked for or a backoff doubling with each such command,
-/// whichever is longer, never beyond [`MAX_DEFERRAL`].
-fn deferral(previous: Option<&Deferral>, requested: Duration) -> Result<Deferral> {
+/// Spread local retries over the upper half of the backoff window.
+/// Apply the service's minimum wait only after sampling.
+fn jitter(ceiling: Duration) -> Duration {
+    let sample = u32::from(uuid::Uuid::new_v4().as_bytes()[0]);
+    ceiling / 2 + ceiling * sample / (2 * u32::from(u8::MAX))
+}
+
+fn deferral(
+    previous: Option<&Deferral>,
+    requested: Duration,
+    refresh_expires_at: &str,
+) -> Result<Deferral> {
     let failures = previous.map_or(0, |d| d.failures).saturating_add(1);
     let backoff = DEFERRAL_BASE.saturating_mul(1 << (failures - 1).min(16));
-    let delay = requested.max(backoff).min(MAX_DEFERRAL);
+    let delay = requested.max(jitter(backoff.min(MAX_BACKOFF)));
+    let at = now();
+    let expires = timestamp(refresh_expires_at)?;
+    // Bound even u64::MAX delay-seconds before adding to a timestamp.
+    let not_before = if expires <= at || delay >= (expires - at).unsigned_abs() {
+        expires
+    } else {
+        at + delay
+    };
     Ok(Deferral {
         failures,
-        not_before: rfc3339(now() + delay)?,
+        not_before: rfc3339(not_before)?,
     })
 }
 
@@ -1218,7 +1237,7 @@ fn defer(
         }
         _ => (None, None),
     };
-    let deferral = match deferral(previous, requested) {
+    let deferral = match deferral(previous, requested, &saved.refresh_expires_at) {
         Ok(deferral) => deferral,
         Err(error) => return stalled(error),
     };
@@ -1401,13 +1420,17 @@ async fn advance(
             let fits = Instant::now()
                 .checked_add(wait + stage.attempt())
                 .is_some_and(|end| end <= deadline);
-            if verified_expiry > at || !fits {
+            let expires = timestamp(&saved.refresh_expires_at).map_err(&stalled)?;
+            if verified_expiry > at || !fits || not_before >= expires {
                 return Err(Stalled {
                     stage,
                     failure: deferred_until(stage.deferred(), stage, deferral),
                 });
             }
             tokio::time::sleep(wait).await;
+            if now() >= expires {
+                return Err(stalled(login_required()));
+            }
         }
     }
     match stage {

@@ -42,8 +42,9 @@ pub use ir::ParamMap;
 /// `(2, 1)` adds typed edge selections (`docs/adr/2026-09-30-typed-edge-alternation.md`);
 /// `(2, 2)` adds the `as commit` clause and the `commit publish` / `commit drop`
 /// statements (`docs/adr/2026-10-10-unpublished-graph-commits.md`);
-/// `(2, 3)` adds `branch create <name> from commit "<id>"`.
-pub const GQ_LANGUAGE_VERSION: (u16, u16) = (2, 3);
+/// `(2, 3)` adds `branch create <name> from commit "<id>"`;
+/// `(2, 4)` adds `node:` and `edge:` on a mutation target.
+pub const GQ_LANGUAGE_VERSION: (u16, u16) = (2, 4);
 pub use ir::lower::{lower_mutation_query, lower_query};
 pub use lint::{DiagnosticCode, Family, SafetyTier, Severity};
 pub use query::ast::Literal;

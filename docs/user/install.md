@@ -194,7 +194,7 @@ omnigraph-azure-admission --help
 graph or contacting a server. A plain source build reports
 
 ```text
-omnigraph 0.18.2
+omnigraph 0.19.0
 internal-schema 20 (serves v20 to v20)
 http-contract 1
 ```
@@ -206,7 +206,7 @@ CLI and a server can be compared before either connects to the other.
 
 ```json
 {
-  "version": "0.18.2",
+  "version": "0.19.0",
   "channel": null,
   "commit": null,
   "http_contract": "1",
@@ -219,7 +219,7 @@ CLI and a server can be compared before either connects to the other.
 ```
 
 An edge build reports a SemVer pre-release of the package version, such as
-`0.18.2-edge+a544031`. Edge builds are published only while the package version
+`0.19.0-edge+a544031`. Edge builds are published only while the package version
 is above the latest stable release, so an edge version sorts after every
 published stable release and before the release it precedes. `channel` is `stable`
 or `edge` for a GitHub release archive and null for any other build. `commit`

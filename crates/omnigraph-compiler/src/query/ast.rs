@@ -1181,6 +1181,13 @@ pub enum Mutation {
     Delete(DeleteMutation),
 }
 
+/// The namespace a mutation target names with `node:` or `edge:`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationKind {
+    Node,
+    Edge,
+}
+
 /// The intent of a row write. Only `insert` admits an unkeyed target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InsertMode {
@@ -1205,6 +1212,7 @@ impl InsertMode {
 #[derive(Debug, Clone)]
 pub struct InsertMutation {
     pub mode: InsertMode,
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
 }
@@ -1214,6 +1222,7 @@ pub struct InsertMutation {
 /// (the parser spells a bare `name` that way; see [`Expr::mutation_property`]).
 #[derive(Debug, Clone)]
 pub struct UpdateMutation {
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub assignments: Vec<MutationAssignment>,
     pub predicate: Expr,
@@ -1222,6 +1231,7 @@ pub struct UpdateMutation {
 /// `delete T where <predicate>`, the predicate shaped as in [`UpdateMutation`].
 #[derive(Debug, Clone)]
 pub struct DeleteMutation {
+    pub kind: Option<MutationKind>,
     pub type_name: String,
     pub predicate: Expr,
 }

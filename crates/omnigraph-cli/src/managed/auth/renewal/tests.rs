@@ -316,9 +316,10 @@ async fn verification_transport_failure_identifies_the_session_read() {
 #[tokio::test]
 async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation() {
     let mut retry = IntentReply::json(429, json!({"type":"temporarily_unavailable"}));
-    retry.headers.push(("Retry-After".into(), "30".into()));
+    retry.headers.push(("Retry-After".into(), "300".into()));
     let api = IntentApiFixture::new(vec![retry]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
+        let (clock, _guard) = TestClock::install();
         let store = MemoryStore::default();
         let original = saved(&api.origin, -1);
         save(&store, &original).unwrap();
@@ -332,6 +333,10 @@ async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation()
         let retained = load(&store, &api.origin).unwrap().unwrap();
         assert_eq!(retained.refresh_token, "rotated-refresh");
         assert_eq!(retained.refresh_expires_at, original.refresh_expires_at);
+        assert_eq!(
+            timestamp(&retained.deferral().unwrap().not_before).unwrap(),
+            clock.now() + Duration::from_secs(300)
+        );
         assert!(retained.next() == "verify");
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
         api.assert_complete();
@@ -1389,23 +1394,23 @@ impl TestClock {
 fn deferral_backs_off_per_failure_honours_retry_after_and_stays_bounded() {
     let (clock, _guard) = TestClock::install();
     let start = clock.now();
-    let after =
-        |deferral: &Deferral| (timestamp(&deferral.not_before).unwrap() - start).whole_seconds();
+    let expires = rfc3339(start + time::Duration::days(2)).unwrap();
     let mut previous = None;
-    let mut waits = Vec::new();
-    for _ in 0..8 {
-        let next = deferral(previous.as_ref(), Duration::ZERO).unwrap();
-        waits.push(after(&next));
+    for seconds in [2, 4, 8, 16, 32, 64, 120, 120] {
+        let next = deferral(previous.as_ref(), Duration::ZERO, &expires).unwrap();
+        let wait = (timestamp(&next.not_before).unwrap() - start).unsigned_abs();
+        let ceiling = Duration::from_secs(seconds);
+        assert!((ceiling / 2..=ceiling).contains(&wait));
         previous = Some(next);
     }
-    assert_eq!(waits, [2, 4, 8, 16, 32, 64, 120, 120]);
     assert_eq!(previous.unwrap().failures, 8);
-    // Retry-After wins over a shorter backoff, and is itself bounded.
-    assert_eq!(after(&deferral(None, Duration::from_secs(60)).unwrap()), 60);
-    assert_eq!(
-        after(&deferral(None, Duration::from_secs(86_400)).unwrap()),
-        120
-    );
+    for seconds in [60, 120, 121, 300, 3600, 86_400] {
+        let next = deferral(None, Duration::from_secs(seconds), &expires).unwrap();
+        assert_eq!(
+            timestamp(&next.not_before).unwrap(),
+            start + Duration::from_secs(seconds)
+        );
+    }
     use reqwest::header::HeaderValue;
     assert_eq!(requested_wait(&[]), Duration::ZERO);
     assert_eq!(
@@ -1414,14 +1419,54 @@ fn deferral_backs_off_per_failure_honours_retry_after_and_stays_bounded() {
     );
     assert_eq!(
         requested_wait(&[HeaderValue::from_static("soon")]),
-        MAX_DEFERRAL,
-        "an ambiguous Retry-After asks for the most"
+        MAX_BACKOFF,
+        "an ambiguous Retry-After uses the local ceiling"
     );
+}
+
+#[test]
+fn long_http_date_survives_deferral_round_trip() {
+    let (clock, _guard) = TestClock::install();
+    let expires = clock.now() + time::Duration::days(2);
+    let future = (OffsetDateTime::now_utc() + time::Duration::days(1))
+        .format(&time::format_description::well_known::Rfc2822)
+        .unwrap();
+    let delay = requested_wait(&[reqwest::header::HeaderValue::from_str(&future).unwrap()]);
+    assert!(delay > Duration::from_secs(23 * 3600));
+    let next = deferral(None, delay, &rfc3339(expires).unwrap()).unwrap();
+    let encoded = serde_json::to_vec(&next).unwrap();
+    let restored: Deferral = serde_json::from_slice(&encoded).unwrap();
+    check_deferral(&restored, expires).unwrap();
+    assert_eq!(
+        timestamp(&restored.not_before).unwrap(),
+        clock.now() + delay
+    );
+}
+
+#[test]
+fn saved_deferral_accepts_the_deadline_and_rejects_later_times() {
+    use reqwest::header::HeaderValue;
+    let (clock, _guard) = TestClock::install();
+    let expires = clock.now() + time::Duration::hours(1);
+    let requested = requested_wait(&[HeaderValue::from_static("18446744073709551615")]);
+    let mut next = deferral(None, requested, &rfc3339(expires).unwrap()).unwrap();
+    assert_eq!(timestamp(&next.not_before).unwrap(), expires);
+    check_deferral(&next, expires).unwrap();
+    assert!(check_deferral(&next, expires - time::Duration::nanoseconds(1)).is_err());
+    next.failures = 0;
+    assert!(check_deferral(&next, expires).is_err());
+}
+
+#[test]
+fn local_retry_jitter_stays_within_each_attempt_window() {
+    for ceiling in RETRY_BACKOFF {
+        assert!((ceiling / 2..=ceiling).contains(&jitter(ceiling)));
+    }
 }
 
 #[tokio::test]
 async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_the_token() {
-    let api = IntentApiFixture::new(vec![metadata(120, "principal_one")]);
+    let api = IntentApiFixture::new(vec![metadata(600, "principal_one")]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
         let (clock, _guard) = TestClock::install();
         let store = MemoryStore::default();
@@ -1429,11 +1474,11 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         save(&store, &original).unwrap();
         let mut transport = MockTransport::with(vec![
             (429, json!({"error":"rate_limited","message":"old-refresh"})),
-            (200, tokens(120, "user_one")),
+            (200, tokens(600, "user_one")),
         ]);
-        std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("60");
+        std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("300");
         let exchanges = || transport.requests.lock().unwrap().len();
-        // The provider asks for a minute; the valid token keeps serving.
+        // The provider asks for five minutes; the valid token keeps serving.
         let token = credential_with(&store, &api.origin, &transport.provider()).await;
         assert_eq!(token.unwrap(), original.token());
         let deferral = load(&store, &api.origin)
@@ -1445,7 +1490,7 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         assert_eq!(deferral.failures, 1);
         assert_eq!(
             (timestamp(&deferral.not_before).unwrap() - clock.now()).whole_seconds(),
-            60
+            300
         );
         // A later command, a new process reading the same record, waits too.
         clock.advance(1);
@@ -1454,7 +1499,7 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         assert_eq!(exchanges(), 1);
         // Once the token expires the command says when renewal resumes,
         // still without asking the provider early.
-        clock.advance(29);
+        clock.advance(149);
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
@@ -1466,7 +1511,7 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         assert_redacted(&failure, &["old-refresh", original.token()]);
         assert_eq!(exchanges(), 1);
         // After the deferral the same refresh token renews the session.
-        clock.advance(31);
+        clock.advance(151);
         let token = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap();
@@ -1481,6 +1526,36 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         api.assert_complete();
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_retry_after_past_expiry_never_restarts_the_exchange() {
+    let (clock, _guard) = TestClock::install();
+    let store = MemoryStore::default();
+    let origin = "https://api.example";
+    let mut original = saved(origin, -1);
+    original.refresh_expires_at = rfc3339(clock.now() + Duration::from_secs(10)).unwrap();
+    save(&store, &original).unwrap();
+    let mut transport = MockTransport::with(vec![(429, json!({"error":"rate_limited"}))]);
+    std::sync::Arc::get_mut(&mut transport).unwrap().retry_after = Some("300");
+    let provider = transport.provider();
+    for advance in [0, 9] {
+        clock.advance(advance);
+        let failure = credential_with(&store, origin, &provider)
+            .await
+            .unwrap_err();
+        assert_eq!(failure.body["type"], "refresh_outcome_unknown");
+        assert_eq!(
+            failure.body["renewal"]["retry_at"],
+            original.refresh_expires_at
+        );
+    }
+    clock.advance(1);
+    let failure = credential_with(&store, origin, &provider)
+        .await
+        .unwrap_err();
+    assert_eq!(failure.body["type"], "login_required");
+    assert_eq!(transport.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1517,7 +1592,9 @@ async fn logout_forgets_a_deferred_renewal() {
         let store = MemoryStore::default();
         let mut session = saved(&api.origin, 25);
         session.renewal = Renewal::Exchange {
-            deferred: Some(deferral(None, Duration::from_secs(60)).unwrap()),
+            deferred: Some(
+                deferral(None, Duration::from_secs(60), &session.refresh_expires_at).unwrap(),
+            ),
         };
         save(&store, &session).unwrap();
         logout(&store, &api.origin, None).await.unwrap();
@@ -1537,7 +1614,9 @@ async fn while_the_api_is_deferred_a_request_uses_the_valid_token_and_a_selectio
         session.refresh_token = "rotated-refresh".into();
         session.renewal = Renewal::Verify {
             rotation: Unverified(saved(&api.origin, 120).verified.0),
-            deferred: Some(deferral(None, Duration::from_secs(60)).unwrap()),
+            deferred: Some(
+                deferral(None, Duration::from_secs(60), &session.refresh_expires_at).unwrap(),
+            ),
         };
         save(&store, &session).unwrap();
         let transport = MockTransport::with(vec![]);

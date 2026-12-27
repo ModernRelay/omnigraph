@@ -186,8 +186,13 @@ For embedded execution, the prefix derives process-cold, warmed-by-program,
 or reopened-after-program treatment. Settings/show are neutral. Warming requires observed engine-read
 callbacks, not merely a syntactic query whose parameters fail before execution.
 Every repetition uses a fresh process. OS page-cache state is uncontrolled or
-conditioned by the named `gqt-read-set-v1` program; neither page-cache-cold nor
-storage-cold is representable.
+conditioned by the named `gqt-read-set-v1` program, unless the run asks for
+`--page-cache-cold`: then the fixture's files are flushed and advised out of
+the kernel's page cache before each repetition's process starts, the sample
+witnesses that no byte of them stayed resident (`mincore`), and the point is
+`page-cache-cold`, a treatment of its own beside `process-cold` (Linux, a
+local store, a process-cold scenario; §Local routes and the page cache).
+Storage-cold is not representable.
 
 For embedded execution, the engine operation timer and logical counters close
 before expectations and verification. Reads materialize results within the interval. A selected
@@ -801,9 +806,11 @@ observed client is in `client_build_json` and `client_machine_json`.
 The adapter accepts direct-engine, local-filesystem GQT environments without
 DST seams or scripted concurrent blocks. The admitted tuples are APFS with
 local-clonefile or qualified XFS with plain-copy, on the declared NVMe SSD
-backend. The platform probe remains authoritative. Cloud stores, unproved embedded backend declarations, and OS page-cache
-eviction claims are refused; the served path uses the explicit deployment
-declarations described above; unsupported diagnostic sources are retained under `benchmarks/deferred/`.
+backend. The platform probe remains authoritative. Cloud stores and unproved embedded
+backend declarations are refused; an OS page-cache eviction is admitted only
+as `--page-cache-cold` on Linux, with its witness on every sample; the served
+path uses the explicit deployment declarations described above; unsupported
+diagnostic sources are retained under `benchmarks/deferred/`.
 
 A frozen source is bounded at 512 KiB, the combined plan at 256 KiB, the bound
 request reservation at 512 KiB, and the actual framed request at 1 MiB. The
@@ -866,6 +873,55 @@ over several passes into a fresh output directory and prints the per-route
 p50, the ratios, the storage calls of the measured step and the verdict on the
 read-through threshold; with `--store` and `--product` it runs the clone route
 beside them.
+
+### Local routes and the page cache
+
+A fresh process per repetition kills every in-process cache; the kernel's page
+cache belongs to the machine and survives it. On a local store the fixture's
+pages are warm when a repetition starts: the plain-copy restore of the
+`direct` and `object-store` routes read and wrote the whole tree, and on the
+`--store` clone route the previous repetition read the base. A process-cold
+point on an NVMe store therefore reads memory, and a change that helps disk
+reads is invisible there; on an S3 store nothing of the fixture is in the
+page cache, so a fresh process is already its cold state.
+
+`run --page-cache-cold` asks for the `page-cache-cold` treatment: before each
+repetition's process starts, after the restore or the clone, every regular
+file under the tree the repetition reads (the restored copy; the frozen
+template on `read-through`; the base root and the clone root on the clone
+route) is flushed and advised out of the page cache with `fsync` and
+`posix_fadvise(POSIX_FADV_DONTNEED)`. That evicts exactly what the repetition
+reads, needs no privilege, and leaves the binaries and libraries cached as a
+real server has them; `/proc/sys/vm/drop_caches` would need root and evict
+those too. The witness is the fixture's own residency, not the machine's: each
+file is mapped and `mincore` counts the bytes of it the kernel holds, before
+the flush and after the advice, and the sums are written on the sample as
+`page_cache` (`resident_before_bytes`, `resident_after_bytes`, `files`,
+`bytes`). A repetition with a byte left resident, or with no regular file
+under its tree, is rejected with `page_cache_not_evicted` before its worker
+starts, as a failed assertion rejects one after, since its sample would have
+read memory under a cold label. A tree on tmpfs keeps its pages, and so does a
+page another process holds mapped; both are that refusal. So is a file the
+bench's user neither owns nor can write: `mincore` reports every page of it
+resident to such a caller, whatever the kernel holds, so the fixture's files
+belong to the user that runs the bench. A refused repetition removes what it
+created, the restored copy or the clone root, before the run stops. A fixture
+already out of the page cache reads zero before and after and is cold.
+
+The treatment enters the point identity through the derived cache condition
+(`page_cache: evicted`), so a `page-cache-cold` point never pools with a
+`process-cold` one, and its name reads `gqt-page-cache-cold-<id>`. It applies
+to a process-cold scenario alone: a preparation read conditions the page cache
+again, so a warm scenario refuses it, and so does a scenario that measures a
+`--- concurrent measured` block, whose warmup and own iterations read the
+fixture back. The record's `layer_presence` carries `page_cache_eviction`:
+`observed` on such a point and otherwise the unwritten default, `absent` for
+`page-cache-eviction-not-requested`, so every earlier record reads and
+re-serializes unchanged; an S3 store and a server point refuse the flag and
+so never ask. Linux alone: macOS offers no unprivileged
+eviction of a file's pages, and the run is refused there before anything
+runs. The crate's own proof of the eviction runs on Linux and skips by name on
+a temporary directory that is on tmpfs.
 
 `run --store <directory | s3://bucket/prefix>` runs an engine-target scenario
 at the `clone` reset level over a fixture store: the scenario's frozen base is
@@ -1205,10 +1261,11 @@ it. Error codes of the parent's side: `server_cluster_apply_failed`,
 `server_start_failed`, `server_commit_mismatch`, `server_stop_failed`,
 `fixture_build_failed`.
 
-Not covered: the page cache is uncontrolled; a bench killed in the middle of
-a repetition leaves its server running; and no test of this crate starts the
-server on a clone root over a bucket, so the route over an `s3://` store
-rests on the local tests and the server's own.
+Not covered: the page cache is uncontrolled (`--page-cache-cold` refuses a
+server point, since the server reads the graph, not the bench's process); a
+bench killed in the middle of a repetition leaves its server running; and no
+test of this crate starts the server on a clone root over a bucket, so the
+route over an `s3://` store rests on the local tests and the server's own.
 
 ## End-to-end query and traversal workloads
 

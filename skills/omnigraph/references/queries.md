@@ -416,6 +416,12 @@ A propertyless edge needs only `from` and `to`, which are logical endpoint IDs.
 GQ has no nested `data {}` block. These assignments are distinct from the
 endpoint meta-fields used in filters: `delete FormsPattern where @src = $signal`.
 
+When a node type and an edge type share a name, write `node:` or `edge:`
+before it in `insert`, `upsert`, `replace`, `update` and `delete`:
+`insert edge:Link { from: $a, to: $b }`. The bare name is refused with
+``T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link` ``.
+Every other type name needs no prefix.
+
 ### Update
 
 ```gq

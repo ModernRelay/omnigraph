@@ -78,8 +78,10 @@ repair authentication.
 
 Transient renewal and identity-verification failures receive bounded retries
 within one command. A renewal that still cannot finish keeps the saved sign-in
-and defers its step: the identity provider's or API's `Retry-After`, or a wait
-that doubles from 2 seconds with each such command, never beyond 2 minutes.
+and defers that step. The local wait varies between half and all of a window
+that starts at 2 seconds and doubles with each failed command up to 2 minutes.
+A longer `Retry-After` from the identity provider or API takes precedence.
+If that wait reaches the sign-in deadline, the CLI requires a new sign-in at expiry.
 Every later command of the profile honours the deferral; meanwhile the access
 token the API last verified keeps serving requests until it expires, and a new
 selection verifies it again unless the API itself asked to wait. After the
