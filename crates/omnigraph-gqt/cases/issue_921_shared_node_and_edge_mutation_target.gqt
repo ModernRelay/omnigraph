@@ -40,7 +40,7 @@ query insert_link_node() {
 
 --- query
 query link_edge_is_read_back() {
-    match { $x: Link, $y: Link, $x $e:link $y }
+    match { $x: Link, $x $e:link $y }
     return { $x.slug }
 }
 
@@ -81,7 +81,7 @@ query update_link_node() {
 
 --- mutate
 query update_link_edge_is_refused() {
-    match { $x: Link, $y: Link, $x $e:link $y, $x.slug = "a" }
+    match { $x: Link, $x $e:link $y, $x.slug = "a" }
     update $e set { label: "x" }
 }
 
@@ -189,7 +189,7 @@ query delete_link_node_d_takes_its_link_edge() {
 
 --- mutate
 query delete_link_edge() {
-    match { $x: Link, $y: Link, $x $e:link $y, $x.slug = "a" }
+    match { $x: Link, $x $e:link $y, $x.slug = "a" }
     delete $e
 }
 
@@ -197,7 +197,7 @@ query delete_link_edge() {
 
 --- query
 query link_edge_is_gone() {
-    match { $x: Link, $y: Link, $x $e:link $y }
+    match { $x: Link, $x $e:link $y }
     return { $x.slug }
 }
 
