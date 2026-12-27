@@ -1139,7 +1139,7 @@ durable_calls! {
     ("omnigraph-core/read_memo.rs", ".put_opts(", 1, WriteProtocol::Composed("statement read-memo forwarding: the memo intercepts immutable-path reads only and passes the caller's put untouched to the wrapped store")),
     // Prefix deletion also removes the exact root marker after descendants;
     // callers supply deletion authority and keep writers excluded throughout.
-    ("omnigraph-storage/lib.rs", ".delete(", 4, WriteProtocol::Composed("ordinary object deletion, Azure rename source retirement, prefix descendants and exact root marker removal")),
+    ("omnigraph-storage/lib.rs", ".delete(", 3, WriteProtocol::Composed("ordinary object deletion, Azure rename source retirement, and exact root marker removal")),
     // One `.put(` beyond upstream's Azure set: the binary `write_bytes`
     // primitive (graph-index artifact), same atomic-visibility PUT contract
     // as `write_text`.
@@ -2822,7 +2822,7 @@ const MUTABLE_KEY_REQUESTS: &[(&str, &str, usize, &str)] = &[
     (
         "omnigraph-storage/lib.rs",
         ".delete(",
-        4,
+        3,
         "the adapter's own primitives over object_store; requests reach them through the scope, which routes mutable keys to one attempt",
     ),
     (

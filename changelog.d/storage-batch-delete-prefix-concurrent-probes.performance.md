@@ -1,0 +1,1 @@
+- Batch `ObjectStorageAdapter::delete_prefix` via `delete_stream` and probe `CollectorPathSnapshot::missing_paths` concurrently using store `io_parallelism`.

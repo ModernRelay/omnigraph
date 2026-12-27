@@ -2738,17 +2738,20 @@ impl StorageAdapter for ObjectStorageAdapter {
                 .refuse_reserved(&prefix)
                 .map_err(|err| storage_backend_error("delete_prefix", prefix_uri, err))?;
         }
-        let mut entries = self.store.list(Some(&prefix));
-        // Delete while the listing streams, without holding the whole inventory. The
-        // caller keeps writers excluded throughout.
-        while let Some(meta) = entries
-            .try_next()
-            .await
-            .map_err(|err| storage_backend_error("delete_prefix", prefix_uri, err))?
-        {
-            match self.store.delete(&meta.location).await {
-                Ok(()) => {}
-                Err(object_store::Error::NotFound { .. }) => {}
+        use futures::StreamExt;
+        let locations = self
+            .store
+            .list(Some(&prefix))
+            .map_ok(|meta| meta.location)
+            .boxed();
+        // Delete while the listing streams, without holding the whole inventory.
+        // `delete_stream` batches S3 DeleteObjects (up to 1,000 keys/request)
+        // and runs concurrent deletes on other backends; the caller keeps
+        // writers excluded throughout.
+        let mut removed = self.store.delete_stream(locations);
+        while let Some(result) = removed.next().await {
+            match result {
+                Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
                 Err(err) => return Err(storage_backend_error("delete_prefix", prefix_uri, err)),
             }
         }
