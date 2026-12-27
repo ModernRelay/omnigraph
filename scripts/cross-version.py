@@ -519,12 +519,40 @@ class SideResult:
     costs: dict = field(default_factory=dict)
 
 
+def request_replay_mismatch(artifacts: Path) -> bool:
+    """The runner uses replay_mismatch for any disagreement, even a lost worker.
+    Only two successful executions differing solely in I/O evidence qualify.
+    """
+    reports = list(artifacts.glob("invocation-*.json"))
+    if len(reports) != 1:
+        return False
+    report = json.loads(reports[0].read_text())
+    error = report["result"].get("Err", "")
+    if not error.startswith("replay_mismatch:") or len(error.splitlines()) != 1:
+        return False
+    attempts = report["attempts"]
+    if [a["replay"] for a in attempts] != [0, 1]:
+        return False
+    observed = []
+    io = []
+    for attempt in attempts:
+        worker = attempt["outcome"].get("Ok")
+        if not worker or worker["code"] != "passed" or worker["result"] != {"Ok": None}:
+            return False
+        # Compare the same fields as dst_runner::replay_difference. The
+        # measurements include elapsed time and bytes, which it excludes.
+        worker.pop("measurements", None)
+        evidence = worker["evidence"]
+        worker["evidence"] = [row for row in evidence if row["kind"] != "io"]
+        observed.append((attempt["environment"], attempt["seed"], worker))
+        io.append([row for row in evidence if row["kind"] == "io"])
+    return observed[0] == observed[1] and io[0] != io[1]
+
+
 def only_request_replays_failed(*sides: SideResult) -> bool:
-    """A cost replay warning must never hide a failed assertion or timeout."""
     failed = [side for side in sides if side.status != "passed"]
     return bool(failed) and all(
-        side.status == "failed" and side.failure is None and "replay_mismatch" in side.message
-        for side in failed
+        side.status == "request_mismatch" and side.failure is None for side in failed
     )
 
 
@@ -583,6 +611,8 @@ def read_side(artifacts: Path, status: str, message: str, csv_names: frozenset[s
             first = trace
             break
     steps, order = observations(first, csv_names) if first else ({}, [])
+    if status == "failed" and request_replay_mismatch(artifacts):
+        status = "request_mismatch"
     return SideResult(
         status,
         steps,
@@ -878,7 +908,46 @@ class SelfTest(unittest.TestCase):
 
     def test_missing_results_are_not_a_request_replay_warning(self):
         passed = SideResult("passed", {}, [])
-        replay = SideResult("failed", {}, [], message="replay_mismatch")
+        message = "replay_mismatch: seed=0; evidence[1] differs"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A missing report and a failed second worker can both leave
+            # a replay_mismatch line and a successful first trace.
+            def warns():
+                return only_request_replays_failed(read_side(root, "failed", message, frozenset()), passed)
+
+            self.assertFalse(warns())
+            def attempt(replay):
+                worker = {
+                    "code": "passed", "phase": "execution", "input_digest": "same",
+                    "result": {"Ok": None}, "observations": ["same"],
+                    "evidence": [{"kind": "io", "value": {"requests": replay}}],
+                }
+                return {
+                    "seed": 0, "replay": replay, "environment": {"target": "omnigraph-engine-dst"},
+                    "outcome": {"Ok": worker},
+                }
+
+            attempts = [attempt(0), attempt(1)]
+            report = root / "invocation-test.json"
+
+            def record():
+                report.write_text(json.dumps({"result": {"Err": message}, "attempts": attempts}))
+
+            record()
+            replay = read_side(root, "failed", message, frozenset())
+            worker = attempts[1]["outcome"]["Ok"]
+            worker["code"] = "environment_changed"
+            record()
+            self.assertFalse(warns())
+            worker["code"] = "passed"
+            worker["evidence"].append({"kind": "query_result", "value": {"rows": []}})
+            record()
+            self.assertFalse(warns())
+            worker["evidence"].pop()
+            worker["observations"] = ["different"]
+            record()
+            self.assertFalse(warns())
         assertion = SideResult("failed", {}, [], failure=("Concurrent", "missing park"))
         timeout = SideResult("timeout", {}, [])
         self.assertFalse(only_request_replays_failed(passed, passed))
