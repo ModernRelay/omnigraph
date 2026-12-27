@@ -631,7 +631,11 @@ expectations, which the GQ 2 runner blesses (`OMNIGRAPH_GQ_BLESS=1`). Both texts
 both sides: the `--- runner` section becomes a single deterministic-simulation
 environment (in-memory store, seed 0), because only that environment's trace
 (`--trace`) records each step's result: a read's Arrow schema and rows, a
-write's affected counts, an error's text. Steps pair by kind and declared
+write's affected counts, an error's text. Both sides run on the graph log
+if either header requires it, otherwise on the chain. GQT can exit successfully
+when the selected catalog excludes a case. The comparison requires a trace
+from the first execution on each side, so a skipped pair fails.
+Steps pair by kind and declared
 query name in sequence order, so an inserted or removed step does not shift
 the rest. For each pair the script compares column names, Arrow types, rows (a
 multiset unless both steps' rows are ordered), affected counts, and the error:

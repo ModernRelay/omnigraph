@@ -556,12 +556,24 @@ def only_request_replays_failed(*sides: SideResult) -> bool:
     )
 
 
+def paired_publisher(old: str, new: str) -> str:
+    """Run both versions on the same catalog. GQT validates the headers."""
+    for text in (old, new):
+        for line in text.splitlines():
+            if line.startswith("--- "):
+                break
+            if line == "# catalog: log":
+                return "graph_log"
+    return "off"
+
+
 def run_side(
     runner: Path,
     text: str,
     work: Path,
     relative: str,
     timeout_s: int,
+    publisher: str,
     reuse: bool = False,
     measure: bool = False,
 ) -> SideResult:
@@ -578,6 +590,7 @@ def run_side(
         shutil.rmtree(artifacts)
     artifacts.mkdir(parents=True)
     env = dict(os.environ)
+    env["OMNIGRAPH_GQ_SECOND_PUBLISHER"] = publisher
     env.setdefault("RUST_MIN_STACK", "16777216")
     env.pop("OMNIGRAPH_GQ_BLESS", None)
     try:
@@ -610,6 +623,10 @@ def read_side(artifacts: Path, status: str, message: str, csv_names: frozenset[s
         if start.get("replay") == 0:
             first = trace
             break
+    # A catalog mismatch is a successful GQT invocation with no selected
+    # workers. Two such invocations cannot establish agreement.
+    if first is None and status == "passed":
+        return SideResult("failed", {}, [], f"missing replay 0 trace: {message}")
     steps, order = observations(first, csv_names) if first else ({}, [])
     if status == "failed" and request_replay_mismatch(artifacts):
         status = "request_mismatch"
@@ -718,21 +735,26 @@ def run(args: argparse.Namespace) -> int:
 
     def compare_case(pair: tuple[str, str]):
         old_path, relative = pair
+        old_text = gq_2_text(args.base_ref, old_path)
+        new_text = (ROOT / relative).read_text()
+        publisher = paired_publisher(old_text, new_text)
         old = run_side(
             gq_2_runner,
-            gq_2_text(args.base_ref, old_path),
+            old_text,
             work / "gq-2",
             relative,
             args.timeout,
+            publisher,
             args.reuse,
             args.measure,
         )
         new = run_side(
             current_runner,
-            (ROOT / relative).read_text(),
+            new_text,
             work / "current",
             relative,
             args.timeout,
+            publisher,
             args.reuse,
             args.measure,
         )
@@ -956,6 +978,19 @@ class SelfTest(unittest.TestCase):
         self.assertFalse(only_request_replays_failed(assertion, assertion))
         self.assertFalse(only_request_replays_failed(replay, assertion))
         self.assertFalse(only_request_replays_failed(timeout, replay))
+
+    def test_an_unselected_case_is_not_a_successful_comparison(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            side = read_side(Path(tmp), "passed", "GQT not run", frozenset())
+            self.assertEqual(side.status, "failed")
+            self.assertIn("trace", side.message)
+            self.assertFalse(only_request_replays_failed(side, side))
+
+    def test_both_sides_use_the_catalog_required_by_either_header(self):
+        log = "# catalog: log\n" + self.CASE
+        self.assertEqual(paired_publisher(log, self.CASE), "graph_log")
+        self.assertEqual(paired_publisher(self.CASE, log), "graph_log")
+        self.assertEqual(paired_publisher(self.CASE, self.CASE + "# catalog: log\n"), "off")
 
     def test_runner_section_becomes_one_simulated_environment(self):
         text = simulated(self.CASE)
