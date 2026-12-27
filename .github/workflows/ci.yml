@@ -975,8 +975,11 @@ jobs:
 
       - name: Build the current GQT runner and CLI
         run: |
-          cargo build --locked -p omnigraph-cli -p omnigraph-gqt \
-            --bin omnigraph-gqt --bin omnigraph
+          # The integration tests need both binaries. Build them in the
+          # same feature set so the rollback step reuses this compilation.
+          cargo test --locked -p omnigraph-cli -p omnigraph-gqt --test integration --no-run
+          test -x target/debug/omnigraph-gqt
+          test -x target/debug/omnigraph
 
       - name: Compare every case both versions hold
         run: |

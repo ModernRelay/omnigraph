@@ -2313,10 +2313,17 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 Rule::kw_replace => InsertMode::Replace,
                 _ => InsertMode::Insert,
             };
-            let type_name = inner.next().unwrap().as_str().to_string();
+            let mut name = inner.next().unwrap();
+            let kind = (name.as_rule() == Rule::load_kind).then(|| {
+                let kind = statement::target_kind(&name);
+                name = inner.next().unwrap();
+                kind
+            });
+            let type_name = name.as_str().to_string();
             let assignments = assignment_list(input, &assigns(&s), None)?;
             Ok(Stmt::Insert {
                 mode,
+                kind,
                 type_name,
                 assignments,
             })
@@ -2597,6 +2604,30 @@ fn where_statement(
     let input = input_of(&s);
     let span = span_of(&s);
     let span = (span.0, input[..span.1].trim_end().len());
+    // A rewrite of the first statement can include the entire tail. Never
+    // drop an explicit namespace from a later statement either: an edge
+    // might become a node of the same name.
+    for statement in
+        std::iter::once(s.clone()).chain(tail.iter().filter_map(|p| p.clone().into_inner().next()))
+    {
+        if statement.as_rule() == Rule::where_stmt
+            && let Some(target) = statement
+                .clone()
+                .into_inner()
+                .find(|p| p.as_rule() == Rule::load_target)
+        {
+            return refusal_note(
+                input,
+                Q008,
+                format!(
+                    "a statement names a bound variable, not `{}`",
+                    target.as_str()
+                ),
+                span_of(&statement),
+                "move the predicate into `match` and bind the target there: `$x: Name` for a node or `$a $x:name $b` for an edge; write `update $x set { … }` or `delete $x`",
+            );
+        }
+    }
     let mut kind = "";
     let mut type_name = "";
     let mut bound = None;

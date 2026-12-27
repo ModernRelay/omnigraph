@@ -507,10 +507,27 @@ impl InsertMode {
     }
 }
 
+/// The namespace named before a type in a write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetKind {
+    Node,
+    Edge,
+}
+
+impl TargetKind {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::Node => "node:",
+            Self::Edge => "edge:",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Stmt {
     Insert {
         mode: InsertMode,
+        kind: Option<TargetKind>,
         type_name: String,
         assignments: Vec<Assignment>,
     },

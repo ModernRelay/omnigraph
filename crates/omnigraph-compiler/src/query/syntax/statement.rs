@@ -3,12 +3,20 @@
 //! builder of the parse tree shares: positions, diagnostics, string
 //! literals, edge names and traversal bounds.
 
-use super::Rule;
+use super::{Rule, TargetKind};
 use crate::error::{CompilerError, Result, decode_string_literal};
 use crate::query::codes::{Q001, Q003, Q004, Q005};
 use crate::query::diagnostic::{Applicability, Position, QueryDiagnostic, Suggestion, TextEdit};
 use crate::query::file::*;
 use crate::settings::{SessionSettings, SessionSettingsError, SettingId, SettingValue};
+
+pub(super) fn target_kind(kind: &pest::iterators::Pair<Rule>) -> TargetKind {
+    match kind.as_str() {
+        "node" => TargetKind::Node,
+        "edge" => TargetKind::Edge,
+        other => unreachable!("grammar: load_kind admits no {other}"),
+    }
+}
 
 pub(crate) fn position_of(pair: &pest::iterators::Pair<Rule>) -> Position {
     let span = pair.as_span();
@@ -363,10 +371,9 @@ pub(crate) fn parse_load_stmt(
                     .expect("grammar: load_target closes with type_name")
                     .as_str()
                     .to_string();
-                target = Some(match kind.as_str() {
-                    "node" => LoadTarget::Node(name),
-                    "edge" => LoadTarget::Edge(name),
-                    other => unreachable!("grammar: load_kind admits no {other}"),
+                target = Some(match target_kind(&kind) {
+                    TargetKind::Node => LoadTarget::Node(name),
+                    TargetKind::Edge => LoadTarget::Edge(name),
                 });
             }
             Rule::load_option => {

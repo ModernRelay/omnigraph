@@ -186,6 +186,7 @@ pub fn served_environment(backend: Backend, network_position: NetworkPosition) -
         backend,
         target: crate::gqt_case::Target::Server,
         network_position,
+        page_cache: crate::gqt_case::PageCacheTreatment::Uncontrolled,
     }
 }
 

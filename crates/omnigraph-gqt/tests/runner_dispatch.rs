@@ -2424,6 +2424,46 @@ fn measure_counts_schema_contract_requests_issue_817() {
             "step {step}: the schema contract is inline in the catalog"
         );
     }
+    let mut ordinals: std::collections::BTreeMap<&str, std::collections::BTreeSet<u64>> =
+        Default::default();
+    let mut written = std::collections::BTreeSet::new();
+    for group in measurements {
+        for request in group["value"]["log"].as_array().unwrap() {
+            let path = request["path"].as_str().unwrap();
+            let object = request.get("object").and_then(serde_json::Value::as_u64);
+            assert_eq!(
+                object.is_some(),
+                path.contains("<uuid>") || path.contains("<ulid>"),
+                "`object` is on a redacted name and on no other: {request}"
+            );
+            let Some(object) = object else { continue };
+            ordinals.entry(path).or_default().insert(object);
+            match request["verb"].as_str().unwrap() {
+                "put" => assert!(
+                    written.insert((path, object)),
+                    "two puts on {path} object {object}: a uuid-named object is written \
+                     once, so a count that restarts in every group gives two objects one ordinal"
+                ),
+                "get" | "head" => assert!(
+                    written.contains(&(path, object)),
+                    "{path} object {object} is read and no earlier put carries that \
+                     ordinal: one object has two ordinals"
+                ),
+                _ => {}
+            }
+        }
+    }
+    for (path, seen) in &ordinals {
+        assert!(
+            seen.iter().copied().eq(1..=seen.len() as u64),
+            "{path}: the ordinals of the whole run are 1..n, got {seen:?}"
+        );
+    }
+    assert!(
+        ordinals.values().any(|seen| seen.len() > 1),
+        "three commits leave several objects under one redacted name; with one each the \
+         checks above compare nothing"
+    );
     let io_counts = |slot: &str, step: u64| -> serde_json::Value {
         summary["attempts"][0]["outcome"]["Ok"]["evidence"]
             .as_array()

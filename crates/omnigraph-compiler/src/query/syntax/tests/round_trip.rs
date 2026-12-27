@@ -724,11 +724,13 @@ fn statement() -> impl Strategy<Value = Stmt> {
                 Just(InsertMode::Upsert),
                 Just(InsertMode::Replace)
             ],
+            prop::option::of(prop_oneof![Just(TargetKind::Node), Just(TargetKind::Edge)]),
             pick(TYPES),
             assignments.clone()
         )
-            .prop_map(|(mode, type_name, assignments)| Stmt::Insert {
+            .prop_map(|(mode, kind, type_name, assignments)| Stmt::Insert {
                 mode,
+                kind,
                 type_name,
                 assignments
             }),
@@ -1066,7 +1068,6 @@ const NOT_GENERATED: &[(&str, &[&str])] = &[
             "commit_stmt",
             "load_stmt",
             "load_target",
-            "load_kind",
             "load_option",
             "load_mode",
             "load_mode_name",

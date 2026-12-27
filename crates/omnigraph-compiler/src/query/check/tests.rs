@@ -3024,7 +3024,7 @@ fn a_list_compared_with_its_element_type_suggests_membership() {
 }
 
 #[test]
-fn an_insert_targets_the_edge_type_sharing_a_node_types_name_by_its_endpoints_issue_921() {
+fn a_qualified_insert_retains_the_chosen_namespace_issue_921() {
     let target = |schema: &str, src: &str| -> Result<MutationTarget, String> {
         let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
         let (_, checked) = type_source(&catalog, src)
@@ -3045,43 +3045,39 @@ fn an_insert_targets_the_edge_type_sharing_a_node_types_name_by_its_endpoints_is
     assert_eq!(
         target(
             shared,
-            r#"query q() { insert Link { @src: "a", @dst: "b", weight: 1 } }"#
+            r#"query q() { insert edge:Link { @src: "a", @dst: "b", weight: 1 } }"#
         ),
         Ok(MutationTarget::Edge {
             type_name: "Link".into()
         })
     );
     assert_eq!(
-        target(shared, r#"query q() { insert Link { name: "a" } }"#),
+        target(shared, r#"query q() { insert node:Link { name: "a" } }"#),
         Ok(MutationTarget::Node {
             type_name: "Link".into()
         })
     );
     // An edge insert missing one endpoint is still an edge insert, refused
     // for the endpoint it omits.
-    let missing = target(shared, r#"query q() { insert Link { @src: "a" } }"#).unwrap_err();
+    let missing = target(shared, r#"query q() { insert edge:Link { @src: "a" } }"#).unwrap_err();
     assert!(
         missing.starts_with("T12") && missing.contains("`@dst`"),
         "{missing}"
     );
-    // GQ 2's `from:` against the shared name selects the edge, whose
-    // refusal prints `@src:`.
     let respelled = target(
         shared,
-        r#"query q() { insert Link { from: "a", to: "b" } }"#,
+        r#"query q() { insert edge:Link { from: "a", to: "b" } }"#,
     )
     .unwrap_err();
     assert!(
         respelled.starts_with("T11") && respelled.contains("`@src`"),
         "{respelled}"
     );
-    // A node type may declare `from`; the edge's endpoints are `@src` and
-    // `@dst`, so a statement assigning `from` is the node's.
     let declared = "node Link { name: String @key  from: String? }\nedge Link: Link -> Link";
     assert_eq!(
         target(
             declared,
-            r#"query q() { insert Link { name: "a", from: "b" } }"#
+            r#"query q() { insert node:Link { name: "a", from: "b" } }"#
         ),
         Ok(MutationTarget::Node {
             type_name: "Link".into()
@@ -3090,7 +3086,7 @@ fn an_insert_targets_the_edge_type_sharing_a_node_types_name_by_its_endpoints_is
     assert_eq!(
         target(
             declared,
-            r#"query q() { insert Link { @src: "a", @dst: "b" } }"#
+            r#"query q() { insert edge:Link { @src: "a", @dst: "b" } }"#
         ),
         Ok(MutationTarget::Edge {
             type_name: "Link".into()

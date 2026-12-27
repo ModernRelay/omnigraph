@@ -543,7 +543,7 @@ async fn served_record() -> GqtRunRecordV1 {
     r.run.run_spec.cache_condition.process = ProcessLifecycle::LongRunningServer;
     r.run.run_spec.cache_condition.engine = EnginePreparation::Uncontrolled;
     r.run.run_spec.cache_condition.page_cache = PageCacheCondition::Uncontrolled;
-    r.measurements.layer_presence = crate::gqt_record::layer_presence(Target::Server);
+    r.measurements.layer_presence = crate::gqt_record::layer_presence(&r.run.run_spec);
     for s in &mut r.measurements.raw_samples {
         s.input_physical_digest_sha256 = None;
         s.logical_store_calls = None;
@@ -569,6 +569,12 @@ async fn served_records_preserve_absence_and_reject_mixed_evidence() {
     for field in ["machine", "backend", "fixture", "dataset_cache_hit"] {
         assert!(value.get(field).is_none());
     }
+    assert!(
+        value["measurements"]["layer_presence"]
+            .get("page_cache_eviction")
+            .is_none(),
+        "a served record is written as it was before the page-cache treatment, so an earlier one still validates"
+    );
     let mutations: &[fn(&mut GqtRunRecordV1)] = &[
         |r| r.dataset_cache_hit = Some(false),
         |r| r.measurements.raw_samples[0].peak_rss_bytes = Some(1024),
@@ -1108,6 +1114,7 @@ val: I64
                     filesystem: LocalFilesystem::Apfs,
                     storage_class: LocalStorageClass::NvmeSsd,
                 },
+                page_cache: crate::gqt_case::PageCacheTreatment::Uncontrolled,
             },
             ResetMode::None,
         )
@@ -1318,6 +1325,7 @@ val: I64
             server_executable_sha256: None,
             concurrent: None,
             repetition_phases: None,
+            page_cache: None,
         }
     }
 
@@ -1740,6 +1748,7 @@ exit 0
             server_executable_sha256: None,
             concurrent: None,
             repetition_phases: None,
+            page_cache: None,
         }
     }
 

@@ -672,6 +672,13 @@ bound references; the earlier `from:` and `to:` are refused (`T11`) with that
 fix. GQ has no nested `data {}` block. A test reads the same names:
 `match { $x: FormsPattern, $x.@src = $signal }  delete $x`.
 
+When a node type and an edge type share a name, write `node:` or `edge:`
+before it in `insert`, `upsert` and `replace`. For example, use
+`insert edge:Link { @src: $a, @dst: $b }`. A bare shared name gives `T62`.
+For `update` and `delete`, bind a variable. On a shared name `$x: Link`
+selects a node. Bind an edge by position as in
+`match { $x: Link, $y: Link, $x $e:link $y } delete $e`.
+
 ### Update
 
 ```gq

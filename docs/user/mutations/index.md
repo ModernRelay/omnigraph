@@ -12,7 +12,7 @@ query hire($person_id: String, $company_id: String, $role: String) {
 }
 ```
 
-An edge write assigns its endpoints as `@src` and `@dst`, the logical ids of existing nodes or bound references; the earlier `from:` and `to:` are refused (`T11`) with that fix. Where a node type and an edge type share a name, a statement assigning `@src` or `@dst` writes the edge type and one assigning neither the node type.
+An edge write assigns its endpoints as `@src` and `@dst`, the logical ids of existing nodes or bound references; the earlier `from:` and `to:` are refused (`T11`) with that fix. When node and edge types [share a name](shared-type-names.md), qualify it in `insert`, `upsert` and `replace` with `node:` or `edge:`. Endpoint assignments do not select the type.
 
 ## Statements
 

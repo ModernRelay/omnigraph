@@ -526,7 +526,7 @@ edge Shared: Shared -> Shared
         ),
         r#"
 query insert_shared($slug: String) {
-insert Shared { slug: $slug }
+insert node:Shared { slug: $slug }
 }
 "#,
         "/tmp/queries.gq",
@@ -541,7 +541,6 @@ insert Shared { slug: $slug }
     assert_eq!(operation.reads, vec![node.clone()]);
     assert_eq!(operation.writes, vec![node]);
 
-    // Its endpoint assignments make an insert of the same name an edge insert.
     let output = lint_query_file(
         &catalog(
             r#"
@@ -551,7 +550,7 @@ edge Shared: Shared -> Shared
         ),
         r#"
 query link_shared($from: String, $to: String) {
-insert Shared { @src: $from, @dst: $to }
+insert edge:Shared { @src: $from, @dst: $to }
 }
 "#,
         "/tmp/queries.gq",

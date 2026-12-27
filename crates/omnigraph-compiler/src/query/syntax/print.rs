@@ -142,9 +142,17 @@ pub(crate) fn statement(s: &Stmt) -> String {
     match s {
         Stmt::Insert {
             mode,
+            kind,
             type_name,
             assignments: a,
-        } => format!("{} {type_name} {{ {} }}", mode.keyword(), assignments(a)),
+        } => {
+            let prefix = kind.map_or("", TargetKind::prefix);
+            format!(
+                "{} {prefix}{type_name} {{ {} }}",
+                mode.keyword(),
+                assignments(a)
+            )
+        }
         Stmt::Update {
             variable,
             assignments: a,

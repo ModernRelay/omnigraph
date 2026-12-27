@@ -113,6 +113,13 @@ issue_788_search_led_aggregate_order_keys.gqt	2	requests	cost.exact-lexical-scan
 issue_788_search_led_aggregate_order_keys.gqt	3	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.	4
 issue_788_search_led_aggregate_order_keys.gqt	4	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.	6
 issue_788_search_led_aggregate_order_keys.gqt	5	requests	cost.exact-lexical-scan	The exact lexical scan reads the text column's data file once more where GQ 2 read the full-text index.	6
+issue_921_bare_mutation_on_shared_type_name.gqt	2	error	language.diagnostic	The old typed delete is refused at the statement with Q008 before target resolution (T62).
+issue_921_bare_mutation_on_shared_type_name.gqt	3	error	language.diagnostic	The old typed update is refused at the statement with Q008 before target resolution (T62).
+issue_921_shared_node_and_edge_mutation_target.gqt	8	error	language.diagnostic	The edge update was unsupported (T16). A bound edge can be updated, but only the node declares label (T11).
+issue_921_shared_node_and_edge_mutation_target.gqt	9	error	language.diagnostic	The old typed update is refused at the statement with Q008 before target resolution (T62).
+issue_921_shared_node_and_edge_mutation_target.gqt	11	error	language.diagnostic	Both reject replacing a keyless edge. GQ 3 names the keyed mode and suggests insert (T92 replaces T60).
+issue_921_shared_node_and_edge_mutation_target.gqt	14	error	language.diagnostic	The old typed delete is refused at the statement with Q008 before target resolution (T62).
+issue_921_shared_node_and_edge_mutation_target.gqt	15	error	language.diagnostic	The endpoint on a node is refused on the bound variable (T6) instead of the old mutation predicate (T11).
 issue_925_multi_update_reads_latest_pending_version.gqt	3	error	writes.selection	GQ 2's text has a later group selecting on a type an earlier group changes, which GQ 3 refuses with T91.
 issue_925_multi_update_reads_latest_pending_version.gqt	5	requests	cost.group-selection	The group binds the rows with `age <= 20` and the row with `email = "a@x"` before any assignment. Two more data reads and one fewer metadata read take this step from 21 requests to 22.	22
 issue_925_multi_update_reads_latest_pending_version.gqt	9	requests	cost.group-selection	Both rows are selected before the unique collision is checked. The refused write reads the data file four more times and publishes nothing.	10

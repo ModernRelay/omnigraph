@@ -5454,31 +5454,13 @@ impl Ctx<'_> {
     // -----------------------------------------------------------------------
     // Write statements.
 
-    /// Whether `insert T { … }` writes the edge type `T` rather than the node
-    /// type `T`. A node type and an edge type may share a name, and the
-    /// statement's form decides between them: an edge write assigns its
-    /// endpoints as `@src` and `@dst`, which no node type declares. GQ 2's
-    /// `from` and `to` select the edge too where the node type declares
-    /// no such property, so the edge's refusal prints the `@src`/`@dst` fix.
-    fn insert_targets_edge(&self, type_name: &str, assignments: &[Assignment]) -> bool {
-        let node = self.catalog.node_types.get(type_name);
-        let edge = self.catalog.edge_types.get(type_name);
-        let (Some(node), Some(_)) = (node, edge) else {
-            return node.is_none() && edge.is_some();
-        };
-        assignments.iter().any(|a| match a.property.as_str() {
-            "@src" | "@dst" => true,
-            end @ ("from" | "to") => !node.properties.contains_key(end),
-            _ => false,
-        })
-    }
-
     /// `T92`: `upsert` or `replace` names an existing entity by its key, so a
     /// type with no `@key` has none to name; the fix writes `insert`, which
     /// always creates.
     fn keyless_mode(
         &self,
         mode: InsertMode,
+        kind: Option<TargetKind>,
         type_name: &str,
         keyed: bool,
         at: Option<&SourceSpan>,
@@ -5487,13 +5469,14 @@ impl Ctx<'_> {
             return None;
         }
         let word = mode.keyword();
+        let prefix = kind.map_or("", TargetKind::prefix);
         let mut d = QueryDiagnostic::typecheck(
             T92,
             format!(
-                "`{word} {type_name}`: `{type_name}` declares no `@key`, so `{word}` has no existing entity to name; `insert` creates one"
+                "`{word} {prefix}{type_name}`: `{type_name}` declares no `@key`, so `{word}` has no existing entity to name; `insert` creates one"
             ),
         )
-        .with_fix(format!("insert {type_name} {{ … }}"));
+        .with_fix(format!("insert {prefix}{type_name} {{ … }}"));
         if let Some(at) = at.filter(|at| at.end > at.start) {
             d.position = Some(at.position);
             d.end = Some(at.end_position);
@@ -5518,6 +5501,7 @@ impl Ctx<'_> {
         match s {
             Stmt::Insert {
                 mode,
+                kind,
                 type_name,
                 assignments,
             } => {
@@ -5531,204 +5515,198 @@ impl Ctx<'_> {
                         ),
                     ));
                 }
+                let target = insert_type(self.catalog, *kind, type_name)?;
                 if assignments.is_empty() {
                     return Err(err(T10, format!("{word} requires at least one assignment")));
                 }
                 dup_assignments(assignments)?;
-                let edge_insert = self.insert_targets_edge(type_name, assignments);
-                if let Some(node) = self
-                    .catalog
-                    .node_types
-                    .get(type_name)
-                    .filter(|_| !edge_insert)
-                {
-                    if let Some(e) = self.keyless_mode(mode, type_name, node.key.is_some(), at) {
-                        return Err(e);
-                    }
-                    let key: HashSet<&str> =
-                        node.key.iter().flatten().map(String::as_str).collect();
-                    let mut out = Vec::new();
-                    // Each assignment is checked; an unknown property may be
-                    // the misspelled required one, so the required check
-                    // waits for none.
-                    let mut failed: Option<E> = None;
-                    let mut unknown = false;
-                    for a in assignments {
-                        let typed = match node.properties.get(&a.property).cloned() {
-                            None if matches!(a.property.as_str(), "@src" | "@dst") => {
-                                unknown = true;
-                                Err(err(
-                                    T11,
-                                    format!(
-                                        "node type `{type_name}` has no endpoints; `{}` is assigned on an edge",
-                                        a.property
-                                    ),
-                                ))
-                            }
-                            None => {
-                                unknown = true;
-                                Err(err(
-                                    T11,
-                                    format!(
-                                        "type `{type_name}` has no property `{}`{}{}",
-                                        a.property,
-                                        system_assignment_hint(&a.property),
-                                        nearest::listing(
-                                            &a.property,
-                                            nearest::properties(&node.properties)
-                                        )
-                                    ),
-                                ))
-                            }
-                            Some(pt) => self.assign(sc, &a.value, &pt, &a.property),
-                        };
-                        match typed {
-                            Ok(v) => out.push((a.property.clone(), v)),
-                            Err(e) => failed = Some(self.join_failed(sc, failed.take(), e)),
-                        }
-                    }
-                    let assigned: HashSet<&str> =
-                        assignments.iter().map(|a| a.property.as_str()).collect();
-                    let mut missing = None;
-                    for (p, t) in &node.properties {
-                        if t.nullable || assigned.contains(p.as_str()) {
-                            continue;
-                        }
-                        // `upsert` on an existing key keeps every property
-                        // it omits, so only its key is required here; a
-                        // new key without a required property is refused
-                        // when it runs.
-                        if mode == InsertMode::Upsert && !key.contains(p.as_str()) {
-                            continue;
-                        }
-                        // An `@embed` vector is a property like any other:
-                        // no write embeds, so its source does not provide it.
-                        let embed = node.embed_sources.get(p).map_or(String::new(), |e| {
-                            format!(
-                                "; it is the `@embed` vector of `{}`, and assigning `{}` does \
-                                 not provide it, since no write embeds",
-                                e.source, e.source
-                            )
-                        });
-                        missing = Some(err(
-                            T12,
-                            format!(
-                                "{word} for `{type_name}` must provide non-nullable property `{p}`{embed}"
-                            ),
-                        ));
-                        break;
-                    }
-                    match (failed, missing) {
-                        (Some(e), Some(m)) if !unknown => return Err(self.join(sc, e, m)),
-                        (Some(e), _) => return Err(e),
-                        (None, Some(m)) => return Err(m),
-                        (None, None) => {}
-                    }
-                    return Ok((
-                        Sink::Insert {
-                            mode,
-                            target: MutationTarget::Node {
-                                type_name: type_name.clone(),
-                            },
-                            assignments: out,
-                        },
-                        WriteClass::Constructive,
-                    ));
-                }
-                if let Some(edge) = self.catalog.edge_types.get(type_name) {
-                    if let Some(e) = self.keyless_mode(mode, type_name, edge.key.is_some(), at) {
-                        return Err(e);
-                    }
-                    let mut out = Vec::new();
-                    let (mut src, mut dst) = (false, false);
-                    let mut failed: Option<E> = None;
-                    for a in assignments {
-                        let v = (|| -> R<(String, AssignValue)> {
-                            Ok(match a.property.as_str() {
-                                end @ ("@src" | "@dst") => {
-                                    // The IR names an endpoint by the edge
-                                    // table's logical `from` and `to`.
-                                    let (endpoint, name) = if end == "@src" {
-                                        src = true;
-                                        (&edge.from_type, "from")
-                                    } else {
-                                        dst = true;
-                                        (&edge.to_type, "to")
-                                    };
-                                    (
-                                        name.to_string(),
-                                        self.endpoint(sc, &a.value, endpoint, end, type_name)?,
-                                    )
-                                }
-                                end @ ("from" | "to") => {
-                                    return Err(endpoint_respelling(end, &a.at));
-                                }
-                                p => {
-                                    let Some(pt) = edge.properties.get(p).cloned() else {
-                                        let mut names = nearest::properties(&edge.properties);
-                                        names.push(("@src".into(), edge.from_type.clone()));
-                                        names.push(("@dst".into(), edge.to_type.clone()));
-                                        return Err(err(
-                                            T11,
-                                            format!(
-                                                "type `{type_name}` has no property `{p}`{}{}",
-                                                system_assignment_hint(p),
-                                                nearest::listing(p, names)
-                                            ),
-                                        ));
-                                    };
-                                    (p.to_string(), self.assign(sc, &a.value, &pt, p)?)
-                                }
-                            })
-                        })();
-                        match v {
-                            Ok(v) => out.push(v),
-                            Err(e) => failed = Some(self.join_failed(sc, failed.take(), e)),
-                        }
-                    }
-                    if let Some(e) = failed {
-                        return Err(e);
-                    }
-                    if !src || !dst {
-                        return Err(err(
-                            T12,
-                            format!(
-                                "{word} for `{type_name}` must provide required endpoint `{}`",
-                                if src { "@dst" } else { "@src" }
-                            ),
-                        ));
-                    }
-                    for (p, t) in &edge.properties {
-                        if !t.nullable
-                            && mode != InsertMode::Upsert
-                            && !assignments.iter().any(|a| &a.property == p)
+                match target {
+                    InsertType::Node(node) => {
+                        if let Some(e) =
+                            self.keyless_mode(mode, *kind, type_name, node.key.is_some(), at)
                         {
+                            return Err(e);
+                        }
+                        let key: HashSet<&str> =
+                            node.key.iter().flatten().map(String::as_str).collect();
+                        let mut out = Vec::new();
+                        // Each assignment is checked; an unknown property may be
+                        // the misspelled required one, so the required check
+                        // waits for none.
+                        let mut failed: Option<E> = None;
+                        let mut unknown = false;
+                        for a in assignments {
+                            let typed = match node.properties.get(&a.property).cloned() {
+                                None if matches!(a.property.as_str(), "@src" | "@dst") => {
+                                    unknown = true;
+                                    Err(err(
+                                        T11,
+                                        format!(
+                                            "node type `{type_name}` has no endpoints; `{}` is assigned on an edge",
+                                            a.property
+                                        ),
+                                    ))
+                                }
+                                None => {
+                                    unknown = true;
+                                    Err(err(
+                                        T11,
+                                        format!(
+                                            "type `{type_name}` has no property `{}`{}{}",
+                                            a.property,
+                                            system_assignment_hint(&a.property),
+                                            nearest::listing(
+                                                &a.property,
+                                                nearest::properties(&node.properties)
+                                            )
+                                        ),
+                                    ))
+                                }
+                                Some(pt) => self.assign(sc, &a.value, &pt, &a.property),
+                            };
+                            match typed {
+                                Ok(v) => out.push((a.property.clone(), v)),
+                                Err(e) => failed = Some(self.join_failed(sc, failed.take(), e)),
+                            }
+                        }
+                        let assigned: HashSet<&str> =
+                            assignments.iter().map(|a| a.property.as_str()).collect();
+                        let mut missing = None;
+                        for (p, t) in &node.properties {
+                            if t.nullable || assigned.contains(p.as_str()) {
+                                continue;
+                            }
+                            // `upsert` on an existing key keeps every property
+                            // it omits, so only its key is required here; a
+                            // new key without a required property is refused
+                            // when it runs.
+                            if mode == InsertMode::Upsert && !key.contains(p.as_str()) {
+                                continue;
+                            }
+                            // An `@embed` vector is a property like any other:
+                            // no write embeds, so its source does not provide it.
+                            let embed = node.embed_sources.get(p).map_or(String::new(), |e| {
+                                format!(
+                                    "; it is the `@embed` vector of `{}`, and assigning `{}` does \
+                                 not provide it, since no write embeds",
+                                    e.source, e.source
+                                )
+                            });
+                            missing = Some(err(
+                                T12,
+                                format!(
+                                    "{word} for `{type_name}` must provide non-nullable property `{p}`{embed}"
+                                ),
+                            ));
+                            break;
+                        }
+                        match (failed, missing) {
+                            (Some(e), Some(m)) if !unknown => return Err(self.join(sc, e, m)),
+                            (Some(e), _) => return Err(e),
+                            (None, Some(m)) => return Err(m),
+                            (None, None) => {}
+                        }
+                        Ok((
+                            Sink::Insert {
+                                mode,
+                                target: MutationTarget::Node {
+                                    type_name: type_name.clone(),
+                                },
+                                assignments: out,
+                            },
+                            WriteClass::Constructive,
+                        ))
+                    }
+                    InsertType::Edge(edge) => {
+                        if let Some(e) =
+                            self.keyless_mode(mode, *kind, type_name, edge.key.is_some(), at)
+                        {
+                            return Err(e);
+                        }
+                        let mut out = Vec::new();
+                        let (mut src, mut dst) = (false, false);
+                        let mut failed: Option<E> = None;
+                        for a in assignments {
+                            let v = (|| -> R<(String, AssignValue)> {
+                                Ok(match a.property.as_str() {
+                                    end @ ("@src" | "@dst") => {
+                                        // The IR names an endpoint by the edge
+                                        // table's logical `from` and `to`.
+                                        let (endpoint, name) = if end == "@src" {
+                                            src = true;
+                                            (&edge.from_type, "from")
+                                        } else {
+                                            dst = true;
+                                            (&edge.to_type, "to")
+                                        };
+                                        (
+                                            name.to_string(),
+                                            self.endpoint(sc, &a.value, endpoint, end, type_name)?,
+                                        )
+                                    }
+                                    end @ ("from" | "to") => {
+                                        return Err(endpoint_respelling(end, &a.at));
+                                    }
+                                    p => {
+                                        let Some(pt) = edge.properties.get(p).cloned() else {
+                                            let mut names = nearest::properties(&edge.properties);
+                                            names.push(("@src".into(), edge.from_type.clone()));
+                                            names.push(("@dst".into(), edge.to_type.clone()));
+                                            return Err(err(
+                                                T11,
+                                                format!(
+                                                    "type `{type_name}` has no property `{p}`{}{}",
+                                                    system_assignment_hint(p),
+                                                    nearest::listing(p, names)
+                                                ),
+                                            ));
+                                        };
+                                        (p.to_string(), self.assign(sc, &a.value, &pt, p)?)
+                                    }
+                                })
+                            })();
+                            match v {
+                                Ok(v) => out.push(v),
+                                Err(e) => failed = Some(self.join_failed(sc, failed.take(), e)),
+                            }
+                        }
+                        if let Some(e) = failed {
+                            return Err(e);
+                        }
+                        if !src || !dst {
                             return Err(err(
                                 T12,
                                 format!(
-                                    "{word} for `{type_name}` must provide non-nullable property `{p}`"
+                                    "{word} for `{type_name}` must provide required endpoint `{}`",
+                                    if src { "@dst" } else { "@src" }
                                 ),
                             ));
                         }
-                    }
-                    return Ok((
-                        Sink::Insert {
-                            mode,
-                            target: MutationTarget::Edge {
-                                type_name: type_name.clone(),
+                        for (p, t) in &edge.properties {
+                            if !t.nullable
+                                && mode != InsertMode::Upsert
+                                && !assignments.iter().any(|a| &a.property == p)
+                            {
+                                return Err(err(
+                                    T12,
+                                    format!(
+                                        "{word} for `{type_name}` must provide non-nullable property `{p}`"
+                                    ),
+                                ));
+                            }
+                        }
+                        Ok((
+                            Sink::Insert {
+                                mode,
+                                target: MutationTarget::Edge {
+                                    type_name: type_name.clone(),
+                                },
+                                assignments: out,
                             },
-                            assignments: out,
-                        },
-                        WriteClass::Constructive,
-                    ));
+                            WriteClass::Constructive,
+                        ))
+                    }
                 }
-                Err(err(
-                    T10,
-                    format!(
-                        "unknown node/edge type `{type_name}`{}",
-                        nearest::listing(type_name, nearest::binding_types(self.catalog))
-                    ),
-                ))
             }
             Stmt::Update {
                 variable,
@@ -8442,6 +8420,41 @@ fn endpoint_respelling(end: &str, at: &SourceSpan) -> E {
         });
     }
     E::D(d)
+}
+
+enum InsertType<'a> {
+    Node(&'a crate::catalog::NodeType),
+    Edge(&'a crate::catalog::EdgeType),
+}
+
+/// Resolve before inspecting assignments. A property named `from` or `to`
+/// may be legitimate node data or a legacy edge endpoint.
+fn insert_type<'a>(
+    catalog: &'a Catalog,
+    kind: Option<TargetKind>,
+    name: &str,
+) -> R<InsertType<'a>> {
+    let node = catalog.node_types.get(name);
+    let edge = catalog.edge_types.get(name);
+    match (kind, node, edge) {
+        (None, Some(_), Some(_)) => Err(err(
+            T62,
+            format!(
+                "type `{name}` is both a node type and an edge type; write `node:{name}` or `edge:{name}`"
+            ),
+        )),
+        (Some(TargetKind::Node), None, _) => Err(err(T1, format!("unknown node type `{name}`"))),
+        (Some(TargetKind::Edge), _, None) => Err(err(T4, format!("unknown edge type `{name}`"))),
+        (None | Some(TargetKind::Node), Some(node), _) => Ok(InsertType::Node(node)),
+        (None | Some(TargetKind::Edge), _, Some(edge)) => Ok(InsertType::Edge(edge)),
+        (None, None, None) => Err(err(
+            T10,
+            format!(
+                "unknown node/edge type `{name}`{}",
+                nearest::listing(name, nearest::binding_types(catalog))
+            ),
+        )),
+    }
 }
 
 fn dup_assignments(a: &[Assignment]) -> R<()> {
