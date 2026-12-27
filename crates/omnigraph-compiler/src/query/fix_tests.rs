@@ -310,6 +310,37 @@ fn a_suggestion_without_edits_is_no_fix() {
 /// or stopped: each converges to a compiling text, and the fixed text is a
 /// fixed point (replaying the suggestions changes nothing).
 #[test]
+fn a_predicate_rewrite_requires_one_target_for_each_statement_issue_921() {
+    use crate::query::lint::{QueryLintSchemaSource, lint_query_file};
+    let schema = "node Doc { n: I32 }\nnode Link { n: I32 }\nedge Link: Doc -> Doc";
+    let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
+    for body in [
+        "delete Link",
+        "delete Link where n = 1",
+        "update Link set { n: 2 } where n = 1",
+        "delete Doc where n = 1 delete Link where n = 2",
+        "delete Link where n == 1",
+    ] {
+        let source = format!("query q() {{ {body} }}");
+        let out = fix_source(&catalog, &source, FixOptions { review: true });
+        assert_eq!(out.report.status, FixStatus::Unfixed, "{source}");
+        assert!(out.fixed.is_none());
+        let lint = lint_query_file(
+            &catalog,
+            &source,
+            "q.gq",
+            QueryLintSchemaSource::file("s.pg"),
+        );
+        assert!(
+            lint.findings
+                .iter()
+                .any(|f| f.code == "Q008" && f.suggestion.is_none()),
+            "{source}: {lint:?}"
+        );
+    }
+}
+
+#[test]
 fn gq_2_shapes_converge_to_a_fixed_point() {
     let schema = "node Doc { name: String @key\n n: I32? }\nnode Note { text: String }\nedge Cites: Doc -> Note\n";
     let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();

@@ -678,6 +678,8 @@ before it in `insert`, `upsert` and `replace`. For example, use
 For `update` and `delete`, bind a variable. On a shared name `$x: Link`
 selects a node. Bind an edge by position as in
 `match { $x: Link, $y: Link, $x $e:link $y } delete $e`.
+For an old predicate write on a qualified or shared type, lint reports
+`Q008` and leaves the choice of binding to you.
 
 ### Update
 

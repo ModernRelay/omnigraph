@@ -570,7 +570,18 @@ pub(crate) fn into_query_file(file: SourceFile) -> QueryFile {
 }
 
 pub fn parse_source(input: &str) -> std::result::Result<SourceFile, QueryDiagnostic> {
-    match parse_source_all(input) {
+    parse_source_with(input, None)
+}
+
+// The grammar never needs a schema. Only an edit that would choose a
+// namespace for the author needs the checker's resolution of a bare name.
+type UniqueTarget<'a> = Option<&'a dyn Fn(&str) -> bool>;
+
+pub(crate) fn parse_source_with(
+    input: &str,
+    unique: UniqueTarget<'_>,
+) -> std::result::Result<SourceFile, QueryDiagnostic> {
+    match parse_source_all_with(input, unique) {
         (Some(file), refusals) if refusals.is_empty() => Ok(file),
         (_, refusals) => {
             Err(QueryDiagnostic::first_of(refusals).expect("a refused parse holds one"))
@@ -591,6 +602,14 @@ const MAX_PARSE_REFUSALS: usize = 256;
 /// a refusal of name resolution), and its tree is still returned so that the
 /// type checker reports the declarations' own refusals beside them.
 pub fn parse_source_all(input: &str) -> (Option<SourceFile>, Vec<QueryDiagnostic>) {
+    parse_source_all_with(input, None)
+}
+
+pub(crate) fn parse_source_all_with(
+    input: &str,
+    unique: UniqueTarget<'_>,
+) -> (Option<SourceFile>, Vec<QueryDiagnostic>) {
+    let reparse = |text: &str| structural_refusals(text, unique);
     // The nesting bound before the grammar recurses, whichever door the
     // source came in by.
     if let Err(refused) = crate::query::depth::check_query_nesting(input) {
@@ -601,7 +620,7 @@ pub fn parse_source_all(input: &str) -> (Option<SourceFile>, Vec<QueryDiagnostic
     // The text before the last neutralization and the region it replaced.
     let mut last: Option<(String, (usize, usize))> = None;
     while out.len() < MAX_PARSE_REFUSALS {
-        match structural(&text) {
+        match structural(&text, unique) {
             Ok((file, names)) => {
                 if out.is_empty() {
                     let duplicates = duplicate_declarations(input, &names)
@@ -623,7 +642,7 @@ pub fn parse_source_all(input: &str) -> (Option<SourceFile>, Vec<QueryDiagnostic
                         let region = super::recover::region_at(&text, at);
                         out.push(spanned(
                             &text,
-                            foreign::with_habits(&text, refused, structural_refusals, region),
+                            foreign::with_habits(&text, refused, reparse, region),
                         ));
                     }
                 });
@@ -650,7 +669,7 @@ pub fn parse_source_all(input: &str) -> (Option<SourceFile>, Vec<QueryDiagnostic
                 let region = super::recover::region_at(&text, at);
                 out.push(spanned(
                     &text,
-                    foreign::with_habits(&text, first, structural_refusals, region),
+                    foreign::with_habits(&text, first, reparse, region),
                 ));
                 match super::recover::neutralize(&text, at) {
                     Some(n) => {
@@ -706,8 +725,8 @@ fn spanned(input: &str, refused: Refusal) -> QueryDiagnostic {
 
 /// Every refusal of a structural parse, for the habit pass to reparse a
 /// candidate.
-fn structural_refusals(input: &str) -> Vec<Refusal> {
-    match structural(input) {
+fn structural_refusals(input: &str, unique: UniqueTarget<'_>) -> Vec<Refusal> {
+    match structural(input, unique) {
         Ok(_) => Vec::new(),
         Err(Refused::Grammar(refused)) => vec![refused],
         Err(Refused::Builder(refusals)) => refusals,
@@ -787,11 +806,17 @@ fn kept(input: &str, mut r: Refusal) -> Refusal {
 }
 
 /// The file and each declaration's name span, in source order.
-fn structural(input: &str) -> std::result::Result<(SourceFile, Vec<DeclName>), Refused> {
-    LineIndex::scope(input, || structural_scoped(input))
+fn structural(
+    input: &str,
+    unique: UniqueTarget<'_>,
+) -> std::result::Result<(SourceFile, Vec<DeclName>), Refused> {
+    LineIndex::scope(input, || structural_scoped(input, unique))
 }
 
-fn structural_scoped(input: &str) -> std::result::Result<(SourceFile, Vec<DeclName>), Refused> {
+fn structural_scoped(
+    input: &str,
+    unique: UniqueTarget<'_>,
+) -> std::result::Result<(SourceFile, Vec<DeclName>), Refused> {
     // The generated parser recurses once per level of nesting, on whatever
     // stack it runs on: it gets the room the source's nesting needs.
     let room = crate::query::depth::nesting(input)
@@ -809,13 +834,13 @@ fn structural_scoped(input: &str) -> std::result::Result<(SourceFile, Vec<DeclNa
     let normalized = lexical_respellings(input, &file);
     let keep = |r: Refusal| kept(input, r);
     let built = if normalized == input {
-        build_file(input, file)
+        build_file(input, file, unique)
     } else {
         let pairs =
             crate::stack::with_room(room, || QueryParser::parse(Rule::query_file, &normalized))
                 .map_err(|error| Refused::Grammar(kept(input, grammar_error(input, error))))?;
         let file = pairs.into_iter().next().expect("grammar: one query_file");
-        LineIndex::scope(&normalized, || build_file(&normalized, file))
+        LineIndex::scope(&normalized, || build_file(&normalized, file, unique))
     };
     RESPELLINGS.with(|r| *r.borrow_mut() = outer_respellings);
     let mut refusals = RECOVERED.with(|r| std::mem::replace(&mut *r.borrow_mut(), outer));
@@ -854,7 +879,11 @@ fn structural_scoped(input: &str) -> std::result::Result<(SourceFile, Vec<DeclNa
 
 /// The tree of a source the grammar accepted, recording the refusal of each
 /// setting, statement and declaration and going on.
-fn build_file(input: &str, file: Pair<Rule>) -> R<(SourceFile, Vec<DeclName>)> {
+fn build_file(
+    input: &str,
+    file: Pair<Rule>,
+    unique: UniqueTarget<'_>,
+) -> R<(SourceFile, Vec<DeclName>)> {
     let mut settings = Vec::new();
     let mut decls = Vec::new();
     let mut names = Vec::new();
@@ -903,7 +932,7 @@ fn build_file(input: &str, file: Pair<Rule>) -> R<(SourceFile, Vec<DeclName>)> {
                         }
                         Body::Explain {
                             before: Vec::new(),
-                            decl: Box::new(decl(wrapped)?),
+                            decl: Box::new(decl(wrapped, unique)?),
                         }
                     }
                 });
@@ -945,7 +974,7 @@ fn build_file(input: &str, file: Pair<Rule>) -> R<(SourceFile, Vec<DeclName>)> {
                             .find(|p| p.as_rule() == Rule::ident)
                             .expect("grammar: query_decl names itself");
                         names.push((name.as_str().to_string(), span_of(&name)));
-                        decls.extend(recovered(decl(d)))
+                        decls.extend(recovered(decl(d, unique)))
                     }
                     Rule::mutation_decl => {
                         recovered::<()>(Err(declaration_keyword(input, d, "mutation")));
@@ -1204,7 +1233,7 @@ fn collect_ctx(pair: &Pair<Rule>) -> Ctx {
     ctx
 }
 
-fn decl(pair: Pair<Rule>) -> R<Decl> {
+fn decl(pair: Pair<Rule>, unique: UniqueTarget<'_>) -> R<Decl> {
     let input = input_of(&pair);
     let decl_span = (pair.as_span().start(), pair.as_span().end());
     let ctx = collect_ctx(&pair);
@@ -1249,7 +1278,7 @@ fn decl(pair: Pair<Rule>) -> R<Decl> {
                     MACHINE,
                 ));
             }
-            Rule::mutation_body => body = Some(DeclBody::Write(write_body(item)?)),
+            Rule::mutation_body => body = Some(DeclBody::Write(write_body(item, unique)?)),
             other => unreachable!("grammar: query_decl holds no {other:?}"),
         }
     }
@@ -1997,7 +2026,38 @@ fn string_alias_name(lit: &str) -> String {
     }
 }
 
-fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
+fn check_predicate_targets(input: &str, parts: &[Pair<Rule>], unique: UniqueTarget<'_>) -> R<()> {
+    // One edit can move the entire tail. Every target it binds must
+    // resolve uniquely without an explicit namespace.
+    for statement in parts
+        .iter()
+        .filter(|p| p.as_rule() == Rule::mutation_stmt)
+        .filter_map(|p| p.clone().into_inner().next())
+    {
+        if matches!(
+            statement.as_rule(),
+            Rule::where_stmt | Rule::delete_type_rec
+        ) && let Some(target) = statement.clone().into_inner().find(|p| match p.as_rule() {
+            Rule::load_target => true,
+            Rule::type_name => unique.is_some_and(|resolve| !resolve(p.as_str())),
+            _ => false,
+        }) {
+            return Err(refusal_note(
+                input,
+                Q008,
+                format!(
+                    "`{}` is not a statement target here: bind the intended node or edge explicitly",
+                    target.as_str()
+                ),
+                span_of(&statement),
+                "move any predicate into `match` and bind the target there: `$x: Name` for a node or `$a $x:name $b` for an edge; write `update $x set { … }` or `delete $x`",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn write_body(pair: Pair<Rule>, unique: UniqueTarget<'_>) -> R<WriteBody> {
     let input = input_of(&pair);
     let mut groups: Vec<WriteGroup> = Vec::new();
     let mut last_group: Option<Pair<Rule>> = None;
@@ -2057,6 +2117,7 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                 };
                 let mut statements = Vec::new();
                 let mut spans = GroupSpans::default();
+                check_predicate_targets(input, &parts, unique)?;
                 for p in parts.iter().filter(|p| p.as_rule() == Rule::mutation_stmt) {
                     let s = p.clone().into_inner().next().unwrap();
                     match s.as_rule() {
@@ -2088,6 +2149,7 @@ fn write_body(pair: Pair<Rule>) -> R<WriteBody> {
                                 selection.as_ref(),
                                 &tail,
                                 !spans.statements.is_empty() || tail.len() > 1,
+                                if unique.is_some() { MACHINE } else { REVIEW },
                             ));
                         }
                         _ => {
@@ -2349,7 +2411,7 @@ fn statement_inner(input: &str, s: Pair<Rule>) -> R<Stmt> {
                 variable: var.as_str()[1..].to_string(),
             })
         }
-        Rule::where_stmt => Err(where_statement(s, None, &[], false)),
+
         Rule::create_rec => {
             let word = s
                 .clone()
@@ -2600,34 +2662,11 @@ fn where_statement(
     selection: Option<&Pair<Rule>>,
     tail: &[Pair<Rule>],
     has_siblings: bool,
+    applicability: Applicability,
 ) -> Refusal {
     let input = input_of(&s);
     let span = span_of(&s);
     let span = (span.0, input[..span.1].trim_end().len());
-    // A rewrite of the first statement can include the entire tail. Never
-    // drop an explicit namespace from a later statement either: an edge
-    // might become a node of the same name.
-    for statement in
-        std::iter::once(s.clone()).chain(tail.iter().filter_map(|p| p.clone().into_inner().next()))
-    {
-        if statement.as_rule() == Rule::where_stmt
-            && let Some(target) = statement
-                .clone()
-                .into_inner()
-                .find(|p| p.as_rule() == Rule::load_target)
-        {
-            return refusal_note(
-                input,
-                Q008,
-                format!(
-                    "a statement names a bound variable, not `{}`",
-                    target.as_str()
-                ),
-                span_of(&statement),
-                "move the predicate into `match` and bind the target there: `$x: Name` for a node or `$a $x:name $b` for an edge; write `update $x set { … }` or `delete $x`",
-            );
-        }
-    }
     let mut kind = "";
     let mut type_name = "";
     let mut bound = None;
@@ -2786,7 +2825,7 @@ fn where_statement(
         message,
         span,
         vec![edit(span.0, end, text.join("\n  "))],
-        MACHINE,
+        applicability,
     )
 }
 

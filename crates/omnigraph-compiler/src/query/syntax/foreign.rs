@@ -665,7 +665,7 @@ fn names_a_type(text: &str) -> bool {
 pub(crate) fn with_habits(
     input: &str,
     first: Refusal,
-    reparse: fn(&str) -> Vec<Refusal>,
+    reparse: impl Fn(&str) -> Vec<Refusal>,
     region: (usize, usize),
 ) -> Refusal {
     let habits: Vec<Habit> = scan(input)

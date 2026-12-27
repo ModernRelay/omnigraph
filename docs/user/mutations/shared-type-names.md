@@ -49,7 +49,10 @@ Older binaries could silently choose the node. In particular, `from` and
    for each `T62`. For an edge, change `from:` and `to:` to `@src:` and `@dst:`.
 3. Rewrite each old `update … where` or `delete … where` as a match over the
    intended kind. In particular, translating `delete edge:Link` to a delete
-   over `$x: Link` would delete nodes.
+   over `$x: Link` would delete nodes. Lint leaves the choice to you
+   for both `delete edge:Link` and a bare `delete Link` on this schema.
+   A single suggestion can move several statements, so one ambiguous
+   target prevents that entire edit.
 4. Validate the edited files and coordinate the stored query and binary
    upgrade. A graph with invalid stored queries is quarantined at startup.
    Startup fails when no healthy graph remains or `--require-all-graphs` is set.

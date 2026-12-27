@@ -651,6 +651,12 @@ const INTENDED: &[(&str, &str)] = &[
         r#"query differs_from_null() { match { $p: Person, $p.city is not null } return { $p.handle } }"#,
     ),
     (
+        "issue_921_shared_node_and_edge_mutation_target.gqt step 24",
+        r#"query replace_link_edge_needs_a_key() {
+    insert edge:Link { @src: "a", @dst: "a" }
+}"#,
+    ),
+    (
         "issue_640_search_score_projection.gqt step 23",
         r#"query nearest_projected_without_retrieval($v: Vector(2)) {
     match { let $pop = { match { $p: Person } return { $p } }, from nearest($pop, $p.embedding, $v, k: 2) as $distance }
