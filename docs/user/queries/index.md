@@ -1,15 +1,10 @@
 # Query Language (`.gq`)
 
-A `.gq` file contains named, typed queries. Read queries match graph patterns
-and return columns; mutation queries use the same declaration form and are
-covered in [Mutations](../mutations/index.md). A file may instead hold exactly
-one statement, never beside a query declaration: a branch statement (`branch
-create`, `delete`, `merge`, `list`, `diff`, or `merge-base`; see [Branches,
-Commits, and History](../branching/index.md)), a `show` statement (see
-[session settings](#session-settings)), or an `explain` statement, which
-answers the plan a read query would run under instead of its rows (see
-[Explain](explain.md)). Any of them may open with
-[session settings](#session-settings) lines.
+A `.gq` file holds named, typed reads and [mutations](../mutations/index.md)
+or one standalone statement. A read matches graph patterns and returns columns.
+Standalone statements include [branch commands](../branching/index.md)
+(`create`, `delete`, `merge`, `list`, `diff`, `merge-base`), [`show`](#session-settings)
+and [`explain`](explain.md). Any file may begin with [session settings](#session-settings).
 
 ```gq
 query engineers($title: String) @description("People with a title") {
@@ -45,44 +40,8 @@ so a `U64` parameter takes every value from `0` to `18446744073709551615`.
 
 ### Entity bindings
 
-A stored question can say which node type a parameter or a result column
-identifies, so a client can link a stored read to a stored mutation without
-guessing from names. Declare it beside `@description`, with two quoted strings:
-the exact bare parameter name or the exact result column name, then the node
-type.
-
-```gq
-query open_tasks($owner: String?)
-    @param_node("owner", "Person")
-    @row_node("t.slug", "Task")
-    @row_node("who", "Person") {
-  match { $t: Task  $t ownedBy $p  $p.slug = $owner }
-  return { $t.slug, $p.slug as who }
-}
-
-query close_task($slug: String) @param_node("slug", "Task") {
-  update Task set { done: true } where slug = $slug
-}
-```
-
-The compiler checks every binding, in `lint`, `cluster validate`,
-`queries validate`, and when a server loads the registry. It refuses a binding
-(`T63`) unless:
-
-- the parameter is declared, and is a `String` (nullable is fine, a list is
-  not);
-- the node type exists and has one `@key` property, of type `String`;
-- the column is a column the read returns, named as the result names it (the
-  alias when the projection has one), and is the key of a variable bound to
-  that node type: `$t.slug`, not `$t.title` or an aggregate;
-- a name is bound once per annotation, and a mutation binds parameters only.
-
-A binding describes. It changes no execution, grants no access and proves no
-identity: policy still authorizes each call, and a client must never write
-because a column is bound. Stored queries publish the bindings in
-[`GET /graphs/{graph_id}/queries`](../operations/server.md) as `param_nodes`
-and `row_nodes`, maps from name to node type, left out when empty. The source
-of a query is never listed.
+Use `@param_node("slug", "Task")` for an input key and `@row_node("t.slug", "Task")`
+for a returned key. See [validation and examples](../cli/index.md#entity-bindings).
 
 ## Match patterns
 

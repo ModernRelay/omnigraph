@@ -76,13 +76,48 @@ Use `--graph north` to list just that applied graph. Each entry still includes
 the graph ID. A graph with no stored queries returns an empty list. An unknown
 graph makes the command exit with an error.
 
-A query that declares [entity bindings](../queries/index.md#entity-bindings)
-also prints `param_nodes:` and `row_nodes:` lines, `name -> NodeType`, and the
-JSON entry carries the maps of the same names.
-
 For a server or managed target, `--graph` or the target's `default_graph`
 selects one graph. Here `--json` prints the response body of
 `GET /graphs/{id}/queries`.
+
+### Entity bindings
+
+A client can use a key returned by one query as an input to another.
+For example, these queries let a client take a task from a person's
+list and offer to close it. Both node types use `slug` as their key.
+
+```gq
+query open_tasks($owner: String)
+    @param_node("owner", "Person")
+    @row_node("t.slug", "Task")
+    @row_node("who", "Person") {
+  match { $t: Task { done: false }  $t ownedBy $p  $p.slug = $owner }
+  return { $t.slug, $p.slug as who }
+}
+
+query close_task($slug: String) @param_node("slug", "Task") {
+  update Task set { done: true } where slug = $slug
+}
+```
+
+Place the annotations after the parameter list. Each takes two quoted
+strings. The first gives the parameter name without `$` or the exact output
+column name, including any alias. The second names a node type with a
+single `String` key. Bind each name once per annotation.
+
+- `@param_node` accepts a scalar `String` parameter, including a nullable one.
+  The author declares how the query uses the parameter.
+- `@row_node` requires a read that returns the named node type's key property.
+  Here `who` is the alias of `$p.slug`. A mutation can only bind inputs.
+
+The compiler checks these declarations during linting, cluster and query
+validation, and registry loading. See [T63](../queries/diagnostics.md).
+
+`omnigraph queries list` prints bindings as `name -> NodeType`.
+The JSON catalog, [HTTP API](../operations/server.md) and MCP `queries` tool
+return `param_nodes` and `row_nodes` maps when populated. Query source stays
+private. Bindings describe keys. They grant no access, establish no identity
+and leave execution and authorization unchanged.
 
 ## Work with branches
 

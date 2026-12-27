@@ -215,15 +215,10 @@ Without a cluster policy granting the server-scoped `graph_list` action, a non-i
 The user can still supply a graph id for other tools. The `initialize` instructions guide the model from
 `graphs` to `schema`, then to `query` with a stored read's `name` or its own GQ source.
 
-- `queries` lists every stored query with its typed parameters (`name`,
-  `kind`, `nullable`, plus `item_kind` for lists and `vector_dim` for
-  vectors). An entry with `mutation: true` is a stored mutation, which
-  `mutate` runs. An entry also carries `param_nodes` and `row_nodes`, maps from
-  a parameter or result column name to the node type whose key it holds, when
-  the query declares [entity bindings](../queries/index.md#entity-bindings).
-  They describe a link between a stored read and a stored mutation; they do not
-  authorize or identify anything.
-- `query` refuses stored mutations; `mutate` runs them.
+- `queries` lists typed parameters (`name`, `kind`, `nullable`, `item_kind` for
+  lists and `vector_dim` for vectors). Optional `param_nodes` and `row_nodes`
+  map input and output names to [node types](../queries/index.md#entity-bindings).
+  Use `mutate` for `mutation: true`. The `query` tool refuses mutations.
 - `commits_list` takes `listing`: `history` (the default), `unpublished` for
   proposals written `as commit` that await `commits_publish`, or `unattached`
   for snapshots written `as unattached branch`. Only `history` pages.

@@ -1,3 +1,3 @@
-- A stored query can declare which node type a parameter or a result column identifies, with `@param_node("slug", "Task")` and `@row_node("t.slug", "Task")` beside `@description`. The compiler checks each binding against the schema (`T63`), and the stored-query catalog (`GET /graphs/{graph_id}/queries`, the MCP `queries` tool and `omnigraph queries list`) lists them as `param_nodes` and `row_nodes`, left out when a query has none. A binding describes only; it changes no execution, access or identity. See [entity bindings][entity-bindings-guide].
+- Stored queries can declare [node keys][keys] for inputs and results. The CLI, HTTP API and MCP catalog expose these links to clients.
 
-[entity-bindings-guide]: ../docs/user/queries/index.md#entity-bindings
+[keys]: ../docs/user/queries/index.md#entity-bindings
