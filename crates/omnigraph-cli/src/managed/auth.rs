@@ -1,5 +1,7 @@
 //! Managed human credentials never share the legacy named-server token file.
-use super::{Api, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic};
+use super::{
+    Api, AuthRecovery, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -334,7 +336,7 @@ fn login_required() -> Failure {
         "login_required",
         "sign in with omnigraph login --profile NAME before continuing",
     );
-    failure.body["recovery"] = json!({"action":"login"});
+    failure.auth_recovery = Some(AuthRecovery::Login);
     failure
 }
 

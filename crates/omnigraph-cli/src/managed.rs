@@ -38,8 +38,18 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum AuthRecovery {
+    Login,
+    WaitForRenewal,
+    LoginAtExpiry,
+}
+
 #[derive(Debug)]
 pub(crate) struct Failure {
+    // Only locally chosen actions may accompany a graph disposition.
+    auth_recovery: Option<AuthRecovery>,
     body: Value,
     exit: i32,
     /// Trusted transport evidence, kept separate from an endpoint's error body.
@@ -55,6 +65,26 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
+    pub(crate) fn auth_fields(&self) -> Option<(AuthRecovery, Option<Value>, String)> {
+        let recovery = self.auth_recovery?;
+        Some((
+            recovery,
+            self.body.get("renewal").cloned(),
+            self.body["detail"].as_str()?.to_owned(),
+        ))
+    }
+
+    pub(crate) fn has_auth_recovery(&self) -> bool {
+        self.auth_recovery.is_some()
+    }
+
+    pub(crate) fn into_document(mut self) -> (Value, i32) {
+        if let Some(recovery) = self.auth_recovery {
+            self.body["recovery"] = json!(recovery);
+        }
+        (self.body, self.exit)
+    }
+
     pub(crate) fn emit(
         self,
         json: bool,
@@ -68,6 +98,7 @@ impl Failure {
         Self {
             body: json!({"type":kind,"title":kind.replace('_', " "),"detail":detail}),
             exit,
+            auth_recovery: None,
             response_status: None,
         }
     }
@@ -150,13 +181,16 @@ impl Output {
                 human: None,
                 recovery: None,
             },
-            Err(err) => Self {
-                body: err.body,
-                exit: err.exit,
-                json,
-                human: None,
-                recovery: None,
-            },
+            Err(err) => {
+                let (body, exit) = err.into_document();
+                Self {
+                    exit,
+                    body,
+                    json,
+                    human: None,
+                    recovery: None,
+                }
+            }
         }
     }
 
@@ -446,7 +480,7 @@ impl Binding {
 }
 
 pub(crate) fn clear_profile_data() -> color_eyre::Result<()> {
-    auth::clear_data().map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+    auth::clear_data().map_err(color_eyre::Report::from)
 }
 
 pub(crate) fn credential_status(binding: &Binding) -> Value {
@@ -456,7 +490,7 @@ pub(crate) fn credential_status(binding: &Binding) -> Value {
 pub(crate) async fn credential_lock() -> color_eyre::Result<auth::LockGuard> {
     auth::cache_lock("static-credential-edit")
         .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+        .map_err(color_eyre::Report::from)
 }
 
 pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<String> {
@@ -475,12 +509,11 @@ pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<S
         binding.organization_id.as_deref(),
         binding.control_auth,
     )
-    .await
-    .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))?;
+    .await?;
     selected
         .credential(&binding.api)
         .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+        .map_err(color_eyre::Report::from)
 }
 
 fn attested_endpoint(row: &Value) -> Result<Option<String>> {
@@ -501,15 +534,11 @@ pub(crate) async fn register_target(
     binding: &Binding,
     profile: &str,
     cluster: &str,
-) -> color_eyre::Result<crate::operator_schema::Target> {
-    let result = async {
-        cluster_identifier(cluster)?;
-        let api = binding.client().await?;
-        let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
-        target_from_listing(binding, profile, cluster, &body)
-    }
-    .await;
-    result.map_err(|failure: Failure| color_eyre::eyre::eyre!("{}", failure.body))
+) -> Result<crate::operator_schema::Target> {
+    cluster_identifier(cluster)?;
+    let api = binding.client().await?;
+    let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
+    target_from_listing(binding, profile, cluster, &body)
 }
 
 fn target_from_listing(
@@ -697,6 +726,7 @@ impl Response {
         } else {
             Err(Failure {
                 body: self.body,
+                auth_recovery: None,
                 response_status: Some(self.status),
                 exit: if self.status.is_client_error() { 2 } else { 1 },
             })

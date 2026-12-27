@@ -327,10 +327,13 @@ async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation()
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
-        assert_eq!(failure.body["recovery"]["action"], "wait_for_renewal");
         assert_eq!(failure.body["type"], "identity_verification_unavailable");
         assert_eq!(failure.body["renewal"]["attempts"], 1);
         assert_eq!(failure.body["renewal"]["status"], 429);
+        assert_eq!(
+            failure.into_document().0["recovery"]["action"],
+            "wait_for_renewal"
+        );
         let retained = load(&store, &api.origin).unwrap().unwrap();
         assert_eq!(retained.refresh_token, "rotated-refresh");
         assert_eq!(retained.refresh_expires_at, original.refresh_expires_at);
@@ -1453,6 +1456,20 @@ fn saved_deferral_accepts_the_deadline_and_rejects_later_times() {
     let mut next = deferral(None, requested, &rfc3339(expires).unwrap()).unwrap();
     assert_eq!(timestamp(&next.not_before).unwrap(), expires);
     check_deferral(&next, expires).unwrap();
+    let offset = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+    let deadline = expires.to_offset(offset).format(&Rfc3339).unwrap();
+    assert_ne!(next.not_before, deadline);
+    let failure = deferred_until(
+        Stage::Exchange.deferred(),
+        Stage::Exchange,
+        &next,
+        &deadline,
+    )
+    .unwrap();
+    assert_eq!(
+        failure.into_document().0["recovery"]["action"],
+        "login_at_expiry"
+    );
     assert!(check_deferral(&next, expires - time::Duration::nanoseconds(1)).is_err());
     next.failures = 0;
     assert!(check_deferral(&next, expires).is_err());
@@ -1504,13 +1521,32 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
-        assert_eq!(failure.body["recovery"]["action"], "wait_for_renewal");
         assert_eq!(failure.body["type"], "refresh_outcome_unknown");
         assert_eq!(
             failure.body["renewal"]["retry_at"],
             json!(deferral.not_before)
         );
         assert_redacted(&failure, &["old-refresh", original.token()]);
+        use crate::command_outcome::{self, CommandKind};
+        for (sent, effects, action) in [(false, "none", "refresh"), (true, "unknown", "reconcile")]
+        {
+            let (error, evidence) = command_outcome::observe(CommandKind::Write, async {
+                if sent {
+                    command_outcome::dispatched(&reqwest::Method::POST);
+                }
+                credential_with(&store, &api.origin, &transport.provider())
+                    .await
+                    .unwrap_err()
+            })
+            .await;
+            let classified = command_outcome::Failure::classify(error.into(), evidence);
+            let document = serde_json::to_value(&classified).unwrap();
+            assert_eq!(document["recovery"]["action"], "wait_for_renewal");
+            assert_eq!(document["renewal"]["retry_at"], deferral.not_before);
+            assert_eq!(document["disposition"]["effects"], effects);
+            assert_eq!(document["disposition"]["action"], action);
+            assert!(!document["error"].as_str().unwrap().contains("retry_at"));
+        }
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         assert_eq!(failure.emit(false, &mut stdout, &mut stderr).unwrap(), 2);
         assert!(stdout.is_empty());
@@ -1554,12 +1590,10 @@ async fn a_retry_after_past_expiry_never_restarts_the_exchange() {
         let failure = credential_with(&store, origin, &provider)
             .await
             .unwrap_err();
-        assert_eq!(failure.body["recovery"]["action"], "login_at_expiry");
-        assert_eq!(failure.body["type"], "refresh_outcome_unknown");
-        assert_eq!(
-            failure.body["renewal"]["retry_at"],
-            original.refresh_expires_at
-        );
+        let (body, _) = failure.into_document();
+        assert_eq!(body["recovery"]["action"], "login_at_expiry");
+        assert_eq!(body["type"], "refresh_outcome_unknown");
+        assert_eq!(body["renewal"]["retry_at"], original.refresh_expires_at);
     }
     clock.advance(1);
     let failure = credential_with(&store, origin, &provider)

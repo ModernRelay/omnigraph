@@ -317,6 +317,19 @@ fn finish(
         }
         return Ok(Completion::exit(failure.exit));
     }
+    if error
+        .downcast_ref::<managed::Failure>()
+        .is_some_and(managed::Failure::has_auth_recovery)
+    {
+        let failure = error.downcast::<managed::Failure>()?;
+        if let Some(format) = machine {
+            let (body, exit) = failure.into_document();
+            write_machine(&body, format, stdout)?;
+            stdout.flush()?;
+            return Ok(Completion::exit(exit));
+        }
+        return Ok(Completion::exit(failure.emit(false, stdout, stderr)?));
+    }
     let actor_refused = observed
         .as_ref()
         .is_some_and(|observed| command_outcome::actor_assertion_refused(&error, observed));

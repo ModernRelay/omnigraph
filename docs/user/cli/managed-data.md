@@ -101,6 +101,8 @@ request ID. Check `recovery.action` before deciding how to proceed.
   organization during device login can return `refresh_outcome_unknown`
   with this action and no saved retry.
 
+For graph commands that report a `disposition`, look for `recovery` and
+any `renewal` information alongside it in the JSON error.
 These actions concern authentication only. Check the operation's disposition
 before repeating a write. A secure-store failure is reported
 as such, and the saved sign-in keeps the newest tokens the store accepted.

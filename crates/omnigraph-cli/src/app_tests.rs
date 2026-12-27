@@ -2379,12 +2379,22 @@ async fn registered_target_refusals_are_machine_readable() {
 #[tokio::test]
 async fn profile_status_and_duplicate_registration_are_offline() {
     let home = tempfile::tempdir().unwrap();
-    let config = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: omnigraph}\n";
+    let config = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: omnigraph}\n  robot:\n    api: https://control.example.com\n    organization_id: org_robot\n    auth: {provider: token, source: {env: UNUSED_TOKEN}}\n";
     std::fs::write(home.path().join("config.yaml"), config).unwrap();
     for args in [
         vec!["credentials", "status", "--profile", "work"],
         vec!["credentials", "status", "--profile", "work", "--json"],
         vec!["login", "--create-profile", "work", "--json"],
+        vec!["login", "--create-profile", "robot", "--json"],
+        vec![
+            "login",
+            "--create-profile",
+            "good",
+            "--api",
+            "invalid",
+            "--json",
+        ],
+        vec!["login", "--create-profile", "abc!", "--json"],
     ] {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let result = super::execute(
@@ -2401,9 +2411,21 @@ async fn profile_status_and_duplicate_registration_are_offline() {
         .unwrap();
         if args[0] == "login" {
             assert_eq!(result.code(), 2);
+            let body = serde_json::from_slice::<Value>(&stdout).unwrap();
+            let message = body["error"].as_str().unwrap();
+            match args[2] {
+                "work" => assert!(message.contains("login --profile work")),
+                "robot" => assert!(!message.contains("login --profile")),
+                "good" => assert!(message.contains("api")),
+                _ => assert!(message.contains("ASCII")),
+            }
             assert_eq!(
-                serde_json::from_slice::<Value>(&stdout).unwrap()["code"],
-                "profile_exists"
+                body["code"],
+                if matches!(args[2], "work" | "robot") {
+                    "profile_exists"
+                } else {
+                    "profile_invalid"
+                }
             );
         } else {
             assert_eq!(result.code(), 0);

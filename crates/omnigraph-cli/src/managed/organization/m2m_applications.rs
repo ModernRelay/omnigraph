@@ -274,6 +274,7 @@ async fn send_preserving(
     if !response.status.is_success() {
         return Err(Failure {
             body: response.body,
+            auth_recovery: None,
             response_status: Some(response.status),
             exit: if response.status.is_client_error() {
                 2

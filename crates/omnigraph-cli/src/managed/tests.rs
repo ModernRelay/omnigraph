@@ -223,6 +223,7 @@ fn managed_output_preserves_bytes_and_recovery_details_on_delivery_failure() {
                     Err(Failure {
                         body,
                         exit: 1,
+                        auth_recovery: None,
                         response_status: None
                     }),
                     false,
@@ -318,6 +319,7 @@ async fn managed_deployment_delivery_failures_never_submit_or_poll_again() {
                     Err(Failure {
                         body: error.body.clone(),
                         exit: error.exit,
+                        auth_recovery: None,
                         response_status: error.response_status,
                     }),
                     false,

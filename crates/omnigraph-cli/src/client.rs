@@ -438,7 +438,7 @@ impl GraphClient {
         _stderr: &mut dyn Write,
     ) -> Result<Self> {
         if let TargetBinding::Managed(binding) = &target.binding {
-            return crate::managed::data::resource(binding, None).await;
+            return Ok(crate::managed::data::resource(binding, None).await?);
         }
         let TargetBinding::Server { endpoint, auth, .. } = &target.binding else {
             bail!("graph discovery requires a server target");
@@ -498,7 +498,7 @@ impl GraphClient {
             TargetBinding::Managed(binding) => {
                 let graph =
                     crate::scope::graph_selection(target, graph)?.expect("managed graph selection");
-                crate::managed::data::resource(binding, Some(graph)).await
+                Ok(crate::managed::data::resource(binding, Some(graph)).await?)
             }
         }
     }

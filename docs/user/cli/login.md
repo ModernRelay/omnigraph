@@ -12,6 +12,12 @@ omnigraph login --create-profile research --organization org_example
 omnigraph login --profile work
 ```
 
+Profile names start with an ASCII letter and can contain ASCII letters,
+digits, dots, underscores and hyphens. With `--json`, an invalid name or API
+URL returns `profile_invalid` and an existing name returns `profile_exists`.
+Both exit with status 2. If the existing profile uses a token or client
+credentials, choose a different name for interactive sign-in.
+
 Follow the link on stderr. A complete device link includes the code, so enter
 it only if prompted. An existing verified session can skip this step. When
 sign-in succeeds, the CLI shows the organization ID and the absolute sign-in

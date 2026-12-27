@@ -1663,7 +1663,7 @@ async fn fresh_device_selection_network_timeout_preserves_cached_custody_without
         .expect("network selection remains bounded")
         .unwrap_err();
         assert_eq!(error.body["type"], "refresh_outcome_unknown");
-        assert_eq!(error.body["recovery"]["action"], "login");
+        assert_eq!(error.into_document().0["recovery"]["action"], "login");
         assert_eq!(*store.0.borrow(), before);
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
         assert_eq!(api.requests().len(), 1, "no acceptance or revocation");
