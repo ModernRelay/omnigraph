@@ -21,11 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use lance::Dataset;
-use lance::dataset::builder::DatasetBuilder;
 use lance::io::WrappingObjectStore;
-use lance::session::Session;
-use lance_io::object_store::ObjectStoreParams;
 use lance_io::utils::tracking_store::IOTracker;
 use object_store::path::Path;
 use object_store::{
@@ -34,9 +30,7 @@ use object_store::{
 };
 
 use omnigraph::db::Omnigraph;
-use omnigraph::instrumentation::{
-    MergeWriteProbes, ProbedStores, QueryIoProbes, with_merge_write_probes, with_query_io_probes,
-};
+use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
 use omnigraph::loader::LoadMode;
 use omnigraph::settings::SessionSettings;
 
@@ -46,211 +40,6 @@ use super::{MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, init_and_load, mixed_param
 /// test): a per-commit regression over the span to this depth still exceeds
 /// every gate's slack, and each gate builds in well under a second.
 pub const DEEP_HISTORY_DEPTH: u64 = 40;
-
-/// These S3 fixtures create thousands of objects. RustFS can exceed the
-/// native request timeout when a single bulk DELETE contains 1,000 keys.
-/// Tear down the fixture in bounded bulk requests, outside the measured run.
-pub async fn remove_s3_cost_fixture(store: &dyn ObjectStore, prefix: &Path) -> OSResult<()> {
-    use futures::TryStreamExt;
-    let paths = store.list(Some(prefix)).map_ok(|object| object.location);
-    let mut batches = paths.try_chunks(64);
-    while let Some(paths) = batches.try_next().await.map_err(|error| error.1)? {
-        let paths = futures::stream::iter(paths.into_iter().map(Ok));
-        store
-            .delete_stream(Box::pin(paths))
-            .try_collect::<Vec<_>>()
-            .await?;
-    }
-    Ok(())
-}
-
-/// Open a Lance dataset with its object-store tracker installed before the
-/// first manifest load. Cost fixtures must use this seam for cold-open evidence;
-/// wrapping an already-open handle misses latest-manifest resolution entirely.
-pub async fn open_tracked_lance_dataset(
-    uri: &str,
-    session: Arc<Session>,
-    tracker: &IOTracker,
-) -> lance::Result<Dataset> {
-    DatasetBuilder::from_uri(uri)
-        .with_session(session)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(tracker.clone())),
-            ..Default::default()
-        })
-        .load()
-        .await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum AttemptOutcome {
-    Pending,
-    Success,
-    NotFound,
-    Error,
-    StreamStarted,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ObjectStoreAttempt {
-    pub method: &'static str,
-    pub path: Path,
-    pub outcome: AttemptOutcome,
-}
-
-/// Records object-store read attempts, including failed/NotFound HEADs.
-///
-/// Lance's `IOTracker` intentionally records only successful `get_opts`
-/// results. Recovery classifiers need the attempted exact-key shape too,
-/// because an expected NotFound is part of their proof. This wrapper records
-/// before forwarding and then annotates the outcome.
-#[derive(Debug, Default, Clone)]
-pub struct AttemptTracker(Arc<Mutex<Vec<ObjectStoreAttempt>>>);
-
-impl AttemptTracker {
-    fn begin(&self, method: &'static str, path: Path) -> usize {
-        let mut attempts = self.0.lock().unwrap();
-        let index = attempts.len();
-        attempts.push(ObjectStoreAttempt {
-            method,
-            path,
-            outcome: AttemptOutcome::Pending,
-        });
-        index
-    }
-
-    fn finish<T>(&self, index: usize, result: &OSResult<T>) {
-        let outcome = match result {
-            Ok(_) => AttemptOutcome::Success,
-            Err(object_store::Error::NotFound { .. }) => AttemptOutcome::NotFound,
-            Err(_) => AttemptOutcome::Error,
-        };
-        self.0.lock().unwrap()[index].outcome = outcome;
-    }
-
-    fn record_stream(&self, method: &'static str, path: Path) {
-        self.0.lock().unwrap().push(ObjectStoreAttempt {
-            method,
-            path,
-            outcome: AttemptOutcome::StreamStarted,
-        });
-    }
-
-    pub fn incremental_attempts(&self) -> Vec<ObjectStoreAttempt> {
-        std::mem::take(&mut *self.0.lock().unwrap())
-    }
-}
-
-impl WrappingObjectStore for AttemptTracker {
-    fn wrap_paginated(
-        &self,
-        _: &str,
-        _original: Arc<dyn object_store::list::PaginatedListStore>,
-    ) -> Option<Arc<dyn object_store::list::PaginatedListStore>> {
-        // Keep listings on the wrapped path so faults and request accounting apply.
-        None
-    }
-
-    fn wrap(&self, _store_prefix: &str, target: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
-        Arc::new(AttemptTrackingStore {
-            target,
-            tracker: self.clone(),
-        })
-    }
-}
-
-#[derive(Debug)]
-struct AttemptTrackingStore {
-    target: Arc<dyn ObjectStore>,
-    tracker: AttemptTracker,
-}
-
-impl fmt::Display for AttemptTrackingStore {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "AttemptTrackingStore({})", self.target)
-    }
-}
-
-#[async_trait]
-impl ObjectStore for AttemptTrackingStore {
-    async fn put_opts(
-        &self,
-        location: &Path,
-        payload: PutPayload,
-        opts: PutOptions,
-    ) -> OSResult<PutResult> {
-        self.target.put_opts(location, payload, opts).await
-    }
-
-    async fn put_multipart_opts(
-        &self,
-        location: &Path,
-        opts: PutMultipartOptions,
-    ) -> OSResult<Box<dyn MultipartUpload>> {
-        self.target.put_multipart_opts(location, opts).await
-    }
-
-    async fn get_opts(&self, location: &Path, options: GetOptions) -> OSResult<GetResult> {
-        let method = if options.head { "head" } else { "get_opts" };
-        let index = self.tracker.begin(method, location.clone());
-        let result = self.target.get_opts(location, options).await;
-        self.tracker.finish(index, &result);
-        result
-    }
-
-    fn delete_stream(
-        &self,
-        locations: BoxStream<'static, OSResult<Path>>,
-    ) -> BoxStream<'static, OSResult<Path>> {
-        self.target.delete_stream(locations)
-    }
-
-    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.tracker
-            .record_stream("list", prefix.cloned().unwrap_or_default());
-        self.target.list(prefix)
-    }
-
-    fn list_with_offset(
-        &self,
-        prefix: Option<&Path>,
-        offset: &Path,
-    ) -> BoxStream<'static, OSResult<ObjectMeta>> {
-        self.tracker
-            .record_stream("list_with_offset", prefix.cloned().unwrap_or_default());
-        self.target.list_with_offset(prefix, offset)
-    }
-
-    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> OSResult<ListResult> {
-        let index = self
-            .tracker
-            .begin("list_with_delimiter", prefix.cloned().unwrap_or_default());
-        let result = self.target.list_with_delimiter(prefix).await;
-        self.tracker.finish(index, &result);
-        result
-    }
-
-    async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> OSResult<()> {
-        self.target.copy_opts(from, to, options).await
-    }
-}
-
-pub async fn open_attempt_tracked_lance_dataset_at_version(
-    uri: &str,
-    version: u64,
-    session: Arc<Session>,
-    tracker: &AttemptTracker,
-) -> lance::Result<Dataset> {
-    DatasetBuilder::from_uri(uri)
-        .with_version(version)
-        .with_session(session)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(Arc::new(tracker.clone())),
-            ..Default::default()
-        })
-        .load()
-        .await
-}
 
 /// Object-store op counts for one measured operation, by table class — the
 /// vocabulary cost tests assert in (vs raw `IOTracker::stats().read_iops`).
@@ -317,20 +106,6 @@ impl IoCounts {
     pub fn total_reads(&self) -> u64 {
         self.data_reads + self.manifest_reads
     }
-}
-
-/// Which staged-write primitives an operation invoked (from `MergeWriteProbes`).
-#[derive(Debug, Clone, Copy, Default)]
-pub struct StagedCounts {
-    pub stage_append: u64,
-    pub stage_merge_insert: u64,
-    pub stage_fenced_insert: u64,
-    pub stage_known_present_update: u64,
-    pub stage_vector_index: u64,
-    pub scan_staged_combined: u64,
-    /// Ordered table cursors opened by branch-merge row selection. A scalar
-    /// three-way merge needs exactly base/source/target once each.
-    pub ordered_cursor_scan: u64,
 }
 
 // ── Path-classifying data-table read counter ──
@@ -538,53 +313,6 @@ pub async fn cost_harness<F: Future>(body: F) -> F::Output {
         .await
 }
 
-/// Build persistent data and manifest probes whose counters a caller can extend.
-pub fn raw_io_probes(table: &IOTracker, manifest: &IOTracker) -> QueryIoProbes {
-    QueryIoProbes {
-        table_wrapper: Some(Arc::new(table.clone()) as Arc<dyn WrappingObjectStore>),
-        manifest_wrapper: Some(Arc::new(manifest.clone()) as Arc<dyn WrappingObjectStore>),
-        ..Default::default()
-    }
-}
-
-/// IO totals including Lance's direct local reader and writer.
-#[derive(Default)]
-pub struct ProbedIoCounts {
-    pub read_iops: u64,
-    pub read_bytes: u64,
-    pub write_iops: u64,
-    pub written_bytes: u64,
-}
-
-/// Use the same accounting as the concurrent-writes benchmark. Each store's
-/// tracker sees both object-store calls and direct local IO. The wrapper is
-/// drained only to bound its request log; adding it would double-count IO.
-pub fn drain_probed_io(wrapper: &IOTracker, stores: &ProbedStores) -> ProbedIoCounts {
-    let _ = wrapper.incremental_stats();
-    let mut totals = ProbedIoCounts::default();
-    for store in stores.stores() {
-        let stats = store.io_stats_incremental();
-        totals.read_iops += stats.read_iops;
-        totals.read_bytes += stats.read_bytes;
-        totals.write_iops += stats.write_iops;
-        totals.written_bytes += stats.written_bytes;
-    }
-    totals
-}
-
-/// Run a body with persistent raw Lance trackers for the data-table and graph-
-/// manifest stores. This is the shared wiring seam for instruments that need
-/// request-path attribution beyond [`IoCounts`] (for example recovery-object,
-/// table-data, and PK-sidecar terms). The caller owns tracker resets and
-/// classification; probe construction remains centralized here.
-pub async fn with_raw_io_trackers<F: Future>(
-    table: &IOTracker,
-    manifest: &IOTracker,
-    body: F,
-) -> F::Output {
-    with_query_io_probes(raw_io_probes(table, manifest), body).await
-}
-
 /// The tracker handles backing one measurement; read once into [`IoCounts`]. Data,
 /// probe, and open counters are fresh per op; the `__manifest` tracker is the ambient
 /// ground-truth one when inside `cost_harness`, else fresh.
@@ -730,25 +458,6 @@ pub async fn measure<F: Future>(op: F) -> (F::Output, IoCounts) {
     // layout; this helper is compiled by owners using rustc's default limit.
     let out = with_query_io_probes(probes, Box::pin(op)).await;
     (out, handles.counts())
-}
-
-/// Like [`measure`], but also capture which staged-write primitives ran
-/// (composes the two task-locals cleanly).
-pub async fn measure_with_staged<F: Future>(op: F) -> (F::Output, IoCounts, StagedCounts) {
-    let (probes, handles) = OpProbes::install();
-    let merge = MergeWriteProbes::default();
-    let out =
-        with_merge_write_probes(merge.clone(), with_query_io_probes(probes, Box::pin(op))).await;
-    let staged = StagedCounts {
-        stage_append: merge.stage_append_calls(),
-        stage_merge_insert: merge.stage_merge_insert_calls(),
-        stage_fenced_insert: merge.stage_fenced_insert_calls(),
-        stage_known_present_update: merge.stage_known_present_update_calls(),
-        stage_vector_index: merge.stage_vector_index_calls(),
-        scan_staged_combined: merge.scan_staged_combined_calls(),
-        ordered_cursor_scan: merge.ordered_cursor_scan_calls(),
-    };
-    (out, handles.counts(), staged)
 }
 
 /// Assert a per-depth metric is flat: the deepest sample must not exceed the

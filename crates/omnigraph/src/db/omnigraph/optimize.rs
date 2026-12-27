@@ -808,10 +808,8 @@ pub struct DatasetCleanupStats {
     /// Qualified graph type key, or `__manifest` for the system dataset.
     pub type_key: String,
     pub bytes_removed: u64,
-    pub old_versions_removed: u64,
     pub error: Option<String>,
-    /// Detached manifests the tracing collector removes: published once and
-    /// named by no retained `__manifest` version.
+    /// Table manifests deleted by this sweep, including dead staging.
     pub manifests_removed: u64,
     /// Detached manifests no `__manifest` version ever named: staging in
     /// flight or abandoned.
@@ -819,15 +817,13 @@ pub struct DatasetCleanupStats {
     pub unpublished_bytes: u64,
     /// Linear versions above the newest pin any registration names.
     pub foreign_versions: Vec<u64>,
-    /// On the `__manifest` row at or above the branch-row stamp (ADR "Branch
-    /// existence in the catalog" §The collector): trees under
-    /// `__manifest/tree/` that no live row names, removed.
+    /// Unreachable graph branch trees removed, reported on the `__manifest` row.
     pub manifest_trees_removed: u64,
     /// Retired branch entries removed from main's config map.
     pub branch_entries_removed: u64,
     /// Retired entries a concurrent publication kept for a later run.
     pub branch_entries_deferred: u64,
-    /// Ref files the upgrade left under `_refs/branches/`, unlinked.
+    /// Native branch refs unlinked after their trees became reclaimable.
     pub ref_files_unlinked: u64,
 }
 
@@ -2416,7 +2412,6 @@ async fn cleanup_detached_only(
             DatasetCleanupStats {
                 type_key: table_key,
                 bytes_removed: swept.bytes_removed,
-                old_versions_removed: swept.manifests_removed,
                 error,
                 manifests_removed: swept.manifests_removed,
                 unpublished_manifests: summary.unpublished_manifests,
@@ -2690,9 +2685,8 @@ fn tree_of_base_path<'a>(
         .max_by_key(|tree| tree.len())
 }
 
-/// The `__manifest` arm at or above the branch-row stamp (the ADR's §The
-/// collector): keep the live rows' trees, a not-ready row's fork point, the
-/// tagged and `retained` trees and what kept heads' `base_paths` reach.
+/// Keep trees needed by live registrations, pending forks, tags, retained
+/// views and the `base_paths` of surviving heads.
 async fn collect_manifest_trees(
     db: &Omnigraph,
     full_path: &str,

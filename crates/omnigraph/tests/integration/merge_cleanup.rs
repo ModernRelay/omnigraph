@@ -295,8 +295,5 @@ async fn a_retained_fork_cannot_restore_a_released_merge_base_issue_1589() {
     );
     let rows = reopened.cleanup_as(keep_two, None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
-    assert!(
-        rows.iter().any(|row| row.old_versions_removed > 0),
-        "{rows:?}"
-    );
+    assert!(rows.iter().any(|row| row.manifests_removed > 0), "{rows:?}");
 }

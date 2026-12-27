@@ -52,7 +52,16 @@ releases ran it on the node type. Find the affected stored queries with the
 new CLI before you start the new server: see
 [before you upgrade](../mutations/shared-type-names.md#before-you-upgrade).
 
+If your Rust code uses `omnigraph_compiler::query::parser::Rule`, remove
+references to `Rule::match_value` and `Rule::text_search_clause`, including
+match arms. Neither variant was reachable when parsing GQ. Existing queries
+need no edits.
+
 ## Rust storage API
+
+For [cleanup results](maintenance.md#cleanup), replace `old_versions_removed`
+with `manifests_removed` in `omnigraph::db::DatasetCleanupStats` and in each
+`datasets` entry from `omnigraph cleanup --json`. The count is unchanged.
 
 The engine and control plane use the same `omnigraph_storage::StorageAdapter`.
 Custom adapters must return `StorageResult<T>` and implement

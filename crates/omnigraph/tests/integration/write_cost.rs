@@ -21,11 +21,13 @@
 //! `write_cost_s3.rs` (bucket-gated). Same `measure`/`IoCounts` harness, different
 //! backend; each term gated where it actually manifests.
 
+use omnigraph::instrumentation::{MergeWriteProbes, with_merge_write_probes};
+
 use crate::helpers;
 
 use crate::helpers::cost::{
     DEEP_HISTORY_DEPTH, IoCounts, assert_flat, cost_harness, last_manifest_reads, local_graph,
-    measure, measure_insert, measure_insert_as, measure_with_staged,
+    measure, measure_insert, measure_insert_as,
 };
 use crate::helpers::{
     MUTATION_QUERIES, commit_many, commit_many_as, init_and_load, mixed_params, mutate_main,
@@ -601,28 +603,36 @@ async fn multi_table_staging_is_flat_in_history() {
 async fn keyed_insert_routes_through_fenced_adapter_only() {
     let dir = tempfile::tempdir().unwrap();
     let db = local_graph(&dir).await;
-    let (res, _io, staged) = measure_with_staged(db.mutate(
-        "main",
-        MUTATION_QUERIES,
-        "insert_person",
-        &mixed_params(&[("$name", "fit")], &[("$age", 30)]),
-    ))
-    .await;
-    res.unwrap();
+    let staged = MergeWriteProbes::default();
+    with_merge_write_probes(
+        staged.clone(),
+        db.mutate(
+            "main",
+            MUTATION_QUERIES,
+            "insert_person",
+            &mixed_params(&[("$name", "fit")], &[("$age", 30)]),
+        ),
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        staged.stage_fenced_insert, 1,
+        staged.stage_fenced_insert_calls(),
+        1,
         "keyed Person insert stages one exact-id fenced insert"
     );
     assert_eq!(
-        staged.stage_merge_insert, 0,
+        staged.stage_merge_insert_calls(),
+        0,
         "an all-new keyed insert on an indexed table pays no merge join"
     );
     assert_eq!(
-        staged.stage_append, 0,
+        staged.stage_append_calls(),
+        0,
         "keyed insert must not use bare stage_append"
     );
     assert_eq!(
-        staged.stage_vector_index, 0,
+        staged.stage_vector_index_calls(),
+        0,
         "no vector-index artifact build on a plain insert"
     );
 }

@@ -1349,7 +1349,7 @@ async fn historical_read_of_reclaimed_version_is_typed() {
         .expect("Person cleanup row");
     assert!(person.error.is_none(), "{person:?}");
     assert!(
-        person.old_versions_removed > 0,
+        person.manifests_removed > 0,
         "precondition: history was reclaimed"
     );
 

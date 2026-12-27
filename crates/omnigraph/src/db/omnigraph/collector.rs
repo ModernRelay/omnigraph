@@ -3809,7 +3809,6 @@ mod overlay_retention_tests {
                 "{row:?}"
             );
             assert_eq!(row.bytes_removed, 0);
-            assert_eq!(row.old_versions_removed, 0);
             assert_eq!(row.manifests_removed, 0);
             assert!(expected.missing_paths().await.unwrap().is_empty());
             return;

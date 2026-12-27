@@ -5795,9 +5795,8 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
     );
 }
 
-/// The `cleanup` consumer fixture on a detached-only graph (ADR "Detached-only tables"):
-/// `--keep N` counts content publications. Both removal fields carry the
-/// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
+/// `--keep N` counts content publications. The reported count must match
+/// the detached manifests that disappeared, including on a second pass.
 #[tokio::test]
 async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep() {
     let dir = tempfile::tempdir().unwrap();
@@ -5812,6 +5811,7 @@ async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep()
     let after_second = detached_versions(&person_uri).await;
     insert_person(&db, "main", "Grace").await;
     let third = staged_since(&person_uri, &after_second).await;
+    let before_cleanup = detached_versions(&person_uri).await;
 
     let stats = db
         .cleanup_as(
@@ -5832,16 +5832,13 @@ async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep()
     };
     let row = person(&stats);
     assert!(row.error.is_none(), "{row:?}");
-    assert!(
-        row.manifests_removed >= 1,
-        "keep 2 prunes the publication that named the first pin: {row:?}"
-    );
-    assert_eq!(
-        row.old_versions_removed, row.manifests_removed,
-        "both fields carry the manifests removed for one release: {row:?}"
-    );
     assert!(row.bytes_removed > 0, "{row:?}");
     let remaining = detached_versions(&person_uri).await;
+    assert_eq!(
+        row.manifests_removed as usize,
+        before_cleanup.difference(&remaining).count(),
+        "{row:?}"
+    );
     assert!(!remaining.contains(&first), "{remaining:?}");
     assert!(remaining.contains(&second) && remaining.contains(&third));
 

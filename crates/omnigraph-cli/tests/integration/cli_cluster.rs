@@ -3572,7 +3572,7 @@ rules:
             assert!(
                 datasets
                     .iter()
-                    .all(|row| row["old_versions_removed"] == 0 && row["bytes_removed"] == 0),
+                    .all(|row| row["manifests_removed"] == 0 && row["bytes_removed"] == 0),
                 "{result}"
             );
         }
