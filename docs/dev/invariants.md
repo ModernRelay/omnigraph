@@ -112,6 +112,9 @@ five more changes like this one?**
    Numeric comparison conversions are explicit Cast nodes; execution and scan
    pushdown never select a domain from values. The internal exact integer
    carrier cannot appear in a declared property, parameter or public result.
+   A mutation target resolves to one node or edge type from what the
+   statement says, or the statement is refused: the compiler never completes
+   the kind of a name both namespaces contain by preference.
    Mutation statements retain the compiler-selected node or edge target;
    execution does not choose again when both namespaces contain the same name.
    Binding validates every declared parameter, including unused declarations;
