@@ -133,7 +133,8 @@ It builds the predecessor runner from the commit pinned in `.github/gq-2-commit`
 was measured against, in a detached worktree into the job's target directory
 (inside that checkout, so its `tokio_unstable` cfg applies), copies the binary
 and the commit's `omnigraph` CLI out, cleans the path-package artifacts
-through both manifests, builds the current runner,
+through both manifests, builds the current runner and CLI together with
+the integration tests so Cargo resolves their dependency features once,
 runs `scripts/cross-version.py run` over every case both commits hold, once
 for rows and once under `--measure` for store requests, then
 runs the CLI schema and full-text rollback tests (`gq_compat`) and the two-version generated law (`law_two_versions`) with the GQ 2

@@ -59,6 +59,13 @@ for query references such as `@id`. Bare `id`, `src` and `dst` name
 user properties. Replace `NodeType::key_property()` with
 `node.key.as_deref()` to read every property of a composite key in order.
 
+## Mutations on a shared type name
+
+When a node and an edge share a name, qualify the target of `insert`,
+`upsert` or `replace` with `node:` or `edge:` (`T62`). For `update` and
+`delete`, bind the intended node or edge in `match`. Check stored queries
+[before you upgrade](../mutations/shared-type-names.md#before-you-upgrade).
+
 ## Rust storage API
 
 The engine and control plane use the same `omnigraph_storage::StorageAdapter`.

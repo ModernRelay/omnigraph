@@ -765,6 +765,16 @@ fn upsert_and_replace_are_statement_words_only_at_statement_start() {
         ("upsert", InsertMode::Upsert),
         ("replace", InsertMode::Replace),
     ] {
+        for prefix in ["", "node:", "edge:"] {
+            let text = format!("query w() {{ {word} {prefix}Tag {{ name: 1 }} }}");
+            let file = parsed(&text);
+            let printed = print::print_file(&file);
+            assert_eq!(parsed(&printed), file, "{printed}");
+            assert!(
+                printed.contains(&format!("{word} {prefix}Tag")),
+                "{printed}"
+            );
+        }
         let w = write(&format!(
             "query w() {{ match {{ $p: Person }} {word} Tag {{ name: $p.name }} }}"
         ));
@@ -1113,6 +1123,16 @@ fn in_is_membership_in_every_scope() {
 
 #[test]
 fn delete_and_update_with_where_print_the_group() {
+    for body in [
+        "delete edge:Link where @src = $h",
+        "update node:Link set { name: $h } where name = $h",
+        "delete Person where name = $h delete edge:Link where @src = $h",
+    ] {
+        let e = refusal_of(&format!("query q($h: String) {{ {body} }}"));
+        assert_eq!(e.code.as_str(), "Q008");
+        assert!(e.suggestion.is_none(), "{e:?}");
+        assert!(e.fix.as_deref().unwrap().contains("$a $x:name $b"));
+    }
     let e = refusal_of("query retire($h: String) { delete WorksAt where @src = $h }");
     assert_eq!(e.code.as_str(), "Q008");
     assert_eq!(

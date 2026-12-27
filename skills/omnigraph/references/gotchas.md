@@ -6,6 +6,7 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 
 | Trap | Symptom | Fix |
 |------|---------|-----|
+| A write names a type shared by a node and an edge | `T62` | Choose `node:Name` or `edge:Name` in `insert`, `upsert` or `replace`. To update or delete a shared edge, bind it in a traversal. |
 | `#` comments in `.pg` | `parse error: expected schema_file` | Use `//` |
 | Standalone `enum Foo { ... }` block | `parse error: expected EOI or schema_decl` | Inline: `kind: enum(a, b)` |
 | `[Category]` (list of enum) | compile error | Use `[String]`; lists must contain scalars |

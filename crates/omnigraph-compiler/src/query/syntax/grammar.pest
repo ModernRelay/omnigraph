@@ -379,7 +379,7 @@ stmt_keyword   = @{ (^"insert" | ^"upsert" | ^"replace" | ^"update" | ^"delete" 
 mutation_stmt = { where_stmt | create_rec | set_rec | delete_multi_rec | delete_type_rec | insert_paren_rec | update_noset_rec | stmt_var_rec | insert_stmt | update_stmt | delete_stmt }
 // `insert $b`, `update $b` with no `set`.
 stmt_var_rec = { (kw_insert | kw_update) ~ variable ~ !(kw_set | "{") }
-insert_stmt   = { insert_word ~ type_name ~ "{" ~ assignments ~ "}" }
+insert_stmt   = { insert_word ~ (load_kind ~ ":")? ~ type_name ~ "{" ~ assignments ~ "}" }
 // The keyed statement's mode: `insert`, `upsert` or `replace`.
 insert_word   = { kw_insert | kw_upsert | kw_replace }
 update_stmt   = { kw_update ~ variable ~ kw_set ~ "{" ~ assignments ~ "}" }
@@ -394,7 +394,7 @@ null_value     = { kw_null ~ &("," | "}" | ident ~ ":") }
 // predicate the last element of the group's `match`. The
 // predicate admits bare names (section 7: "where_expr admits bare names"),
 // which the fix qualifies; `operand` carries them as a recognizer.
-where_stmt     = { (kw_update ~ (variable | type_name) ~ kw_set ~ "{" ~ assignments ~ "}" | kw_delete ~ (variable | type_name)) ~ kw_where ~ expr }
+where_stmt     = { (kw_update ~ (variable | load_target | type_name) ~ kw_set ~ "{" ~ assignments ~ "}" | kw_delete ~ (variable | load_target | type_name)) ~ kw_where ~ expr }
 eq_assign_rec = { ident ~ !"==" ~ "=" ~ (null_value | expr) }
 qualified_assign_rec = { prop_access ~ (":" | "=") ~ (null_value | expr) }
 meta_assign_rec = { meta_field ~ ":" ~ expr }

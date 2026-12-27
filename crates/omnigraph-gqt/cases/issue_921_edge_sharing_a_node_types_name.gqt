@@ -1,6 +1,6 @@
 # issue: 921
 # red_on: e2503203c: `insert Link { from: "a", to: "b" }` against `node Link` and `edge Link` fails with `T11: type `Link` has no property `from``, because the insert's target resolves to the node type whenever both namespaces hold the name.
-# notes: A node type and an edge type may share a name; an insert's endpoint assignments make it an edge insert, and an insert without them a node insert. A delete names a bound edge variable, whose type the traversal already fixed.
+# notes: A node type and an edge type may share a name; the prefix selects which one to write. A delete names a bound edge variable, whose type the traversal already fixed.
 
 --- runner
 timeout_ms: 10000
@@ -28,15 +28,22 @@ edge Link: Link -> Link {
 
 --- mutate
 query link_edge() {
-    insert Link { @src: "a", @dst: "b", weight: 3 }
+    insert edge:Link { @src: "a", @dst: "b", weight: 3 }
 }
 --- expect affected: nodes=0 edges=1
 
 --- mutate
 query link_node() {
-    replace Link { name: "c" }
+    replace node:Link { name: "c" }
 }
 --- expect affected: nodes=1 edges=0
+
+--- mutate
+query reweight_edge() {
+    match { $x: Link, $y: Link, $x $e:link $y, $x.name = "a" }
+    update $e set { weight: 4 }
+}
+--- expect affected: nodes=0 edges=1
 
 --- query
 query edges() {
@@ -44,7 +51,7 @@ query edges() {
     return { $x.name, $y.name, $e.weight }
 }
 --- expect unordered
-{"x.name":"a","y.name":"b","e.weight":3}
+{"x.name":"a","y.name":"b","e.weight":4}
 --- expect shape
 x.name: String
 y.name: String
@@ -78,3 +85,15 @@ query edges_after_delete() {
 --- expect shape
 x.name: String
 y.name: String
+
+--- mutate
+query endpoints_do_not_choose_the_namespace() {
+    insert Link { @src: "a", @dst: "b" }
+}
+--- expect error: T62: type `Link` is both a node type and an edge type
+
+--- mutate
+query a_node_target_cannot_take_endpoints() {
+    insert node:Link { @src: "a", @dst: "b" }
+}
+--- expect error: T11

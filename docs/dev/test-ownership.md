@@ -650,6 +650,10 @@ coverage under `shared_failures`. A failed assertion or timeout fails the
 comparison even when both runners stop at the same step with the same
 message. The later steps would otherwise go unchecked. Only a measured
 request replay mismatch without another failure can produce that warning.
+Both worker reports must show successful execution and agree on all replay
+fields apart from I/O evidence. The runner also reports a replay mismatch
+when workers disagree about the input or only one finishes successfully.
+Either fails the comparison.
 
 ```bash
 GQ_2_SOURCE_COMMIT="$(cat .github/gq-2-commit)"

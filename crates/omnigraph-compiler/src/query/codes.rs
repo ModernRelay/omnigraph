@@ -95,8 +95,7 @@ codes! {
     T55 = "an unattached base parameter is undeclared or not a String";
     T56 = "distinct does not apply to an aggregated return";
     T57 = "distinct applies only to count and collect";
-    // The GQ 3 RFC, section 5. T60 to T64, T66 and T67 are
-    // unallocated.
+    T62 = "a bare mutation target names both a node type and an edge type";
     T65 = "a ranking is written as a call in order or return; it is a relation function";
     T68 = "a name drawn into scope, or bound inside an inline read, a block or an optional, is already in scope";
     T69 = "a relation where a scalar is read, or a scalar where a relation is read";

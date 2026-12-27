@@ -1,9 +1,7 @@
 # Diagnostics
 
-Every refusal of a query carries four things: a stable code, where the failure
-is, what was expected or violated, and one concrete fix. The reader is often an
-agent that treats an error as the documentation it acts on, so the fix names
-the construct to use, not the rule broken; with no fix, the decision is named.
+A refusal names its code, location, expectation and fix. If you must choose, it explains the decision.
+For example, `T62` asks you to [choose a node or edge](../mutations/shared-type-names.md) for a shared name.
 
 | Field | Meaning |
 |---|---|

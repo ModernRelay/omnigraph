@@ -1,7 +1,6 @@
 # Upgrading queries
 
-Omnigraph 0.19.0 parses only the current GQ grammar. Sources have no language
-version. Removed forms fail to compile. Most print a fix, with byte ranges
+Omnigraph 0.19.0 parses only the current GQ grammar. Sources have no language version. Removed forms fail to compile. Most print a fix, with byte ranges
 when one set of edits suffices ([Diagnostics](diagnostics.md)). Use
 [lint](lint.md#fix) to check one file against its schema.
 
@@ -89,6 +88,7 @@ the fix.
 | `search($x.t, $q)`, `match_text($x.t, $q)` | `match_terms($x.t, terms($q, mode: any))` | `T6` |
 | `fuzzy($x.t, $q)`, `fuzzy($x.t, $q, n)` | `match_terms($x.t, terms($q, mode: any, max_edits: 2))`, or `max_edits: n` for the third argument (none for `0`); every removed lexical call's fix is a machine edit | `T6` |
 | `delete T where φ` | `match { $x: T, φ′ }  delete $x`: each bare property is written `$x.p`, and an edge's `from` and `to` are `$x.@src` and `$x.@dst` | `Q008` |
+| A [shared type name](../mutations/shared-type-names.md) in a write | Keep `node:` or `edge:` on a named target. For a qualified `update` or `delete`, bind the intended node or edge in the match. A shared `$x: T` binds a node, so bind an edge in the traversal position. | `T62` for a bare shared name, `Q008` for the old statement with `where` |
 | `update T set { … } where φ` | `match { $x: T, φ′ }  update $x set { … }`, a bare property in an assignment written `$x.p` | `Q008` |
 | a body of several statements | one group per `update … where` and `delete … where`, in order, each opening with its `match`; a statement that selects nothing of its own (an `insert`) stays in the group it was written in, ahead of the groups the fix opens, so it runs once rather than once per selected row. A later group that selects a type an earlier statement changes is refused (`T91`, below), and so is the fix's own move where the moved statement changes the type the group selects: `update Doc … where …` then `insert Doc { … }` writes the `insert` first, and the `update`'s group then selects `Doc`, which it changed. Review the selection and atomicity rules below | `Q008` |
 | `insert T { … }` over a type with `@key` | Keep `insert` for creation. If the old binary replaced rows on conflict, use `replace` for a complete row or `upsert` for a patch. Some GQ 2 builds already reject conflicts. | none: it compiles, and on an existing key, or on a key an earlier statement of the same write inserted (where the older release kept the last row), fails at run time with `key_conflict`, naming `upsert` and `replace`, changing no data |
