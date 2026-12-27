@@ -12,6 +12,20 @@ omnigraph login --create-profile research --organization org_example
 omnigraph login --profile work
 ```
 
+Follow the link on stderr. A complete device link includes the code, so enter
+it only if prompted. An existing verified session can skip this step. When
+sign-in succeeds, the CLI shows the organization ID and the absolute sign-in
+deadline in UTC. Access renews on demand and can end earlier if revoked.
+Graph access depends on the graph's policy.
+
+Scripts that parsed the default output should pass `--json` for `login`,
+`logout` and `credentials status`. Prompts stay on stderr. Existing-profile
+login returns the verified receipt on stdout. Its `data.expires_at` describes
+access and `data.refresh_expires_at` limits the sign-in. Profile creation
+returns the registration receipt after saving the profile. Offline credential
+status can report an unknown identity even while signed in. Logout reports
+whether the provider confirmed remote revocation separately from local removal.
+
 If two commands try to create the same profile name, the first to save it
 keeps its sign-in. A failed profile save also preserves any sign-in the CLI
 reused. If the profile file was replaced but the operating system could not

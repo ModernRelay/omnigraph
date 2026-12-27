@@ -547,3 +547,44 @@ fn cluster_binding_is_complete_and_response_incarnation_is_an_equality_constrain
 fn parse_cluster(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
     crate::invocation::parse_from(args).map(|parsed| parsed.cli)
 }
+
+#[test]
+fn sign_in_receipts_keep_machine_fields_and_show_only_the_session_deadline_to_people() {
+    let body = json!({"data":{"account_id":"org_test","principal_id":"principal_one","expires_at":"2027-01-01T01:02:03Z","refresh_expires_at":"2027-02-01T01:02:03.123456+01:00"},"meta":{"assurance":"verified_human"}});
+    for json in [false, true] {
+        let mut output = Output::from_result(Ok(body.clone()), json, 0);
+        output.render_login("work");
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(output.emit(&mut stdout, &mut stderr).unwrap(), 0);
+        assert!(stderr.is_empty());
+        if json {
+            assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), body);
+        } else {
+            assert_eq!(
+                String::from_utf8(stdout).unwrap(),
+                "Signed in to work\nOrganization  org_test\nSign-in ends  2027-02-01 00:02:03 UTC\nThe CLI renews access as needed until then.\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn logout_reports_local_and_remote_outcomes_separately() {
+    for confirmed in [true, false] {
+        let body = json!({"data":{"local_credentials_removed":true,"provider_revocation_confirmed":confirmed}});
+        for json in [true, false] {
+            let mut output = Output::from_result(Ok(body.clone()), json, 0);
+            output.render_logout("work");
+            let mut stdout = Vec::new();
+            assert_eq!(output.emit(&mut stdout, &mut Vec::new()).unwrap(), 0);
+            if json {
+                assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), body);
+            } else {
+                let text = String::from_utf8(stdout).unwrap();
+                assert!(text.contains("Signed out of work locally"));
+                assert_eq!(text.contains("revocation confirmed"), confirmed);
+                assert_eq!(text.contains("revocation unconfirmed"), !confirmed);
+            }
+        }
+    }
+}

@@ -555,6 +555,7 @@ async fn run_resolved(
             api.as_deref().unwrap_or("https://platform.omnigraph.dev"),
             organization.as_deref(),
             onboarding_choice(stdin, stdin_is_terminal, *json),
+            *json,
             stdout,
             stderr,
         )
@@ -620,13 +621,32 @@ async fn run_resolved(
         } else {
             cli.graph.as_deref()
         };
-        scope::report(
-            &operator,
-            target,
-            graph,
-            scope::command_write_scope(&cli.command),
-            stderr,
-        )?;
+        if let Command::Login { json: false, .. } = cli.command
+            && let targets::TargetBinding::Managed(binding) = &target.binding
+            && binding.cluster.is_none()
+        {
+            let source = if cli.profile.is_some() {
+                "explicit"
+            } else {
+                "default"
+            };
+            writeln!(
+                stderr,
+                "profile {} ({source}) on {} · organization {}",
+                target.label(),
+                binding.api,
+                binding.organization_id.as_deref().unwrap_or("unselected")
+            )?;
+            stderr.flush()?;
+        } else {
+            scope::report(
+                &operator,
+                target,
+                graph,
+                scope::command_write_scope(&cli.command),
+                stderr,
+            )?;
+        }
     }
     let transports = crate::operator_routing::Transports::capture(&operator, target.as_ref())?;
     crate::operator_routing::TRANSPORTS
@@ -678,13 +698,17 @@ async fn dispatch(
         reader: stdin,
         is_terminal: stdin_is_terminal,
     };
-    if let Some(targets::ResolvedTarget {
-        binding: targets::TargetBinding::Managed(binding),
-        ..
-    }) = &target
+    if let Some(selected) = &target
+        && let targets::TargetBinding::Managed(binding) = &selected.binding
     {
-        if let Some(result) = managed::dispatch(&cli, binding, &operator, &mut input, stderr).await
+        if let Some(mut result) =
+            managed::dispatch(&cli, binding, &operator, &mut input, stderr).await
         {
+            match cli.command {
+                Command::Login { .. } => result.render_login(selected.label()),
+                Command::Logout { .. } => result.render_logout(selected.label()),
+                _ => {}
+            }
             return Ok(Completion::exit(result.emit(stdout, stderr)?));
         }
     }

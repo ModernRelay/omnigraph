@@ -99,6 +99,48 @@ pub(crate) struct Output {
 }
 
 impl Output {
+    pub(crate) fn render_login(&mut self, label: &str) {
+        if self.json || self.exit != 0 {
+            return;
+        }
+        let data = &self.body["data"];
+        if let (Some(org), Some(deadline)) = (
+            data["account_id"].as_str(),
+            data["refresh_expires_at"].as_str(),
+        ) {
+            let deadline = time::OffsetDateTime::parse(
+                deadline,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .map(|value| {
+                let utc = value.to_offset(time::UtcOffset::UTC);
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    utc.date(),
+                    utc.hour(),
+                    utc.minute(),
+                    utc.second()
+                )
+            })
+            .unwrap_or_else(|_| deadline.to_owned());
+            self.human = Some(format!(
+                "Signed in to {label}\nOrganization  {org}\nSign-in ends  {deadline}\nThe CLI renews access as needed until then.\n"
+            ));
+        }
+    }
+
+    pub(crate) fn render_logout(&mut self, label: &str) {
+        if self.json || self.exit != 0 {
+            return;
+        }
+        let remote = if self.body["data"]["provider_revocation_confirmed"] == true {
+            "Remote revocation confirmed."
+        } else {
+            "Remote revocation unconfirmed."
+        };
+        self.human = Some(format!("Signed out of {label} locally. {remote}\n"));
+    }
+
     fn from_result(result: Result<Value>, json: bool, exit: i32) -> Self {
         match result {
             Ok(body) => Self {

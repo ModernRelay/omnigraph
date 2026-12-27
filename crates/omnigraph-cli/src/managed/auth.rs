@@ -330,10 +330,12 @@ fn validate_token(token: &str) -> Result<()> {
 }
 
 fn login_required() -> Failure {
-    Failure::refused(
+    let mut failure = Failure::refused(
         "login_required",
-        "sign in with login --profile NAME before continuing",
-    )
+        "sign in with omnigraph login --profile NAME before continuing",
+    );
+    failure.body["recovery"] = json!({"action":"login"});
+    failure
 }
 
 fn automation(origin: &str, token: Option<String>, api: Option<String>) -> Result<Option<String>> {
@@ -960,9 +962,17 @@ async fn login_validated(
     let lifetime = seconds(device.expires_in, 1, 600)?;
     let mut interval = seconds(device.interval.unwrap_or(5.0), 5, 600)?;
     let deadline = started + Duration::from_secs(lifetime);
+    let instruction = if device.verification_uri_complete.is_some() {
+        "If prompted, enter code"
+    } else {
+        "Enter code"
+    };
     write_diagnostic(
         stderr,
-        format_args!("Open {uri}\nEnter code: {}\n", device.user_code),
+        format_args!(
+            "Open {uri}\n{instruction} {}\nWaiting for approval...\n",
+            device.user_code
+        ),
     )?;
     loop {
         let next = Instant::now() + Duration::from_secs(interval);

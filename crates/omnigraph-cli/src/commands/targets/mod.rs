@@ -71,12 +71,22 @@ pub(crate) async fn onboard(
     api: &str,
     organization: Option<&str>,
     choice: crate::managed::OrganizationChoice<'_>,
+    json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
     if !targets::valid_name(name) {
-        bail!("profile names must start with an ASCII letter");
+        return Err(targets::refusal(
+            "profile_invalid",
+            "profile names must start with an ASCII letter",
+        ));
     }
+    let already_registered = || {
+        targets::refusal(
+            "profile_exists",
+            format!("profile already exists. Use `omnigraph login --profile {name}`"),
+        )
+    };
     let editable = Editable::open(input)?;
     let configured = input.get(stderr)?;
     if configured
@@ -84,7 +94,7 @@ pub(crate) async fn onboard(
         .as_ref()
         .is_some_and(|s| s.profiles.contains_key(name))
     {
-        bail!("profile already exists; use login --profile");
+        return Err(already_registered());
     }
     let candidate = serde_json::json!({"version":1,"profiles":{name:{"api":api,"organization_id":"org_pending","auth":{"provider":"omnigraph"}}}});
     let validated =
@@ -105,7 +115,7 @@ pub(crate) async fn onboard(
                 .as_ref()
                 .is_some_and(|schema| schema.profiles.contains_key(name))
             {
-                bail!("profile already exists; use login --profile");
+                return Err(already_registered());
             }
             let receipt = registration.login(choice, stderr).await?;
             let organization = receipt.body["data"]["account_id"]
@@ -114,7 +124,7 @@ pub(crate) async fn onboard(
             profile.organization_id = organization.to_owned();
             if let Err(error) = editable.edit(|config| {
                 if config.profiles.contains_key(name) {
-                    bail!("profile was registered concurrently");
+                    return Err(already_registered());
                 }
                 config.profiles.insert(name.into(), profile);
                 Ok(())
@@ -127,6 +137,10 @@ pub(crate) async fn onboard(
                 .await);
             }
             drop(registration);
+            if !json {
+                writeln!(stdout, "Registered profile {name} for organization {organization} on {route}")?;
+                return Ok(());
+            }
             crate::output::write_json(
                 &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
                 stdout,
@@ -270,7 +284,7 @@ pub(crate) async fn run_target(
             let target = source
                 .targets
                 .get(&name)
-                .ok_or_else(|| eyre!("unknown target '{name}'"))?;
+                .ok_or_else(|| targets::unknown_registered_target(&name))?;
             let mut output = serde_json::json!({"name":name,"target":target});
             if resolved {
                 if let Target::Managed { profile, .. } = target {
@@ -506,6 +520,10 @@ pub(crate) async fn run_credential(
     }
     let auth = crate::operator_routing::AUTH.with(Clone::clone);
     if auth.is_none() && matches!(command, CredentialCommand::Status { .. }) {
+        if matches!(command, CredentialCommand::Status { json: false }) {
+            writeln!(stdout, "Anonymous access. Identity unknown.")?;
+            return Ok(());
+        }
         return crate::output::write_json(
             &serde_json::json!({"owner":target.label(),"profile":profile_name,"availability":"anonymous","identity":"unknown"}),
             stdout,
@@ -597,8 +615,16 @@ pub(crate) async fn run_credential(
             }
             if json {
                 crate::output::write_json(&result, stdout)?;
+            } else if result.get("session").is_some() {
+                writeln!(
+                    stdout,
+                    "Identity unknown. This offline check does not open the secure store or contact the service."
+                )?;
             } else {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&result)?)?;
+                writeln!(
+                    stdout,
+                    "Credential availability  {availability}. Server validity unverified."
+                )?;
             }
         }
         CredentialCommand::Export => {

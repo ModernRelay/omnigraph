@@ -327,6 +327,7 @@ async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation()
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
+        assert_eq!(failure.body["recovery"]["action"], "wait_for_renewal");
         assert_eq!(failure.body["type"], "identity_verification_unavailable");
         assert_eq!(failure.body["renewal"]["attempts"], 1);
         assert_eq!(failure.body["renewal"]["status"], 429);
@@ -1503,12 +1504,21 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
         let failure = credential_with(&store, &api.origin, &transport.provider())
             .await
             .unwrap_err();
+        assert_eq!(failure.body["recovery"]["action"], "wait_for_renewal");
         assert_eq!(failure.body["type"], "refresh_outcome_unknown");
         assert_eq!(
             failure.body["renewal"]["retry_at"],
             json!(deferral.not_before)
         );
         assert_redacted(&failure, &["old-refresh", original.token()]);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(failure.emit(false, &mut stdout, &mut stderr).unwrap(), 2);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains(&deferral.not_before)
+        );
         assert_eq!(exchanges(), 1);
         // After the deferral the same refresh token renews the session.
         clock.advance(151);
@@ -1544,6 +1554,7 @@ async fn a_retry_after_past_expiry_never_restarts_the_exchange() {
         let failure = credential_with(&store, origin, &provider)
             .await
             .unwrap_err();
+        assert_eq!(failure.body["recovery"]["action"], "login_at_expiry");
         assert_eq!(failure.body["type"], "refresh_outcome_unknown");
         assert_eq!(
             failure.body["renewal"]["retry_at"],

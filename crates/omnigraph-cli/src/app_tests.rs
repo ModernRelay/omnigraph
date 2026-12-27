@@ -37,6 +37,11 @@ async fn login_uses_the_default_profile_without_starting_onboarding_issue_1115()
             error["type"], "authentication_mode_conflict",
             "the selected token profile must reach the login provider check: {error}"
         );
+        let report = String::from_utf8(stderr).unwrap();
+        assert!(
+            report.contains("profile work") && report.contains("org_work"),
+            "{report}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 }
@@ -2333,4 +2338,86 @@ fn server_test_target(endpoint: &str) -> crate::targets::ResolvedTarget {
             address: endpoint.into(),
         },
     )
+}
+
+#[tokio::test]
+async fn registered_target_refusals_are_machine_readable() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["login", "--target", "missing"],
+        vec!["target", "inspect", "missing"],
+        vec!["target", "inspect", "missing", "--resolved"],
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = super::execute(
+            crate::invocation::parse_from(["omnigraph"].into_iter().chain(args).chain(["--json"]))
+                .unwrap(),
+            crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
+            &mut io::empty(),
+            false,
+            &mut stdout,
+            false,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.code(), 2);
+        let body: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(body["code"], "target_unknown");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("omnigraph target list")
+        );
+        assert!(!body.to_string().contains("./missing"));
+        assert!(!stderr.contains(&27));
+    }
+}
+
+#[tokio::test]
+async fn profile_status_and_duplicate_registration_are_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: omnigraph}\n";
+    std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    for args in [
+        vec!["credentials", "status", "--profile", "work"],
+        vec!["credentials", "status", "--profile", "work", "--json"],
+        vec!["login", "--create-profile", "work", "--json"],
+    ] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = super::execute(
+            crate::invocation::parse_from(["omnigraph"].into_iter().chain(args.iter().copied()))
+                .unwrap(),
+            crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
+            &mut io::empty(),
+            false,
+            &mut stdout,
+            false,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        if args[0] == "login" {
+            assert_eq!(result.code(), 2);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&stdout).unwrap()["code"],
+                "profile_exists"
+            );
+        } else {
+            assert_eq!(result.code(), 0);
+            if args.contains(&"--json") {
+                let body = serde_json::from_slice::<Value>(&stdout).unwrap();
+                assert_eq!(body["identity"], "unknown");
+                assert_eq!(body["server_validity"], "unverified");
+            } else {
+                assert!(
+                    String::from_utf8(stdout)
+                        .unwrap()
+                        .contains("Identity unknown")
+                );
+            }
+        }
+    }
 }

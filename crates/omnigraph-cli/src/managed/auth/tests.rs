@@ -758,18 +758,20 @@ async fn cached_login_does_not_restart_provider_authorization() {
         let store = MemoryStore::default();
         renewal::save(&store, &saved).unwrap();
         let provider = MockTransport::with(vec![]);
+        let mut prompt = Vec::new();
         let output = login_with(
             &store,
             &api.origin,
             config(),
             &provider.provider(),
             Some("org_test"),
-            &mut Vec::new(),
+            &mut prompt,
         )
         .await
         .unwrap();
         assert_eq!(output.body["data"]["principal_id"], "principal_one");
         assert_eq!(output.body["data"]["refresh_expires_at"], deadline);
+        assert!(prompt.is_empty());
         let before = store.0.borrow().clone();
         let failure = crate::commands::targets::registration_save_error(
             color_eyre::eyre::eyre!("config edit refused"),
@@ -799,25 +801,27 @@ async fn device_login_polls_the_provider_and_never_the_old_broker() {
     let transport = MockTransport::with(vec![
         (
             200,
-            json!({"device_code":"device-secret","user_code":"ABCD","verification_uri":"https://auth.example/device","expires_in":30,"interval":5}),
+            json!({"device_code":"device-secret","user_code":"ABCD","verification_uri":"https://auth.example/device","verification_uri_complete":"https://auth.example/device?user_code=ABCD","expires_in":30,"interval":5}),
         ),
         (400, json!({"error":"authorization_pending"})),
         (400, json!({"error":"slow_down"})),
         (200, tokens(120, "user_one")),
     ]);
     let store = MemoryStore::default();
+    let mut prompt=Vec::new();
     let output = login_with(
         &store,
         &api.origin,
         config(),
         &transport.provider(),
         None,
-        &mut Vec::new(),
+        &mut prompt,
     )
     .await
     .unwrap();
     assert_eq!(output.body["data"]["principal_id"], "principal_one");
     assert!(output.created_session);
+    assert_eq!(prompt,b"Open https://auth.example/device?user_code=ABCD\nIf prompted, enter code ABCD\nWaiting for approval...\n");
     assert_eq!(transport.requests.lock().unwrap().len(), 4);
     // No organization was named: the sign-in's own is the person's only one.
     assert_eq!(api.requests()[0].path, "/v1/organizations");
@@ -887,7 +891,7 @@ async fn device_deadline_prevents_a_poll_or_resource_request_after_expiry() {
         if fault.is_none() {
             assert_eq!(
                 delivered,
-                b"Open https://auth.example/device\nEnter code: ABCD\n"
+                b"Open https://auth.example/device\nEnter code ABCD\nWaiting for approval...\n"
             );
         }
         assert!(!error.body.to_string().contains("device-secret"));
@@ -1659,6 +1663,7 @@ async fn fresh_device_selection_network_timeout_preserves_cached_custody_without
         .expect("network selection remains bounded")
         .unwrap_err();
         assert_eq!(error.body["type"], "refresh_outcome_unknown");
+        assert_eq!(error.body["recovery"]["action"], "login");
         assert_eq!(*store.0.borrow(), before);
         assert_eq!(transport.requests.lock().unwrap().len(), 1);
         assert_eq!(api.requests().len(), 1, "no acceptance or revocation");
@@ -1782,6 +1787,7 @@ async fn profile_registration_refuses_a_file_it_cannot_rewrite_before_signing_in
             &api.origin,
             Some("org_test"),
             OrganizationChoice::Refuse,
+            true,
             &mut Vec::new(),
             &mut Vec::new(),
         )
@@ -1817,6 +1823,7 @@ async fn queued_profile_registration_refuses_before_using_the_winners_session() 
             &api.origin,
             Some("org_test"),
             OrganizationChoice::Refuse,
+            true,
             &mut stdout,
             &mut stderr,
         );

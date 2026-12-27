@@ -898,10 +898,12 @@ pub(super) async fn accept(
 
 /// A device sign-in's organization selection did not finish in time.
 pub(super) fn unknown() -> Failure {
-    Failure::refused(
+    let mut failure = Failure::refused(
         "refresh_outcome_unknown",
-        "renewal may have completed; run login --target NAME explicitly to recover",
-    )
+        "organization selection timed out. Run omnigraph login again with the same selection",
+    );
+    failure.body["recovery"] = json!({"action":"login"});
+    failure
 }
 
 /// The provider never confirmed an exchange of the saved refresh token. The
@@ -971,11 +973,32 @@ fn staged(
 }
 
 /// States when a deferred stage may next run.
-fn deferred_until(mut failure: Failure, stage: Stage, deferral: &Deferral) -> Failure {
+fn deferred_until(
+    mut failure: Failure,
+    stage: Stage,
+    deferral: &Deferral,
+    at_expiry: bool,
+) -> Failure {
     if failure.body.get("renewal").is_none() {
         failure = staged(failure, stage, None, 0, None);
     }
     failure.body["renewal"]["retry_at"] = json!(deferral.not_before);
+    let (action, detail) = if at_expiry {
+        (
+            "login_at_expiry",
+            "The sign-in expires before renewal can resume. Sign in again",
+        )
+    } else {
+        (
+            "wait_for_renewal",
+            match stage {
+                Stage::Exchange => "Your sign-in is saved. Renewal can resume",
+                Stage::Verify => "The API could not verify your session. Verification can resume",
+            },
+        )
+    };
+    failure.body["recovery"] = json!({"action":action});
+    failure.body["detail"] = json!(format!("{detail} at {}", deferral.not_before));
     failure
 }
 
@@ -1186,13 +1209,13 @@ fn deferral(
     let expires = timestamp(refresh_expires_at)?;
     // Bound even u64::MAX delay-seconds before adding to a timestamp.
     let not_before = if expires <= at || delay >= (expires - at).unsigned_abs() {
-        expires
+        refresh_expires_at.to_owned()
     } else {
-        at + delay
+        rfc3339(at + delay)?
     };
     Ok(Deferral {
         failures,
-        not_before: rfc3339(not_before)?,
+        not_before,
     })
 }
 
@@ -1241,7 +1264,8 @@ fn defer(
         Ok(deferral) => deferral,
         Err(error) => return stalled(error),
     };
-    let failure = deferred_until(failure, stage, &deferral);
+    let at_expiry = deferral.not_before == saved.refresh_expires_at;
+    let failure = deferred_until(failure, stage, &deferral, at_expiry);
     saved.renewal = match next {
         Some(rotation) => Renewal::Verify {
             rotation,
@@ -1424,7 +1448,12 @@ async fn advance(
             if verified_expiry > at || !fits || not_before >= expires {
                 return Err(Stalled {
                     stage,
-                    failure: deferred_until(stage.deferred(), stage, deferral),
+                    failure: deferred_until(
+                        stage.deferred(),
+                        stage,
+                        deferral,
+                        not_before >= expires,
+                    ),
                 });
             }
             tokio::time::sleep(wait).await;
