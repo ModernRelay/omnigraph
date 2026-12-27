@@ -35,8 +35,8 @@ fragment, and a path that is not UTF-8, before writing anything. Move the
 directory to a path without `?`.
 
 A root may hold `#`, `%`, spaces and non-ASCII characters. Every file of the
-graph, its branches included, stays under the root, and a copy of the root
-reads back. Lance opens an empty directory at the percent-encoded spelling of
+graph, its branches included, stays under the root, and a whole copy of the
+root opens [at another location](../operations/move-a-root.md). Lance opens an empty directory at the percent-encoded spelling of
 such a name (`h%23x` beside `h#x`); it never holds a file.
 
 An `http://` or `https://` URL addresses an Omnigraph server; it is not a graph

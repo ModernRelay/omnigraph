@@ -1,0 +1,286 @@
+# issue: none
+# traversal: auto
+# red_on: 1a903489: refused as an invalid case, `pin` is no section kind.
+# notes: The fixture of cost_decisions_in_the_explain_document: twenty docs ranked 1 to
+# notes: 20; d20 cites d01, d01 cites d02, d02 cites d03. Each step pins one cost decision
+# notes: to the choice its rule does not make on this data, and holds the rows that case
+# notes: holds under the rule's own choice. The node line shows the pinned choice in the
+# notes: plan, and a `ran` clause that the run took it. The loop runs both access paths
+# notes: of one query against one set of rows. The pins of a step end with it: the step
+# notes: after the csr one has none, and its decisions are the rule's again.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    rank: I64
+    title: String
+}
+
+edge Cites: Doc -> Doc
+
+--- seed
+{"type":"Doc","data":{"slug":"d01","rank":1,"title":"t-01"}}
+{"type":"Doc","data":{"slug":"d02","rank":2,"title":"t-02"}}
+{"type":"Doc","data":{"slug":"d03","rank":3,"title":"t-03"}}
+{"type":"Doc","data":{"slug":"d04","rank":4,"title":"t-04"}}
+{"type":"Doc","data":{"slug":"d05","rank":5,"title":"t-05"}}
+{"type":"Doc","data":{"slug":"d06","rank":6,"title":"t-06"}}
+{"type":"Doc","data":{"slug":"d07","rank":7,"title":"t-07"}}
+{"type":"Doc","data":{"slug":"d08","rank":8,"title":"t-08"}}
+{"type":"Doc","data":{"slug":"d09","rank":9,"title":"t-09"}}
+{"type":"Doc","data":{"slug":"d10","rank":10,"title":"t-10"}}
+{"type":"Doc","data":{"slug":"d11","rank":11,"title":"t-11"}}
+{"type":"Doc","data":{"slug":"d12","rank":12,"title":"t-12"}}
+{"type":"Doc","data":{"slug":"d13","rank":13,"title":"t-13"}}
+{"type":"Doc","data":{"slug":"d14","rank":14,"title":"t-14"}}
+{"type":"Doc","data":{"slug":"d15","rank":15,"title":"t-15"}}
+{"type":"Doc","data":{"slug":"d16","rank":16,"title":"t-16"}}
+{"type":"Doc","data":{"slug":"d17","rank":17,"title":"t-17"}}
+{"type":"Doc","data":{"slug":"d18","rank":18,"title":"t-18"}}
+{"type":"Doc","data":{"slug":"d19","rank":19,"title":"t-19"}}
+{"type":"Doc","data":{"slug":"d20","rank":20,"title":"t-20"}}
+{"edge":"Cites","from":"d20","to":"d01"}
+{"edge":"Cites","from":"d01","to":"d02"}
+{"edge":"Cites","from":"d02","to":"d03"}
+
+--- foreach $path hash_join id_lookup
+
+--- query
+query cited_by_the_top_ranked_on_each_path() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- pin
+access_path $b: ${path}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- endloop
+
+--- query
+query cited_by_the_top_ranked_by_lookup() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- pin
+access_path $b: id_lookup
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+scan Doc as $b: access id_lookup
+
+--- query
+query cited_by_one_doc_by_hash_join() {
+    match {
+        $a: Doc { slug: "d20" }
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- pin
+access_path $b: hash_join
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+hash join $b ran hash_join
+
+--- query
+query cited_by_the_top_ranked_over_the_csr() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- pin
+expand_mode $a $b: csr
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+expand $a Cites $b: mode csr ran csr
+
+--- query
+query cited_by_the_top_ranked_by_the_rule() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites $b
+    }
+    return { $a.slug, $b.slug }
+}
+
+--- expect unordered
+{"a.slug":"d20","b.slug":"d01"}
+
+--- expect shape
+a.slug: String
+b.slug: String
+
+--- expect plan
+decision access_path $b: hash_join
+decision expand_mode $a $b: indexed_scan
+
+--- query
+query within_two_citations_by_indexed_scan() {
+    match {
+        $a: Doc
+        $a.rank > 19
+        $a cites{1,2} $b
+    }
+    return { $b.slug }
+}
+
+--- pin
+expand_mode $a $b: indexed_scan
+
+--- expect unordered
+{"b.slug":"d01"}
+{"b.slug":"d02"}
+
+--- expect shape
+b.slug: String
+
+--- expect plan
+expand $a Cites $b: mode indexed_scan ran indexed_scan
+
+--- query
+query top_two_titles_read_by_the_scan() {
+    match {
+        $d: Doc
+        $d.rank > 18
+    }
+    return { $d.slug, $d.title }
+    order { $d.rank desc }
+    limit 2
+}
+
+--- pin
+late_materialization $d: early
+
+--- expect ordered
+{"d.slug":"d20","d.title":"t-20"}
+{"d.slug":"d19","d.title":"t-19"}
+
+--- expect shape
+d.slug: String
+d.title: String
+
+--- expect plan
+not pass late_materialization
+
+--- query
+query top_five_titles_read_by_row_address() {
+    match {
+        $d: Doc
+        $d.rank > 18
+    }
+    return { $d.slug, $d.title }
+    order { $d.rank desc }
+    limit 5
+}
+
+--- pin
+late_materialization $d: late
+
+--- expect ordered
+{"d.slug":"d20","d.title":"t-20"}
+{"d.slug":"d19","d.title":"t-19"}
+
+--- expect shape
+d.slug: String
+d.title: String
+
+--- expect plan
+hydrate $d: columns [title]
+
+--- query
+query low_docs_the_top_doc_does_not_cite_from_the_outer_rows() {
+    match {
+        $d: Doc
+        $d.rank < 3
+        not {
+            $c: Doc { slug: "d20" }
+            $c cites $d
+        }
+    }
+    return { $d.slug }
+}
+
+--- pin
+anti_join_strategy $d: correlated
+
+--- expect unordered
+{"d.slug":"d02"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+anti join $d: correlated
+
+--- query
+query one_doc_two_docs_do_not_cite_from_a_key_set() {
+    match {
+        $d: Doc { slug: "d03" }
+        not {
+            $c: Doc
+            $c.slug in ["d20", "d19"]
+            $c cites $d
+        }
+    }
+    return { $d.slug }
+}
+
+--- pin
+anti_join_strategy $d: key_set
+
+--- expect unordered
+{"d.slug":"d03"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+anti join $d: key_set

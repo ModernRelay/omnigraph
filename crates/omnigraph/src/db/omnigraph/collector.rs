@@ -11,6 +11,7 @@ use futures::StreamExt;
 use lance::index::DatasetIndexExt;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use omnigraph_core::branch_base::recorded_bases;
 
 use crate::db::commit_graph::{CommitGraph, GraphCommit, Lineage, MergeBaseResolver};
 use crate::db::manifest::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
@@ -22,7 +23,7 @@ use crate::seams::{decide_seam, fail};
 use crate::storage_layer::SnapshotHandle;
 use crate::table_store::{DeletedIdsRecord, StagingWitness, deleted_ids_record};
 
-use super::promotion::{open_at, table_location};
+use super::promotion::{open_at, open_latest, table_location};
 
 decide_seam! {
     /// Inside the collector's read of one live branch's `__manifest`, after
@@ -959,9 +960,11 @@ fn probe_directory(
             base.clone().join(directory)
         });
     };
-    let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
-        OmniError::manifest(format!("retained root has unknown base path {base_id}"))
-    })?;
+    let base = recorded_bases(dataset.manifest())
+        .get(&base_id)
+        .ok_or_else(|| {
+            OmniError::manifest(format!("retained root has unknown base path {base_id}"))
+        })?;
     if directory.is_empty() && !base.is_dataset_root {
         return Err(OmniError::manifest(format!(
             "deletion base {base_id} is not a dataset root"
@@ -1429,8 +1432,8 @@ impl TablePins {
 
 type PinRoots = HashMap<String, TablePins>;
 
-/// Per table location, its `(type key, full path, native table branch)`.
-type TableLocations = BTreeMap<String, (String, String, Option<String>)>;
+/// Per table location, its `(type key, full path)`.
+type TableLocations = BTreeMap<String, (String, String)>;
 
 /// Record every physical pin of one retained `__manifest` version.
 fn record_roots(
@@ -1442,13 +1445,9 @@ fn record_roots(
     for entry in snapshot.datasets() {
         let full_path = format!("{}/{}", db.root_uri(), entry.dataset_path);
         let location = table_location(&full_path, entry.native_dataset_branch.as_deref());
-        tables.entry(location.clone()).or_insert_with(|| {
-            (
-                entry.type_key.clone(),
-                full_path.clone(),
-                entry.native_dataset_branch.clone(),
-            )
-        });
+        tables
+            .entry(location.clone())
+            .or_insert_with(|| (entry.type_key.clone(), full_path.clone()));
         roots.entry(location).or_default().record(entry)?;
     }
     Ok(())
@@ -1653,26 +1652,6 @@ async fn open_inventory_branch(db: &Omnigraph, branch: Option<&str>) -> Result<C
     })
 }
 
-/// A not-ready branch has no tree to inspect yet. Its row identifies the
-/// exact parent snapshot even if that parent has since been retired.
-async fn fork_point_snapshot(
-    db: &Omnigraph,
-    main: &CollectorBranch,
-    logical: &str,
-) -> Result<crate::db::manifest::retention::PinnedGraphManifest> {
-    let rows = crate::db::manifest::BranchRows::decode(main.dataset().manifest())?;
-    let row = rows.by_logical(logical).ok_or_else(|| {
-        OmniError::manifest_conflict(format!("collector lost the fork point of '{logical}'"))
-    })?;
-    let dataset = crate::db::manifest::retention::open_exact_manifest_version(
-        main.dataset(),
-        (!row.parent_is_main()).then_some(row.parent.as_str()),
-        row.parent_version,
-    )
-    .await?;
-    crate::db::manifest::retention::PinnedGraphManifest::from_dataset(db.root_uri(), dataset).await
-}
-
 /// Plan one run over `branches` (every live graph branch), deleting nothing
 /// and writing nothing: `clock` dates unreferenced objects, and only a sweep
 /// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
@@ -1718,7 +1697,7 @@ pub(crate) async fn plan_collection(
             Some(logical) => match open_inventory_branch(db, Some(logical.as_str())).await {
                 Ok(opened) => opened,
                 Err(OmniError::BranchNotReady { .. }) => {
-                    let fork_point = fork_point_snapshot(db, &registry, logical).await?;
+                    let fork_point = registry.fork_point_snapshot(db.root_uri(), logical).await?;
                     if let Some(release) = &mut report.release {
                         let graph = fork_point.commit_graph(db.root_uri(), &db.history).await?;
                         let coordinate = ReleaseSnapshot::from_commit(graph.head())?;
@@ -1736,7 +1715,7 @@ pub(crate) async fn plan_collection(
                     report.cost.manifest_snapshots += 1;
                     report
                         .protected_manifest_branches
-                        .extend(fork_point.dataset.manifest().branch.iter().cloned());
+                        .extend(fork_point.native_branch().map(str::to_owned));
                     record_roots(db, &fork_point.snapshot, &mut roots, &mut tables)?;
                     continue;
                 }
@@ -1777,13 +1756,9 @@ pub(crate) async fn plan_collection(
         for entry in entries {
             let full_path = format!("{}/{}", db.root_uri(), entry.dataset_path);
             let location = table_location(&full_path, entry.native_dataset_branch.as_deref());
-            tables.entry(location.clone()).or_insert_with(|| {
-                (
-                    entry.type_key.clone(),
-                    full_path.clone(),
-                    entry.native_dataset_branch.clone(),
-                )
-            });
+            tables
+                .entry(location.clone())
+                .or_insert_with(|| (entry.type_key.clone(), full_path.clone()));
             rows.entry(location).or_default().push(entry);
         }
         let snapshot = opened.snapshot().await?;
@@ -1974,7 +1949,7 @@ pub(crate) async fn plan_collection(
         .await?;
         report
             .protected_manifest_branches
-            .extend(pinned.dataset.manifest().branch.iter().cloned());
+            .extend(pinned.native_branch().map(str::to_owned));
         report.cost.manifest_snapshots += 1;
         record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
     }
@@ -1989,7 +1964,7 @@ pub(crate) async fn plan_collection(
     }
     fail(&CLEANUP_COLLECTOR_POST_SNAPSHOT)?;
 
-    for (location, (table_key, full_path, table_branch)) in tables {
+    for (location, (table_key, full_path)) in tables {
         let mut plan = TableCollectionPlan {
             table_key,
             full_path,
@@ -2000,7 +1975,6 @@ pub(crate) async fn plan_collection(
         if let Err(error) = trace_table(
             db,
             &mut plan,
-            table_branch.as_deref(),
             &table_rows,
             roots.remove(&location).unwrap_or_default(),
             readers.remove(&location).unwrap_or_default(),
@@ -2128,7 +2102,6 @@ fn parse_detached_name(name: &str) -> Option<u64> {
 async fn trace_table(
     db: &Omnigraph,
     plan: &mut TableCollectionPlan,
-    table_branch: Option<&str>,
     rows: &[DatasetEntry],
     mut pins: TablePins,
     readers: TablePins,
@@ -2139,10 +2112,7 @@ async fn trace_table(
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
-    let handle = db
-        .storage()
-        .open_dataset_head(&plan.full_path, table_branch)
-        .await?;
+    let handle = open_latest(db, &location).await?;
     if let std::collections::hash_map::Entry::Vacant(entry) =
         table_tags.entry(plan.full_path.clone())
     {
@@ -2575,7 +2545,8 @@ async fn judge_outside(
 
 /// A native clone reads files at these origins without retaining their old
 /// manifest versions. Keep each borrowed origin's files until no retained
-/// snapshot references it; unrelated locations remain independently collectable.
+/// snapshot references it. Only a base recorded at this table's own opened
+/// location names an origin; any other one keeps the files of every table.
 async fn borrowed_origins(
     dataset: &lance::Dataset,
     cost: &mut CollectorCost,
@@ -2612,32 +2583,35 @@ fn referenced_origins(
     // Managed Blob descriptors can refer to a base even after the enclosing
     // fragment has been rewritten locally. Retain all possible bases.
     if manifest.has_managed_blobs() {
-        ids.extend(manifest.base_paths.keys().copied());
+        ids.extend(recorded_bases(manifest).keys().copied());
     }
+    let main = dataset
+        .branch_location()
+        .find_main()
+        .map_err(OmniError::storage)?;
+    let registry = dataset.session().store_registry();
+    // The bucket and the path in it: a moved table keeps its path in a new bucket.
+    let address = |uri: &str| {
+        let store = registry
+            .calculate_object_store_prefix(uri, dataset.initial_storage_options())
+            .ok()?;
+        let path = lance::io::ObjectStore::extract_path_from_uri(registry.clone(), uri).ok()?;
+        Some((store, path))
+    };
+    let table = address(&main.uri);
     let mut origins = BTreeSet::new();
     for id in ids {
-        let base = manifest.base_paths.get(&id).ok_or_else(|| {
+        let base = recorded_bases(manifest).get(&id).ok_or_else(|| {
             OmniError::manifest_conflict(format!("retained snapshot lacks borrowed base {id}"))
         })?;
-        let path = base
-            .extract_path(dataset.session().store_registry())
-            .map_err(OmniError::storage)?;
-        let uri = lance_io::object_store::uri_to_url(&base.path).map_err(OmniError::storage)?;
-        let local = matches!(uri.scheme(), "file" | "file-object-store" | "file+uring");
-        if local || (base.is_dataset_root && matches!(base.name.as_deref(), None | Some("main"))) {
-            let parent = dataset
-                .branch_location()
-                .find_main()
-                .map_err(OmniError::storage)?
-                .path;
-            if local && path != parent {
-                // A different local spelling can be a symlink to any table.
-                // The empty prefix protects every payload without probing it.
-                origins.insert(String::new());
-            }
-            origins.insert(parent.to_string());
-        }
-        origins.insert(path.to_string());
+        origins.insert(if table.is_some() && address(&base.path) == table {
+            main.path.to_string()
+        } else {
+            // Another tool recorded this address, and it can lead to any table: a
+            // link, or this graph before it was moved. The empty prefix protects
+            // every table file without probing it.
+            String::new()
+        });
     }
     Ok(origins)
 }
@@ -2654,6 +2628,8 @@ async fn protect_native_branches(
     // A tag promises an openable snapshot, even on a branch outside the graph.
     for tag in inventory.tags.values() {
         if let Some(name) = tag.branch.as_deref() {
+            // Not `branch_base::checkout`: the graph reads no row of a branch that
+            // another tool made, and its bases must not stop cleanup.
             dataset
                 .checkout_version((name, tag.version))
                 .await
@@ -3203,9 +3179,6 @@ mod borrowed_origin_tests {
     use super::*;
     use crate::Session;
     use crate::db::ReadTarget;
-    use crate::db::manifest::{
-        DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
-    };
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, Int32Array, StringArray};
@@ -3229,10 +3202,10 @@ mod borrowed_origin_tests {
         .unwrap();
     }
 
-    /// An upgraded native fork can borrow files from a later main image than
-    /// its graph fork point. Reclaim main's history while keeping its files.
+    /// Another tool's branch of a table borrows that table's files. Reclaim main's
+    /// history while keeping them.
     #[tokio::test]
-    async fn cleanup_keeps_legacy_native_origins_and_reclaims_unrelated_payloads() {
+    async fn cleanup_keeps_files_of_a_native_branch_and_reclaims_unrelated_payloads() {
         #[cfg(feature = "failpoints")]
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
@@ -3244,11 +3217,9 @@ mod borrowed_origin_tests {
         );
         load_person(&db, "initial", 0).await;
         load_company(&db, "initial-company").await;
-        db.branch_create("legacy").await.unwrap();
         load_person(&db, "borrowed", 41).await;
         db.ensure_indices_as(None).await.unwrap();
         let source_snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
-        let entry = source_snapshot.dataset("node:Person").unwrap().clone();
         let mut source = source_snapshot
             .open_lance_dataset("node:Person")
             .await
@@ -3285,13 +3256,13 @@ mod borrowed_origin_tests {
             })
             .collect();
         assert!(!source_data.is_empty() && !source_indices.is_empty());
-        // forbidden-api-allow: test-only linear legacy fork source; its temporary linear manifest is removed before cleanup
+        // forbidden-api-allow: test-only linear source of a native fork; its temporary linear manifest is removed before cleanup
         source.restore().await.unwrap();
         let restored_version = source.version().version;
         let restored_path = source.manifest_location().path.clone();
-        let mut fork = crate::storage_layer::lance_clone::create_branch(
+        let fork = crate::storage_layer::lance_clone::create_branch(
             &mut source,
-            "legacy-table",
+            "native",
             restored_version,
             None,
         )
@@ -3304,41 +3275,8 @@ mod borrowed_origin_tests {
             .delete(&restored_path)
             .await
             .unwrap();
-        let mut coordinator = ManifestCoordinator::open_at_branch(uri, "legacy")
-            .await
-            .unwrap();
-        let old = coordinator
-            .snapshot()
-            .dataset("node:Person")
-            .unwrap()
-            .clone();
-        while fork.version().version <= old.published_dataset_version {
-            fork.delete("false").await.unwrap();
-        }
         let native_version = fork.version().version;
-        let metadata = TableVersionMetadata::from_dataset(uri, &entry.dataset_path, &fork)
-            .unwrap()
-            .with_last_linear_version(Some(native_version));
-        let lineage = db
-            .new_lineage_intent_for_branch(Some("legacy"), None, HistoryReleaseBytes::PRODUCTION)
-            .await
-            .unwrap();
-        coordinator
-            .commit_changes_with_lineage(
-                &[ManifestChange::Update(DatasetUpdate {
-                    identity: entry.identity,
-                    type_key: entry.type_key.clone(),
-                    published_dataset_version: native_version,
-                    native_dataset_branch: Some("legacy-table".into()),
-                    entity_count: 1,
-                    version_metadata: metadata,
-                })],
-                &Default::default(),
-                Some(&lineage),
-            )
-            .await
-            .unwrap();
-        drop((coordinator, fork, source_snapshot));
+        drop((fork, source_snapshot));
         load_company(&db, "unrelated-old").await;
         let company_snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
         let company = company_snapshot
@@ -3394,21 +3332,15 @@ mod borrowed_origin_tests {
                 "unrelated garbage survived: {path}"
             );
         }
+        let table_uri = source.uri().to_string();
         drop((db, source, company));
-        let reopened = Omnigraph::open(uri).await.unwrap();
-        let snapshot = reopened
-            .snapshot_of(ReadTarget::branch("legacy"))
+        // forbidden-api-allow: test-only cold read of a branch absent from graph registrations
+        let inherited = lance::dataset::builder::DatasetBuilder::from_uri(&table_uri)
+            .with_branch("native", Some(native_version))
+            .with_session(Arc::new(lance::session::Session::default()))
+            .load()
             .await
             .unwrap();
-        assert_eq!(
-            snapshot
-                .dataset("node:Person")
-                .unwrap()
-                .native_dataset_branch
-                .as_deref(),
-            Some("legacy-table")
-        );
-        let inherited = snapshot.open_lance_dataset("node:Person").await.unwrap();
         let mut scan = inherited.scan();
         scan.project(&["name", "age"]).unwrap();
         scan.filter("age = 41").unwrap();
@@ -3450,13 +3382,15 @@ mod borrowed_origin_tests {
     fn check_indirect_native_bases(source: &lance::Dataset, fork: &lance::Dataset) {
         let main = location_base(source).to_string();
         let mut manifest = fork.manifest().clone();
+        assert_eq!(
+            referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
+            BTreeSet::from([main])
+        );
         let base = manifest.base_paths.values_mut().next().unwrap();
         // A clone may spell its parent differently, e.g. through a symlink.
         base.path.push_str("-alias");
         let origins = referenced_origins(source, &manifest, std::iter::empty()).unwrap();
-        assert!(origins.contains(&main));
-        assert!(origins.contains(""));
-        assert!(origins.iter().any(|path| path.ends_with("-alias")));
+        assert_eq!(origins, BTreeSet::from([String::new()]));
 
         // A local rewrite can leave only the Blob descriptors pointing back.
         manifest.fragments = Arc::new(Vec::new());
@@ -3472,15 +3406,18 @@ mod borrowed_origin_tests {
             origins
         );
 
-        // Provider path extraction resolves encoded object keys without
-        // probing the base or requiring credentials.
-        for scheme in ["s3", "az", "gs"] {
+        // The table's address before a move names it no longer, even with the same key.
+        let key = location_base(source);
+        for old in [
+            format!("s3://bucket/{key}"),
+            format!("az://container/{key}"),
+            format!("/old{}", source.uri()),
+        ] {
             let base = manifest.base_paths.values_mut().next().unwrap();
-            base.name = Some("primary".into());
-            base.path = format!("{scheme}://bucket/path/to%20table");
+            (base.name, base.path) = (Some("main".into()), old);
             assert_eq!(
                 referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
-                BTreeSet::from(["path/to table".to_owned()])
+                origins
             );
         }
     }
@@ -3531,7 +3468,9 @@ mod borrowed_origin_tests {
         #[cfg(unix)]
         if !tagged {
             // An alias can point to the parent or to another table entirely.
-            let link = dir.path().join("alias");
+            let table = &snapshot.dataset("node:Person").unwrap().dataset_path;
+            let link = dir.path().join("old").join(table);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
             let kind = if missing_ref {
                 "node:Author"
             } else {
@@ -3547,7 +3486,7 @@ mod borrowed_origin_tests {
                     .clone_from(&other.manifest().fragments[0].files[0].path);
             }
             let base = manifest.base_paths.values_mut().next().unwrap();
-            base.name = Some("primary".into());
+            base.name = Some("main".into());
             base.path = link.to_str().unwrap().to_owned();
             let indices = read_manifest_indexes(&store, fork.manifest_location(), &manifest)
                 .await

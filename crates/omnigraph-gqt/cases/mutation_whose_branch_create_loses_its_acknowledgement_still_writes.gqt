@@ -1,0 +1,73 @@
+# issue: none
+# notes: A mutation that names a base, whose create publishes the branch's row and loses the
+# notes: acknowledgement, reads the row back, goes on and writes. The same request sent again is
+# notes: refused by the head of the branch it created.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- mutate
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $c
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: review from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query branch: review
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "bob"}
+{"p.name": "carol"}
+
+--- expect shape
+p.name: String
+
+--- mutate branch: review from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: precondition failed on branch 'review'
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "main"}
+{"name": "review"}
+
+--- expect shape
+name: String

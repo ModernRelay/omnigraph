@@ -227,7 +227,7 @@ location = 'Artifact("replay envelope")'
 locator = 'Json("replay_version")'
 lifetime = 'Immutable'
 width = 'u32'
-readers.1 = ["replay"]
+readers.2 = ["replay"]
 
 ["plan.rules"]
 location = 'Nested("plan.replay")'

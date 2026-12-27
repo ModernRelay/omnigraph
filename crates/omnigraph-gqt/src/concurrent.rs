@@ -554,8 +554,13 @@ impl DecorateObjectStore for GateDecorator {
             Some(decorator) => decorator.wrap(base),
             None => base,
         };
-        Arc::new(GateStore { inner })
+        gated(inner)
     }
+}
+
+/// `inner` behind the gate: the store a session's requests arrive at.
+pub(crate) fn gated(inner: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
+    Arc::new(GateStore { inner })
 }
 
 #[derive(Debug)]
@@ -566,6 +571,37 @@ struct GateStore {
 impl fmt::Display for GateStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "GqtGated({})", self.inner)
+    }
+}
+
+impl GateStore {
+    /// A listing of `prefix`, whole or of the keys after `offset`: gated as one
+    /// `list` of the prefix either way, and passed to the inner store as asked.
+    fn listing(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: Option<&OsPath>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let inner = Arc::clone(&self.inner);
+        let prefix = prefix.cloned();
+        let offset = offset.cloned();
+        futures::stream::once(async move {
+            let path = prefix
+                .as_ref()
+                .map(|p| p.as_ref())
+                .unwrap_or_default()
+                .to_string();
+            let permit = gate(Verb::List, &path).await;
+            CompleteOnFirst {
+                inner: match &offset {
+                    Some(offset) => inner.list_with_offset(prefix.as_ref(), offset),
+                    None => inner.list(prefix.as_ref()),
+                },
+                permit: Some(permit),
+            }
+        })
+        .flatten()
+        .boxed()
     }
 }
 
@@ -689,22 +725,15 @@ impl ObjectStore for GateStore {
         &self,
         prefix: Option<&OsPath>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let inner = Arc::clone(&self.inner);
-        let prefix = prefix.cloned();
-        futures::stream::once(async move {
-            let path = prefix
-                .as_ref()
-                .map(|p| p.as_ref())
-                .unwrap_or_default()
-                .to_string();
-            let permit = gate(Verb::List, &path).await;
-            CompleteOnFirst {
-                inner: inner.list(prefix.as_ref()),
-                permit: Some(permit),
-            }
-        })
-        .flatten()
-        .boxed()
+        self.listing(prefix, None)
+    }
+
+    fn list_with_offset(
+        &self,
+        prefix: Option<&OsPath>,
+        offset: &OsPath,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.listing(prefix, Some(offset))
     }
 
     async fn list_with_delimiter(

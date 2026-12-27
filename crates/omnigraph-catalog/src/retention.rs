@@ -18,19 +18,36 @@ pub use crate::branch_names::{MergeInputOwner, merge_input_owner};
 use crate::cleanup_release::{CleanupRelease, ReleaseSnapshot};
 use crate::commit_graph::{CommitGraph, GraphCommit, HistoryCache};
 use crate::error::{OmniError, Result};
+use crate::reader_seam::{ManifestRowsReader, OnBranch};
 use crate::staging::StagingWitness;
 
 pub fn incarnation_digest(incarnation: &str) -> String {
     format!("{:x}", Sha256::digest(incarnation.as_bytes()))
 }
 
-/// Exact native manifest coordinates and their reduced graph snapshot.
+/// Exact native manifest coordinates and their reduced graph snapshot. The
+/// anchor dataset stays inside: a caller reads the number and the branch.
 pub struct PinnedGraphManifest {
-    pub dataset: Dataset,
+    dataset: Dataset,
     pub snapshot: Snapshot,
+    /// The number the rows are read at: the dataset's version on the chain,
+    /// the commit's position under the log, where the dataset is its anchor.
+    at: u64,
+    /// The reader of the graph this manifest was opened from.
+    reader: Arc<dyn ManifestRowsReader>,
 }
 
 impl PinnedGraphManifest {
+    /// The number this manifest's rows are read at.
+    pub fn number(&self) -> u64 {
+        self.at
+    }
+
+    /// The native ref of the branch the anchor is checked out on; `None` on main.
+    pub fn native_branch(&self) -> Option<&str> {
+        self.dataset.manifest().branch.as_deref()
+    }
+
     /// The commit graph of the head this manifest version holds, over the
     /// settled commits `history` has read.
     pub async fn commit_graph(
@@ -38,7 +55,7 @@ impl PinnedGraphManifest {
         root_uri: &str,
         history: &HistoryCache,
     ) -> Result<CommitGraph> {
-        let rows = crate::state::read_manifest_rows_projected(&self.dataset).await?;
+        let rows = self.reader.rows_projected(&self.dataset, self.at).await?;
         let graph = CommitGraph::from_head(
             root_uri,
             self.dataset.session(),
@@ -46,23 +63,49 @@ impl PinnedGraphManifest {
             rows.buffer.commits(),
             history.clone(),
         );
-        Ok(graph.with_registry(Arc::new(rows.registry), &self.dataset))
+        Ok(graph.with_registry(Arc::new(rows.registry), &self.dataset, &self.reader))
     }
 
-    /// Open graph contents from an exact native dataset version already captured.
-    pub async fn from_dataset(root_uri: &str, dataset: Dataset) -> Result<Self> {
+    /// Open graph contents from an exact native dataset version already
+    /// captured, read through `reader`, its graph's.
+    pub(crate) async fn from_dataset(
+        root_uri: &str,
+        dataset: Dataset,
+        reader: &Arc<dyn ManifestRowsReader>,
+    ) -> Result<Self> {
+        let at = dataset.version().version;
+        Self::from_resolved(root_uri, dataset, at, reader).await
+    }
+
+    /// [`Self::from_dataset`] at the number `at` a commit resolved to: under
+    /// the log its position, read over `dataset`, the entry's anchor.
+    async fn from_resolved(
+        root_uri: &str,
+        dataset: Dataset,
+        at: u64,
+        reader: &Arc<dyn ManifestRowsReader>,
+    ) -> Result<Self> {
         let native = dataset.manifest().branch.clone();
-        let mut snapshot = ManifestCoordinator::snapshot_from_state(
-            root_uri,
-            super::read_manifest_state(&dataset).await?,
-            dataset.session(),
-        );
+        let state = match at == dataset.version().version {
+            true => super::read_manifest_state(&dataset).await?,
+            false => reader
+                .rows_projected(&dataset, at)
+                .await?
+                .state(at, native.as_deref())?,
+        };
+        let mut snapshot =
+            ManifestCoordinator::snapshot_from_state(root_uri, state, dataset.session());
         snapshot.graph_branch = native
             .as_deref()
             .map(crate::branch_names::logical_branch_name)
             .map(str::to_string);
         snapshot.native_branch = native;
-        Ok(Self { dataset, snapshot })
+        Ok(Self {
+            dataset,
+            snapshot,
+            at,
+            reader: Arc::clone(reader),
+        })
     }
 }
 
@@ -70,16 +113,16 @@ impl CapturedManifestProbe {
     /// Resolve the latest main manifest from storage through this handle's
     /// Lance store and commit handler, including when captured on another branch.
     pub async fn current_cleanup_release(&self) -> Result<CleanupRelease> {
-        let main = self
-            .dataset
-            .checkout_version(Ref::Version(None, None))
+        let main = crate::branch_base::checkout(&self.dataset, Ref::Version(None, None))
             .await
             .map_err(OmniError::storage)?;
         CleanupRelease::read(&main).await
     }
 
-    pub fn dataset(&self) -> &Dataset {
-        &self.dataset
+    /// The guard that pins a merge's inputs on this handle's graph, owned by
+    /// the target's `witness`.
+    pub fn merge_input_guard(&self, witness: &StagingWitness) -> MergeInputGuard {
+        MergeInputGuard::new(&self.dataset, witness, Arc::clone(&self.selection.reader))
     }
 }
 
@@ -89,6 +132,8 @@ pub struct MergeInputGuard {
     dataset: Dataset,
     owner: MergeInputOwner,
     acknowledged_names: Vec<String>,
+    /// The reader of the graph `dataset` belongs to.
+    reader: Arc<dyn ManifestRowsReader>,
 }
 
 fn merge_input_name(owner: &MergeInputOwner, nonce: ulid::Ulid) -> Result<String> {
@@ -107,7 +152,11 @@ fn merge_input_name(owner: &MergeInputOwner, nonce: ulid::Ulid) -> Result<String
 }
 
 impl MergeInputGuard {
-    pub fn new(dataset: &Dataset, witness: &StagingWitness) -> Self {
+    pub(crate) fn new(
+        dataset: &Dataset,
+        witness: &StagingWitness,
+        reader: Arc<dyn ManifestRowsReader>,
+    ) -> Self {
         Self {
             dataset: dataset.clone(),
             owner: MergeInputOwner {
@@ -115,14 +164,22 @@ impl MergeInputGuard {
                 graph_head: witness.graph_head().map(str::to_string),
             },
             acknowledged_names: Vec::new(),
+            reader,
         }
     }
 
     pub async fn pin(&mut self, snapshot: &ReleaseSnapshot) -> Result<()> {
         let name = merge_input_name(&self.owner, crate::dst_ids::new_ulid())?;
+        let pinned = match self.reader.locate(OnBranch::Any, snapshot.version).await? {
+            Some(positioned) => Ref::Version(
+                positioned.dataset.manifest().branch.clone(),
+                Some(positioned.dataset.version().version),
+            ),
+            None => snapshot.physical_version(),
+        };
         self.dataset
             .tags()
-            .create(&name, snapshot.physical_version())
+            .create(&name, pinned)
             .await
             .map_err(OmniError::storage)?;
         self.acknowledged_names.push(name);
@@ -278,13 +335,12 @@ async fn manifest_tag_contents(dataset: &Dataset) -> Result<BTreeMap<String, Tag
 
 /// Open the exact physical version that supplies a retained root. Lance
 /// verifies the manifest's branch, but its body can carry another version.
-pub async fn open_exact_manifest_version(
+pub(crate) async fn open_exact_manifest_version(
     manifest: &Dataset,
     native: Option<&str>,
     version: u64,
 ) -> Result<Dataset> {
-    let dataset = manifest
-        .checkout_version(Ref::Version(native.map(str::to_owned), Some(version)))
+    let dataset = crate::branch_base::checkout(manifest, (native, Some(version)))
         .await
         .map_err(OmniError::storage)?;
     let body = dataset.manifest().version;
@@ -323,9 +379,10 @@ impl ManifestTagInventory {
     }
 
     pub async fn snapshot(&self, tag: &TagContents, root_uri: &str) -> Result<PinnedGraphManifest> {
+        let reader = crate::reader_seam::reader(root_uri, &self.dataset.session());
         let dataset =
             open_exact_manifest_version(&self.dataset, tag.branch.as_deref(), tag.version).await?;
-        PinnedGraphManifest::from_dataset(root_uri, dataset).await
+        PinnedGraphManifest::from_dataset(root_uri, dataset, &reader).await
     }
 
     pub async fn validate(&self) -> Result<()> {
@@ -389,23 +446,38 @@ impl ManifestCoordinator {
             ))
         };
         let origin = ReleaseSnapshot::from_commit(commit)?;
-        let dataset = main
-            .checkout_version(origin.physical_version())
+        let reader = &crate::reader_seam::reader(root_uri, &main.session());
+        let positioned = reader
+            .locate(OnBranch::Any, commit.graph_manifest_version)
             .await
-            .map_err(|error| {
-                if matches!(error, lance::Error::DatasetNotFound { .. }) || error.is_not_found() {
-                    missing()
-                } else {
-                    OmniError::storage(error)
-                }
+            .map_err(|error| match error {
+                OmniError::HistoricalVersionReclaimed { .. } => missing(),
+                error if error.storage_failure().is_some() => missing(),
+                error => error,
             })?;
-        let head = crate::state::read_manifest_rows_projected(&dataset)
-            .await?
-            .head;
+        let (dataset, at) = match positioned {
+            Some(positioned) => (positioned.dataset, positioned.at),
+            None => {
+                let dataset = crate::branch_base::checkout(&main, origin.physical_version())
+                    .await
+                    .map_err(|error| {
+                        if matches!(error, lance::Error::DatasetNotFound { .. })
+                            || error.is_not_found()
+                        {
+                            missing()
+                        } else {
+                            OmniError::storage(error)
+                        }
+                    })?;
+                let at = dataset.version().version;
+                (dataset, at)
+            }
+        };
+        let head = reader.rows_projected(&dataset, at).await?.head;
         if crate::commit_graph::graph_commit_from_manifest_row(head) != *commit {
             return Err(missing());
         }
-        PinnedGraphManifest::from_dataset(root_uri, dataset).await
+        PinnedGraphManifest::from_resolved(root_uri, dataset, at, reader).await
     }
 
     /// The commit graph of every retired branch incarnation by native ref,
@@ -437,6 +509,7 @@ impl ManifestCoordinator {
             super::open_manifest_dataset_native_with_session(root_uri, None, session).await?;
         let mut names = retired_native_names(&main).await?;
         names.sort();
+        let reader = crate::reader_seam::reader(root_uri, &main.session());
         let mut graphs = Vec::new();
         for native in names.into_iter().rev() {
             let dataset = match crate::layout::checkout_manifest_branch(
@@ -450,7 +523,8 @@ impl ManifestCoordinator {
                 Err(error) if crate::layout::tree_has_no_head(&error) => continue,
                 Err(error) => return Err(OmniError::storage(error)),
             };
-            let rows = crate::state::read_manifest_rows_projected(&dataset).await?;
+            let at = reader.opened_at(&dataset).await?;
+            let rows = reader.rows_projected(&dataset, at).await?;
             let graph = CommitGraph::from_head(
                 root_uri,
                 dataset.session(),
@@ -458,7 +532,7 @@ impl ManifestCoordinator {
                 rows.buffer.commits(),
                 history.clone(),
             )
-            .with_registry(Arc::new(rows.registry), &dataset);
+            .with_registry(Arc::new(rows.registry), &dataset, &reader);
             graphs.push((native, graph));
         }
         Ok(graphs)

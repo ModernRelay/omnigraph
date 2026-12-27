@@ -1191,6 +1191,22 @@ impl OmniError {
         )
     }
 
+    /// The branch a [`Self::BranchNotFound`] names.
+    pub fn missing_branch(&self) -> Option<&str> {
+        match self.without_evidence() {
+            Self::BranchNotFound { branch } => Some(branch),
+            _ => None,
+        }
+    }
+
+    /// The live branch whose name a [`Self::BranchExists`] refused to share.
+    pub fn branch_holding_name(&self) -> Option<&str> {
+        match self.without_evidence() {
+            Self::BranchExists { live, .. } => Some(live),
+            _ => None,
+        }
+    }
+
     /// The structured query compile diagnostic behind this error, when it is
     /// one (ADR 0047's diagnostics contract).
     pub fn diagnostic(&self) -> Option<&omnigraph_compiler::QueryDiagnostic> {
@@ -1634,6 +1650,9 @@ fn classify_engine_storage_source<'a>(
     }
     if source.is::<OmniError>() || source.is::<DataFusionStreamFailureCarrier>() {
         return Break(StorageFailureKind::Unknown);
+    }
+    if source.is::<crate::branch_base::UnrecognizedBase>() {
+        return Break(StorageFailureKind::Permanent);
     }
     Continue(None)
 }

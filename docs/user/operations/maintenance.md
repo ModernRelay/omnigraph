@@ -32,7 +32,7 @@ the trust boundary.
 
 To publish on a claimed `main`, stop the cluster server and pass `--claim` to the direct command, for example `omnigraph index build --claim --target ./cluster-root --graph knowledge`.
 The actor needs both `branch_claim` and the permission for the work. A successful claim remains effective if maintenance fails. Inspect `branch list --detailed` before retrying.
-On a cluster graph the flag claims `main` only. Before a `load --from` can claim `main` to create a branch, the actor needs `change` on the destination and `branch_create` from the source to that destination. A merge with `--delete-branch` claims `main` to retire a named source. A merge from `main` into a named branch refuses `--claim` even with `--delete-branch`, because `main` cannot be retired.
+On a cluster graph the flag claims `main` only. Before a `load --from` or a `mutate --from` can claim `main` to create a branch, the actor needs `change` on the destination and `branch_create` from the source to that destination. A merge with `--delete-branch` claims `main` to retire a named source. A merge from `main` into a named branch refuses `--claim` even with `--delete-branch`, because `main` cannot be retired.
 Follow the [cluster lock release procedure](../clusters/index.md) after the command. The next serving admission claims `main` before accepting writes.
 
 ## Optimize
@@ -265,7 +265,7 @@ Before cleanup
 
 1. Stop readers in other processes on this graph, including direct CLI reads.
 2. Verify important branches and snapshots.
-3. Make or verify a backup or export.
+3. Make or verify a [backup](move-a-root.md) or export.
 4. Review the retention policy against the snapshots and branches you still need.
 5. Review the exact retention command and confirmation target.
 
@@ -303,9 +303,9 @@ those physical origins, including overlay and index files. An incomplete origin
 trace prevents physical-file deletion across the run. Cleanup leaves native Lance branches on individual
 tables intact, even after their last tag expires or a graph branch with the
 same name is deleted. These trees can retain extra files until their owner
-removes them and cleanup runs again. A local path alias can lead to any
-table through a symlink. While a native branch uses such a base, cleanup
-can remove old version manifests but keeps payload files across the graph.
+removes them and cleanup runs again. While such a branch borrows from an address that is not
+its own table's, such as a path alias or the old root of a [moved graph](move-a-root.md),
+cleanup can remove old version manifests but keeps payload files across the graph.
 
 Ordinary writes retain unpublished staging, because the branch head its commit recorded is still the
 branch's head. A write that publishes during the run either landed before

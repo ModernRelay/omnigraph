@@ -5,7 +5,7 @@ storage, or Azure Blob Storage. The server always boots from one cluster root
 and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
-Servers require HTTP contract 0.15, graph storage v20, schema IR v5 and
+Servers require HTTP contract 1, graph storage v20, schema IR v5 and
 cluster ledger v5. Incompatible clusters require a [fresh root](operations/upgrade.md#cluster-cutover).
 Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
@@ -200,8 +200,8 @@ docker run --rm -p 8080:8080 \
   docker.io/modernrelay/omnigraph-server:<tag>
 ```
 
-Mount the whole cluster at its original absolute path inside the container.
-Named branches read inherited data there, and outstanding deployments reconcile there.
+Mount the whole cluster. At a path other than its original one, follow
+[move or restore a cluster](operations/move-a-root.md).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -338,7 +338,7 @@ Policy bundles come from the applied cluster. See
 
 ## Upgrade and backup
 
-Back up the whole cluster root, not selected physical files. Before a release:
+Back up the [whole cluster root](operations/move-a-root.md) with writers stopped, not selected physical files. Before a release:
 
 1. read the release notes;
 2. quiesce writers;

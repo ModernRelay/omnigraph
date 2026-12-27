@@ -1,0 +1,156 @@
+# issue: none
+# notes: A branch whose create stopped after its catalog entry is not ready, and one whose delete
+# notes: stopped after its tombstone is pending retirement. Neither is missing: a mutation that names a
+# notes: base is refused by the branch's state, with and without a named head, and creates nothing; so
+# notes: is one that names the head alone. After a delete the same request creates the branch at the
+# notes: base's head.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- mutate
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $c
+
+--- seam
+at: branch_create.post_row
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch create nr
+
+--- expect error: injected failpoint triggered: branch_create.post_row
+
+--- mutate branch: nr from: main
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: branch 'nr' is not ready
+
+--- mutate branch: nr from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: branch 'nr' is not ready
+
+--- mutate branch: nr if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: branch 'nr' is not ready
+
+--- mutate
+branch delete nr
+
+--- expect ok
+
+--- mutate branch: nr from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch create b
+
+--- expect ok
+
+--- mutate branch: b
+query add_dave_on_b() {
+    insert Person { name: "dave", age: 50 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: branch_delete.post_tombstone
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch delete b
+
+--- expect error: injected failpoint triggered: branch_delete.post_tombstone
+
+--- mutate branch: b from: main
+query add_erin() {
+    insert Person { name: "erin", age: 27 }
+}
+
+--- expect error: branch 'b' was deleted
+
+--- mutate branch: b from: main if_commit: $c
+query add_erin() {
+    insert Person { name: "erin", age: 27 }
+}
+
+--- expect error: branch 'b' was deleted
+
+--- mutate branch: b if_commit: $c
+query add_erin() {
+    insert Person { name: "erin", age: 27 }
+}
+
+--- expect error: branch 'b' was deleted
+
+--- mutate
+branch delete b
+
+--- expect ok
+
+--- mutate branch: b from: main
+query add_erin() {
+    insert Person { name: "erin", age: 27 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query branch: b
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "bob"}
+{"p.name": "erin"}
+
+--- expect shape
+p.name: String
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "b"}
+{"name": "main"}
+{"name": "nr"}
+
+--- expect shape
+name: String

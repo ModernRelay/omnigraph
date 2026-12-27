@@ -2301,3 +2301,393 @@ fn native_aws_s3_takeover() {
         "native AWS qualification failed: {status}"
     );
 }
+
+#[test]
+fn cluster_e2e_s3_cluster_moves_to_another_bucket_issue_1233() {
+    let bucket = "OMNIGRAPH_S3_TEST_BUCKET";
+    a_cluster_moves("s3", bucket, "OMNIGRAPH_S3_TEST_RELOCATION_BUCKET", true);
+}
+
+/// The copy of a killed server's root holds its lock, and the next server takes over
+/// once that lease runs out.
+#[test]
+fn cluster_e2e_s3_cluster_of_a_killed_server_moves_to_another_bucket_issue_1233() {
+    let bucket = "OMNIGRAPH_S3_TEST_BUCKET";
+    a_cluster_moves("s3", bucket, "OMNIGRAPH_S3_TEST_RELOCATION_BUCKET", false);
+}
+
+/// Azure keeps the lock after a clean stop, so the copy is unlocked by its exact ID.
+#[test]
+fn cluster_e2e_azure_cluster_moves_to_another_container_issue_1233() {
+    let container = "OMNIGRAPH_AZURE_TEST_CONTAINER";
+    let second = "OMNIGRAPH_AZURE_TEST_RELOCATION_CONTAINER";
+    a_cluster_moves("az", container, second, true);
+}
+
+/// A whole cluster, copied to another bucket and then deleted from the first one, is
+/// served, written, deployed to and cleaned by the real binaries (the relocated roots
+/// RFC). `first` and `second` are the variables that name the buckets, and `clean_stop`
+/// is how the first server ends.
+fn a_cluster_moves(scheme: &str, first: &str, second: &str, clean_stop: bool) {
+    let Ok(old) = std::env::var(first) else {
+        eprintln!("skipping {scheme} cluster move: {first} is not set");
+        return;
+    };
+    let new = std::env::var(second).unwrap_or_else(|_| panic!("{second} names the second one"));
+    let run = uuid::Uuid::new_v4();
+    let old_root = format!("{scheme}://{old}/cluster-move/{run}");
+    let new_root = format!("{scheme}://{new}/moved/{run}");
+    let temp = tempdir().unwrap();
+    let dir = temp.path();
+    write_cluster_config_fixture(dir);
+    let policy =
+        |rules: &str| format!("version: 1\ngroups:\n  operators: [act-live]\nrules:\n{rules}");
+    let allow = |id: &str, actions: &str| {
+        format!(
+            "  - id: {id}\n    allow:\n      actors: {{ group: operators }}\n      \
+             actions: [{actions}]\n"
+        )
+    };
+    let manage = policy(&allow("deploy", "config_manage"));
+    fs::write(dir.join("cluster.policy.yaml"), manage).unwrap();
+    let data = allow("data", "schema_apply, read, change, maintain, reclaim");
+    let branches = allow("branches", "branch_create, branch_delete, branch_claim");
+    let graph = policy(&format!("{data}{branches}      target_branch_scope: any\n"));
+    fs::write(dir.join("graph.policy.yaml"), graph).unwrap();
+    let configure = |root: &str, query: &str| {
+        let gq = format!("query {query}() {{ match {{ $p: Person }} return {{ $p.name }} }}\n");
+        fs::write(dir.join("people.gq"), gq).unwrap();
+        let yaml = format!(
+            "storage: {root}\nversion: 1\nmetadata:\n  name: moved\nstate:\n  \
+             backend: cluster\n  lock: true\ngraphs:\n  knowledge:\n    schema: ./people.pg\n    \
+             queries:\n      {query}:\n        file: ./people.gq\npolicies:\n  operators:\n    \
+             file: ./cluster.policy.yaml\n    applies_to: [cluster]\n  graph_operators:\n    \
+             file: ./graph.policy.yaml\n    applies_to: [knowledge]\n"
+        );
+        fs::write(dir.join("cluster.yaml"), yaml).unwrap();
+    };
+    let start = |cluster: &std::path::Path| {
+        let tokens = r#"{"act-live":"live-deployment-token"}"#;
+        let env = [
+            ("OMNIGRAPH_SERVER_BEARER_TOKENS_JSON", tokens),
+            // A silent owner is taken over after one and a half leases.
+            ("OMNIGRAPH_CLUSTER_LEASE_SECONDS", "4"),
+        ];
+        spawn_server_with_cluster_env(cluster, &env)
+    };
+    let client = |server: &TestServer, args: &[&str]| {
+        let mut command = cli();
+        command
+            .envs(server.credential("live-deployment-token"))
+            .args(["--target", KEYED_SERVER_NAME])
+            .args(args);
+        command
+    };
+    let on_graph = |server: &TestServer, args: &[&str]| {
+        output_success(client(server, args).args(["--graph", "knowledge"]))
+    };
+    let load = |server: &TestServer, branch: &str, name: &str| {
+        let file = dir.join("row.jsonl");
+        let row = serde_json::json!({"type":"Person","data":{"name":name,"age":31}});
+        fs::write(&file, row.to_string()).unwrap();
+        let file = file.to_str().unwrap();
+        let args = [
+            "load", "--data", file, "--mode", "upsert", "--branch", branch,
+        ];
+        on_graph(server, &args);
+    };
+    let branch = |server: &TestServer, name: &str, from: &str| {
+        on_graph(server, &["branch", "create", name, "--from", from]);
+    };
+    let rows = |server: &TestServer, expected: &[(&str, u64)]| {
+        for (branch, count) in expected {
+            let query = "query people() { match { $p: Person } return { $p.name } }";
+            let response = graph_http_client()
+                .post(format!("{}/graphs/knowledge/query", server.base_url))
+                .bearer_auth("live-deployment-token")
+                .json(
+                    &serde_json::json!({"query":query,"name":"people","params":{},"branch":branch}),
+                )
+                .send()
+                .unwrap();
+            let body: serde_json::Value = response.json().unwrap();
+            assert_eq!(body["row_count"], *count, "{branch}: {body}");
+        }
+    };
+    let inventory = |mut listing: assert_cmd::Command| {
+        let args = [
+            "branch",
+            "list",
+            "--detailed",
+            "--graph",
+            "knowledge",
+            "--json",
+        ];
+        let listing = parse_stdout_json(&output_success(listing.args(args)));
+        branch_inventory(&listing).unwrap_or_else(|error| panic!("{error}: {listing}"))
+    };
+
+    configure(&old_root, "people");
+    bootstrap_cluster_fixture(dir, &old_root);
+    let server = start(dir);
+    load(&server, "main", "Alice");
+    branch(&server, "unwritten", "main");
+    branch(&server, "written", "main");
+    load(&server, "written", "Bob");
+    branch(&server, "child", "written");
+    branch(&server, "parent", "main");
+    load(&server, "parent", "Pat");
+    branch(&server, "orphan", "parent");
+    on_graph(&server, &["branch", "delete", "parent", "--yes"]);
+    load(&server, "main", "Carol");
+    let before = [
+        ("main", 2),
+        ("unwritten", 1),
+        ("written", 2),
+        ("child", 2),
+        ("orphan", 2),
+    ];
+    rows(&server, &before);
+    let source_branches = inventory(client(&server, &[]));
+    if clean_stop {
+        server.stop_cleanly();
+    } else {
+        server.stop();
+    }
+
+    let source_files = stored_objects(&old_root, Some(&new_root));
+    assert_eq!(stored_objects(&new_root, None), source_files);
+    empty_store_root(&old_root);
+    if scheme == "s3" {
+        let mut direct = cli();
+        direct.args(["--target", &new_root]);
+        assert_eq!(inventory(direct), source_branches);
+    } else {
+        unlock_storage_fixture(&new_root);
+    }
+
+    let server = start(std::path::Path::new(&new_root));
+    rows(&server, &before);
+    assert_eq!(inventory(client(&server, &[])), source_branches);
+    for name in ["main", "unwritten", "child", "orphan"] {
+        load(&server, name, "Zed");
+    }
+    branch(&server, "grandchild", "child");
+    let config = dir.to_str().unwrap();
+    let apply = ["cluster", "apply", "--json", "--config", config];
+    // The configuration still names the first bucket, then the second.
+    configure(&old_root, "everyone");
+    let refused = output_failure(&mut client(&server, &apply));
+    assert!(stored_objects(&old_root, None).is_empty(), "{refused:?}");
+    configure(&new_root, "everyone");
+    let applied = parse_stdout_json(&output_success(&mut client(&server, &apply)));
+    assert_eq!(applied["active"], true, "{applied}");
+    server.stop_cleanly();
+
+    // The CLI has no stopped-server commands on Azure.
+    if scheme == "s3" {
+        let cleanup = [
+            "--target",
+            &new_root,
+            "--as",
+            "act-live",
+            "cleanup",
+            "--graph",
+            "knowledge",
+            "--keep",
+            "1",
+            "--confirm",
+            "--yes",
+            "--claim",
+            "--json",
+        ];
+        output_success(cli().args(cleanup));
+    }
+    unlock_storage_fixture(&new_root);
+    let server = start(std::path::Path::new(&new_root));
+    let after = [
+        ("main", 3),
+        ("unwritten", 2),
+        ("written", 2),
+        ("child", 3),
+        ("orphan", 3),
+        ("grandchild", 3),
+    ];
+    rows(&server, &after);
+    server.stop_cleanly();
+    assert!(
+        stored_objects(&old_root, None).is_empty(),
+        "written at the old root"
+    );
+}
+
+/// The state of every branch in one `branch list --detailed --json`: the commit of a ready
+/// branch, or whether the deletion of an unfinished one is pending. It refuses a listing
+/// that proves nothing about a copy, so that two of them cannot match.
+fn branch_inventory(
+    listing: &serde_json::Value,
+) -> Result<std::collections::BTreeMap<String, Result<String, bool>>, String> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let entries = |field: &str| listing[field].as_array().ok_or(format!("no `{field}`"));
+    let mut names = BTreeSet::new();
+    for name in entries("branches")? {
+        let name = name.as_str().ok_or("a branch without a name")?;
+        if !names.insert(name) {
+            return Err(format!("`{name}` is twice in `branches`"));
+        }
+    }
+    let mut states = BTreeMap::new();
+    for detail in entries("details")? {
+        let name = detail["name"].as_str().ok_or("a detail without a name")?;
+        let pending = match &detail["retirement_pending"] {
+            serde_json::Value::Null => false,
+            pending => pending.as_bool().ok_or("a malformed retirement")?,
+        };
+        let state = match (&detail["head"], pending) {
+            (serde_json::Value::Null, pending) => Err(pending),
+            (_, true) => return Err(format!("`{name}` has a head and a pending deletion")),
+            (head, false) => match head["graph_commit_id"].as_str() {
+                Some(commit) if !commit.is_empty() => Ok(commit.to_owned()),
+                _ => return Err(format!("the head of `{name}` has no commit")),
+            },
+        };
+        if states.insert(name.to_owned(), state).is_some() {
+            return Err(format!("`{name}` is twice in `details`"));
+        }
+    }
+    if !names.iter().copied().eq(states.keys().map(String::as_str)) {
+        return Err("`branches` and `details` name different branches".to_owned());
+    }
+    match states.get("main") {
+        Some(Ok(_)) => Ok(states),
+        _ => Err("`main` is missing or not ready".to_owned()),
+    }
+}
+
+#[test]
+fn a_branch_inventory_that_proves_nothing_is_refused_issue_1233() {
+    use serde_json::json;
+
+    let ready = |name: &str| json!({"name": name, "head": {"graph_commit_id": "01J"}});
+    let listing = |branches: &[&str], details: &[serde_json::Value]| {
+        branch_inventory(&json!({"branches": branches, "details": details}))
+    };
+    let unfinished = [
+        ready("main"),
+        json!({"name": "a", "retirement_pending": false}),
+        json!({"name": "b"}),
+        json!({"name": "c", "retirement_pending": true}),
+    ];
+    let states = listing(&["main", "a", "b", "c"], &unfinished).unwrap();
+    let states: Vec<_> = states.into_iter().collect();
+    let expected = [
+        ("a", Err(false)),
+        ("b", Err(false)),
+        ("c", Err(true)),
+        ("main", Ok("01J".to_owned())),
+    ];
+    assert_eq!(
+        states,
+        expected.map(|(name, state)| (name.to_owned(), state))
+    );
+
+    let both = ["main", "a"];
+    for (branches, details, reason) in [
+        (
+            &["main", "main"][..],
+            vec![ready("main"), ready("a")],
+            "twice in `branches`",
+        ),
+        (
+            &both,
+            vec![ready("main"), ready("main")],
+            "twice in `details`",
+        ),
+        (
+            &both,
+            vec![ready("main"), ready("a"), ready("a")],
+            "twice in `details`",
+        ),
+        (&both, vec![ready("main")], "different branches"),
+        (
+            &["main"],
+            vec![ready("main"), ready("a")],
+            "different branches",
+        ),
+        (&both, vec![ready("main"), ready("b")], "different branches"),
+        (&["a"], vec![ready("a")], "`main` is missing"),
+        (&[], vec![], "`main` is missing"),
+        (
+            &["main"],
+            vec![json!({"name": "main"})],
+            "`main` is missing",
+        ),
+        (
+            &["main"],
+            vec![json!({"name": "main", "retirement_pending": true})],
+            "`main` is missing",
+        ),
+        (
+            &["main"],
+            vec![json!({"name": "main", "head": {"graph_commit_id": ""}})],
+            "has no commit",
+        ),
+        (
+            &both,
+            vec![ready("main"), json!({"name": "a", "head": {}})],
+            "has no commit",
+        ),
+        (
+            &both,
+            vec![
+                ready("main"),
+                json!({
+                    "name": "a",
+                    "head": {"graph_commit_id": "01J"},
+                    "retirement_pending": true,
+                }),
+            ],
+            "a head and a pending deletion",
+        ),
+    ] {
+        let error = listing(branches, &details).expect_err(reason);
+        assert!(error.contains(reason), "{error} instead of {reason}");
+    }
+    branch_inventory(&json!({"branches": ["main"]})).expect_err("no details");
+}
+
+/// The size of every object under `root`, by its path in that root, after copying each
+/// one to the same path under `copy`, if any.
+fn stored_objects(root: &str, copy: Option<&str>) -> std::collections::BTreeMap<String, u64> {
+    use futures::TryStreamExt;
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (store, base) = lance::io::ObjectStore::from_uri(root).await.unwrap();
+        let listing = store.read_dir_all(&base, None).try_collect::<Vec<_>>();
+        let mut objects = std::collections::BTreeMap::new();
+        for object in listing.await.unwrap() {
+            if let Some(copy) = copy {
+                let (target, target_base) = lance::io::ObjectStore::from_uri(copy).await.unwrap();
+                let key = object.location.prefix_match(&base).unwrap();
+                let key = target_base.parts().chain(key).collect();
+                let bytes = store.read_one_all(&object.location).await.unwrap();
+                target.put(&key, &bytes).await.unwrap();
+            }
+            let key = object
+                .location
+                .as_ref()
+                .strip_prefix(base.as_ref())
+                .unwrap();
+            objects.insert(key.to_owned(), object.size);
+        }
+        objects
+    })
+}
+
+fn empty_store_root(root: &str) {
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let (store, base) = lance::io::ObjectStore::from_uri(root).await.unwrap();
+        store.remove_dir_all(base).await.unwrap();
+    });
+    assert!(stored_objects(root, None).is_empty(), "{root}");
+}

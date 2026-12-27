@@ -89,7 +89,7 @@ Comments depend on the section:
 |---|---|
 | schema, query, mutate | `//` and `/* */`, as in the `.pg` and `.gq` languages |
 | inline seed, JSON parameters, rows, shape, requests and concurrent expectations | none; use a `# notes:` header line |
-| `--- expect plan` | a line that starts with `#` is skipped |
+| `--- expect plan`, `--- pin` | a line that starts with `#` is skipped |
 | runner, bench, seam and generated recipes | YAML comments |
 | `--- csv` | none; every line is file text |
 
@@ -184,7 +184,9 @@ twice, and the two runs must agree.
 
 **Use a disposable graph for external runs.** The direct engine writes to the
 supplied `--store`. With `--base`, it writes to the clone and leaves the base
-untouched. DST keeps its writes in memory. A `--server` run uses the selected
+untouched. For a case with a fixture, `--store` names a fixture store: the runner
+builds the declared graph there once and runs the case on a clone of it, so the
+kept graph is never written. DST keeps its writes in memory. A `--server` run uses the selected
 graph, where a nonempty inline seed can overwrite existing data on `main`
 before the first step. See [Explicit execution](README.md#explicit-execution).
 
@@ -202,6 +204,7 @@ one of its parts. The refusal names every such part.
 | `--- concurrent scripted` | no | yes | no |
 | `--- seam` | no | yes | no |
 | `--- expect plan` on a query, `load csv`, mutate or `branch merge` step | yes | yes | no |
+| `--- pin` | yes | yes | no |
 | `--- expect requests` | no | yes | no |
 | Queries that use a search function | yes | yes | no |
 | `--- csv` sections, and a `load csv` source that is not a URI | yes | yes | no |
@@ -250,7 +253,8 @@ that number. The case stops at its first failing step.
 | `--- query [branch: <name>]` | One read declaration |
 | `--- query snapshot: $<name>` | One read declaration, run at a [bound commit](#commit-bindings) |
 | `--- query` | One read statement: `branch list`, `branch diff`, `branch merge-base`, `branch merge … dry run` or `show` |
-| `--- mutate [branch: <name>]` | One mutation declaration, or one `load csv` statement |
+| `--- mutate [branch: <name>] [from: <base>] [if_commit: $<name>]` | One mutation declaration |
+| `--- mutate [branch: <name>]` | One `load csv` statement |
 | `--- mutate` | One write statement: `branch create`, `branch delete`, `branch merge`, `commit publish` or `commit drop` |
 | `--- mutate` | Only `set` and `reset` lines: a [settings step](#settings) |
 | `--- load generate: v1 seed: <u64> mode: <append\|upsert\|replace> [branch: <name>]` | YAML recipe of rows to load |
@@ -260,11 +264,17 @@ that number. The case stops at its first failing step.
 
 - `branch:` defaults to `main`. The name is taken as written, so do not quote
   it.
+- `from:` names the branch a missing `branch:` is created from before the
+  mutation runs on it. `if_commit:` names a [bound commit](#commit-bindings)
+  as the head the write requires: the head of `branch:`, or the head of
+  `from:` while `branch:` does not exist. The three arguments come in any
+  order, each at most once.
 - A section holds exactly one declaration or one statement.
 - The parser checks that a read is under `--- query` and a write is under
   `--- mutate`.
 - A branch, commit, settings or `show` statement takes no `branch:` argument. A
-  branch statement names its branches itself.
+  branch statement names its branches itself. No statement takes `from:` or
+  `if_commit:`.
 - `explain` is refused. Use `--- expect plan`.
 - `nearest` takes a vector literal or a vector parameter. A string is refused,
   because it would need an embedding provider.
@@ -293,6 +303,49 @@ takes it, and a step has at most one.
   ([generated parameters](README.md#generated-fixtures-and-loads)).
 - A parameter error counts as the step's error, so `--- expect error:` can match
   it.
+
+### Pins
+
+`--- pin` directly follows a query declaration, or its `--- params`. No other
+step takes it, and a step has at most one. It is the step's precondition on the
+plan: the runner gives each line to the planner, which takes it in place of the
+cost rule the line names, and the step fails when the plan did not take it.
+
+```text
+--- pin
+access_path $e: id_lookup
+```
+
+A line is `<pass> $var[ $var]: <choice>`: a pass whose cost rule records its
+decision, the bindings the decision is recorded for, and one of its choices.
+
+| Line | Choices |
+|---|---|
+| `access_path $var: <choice>` | `hash_join`, `id_lookup` |
+| `expand_mode $src $dst: <choice>` | `csr`, `indexed_scan` |
+| `late_materialization $var: <choice>` | `early`, `late` |
+| `anti_join_strategy $var: <choice>` | `correlated`, `key_set` |
+
+- A section pins a decision once. A line that starts with `#` is skipped.
+- A pin names a decision site of the step's plan: the scan of a traversal's
+  destination (`access_path`), an expand over one named edge (`expand_mode`), a
+  block that has a `key_set` form (`anti_join_strategy`), a binding whose
+  return-only columns a root `limit` can defer (`late_materialization`). The site
+  takes the pin whether or not its cost rule would have recorded a decision
+  there. A pin that names no site of the plan is not taken, and the step fails
+  with that pin and the decisions the plan records. In a statement that holds an
+  edge alternation or a wildcard, which runs under `traversal_work_limit`, no
+  expand is a site.
+- A pinned decision has no record in the explain document, so a `decision` line
+  of `--- expect plan` does not hold on it. The node lines show the choice, and a
+  `ran` clause that the run took it where the node records a side: an expand that
+  binds its edge and a block answered from the index's degree record none.
+- The step expects rows. `--- expect error:` is refused: a run that fails leaves
+  no plan to hold the pins to.
+- An `expand_mode` line prepares the indexes as a `# traversal:` header does. It
+  is refused under a header that forces a path.
+- Inside a loop, a line's whole choice may be the loop variable:
+  `access_path $e: ${path}`.
 
 ### Seams
 
@@ -458,11 +511,13 @@ scan <Type>[ as $var]: ranked <nearest|bm25>[ fetch <n>][ nprobes <n>][ eligibil
 scan <Type>[ as $var]: runtime filter <column>
 scan <Type>[ as $var]: no runtime filter
 scan <Type>[ as $var]: sent <= <n>
+scan <Type>[ as $var]: rows <n> <exact|at_most|estimate>
 filter reads [a.x, b.y]
-expand $src[ <Edge>] $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>]
+expand $src[ <Edge>] $dst: mode <csr|indexed_scan>[ ran <csr|indexed_scan>[, at <start|hop <n>|batch> from <n> rows]]
 expand $src $dst: selection <named|alternation|wildcard> [<Edge> <out|in|both>, …]
-hash join $var[ ran <hash_join|id_lookup>]
-anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>]
+expand $src <Edge> $dst: rows <n> <exact|at_most|estimate>
+hash join $var[ ran <hash_join|id_lookup>[, refused under <n> bytes]]
+anti join $var: <correlated|key_set>[ ran <sequential|id_lookup>[, from <n> keys]]
 contains join $h.x contains $n.y
 cross join $h.x contains $n.y
 hydrate $var: columns [a, b]
@@ -491,6 +546,25 @@ The join and runtime filter lines claim this:
 | `scan …: no runtime filter` | No selected scan is marked with one |
 | `contains join` | A `ContainsJoin` node pairs the two columns |
 | `cross join` | A `CrossJoin` node holds the `contains` comparison as a filter |
+
+The tail of a `ran` clause claims where the run took that side, and the number
+it had counted there:
+
+| Tail | Claim |
+|---|---|
+| `, at start from <n> rows` | The traversal counted a first frontier of `<n>` rows before the first hop, asked its cost rule, and started on the mode it ran |
+| `, at hop <n> from <n> rows` | It switched to the CSR at the top of that hop, from a frontier of that many nodes |
+| `, at batch from <n> rows` | A one-hop traversal switched to the CSR before walking an input batch, the first included, with that many input rows read |
+| `, from <n> keys` | The block weighed that many distinct keys of its pattern and took the side it ran |
+| `, refused under <n> bytes` | The join ran `id_lookup` because the query's memory pool of `<n>` bytes refused its build |
+
+A tail follows `ran <side>` only, and `refused under` only `ran id_lookup`. It
+fails on a node whose run made no such choice: a pinned traversal asks no rule.
+A refused build's tail names the pool, since the bytes at which the pool
+refused follow what else the query held at that instant. On a one-hop
+traversal the rows of a tail are a batch's. Where another traversal of the
+query builds the CSR while this one runs, the place and the rows of its tail
+follow the schedule: claim such a tail under a DST environment.
 
 A mutation, `load csv` or `branch merge` step accepts these lines:
 
@@ -537,6 +611,7 @@ A bound name is used in these places:
 | Place | Spelling |
 |---|---|
 | Read at that commit | `--- query snapshot: $name` |
+| Head a mutation requires | `--- mutate if_commit: $name` |
 | Commit statements | `commit publish "${name}"`, `commit drop "${name}"` |
 | Start of a branch | `branch create b from commit "${name}"` |
 | Base of an unattached branch | `query q() as unattached branch on "${name}" { … }` |
@@ -583,7 +658,7 @@ query insert_person($name: String) {
 
 | Marker | Where it is allowed |
 |---|---|
-| `${var}`, the loop variable | JSON parameters and expected rows inside that loop |
+| `${var}`, the loop variable | JSON parameters, expected rows and the choice of a `--- pin` line inside that loop |
 | `${name}`, a bound commit | The places in [Commit bindings](#commit-bindings) |
 | `${branch}` | The recipe of `--- branches`: the name of each branch |
 | `${worker}` | A session line of a concurrent block: the worker's index. Not inside a load recipe |
@@ -599,13 +674,17 @@ A value reaches a query through its parameters, never through the query text.
 A query declaration that expects rows is checked in this order. The first
 failure ends the case.
 
-1. The forced traversal path ran, if the header sets one.
-2. The query succeeded.
-3. `--- expect plan`.
-4. `--- expect shape`: the number of columns, then the name, type and null cells
+1. The plan took every line of the step's `--- pin`.
+2. The forced traversal path ran, if the header sets one.
+3. The query succeeded.
+4. `--- expect plan`.
+5. `--- expect shape`: the number of columns, then the name, type and null cells
    of each.
-5. The rows.
-6. `--- expect requests`.
+6. The rows.
+7. `--- expect requests`.
+
+The pins are checked on the plan of a query that ran: a step whose query fails
+reports that failure, whatever its pins.
 
 Before the rows, the runner also checks that the compiler, the plan and the
 result agree on the name, type and null cells of every column. The case writes
@@ -652,15 +731,17 @@ sequence for each environment and each DST seed.
 
 1. Create a graph with the schema.
 2. Load the seed.
-3. Build the indexes on `main`, if the header has `# traversal:` or a query uses
-   `search`, `fuzzy`, `match_text`, `nearest`, `bm25` or `rrf`. Otherwise the
-   case runs without indexes.
+3. Build the indexes on `main`, if the header has `# traversal:`, a `--- pin`
+   has an `expand_mode` line, or a query uses `search`, `fuzzy`, `match_text`,
+   `nearest`, `bm25` or `rrf`. Otherwise the case runs without indexes.
 4. Create the `--- branches`.
 5. Claim `main`, if the header has `# writer: held`.
 6. Run the steps.
 
-With `--store`, the runner opens the supplied graph and goes straight to the
-steps. With `--server`, it checks the schema, loads the seed and creates the
+With `--store` and no fixture, the runner opens the supplied graph and goes
+straight to the steps. With `--store` and a fixture, steps 1 to 4 run once, when
+the fixture store has no base for the fixture; every run then opens that base and
+starts at step 6. With `--server`, it checks the schema, loads the seed and creates the
 declared branches if the case supplies a fixture, then runs the steps.
 
 The case has one session, and it lasts through every step. The runner does not
@@ -668,8 +749,8 @@ retry a step. The one exception is a session in a concurrent block, which it
 runs again after a write conflict.
 
 On `omnigraph-engine` with a fixture, a free-running concurrent block makes the
-runner repeat the whole case, each time on a fresh graph and with another order
-of sessions.
+runner repeat the whole case, each time on a fresh graph (a new clone, on a
+fixture store) and with another order of sessions.
 
 [Run and reproduce](README.md#run-and-reproduce) covers the commands, reports,
 replay, `--measure` and `--trace`.

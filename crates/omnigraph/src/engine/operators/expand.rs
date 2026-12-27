@@ -16,7 +16,7 @@ use omnigraph_compiler::types::Direction;
 use omnigraph_planner::{ExpandMode, ExpandPolicy};
 
 use super::shape::{Breaker, Streaming};
-use super::{external, joined_schema};
+use super::{Choices, external, joined_schema};
 use crate::db::Snapshot;
 use crate::engine::graph::{GraphIndexHandle, ModeOrigin, bound_edge_pair_schema};
 use crate::error::{OmniError, Result};
@@ -257,6 +257,7 @@ pub(crate) struct ExpandExec {
     input: Arc<dyn ExecutionPlan>,
     step: ExpandStep,
     env: Arc<GraphEnv>,
+    choices: Choices,
     shape: ExpandShape,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -266,6 +267,7 @@ impl ExpandExec {
         input: Arc<dyn ExecutionPlan>,
         step: ExpandStep,
         env: Arc<GraphEnv>,
+        choices: Choices,
     ) -> Result<Self> {
         step.validate(&env.catalog)?;
         let schema = expand_output_schema(&input.schema(), &env.catalog, &step)?;
@@ -278,6 +280,7 @@ impl ExpandExec {
             input,
             step,
             env,
+            choices,
             shape,
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -377,7 +380,13 @@ impl ExecutionPlan for ExpandExec {
             return internal_err!("ExpandExec takes one child");
         };
         Ok(Arc::new(
-            Self::try_new(input, self.step.clone(), Arc::clone(&self.env)).map_err(external)?,
+            Self::try_new(
+                input,
+                self.step.clone(),
+                Arc::clone(&self.env),
+                self.choices.clone(),
+            )
+            .map_err(external)?,
         ))
     }
 
@@ -394,6 +403,7 @@ impl ExecutionPlan for ExpandExec {
             Arc::clone(&self.input),
             self.step.clone(),
             Arc::clone(&self.env),
+            self.choices.clone(),
             ctx,
             &self.metrics,
         )

@@ -233,7 +233,7 @@ impl RangeMemoWrapper {
         if let Some(store_prefix) = prefix(dataset.uri()) {
             memo.register_root(&store_prefix, dataset.refs.base(), true);
         }
-        for base in dataset.manifest().base_paths.values() {
+        for base in crate::branch_base::bases(dataset).values() {
             let Ok(path) = base.extract_path(Arc::clone(&registry)) else {
                 continue;
             };
@@ -843,7 +843,7 @@ mod tests {
                 .unwrap()
         }
         let dir = tempfile::tempdir().unwrap();
-        let uri = dir.path().join("data/graph/table.lance");
+        let uri = dir.path().join("data/graph/__manifest");
         let main = crate::lance_clone::fresh_dataset(uri.to_str().unwrap()).await;
         let main_data = main.data_dir();
         let mut parent = fork(&main, "parent/data/topic").await;

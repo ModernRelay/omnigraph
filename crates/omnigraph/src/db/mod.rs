@@ -68,7 +68,4 @@ pub fn reserve_export_root_exclusion(graph_uri: &str) -> Result<ExportRootExclus
     Ok(ExportRootExclusion { _permit: permit })
 }
 
-/// Persisted graph-level property identity carried by each user property's
-/// physical Lance field.  Historical consumers compare this authority rather
-/// than inferring property lifetime from a Lance field id or field position.
-pub(crate) const STABLE_PROPERTY_ID_METADATA_KEY: &str = "omnigraph.stable_property_id";
+pub(crate) use omnigraph_catalog::STABLE_PROPERTY_ID_METADATA_KEY;

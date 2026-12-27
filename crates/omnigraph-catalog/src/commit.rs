@@ -83,12 +83,24 @@ const DETACHED_VERSION_RETRIES: u32 = 20;
 /// Write `rows` as the hot row set of `dataset`'s version + 1, and `cold` as
 /// a cold fragment of that version. The schema metadata carries over from
 /// the admitted graph. Returns the hot batch beside the new version.
+#[cfg(test)]
 pub(crate) async fn overwrite(
     dataset: Dataset,
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
 ) -> Result<(Dataset, RecordBatch)> {
-    overwrite_placed(dataset, rows, cold, Placement::Linear).await
+    overwrite_placed(dataset, rows, cold, Placement::Linear, &[]).await
+}
+
+/// [`overwrite`] with `metadata` entries set on the new version's schema, the
+/// commit point's own keys: none on the chain.
+pub(crate) async fn overwrite_with_metadata(
+    dataset: Dataset,
+    rows: &ManifestRows,
+    cold: Option<&LineageRegistry>,
+    metadata: &[(String, String)],
+) -> Result<(Dataset, RecordBatch)> {
+    overwrite_placed(dataset, rows, cold, Placement::Linear, metadata).await
 }
 
 /// Write `rows` as the hot row set of a detached version of `dataset`'s
@@ -100,7 +112,7 @@ pub(crate) async fn overwrite_detached(
     rows: &ManifestRows,
     properties: HashMap<String, String>,
 ) -> Result<(Dataset, RecordBatch)> {
-    overwrite_placed(dataset, rows, None, Placement::Detached { properties }).await
+    overwrite_placed(dataset, rows, None, Placement::Detached { properties }, &[]).await
 }
 
 /// Write `entries` into the config map of `dataset`'s version + 1 over `rows`,
@@ -121,6 +133,7 @@ pub(crate) async fn overwrite_config(
             entries,
             properties,
         },
+        &[],
     )
     .await
 }
@@ -130,9 +143,10 @@ async fn overwrite_placed(
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
     placement: Placement,
+    metadata: &[(String, String)],
 ) -> Result<(Dataset, RecordBatch)> {
     let probe = ManifestRequestProbe::new();
-    overwrite_probed(dataset, rows, cold, placement, probe.clone())
+    overwrite_probed(dataset, rows, cold, placement, metadata, probe.clone())
         .await
         .map_err(|error| {
             // Every failure before the conditional manifest create, and one
@@ -152,6 +166,7 @@ async fn overwrite_probed(
     rows: &ManifestRows,
     cold: Option<&LineageRegistry>,
     placement: Placement,
+    extra_metadata: &[(String, String)],
     probe: ManifestRequestProbe,
 ) -> Result<(Dataset, RecordBatch)> {
     let loaded = guard_stamp(&dataset)?;
@@ -160,6 +175,11 @@ async fn overwrite_probed(
     let mut metadata = dataset.schema().metadata.clone();
     let (stamp_key, stamp_value) = stamp_entry(written);
     metadata.insert(stamp_key, stamp_value);
+    #[cfg(any(test, feature = "dst"))]
+    metadata.remove(crate::migrations::DRAINED_THROUGH_KEY);
+    for (key, value) in extra_metadata {
+        metadata.insert(key.clone(), value.clone());
+    }
     let schema = manifest_storage_schema(metadata.clone());
     let batch = compact_to_storage(&rows.to_batch()?, &schema)?;
     let dataset = Arc::new(dataset);

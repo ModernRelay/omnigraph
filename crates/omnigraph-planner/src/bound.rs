@@ -27,7 +27,10 @@ use crate::physical::{NodeId, PhysicalPlan};
 /// fingerprints. Version 11 adds to version 10 a literal arm for an integer
 /// outside the `i64` range, carried as its decimal text. Version 12 adds to
 /// version 11 every node's row estimate record (`estimate`) under its
-/// properties.
+/// properties. A version 12 plan's `fanout` record follows the replay
+/// envelope's version (`REPLAY_VERSION`): under envelope 1 it counts an
+/// undirected hop's edges once, under envelope 2 at both of their ends, with
+/// the input's rows per source in `ceiling`.
 pub const BOUND_PLAN_VERSION: u32 = omnigraph_formats::engine::bound::V12;
 
 /// The envelope omits top-level `plan` and `values` so unversioned readers reject it.

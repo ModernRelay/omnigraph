@@ -23,6 +23,7 @@
 //! front (RustFS in CI) and skips, naming why, for AWS itself or an HTTPS
 //! endpoint. It needs its own process because the child re-executes this
 //! binary.
+#![recursion_limit = "512"]
 
 mod helpers;
 

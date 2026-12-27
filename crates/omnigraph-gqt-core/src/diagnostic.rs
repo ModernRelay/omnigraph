@@ -121,7 +121,7 @@ impl CaseErrorCode {
                 "every line before the first section is a header `# <key>: <value>`"
             }
             CaseErrorCode::UnknownHeaderKey => {
-                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer"
+                "a header key is one of issue, red_on, notes, traversal, csv_slice_bytes, overwrite_chunk_rows, writer, catalog"
             }
             CaseErrorCode::DuplicateHeader => "a header key appears at most once",
             CaseErrorCode::MissingIssue => {
@@ -181,7 +181,7 @@ impl CaseErrorCode {
                 "`--- bind commit $name` follows a write expected to succeed, once per name, with no body"
             }
             CaseErrorCode::UnboundName => {
-                "a `${name}` operand, a `snapshot: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
+                "a `${name}` operand, a `snapshot: $name`, an `if_commit: $name` or a `from commit ${name}` names a commit bound by an earlier `--- bind commit $name`"
             }
             CaseErrorCode::SubstitutionPlacement => {
                 "`${...}` appears only in a params or expect body and names the enclosing loop's variable or a bound commit, or is `${branch}` in a branches recipe; a `${` in the branches header is refused as on any section header; a `# <key>: <value>` header before the first section is outside this rule; the name a `--- bench` section sweeps is replaced by its value before anything is parsed"

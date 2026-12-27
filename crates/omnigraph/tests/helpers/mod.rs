@@ -5,6 +5,7 @@ pub mod cost;
 pub mod expand_projection;
 #[cfg(feature = "failpoints")]
 pub mod failpoint;
+pub mod moved_root;
 pub mod recovery;
 pub mod transfer_aggregation;
 pub mod wide_rows;
@@ -828,15 +829,16 @@ pub fn s3_test_graph_uri(suite: &str) -> Option<String> {
 /// publish that table head. No public write path creates a ranged descriptor,
 /// so the fixture writes it raw. The schema must be exactly
 /// `Document { title: String @key, content: Blob? }`. Returns the table URI.
+///
+/// The published version names no transaction, as no engine write leaves one. A Blob
+/// read and a fingerprint refuse it until an engine write, such as `ensure_indices`.
 #[cfg(feature = "failpoints")]
 pub async fn seed_ranged_external_blob_row(db: &Omnigraph, uri: &str) -> String {
     write_ranged_external_blob_row(db, uri, 4, 8).await
 }
 
 /// Replace the `ranged` row written by [`seed_ranged_external_blob_row`] with
-/// one naming the same object through another byte range, in one graph
-/// commit. Call it before any engine write to `Document`: it writes the
-/// table's linear head, which is the published version only until then.
+/// one naming the same object through another byte range.
 #[cfg(feature = "failpoints")]
 pub async fn replace_ranged_external_blob_range(
     db: &Omnigraph,
@@ -865,12 +867,10 @@ async fn write_ranged_external_blob_row(
         .unwrap()
         .clone();
     let table_uri = format!("{uri}/{}", entry.dataset_path);
+    if entry.version_metadata.staged_version().is_some() {
+        forge_linear_head_from_pin(db, "main", "node:Document", 0).await;
+    }
     let mut raw = lance::Dataset::open(&table_uri).await.unwrap();
-    assert_eq!(
-        raw.version().version,
-        entry.published_dataset_version,
-        "the ranged-descriptor fixture writes the linear head, which must be the published version"
-    );
     raw.delete("__id = 'ranged'").await.unwrap();
     let logical_schema = arrow_schema::Schema::from(raw.schema());
     let mut descriptor_builder = BlobDescriptorArrayBuilder::new("content");

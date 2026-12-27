@@ -624,7 +624,7 @@ fn external_store_admission_refuses_before_workers() {
                 text.split_once("--- query").unwrap().0
             ),
             Some(uri.as_str()),
-            "--store cannot be combined",
+            "a store is a local path or an s3:// prefix",
         ),
         (
             text.replace("storage: local-filesystem", "storage: s3-compatible"),
@@ -680,6 +680,794 @@ fn external_store_admission_refuses_before_workers() {
         .block_on(omnigraph_gqt::run_case(case, false))
         .unwrap_err();
     assert!(error.contains("requires --store"), "{error}");
+}
+
+/// The second publisher is a runner input: a spelling the runner does not know
+/// is `invalid_case` before any worker, and so is the log on a root supplied
+/// through `--store` that was not born on it.
+#[test]
+fn second_publisher_input_refusals_land_before_workers() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let case = root.join("tests/fixtures/runner/external_store.gqt");
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    std::fs::create_dir(&store).unwrap();
+    let uri = format!("file://{}", store.display());
+    for (value, with_store, expected) in [
+        ("forwarder", false, "takes off or graph_log"),
+        ("graph_log", true, "was not born on the graph log"),
+    ] {
+        let args = if with_store {
+            vec!["--store", uri.as_str()]
+        } else {
+            Vec::new()
+        };
+        let output = run_under(Some(value), &case, dir.path(), &args);
+        assert_refused(&output, "invalid_case", expected);
+        assert!(
+            std::fs::read_dir(&store).unwrap().next().is_none(),
+            "the store root stays untouched"
+        );
+    }
+}
+
+const DIRECT: &str = "--- runner\ntimeout_ms: 60000\nenvironments:\n  - target: omnigraph-engine\n    storage: local-filesystem\n";
+const DST: &str = "--- runner\ntimeout_ms: 60000\nenvironments:\n  - target: omnigraph-engine-dst\n    storage: in-memory-object-store\n    seeds: [0]\n";
+
+/// A fixture of `people` rows, one commit each.
+fn fixture(people: usize) -> String {
+    format!(
+        "--- schema\nnode Person {{ name: String @key }}\n\n--- seed generate: v1 seed: 0\ntables:\n  - kind: node\n    name: Person\n    rows: {people}\n    commits: {people}\n    columns:\n      name: {{kind: key, prefix: p, width: 3}}\n"
+    )
+}
+
+/// Reads a root of `people` rows, adds one row and reads it after a restart;
+/// with `fixture` the case declares the root's rows itself.
+fn reading_case(runner: &str, fixture: &str, people: usize) -> String {
+    let count = |n: usize| {
+        format!(
+            "--- query\nquery q() {{ match {{ $p: Person }} return {{ count($p) as n }} }}\n--- expect unordered\n{{\"n\": {n}}}\n--- expect shape\nn: I64\n"
+        )
+    };
+    format!(
+        "# issue: none\n{runner}\n{fixture}\n{}\n--- mutate\nquery add() {{ insert Person {{ name: \"added\" }} }}\n--- expect affected: nodes=1 edges=0\n\n--- restart\n\n{}",
+        count(people),
+        count(people + 1)
+    )
+}
+
+fn store_only_case(runner: &str, people: usize) -> String {
+    reading_case(runner, "", people)
+}
+
+fn fixture_case(runner: &str, people: usize) -> String {
+    reading_case(runner, &fixture(people), people)
+}
+
+fn write_case(dir: &Path, name: &str, text: &str) -> std::path::PathBuf {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+/// The runner on `case` with its catalog input at `publisher`, `None` unset.
+fn run_under(
+    publisher: Option<&str>,
+    case: &Path,
+    artifacts: &Path,
+    args: &[&str],
+) -> std::process::Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+    command
+        .arg(case)
+        .arg("--artifacts")
+        .arg(artifacts)
+        .args(args);
+    match publisher {
+        Some(value) => command.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+        None => command.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+    };
+    command.output().unwrap()
+}
+
+fn assert_passed(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The run ended red under `code` with `expected` in its message, before any
+/// worker started.
+fn assert_refused(output: &std::process::Output, code: &str, expected: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{expected}: accepted");
+    assert!(stderr.contains(expected), "{expected}: {stderr}");
+    let summary = report(output).1;
+    assert_eq!(summary["code"], code, "{expected}: {summary}");
+    assert!(summary["attempts"].as_array().unwrap().is_empty());
+}
+
+/// The `GQT base:` line of a run: `built` or `found`, the root and the key.
+fn base_line(output: &std::process::Output) -> [String; 3] {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let line = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("GQT base: "))
+        .unwrap_or_else(|| panic!("no base line: {stdout}"));
+    let mut words = line.split(' ');
+    let mut word = || words.next().unwrap().to_owned();
+    let (outcome, root, key) = (word(), word(), word());
+    [outcome, root, key.strip_prefix("key=").unwrap().to_owned()]
+}
+
+/// The root of the base a fixture of `people` commits leaves in the fixture
+/// store `<dir>/<name>`.
+fn saved_root(publisher: Option<&str>, dir: &Path, name: &str, people: usize) -> String {
+    let case = write_case(dir, "fixture.gqt", &fixture_case(DIRECT, people));
+    let store = dir.join(name);
+    let output = run_under(publisher, &case, dir, &["--store", store.to_str().unwrap()]);
+    assert_passed(&output);
+    let [outcome, root, _] = base_line(&output);
+    assert_eq!(outcome, "built");
+    root
+}
+
+/// The base outlives the run that builds it, which no case can state.
+#[test]
+fn a_fixture_store_builds_a_base_once_and_finds_it_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let case = write_case(dir.path(), "first.gqt", &fixture_case(DIRECT, 3));
+    let other_steps = fixture_case(DIRECT, 3).replace("added", "another");
+    let other = write_case(dir.path(), "other.gqt", &other_steps);
+    let mut keys = Vec::new();
+    for publisher in [None, Some("graph_log")] {
+        let built = run_under(publisher, &case, dir.path(), &args);
+        assert_passed(&built);
+        let [outcome, root, key] = base_line(&built);
+        assert_eq!(outcome, "built");
+        let entry = Path::new(root.strip_prefix("file://").unwrap())
+            .parent()
+            .unwrap();
+        assert!(entry.join("base-manifest.json").is_file());
+        assert!(!entry.join("building.json").exists());
+        assert!(entry.ends_with(&key) && entry.starts_with(store.canonicalize().unwrap()));
+        assert_eq!(
+            entry.ancestors().nth(2).unwrap(),
+            store.canonicalize().unwrap().join("bases")
+        );
+        let before = listing(&runtime, &root);
+        for case in [&case, &other] {
+            let found = run_under(publisher, case, dir.path(), &args);
+            assert_passed(&found);
+            assert_eq!(
+                base_line(&found),
+                ["found".to_owned(), root.clone(), key.clone()]
+            );
+            let summary = report(&found).1;
+            assert_eq!(summary["fixture_base"]["built"], false);
+            assert_eq!(summary["attempts"][0]["input"]["base"], root);
+            assert!(!String::from_utf8_lossy(&found.stdout).contains("GQT replay: "));
+        }
+        assert_eq!(
+            listing(&runtime, &root),
+            before,
+            "the base is never written"
+        );
+        let clones = std::fs::read_dir(store.join("clones")).unwrap();
+        assert_eq!(clones.count(), 0, "a clone goes with its run");
+        keys.push(key);
+    }
+    assert_ne!(keys[0], keys[1], "the catalog is a term of the key");
+}
+
+#[test]
+fn a_base_is_looked_up_in_each_bases_location_and_built_in_the_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+    let (store, first, last) = (path("store"), path("first"), path("last"));
+    let case = write_case(dir.path(), "reading.gqt", &fixture_case(DIRECT, 2));
+    let both = ["--store", &store, "--bases", &first, "--bases", &last];
+    let missed = run_under(
+        None,
+        &case,
+        dir.path(),
+        &[&both[..], &["--no-build"]].concat(),
+    );
+    assert_refused(&missed, "invalid_case", "dataset_store_miss");
+    let built = run_under(None, &case, dir.path(), &both);
+    assert_passed(&built);
+    let [outcome, root, _] = base_line(&built);
+    assert_eq!(outcome, "built");
+    let last_location = Path::new(&last).canonicalize().unwrap();
+    let format = std::fs::read_dir(&last_location).unwrap().next().unwrap();
+    assert!(
+        root.starts_with(&format!("file://{}/", format.unwrap().path().display())),
+        "a bases location holds its formats straight under its root: {root}"
+    );
+    assert!(!Path::new(&store).join("bases").exists());
+    let swapped = [
+        "--store",
+        &store,
+        "--bases",
+        &last,
+        "--bases",
+        &first,
+        "--no-build",
+    ];
+    let found = run_under(None, &case, dir.path(), &swapped);
+    assert_passed(&found);
+    assert_eq!(base_line(&found)[..2], ["found".to_owned(), root]);
+}
+
+#[test]
+fn fixture_store_refusals_land_before_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let to_store = ["--store", store.to_str().unwrap()];
+    let bucket = ["--store", "s3://bucket/untouched"];
+    let plain = fixture_case(DIRECT, 2);
+    let schema = "node Person { name: String @key }";
+    let on_bucket = DIRECT.replace("local-filesystem", "s3-compatible");
+    let bucket_under_dst = DST.replace("in-memory-object-store", "s3-compatible");
+    let dst = fixture_case(DST, 2);
+    let held = plain.replacen("# issue: none\n", "# issue: none\n# writer: held\n", 1);
+    let unkeyed = plain.replace(schema, &format!("{schema}\nnode Note {{ text: String }}"));
+    let composite = plain.replace(
+        schema,
+        &format!("{schema}\nnode Note {{ a: String @key\n b: String\n @index(a, b) }}"),
+    );
+    let seam = plain.replace(
+        "--- mutate",
+        "--- seam\nat: publish.load_state\noccurrence: 1\naction: contention\nscope: next_step\n\n--- mutate",
+    );
+    let large = plain.replace(schema, &format!("// {}\n{schema}", "x".repeat(300_000)));
+    let invalid = "invalid_case";
+    let unsupported = "unsupported_environment";
+    let with = |more: &[&'static str]| -> Vec<&str> { [&to_store[..], more].concat() };
+    for (text, publisher, args, code, expected) in [
+        (
+            plain.clone(),
+            None,
+            vec!["--bases", "unused"],
+            invalid,
+            "--bases needs --store",
+        ),
+        (
+            plain.clone(),
+            None,
+            vec!["--no-build"],
+            invalid,
+            "--no-build needs --store",
+        ),
+        (
+            store_only_case(DIRECT, 2),
+            None,
+            with(&["--bases", "unused"]),
+            invalid,
+            "--bases is for a case with schema and seed",
+        ),
+        (
+            store_only_case(DIRECT, 2),
+            None,
+            with(&["--no-build"]),
+            invalid,
+            "--no-build is for a case with schema and seed",
+        ),
+        (
+            plain.clone(),
+            None,
+            with(&["--base", "file:///unused"]),
+            invalid,
+            "takes --bases",
+        ),
+        (
+            plain.clone(),
+            None,
+            with(&["--bases", "file:///unused"]),
+            invalid,
+            "--bases: invalid_store: `file:///unused`",
+        ),
+        (
+            plain.clone(),
+            None,
+            with(&["--bases", "s3://bucket/bases"]),
+            invalid,
+            "are not of one kind",
+        ),
+        (
+            held,
+            None,
+            with(&[]),
+            invalid,
+            "`# writer: held` cannot run on --store",
+        ),
+        (unkeyed, None, with(&[]), invalid, "node Note has no @key"),
+        (
+            composite,
+            None,
+            with(&[]),
+            invalid,
+            "node Note declares a composite index",
+        ),
+        (large, None, with(&[]), invalid, "exceeds 256 KiB"),
+        (seam, None, with(&[]), unsupported, "has no door for step 2"),
+        (
+            dst,
+            None,
+            bucket.to_vec(),
+            unsupported,
+            "a DST environment reads a base from a local directory",
+        ),
+        (
+            fixture_case(&bucket_under_dst, 2),
+            None,
+            with(&[]),
+            unsupported,
+            "a simulated bucket that starts empty",
+        ),
+        (
+            plain,
+            None,
+            bucket.to_vec(),
+            unsupported,
+            "does not match declared environment",
+        ),
+        (
+            fixture_case(&on_bucket, 2),
+            Some("graph_log"),
+            bucket.to_vec(),
+            invalid,
+            "takes a local fixture store",
+        ),
+    ] {
+        let case = write_case(dir.path(), "refused.gqt", &text);
+        let output = run_under(publisher, &case, dir.path(), &args);
+        assert_refused(&output, code, expected);
+        assert!(!store.exists(), "{expected}: made the store");
+    }
+
+    let graph = dir.path().join("graph");
+    std::fs::create_dir_all(graph.join("__manifest")).unwrap();
+    std::fs::write(graph.join("__manifest/entry"), "").unwrap();
+    let case = write_case(dir.path(), "refused.gqt", &fixture_case(DIRECT, 2));
+    let args = ["--store", graph.to_str().unwrap()];
+    let output = run_under(None, &case, dir.path(), &args);
+    assert_refused(&output, "invalid_case", "is the root of a graph");
+    assert_eq!(std::fs::read_dir(&graph).unwrap().count(), 1);
+
+    if !cfg!(tokio_unstable) {
+        let case = write_case(dir.path(), "refused.gqt", &fixture_case(DST, 2));
+        let output = run_under(None, &case, dir.path(), &to_store);
+        assert_refused(&output, unsupported, "DST runner is unavailable");
+        assert!(!store.exists());
+    }
+}
+
+fn clone_roots(store: &Path) -> usize {
+    std::fs::read_dir(store.join("clones")).map_or(0, |entries| entries.count())
+}
+
+#[test]
+fn a_mutating_case_leaves_the_base_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let case = write_case(dir.path(), "mutating.gqt", &fixture_case(DIRECT, 2));
+    let built = run_under(None, &case, dir.path(), &args);
+    assert_passed(&built);
+    let root = &base_line(&built)[1];
+    let before = listing(&runtime, root);
+    let found = run_under(None, &case, dir.path(), &args);
+    assert_passed(&found);
+    assert_eq!(person_names(&runtime, root, None, "main"), ["p000", "p001"]);
+    assert_eq!(listing(&runtime, root), before);
+    let replay = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg("--replay")
+        .arg(report(&found).0)
+        .output()
+        .unwrap();
+    assert_refused(
+        &replay,
+        "invalid_case",
+        "external-store invocations cannot replay",
+    );
+}
+
+/// Each pass counts the fixture's rows first, so a second pass on the first
+/// one's clone would count its writes.
+#[test]
+fn every_pass_of_a_free_running_block_gets_its_own_clone() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let block = "\n--- concurrent\na: query a() { insert Person { name: \"a\" } }\nb: query b() { insert Person { name: \"b\" } }\n--- expect\na: ok\nb: ok\n";
+    let text = fixture_case(DIRECT, 2) + block;
+    let case = write_case(dir.path(), "passes.gqt", &text);
+    let output = run_under(None, &case, dir.path(), &args);
+    assert_passed(&output);
+    let attempt = report(&output).1["attempts"][0].clone();
+    let clones = attempt["input"]["clones"].as_array().unwrap();
+    assert_eq!(clones.len(), 2, "one per session order: {clones:?}");
+    assert_ne!(clones[0], clones[1]);
+    let blocks = attempt["outcome"]["Ok"]["evidence"].as_array().unwrap();
+    let blocks = blocks.iter().filter(|row| row["kind"] == "mutation_result");
+    assert!(blocks.count() >= 2, "{attempt}");
+    assert_eq!(clone_roots(&store), 0);
+}
+
+#[test]
+fn a_failed_case_deletes_its_clone_and_keeps_the_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let text = fixture_case(DIRECT, 2);
+    let failing = write_case(
+        dir.path(),
+        "failing.gqt",
+        &text.replace("nodes=1", "nodes=7"),
+    );
+    let failed = run_under(None, &failing, dir.path(), &args);
+    assert!(!failed.status.success());
+    assert_eq!(report(&failed).1["code"], "assertion_failed");
+    assert_eq!(clone_roots(&store), 0);
+    let passing = write_case(dir.path(), "passing.gqt", &text);
+    let passed = run_under(None, &passing, dir.path(), &args);
+    assert_passed(&passed);
+    let [_, root, key] = base_line(&failed);
+    assert_eq!(base_line(&passed), ["found".to_owned(), root, key]);
+}
+
+#[cfg(tokio_unstable)]
+#[test]
+fn dst_seeds_read_through_one_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let runner = DST.replace("[0]", "[0, 42]");
+    let case = write_case(dir.path(), "seeds.gqt", &fixture_case(&runner, 40));
+    for publisher in [None, Some("graph_log")] {
+        let built = run_under(publisher, &case, dir.path(), &args);
+        assert_passed(&built);
+        let [outcome, root, _] = base_line(&built);
+        assert_eq!(outcome, "built");
+        let before = listing(&runtime, &root);
+        let found = run_under(publisher, &case, dir.path(), &args);
+        assert_passed(&found);
+        assert_eq!(base_line(&found)[0], "found");
+        for output in [&built, &found] {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(stdout.matches("GQT base: ").count(), 1, "{stdout}");
+            assert_eq!(stdout.matches("replay matched").count(), 2, "{stdout}");
+            let attempts = report(output).1["attempts"].clone();
+            let attempts = attempts.as_array().unwrap();
+            assert_eq!(attempts.len(), 4);
+            for attempt in attempts {
+                assert_eq!(attempt["input"]["store"], root);
+                let evidence = attempt["outcome"]["Ok"]["evidence"].as_array().unwrap();
+                let appended = evidence
+                    .iter()
+                    .find(|row| row["kind"] == "second_publisher")
+                    .map(|row| row["value"]["entries"].as_u64().unwrap());
+                assert_eq!(appended, publisher.map(|_| 1), "the insert alone");
+            }
+        }
+        assert_eq!(listing(&runtime, &root), before);
+    }
+    assert!(!store.join("clones").exists(), "a DST run takes no clone");
+}
+
+#[test]
+fn a_log_base_and_a_chain_base_have_two_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let both = DIRECT.to_string() + DST.split_once("environments:\n").unwrap().1;
+    let runner = if cfg!(tokio_unstable) { &both } else { DIRECT };
+    let case = write_case(dir.path(), "both.gqt", &fixture_case(runner, 3));
+    let [chain, log] = [None, Some("graph_log")].map(|publisher| {
+        let output = run_under(publisher, &case, dir.path(), &args);
+        assert_passed(&output);
+        let [outcome, root, key] = base_line(&output);
+        assert_eq!(outcome, "built");
+        let root = Path::new(root.strip_prefix("file://").unwrap());
+        let on_log = root.join("__log/entries").is_dir();
+        assert_eq!(on_log, publisher.is_some(), "{root:?}");
+        key
+    });
+    assert_ne!(chain, log);
+}
+
+#[test]
+fn two_runners_wanting_one_base_build_it_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let case = write_case(dir.path(), "shared.gqt", &fixture_case(DIRECT, 40));
+    let run = || run_under(None, &case, dir.path(), &args);
+    let outputs = std::thread::scope(|scope| {
+        [scope.spawn(run), scope.spawn(run)].map(|runner| runner.join().unwrap())
+    });
+    let mut outcomes = outputs.map(|output| {
+        assert_passed(&output);
+        base_line(&output)[0].clone()
+    });
+    outcomes.sort();
+    assert_eq!(outcomes, ["built", "found"]);
+}
+
+#[test]
+fn a_held_lease_is_refused_after_the_case_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let text = fixture_case(DIRECT, 2);
+    let case = write_case(dir.path(), "waiting.gqt", &text);
+    let built = run_under(None, &case, dir.path(), &args);
+    assert_passed(&built);
+    let root = base_line(&built)[1].clone();
+    let entry = Path::new(root.strip_prefix("file://").unwrap())
+        .parent()
+        .unwrap();
+    std::fs::remove_file(entry.join("base-manifest.json")).unwrap();
+    let refused = run_under(None, &case, dir.path(), &args);
+    assert_refused(&refused, "environment_changed", "dataset_store_unpublished");
+
+    std::fs::write(entry.join("building.json"), "{}").unwrap();
+    let hurried = text.replace("timeout_ms: 60000", "timeout_ms: 1500");
+    let case = write_case(dir.path(), "waiting.gqt", &hurried);
+    let started = std::time::Instant::now();
+    let refused = run_under(None, &case, dir.path(), &args);
+    assert_refused(&refused, "environment_changed", "dataset_store_busy");
+    assert!(started.elapsed() >= std::time::Duration::from_millis(1500));
+    assert!(entry.join("building.json").is_file(), "another run's lease");
+}
+
+/// Long type names on many branches fill the manifest with few commits.
+#[test]
+fn a_base_past_the_manifest_limit_is_refused_and_leaves_no_lease() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    let args = ["--store", store.to_str().unwrap()];
+    let long = "x".repeat(990);
+    let schema: String = (0..230)
+        .map(|n| format!("node T{n}{long} {{ k: String @key }}\n"))
+        .collect();
+    let branches = "--- branches generate: v1 seed: 0 count: 18 prefix: w from: main\ntables:\n  - kind: node\n    name: Person\n    rows: 1\n    commits: 1\n    columns:\n      name: {kind: key, prefix: \"${branch}-\", width: 3}\n";
+    let fixture = fixture(1).replace("\n\n--- seed", &format!("\n{schema}\n--- seed")) + branches;
+    let text = reading_case(DIRECT, &fixture, 1);
+    let case = write_case(dir.path(), "large.gqt", &text);
+    let output = run_under(None, &case, dir.path(), &args);
+    assert_refused(&output, "invalid_case", "the bound is 4194304");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("the base manifest is "), "{stderr}");
+    assert!(stderr.contains("is deleted"), "{stderr}");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let left = listing(&runtime, &format!("file://{}", store.display()));
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn a_case_of_the_other_catalog_builds_no_base() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = dir.path().join("store");
+    for (required, publisher) in [("chain", Some("graph_log")), ("log", None)] {
+        let header = format!("# issue: none\n# catalog: {required}\n");
+        let text = fixture_case(DIRECT, 2).replacen("# issue: none\n", &header, 1);
+        let case = write_case(dir.path(), "reading.gqt", &text);
+        let args = ["--store", store.to_str().unwrap()];
+        let output = run_under(publisher, &case, dir.path(), &args);
+        assert_passed(&output);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("GQT not run: reading: "), "{stdout}");
+        assert!(!store.exists(), "{required}: made the store");
+    }
+}
+
+/// Forty commits cross the log's snapshot and hint intervals, so the reads of
+/// the saved root start from both.
+#[test]
+fn a_saved_log_born_store_runs_on_the_direct_engine_under_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = saved_root(Some("graph_log"), dir.path(), "graph", 40);
+    let root = Path::new(uri.strip_prefix("file://").unwrap());
+    assert!(root.join("__log/entries").is_dir());
+    assert!(root.join("__log/hint.json").is_file());
+    let case = write_case(dir.path(), "direct.gqt", &store_only_case(DIRECT, 40));
+    let output = run_under(Some("graph_log"), &case, dir.path(), &["--store", &uri]);
+    assert_passed(&output);
+    let evidence = report(&output).1["attempts"][0]["outcome"]["Ok"]["evidence"].clone();
+    assert!(
+        evidence
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|event| event["kind"] == "second_publisher" && event["value"]["entries"] == 1),
+        "the insert appends to the saved log: {evidence}"
+    );
+}
+
+#[cfg(tokio_unstable)]
+#[test]
+fn a_saved_log_born_store_under_dst_is_read_through_and_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let uri = saved_root(Some("graph_log"), dir.path(), "graph", 40);
+    let before = listing(&runtime, &uri);
+    let case = write_case(dir.path(), "reading.gqt", &store_only_case(DST, 40));
+    let output = run_under(Some("graph_log"), &case, dir.path(), &["--store", &uri]);
+    assert_passed(&output);
+    assert_eq!(report(&output).1["attempts"].as_array().unwrap().len(), 2);
+    assert_eq!(listing(&runtime, &uri), before, "the root is never written");
+}
+
+#[test]
+fn a_store_of_the_other_catalog_is_refused_before_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let chain = saved_root(None, dir.path(), "chain", 2);
+    let log = saved_root(Some("graph_log"), dir.path(), "log", 2);
+    let clone = format!("file://{}/clone", dir.path().display());
+    let case = write_case(dir.path(), "reading.gqt", &store_only_case(DIRECT, 2));
+    let born_on_chain = "was not born on the graph log";
+    let born_on_log =
+        "was born on the graph log; run it under OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log";
+    let before = [listing(&runtime, &chain), listing(&runtime, &log)];
+    for (publisher, args, expected) in [
+        (Some("graph_log"), vec!["--store", &chain], born_on_chain),
+        (None, vec!["--store", &log], born_on_log),
+        (Some("off"), vec!["--store", &log], born_on_log),
+        (
+            Some("graph_log"),
+            vec!["--store", &clone, "--base", &chain],
+            born_on_chain,
+        ),
+        (None, vec!["--store", &clone, "--base", &log], born_on_log),
+    ] {
+        let output = run_under(publisher, &case, dir.path(), &args);
+        assert_refused(&output, "invalid_case", expected);
+    }
+    assert_eq!([listing(&runtime, &chain), listing(&runtime, &log)], before);
+    let bucket = write_case(
+        dir.path(),
+        "bucket.gqt",
+        &store_only_case(&DIRECT.replace("local-filesystem", "s3-compatible"), 2),
+    );
+    let output = run_under(
+        Some("graph_log"),
+        &bucket,
+        dir.path(),
+        &["--store", "s3://bucket/untouched"],
+    );
+    assert_refused(&output, "invalid_case", "covers a file:// directory alone");
+}
+
+#[test]
+fn a_clone_of_a_log_born_base_runs_under_the_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let base = saved_root(Some("graph_log"), dir.path(), "base", 40);
+    std::fs::create_dir(dir.path().join("clone")).unwrap();
+    let clone = format!("file://{}/clone", dir.path().display());
+    let before = listing(&runtime, &base);
+    let case = write_case(dir.path(), "reading.gqt", &store_only_case(DIRECT, 40));
+    let args = ["--store", clone.as_str(), "--base", base.as_str()];
+    assert_passed(&run_under(Some("graph_log"), &case, dir.path(), &args));
+    assert_eq!(
+        listing(&runtime, &base),
+        before,
+        "the base is never written"
+    );
+    assert!(
+        listing(&runtime, &clone)
+            .iter()
+            .any(|(name, _, _)| name.starts_with("__log/entries/")),
+        "the clone's insert is an entry of its own log"
+    );
+}
+
+/// A `# catalog:` header is a requirement and selects nothing: under the other
+/// catalog the runner plans the case's executions, runs none and passes.
+#[test]
+fn a_case_of_the_other_catalog_is_planned_and_not_run() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let text =
+        std::fs::read_to_string(root.join("cases/second_merge_of_merged_branch.gqt")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    for (required, input) in [("chain", Some("graph_log")), ("log", None)] {
+        let path = dir.path().join(format!("requires_{required}.gqt"));
+        let header = format!("# issue: none\n# catalog: {required}\n");
+        std::fs::write(&path, text.replacen("# issue: none\n", &header, 1)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        command.arg(&path).arg("--artifacts").arg(dir.path());
+        match input {
+            Some(value) => command.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+            None => command.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+        };
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{required}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = format!("GQT not run: requires_{required}: its `# catalog: {required}`");
+        assert!(stdout.contains(&line), "{stdout}");
+        assert!(
+            !stdout.contains("GQT replay: "),
+            "nothing ran, so nothing replays: {stdout}"
+        );
+        let summary = report(&output).1;
+        assert!(summary["attempts"].as_array().unwrap().is_empty());
+        let not_run = summary["not_run"].as_array().unwrap();
+        assert_eq!(not_run.len(), summary["planned"].as_array().unwrap().len());
+        assert!(
+            not_run
+                .iter()
+                .all(|entry| entry["reason"]["kind"] == "unselected"),
+            "{not_run:?}"
+        );
+        let mut wrong = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"));
+        wrong.arg(&path).args(["--seed", "7"]);
+        match input {
+            Some(value) => wrong.env(omnigraph_gqt::SECOND_PUBLISHER_ENV, value),
+            None => wrong.env_remove(omnigraph_gqt::SECOND_PUBLISHER_ENV),
+        };
+        let refused = wrong.output().unwrap();
+        assert!(!refused.status.success(), "{required}: a wrong selector");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr)
+                .contains("--seed requires --target or --storage"),
+            "{required}: {}",
+            String::from_utf8_lossy(&refused.stderr)
+        );
+    }
+}
+
+/// Under the log a served run is refused before any request: no count is
+/// defined for an execution that reaches the engine through a server's routes.
+#[test]
+fn second_publisher_refuses_a_served_run_before_any_request() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("cases/dst_restart_preserves_rows.gqt");
+    let output = Command::new(env!("CARGO_BIN_EXE_omnigraph-gqt"))
+        .arg(path)
+        .args(["--server", "http://127.0.0.1:1", "--graph", "g"])
+        .env(omnigraph_gqt::SECOND_PUBLISHER_ENV, "graph_log")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("covers no served case"), "{stderr}");
+    assert!(report(&output).1["attempts"].as_array().unwrap().is_empty());
+}
+
+/// In process the catalog is the chain, so a case that requires the log is
+/// not run there: its wrong row is never judged.
+#[test]
+fn a_case_that_requires_the_log_is_not_run_in_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("requires_log.gqt");
+    let text = concat!(
+        "# issue: none\n# catalog: log\n\n",
+        "--- runner\ntimeout_ms: 10000\nenvironments:\n",
+        "  - target: omnigraph-engine\n    storage: local-filesystem\n\n",
+        "--- schema\nnode Person {\n    name: String @key\n}\n\n",
+        "--- seed\n{\"type\":\"Person\",\"data\":{\"name\":\"alice\"}}\n\n",
+        "--- query\nquery q() { match { $p: Person } return { count($p) as n } }\n\n",
+        "--- expect unordered\n{\"n\": 2}\n\n--- expect shape\nn: I64\n",
+    );
+    std::fs::write(&path, text).unwrap();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(omnigraph_gqt::run_case(path, false))
+        .expect("the case is planned and not run");
 }
 
 #[test]
@@ -1636,6 +2424,46 @@ fn measure_counts_schema_contract_requests_issue_817() {
             "step {step}: the schema contract is inline in the catalog"
         );
     }
+    let mut ordinals: std::collections::BTreeMap<&str, std::collections::BTreeSet<u64>> =
+        Default::default();
+    let mut written = std::collections::BTreeSet::new();
+    for group in measurements {
+        for request in group["value"]["log"].as_array().unwrap() {
+            let path = request["path"].as_str().unwrap();
+            let object = request.get("object").and_then(serde_json::Value::as_u64);
+            assert_eq!(
+                object.is_some(),
+                path.contains("<uuid>") || path.contains("<ulid>"),
+                "`object` is on a redacted name and on no other: {request}"
+            );
+            let Some(object) = object else { continue };
+            ordinals.entry(path).or_default().insert(object);
+            match request["verb"].as_str().unwrap() {
+                "put" => assert!(
+                    written.insert((path, object)),
+                    "two puts on {path} object {object}: a uuid-named object is written \
+                     once, so a count that restarts in every group gives two objects one ordinal"
+                ),
+                "get" | "head" => assert!(
+                    written.contains(&(path, object)),
+                    "{path} object {object} is read and no earlier put carries that \
+                     ordinal: one object has two ordinals"
+                ),
+                _ => {}
+            }
+        }
+    }
+    for (path, seen) in &ordinals {
+        assert!(
+            seen.iter().copied().eq(1..=seen.len() as u64),
+            "{path}: the ordinals of the whole run are 1..n, got {seen:?}"
+        );
+    }
+    assert!(
+        ordinals.values().any(|seen| seen.len() > 1),
+        "three commits leave several objects under one redacted name; with one each the \
+         checks above compare nothing"
+    );
     let io_counts = |slot: &str, step: u64| -> serde_json::Value {
         summary["attempts"][0]["outcome"]["Ok"]["evidence"]
             .as_array()
@@ -1906,6 +2734,46 @@ fn clone_cases_run_against_a_bucket() {
         omnigraph::storage::storage_for_uri(&root)
             .unwrap()
             .delete_prefix(&root)
+            .await
+            .unwrap();
+    });
+}
+
+#[test]
+fn fixture_store_runs_against_a_bucket() {
+    let Ok(bucket) = std::env::var("OMNIGRAPH_S3_TEST_BUCKET") else {
+        eprintln!("skipping s3 fixture store: OMNIGRAPH_S3_TEST_BUCKET is not set");
+        return;
+    };
+    let prefix = std::env::var("OMNIGRAPH_S3_TEST_PREFIX")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "omnigraph-itests".to_string());
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let store = format!("s3://{bucket}/{prefix}/gqt-fixture-store/{unique}");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let runner = DIRECT.replace("local-filesystem", "s3-compatible");
+    let case = write_case(dir.path(), "bucket.gqt", &fixture_case(&runner, 2));
+    let built = run_under(None, &case, dir.path(), &["--store", &store]);
+    assert_passed(&built);
+    let [outcome, root, key] = base_line(&built);
+    assert_eq!(outcome, "built");
+    let before = listing(&runtime, &root);
+    let found = run_under(None, &case, dir.path(), &["--store", &store]);
+    assert_passed(&found);
+    assert_eq!(base_line(&found), ["found".to_owned(), root.clone(), key]);
+    assert_eq!(listing(&runtime, &root), before);
+    assert!(listing(&runtime, &format!("{store}/clones")).is_empty());
+    let graph = run_under(None, &case, dir.path(), &["--store", &root]);
+    assert_refused(&graph, "invalid_case", "is the root of a graph");
+    runtime.block_on(async {
+        omnigraph::storage::storage_for_uri(&store)
+            .unwrap()
+            .delete_prefix(&store)
             .await
             .unwrap();
     });

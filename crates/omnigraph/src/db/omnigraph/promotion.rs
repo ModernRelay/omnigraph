@@ -5,7 +5,7 @@
 use crate::db::manifest::DatasetEntry;
 use crate::db::omnigraph::Omnigraph;
 use crate::error::{OmniError, Result};
-use crate::instrumentation::{VersionResolution, open_dataset, table_wrapper};
+use crate::instrumentation::{VersionResolution, open_dataset_to_retain, table_wrapper};
 use crate::storage_layer::SnapshotHandle;
 
 /// Where a table's versions live: the dataset root for main, the native
@@ -23,14 +23,27 @@ pub(crate) fn table_location(full_path: &str, table_branch: Option<&str>) -> Str
     }
 }
 
-/// Open one version of a table, or `None` when that version is reclaimed.
+/// Open the latest version of a table for `cleanup`, whoever wrote it.
+pub(crate) async fn open_latest(db: &Omnigraph, location: &str) -> Result<SnapshotHandle> {
+    open_dataset_to_retain(
+        location,
+        VersionResolution::Latest,
+        Some(&db.read_caches().session),
+        table_wrapper(),
+    )
+    .await
+    .map(SnapshotHandle::new)
+}
+
+/// Open one version of a table for `cleanup`, whoever wrote it, or `None` when that
+/// version is reclaimed.
 pub(crate) async fn open_at(
     db: &Omnigraph,
     location: &str,
     version: u64,
 ) -> Result<Option<SnapshotHandle>> {
     let session = db.read_caches().session.clone();
-    match open_dataset(
+    match open_dataset_to_retain(
         location,
         VersionResolution::At(version),
         Some(&session),

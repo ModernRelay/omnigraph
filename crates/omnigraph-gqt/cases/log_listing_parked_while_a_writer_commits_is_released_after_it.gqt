@@ -1,0 +1,36 @@
+# issue: none
+# catalog: log
+# notes: A reader is held at its listing of the log while a writer commits one entry. Released, the listing
+# notes: returns that entry's name and the reader ends: the block does not starve, and the reader does not
+# notes: finish without its `list` entry.
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+}
+--- seed
+{"type":"Person","data":{"name":"alice"}}
+--- mutate
+query add_bob() { insert Person { name: "bob" } }
+--- expect affected: nodes=1 edges=0
+--- concurrent scripted
+r1: query all() { match { $p: Person } return { $p.name } }
+w1: query add_carol() { insert Person { name: "carol" } }
+order: r1 park list __log/entries, w1 start, w1, r1 list __log/entries, r1
+--- expect
+r1: ok
+w1: ok
+--- query
+query all() { match { $p: Person } return { $p.name } }
+--- expect unordered
+{"p.name":"alice"}
+{"p.name":"bob"}
+{"p.name":"carol"}
+--- expect shape
+p.name: String

@@ -133,8 +133,8 @@ gives a [session setting](index.md#session-settings) a value for the run of
 `query`, `mutate`, `branch merge`, `commit changes`, `changes poll`, and `load`.
 The source may instead be one branch statement, `mutate -e
 'branch create b0'` or `query -e 'branch list'` (writes through `mutate`, the
-listing through `query`; no `--branch`, `--snapshot`, `--if-commit`, name, or
-params; see [Work with branches](index.md#work-with-branches)), or one
+listing through `query`; no `--branch`, `--snapshot`, `--from`, `--if-commit`,
+name, or params; see [Work with branches](index.md#work-with-branches)), or one
 `explain` statement, `query -e 'explain query q() { … }'`, answering the plan
 as rows under the query's own target and params; see [Explain](../queries/explain.md).
 
@@ -220,7 +220,7 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 commit. Any intervening commit on the branch invalidates the condition, even
 when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
 If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
-JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
+JSON output includes `precondition_failure` with `expected`, optional `actual` commit ids and the `branch` whose head was compared. Re-read that branch before choosing a new condition. `mutate --from <BASE>` creates a missing `--branch` from that base before the write, and with `--if-commit` only while the base is at that commit; `--json` output then carries `base_branch` and `branch_created`. See [create the branch with the first write](../mutations/conditional.md#create-the-branch-with-the-first-write).
 
 ## Storage upgrade
 

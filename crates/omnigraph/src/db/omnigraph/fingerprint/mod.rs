@@ -366,8 +366,8 @@ impl Omnigraph {
             // A snapshot without attached read caches opens each exact pin
             // afresh, including historical pins that cleanup may have removed.
             let ds = cut.snapshot.open_lance_dataset(key).await?;
-            let verified = verify_pin(entry, &ds)?;
             let declared = schema_for_table_key(&catalog, key)?;
+            verify_pin(entry, &ds, &declared)?;
             crate::engine::check_stored_schema(
                 &ds,
                 &declared,
@@ -378,14 +378,10 @@ impl Omnigraph {
             let content_digest = if mode == FingerprintMode::Flat {
                 flat(&ty, entry, &ds, &mut stats).await?
             } else {
-                let eligible = if verified {
-                    bases.as_mut_slice()
-                } else {
-                    stats.fallbacks += u64::from(!bases.is_empty());
-                    &mut []
-                };
-                let tree =
-                    Box::pin(evaluate(&ty, entry, &ds, &cut, eligible, bytes, &mut stats)).await?;
+                let tree = Box::pin(evaluate(
+                    &ty, entry, &ds, &declared, &cut, &mut bases, bytes, &mut stats,
+                ))
+                .await?;
                 bytes += tree.bytes;
                 limit("fingerprint_tree_bytes", tree::MAX_TREE_BYTES, bytes)?;
                 let digest = tree.check(entry)?;
@@ -425,25 +421,21 @@ impl Omnigraph {
     }
 }
 
-// Reuse requires positive evidence of the exact manifest. A linear pin
-// on a store without ETags still permits a scan.
-fn verify_pin(entry: &DatasetEntry, ds: &Dataset) -> Result<bool> {
-    let metadata = &entry.version_metadata;
-    if metadata.e_tag().is_none() && metadata.transaction_uuid().is_none() {
-        return Ok(false);
-    }
-    if !metadata.witnesses(ds) {
+// A digest, and every later reuse of it, needs positive evidence of the exact manifest.
+fn verify_pin(entry: &DatasetEntry, ds: &Dataset, declared: &Schema) -> Result<()> {
+    if !entry.witnesses(ds, declared) {
         return Err(OmniError::manifest(
             "fingerprint table pin differs from its manifest",
         ));
     }
-    Ok(true)
+    Ok(())
 }
 
 async fn evaluate(
     ty: &Type<'_>,
     entry: &DatasetEntry,
     ds: &Dataset,
+    declared: &Schema,
     cut: &Cut,
     bases: &mut [Base],
     prior: u64,
@@ -467,12 +459,15 @@ async fn evaluate(
             continue;
         }
         let source = match snapshot.open_lance_dataset(key).await {
-            Ok(ds) => Some(ds),
+            Ok(ds) => {
+                // A base has the same accepted schema as `cut`.
+                verify_pin(base, &ds, declared)?;
+                Some(ds)
+            }
             Err(OmniError::HistoricalVersionReclaimed { .. }) => None,
             Err(error) => return Err(error),
         };
         if let Some(source) = source
-            && verify_pin(base, &source)?
             && let Some((before, after)) = candidate_batches(base, entry, &source, ds).await?
         {
             let mut builder = Builder::from_base(tree);
@@ -603,17 +598,19 @@ mod tests {
         );
         let cut = db.fingerprint_cut(head.clone()).await.unwrap();
         let ds = cut.snapshot.open_lance_dataset("node:A").await.unwrap();
+        let catalog = db.accepted_catalog_for_snapshot(&cut.snapshot).await;
+        let declared = schema_for_table_key(&catalog.unwrap().0, "node:A").unwrap();
         let mut entry = cut.snapshot.dataset("node:A").unwrap().clone();
         let mut pin = serde_json::to_value(&entry.version_metadata).unwrap();
         pin["e_tag"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        assert!(verify_pin(&entry, &ds).unwrap());
+        verify_pin(&entry, &ds, &declared).unwrap();
         pin["transaction_uuid"] = "foreign".into();
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        assert!(verify_pin(&entry, &ds).is_err());
+        assert!(verify_pin(&entry, &ds, &declared).is_err());
         pin["transaction_uuid"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin).unwrap();
-        assert!(!verify_pin(&entry, &ds).unwrap());
+        assert!(verify_pin(&entry, &ds, &declared).is_err());
 
         {
             let mut images = db.read_caches.fingerprints.0.lock().unwrap();

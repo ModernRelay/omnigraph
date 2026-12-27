@@ -1,0 +1,85 @@
+# issue: none
+# catalog: chain
+# notes: A mutation that names a base creates its branch, and its own publication then lands while
+# notes: the acknowledgement and the read back both fail: it answers in doubt, and the branch holds
+# notes: the write. The same request sent again is refused by that branch's head, so the write is
+# notes: not applied twice. The seam's occurrence counts the chain's publications: the create is
+# notes: the first and the write the second.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- mutate
+query add_bob() {
+    insert Person { name: "bob", age: 41 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $c
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 2
+action: fail
+scope: next_step
+
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: review from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: outcome is in doubt
+
+--- query branch: review
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "bob"}
+{"p.name": "carol"}
+
+--- expect shape
+p.name: String
+
+--- mutate branch: review from: main if_commit: $c
+query add_carol() {
+    insert Person { name: "carol", age: 22 }
+}
+
+--- expect error: precondition failed on branch 'review'
+
+--- query
+query people() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+{"p.name": "bob"}
+
+--- expect shape
+p.name: String

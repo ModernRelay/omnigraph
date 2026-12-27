@@ -1,0 +1,165 @@
+# issue: none
+# red_on: 53a45354: the hop out of the one author printed `rows 12 estimate` where 144 rows flow, the two undirected expands printed a directed hop's rows, 12 and 1, and the hop after an undirected one printed 12 where 21 rows flow.
+# notes: One author wrote twelve papers, and each paper cites the next: p01 cites
+# notes: p02, up to p11 citing p12. An expand's estimate is its input times the
+# notes: edges a source holds, capped at the edges its sources hold. Step 1: the
+# notes: twelve rows that reach the second hop all hold the one author, so each
+# notes: row emits her twelve edges again, 144 rows, where a cap for distinct
+# notes: sources stops at twelve. Step 2: an undirected hop reaches every citation
+# notes: from both of its papers, 22 rows over 11 edges. Step 3: the same hop one
+# notes: way keeps a directed hop's estimate, one row a paper. Step 4: five
+# notes: undirected hops from one paper double their rows until they hold every
+# notes: paper, where ten are within reach. Step 5: the 22 rows of an undirected
+# notes: hop hold twelve papers, two rows a paper rounded up, so the next hop is
+# notes: capped at twice its eleven edges, 22, where 21 rows flow.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Author {
+    name: String @key
+}
+
+node Paper {
+    slug: String @key
+}
+
+edge Wrote: Author -> Paper
+edge Cites: Paper -> Paper
+
+--- seed
+{"type":"Author","data":{"name":"ada"}}
+{"type":"Paper","data":{"slug":"p01"}}
+{"type":"Paper","data":{"slug":"p02"}}
+{"type":"Paper","data":{"slug":"p03"}}
+{"type":"Paper","data":{"slug":"p04"}}
+{"type":"Paper","data":{"slug":"p05"}}
+{"type":"Paper","data":{"slug":"p06"}}
+{"type":"Paper","data":{"slug":"p07"}}
+{"type":"Paper","data":{"slug":"p08"}}
+{"type":"Paper","data":{"slug":"p09"}}
+{"type":"Paper","data":{"slug":"p10"}}
+{"type":"Paper","data":{"slug":"p11"}}
+{"type":"Paper","data":{"slug":"p12"}}
+{"edge":"Wrote","from":"ada","to":"p01"}
+{"edge":"Wrote","from":"ada","to":"p02"}
+{"edge":"Wrote","from":"ada","to":"p03"}
+{"edge":"Wrote","from":"ada","to":"p04"}
+{"edge":"Wrote","from":"ada","to":"p05"}
+{"edge":"Wrote","from":"ada","to":"p06"}
+{"edge":"Wrote","from":"ada","to":"p07"}
+{"edge":"Wrote","from":"ada","to":"p08"}
+{"edge":"Wrote","from":"ada","to":"p09"}
+{"edge":"Wrote","from":"ada","to":"p10"}
+{"edge":"Wrote","from":"ada","to":"p11"}
+{"edge":"Wrote","from":"ada","to":"p12"}
+{"edge":"Cites","from":"p01","to":"p02"}
+{"edge":"Cites","from":"p02","to":"p03"}
+{"edge":"Cites","from":"p03","to":"p04"}
+{"edge":"Cites","from":"p04","to":"p05"}
+{"edge":"Cites","from":"p05","to":"p06"}
+{"edge":"Cites","from":"p06","to":"p07"}
+{"edge":"Cites","from":"p07","to":"p08"}
+{"edge":"Cites","from":"p08","to":"p09"}
+{"edge":"Cites","from":"p09","to":"p10"}
+{"edge":"Cites","from":"p10","to":"p11"}
+{"edge":"Cites","from":"p11","to":"p12"}
+
+--- query
+query papers_sharing_an_author() {
+    match {
+        $p: Paper
+        $a wrote $p
+        $a wrote $q
+    }
+    return { count($q) as pairs }
+}
+
+--- expect unordered
+{"pairs":144}
+
+--- expect shape
+pairs: I64
+
+--- expect plan
+scan Paper as $p: rows 12 exact
+expand $p Wrote $a: rows 12 estimate
+expand $a Wrote $q: rows 144 estimate
+
+--- query
+query citations_from_either_end() {
+    match {
+        $p: Paper
+        $p <cites> $o
+    }
+    return { count($o) as ends }
+}
+
+--- expect unordered
+{"ends":22}
+
+--- expect shape
+ends: I64
+
+--- expect plan
+expand $p Cites $o: rows 22 estimate
+
+--- query
+query citations_one_way() {
+    match {
+        $p: Paper
+        $p cites $o
+    }
+    return { count($o) as cited }
+}
+
+--- expect unordered
+{"cited":11}
+
+--- expect shape
+cited: I64
+
+--- expect plan
+expand $p Cites $o: rows 12 estimate
+
+--- query
+query within_five_citations_either_way() {
+    match {
+        $p: Paper { slug: "p06" }
+        $p <cites>{1,5} $o
+    }
+    return { count($o) as reached }
+}
+
+--- expect unordered
+{"reached":10}
+
+--- expect shape
+reached: I64
+
+--- expect plan
+scan Paper as $p: rows 1 at_most
+expand $p Cites $o: rows 12 estimate
+
+--- query
+query cited_by_either_neighbour() {
+    match {
+        $p: Paper
+        $p <cites> $q
+        $q cites $r
+    }
+    return { count($r) as chains }
+}
+
+--- expect unordered
+{"chains":21}
+
+--- expect shape
+chains: I64
+
+--- expect plan
+expand $q Cites $r: rows 22 estimate

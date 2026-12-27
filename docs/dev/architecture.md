@@ -121,7 +121,7 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-seams` | The one seam type for test-time behavior substitution: a named slot a test fills and the engine, core, catalog and cluster consult. |
 | `omnigraph-gqt`, `omnigraph-gqt-served` | The `.gqt` logic-test corpus and its runner, one named test per case, and the same corpus run against an in-process `omnigraph-server`. |
 | `omnigraph-dst` | Deterministic simulation testing. |
-| `omnigraph-bench` | Declarative benchmark planning and execution. |
+| `omnigraph-bench` | Declarative benchmark planning and execution, and the store of frozen fixture bases the GQT runner shares. |
 | `tools/omnigraph-vocabulary-guard` | The audit tool CI's `Graph Vocabulary Guard` job runs. |
 
 The server mounts `omnigraph-mcp` at `/mcp` on its existing listener. Its adapter

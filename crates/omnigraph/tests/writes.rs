@@ -13,6 +13,7 @@
 //! - Failed mutations and loads leave the target unchanged.
 //! - Multi-statement mutations are atomic (one commit per query).
 //! - actor_id propagates through to the commit graph.
+#![recursion_limit = "512"]
 
 mod helpers;
 

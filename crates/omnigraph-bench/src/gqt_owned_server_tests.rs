@@ -1199,12 +1199,12 @@ async fn owned_server_record(
                 point_name: bound.point_name,
                 case_id: plan.definition.id.clone(),
                 case_digest: plan.case_digest.clone(),
-                run_spec: bound.identity,
+                run_spec: bound.identity.clone(),
             },
             sut: GqtSutIdentityV1::Product(Box::new(ProductSutIdentityV1 {
                 kind: ProductSutKind::ProductBinary,
                 package_version: "0.14.0".into(),
-                http_contract: "0.15".into(),
+                http_contract: "1".into(),
                 internal_schema_writes: 1,
                 executable_sha256: "e".repeat(64),
                 source_commit: None,
@@ -1258,7 +1258,7 @@ async fn owned_server_record(
                     evidence: EvidenceStrengthV1::Directional,
                 },
                 raw_samples: vec![sample],
-                layer_presence: layer_presence(Target::Server),
+                layer_presence: layer_presence(&bound.identity),
                 claim_policy: crate::record::ClaimPolicyV1 {
                     floor_multiplier_millis: crate::record::DEFAULT_FLOOR_MULTIPLIER_MILLIS,
                 },
@@ -1774,7 +1774,7 @@ mod process {
         let product = crate::gqt_runner::ProductBinary {
             path: PathBuf::from("/omnigraph"),
             package_version: "0.14.0".into(),
-            http_contract: "0.15".into(),
+            http_contract: "1".into(),
             internal_schema_writes: 1,
             executable_sha256: "e".repeat(64),
             source_commit: None,

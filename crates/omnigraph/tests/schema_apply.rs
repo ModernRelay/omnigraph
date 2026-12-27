@@ -1,3 +1,5 @@
+#![recursion_limit = "512"]
+
 mod helpers;
 
 #[path = "../../omnigraph-formats/tests/specimen/mod.rs"]
@@ -2312,6 +2314,7 @@ node Document {
 "#;
     let db = Omnigraph::init(uri, initial).await.unwrap();
     helpers::seed_ranged_external_blob_row(&db, uri).await;
+    db.ensure_indices_as(None).await.unwrap();
     let before = db.resolve_snapshot("main").await.unwrap();
     let files_before = data_file_paths(&db, "node:Document").await;
 

@@ -91,7 +91,7 @@ The `plan` rows are the query explain's, with these values for a load:
 |---|---|
 | `datafusion` | `unavailable`: a load's operators are lowered at execution, under the statement's transaction |
 | `route` | `engine` for overwrite, which runs the plan; `executor` for append, upsert and replace, which the plan describes while the keyed adapters run them (`reason` then says `mode_on_executor`) |
-| `explain_version` | the shared counter, `8` since a write's plan has the `DeltaSource` leaf |
+| `explain_version` | the shared counter, `9` since a query's `Expand` counts both ends of an undirected hop's edges in `fanout` and the input's rows per source in `ceiling`; a load's rows are those of version `8` |
 | `operation` | `kind` (`load`), `mode`, and `tables`: the target and each consulted committed table with its `type_key` and `version` |
 
 ## A staged write's document

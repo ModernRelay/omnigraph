@@ -107,7 +107,7 @@ async fn loaded_data_credential_expiry_is_rechecked_after_discovery() {
             let client = resolve_loaded(graph, &context, credential).unwrap();
             let result = if graph.is_some() {
                 client
-                    .invoke_named::<Value>("write", true, None, None, None, None)
+                    .invoke_named::<Value>("write", true, None, None, None, None, None)
                     .await
             } else {
                 client.list_graphs().await.map(|_| Value::Null)
@@ -1228,6 +1228,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
     let changed = client
         .mutate(
             Some("main"),
+            None,
             "mutation m() {}",
             Some("m"),
             None,
@@ -1239,7 +1240,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
         .unwrap();
     assert_eq!(changed.actor_id.as_deref(), Some("principal:alice"));
     let _: omnigraph_api_types::ReadOutput = client
-        .invoke_named("q", false, None, Some("main".into()), None, None)
+        .invoke_named("q", false, None, Some("main".into()), None, None, None)
         .await
         .unwrap();
     let requests = data.workflow_requests();
@@ -1925,6 +1926,7 @@ async fn managed_data_errors_redact_reflected_credentials_including_precondition
                         _ => client
                             .mutate(
                                 Some("main"),
+                                None,
                                 "mutation m() {}",
                                 Some("m"),
                                 None,

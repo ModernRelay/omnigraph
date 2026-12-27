@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, LargeStringArray, RecordBatch, StringArray};
+use arrow_schema::{Field, Schema};
 use futures::TryStreamExt;
 use lance::Dataset;
 use lance_table::format::Fragment;
@@ -9,6 +10,7 @@ use lance_table::format::Fragment;
 use crate::branch_rows::BranchRows;
 use crate::error::{OmniError, Result};
 use crate::history::{self, Appended, HistoryRecord};
+use crate::reader_seam::{OnBranch, Resolved};
 use crate::record::expand_from_storage;
 /// The row schema's public path; it is defined in the private `record` module.
 pub use crate::record::manifest_schema;
@@ -26,7 +28,8 @@ use super::migrations::{guard_row_layout, guard_stamp};
 use super::{
     HistoryReleaseBytes, MAIN_BRANCH_HEAD_KEY, OBJECT_TYPE_GRAPH_COMMIT, OBJECT_TYPE_HISTORY_BLOCK,
     OBJECT_TYPE_HISTORY_MERGE, OBJECT_TYPE_REPLACED_TABLE, OBJECT_TYPE_SETTLED_COMMIT,
-    OBJECT_TYPE_TABLE, TAIL_MAX_COMMITS, TableIdentity, TableRegistration,
+    OBJECT_TYPE_TABLE, STABLE_PROPERTY_ID_METADATA_KEY, TAIL_MAX_COMMITS, TableIdentity,
+    TableRegistration,
 };
 use omnigraph_core::graph_commit_id::parse_history_block_id;
 use ulid::Ulid;
@@ -67,6 +70,48 @@ impl DatasetEntry {
             && self.native_dataset_branch == other.native_dataset_branch
             && self.version_metadata == other.version_metadata
     }
+
+    /// Whether `dataset`, opened at this registration's path, is the version it names.
+    ///
+    /// A written version is known by its transaction. Only the empty version 1 that
+    /// creating a type makes has none. Copying a graph can change that version's ETag,
+    /// so it is known by its content: no row, no fragment, no base, and exactly the
+    /// columns of `declared`, the type's schema at the commit this registration is read
+    /// at. Nothing else is left that a read could return.
+    pub fn witnesses(&self, dataset: &Dataset, declared: &Schema) -> bool {
+        if self.version_metadata.transaction_uuid().is_some() {
+            return self.version_metadata.witnesses(dataset);
+        }
+        let pinned = self
+            .version_metadata
+            .pinned_version(self.published_dataset_version);
+        matches!(pinned, Ok(1))
+            && self.entity_count == 0
+            && dataset.version_id() == 1
+            && dataset.manifest().fragments.is_empty()
+            && crate::branch_base::bases(dataset).is_empty()
+            && has_exactly_the_columns_of(&Schema::from(dataset.schema()), declared)
+    }
+}
+
+/// Whether `stored` has every column of `declared` and no other, each with the same type,
+/// nullability and stable property id, or with no id in both. The order is not compared:
+/// a read finds a column by its name.
+fn has_exactly_the_columns_of(stored: &Schema, declared: &Schema) -> bool {
+    let id = |field: &Field| {
+        field
+            .metadata()
+            .get(STABLE_PROPERTY_ID_METADATA_KEY)
+            .cloned()
+    };
+    stored.fields().len() == declared.fields().len()
+        && declared.fields().iter().all(|declared| {
+            stored.field_with_name(declared.name()).is_ok_and(|stored| {
+                stored.data_type() == declared.data_type()
+                    && stored.is_nullable() == declared.is_nullable()
+                    && id(stored) == id(declared)
+            })
+        })
 }
 
 #[derive(Debug, Clone)]
@@ -816,7 +861,7 @@ impl LineageRegistry {
 /// head commit's record, the buffer, and the block registry rows the version
 /// keeps in its hot fragment.
 #[derive(Debug, Clone)]
-pub(crate) struct ManifestRows {
+pub struct ManifestRows {
     pub(crate) tables: Vec<TableRow>,
     pub(crate) head: GraphLineageRow,
     pub(crate) buffer: CommitBuffer,
@@ -1253,8 +1298,14 @@ async fn scan_rows_and_batches(
         .map_err(OmniError::storage)?;
     let mut rows = RowsDecoder::default();
     let mut batches = Vec::new();
+    #[cfg(any(test, feature = "dst"))]
+    let positioned =
+        crate::catalog_format::configured_for(dataset) == crate::catalog_format::CatalogFormat::Log;
+    #[cfg(not(any(test, feature = "dst")))]
+    let positioned = false;
+    let clock = (!positioned).then(|| dataset.version().version);
     while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
-        rows.push(&batch, Some(dataset.version().version), with_content)?;
+        rows.push(&batch, clock, with_content)?;
         batches.push(batch);
     }
     let error = rows.content_error.take();
@@ -1289,6 +1340,84 @@ pub(crate) async fn read_cold_registry(
         rows.push(&batch, Some(dataset.version().version), false)?;
     }
     rows.into_registry()
+}
+
+/// The first reader of the catalog rows: the scans of this file over the
+/// Lance chain, behind the reader seam's trait so a read gets it through one
+/// chooser (`crate::reader_seam::reader`).
+pub(crate) struct ChainReader;
+
+#[async_trait::async_trait]
+impl crate::reader_seam::ManifestRowsReader for ChainReader {
+    async fn rows_projected(&self, dataset: &Dataset, at: u64) -> Result<ManifestRows> {
+        assert_read_at_its_version(dataset, at);
+        read_manifest_rows_projected(dataset).await
+    }
+
+    async fn rows_with_contract(
+        &self,
+        dataset: &Dataset,
+        at: u64,
+    ) -> Result<(ManifestRows, Result<SchemaContractRow>)> {
+        assert_read_at_its_version(dataset, at);
+        read_manifest_rows_with_contract(dataset).await
+    }
+
+    async fn rows_with_contract_and_batch(
+        &self,
+        dataset: &Dataset,
+        at: u64,
+    ) -> Result<(ManifestRows, Result<SchemaContractRow>, Option<RecordBatch>)> {
+        assert_read_at_its_version(dataset, at);
+        read_manifest_rows_with_contract_and_batch(dataset).await
+    }
+
+    async fn schema_contract(
+        &self,
+        dataset: &Dataset,
+        at: u64,
+        expected: Option<&SchemaContractHead>,
+    ) -> Result<SchemaContractRow> {
+        assert_read_at_its_version(dataset, at);
+        read_schema_contract_row(dataset, expected).await
+    }
+
+    async fn cold_registry(
+        &self,
+        dataset: &Dataset,
+        at: u64,
+        fragments: &[Fragment],
+    ) -> Result<LineageRegistry> {
+        assert_read_at_its_version(dataset, at);
+        read_cold_registry(dataset, fragments).await
+    }
+
+    async fn newest(
+        &self,
+        dataset: &Dataset,
+        active_branch: Option<&str>,
+        main: Option<&Dataset>,
+    ) -> Result<crate::ManifestIncarnation> {
+        crate::probe_dataset_latest_incarnation(dataset, active_branch, main).await
+    }
+
+    async fn opened_at(&self, dataset: &Dataset) -> Result<u64> {
+        Ok(dataset.version().version)
+    }
+
+    async fn locate(&self, _branch: OnBranch<'_>, _number: u64) -> Result<Option<Resolved>> {
+        Ok(None)
+    }
+}
+
+/// The chain reads `dataset` where it stands, so the number a site passes is
+/// that version; a site whose two disagree fails here in a debug build.
+fn assert_read_at_its_version(dataset: &Dataset, at: u64) {
+    debug_assert_eq!(
+        at,
+        dataset.version().version,
+        "a catalog read passes the number its dataset stands at"
+    );
 }
 
 /// Strict decoding of the acknowledged batch retained by the publisher cache.
@@ -1644,11 +1773,17 @@ fn foreign_fields(object_type: &str, row: usize) -> OmniError {
     ))
 }
 
+/// The projected rows `dataset` itself holds where it stands and the number
+/// they were read at, from the chain's reader as the reader seam hands it out.
+async fn rows_where_opened(dataset: &Dataset) -> Result<(ManifestRows, u64)> {
+    let reader = crate::reader_seam::chain();
+    let at = reader.opened_at(dataset).await?;
+    Ok((reader.rows_projected(dataset, at).await?, at))
+}
+
 pub async fn read_manifest_state(dataset: &Dataset) -> Result<ManifestState> {
-    read_manifest_rows_projected(dataset).await?.state(
-        dataset.version().version,
-        dataset.manifest().branch.as_deref(),
-    )
+    let (rows, at) = rows_where_opened(dataset).await?;
+    rows.state(at, dataset.manifest().branch.as_deref())
 }
 
 /// The visible table state of `dataset`'s version and the rows it was read
@@ -1657,11 +1792,8 @@ pub async fn read_manifest_state(dataset: &Dataset) -> Result<ManifestState> {
 pub(crate) async fn read_manifest_state_and_rows(
     dataset: &Dataset,
 ) -> Result<(ManifestState, ManifestRows)> {
-    let rows = read_manifest_rows_projected(dataset).await?;
-    let state = rows.state(
-        dataset.version().version,
-        dataset.manifest().branch.as_deref(),
-    )?;
+    let (rows, at) = rows_where_opened(dataset).await?;
+    let state = rows.state(at, dataset.manifest().branch.as_deref())?;
     Ok((state, rows))
 }
 
@@ -1672,7 +1804,7 @@ pub(crate) async fn read_manifest_entries(
     root_uri: &str,
     dataset: &Dataset,
 ) -> Result<Vec<DatasetEntry>> {
-    let rows = read_manifest_rows_projected(dataset).await?;
+    let (rows, _) = rows_where_opened(dataset).await?;
     let oldest = rows.buffer.commits.first().unwrap_or(&rows.head);
     let mut parent = oldest.parent_commit_id.clone();
     let mut records = match parent {
@@ -1881,6 +2013,23 @@ fn fold_schema_contract_batch(
         }
     }
     Ok(())
+}
+
+/// The schema contract of `rows` a reader other than the chain's answered at
+/// `number` over `dataset`, the anchor: the dataset's shape check and the
+/// contract row of the rows, as the chain's reader builds it for a scan.
+#[cfg(any(test, feature = "dst"))]
+pub(crate) fn contract_of_rows(
+    dataset: &Dataset,
+    rows: &ManifestRows,
+    number: u64,
+) -> Result<SchemaContractRow> {
+    require_schema_content(dataset)?;
+    finish_schema_contract_row(
+        rows.schema_contract.clone(),
+        rows.schema_contract_head.as_ref(),
+        number,
+    )
 }
 
 fn finish_schema_contract_row(

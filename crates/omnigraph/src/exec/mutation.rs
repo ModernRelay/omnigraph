@@ -899,6 +899,38 @@ decide_seam! {
     pub static MUTATION_POST_NO_EFFECT_PRE_GATE = ("mutation.post_no_effect_pre_gate", Mutation, [Fail]);
 }
 
+decide_seam! {
+    /// The branch a mutation created for itself is durable, before the
+    /// mutation's first attempt on it. The write "never happened" yet its
+    /// target branch exists.
+    pub static MUTATION_POST_BRANCH_CREATE_PRE_STAGE = ("mutation.post_branch_create_pre_stage", Mutation, [Fail]);
+}
+
+/// The refusal of a base that is the branch it would create.
+fn own_base(target: &str) -> OmniError {
+    OmniError::manifest(format!(
+        "branch '{target}' cannot be its own base; name the branch it starts from, or remove \
+         the base"
+    ))
+}
+
+fn read_at_a_mutation_entry_point() -> OmniError {
+    OmniError::manifest("mutation execution called on a read query; use query instead")
+}
+
+/// Whether a create of `target` was refused because `target` itself is live,
+/// so the branch the write needs exists.
+fn lost_the_name_to_another_creator(error: &OmniError, target: &str) -> bool {
+    error.branch_holding_name() == Some(target)
+}
+
+/// Whether `error` says the write stopped before any effect because `target`
+/// does not exist.
+fn missing_before_effect(error: &OmniError, target: &str) -> bool {
+    error.missing_branch() == Some(target)
+        && error.completion_evidence() == Some(crate::error::CompletionEvidence::BeforeEffect)
+}
+
 impl Session {
     pub async fn mutate(
         &self,
@@ -1078,6 +1110,120 @@ impl Session {
         .await
     }
 
+    /// [`Self::mutate_as_with_optional_branch_receipt`] for a request that
+    /// names `base`, the branch its target starts from. A target that does
+    /// not exist is created from `base`, and the mutation then runs on it; a
+    /// target that exists is written as it is and `base` is not read. Beside
+    /// the target `main`, `base` is ignored. Its name is checked in every case.
+    ///
+    /// With `expected_head`, a missing target is created only while the head
+    /// of `base` is that commit, and the write then applies under the same
+    /// precondition on the new branch.
+    ///
+    /// The create and the write are two steps. The create runs at most once,
+    /// between two attempts, and a failure after it leaves the branch and
+    /// reports the earlier publication.
+    ///
+    /// # Errors
+    ///
+    /// Refused before any effect: a read declaration, a declaration that does
+    /// not publish to its branch, a `base` equal to a target other than `main`,
+    /// and a caller without `branch_create` from `base` to that target, whether
+    /// or not it exists. A missing target adds every refusal of
+    /// [`Omnigraph::branch_create_from_as`], and with `expected_head`
+    /// [`OmniError::PreconditionFailed`] naming `base`.
+    pub async fn mutate_as_with_base_receipt(
+        &self,
+        branch: Option<&str>,
+        base: &str,
+        query_source: &str,
+        query_name: &str,
+        params: &ParamMap,
+        actor_id: Option<&str>,
+        expected_head: Option<&str>,
+    ) -> Result<crate::MutationReceipt> {
+        let decl = omnigraph_compiler::find_named_query(query_source, query_name)
+            .map_err(query_lookup_error)?;
+        let (route, branch) = self
+            .resolve_write_route(&decl.write_mode, branch, params, actor_id)
+            .await?;
+        if !matches!(route, WriteRoute::Publish) {
+            return Err(OmniError::manifest(
+                "a base branch applies only to a mutation that publishes to its branch; \
+                 remove the base, or the `as commit` or `as unattached branch` clause",
+            ));
+        }
+        if decl.mutations.is_empty() {
+            return Err(read_at_a_mutation_entry_point());
+        }
+        let base = Omnigraph::normalize_branch_name(base)?.unwrap_or_else(|| "main".to_string());
+        let target = Omnigraph::normalize_branch_name(&branch)?;
+        let settings = self.effective(query_source)?;
+        let attempts = || {
+            self.mutate_with_current_actor(
+                &branch,
+                query_source,
+                query_name,
+                params,
+                actor_id,
+                expected_head,
+                settings.stage_write_concurrency(),
+                HistoryReleaseBytes(settings.history_release_bytes()),
+                WriteBudget::from_settings(&settings),
+                &route,
+            )
+        };
+        let Some(target) = target else {
+            let mut receipt = attempts().await?;
+            receipt.base_branch = Some(base);
+            return Ok(receipt);
+        };
+        if base == target {
+            return Err(own_base(&target));
+        }
+        self.enforce_branch_create_from(&base, &target, actor_id)?;
+        let mut branch_created = false;
+        let outcome = match attempts().await {
+            Err(error) if missing_before_effect(&error, &target) => {
+                let created = match expected_head {
+                    Some(expected) => {
+                        self.branch_create_from_expected_head_as(&base, expected, &target, actor_id)
+                            .await
+                    }
+                    None => {
+                        self.branch_create_from_as(
+                            crate::db::ReadTarget::branch(&base),
+                            &target,
+                            actor_id,
+                        )
+                        .await
+                    }
+                };
+                match created {
+                    Ok(_) => {
+                        branch_created = true;
+                        fail(&MUTATION_POST_BRANCH_CREATE_PRE_STAGE)
+                            .map_err(OmniError::after_earlier_publication)?;
+                    }
+                    Err(error) if lost_the_name_to_another_creator(&error, &target) => {}
+                    Err(error) => return Err(error),
+                }
+                attempts().await.map_err(|error| {
+                    if branch_created {
+                        error.after_earlier_publication()
+                    } else {
+                        error
+                    }
+                })
+            }
+            outcome => outcome,
+        };
+        let mut receipt = outcome?;
+        receipt.base_branch = Some(base);
+        receipt.branch_created = branch_created;
+        Ok(receipt)
+    }
+
     /// The route of a declaration's write and the branch it addresses, after
     /// the engine-layer `change` gate on that branch; a child unattached
     /// write addresses its base's recorded target, a denial masked as not found.
@@ -1151,6 +1297,45 @@ impl Session {
 }
 
 impl Omnigraph {
+    /// Authorize a direct mutation that names `base` before its explicit
+    /// writer claim can displace another writer, under the rules of
+    /// [`Session::mutate_as_with_base_receipt`], and name the branch to
+    /// claim: `main`, where a new branch's row is published, when the
+    /// mutation will create `branch`, and `branch` otherwise. A missing
+    /// `branch` with a `base` that does not exist is refused here, before the
+    /// claim. A refusal the create itself makes (a name it cannot take, a
+    /// named head its base does not hold) follows the claim, as a load's does.
+    pub async fn mutation_claim_branch<'a>(
+        &self,
+        branch: &'a str,
+        base: &str,
+        actor: Option<&str>,
+    ) -> Result<&'a str> {
+        self.enforce(
+            omnigraph_policy::PolicyAction::Change,
+            &omnigraph_policy::ResourceScope::Branch(branch.to_string()),
+            actor,
+        )?;
+        if branch == "main" {
+            return Ok(branch);
+        }
+        if base == branch {
+            return Err(own_base(branch));
+        }
+        self.enforce_branch_create_from(base, branch, actor)?;
+        let branches = self.branch_list().await.map_err(OmniError::before_effect)?;
+        if branches.iter().any(|name| name == branch) {
+            return Ok(branch);
+        }
+        if !branches.iter().any(|name| name == base) {
+            return Err(OmniError::BranchNotFound {
+                branch: base.to_string(),
+            }
+            .before_effect());
+        }
+        Ok("main")
+    }
+
     /// End-of-query validation of a mutation: every staged table planned as an
     /// upsert and every deleted-from table as a removal, judged against the
     /// pinned base and, for `@card` (#298), the live branch; documents for the receipt.
@@ -1448,6 +1633,8 @@ impl Omnigraph {
                     commit: None,
                     branch: addressed,
                     plans: Vec::new(),
+                    base_branch: None,
+                    branch_created: false,
                 })
             }
             Ok(total) => {
@@ -1472,6 +1659,8 @@ impl Omnigraph {
                     commit: Some(commit),
                     branch: addressed,
                     plans,
+                    base_branch: None,
+                    branch_created: false,
                 })
             }
         }
@@ -1590,11 +1779,7 @@ impl Omnigraph {
         let checked = typecheck_query_decl(catalog, &query_decl)?;
         let mutation_ctx = match checked {
             CheckedQuery::Mutation(ctx) => ctx,
-            CheckedQuery::Read(_) => {
-                return Err(OmniError::manifest(
-                    "mutation execution called on a read query; use query instead".to_string(),
-                ));
-            }
+            CheckedQuery::Read(_) => return Err(read_at_a_mutation_entry_point()),
         };
 
         let ir = lower_mutation_query(catalog, &mutation_ctx)?;

@@ -33,9 +33,9 @@ exact `graphs/<id>.<incarnation>.omni` root before the first graph write.
 Recovery uses that root. The achieved revision keeps the root's name,
 `<id>.<incarnation>.omni`, for serving and removal, and resolves it under the
 cluster root the ledger is read from, so the ledger records no location for an
-applied graph. That is all it settles about a cluster read from another path:
-a named branch still reads the data it inherited at the path where the branch
-was created ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).
+applied graph. A named branch records where it was created, and every reader
+replaces that address with the opened root ([lance-fences.md](lance-fences.md#branch-bases)),
+so a whole root [can move](../user/operations/move-a-root.md).
 Every outstanding deployment settles only under the canonical root that
 accepted it, whatever it changes: its stored input records that root, and an
 outstanding create or delete records its exact graph root. Storage-owner
@@ -171,7 +171,7 @@ from desired configuration deletes its exact managed root, including all branche
 retained history and managed Blob bytes. It does not follow external Blob
 references or delete peer roots. Adoption, missing-root recreation and catalog
 repair refuse. Engine open requires graph stamp 20 and schema IR 5. The server
-requires HTTP contract 0.15.
+requires HTTP contract 1.
 
 The applied revision and every achieved base retain each graph's exact source/IR
 digests and identity domain/version, captured at graph creation and
@@ -565,7 +565,7 @@ revision alone. Old-ID submission validates immutable input and returns the
 original record before graph closure; it cannot reinstall an old view. Boot
 digests remain boot facts. Explicit OIDC public-admission refresh is separate below.
 
-Protected graph and registry HTTP calls require the v0.15 contract header after
+Protected graph and registry HTTP calls require `Omnigraph-Http-Api: 1` after
 authentication and before graph resolution. CLI discovery and response validation
 are specified by [wire compatibility](versioning.md#wire-compatibility); the
 managed control-plane API and standard MCP/OAuth protocols are separate surfaces.

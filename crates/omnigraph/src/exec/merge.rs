@@ -1119,8 +1119,7 @@ async fn proven_chain_fragments(
             })?;
             return (fragment_rows == proven_rows).then_some((fragments, proven_rows));
         }
-        dataset = dataset
-            .checkout_version(transaction.read_version)
+        dataset = omnigraph_core::branch_base::checkout(&dataset, transaction.read_version)
             .await
             .ok()?;
     }
@@ -5287,10 +5286,7 @@ impl Omnigraph {
         }
 
         let witness = target_txn.authority.staging_witness()?;
-        let mut input_guard = crate::db::manifest::retention::MergeInputGuard::new(
-            source_txn.manifest_probe.dataset(),
-            &witness,
-        );
+        let mut input_guard = source_txn.manifest_probe.merge_input_guard(&witness);
         let preparation = async {
             // Check eligibility from lineage before opening a historical base. A
             // released version is refused even if it still happens to open.

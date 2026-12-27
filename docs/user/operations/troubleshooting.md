@@ -61,8 +61,9 @@ fails after its 200 headers ends with an incomplete body and logs
 `change_baseline`) and the same error class. None of these logs carries the
 error's message, which can hold object URIs or credentials.
 
-A graph-head `412` includes `precondition_failure` with `expected` and, when
-available, `actual`. A change-feed `410` includes `change_feed_gap`; retrying
+A graph-head `412` includes `precondition_failure` with `expected`, `actual`
+when available, and the `branch` whose head was compared: the write's branch,
+or the base a mutation named with `from` while its branch did not exist. A change-feed `410` includes `change_feed_gap`; retrying
 the same cursor cannot recover its missing history.
 
 A `400` that refuses a query includes `diagnostic`: the stable code (`Q…`

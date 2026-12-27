@@ -1,0 +1,78 @@
+# issue: none
+# red_on: 53a45354: the undirected expand printed `rows 1 estimate` where 2 rows flow, and the destination's access path was `id_lookup`.
+# notes: Seventeen items in a ring: each links to the next, and the last to the
+# notes: first. A hop's destination is read by a hash join when its table holds
+# notes: at most sixteen rows per row of the hop, else by id lookups. An
+# notes: undirected hop from one item reaches both of its neighbours: two rows,
+# notes: so the seventeen items are within sixteen per row. Counted one way the
+# notes: hop is one row and the table is over it, while the two rows the run
+# notes: counts choose the hash join.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Item {
+    name: String @key
+}
+
+edge Links: Item -> Item
+
+--- seed
+{"type":"Item","data":{"name":"i01"}}
+{"type":"Item","data":{"name":"i02"}}
+{"type":"Item","data":{"name":"i03"}}
+{"type":"Item","data":{"name":"i04"}}
+{"type":"Item","data":{"name":"i05"}}
+{"type":"Item","data":{"name":"i06"}}
+{"type":"Item","data":{"name":"i07"}}
+{"type":"Item","data":{"name":"i08"}}
+{"type":"Item","data":{"name":"i09"}}
+{"type":"Item","data":{"name":"i10"}}
+{"type":"Item","data":{"name":"i11"}}
+{"type":"Item","data":{"name":"i12"}}
+{"type":"Item","data":{"name":"i13"}}
+{"type":"Item","data":{"name":"i14"}}
+{"type":"Item","data":{"name":"i15"}}
+{"type":"Item","data":{"name":"i16"}}
+{"type":"Item","data":{"name":"i17"}}
+{"edge":"Links","from":"i01","to":"i02"}
+{"edge":"Links","from":"i02","to":"i03"}
+{"edge":"Links","from":"i03","to":"i04"}
+{"edge":"Links","from":"i04","to":"i05"}
+{"edge":"Links","from":"i05","to":"i06"}
+{"edge":"Links","from":"i06","to":"i07"}
+{"edge":"Links","from":"i07","to":"i08"}
+{"edge":"Links","from":"i08","to":"i09"}
+{"edge":"Links","from":"i09","to":"i10"}
+{"edge":"Links","from":"i10","to":"i11"}
+{"edge":"Links","from":"i11","to":"i12"}
+{"edge":"Links","from":"i12","to":"i13"}
+{"edge":"Links","from":"i13","to":"i14"}
+{"edge":"Links","from":"i14","to":"i15"}
+{"edge":"Links","from":"i15","to":"i16"}
+{"edge":"Links","from":"i16","to":"i17"}
+{"edge":"Links","from":"i17","to":"i01"}
+
+--- query
+query neighbours_either_way() {
+    match {
+        $p: Item { name: "i01" }
+        $p <links> $q
+    }
+    return { $q.name }
+}
+
+--- expect unordered
+{"q.name":"i02"}
+{"q.name":"i17"}
+
+--- expect shape
+q.name: String
+
+--- expect plan
+expand $p Links $q: rows 2 estimate
+decision access_path $q: hash_join, from 2 rows hash_join

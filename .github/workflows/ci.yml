@@ -253,6 +253,11 @@ jobs:
           python3 scripts/check-change-classes.py --self-test
           python3 scripts/check-change-classes.py
 
+      - name: Check the compiler error matcher and the failed-test annotations
+        run: |
+          python3 scripts/check-rustc-error-matcher.py
+          python3 scripts/report-test-failures.py --self-test
+
   cargo_deny:
     name: Dependency Guard (cargo deny)
     # `deny.toml` is the allowlist for dependency sources, licenses, advisories
@@ -717,6 +722,7 @@ jobs:
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
       - name: Run workspace and failpoint tests once
+        id: workspace_tests
         run: |
           set -euo pipefail
           # A pull request and a merge-queue entry are gates: stop at the
@@ -774,6 +780,13 @@ jobs:
             owners+=(--passed "$test_name")
           done
           python3 scripts/check-workspace-test-owners.py target/nextest/ci/junit.xml "${owners[@]}"
+
+      # When the test step fails, each failed test of nextest's report becomes
+      # an error annotation on the job, named on the run page and in the
+      # checks API. The doctest call above is outside that report.
+      - name: Name the failed tests on the job
+        if: failure() && steps.workspace_tests.outcome == 'failure'
+        run: python3 scripts/report-test-failures.py target/nextest/ci/junit.xml
 
       # Reuse the workspace test binaries for the HTTP comparison. The Lean
       # toolchain stays out of Cargo builds and the Rust cache.
@@ -1011,6 +1024,7 @@ jobs:
       AWS_ALLOW_HTTP: "true"
       AWS_S3_FORCE_PATH_STYLE: "true"
       OMNIGRAPH_S3_TEST_BUCKET: omnigraph-ci
+      OMNIGRAPH_S3_TEST_RELOCATION_BUCKET: omnigraph-ci-relocated
       OMNIGRAPH_S3_TEST_PREFIX: github-actions
       # The benchmark fixture records the same multi-architecture image that CI runs.
       OMNIGRAPH_S3_TEST_RUSTFS_IMAGE: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
@@ -1065,7 +1079,7 @@ jobs:
           python3 -m pip install --user awscli
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Create RustFS test bucket
+      - name: Create RustFS test buckets
         run: |
           set -euo pipefail
           rustfs_ready=false
@@ -1083,9 +1097,11 @@ jobs:
             exit 1
           fi
 
-          aws --endpoint-url "${AWS_ENDPOINT_URL_S3}" \
-            s3api create-bucket \
-            --bucket "${OMNIGRAPH_S3_TEST_BUCKET}"
+          for bucket in "${OMNIGRAPH_S3_TEST_BUCKET}" "${OMNIGRAPH_S3_TEST_RELOCATION_BUCKET}"; do
+            aws --endpoint-url "${AWS_ENDPOINT_URL_S3}" \
+              s3api create-bucket \
+              --bucket "${bucket}"
+          done
 
       - name: Test the native S3 qualification fixture offline
         if: matrix.shard == 'default'
@@ -1158,6 +1174,7 @@ jobs:
             s3_storage::racing_updates_of_a_base_object_over_a_clone_root_admit_one \
             s3_storage::s3_read_through_adapter_masks_the_base_and_leaves_its_listing_as_it_was \
             s3_storage::s3_open_clone_reads_the_base_and_writes_only_its_own_prefix \
+            s3_storage::s3_moved_graph_is_whole_in_another_prefix_and_bucket_issue_1233 \
             store::tests::rustfs_integration_a_bucket_store_keeps_bases_clones_records_and_builds \
             gqt_tests::concurrent::owned_server::process::rustfs_integration_a_clone_repetition_runs_against_the_builds_own_server_over_a_bucket \
             public_physical_ref_token_rejects_s3_same_version_aba \
@@ -1167,6 +1184,8 @@ jobs:
             s3_cluster_full_lifecycle_import_apply_serve_evolve_delete \
             bound_handle_never_reaches_the_ambient_endpoint \
             cli_cluster_e2e::cluster_e2e_s3_live_apply_without_restart \
+            cli_cluster_e2e::cluster_e2e_s3_cluster_moves_to_another_bucket_issue_1233 \
+            cli_cluster_e2e::cluster_e2e_s3_cluster_of_a_killed_server_moves_to_another_bucket_issue_1233 \
             system_local::local_cli_s3_end_to_end_init_load_read_flow
           do
             grep -Eq "test ${test_name} \.\.\. ok" "$test_log" \
@@ -1198,25 +1217,33 @@ jobs:
           for test_name in \
             s3_write_detached_pin_survives_next_write \
             s3_optimize_detached_pin_survives_next_write \
-            s3_collector_retry_converges_after_every_sweep_window
+            s3_collector_retry_converges_after_every_sweep_window \
+            s3_interrupted_branches_move_with_their_graph_issue_1233
           do
             grep -Fq "test ${test_name} ... ok" "$test_log" \
               || { echo "::error::required RustFS failpoint cell did not pass: $test_name"; exit 1; }
           done
 
-      - name: Run RustFS GQT clone cases
+      - name: Run RustFS GQT clone and fixture store cases
         if: matrix.shard == 'gqt'
         run: |
           set -euo pipefail
           test_log="$RUNNER_TEMP/rustfs-gqt.log"
           cargo test --locked -p omnigraph-gqt --test runner_dispatch \
             clone_cases_run_against_a_bucket -- --exact --nocapture 2>&1 | tee "$test_log"
+          cargo test --locked -p omnigraph-gqt --test runner_dispatch \
+            fixture_store_runs_against_a_bucket -- --exact --nocapture 2>&1 | tee -a "$test_log"
           if grep -Eiq 'skipping s3[ _]' "$test_log"; then
-            echo "::error::the configured RustFS GQT test emitted its unconfigured skip"
+            echo "::error::a configured RustFS GQT test emitted its unconfigured skip"
             exit 1
           fi
-          grep -Fq 'test clone_cases_run_against_a_bucket ... ok' "$test_log" \
-            || { echo "::error::required RustFS GQT cell clone_cases_run_against_a_bucket did not pass"; exit 1; }
+          for test_name in \
+            clone_cases_run_against_a_bucket \
+            fixture_store_runs_against_a_bucket
+          do
+            grep -Fq "test ${test_name} ... ok" "$test_log" \
+              || { echo "::error::required RustFS GQT cell did not pass: $test_name"; exit 1; }
+          done
 
       - name: Dump RustFS diagnostics on failure
         if: failure()
@@ -1264,6 +1291,7 @@ jobs:
       AZURE_STORAGE_ACCOUNT_NAME: devstoreaccount1
       AZURITE_BLOB_STORAGE_URL: http://127.0.0.1:10000
       OMNIGRAPH_AZURE_TEST_CONTAINER: omnigraph-tests
+      OMNIGRAPH_AZURE_TEST_RELOCATION_CONTAINER: omnigraph-tests-relocated
       CARGO_TERM_COLOR: always
       RUST_MIN_STACK: 16777216
       RUSTC_WRAPPER: sccache
@@ -1317,7 +1345,7 @@ jobs:
           docker logs azurite
           exit 1
 
-      - name: Create Azurite test container
+      - name: Create Azurite test containers
         # This is the public emulator key, never a production credential. The
         # emulator canonicalized resource repeats the account path segment.
         run: |
@@ -1331,41 +1359,42 @@ jobs:
           import urllib.request
 
           account = os.environ['AZURE_STORAGE_ACCOUNT_NAME']
-          container = os.environ['OMNIGRAPH_AZURE_TEST_CONTAINER']
           endpoint = os.environ['AZURITE_BLOB_STORAGE_URL']
           key = base64.b64decode(
               'Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/'
               'K1SZFPTOtr/KBHBeksoGMGw=='
           )
-          date = email.utils.format_datetime(
-              datetime.datetime.now(datetime.timezone.utc), usegmt=True
-          )
-          version = '2023-11-03'
-          canonical_headers = f'x-ms-date:{date}\nx-ms-version:{version}\n'
-          canonical_resource = (
-              f'/{account}/{account}/{container}\nrestype:container'
-          )
-          string_to_sign = (
-              'PUT\n\n\n\n\n\n\n\n\n\n\n\n'
-              + canonical_headers
-              + canonical_resource
-          )
-          signature = base64.b64encode(
-              hmac.new(key, string_to_sign.encode(), hashlib.sha256).digest()
-          ).decode()
-          request = urllib.request.Request(
-              f'{endpoint}/{account}/{container}?restype=container',
-              method='PUT',
-              headers={
-                  'Authorization': f'SharedKey {account}:{signature}',
-                  'Content-Length': '0',
-                  'x-ms-date': date,
-                  'x-ms-version': version,
-              },
-          )
-          with urllib.request.urlopen(request, timeout=10) as response:
-              if response.status != 201:
-                  raise SystemExit(f'unexpected create-container status: {response.status}')
+          for variable in ('OMNIGRAPH_AZURE_TEST_CONTAINER', 'OMNIGRAPH_AZURE_TEST_RELOCATION_CONTAINER'):
+              container = os.environ[variable]
+              date = email.utils.format_datetime(
+                  datetime.datetime.now(datetime.timezone.utc), usegmt=True
+              )
+              version = '2023-11-03'
+              canonical_headers = f'x-ms-date:{date}\nx-ms-version:{version}\n'
+              canonical_resource = (
+                  f'/{account}/{account}/{container}\nrestype:container'
+              )
+              string_to_sign = (
+                  'PUT\n\n\n\n\n\n\n\n\n\n\n\n'
+                  + canonical_headers
+                  + canonical_resource
+              )
+              signature = base64.b64encode(
+                  hmac.new(key, string_to_sign.encode(), hashlib.sha256).digest()
+              ).decode()
+              request = urllib.request.Request(
+                  f'{endpoint}/{account}/{container}?restype=container',
+                  method='PUT',
+                  headers={
+                      'Authorization': f'SharedKey {account}:{signature}',
+                      'Content-Length': '0',
+                      'x-ms-date': date,
+                      'x-ms-version': version,
+                  },
+              )
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  if response.status != 201:
+                      raise SystemExit(f'unexpected create-container status: {response.status}')
           PY
 
       - name: Run exact Azure integration owners
@@ -1417,6 +1446,8 @@ jobs:
           run_cell s3::server_boots_azure_cluster_from_bare_storage_uri_and_serves_query --test integration
           run_cell system_local::local_cli_azure_end_to_end_init_load_read_flow --test integration
           run_cell cli_cluster_e2e::cluster_e2e_azure_live_apply_without_restart --test integration
+          run_cell s3_storage::azure_moved_graph_is_whole_in_another_prefix_and_container_issue_1233 --test integration
+          run_cell cli_cluster_e2e::cluster_e2e_azure_cluster_moves_to_another_container_issue_1233 --test integration
 
           if grep -Eiq 'skipping .*azure|skipping .*azurite' "$test_log"; then
             echo "::error::a configured Azure test emitted its unconfigured skip"

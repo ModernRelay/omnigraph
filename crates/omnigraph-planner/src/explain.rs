@@ -32,7 +32,11 @@ use crate::validate::ValidationSummary;
 /// Version 8: the write node kind `DeltaSource` was added (a write's staged
 /// delta of one table, the leaf under its `Validate`), and `operation`
 /// carries `write` and `committed` for a write.
-pub const EXPLAIN_VERSION: u32 = 8;
+/// Version 9: in the `inputs` of an `Expand`'s `fanout` estimate, `fanout` on
+/// an undirected hop counts every edge at both of its ends, where it counted
+/// each once, and `ceiling` counts them the same way and multiplies them by
+/// the input's rows per source.
+pub const EXPLAIN_VERSION: u32 = 9;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct EntrySummary {

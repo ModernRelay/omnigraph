@@ -1,6 +1,6 @@
 # issue: none
 # traversal: auto
-# red_on: 688b1b80: refused as an invalid case, a `decision` line takes no `from`; the profile made no decision again.
+# red_on: 688b1b80: refused as an invalid case, a `decision` line takes no `from`; the profile made no decision again. cbe496b0: refused as an invalid case, a `ran` clause takes no tail.
 # notes: Twenty docs ranked 1 to 20; d20 cites d01, d01 cites d02, d02 cites d03.
 # notes: A range filter is not in the row estimate, so each plan estimates twenty
 # notes: rows where few flow, and the run's profile makes each cost decision again
@@ -9,9 +9,11 @@
 # notes: does not; one hop is cheaper than a CSR build from twenty rows and from
 # notes: one. Step 2: two hops from twenty estimated rows cost more than the CSR
 # notes: build, from the one counted row less, and the run itself ends on the
-# notes: indexed scan. Step 3: twenty estimated rows are over four per kept row,
-# notes: the two counted rows are not. Step 4: a block's strategy is recorded and
-# notes: not made again, since a run executes one of its two inner trees.
+# notes: indexed scan, which its start takes from that one row: the tail of the
+# notes: `ran` clause claims that ask. Step 3: twenty estimated rows are over
+# notes: four per kept row, the two counted rows are not. Step 4: a block's
+# notes: strategy is recorded and not made again, since a run executes one of
+# notes: its two inner trees.
 
 --- runner
 timeout_ms: 10000
@@ -93,7 +95,7 @@ query within_two_citations() {
 b.slug: String
 
 --- expect plan
-expand $a Cites $b: mode csr ran indexed_scan
+expand $a Cites $b: mode csr ran indexed_scan, at start from 1 rows
 decision expand_mode $a $b: csr, from 1 rows indexed_scan
 
 --- query

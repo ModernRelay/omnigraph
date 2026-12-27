@@ -671,3 +671,38 @@ async fn s3_open_clone_reads_the_base_and_writes_only_its_own_prefix() {
         .await
         .unwrap();
 }
+
+/// Another prefix of `store`, then another bucket or container, which must be set when
+/// `store` is.
+async fn a_graph_moves(store: Option<String>, other: &str) {
+    let Some(store) = store else {
+        eprintln!("skipping graph move: no test store is set");
+        return;
+    };
+    let other = std::env::var(other).unwrap_or_else(|_| panic!("{other} is not set"));
+    let run = ulid::Ulid::new();
+    let (scheme, bucket) = store.split_once("://").unwrap();
+    let at = |bucket: &str, name: &str| format!("{scheme}://{bucket}/graph-move/{run}/{name}");
+    let moves = [
+        (at(bucket, "a"), at(bucket, "deeper/b")),
+        (at(bucket, "c"), at(&other, "c")),
+    ];
+    let checks = moves
+        .iter()
+        .map(|(from, to)| moved_root::assert_a_moved_graph_is_whole(from, to));
+    futures::future::join_all(checks).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_moved_graph_is_whole_in_another_prefix_and_bucket_issue_1233() {
+    let bucket = std::env::var("OMNIGRAPH_S3_TEST_BUCKET").ok();
+    let store = bucket.map(|bucket| format!("s3://{bucket}"));
+    a_graph_moves(store, "OMNIGRAPH_S3_TEST_RELOCATION_BUCKET").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn azure_moved_graph_is_whole_in_another_prefix_and_container_issue_1233() {
+    let container = std::env::var("OMNIGRAPH_AZURE_TEST_CONTAINER").ok();
+    let store = container.map(|container| format!("az://{container}"));
+    a_graph_moves(store, "OMNIGRAPH_AZURE_TEST_RELOCATION_CONTAINER").await;
+}

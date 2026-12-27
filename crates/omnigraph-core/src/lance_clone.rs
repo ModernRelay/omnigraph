@@ -177,6 +177,10 @@ pub async fn write_params(
 /// built on a default session from the store parameters it is given, so a
 /// bound handle passes its captured options there or the probe reaches the
 /// ambient provider configuration.
+///
+/// For tests, as a branch another tool makes. The graph's own branches are made by
+/// [`create_branch_tree`].
+#[cfg(any(test, feature = "test-util"))]
 pub async fn create_branch(
     source: &mut Dataset,
     branch: &str,
@@ -200,7 +204,8 @@ pub async fn create_branch(
 }
 
 /// Materialize the accepted catalog registration at its exact fork point.
-/// The caller has installed the native ref naming this same registration.
+/// The caller has installed the native ref naming this same registration. The result
+/// has the bases Lance recorded: read it through [`crate::branch_base`].
 pub async fn create_branch_tree(
     source: &Dataset,
     native: &str,

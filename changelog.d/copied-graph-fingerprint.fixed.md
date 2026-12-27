@@ -1,0 +1,1 @@
+- `fingerprint` works in a copied graph that has a type without rows. It compared a storage tag that a copy changes ([#1233](https://github.com/ModernRelay/omnigraph/issues/1233)).

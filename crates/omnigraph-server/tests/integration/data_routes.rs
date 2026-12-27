@@ -5397,6 +5397,7 @@ async fn repeated_read_after_change_sees_updated_state_from_same_app() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Mina", "age": 28 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, change_body) = json_response(
@@ -5563,7 +5564,7 @@ async fn query_endpoint_answers_an_explain_load_statement_as_rows() {
         assert_eq!(validate["inputs"][0]["node"], "CsvSource", "{physical}");
         assert_eq!(explain_tree(&body, "logical")["node"], "FragmentWrite");
         assert_eq!(explain_plan_rows(&body, "route"), ["engine"], "{body}");
-        assert_eq!(explain_plan_rows(&body, "explain_version"), ["8"], "{body}");
+        assert_eq!(explain_plan_rows(&body, "explain_version"), ["9"], "{body}");
     }
     assert_eq!(
         main_head_commit_id(&app).await,
@@ -6558,6 +6559,7 @@ async fn remote_branch_list_create_merge_flow_works() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Zoe", "age": 33 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, change_body) = json_response(
@@ -6862,6 +6864,7 @@ async fn branch_merge_delete_branch_retires_parent_with_live_child() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Zoe", "age": 33 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, _) = json_response(
@@ -7359,6 +7362,7 @@ async fn change_long_lived_handle_refreshes_before_preparing_write() {
                     name: Some("set_age".to_string()),
                     params: Some(json!({ "name": "Alice", "age": 33 })),
                     branch: Some("main".to_string()),
+                    from: None,
                     settings: None,
                 })
                 .unwrap(),
@@ -7403,6 +7407,7 @@ async fn change_concurrent_inserts_same_key_serialize_without_409() {
                 name: Some("insert_person".to_string()),
                 params: Some(json!({ "name": format!("racer-{i}"), "age": i as i32 })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7665,6 +7670,7 @@ async fn change_concurrent_updates_same_key_all_commit_by_rerunning_issue_1331()
                 name: Some("set_age".to_string()),
                 params: Some(json!({ "name": "Alice", "age": target_age })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7754,6 +7760,7 @@ query insert_c($name: String) {
                 name: Some("insert_p".to_string()),
                 params: Some(json!({ "name": format!("p-{i}"), "age": i as i32 })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7773,6 +7780,7 @@ query insert_c($name: String) {
                 name: Some("insert_c".to_string()),
                 params: Some(json!({ "name": format!("c-{i}") })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7982,6 +7990,306 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             results[*i].1,
         );
     }
+}
+
+/// The mutation routes take `from`: a missing branch is created from it before
+/// the write, a named head covers that create, and the answer says what
+/// happened. Without `from` it is a 404, and every refusal leaves no branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_with_from_creates_a_missing_branch() {
+    fn mutate_request(body: &Value, expected_commit: Option<&str>) -> Request<Body> {
+        let path = if expected_commit.is_some() {
+            "/mutate/if-graph-commit"
+        } else {
+            "/mutate"
+        };
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(path))
+            .method(Method::POST)
+            .header("content-type", "application/json");
+        if let Some(commit_id) = expected_commit {
+            builder = builder.header("omnigraph-if-graph-commit", commit_id);
+        }
+        builder
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap()
+    }
+    fn insert(name: &str, branch: &str, from: Option<&str>) -> Value {
+        let mut body = json!({
+            "query": MUTATION_QUERIES,
+            "name": "insert_person",
+            "params": { "name": name, "age": 33 },
+            "branch": branch,
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        body
+    }
+    async fn main_head(app: &axum::Router) -> String {
+        let (status, out) = json_response(
+            app,
+            Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/query"))
+                .method(Method::POST)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "query": FIND_PERSON_GQ,
+                        "params": { "name": "Alice" },
+                        "branch": "main",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        out["graph_commit_id"].as_str().unwrap().to_string()
+    }
+
+    let (temp, app) = app_for_loaded_graph().await;
+
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Zoe", "review", None), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"],
+        "branch 'review' not found; pass `from` to create it"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Zoe", "review", Some("main")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "review");
+    assert_eq!(body["branch_created"], true);
+    assert_eq!(body["base_branch"], "main");
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Yan", "review", Some("main")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], false);
+    assert_eq!(body["base_branch"], "main");
+
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Xia", "review", None), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body.get("base_branch"), &body["branch_created"]),
+        (Some(&Value::Null), &json!(false)),
+        "a mutation's answer carries both fields when its request named no base: {body}"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&json!({ "query": "branch create b9" }), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("base_branch").is_none() && body.get("branch_created").is_none(),
+        "a statement's answer carries neither field: {body}"
+    );
+    let (status, body) = json_response(
+        &app,
+        mutate_request(
+            &json!({ "query": "branch create b10", "from": "main" }),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "a statement takes no base branch; `from` applies to a mutation declaration"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Wes", "solo", Some("solo")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be its own base"),
+        "{body}"
+    );
+    let (status, body) = json_response(
+        &app,
+        mutate_request(
+            &json!({
+                "query": "query propose($name: String, $age: I32) as commit {\n    insert Person { name: $name, age: $age }\n}",
+                "params": { "name": "Vik", "age": 33 },
+                "branch": "proposal",
+                "from": "main",
+            }),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("a base branch applies only to a mutation that publishes"),
+        "{body}"
+    );
+    let read = |from: Option<&str>| {
+        let mut body = json!({
+            "query": FIND_PERSON_GQ,
+            "params": { "name": "Alice" },
+            "branch": "reader",
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        mutate_request(&body, None)
+    };
+    let (status, body) = json_response(&app, read(Some("main"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("called on a read query"),
+        "a read declaration is refused before its base creates a branch: {body}"
+    );
+    let (status, body) = json_response(&app, read(None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"], "branch 'reader' not found",
+        "the hint is for a mutation, which a base would let through"
+    );
+
+    let head = main_head(&app).await;
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Uma", "cond", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], true);
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Tom", "main", None), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Sam", "late", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_eq!(body["disposition"]["effects"], "none");
+    let error: ErrorOutput = serde_json::from_value(body).unwrap();
+    let failure = error.precondition_failure.unwrap();
+    assert_eq!(
+        failure.branch.as_deref(),
+        Some("main"),
+        "while the branch does not exist, the head compared is the base's"
+    );
+    assert_eq!(failure.expected, head);
+    assert_eq!(
+        failure.actual.as_deref(),
+        Some(main_head(&app).await.as_str())
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Ray", "cond", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    let error: ErrorOutput = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        error.precondition_failure.unwrap().branch.as_deref(),
+        Some("cond"),
+        "once the branch exists, the head compared is its own"
+    );
+
+    let db = Omnigraph::open(graph_path(temp.path()).to_str().unwrap())
+        .await
+        .unwrap();
+    let mut branches = db.branch_list().await.unwrap();
+    branches.sort();
+    assert_eq!(branches, ["b9", "cond", "main", "review"]);
+}
+
+/// A request that names `from` needs `branch_create` from it to its branch
+/// whether or not the branch exists, and the handler asks before admission:
+/// with no admission slot to take, a denial is still 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_with_from_asks_the_creation_grant_whatever_the_branch() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    db.branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    let policy_path = temp.path().join("policy.yaml");
+    fs::write(&policy_path, POLICY_YAML).unwrap();
+    let policy =
+        omnigraph_server::PolicyEngine::load_graph(&policy_path, graph.to_string_lossy().as_ref())
+            .unwrap();
+    let no_admission_slot = omnigraph_server::workload::WorkloadController::new(0, 1_000_000_000);
+    let app = build_app(AppState::new_single(
+        graph.to_string_lossy().to_string(),
+        db,
+        vec![("act-bruno".to_string(), "team-token".to_string())],
+        Some(policy),
+        no_admission_slot,
+    ));
+    let request = |branch: &str, from: Option<&str>| {
+        let mut body = json!({
+            "query": MUTATION_QUERIES,
+            "name": "insert_person",
+            "params": { "name": "Zoe", "age": 33 },
+            "branch": branch,
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/mutate"))
+            .method(Method::POST)
+            .header("authorization", "Bearer team-token")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    for branch in ["feature", "fresh"] {
+        let (status, body) = json_response(&app, request(branch, Some("main"))).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{branch}: `act-bruno` may change unprotected branches and create none: {body}"
+        );
+        assert_eq!(body["disposition"]["effects"], "none", "{branch}: {body}");
+    }
+    let (status, body) = json_response(&app, request("feature", None)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "without a base `act-bruno` may change `feature`, so the request reaches admission: {body}"
+    );
+
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    let mut branches = db.branch_list().await.unwrap();
+    branches.sort();
+    assert_eq!(branches, ["feature", "main"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

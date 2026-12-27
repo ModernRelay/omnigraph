@@ -218,15 +218,18 @@ jobs:
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'dst'
         run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core --locked --timings -- --nocapture
 
-      # The case corpus once more, every worker installing a second publisher
-      # before it opens a graph (OMNIGRAPH_GQ_SECOND_PUBLISHER in
-      # crates/omnigraph-gqt/README.md): the forwarder, which hands every call
-      # to the first. A worker that seeded its case and counts no publication
-      # through it fails the case.
+      # The case corpus once more, every worker telling its process the graph
+      # log before it opens a graph (OMNIGRAPH_GQ_SECOND_PUBLISHER in
+      # crates/omnigraph-gqt/README.md): the log commits every publication of
+      # a graph the worker creates as one log entry. A worker that seeded its
+      # case and appended no entry fails the case. The worker installs a
+      # forwarding reader on the reader seam as well and reports the catalog
+      # reads and freshness probes through it. A case whose `# catalog:` header
+      # requires the chain is planned and not run here.
       - name: Run the case corpus through a second publisher
         if: needs.classify_changes.outputs.run_gqt == 'true' && matrix.mode == 'second'
         env:
-          OMNIGRAPH_GQ_SECOND_PUBLISHER: forwarder
+          OMNIGRAPH_GQ_SECOND_PUBLISHER: graph_log
         run: cargo test -p omnigraph-gqt -p omnigraph-gqt-core --locked --timings --test gq_logic_tests -- --nocapture
 
       - name: Clippy GQT with DST
