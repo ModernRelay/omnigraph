@@ -1,0 +1,1 @@
+- Probe `__manifest` `v` and `v + 1` with two concurrent `HEAD` requests in `current_control_dataset` instead of listing `_versions/`, eliminating `LIST` calls on writes (#837).

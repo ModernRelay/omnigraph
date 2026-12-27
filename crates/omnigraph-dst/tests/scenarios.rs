@@ -4847,7 +4847,7 @@ fn writer_claim_cost_rows(replay: &str) -> String {
         [
             ("ManagedWriterClaim", "l.get"),
             ("ManagedBranchHeld", "l.get"),
-            ("FencedCleanup", "l.list"),
+            ("FencedCleanup", "l.get"),
             ("CleanupReleaseChanged", "l.put"),
             ("CleanupReleaseUnchanged", "l.list"),
             ("ForkFromRetainedCommit", "l.put"),

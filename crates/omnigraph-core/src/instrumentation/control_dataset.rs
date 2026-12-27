@@ -5,6 +5,7 @@ use lance::dataset::refs::Refs;
 use lance::io::WrappingObjectStore;
 use lance_core::deepsize::DeepSizeOf;
 use lance_table::io::commit::ManifestLocation;
+use object_store::ObjectStoreExt;
 
 use crate::error::{OmniError, Result};
 
@@ -68,6 +69,11 @@ pub async fn retain_control_dataset(dataset: &Dataset, budget: usize) -> Option<
 /// Qualify a retained main control image against fresh storage metadata.
 /// Missing or changed ETags, or changed commit-store identities, return a cache miss
 /// without consulting session metadata caches.
+///
+/// For ordinary non-detached handles without a commit-store identity, probe
+/// `v` and `v + 1` with two concurrent `HEAD` requests instead of listing
+/// `_versions/`, falling back to `resolve_latest_location` when an identity is
+/// present, `v + 1` exists, or either `HEAD` fails (#837).
 pub async fn current_control_dataset(
     dataset: &Dataset,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
@@ -87,17 +93,47 @@ pub async fn current_control_dataset(
         .object_store(None)
         .await
         .map_err(OmniError::storage)?;
-    let latest = match rebound
-        .commit_handler()
-        .resolve_latest_location(&rebound.branch_location().path, &store)
-        .await
-    {
-        Ok(location) => location,
-        Err(lance::Error::DatasetNotFound { .. }) => return Ok(None),
-        Err(error) => return Err(OmniError::storage(error)),
+    let Some(latest) = resolve_latest_control_location(&rebound, &store).await? else {
+        return Ok(None);
     };
     let held = rebound.manifest_location();
     Ok(same_location(held, &latest).then_some(rebound))
+}
+
+async fn resolve_latest_control_location(
+    rebound: &Dataset,
+    store: &lance::io::ObjectStore,
+) -> Result<Option<ManifestLocation>> {
+    let held = rebound.manifest_location();
+    if held.identity.is_none()
+        && !rebound.commit_handler().supports_predecessor_condition()
+        && !lance_table::format::is_detached_version(held.version)
+    {
+        let base = rebound.branch_location().path;
+        let at = held.naming_scheme.manifest_path(&base, held.version);
+        let next = held.naming_scheme.manifest_path(&base, held.version + 1);
+        let (at_head, next_head) = futures::join!(store.inner.head(&at), store.inner.head(&next));
+        if let (Ok(meta), Err(object_store::Error::NotFound { .. })) = (at_head, next_head) {
+            return Ok(Some(ManifestLocation {
+                version: held.version,
+                path: at,
+                size: Some(meta.size),
+                naming_scheme: held.naming_scheme,
+                e_tag: meta.e_tag,
+                last_modified: Some(meta.last_modified),
+                identity: None,
+            }));
+        }
+    }
+    match rebound
+        .commit_handler()
+        .resolve_latest_location(&rebound.branch_location().path, store)
+        .await
+    {
+        Ok(location) => Ok(Some(location)),
+        Err(lance::Error::DatasetNotFound { .. }) => Ok(None),
+        Err(error) => Err(OmniError::storage(error)),
+    }
 }
 
 fn same_location(held: &ManifestLocation, latest: &ManifestLocation) -> bool {
