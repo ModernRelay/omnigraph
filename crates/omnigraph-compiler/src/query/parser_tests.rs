@@ -2745,3 +2745,100 @@ fn a_minus_signs_a_literal_never_a_count() {
         );
     }
 }
+
+#[test]
+fn entity_binding_annotations_parse_beside_the_others_in_any_order() {
+    let decl = parse_query(
+        r#"query q($slug: String, $owner: String?)
+@row_node("t.slug", "Task")
+@description("d")
+@param_node("slug", "Task")
+@row_node("owner_task", "Task")
+@param_node("owner", "Person")
+{
+    match { $t: Task { slug: $slug } }
+    return { $t.slug, $t.slug as owner_task }
+}"#,
+    )
+    .unwrap();
+    let decl = decl.single_decl();
+    fn pairs(bindings: &[EntityBinding]) -> Vec<(&str, &str)> {
+        bindings
+            .iter()
+            .map(|b| (b.name.as_str(), b.node_type.as_str()))
+            .collect()
+    }
+
+    assert_eq!(
+        pairs(&decl.param_nodes),
+        [("slug", "Task"), ("owner", "Person")]
+    );
+    assert_eq!(
+        pairs(&decl.row_nodes),
+        [("t.slug", "Task"), ("owner_task", "Task")]
+    );
+    assert_eq!(decl.description.as_deref(), Some("d"));
+}
+
+#[test]
+fn a_declaration_without_entity_bindings_declares_none() {
+    let parsed =
+        parse_query("query q() @description(\"d\") { match { $t: Task } return { $t.slug } }")
+            .unwrap();
+    let decl = parsed.single_decl();
+    assert!(decl.param_nodes.is_empty() && decl.row_nodes.is_empty());
+}
+
+#[test]
+fn a_name_is_bound_once_per_entity_binding_annotation() {
+    for (annotation, source) in [
+        (
+            "@param_node",
+            "@param_node(\"a\", \"Task\") @param_node(\"a\", \"Task\")",
+        ),
+        (
+            "@param_node",
+            "@param_node(\"a\", \"Task\") @param_node(\"a\", \"Person\")",
+        ),
+        (
+            "@row_node",
+            "@row_node(\"t.slug\", \"Task\") @row_node(\"t.slug\", \"Task\")",
+        ),
+    ] {
+        let err = parse_query(&format!(
+            "query q($a: String) {source} {{ match {{ $t: Task }} return {{ $t.slug }} }}"
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("more than one") && err.contains(annotation),
+            "{source}: {err}"
+        );
+    }
+    // The same name is a parameter and a column in different annotations.
+    parse_query(
+        "query q($t: String) @param_node(\"t\", \"Task\") @row_node(\"t\", \"Task\") \
+         { match { $x: Task } return { $x.slug as t } }",
+    )
+    .unwrap();
+}
+
+#[test]
+fn entity_binding_annotations_take_two_quoted_strings() {
+    for source in [
+        "@param_node(slug, \"Task\")",
+        "@param_node(\"slug\")",
+        "@param_node(\"slug\", \"Task\", \"x\")",
+        "@param_node(\"slug\", Task)",
+        "@row_node(\"t.slug\")",
+        "@row_node($t, \"Task\")",
+    ] {
+        assert!(
+            parse_query(&format!(
+                "query q() {source} {{ match {{ $t: Task }} return {{ $t.slug }} }}"
+            ))
+            .is_err(),
+            "{source} must not parse"
+        );
+    }
+}

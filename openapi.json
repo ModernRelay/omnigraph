@@ -18066,10 +18066,30 @@
             "type": "string",
             "description": "Registry key / invoke path segment (`POST /queries/{name}`)."
           },
+          "param_nodes": {
+            "type": "object",
+            "description": "Declared by `@param_node`: exact bare parameter name → the node type\nwhose key the parameter carries. Omitted when empty. Checked against\nthe schema when the query is registered; a client must not treat it as\nauthorization, identity or a license to write.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
           "params": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/ParamDescriptor"
+            }
+          },
+          "row_nodes": {
+            "type": "object",
+            "description": "Declared by `@row_node`: exact result column name → the node type\nwhose key the column carries. Omitted when empty; a stored mutation\nnever has one. Same trust as `param_nodes`.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
             }
           },
           "tool_name": {

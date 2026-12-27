@@ -143,6 +143,13 @@ bindings one traversal connects is the type error `T59`
 `T60` means `upsert` or `replace` targeted a type without `@key`. Use
 `insert` to create an unkeyed row. See [write operations](../mutations/index.md#insert-and-update-identity).
 
+## Entity bindings
+
+`T63` means a `@param_node` or `@row_node` binding does not resolve to the key
+of a node type: an unknown parameter or column, a type without exactly one
+`String` key, a column that is not that key, or a row binding on a mutation.
+See [entity bindings](index.md#entity-bindings).
+
 ## Mutation targets
 
 `T62` means a mutation named a type that both a node type and an edge type

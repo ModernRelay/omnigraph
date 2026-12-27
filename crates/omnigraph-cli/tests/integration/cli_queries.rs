@@ -87,6 +87,8 @@ fn listed_names(output: &std::process::Output) -> Vec<String> {
 
 const SET_AGE: &str = "query set_age($name: String, $age: I32) { update Person set { age: $age } where name = $name }";
 
+const BOUND_SET_AGE: &str = "query set_age($name: String, $age: I32) @param_node(\"name\", \"Person\") { update Person set { age: $age } where name = $name }";
+
 const AGE_OF: &str =
     "query age_of($name: String) { match { $p: Person { name: $name } } return { $p.age } }";
 
@@ -1337,7 +1339,8 @@ fn queries_list_on_a_server_target_prints_the_route_body() {
             "query described($name: String) \
                 @description(\"Find a person by exact name.\") \
                 @instruction(\"Use for exact lookups.\") \
-                {{ match {{ $p: Person {{ name: $name }} }} return {{ $p.age }} }}\n{SET_AGE}\n"
+                @param_node(\"name\", \"Person\") @row_node(\"p.name\", \"Person\") \
+                {{ match {{ $p: Person {{ name: $name }} }} return {{ $p.name, $p.age }} }}\n{BOUND_SET_AGE}\n"
         ),
         "      - ./stored.gq\n",
     );
@@ -1382,7 +1385,10 @@ fn queries_list_on_a_server_target_prints_the_route_body() {
             "read  described($name: string)\n",
             "    description: Find a person by exact name.\n",
             "    instruction: Use for exact lookups.\n",
+            "    param_nodes: name -> Person\n",
+            "    row_nodes: p.name -> Person\n",
             "mutation  set_age($name: string, $age: int)\n",
+            "    param_nodes: name -> Person\n",
         )
     );
 
@@ -1403,6 +1409,8 @@ fn queries_list_on_a_server_target_prints_the_route_body() {
                     "mutation": q["mutation"],
                     "description": q.get("description"),
                     "instruction": q.get("instruction"),
+                    "param_nodes": q.get("param_nodes"),
+                    "row_nodes": q.get("row_nodes"),
                     "params": q["params"].as_array().unwrap().iter()
                         .map(|p| serde_json::json!([p["name"], p["nullable"]]))
                         .collect::<Vec<_>>(),
@@ -1411,6 +1419,31 @@ fn queries_list_on_a_server_target_prints_the_route_body() {
             .collect()
     };
     assert_eq!(shared(&direct), shared(&route));
+    let bound = |body: &Value, name: &str| -> Value {
+        body["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|q| q["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        bound(&route, "described")["param_nodes"],
+        serde_json::json!({"name": "Person"})
+    );
+    assert_eq!(
+        bound(&route, "described")["row_nodes"],
+        serde_json::json!({"p.name": "Person"})
+    );
+    assert_eq!(
+        bound(&route, "set_age")["param_nodes"],
+        serde_json::json!({"name": "Person"})
+    );
+    // A mutation has no columns, so it carries no `row_nodes` key at all, and
+    // the route never carries the query source.
+    assert!(bound(&route, "set_age").get("row_nodes").is_none());
+    assert!(!route.to_string().contains("return {"), "{route}");
 }
 
 // RFC-011: `queries validate`/`list` source the registry + schemas from a

@@ -20,5 +20,7 @@ pub fn query_catalog_entry(query: &StoredQuery) -> QueryCatalogEntry {
         instruction: query.decl.instruction.clone(),
         mutation: query.is_mutation(),
         params: query.decl.params.iter().map(param_descriptor).collect(),
+        param_nodes: entity_binding_map(&query.decl.param_nodes),
+        row_nodes: entity_binding_map(&query.decl.row_nodes),
     }
 }

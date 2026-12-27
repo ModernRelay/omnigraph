@@ -115,9 +115,11 @@ query_decl = {
         ~ query_body
     ~ "}"
 }
-query_annotation = { description_annotation | instruction_annotation }
+query_annotation = { description_annotation | instruction_annotation | param_node_annotation | row_node_annotation }
 description_annotation = { "@description" ~ "(" ~ string_lit ~ ")" }
 instruction_annotation = { "@instruction" ~ "(" ~ string_lit ~ ")" }
+param_node_annotation = { "@param_node" ~ "(" ~ string_lit ~ "," ~ string_lit ~ ")" }
+row_node_annotation = { "@row_node" ~ "(" ~ string_lit ~ "," ~ string_lit ~ ")" }
 
 query_body = { read_query_body | mutation_body }
 mutation_body = { mutation_stmt+ }

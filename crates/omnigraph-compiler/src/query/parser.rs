@@ -702,6 +702,8 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
 
     let mut description = None;
     let mut instruction = None;
+    let mut param_nodes = Vec::new();
+    let mut row_nodes = Vec::new();
     let mut params = Vec::new();
     let mut match_clause = Vec::new();
     let mut return_clause = Vec::new();
@@ -723,9 +725,8 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
             }
             Rule::query_annotation => {
                 let at = item.clone();
-                let (annotation_name, value) = parse_query_annotation(item)?;
-                match annotation_name {
-                    "description" => {
+                match parse_query_annotation(item)? {
+                    QueryAnnotation::Description(value) => {
                         if description.replace(value).is_some() {
                             return Err(query_error_at(
                                 format!(
@@ -736,7 +737,7 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
                             ));
                         }
                     }
-                    "instruction" => {
+                    QueryAnnotation::Instruction(value) => {
                         if instruction.replace(value).is_some() {
                             return Err(query_error_at(
                                 format!(
@@ -747,11 +748,11 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
                             ));
                         }
                     }
-                    other => {
-                        return Err(CompilerError::Parse(format!(
-                            "unsupported query annotation: @{}",
-                            other
-                        )));
+                    QueryAnnotation::ParamNode(binding) => {
+                        push_entity_binding(&mut param_nodes, binding, "@param_node", &name, &at)?;
+                    }
+                    QueryAnnotation::RowNode(binding) => {
+                        push_entity_binding(&mut row_nodes, binding, "@row_node", &name, &at)?;
                     }
                 }
             }
@@ -864,6 +865,8 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
         name,
         description,
         instruction,
+        param_nodes,
+        row_nodes,
         params,
         match_clause,
         return_clause,
@@ -898,32 +901,63 @@ fn parse_unattached_base(
     }
 }
 
-fn parse_query_annotation(pair: pest::iterators::Pair<Rule>) -> Result<(&'static str, String)> {
+/// One query annotation, as written.
+enum QueryAnnotation {
+    Description(String),
+    Instruction(String),
+    ParamNode(EntityBinding),
+    RowNode(EntityBinding),
+}
+
+/// A name may be bound once per annotation kind: a second binding of it is
+/// ambiguous, whether it repeats the type or names another.
+fn push_entity_binding(
+    bindings: &mut Vec<EntityBinding>,
+    binding: EntityBinding,
+    annotation: &str,
+    query: &str,
+    at: &pest::iterators::Pair<Rule>,
+) -> Result<()> {
+    if bindings
+        .iter()
+        .any(|existing| existing.name == binding.name)
+    {
+        return Err(query_error_at(
+            format!(
+                "query `{query}` binds `{}` in more than one {annotation} annotation",
+                binding.name
+            ),
+            at,
+        ));
+    }
+    bindings.push(binding);
+    Ok(())
+}
+
+fn parse_query_annotation(pair: pest::iterators::Pair<Rule>) -> Result<QueryAnnotation> {
     let inner = pair
         .into_inner()
         .next()
         .ok_or_else(|| CompilerError::Parse("query annotation cannot be empty".to_string()))?;
-    match inner.as_rule() {
-        Rule::description_annotation => {
-            let value = inner
-                .into_inner()
-                .next()
-                .ok_or_else(|| {
-                    CompilerError::Parse("@description requires a string literal".to_string())
-                })
-                .map(|value| parse_string_lit(&value))??;
-            Ok(("description", value))
-        }
-        Rule::instruction_annotation => {
-            let value = inner
-                .into_inner()
-                .next()
-                .ok_or_else(|| {
-                    CompilerError::Parse("@instruction requires a string literal".to_string())
-                })
-                .map(|value| parse_string_lit(&value))??;
-            Ok(("instruction", value))
-        }
+    let rule = inner.as_rule();
+    let mut literals = inner.into_inner();
+    let mut literal = |annotation: &str| -> Result<String> {
+        let value = literals.next().ok_or_else(|| {
+            CompilerError::Parse(format!("{annotation} requires a string literal"))
+        })?;
+        parse_string_lit(&value)
+    };
+    match rule {
+        Rule::description_annotation => Ok(QueryAnnotation::Description(literal("@description")?)),
+        Rule::instruction_annotation => Ok(QueryAnnotation::Instruction(literal("@instruction")?)),
+        Rule::param_node_annotation => Ok(QueryAnnotation::ParamNode(EntityBinding {
+            name: literal("@param_node")?,
+            node_type: literal("@param_node")?,
+        })),
+        Rule::row_node_annotation => Ok(QueryAnnotation::RowNode(EntityBinding {
+            name: literal("@row_node")?,
+            node_type: literal("@row_node")?,
+        })),
         other => Err(CompilerError::Parse(format!(
             "unexpected query annotation rule: {:?}",
             other

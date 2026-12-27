@@ -76,6 +76,10 @@ Use `--graph north` to list just that applied graph. Each entry still includes
 the graph ID. A graph with no stored queries returns an empty list. An unknown
 graph makes the command exit with an error.
 
+A query that declares [entity bindings](../queries/index.md#entity-bindings)
+also prints `param_nodes:` and `row_nodes:` lines, `name -> NodeType`, and the
+JSON entry carries the maps of the same names.
+
 For a server or managed target, `--graph` or the target's `default_graph`
 selects one graph. Here `--json` prints the response body of
 `GET /graphs/{id}/queries`.

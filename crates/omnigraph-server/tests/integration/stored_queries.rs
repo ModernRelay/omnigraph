@@ -488,6 +488,32 @@ async fn server_refuses_boot_on_type_broken_stored_query() {
     );
 }
 
+#[tokio::test]
+async fn server_refuses_boot_on_an_entity_binding_the_schema_does_not_support() {
+    // A binding is checked with the query: a column that is not the key of
+    // its node type aborts boot like any other type break.
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let registry = stored_query_registry(&[(
+        "ages",
+        "query ages() @row_node(\"p.age\", \"Person\") { match { $p: Person } return { $p.age } }",
+        false,
+    )]);
+    let result = AppState::open_single_with_queries(
+        graph.to_string_lossy().to_string(),
+        vec![],
+        None,
+        registry,
+    )
+    .await;
+    let err = match result {
+        Ok(_) => panic!("an unsupported entity binding must refuse boot"),
+        Err(err) => err,
+    };
+    let msg = err.to_string();
+    assert!(msg.contains("ages") && msg.contains("T63"), "{msg}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn invoke_stored_read_returns_rows() {
     const RANKED_PEOPLE_GQ: &str = "query ranked_people($q: String) { match { $p: Person } return { $p.name, bm25($p.name, $q) as relevance } order { bm25($p.name, $q) } limit 2 }";
@@ -1077,13 +1103,20 @@ async fn list_queries_surfaces_query_description_and_instruction() {
     let described = "query described($name: String) \
         @description(\"Find a person by exact name.\") \
         @instruction(\"Use for exact lookups; prefer search for fuzzy matches.\") \
-        { match { $p: Person { name: $name } } return { $p.age } }";
+        @param_node(\"name\", \"Person\") @row_node(\"who\", \"Person\") \
+        { match { $p: Person { name: $name } } return { $p.name as who, $p.age } }";
     let (_temp, app) = app_with_stored_queries(
         &[
             ("described", described, true),
             (
                 "bare",
                 "query bare() { match { $p: Person } return { $p.name } }",
+                true,
+            ),
+            (
+                "rename",
+                "query rename($name: String, $to: String) @param_node(\"name\", \"Person\") \
+                 { update Person set { name: $to } where name = $name }",
                 true,
             ),
         ],
@@ -1094,6 +1127,18 @@ async fn list_queries_surfaces_query_description_and_instruction() {
     let (status, body) = json_response(&app, get_request(&g("/queries"), "t-invoke")).await;
     assert_eq!(status, StatusCode::OK, "body: {body}");
     let entries = body["queries"].as_array().unwrap();
+
+    // Entity bindings are the declared maps, never the source.
+    let described = entries.iter().find(|q| q["name"] == "described").unwrap();
+    assert_eq!(described["param_nodes"], json!({"name": "Person"}));
+    assert_eq!(described["row_nodes"], json!({"who": "Person"}));
+    let rename = entries.iter().find(|q| q["name"] == "rename").unwrap();
+    assert_eq!(rename["param_nodes"], json!({"name": "Person"}));
+    assert!(rename.get("row_nodes").is_none(), "{rename}");
+    assert!(
+        !body.to_string().contains("return {"),
+        "no query source: {body}"
+    );
 
     let described = entries.iter().find(|q| q["name"] == "described").unwrap();
     assert_eq!(
@@ -1107,8 +1152,11 @@ async fn list_queries_surfaces_query_description_and_instruction() {
 
     let bare = entries.iter().find(|q| q["name"] == "bare").unwrap();
     assert!(
-        bare.get("description").is_none() && bare.get("instruction").is_none(),
-        "a query without the annotations omits both fields: {bare}"
+        bare.get("description").is_none()
+            && bare.get("instruction").is_none()
+            && bare.get("param_nodes").is_none()
+            && bare.get("row_nodes").is_none(),
+        "a query without the annotations omits every field they feed: {bare}"
     );
 }
 

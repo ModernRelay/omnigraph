@@ -218,7 +218,11 @@ The user can still supply a graph id for other tools. The `initialize` instructi
 - `queries` lists every stored query with its typed parameters (`name`,
   `kind`, `nullable`, plus `item_kind` for lists and `vector_dim` for
   vectors). An entry with `mutation: true` is a stored mutation, which
-  `mutate` runs.
+  `mutate` runs. An entry also carries `param_nodes` and `row_nodes`, maps from
+  a parameter or result column name to the node type whose key it holds, when
+  the query declares [entity bindings](../queries/index.md#entity-bindings).
+  They describe a link between a stored read and a stored mutation; they do not
+  authorize or identify anything.
 - `query` refuses stored mutations; `mutate` runs them.
 - `commits_list` takes `listing`: `history` (the default), `unpublished` for
   proposals written `as commit` that await `commits_publish`, or `unattached`

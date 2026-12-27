@@ -85,6 +85,36 @@ are omitted from JSON rows, and DateTime strings are UTC without a trailing
 `Z`. A ranked stored read also carries the `ranking` object
 ([`search.md`](search.md#what-a-ranked-read-reports)). Check consumer expectations when upgrading the stored-query surface.
 
+## Entity bindings
+
+A stored query can link its inputs and outputs to node types, so a client can
+feed a row of one stored read into a stored mutation without guessing from
+names. Declare them after the parameter list, beside `@description`:
+
+```gq
+query open_tasks() @row_node("t.slug", "Task") {
+    match { $t: Task  $t.done = false }
+    return { $t.slug }
+}
+query close_task($slug: String) @param_node("slug", "Task") {
+    update Task set { done: true } where slug = $slug
+}
+```
+
+`@param_node(name, type)` names a declared parameter without the `$`;
+`@row_node(column, type)` names a returned column as the result spells it (the
+alias when aliased). Each takes two quoted strings, and a name is bound once
+per annotation. They are checked wherever the query is (`lint`,
+`cluster validate`, `queries validate`, registry load) and refused with `T63`
+unless the parameter is a `String` (nullable allowed), the type is a node type
+with one `String` `@key`, the column is that key of a variable bound to the
+type, and the query is a read (a mutation binds parameters only). The catalog
+(`GET /graphs/{graph_id}/queries`, the MCP `queries` tool, `queries list
+--json`) carries them as `param_nodes` and `row_nodes`, maps from name to node
+type, left out when empty; `queries list` prints them as `name -> Type`. They
+describe only: execution, policy and identity never read them, and a client
+must not write because a column is bound. Listing reads no schema.
+
 ## Policy gating (`invoke_query`)
 
 - **`invoke_query`** is a per-graph Cedar action gating the whole stored-query invocation surface. Grant it like any other action (see [`server-policy.md`](server-policy.md)).

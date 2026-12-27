@@ -4,6 +4,7 @@ pub mod codes;
 pub mod depth;
 pub mod descriptor;
 pub mod diagnostic;
+mod entity_bindings;
 pub mod lint;
 pub mod parser;
 pub mod typecheck;

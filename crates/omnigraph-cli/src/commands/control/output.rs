@@ -1,5 +1,6 @@
 //! Fallible presentation for applied cluster tooling and graph registry results.
 
+use std::collections::BTreeMap;
 use std::io::Write;
 
 use color_eyre::eyre::Result;
@@ -47,6 +48,12 @@ pub(crate) struct QueriesListItem {
     /// `@instruction` from the query declaration — how/when to invoke it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) instruction: Option<String>,
+    /// `@param_node` bindings, as `GET /queries` carries them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) param_nodes: BTreeMap<String, String>,
+    /// `@row_node` bindings, as `GET /queries` carries them.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) row_nodes: BTreeMap<String, String>,
     pub(crate) params: Vec<QueriesParam>,
 }
 
@@ -149,6 +156,8 @@ pub(super) fn write_queries_list(
                     mcp,
                     description: q.description.as_deref(),
                     instruction: q.instruction.as_deref(),
+                    param_nodes: &q.param_nodes,
+                    row_nodes: &q.row_nodes,
                 },
                 stdout,
             )?;
@@ -185,6 +194,8 @@ pub(super) fn write_queries_catalog(
                     mcp,
                     description: q.description.as_deref(),
                     instruction: q.instruction.as_deref(),
+                    param_nodes: &q.param_nodes,
+                    row_nodes: &q.row_nodes,
                 },
                 stdout,
             )?;
@@ -216,6 +227,8 @@ struct QueryEntry<'a> {
     mcp: Option<&'a str>,
     description: Option<&'a str>,
     instruction: Option<&'a str>,
+    param_nodes: &'a BTreeMap<String, String>,
+    row_nodes: &'a BTreeMap<String, String>,
 }
 
 fn write_query_entry(entry: QueryEntry<'_>, stdout: &mut dyn Write) -> Result<()> {
@@ -235,6 +248,27 @@ fn write_query_entry(entry: QueryEntry<'_>, stdout: &mut dyn Write) -> Result<()
     if let Some(instruction) = entry.instruction {
         write_query_annotation("instruction", instruction, stdout)?;
     }
+    write_entity_bindings("param_nodes", entry.param_nodes, stdout)?;
+    write_entity_bindings("row_nodes", entry.row_nodes, stdout)?;
+    Ok(())
+}
+
+/// Print the declared bindings of a stored query, `name -> NodeType`, in name
+/// order; nothing when it declares none.
+fn write_entity_bindings(
+    label: &str,
+    bindings: &BTreeMap<String, String>,
+    stdout: &mut dyn Write,
+) -> Result<()> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let joined = bindings
+        .iter()
+        .map(|(name, node_type)| format!("{name} -> {node_type}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    writeln!(stdout, "    {label}: {joined}")?;
     Ok(())
 }
 
@@ -312,6 +346,8 @@ mod tests {
                 mutation: false,
                 description: Some("Find people\nby name".into()),
                 instruction: Some(String::new()),
+                param_nodes: BTreeMap::new(),
+                row_nodes: BTreeMap::new(),
                 params: vec![QueriesParam {
                     name: "name".into(),
                     type_name: "String".into(),
@@ -367,6 +403,8 @@ mod tests {
                     description: Some("Find people\nby name".into()),
                     instruction: None,
                     mutation: false,
+                    param_nodes: Default::default(),
+                    row_nodes: Default::default(),
                     params: vec![
                         param("name", ParamKind::String, None, None, true),
                         param(
@@ -386,6 +424,8 @@ mod tests {
                     description: None,
                     instruction: Some("Use for bulk changes".into()),
                     mutation: true,
+                    param_nodes: Default::default(),
+                    row_nodes: Default::default(),
                     params: vec![param("count", ParamKind::BigInt, None, None, false)],
                 },
             ],

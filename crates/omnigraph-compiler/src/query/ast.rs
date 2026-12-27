@@ -486,11 +486,27 @@ impl BranchStmt {
     }
 }
 
+/// A declared link from a parameter or result column to the node type whose
+/// key it carries. `name` is the exact bare parameter name or the exact
+/// result column name; `node_type` is spelled as the schema spells it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityBinding {
+    pub name: String,
+    pub node_type: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct QueryDecl {
     pub name: String,
     pub description: Option<String>,
     pub instruction: Option<String>,
+    /// `@param_node("slug", "Task")`: parameter `slug` carries the key of a
+    /// `Task`. Source order; a name appears once. Declared metadata, checked
+    /// by the typechecker and never read by execution.
+    pub param_nodes: Vec<EntityBinding>,
+    /// `@row_node("t.slug", "Task")`: result column `t.slug` carries the key
+    /// of a `Task`. Source order; a column appears once. Reads only.
+    pub row_nodes: Vec<EntityBinding>,
     pub params: Vec<Param>,
     pub match_clause: Vec<Clause>,
     pub return_clause: Vec<Projection>,

@@ -58,7 +58,7 @@ rules:
     let queries = stored_query_registry(&[
         (
             "people",
-            "query people() { match { $p: Person } return { $p.name } }",
+            "query people() @row_node(\"p.name\", \"Person\") { match { $p: Person } return { $p.name } }",
             true,
         ),
         (
@@ -68,7 +68,7 @@ rules:
         ),
         (
             "add",
-            "query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }",
+            "query add($name: String, $age: I32) @param_node(\"name\", \"Person\") { insert Person { name: $name, age: $age } }",
             true,
         ),
     ]);
@@ -815,6 +815,19 @@ async fn mcp_schema_and_adhoc_read_reuse_their_routes_and_policy() {
         person["params"],
         json!([{"name":"name","kind":"string","nullable":false}])
     );
+    // Entity bindings ride the same catalog; an unbound query carries none.
+    let entry = |name: &str| {
+        catalog["result"]["structuredContent"]["queries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|query| query["name"] == name)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(entry("people")["row_nodes"], json!({"p.name": "Person"}));
+    assert_eq!(entry("add")["param_nodes"], json!({"name": "Person"}));
+    assert!(person.get("param_nodes").is_none() && person.get("row_nodes").is_none());
 
     // `query` with source answers exactly `POST /query`'s body, including
     // branch reads.

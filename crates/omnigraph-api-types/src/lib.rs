@@ -10,12 +10,14 @@ use omnigraph::loader::{LoadExecuted, LoadMode, LoadOperatorExecuted, LoadOutcom
 use omnigraph_compiler::SchemaMigrationStep;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::error::CompilerError;
-use omnigraph_compiler::query::ast::Param;
+use omnigraph_compiler::query::ast::{EntityBinding, Param};
 use omnigraph_compiler::result::{QueryResult, Ranking, SearchFunction as ResultSearchFunction};
 use omnigraph_compiler::settings::{
     ChangeLineage, Engine, MergeLineage, SettingId, SettingKind, SettingRow, SettingValue,
 };
 use omnigraph_compiler::types::{PropType, ScalarType};
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -2268,6 +2270,17 @@ pub struct QueryCatalogEntry {
     /// `true` for a stored mutation → an MCP read-only hint of `false`.
     pub mutation: bool,
     pub params: Vec<ParamDescriptor>,
+    /// Declared by `@param_node`: exact bare parameter name → the node type
+    /// whose key the parameter carries. Omitted when empty. Checked against
+    /// the schema when the query is registered; a client must not treat it as
+    /// authorization, identity or a license to write.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub param_nodes: BTreeMap<String, String>,
+    /// Declared by `@row_node`: exact result column name → the node type
+    /// whose key the column carries. Omitted when empty; a stored mutation
+    /// never has one. Same trust as `param_nodes`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub row_nodes: BTreeMap<String, String>,
 }
 
 /// Response for `GET /queries`: every stored query in a graph's
@@ -2291,6 +2304,16 @@ fn scalar_kind(scalar: ScalarType) -> ParamKind {
         ScalarType::Blob => ParamKind::Blob,
         ScalarType::Vector(_) => ParamKind::Vector,
     }
+}
+
+/// The catalog's map of a query's declared `@param_node` or `@row_node`
+/// bindings. Read from the parsed declaration alone, so listing a catalog
+/// never reads the schema; the registry check already tied each binding to it.
+pub fn entity_binding_map(bindings: &[EntityBinding]) -> BTreeMap<String, String> {
+    bindings
+        .iter()
+        .map(|binding| (binding.name.clone(), binding.node_type.clone()))
+        .collect()
 }
 
 pub fn param_descriptor(param: &Param) -> ParamDescriptor {
@@ -4143,6 +4166,32 @@ pub struct GraphDiscoveryOutput {
 
 #[cfg(test)]
 mod tests {
+    /// A catalog entry written before entity bindings existed still reads, and
+    /// an entry without bindings writes the same bytes it always did.
+    #[test]
+    fn catalog_entry_without_entity_bindings_keeps_its_wire_shape() {
+        let before = serde_json::json!({
+            "name": "q",
+            "tool_name": "q",
+            "mutation": false,
+            "params": [{"name": "slug", "kind": "string", "nullable": false}],
+        });
+        let entry: QueryCatalogEntry = serde_json::from_value(before.clone()).unwrap();
+        assert!(entry.param_nodes.is_empty() && entry.row_nodes.is_empty());
+        assert_eq!(serde_json::to_value(&entry).unwrap(), before);
+
+        let bound = QueryCatalogEntry {
+            param_nodes: [("slug".to_string(), "Task".to_string())].into(),
+            row_nodes: [("t.slug".to_string(), "Task".to_string())].into(),
+            ..entry
+        };
+        let wire = serde_json::to_value(&bound).unwrap();
+        assert_eq!(wire["param_nodes"], serde_json::json!({"slug": "Task"}));
+        assert_eq!(wire["row_nodes"], serde_json::json!({"t.slug": "Task"}));
+        let again: QueryCatalogEntry = serde_json::from_value(wire).unwrap();
+        assert_eq!(again.param_nodes, bound.param_nodes);
+    }
+
     /// The one report carries every field of the engine's outcome, whichever
     /// way the load ended: the status, the commit, the counts, the rejected
     /// records (exact count and the listed lines) and each stage's timing.

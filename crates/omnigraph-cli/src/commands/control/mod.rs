@@ -510,6 +510,8 @@ pub(crate) async fn execute_queries_list(
                 mutation: q.is_mutation(),
                 description: q.decl.description.clone(),
                 instruction: q.decl.instruction.clone(),
+                param_nodes: omnigraph_api_types::entity_binding_map(&q.decl.param_nodes),
+                row_nodes: omnigraph_api_types::entity_binding_map(&q.decl.row_nodes),
                 params: q
                     .decl
                     .params

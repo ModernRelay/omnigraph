@@ -78,6 +78,7 @@ codes! {
     T59 = "an rrf() ranks two bindings one traversal connects";
     T60 = "upsert or replace targets a type without a key";
     T62 = "a bare mutation target names both a node type and an edge type";
+    T63 = "a @param_node or @row_node binding does not resolve to a node type's key";
 
     // Planner. P001 and P005 are withdrawn: a ranking roots its traversal at
     // the binding it ranks, and `rrf()` arms one traversal connects are T59.

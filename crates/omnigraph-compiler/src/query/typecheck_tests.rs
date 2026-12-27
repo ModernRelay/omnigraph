@@ -2219,6 +2219,8 @@ return { $d.name }
         name: "blob_membership".to_string(),
         description: None,
         instruction: None,
+        param_nodes: Vec::new(),
+        row_nodes: Vec::new(),
         params: vec![
             Param {
                 name: "xs".to_string(),
@@ -3305,4 +3307,189 @@ limit 5
     ));
     assert_eq!(checked.limit, Some(5));
     assert_eq!(checked.params.len(), 2);
+}
+
+fn setup_entity_bindings() -> Catalog {
+    build_catalog(
+        &parse_schema(
+            r#"
+node Task {
+    slug: String @key
+    title: String
+    owner: String?
+    points: I32?
+}
+node Counter {
+    n: I32 @key
+}
+node Pair {
+    a: String
+    b: String
+    @key(a, b)
+}
+node Loose {
+    name: String
+}
+edge Blocks: Task -> Task
+"#,
+        )
+        .unwrap(),
+    )
+    .unwrap()
+}
+
+fn entity_binding_refusal(source: &str) -> String {
+    let parsed = parse_query(source).unwrap();
+    let error = typecheck_query_decl(&setup_entity_bindings(), parsed.single_decl())
+        .expect_err("the binding must be refused");
+    assert!(error.to_string().contains("T63"), "{source}: {error}");
+    error.to_string()
+}
+
+#[test]
+fn entity_bindings_resolve_to_the_key_of_a_node_type() {
+    let catalog = setup_entity_bindings();
+    for source in [
+        // Parameter and column, an alias, a nullable parameter and two
+        // bindings of different names.
+        r#"query q($slug: String, $owner: String?)
+           @param_node("slug", "Task") @param_node("owner", "Task")
+           @row_node("t.slug", "Task") @row_node("blocked", "Task")
+           { match { $t: Task { slug: $slug } $t blocks $b }
+             return { $t.slug, $b.slug as blocked } }"#,
+        // A mutation binds parameters only.
+        r#"query m($slug: String) @param_node("slug", "Task")
+           { insert Task { slug: $slug, title: "x" } }"#,
+        // No bindings.
+        "query q() { match { $t: Task } return { $t.slug } }",
+    ] {
+        typecheck_query_decl(&catalog, parse_query(source).unwrap().single_decl())
+            .unwrap_or_else(|error| panic!("{source}: {error}"));
+    }
+}
+
+#[test]
+fn param_node_refusals_name_the_binding() {
+    for (source, expected) in [
+        (
+            r#"query q($s: String) @param_node("s", "Ghost") { match { $t: Task } return { $t.slug } }"#,
+            "`Ghost` is not a node type",
+        ),
+        (
+            r#"query q($s: String) @param_node("s", "Blocks") { match { $t: Task } return { $t.slug } }"#,
+            "`Blocks` is not a node type",
+        ),
+        (
+            r#"query q($s: String) @param_node("s", "Loose") { match { $t: Task } return { $t.slug } }"#,
+            "needs exactly one `@key`",
+        ),
+        (
+            r#"query q($s: String) @param_node("s", "Pair") { match { $t: Task } return { $t.slug } }"#,
+            "needs exactly one `@key`",
+        ),
+        (
+            r#"query q($s: String) @param_node("s", "Counter") { match { $t: Task } return { $t.slug } }"#,
+            "must be a `String`",
+        ),
+        (
+            r#"query q($s: String) @param_node("nope", "Task") { match { $t: Task } return { $t.slug } }"#,
+            "declares no parameter `nope`",
+        ),
+        (
+            r#"query q($s: String) @param_node("$s", "Task") { match { $t: Task } return { $t.slug } }"#,
+            "without the `$`",
+        ),
+        (
+            r#"query q($s: I32) @param_node("s", "Task") { match { $t: Task } return { $t.slug } }"#,
+            "a bound parameter is a `String`",
+        ),
+        (
+            r#"query q($s: [String]) @param_node("s", "Task") { match { $t: Task } return { $t.slug } }"#,
+            "a bound parameter is a `String`",
+        ),
+        (
+            r#"query m($s: I32) @param_node("s", "Task") { insert Task { slug: "x", title: "y", points: $s } }"#,
+            "a bound parameter is a `String`",
+        ),
+    ] {
+        let message = entity_binding_refusal(source);
+        assert!(message.contains(expected), "{source}: {message}");
+    }
+}
+
+#[test]
+fn row_node_refusals_name_the_binding() {
+    for (returns, binding, expected) in [
+        (
+            "$t.slug",
+            r#"@row_node("t.title", "Task")"#,
+            "returns no column `t.title`",
+        ),
+        // The column is named as the result names it, not as the source spells it.
+        (
+            "$t.slug as id",
+            r#"@row_node("t.slug", "Task")"#,
+            "returns no column `t.slug`",
+        ),
+        (
+            "$t.slug",
+            r#"@row_node("$t.slug", "Task")"#,
+            "returns no column",
+        ),
+        (
+            "$t.title",
+            r#"@row_node("t.title", "Task")"#,
+            "not the key `Task.slug`",
+        ),
+        (
+            "$t.owner",
+            r#"@row_node("t.owner", "Task")"#,
+            "not the key `Task.slug`",
+        ),
+        (
+            "$t.points",
+            r#"@row_node("t.points", "Task")"#,
+            "not the key `Task.slug`",
+        ),
+        ("$t", r#"@row_node("t", "Task")"#, "not a plain property"),
+        (
+            "count($t) as c",
+            r#"@row_node("c", "Task")"#,
+            "not a plain property",
+        ),
+        (
+            "min($t.slug) as c",
+            r#"@row_node("c", "Task")"#,
+            "not a plain property",
+        ),
+        (
+            "$t.slug",
+            r#"@row_node("t.slug", "Ghost")"#,
+            "`Ghost` is not a node type",
+        ),
+        (
+            "$t.slug",
+            r#"@row_node("t.slug", "Loose")"#,
+            "needs exactly one `@key`",
+        ),
+        (
+            "$t.slug",
+            r#"@row_node("t.slug", "Counter")"#,
+            "must be a `String`",
+        ),
+    ] {
+        let source =
+            format!("query q() {binding} {{ match {{ $t: Task }} return {{ {returns} }} }}");
+        let message = entity_binding_refusal(&source);
+        assert!(message.contains(expected), "{source}: {message}");
+    }
+}
+
+#[test]
+fn a_mutation_refuses_row_bindings() {
+    let message = entity_binding_refusal(
+        r#"query m($s: String) @param_node("s", "Task") @row_node("slug", "Task")
+           { insert Task { slug: $s, title: "x" } }"#,
+    );
+    assert!(message.contains("a mutation returns no rows"), "{message}");
 }

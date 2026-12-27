@@ -90,7 +90,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "queries",
         title: "List stored queries",
         description: &[Text(
-            "List a graph's stored queries: each `name`, its description and instruction, whether it is a `mutation`, and typed `params` (`name`, `kind`, `nullable`; `item_kind` for lists, `vector_dim` for vectors). A non-nullable parameter is required. Run a stored read with `query` and a stored mutation with `mutate`, each passing its `name` and no `query`. Invocation is authorized separately, so a listed query can still be refused.",
+            "List a graph's stored queries: each `name`, its description and instruction, whether it is a `mutation`, and typed `params` (`name`, `kind`, `nullable`; `item_kind` for lists, `vector_dim` for vectors). `param_nodes` and `row_nodes`, when present, map a parameter name or a result column name to the node type whose key it carries; they describe, and never authorize or identify. A non-nullable parameter is required. Run a stored read with `query` and a stored mutation with `mutate`, each passing its `name` and no `query`. Invocation is authorized separately, so a listed query can still be refused.",
         )],
         input: graph_schema,
         output: Some(queries_output_schema),
@@ -762,6 +762,8 @@ pub(super) fn queries_output_schema() -> Value {
                 "description": {"type": "string"},
                 "instruction": {"type": "string"},
                 "mutation": {"type": "boolean"},
+                "param_nodes": {"type": "object", "additionalProperties": {"type": "string"}},
+                "row_nodes": {"type": "object", "additionalProperties": {"type": "string"}},
                 "params": {"type": "array", "items": {
                     "type": "object",
                     "properties": {

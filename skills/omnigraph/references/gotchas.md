@@ -22,6 +22,7 @@ These are the traps most likely to bite. Scan this table before debugging any pa
 | Committing `.env.omni` | credential leak | Add `.env*` to `.gitignore` |
 | Non-parameterized query values | typecheck surprise, injection risk | Declare `$param: Type` and pass via `--params` |
 | Missing required field in `insert` | ``T12: insert for `X` must provide non-nullable property `Y` `` | Accept the param in the mutation signature |
+| A `@param_node` / `@row_node` binding refused | `T63: @row_node("t.title", "Task"): column `t.title` is `$t.title`, not the key `Task.slug`` | Bind a `String` parameter, or the key column (alias allowed) of a variable of that node type; the type needs one `String` `@key`; a mutation binds parameters only |
 | A mutation on a name both a node type and an edge type declare | ``T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link` `` | Write `node:Link` or `edge:Link` in `insert`, `upsert`, `replace`, `update` and `delete`; other type names need no prefix |
 | Mixing `delete` with another kind of write in one query | lint passes; `mutate` fails "mixes deletes with inserts, upserts, replacements or updates" | Split into two mutations (D₂ rule) |
 | `$p.id`, `{ id: $v }`, `where id =` for identity | ``T6``/``T2``/``T11``: ``type `Person` has no property `id`; the system identity is `$p.@id` `` (a failing stored-query registry quarantines its graph) | Use `$p.@id`, `$e.@src`/`@dst`, `where @id =`; `id` means a declared user property |

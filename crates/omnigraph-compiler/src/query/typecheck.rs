@@ -15,6 +15,7 @@ use crate::types::{
 use super::ast::*;
 use super::codes::*;
 use super::diagnostic::QueryDiagnostic;
+use super::entity_bindings;
 
 /// A variable in the query's single namespace, tagged by what it binds.
 ///
@@ -705,6 +706,8 @@ pub enum CheckedQuery {
 pub fn typecheck_query_decl(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedQuery> {
     if !query.mutations.is_empty() {
         let (params, param_types) = checked_params(&query.params)?;
+        entity_bindings::refuse_row_nodes_on_mutation(query)?;
+        entity_bindings::check_param_nodes(catalog, query)?;
         typecheck_unattached_base(&query.write_mode, &param_types)?;
         let mut ops = Vec::with_capacity(query.mutations.len());
         for mutation in &query.mutations {
@@ -991,7 +994,7 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
         }
     }
 
-    Ok(CheckedReadQuery {
+    let checked = CheckedReadQuery {
         name: query.name.clone(),
         params: checked_params,
         scope: CheckedScope {
@@ -1002,7 +1005,10 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
         distinct: query.distinct,
         orders,
         limit: query.limit,
-    })
+    };
+    entity_bindings::check_param_nodes(catalog, query)?;
+    entity_bindings::check_row_nodes(catalog, query, &checked)?;
+    Ok(checked)
 }
 
 /// T59: a leading `rrf()` whose arms rank two bindings one traversal
