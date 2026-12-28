@@ -132,10 +132,10 @@ pub(crate) struct MutationStaging {
     pending_bytes: u64,
     pending_payload_bytes: u64,
     write_budget: WriteBudget,
-    /// Per-table delete predicates from delete-touching ops. D₂ guarantees a
-    /// table is write-XOR-delete within one query, so this never overlaps
-    /// `pending`. Staged as one combined `stage_delete` per table at
-    /// end-of-query (no inline HEAD advance) — see `stage_delete_table`.
+    /// Per-table predicates of the rows the query removes, staged as one
+    /// combined `stage_delete` per table at end-of-query (no inline HEAD
+    /// advance) — see `stage_delete_table`. Under D₂ a table with pending
+    /// rows is here only for the rows [`Self::supersede`] recorded.
     pub(crate) delete_predicates: HashMap<String, Vec<Expr>>,
     /// Ids removed per table, captured by the delete ops from their matched
     /// rows: validation recounts the srcs a delete empties, and the staged
@@ -148,6 +148,9 @@ pub(crate) struct MutationStaging {
     /// union is exactly the rows the combined predicate selects.
     pub(crate) deleted_row_addrs: HashMap<String, (u64, lance_select::mask::RowAddrTreeMap)>,
     pub(crate) deleted_id_budget: DeletedIdBudget,
+    /// The authority a table's removal commits under when its pending rows
+    /// commit on top of it; set by [`Self::supersede`].
+    removal_witness: Option<crate::table_store::StagingWitness>,
     /// The Lance writers one table's overwrite runs at once; `Default` leaves
     /// 0 and the store treats 0 as one writer, [`Self::with_overwrite_writers`]
     /// widens it.
@@ -575,6 +578,49 @@ impl MutationStaging {
         Ok(())
     }
 
+    /// Remove committed rows of `table_key` whose replacements are pending
+    /// under other ids: a row whose key changed. The table commits the removal
+    /// first and its pending rows on that version, and the manifest names the
+    /// second, so no reader sees one without the other.
+    pub(crate) fn supersede(
+        &mut self,
+        table_key: &str,
+        version: u64,
+        predicate: Expr,
+        ids: Vec<String>,
+        addrs: lance_select::mask::RowAddrTreeMap,
+        witness: crate::table_store::StagingWitness,
+    ) -> Result<()> {
+        self.record_delete(table_key, predicate);
+        self.record_deleted_ids(table_key, ids);
+        self.record_deleted_row_addrs(table_key, version, addrs)?;
+        self.removal_witness = Some(witness);
+        Ok(())
+    }
+
+    /// Whether this query removes the committed row `id` of `table_key`.
+    pub(crate) fn removes(&self, table_key: &str, id: &str) -> bool {
+        self.deleted_ids
+            .get(table_key)
+            .is_some_and(|ids| ids.iter().any(|removed| removed == id))
+    }
+
+    /// The ids of `table_key` this query removes and gives no new row.
+    pub(crate) fn vacated_ids(
+        &self,
+        table_key: &str,
+        system_columns: SystemColumns,
+    ) -> Result<Vec<String>> {
+        let mut vacated = Vec::new();
+        for id in self.deleted_ids.get(table_key).into_iter().flatten() {
+            let batches = self.pending_batches(table_key);
+            if super::upsert::pending_row(batches, system_columns.id, id)?.is_none() {
+                vacated.push(id.clone());
+            }
+        }
+        Ok(vacated)
+    }
+
     /// Read-your-writes accessor: the accumulated pending batches for
     /// `table_key`, or `&[]` if none.
     pub(crate) fn pending_batches(&self, table_key: &str) -> &[RecordBatch] {
@@ -647,10 +693,11 @@ impl MutationStaging {
             pending_bytes: _,
             pending_payload_bytes: _,
             write_budget,
-            delete_predicates,
-            deleted_ids,
+            mut delete_predicates,
+            mut deleted_ids,
             mut deleted_row_addrs,
             deleted_id_budget: _,
+            removal_witness,
             overwrite_writers,
         } = self;
 
@@ -767,17 +814,53 @@ impl MutationStaging {
             }
         }
         let concurrency = concurrency.min(stage_inputs.len()).max(1);
+        let removal_witness = removal_witness.as_ref();
+        let stage_inputs: Vec<_> = stage_inputs
+            .into_iter()
+            .map(|(table_key, table, path)| {
+                let removal = delete_predicates
+                    .remove(&table_key)
+                    .and_then(combine_delete_predicates)
+                    .map(|predicate| TableRemoval {
+                        predicate,
+                        ids: deleted_ids.remove(&table_key).unwrap_or_default(),
+                        row_addrs: deleted_row_addrs.remove(&table_key),
+                    });
+                (table_key, table, path, removal)
+            })
+            .collect();
         let mut staged_entries: Vec<StagedTableEntry> =
             futures::stream::iter(stage_inputs.into_iter().enumerate().map(
-                |(stage_idx, (table_key, table, path))| async move {
+                |(stage_idx, (table_key, table, path, removal))| async move {
                     // DST window (loader walk, inside D2): between per-table
                     // fragment uploads — a partial staged set with no
                     // breadcrumb (benign by construction; cleanup reclaims).
                     if stage_idx > 0 {
                         fail(&LOAD_BETWEEN_TABLE_STAGES)?;
                     }
-                    stage_pending_table(db, table_key, table, path, write_budget, overwrite_writers)
-                        .await
+                    let base = match removal {
+                        None => TableBase::Pin,
+                        Some(removal) => {
+                            Box::pin(commit_removal(
+                                db,
+                                &table_key,
+                                &path,
+                                removal,
+                                removal_witness,
+                            ))
+                            .await?
+                        }
+                    };
+                    stage_pending_table(
+                        db,
+                        table_key,
+                        table,
+                        path,
+                        base,
+                        write_budget,
+                        overwrite_writers,
+                    )
+                    .await
                 },
             ))
             .buffered(concurrency)
@@ -789,10 +872,8 @@ impl MutationStaging {
             .flatten()
             .collect();
 
-        // Second pass: stage deletes through the same staged path. D₂
-        // guarantees a delete-touched table carries no pending write batches,
-        // so `delete_predicates` and `pending` are disjoint — each is a fresh
-        // `StagedTableEntry`, never a merge into a write entry above. Multiple
+        // Second pass: stage the deletes of the tables with no pending row
+        // through the same staged path, each a fresh `StagedTableEntry`. Multiple
         // predicates on one table (a cascade hitting an edge table twice, or
         // two delete statements) combine into a single `(p₁) OR (p₂) …` staged
         // delete, so the table commits exactly one transaction. A
@@ -809,11 +890,12 @@ impl MutationStaging {
             let Some(combined) = combine_delete_predicates(predicates) else {
                 continue;
             };
-            let removed_ids = deleted_ids.get(&table_key).cloned().unwrap_or_default();
-            let row_addrs = deleted_row_addrs.remove(&table_key);
-            if let Some(entry) =
-                stage_delete_table(db, table_key, combined, path, removed_ids, row_addrs).await?
-            {
+            let removal = TableRemoval {
+                predicate: combined,
+                ids: deleted_ids.remove(&table_key).unwrap_or_default(),
+                row_addrs: deleted_row_addrs.remove(&table_key),
+            };
+            if let Some(entry) = stage_delete_table(db, table_key, removal, path).await? {
                 staged_entries.push(entry);
             }
         }
@@ -905,6 +987,7 @@ impl MutationStaging {
             table_key: table_key.to_string(),
             path,
             dataset: ds,
+            reads_pin: true,
             staged_write: Some(staged),
         }];
         let expected_versions = expected_table_versions(&paths);
@@ -1051,17 +1134,78 @@ fn prepare_pending_table(
     })
 }
 
+/// The committed rows of one table a query removes, as its statements
+/// captured them at the pin.
+struct TableRemoval {
+    predicate: Expr,
+    ids: Vec<String>,
+    row_addrs: Option<(u64, lance_select::mask::RowAddrTreeMap)>,
+}
+
+/// The version a table's staged write reads.
+enum TableBase {
+    /// The version the manifest pins.
+    Pin,
+    /// A detached commit of this attempt on the pin.
+    Own(SnapshotHandle),
+}
+
+decide_seam! {
+    /// After the detached commit that removes a table's superseded rows,
+    /// before the rows that replace them are staged on it. No manifest names
+    /// that commit, so a failure here leaves the graph unchanged.
+    pub static MUTATION_POST_REMOVAL_PRE_REPLACEMENT = ("mutation.post_removal_pre_replacement", Mutation, [Fail]);
+}
+
+async fn commit_removal(
+    db: &crate::db::Omnigraph,
+    table_key: &str,
+    path: &StagedTablePath,
+    removal: TableRemoval,
+    witness: Option<&crate::table_store::StagingWitness>,
+) -> Result<TableBase> {
+    let witness = witness.ok_or_else(|| {
+        OmniError::manifest_internal(format!(
+            "table '{table_key}' has pending rows beside a removal that names no authority"
+        ))
+    })?;
+    let entry = stage_delete_table(db, table_key.to_string(), removal, path.clone())
+        .await?
+        .ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "the superseded rows of '{table_key}' are absent from its pinned version"
+            ))
+        })?;
+    let staged = entry.staged_write.ok_or_else(|| {
+        OmniError::manifest_internal(format!("the removal on '{table_key}' staged nothing"))
+    })?;
+    let declared =
+        crate::db::omnigraph::table_ops::declared_full_text_columns(&db.catalog(), table_key);
+    let (removed, _) = db
+        .storage()
+        .commit_staged_detached(entry.dataset, staged, witness, &declared)
+        .await?;
+    fail(&MUTATION_POST_REMOVAL_PRE_REPLACEMENT)?;
+    Ok(TableBase::Own(removed))
+}
+
 async fn stage_pending_table(
     db: &crate::db::Omnigraph,
     table_key: String,
     table: PreparedPendingTable,
     path: StagedTablePath,
+    base: TableBase,
     write_budget: WriteBudget,
     overwrite_writers: usize,
 ) -> Result<Option<StagedTableEntry>> {
-    let ds = db
-        .open_pinned_for_write(&path.full_path, &path.entry)
-        .await?;
+    let (ds, reads_pin) = match base {
+        TableBase::Pin => (
+            db.open_pinned_for_write(&path.full_path, &path.entry)
+                .await?,
+            true,
+        ),
+        TableBase::Own(ds) => (ds, false),
+    };
 
     // Bracket the actual storage future, not preparation or publication. The
     // task-local probe is unset in production; tests use its rendezvous to
@@ -1093,6 +1237,7 @@ async fn stage_pending_table(
         table_key,
         path,
         dataset: ds,
+        reads_pin,
         staged_write: Some(staged),
     }))
 }
@@ -1121,11 +1266,14 @@ fn combine_delete_predicates(predicates: Vec<Expr>) -> Option<Expr> {
 async fn stage_delete_table(
     db: &crate::db::Omnigraph,
     table_key: String,
-    predicate: Expr,
+    removal: TableRemoval,
     path: StagedTablePath,
-    deleted_ids: Vec<String>,
-    row_addrs: Option<(u64, lance_select::mask::RowAddrTreeMap)>,
 ) -> Result<Option<StagedTableEntry>> {
+    let TableRemoval {
+        predicate,
+        ids: deleted_ids,
+        row_addrs,
+    } = removal;
     let ds = db
         .open_pinned_for_write(&path.full_path, &path.entry)
         .await?;
@@ -1150,6 +1298,7 @@ async fn stage_delete_table(
                 table_key,
                 path,
                 dataset: ds,
+                reads_pin: true,
                 staged_write: Some(staged),
             }))
         }
@@ -1193,6 +1342,9 @@ struct StagedTableEntry {
     table_key: String,
     path: StagedTablePath,
     dataset: SnapshotHandle,
+    /// Whether `dataset` is the table's pinned version, and not a commit of
+    /// this attempt on it.
+    reads_pin: bool,
     staged_write: Option<StagedHandle>,
 }
 
@@ -1320,6 +1472,19 @@ impl StagedMutation {
                 (txn.base.clone(), Some(txn), tables)
             }
         };
+        // A carry moves writes from the pin they read. One on a commit of its own
+        // attempt reads no pin, and that commit names the old head, by which
+        // `cleanup` may have deleted it: it is prepared again whichever table
+        // the publications in between moved.
+        if carried_txn.is_some()
+            && let Some(entry) = staged.iter().find(|entry| !entry.reads_pin)
+        {
+            return Err(OmniError::manifest_read_set_changed(
+                format!("staged_removal:{}", entry.table_key),
+                None,
+                None,
+            ));
+        }
         let txn = carried_txn.as_deref().unwrap_or(txn);
         let pins = txn
             .unattached_base
@@ -1419,6 +1584,7 @@ impl StagedMutation {
                 table_key,
                 path,
                 dataset,
+                reads_pin: _,
                 staged_write,
             } = entry;
             let staged_write = staged_write.ok_or_else(|| {

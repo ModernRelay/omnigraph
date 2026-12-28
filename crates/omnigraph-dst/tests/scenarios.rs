@@ -5445,6 +5445,124 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+/// `link`, `unlink` and `relink` of one edge among five, on a held handle: a
+/// link that creates and one that finds its edge, a relink that keeps the
+/// edge's id and one that replaces it (two commits of the edge table), and an
+/// unlink.
+fn edge_statement_cost_rows(replay: &str) -> String {
+    use omnigraph_compiler::query::ast::{
+        EdgeEnd, Expr, LinkMutation, Literal, Mutation, NodeRef, QueryDecl, RelinkMutation,
+        UnlinkMutation,
+    };
+    struct EdgeStatementCost;
+    const SCHEMA: &str = "node Person { slug: String @key }\n\
+        node Service { slug: String @key }\n\
+        edge OwnedBy: Service -> Person @card(1..1)\n\
+        edge Backup: Service -> Person { @key(@src, @dst) }\n";
+    const LABELS: [&str; 5] = [
+        "LinkCreates",
+        "LinkFinds",
+        "RelinkKeepsId",
+        "RelinkReplacesId",
+        "Unlink",
+    ];
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for EdgeStatementCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_edge_statement_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut seed = String::new();
+            for n in 0..5 {
+                seed.push_str(&format!(
+                    "{{\"type\":\"Person\",\"data\":{{\"slug\":\"p{n}\"}}}}\n\
+                     {{\"type\":\"Service\",\"data\":{{\"slug\":\"s{n}\"}}}}\n\
+                     {{\"edge\":\"OwnedBy\",\"from\":\"s{n}\",\"to\":\"p{n}\"}}\n"
+                ));
+                if n > 0 {
+                    seed.push_str(&format!(
+                        "{{\"edge\":\"Backup\",\"from\":\"s{n}\",\"to\":\"p{n}\"}}\n"
+                    ));
+                }
+            }
+            db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
+
+            let node = |id: &str| NodeRef::Id(Expr::Literal(Literal::String(id.to_string())));
+            let link = || {
+                Mutation::Link(LinkMutation {
+                    type_name: "Backup".to_string(),
+                    from: node("s0"),
+                    to: node("p0"),
+                    key: Vec::new(),
+                    on_create: Vec::new(),
+                })
+            };
+            let relink = |edge: &str| {
+                Mutation::Relink(RelinkMutation {
+                    type_name: edge.to_string(),
+                    end: EdgeEnd::To,
+                    anchor: node("s0"),
+                    was: None,
+                    now: node("p1"),
+                    key: Vec::new(),
+                })
+            };
+            let unlink = Mutation::Unlink(UnlinkMutation {
+                type_name: "Backup".to_string(),
+                from: node("s0"),
+                to: node("p1"),
+                key: Vec::new(),
+            });
+            let template = omnigraph_compiler::query::parser::parse_query(
+                "query statement() { delete Person where slug = \"\" }",
+            )
+            .unwrap();
+            let steps = [link(), link(), relink("OwnedBy"), relink("Backup"), unlink];
+            for (label, step) in LABELS.into_iter().zip(steps) {
+                let decl = QueryDecl {
+                    mutations: vec![step.into()],
+                    ..template.single_decl().clone()
+                };
+                omnigraph_dst::cost::set_label(label);
+                let receipt = db
+                    .mutate_declaration_as_with_receipt(
+                        None,
+                        &decl,
+                        &Default::default(),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                omnigraph_dst::cost::set_label("_edge_statement_verify");
+                let changed = usize::from(label != "LinkFinds");
+                assert_eq!(receipt.result.affected_edges, changed, "{label}");
+                assert_eq!(receipt.commit.is_some(), changed == 1, "{label}");
+            }
+        }
+    }
+
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-edge-statement-cost-{replay}"),
+        &EdgeStatementCost,
+        &LABELS,
+    )
+}
+
 /// Two inserts on the branch `review` of a fresh handle, each run twice. With
 /// a base: refused while the request names none, created and written, then
 /// written. Without one: `branch create`, then the same two writes.
@@ -5731,6 +5849,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&writer_claim_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
     table.push_str(&mutation_base_cost_rows("a"));
+    table.push_str(&edge_statement_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -5756,6 +5875,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&writer_claim_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
     table2.push_str(&mutation_base_cost_rows("b"));
+    table2.push_str(&edge_statement_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

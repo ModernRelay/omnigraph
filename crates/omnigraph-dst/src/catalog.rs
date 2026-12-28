@@ -1,5 +1,5 @@
 //! The full crash-window catalog for the hunt
-//! (`dst_hunt_crash_window_sweep`): 54 of the engine's decision seams
+//! (`dst_hunt_crash_window_sweep`): 55 of the engine's decision seams
 //! (`omnigraph::seams::catalog`) at the pinned engine version. A seam added
 //! to the engine enters here as never-reached until its workload exists.
 //!
@@ -7,7 +7,7 @@
 //! be a name the engine catalog declares, so a typo'd or renamed-away window
 //! fails the suite instead of compiling and silently never firing.
 
-pub const CRASH_WINDOWS: [&str; 54] = [
+pub const CRASH_WINDOWS: [&str; 55] = [
     "blob_read.post_capture",
     "branch_control.pre_gates",
     "branch_delete.post_table_gates",
@@ -36,6 +36,7 @@ pub const CRASH_WINDOWS: [&str; 54] = [
     "mutation.delete_node_pre_primary_delete",
     "mutation.post_finalize_pre_publisher",
     "mutation.post_no_effect_pre_gate",
+    "mutation.post_removal_pre_replacement",
     "mutation.post_stage_pre_effect_gate",
     "mutation.post_table_commit",
     "open.before_schema_contract_read",

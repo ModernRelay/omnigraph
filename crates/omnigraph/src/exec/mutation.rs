@@ -1,5 +1,6 @@
+use super::edge_statements::EdgeStatement;
 use super::*;
-use omnigraph_compiler::query::ast::InsertMode;
+use omnigraph_compiler::query::ast::{EdgeEnd, InsertMode, Statement};
 
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::engine::{
@@ -20,7 +21,7 @@ use lance_select::mask::{RowAddrTreeMap, RowSetOps};
 /// The assignments evaluated per attempt over the invocation's fixed parameter
 /// map (`now()` bound before the retry loop, so every attempt gets one value); a
 /// null result on a non-nullable property, `Blob` included, is refused before any batch.
-fn resolve_assignments(
+pub(super) fn resolve_assignments(
     type_name: &str,
     schema: &Schema,
     assignments: &[IRAssignment],
@@ -43,8 +44,74 @@ fn resolve_assignments(
     Ok(resolved)
 }
 
+/// The id every write derives from the constants given for a node type's
+/// `@key`.
+pub(super) fn node_key_id(
+    node_type: &omnigraph_compiler::catalog::NodeType,
+    resolved: &HashMap<String, Literal>,
+    verb: &str,
+) -> Result<String> {
+    let key_properties = node_type.key.as_deref().ok_or_else(|| {
+        OmniError::manifest_internal(format!("node type '{}' has no @key", node_type.name))
+    })?;
+    let mut typed_keys = Vec::with_capacity(key_properties.len());
+    for key_prop in key_properties {
+        let key_literal = resolved.get(key_prop).ok_or_else(|| {
+            OmniError::manifest(format!("{verb} missing @key property '{key_prop}'"))
+        })?;
+        let key_field = node_type
+            .arrow_schema
+            .field_with_name(key_prop)
+            .map_err(|_| {
+                OmniError::manifest_internal(format!(
+                    "@key property '{}' is missing from node {} Arrow schema",
+                    key_prop, node_type.name
+                ))
+            })?;
+        typed_keys.push(literal_to_typed_array(
+            key_literal,
+            key_field.data_type(),
+            1,
+        )?);
+    }
+    crate::loader::canonical_key_id(&typed_keys, 0)?.ok_or_else(|| {
+        let key_description = match key_properties {
+            [key] => format!("@key property '{key}'"),
+            _ => format!("@key properties ({})", key_properties.join(", ")),
+        };
+        OmniError::manifest(format!("{verb} {key_description} cannot contain null"))
+    })
+}
+
+/// Record that `id` must be new to `table_key`, or refuse one this mutation
+/// already holds. A committed row of that id is refused later, by the storage
+/// adapter or by validation.
+pub(super) fn claim_strict_key(
+    staging: &mut MutationStaging,
+    table_key: &str,
+    id: &str,
+    system: SystemColumns,
+) -> Result<()> {
+    // For pure inserts the set is the entire pending key space. Only a mixed
+    // table can also contain a non-strict pending row.
+    let claimed = staging
+        .strict_keys
+        .entry(table_key.to_string())
+        .or_default()
+        .insert(id.to_string());
+    let held = staging
+        .pending
+        .get(table_key)
+        .is_some_and(|pending| pending.mode == PendingMode::Upsert)
+        && super::upsert::pending_row(staging.pending_batches(table_key), system.id, id)?.is_some();
+    if !claimed || held {
+        return Err(OmniError::key_conflict(table_key, id));
+    }
+    Ok(())
+}
+
 /// Create a single-element or N-element array from a Literal, matching the target DataType.
-fn literal_to_typed_array(
+pub(super) fn literal_to_typed_array(
     lit: &Literal,
     data_type: &DataType,
     num_rows: usize,
@@ -728,25 +795,6 @@ enum WriteRoute {
 }
 
 impl WriteRoute {
-    /// Whether lowering, which parses the declaration again, read the mode
-    /// the route was resolved from.
-    fn agrees_with(&self, mode: &omnigraph_compiler::query::ast::MutationWriteMode) -> bool {
-        use omnigraph_compiler::query::ast::MutationWriteMode;
-        matches!(
-            (self, mode),
-            (Self::Publish, MutationWriteMode::Publish)
-                | (Self::AsCommit, MutationWriteMode::AsCommit)
-                | (
-                    Self::UnattachedRoot,
-                    MutationWriteMode::Unattached { base: None }
-                )
-                | (
-                    Self::UnattachedChild(_),
-                    MutationWriteMode::Unattached { base: Some(_) }
-                )
-        )
-    }
-
     fn publication(&self, txn: &crate::db::WriteTxn) -> Result<crate::db::omnigraph::Publication> {
         use crate::db::manifest::UnattachedWriteBase;
         use crate::db::omnigraph::Publication;
@@ -813,7 +861,7 @@ pub(super) async fn open_table_for_mutation(
 /// row across statements. If D₂ is ever relaxed, this must be revisited.
 /// Addresses recorded at another version would name other rows, an internal
 /// contract failure as in `MutationStaging::record_deleted_row_addrs`.
-fn recorded_row_addrs<'a>(
+pub(super) fn recorded_row_addrs<'a>(
     recorded: &'a HashMap<String, (u64, RowAddrTreeMap)>,
     table_key: &str,
     version: u64,
@@ -835,23 +883,24 @@ fn recorded_row_addrs<'a>(
 /// as predicates; both stage and commit at end-of-query. Keeping a single query
 /// to one kind means read-your-writes stays unambiguous (a read never has to
 /// reconcile pending inserts against same-query delete predicates) and each
-/// touched table commits at most one version per query. Compose mixed
+/// touched table publishes one version per query. Compose mixed
 /// operations by issuing separate atomic mutations (writes, then deletes), or a
 /// branch + merge when one atomic commit is required. Allowing mixing would
 /// instead demand an in-query delete view, pending pruning, and per-table
 /// two-commit ordering in the hot mutation path — complexity this boundary
 /// deliberately avoids.
-fn enforce_no_mixed_destructive_constructive(
-    ir: &omnigraph_compiler::ir::MutationIR,
-) -> Result<()> {
+fn enforce_no_mixed_destructive_constructive(ir: &MutationIR) -> Result<()> {
     let mut has_constructive = false;
     let mut has_delete = false;
-    for op in &ir.ops {
-        match op {
-            MutationOpIR::Insert { .. } | MutationOpIR::Update { .. } => {
+    for statement in &ir.ops {
+        match statement.op {
+            MutationOpIR::Insert { .. }
+            | MutationOpIR::Update { .. }
+            | MutationOpIR::Link { .. }
+            | MutationOpIR::Relink { .. } => {
                 has_constructive = true;
             }
-            MutationOpIR::Delete { .. } => {
+            MutationOpIR::Delete { .. } | MutationOpIR::Unlink { .. } => {
                 has_delete = true;
             }
         }
@@ -912,6 +961,26 @@ fn own_base(target: &str) -> OmniError {
         "branch '{target}' cannot be its own base; name the branch it starts from, or remove \
          the base"
     ))
+}
+
+/// What one statement did: the distinct rows it addressed directly, counted
+/// before any assignment or cascade and whether or not they changed, which is
+/// what its [`ExpectRows`] bounds, and the rows it changed.
+pub(super) struct StatementEffect {
+    pub(super) selected: u64,
+    pub(super) result: MutationResult,
+}
+
+/// Check and lower a mutation declaration under `catalog`, D₂ included, so
+/// what it touches is known before any I/O.
+fn lower_declared_mutation(catalog: &Catalog, decl: &QueryDecl) -> Result<MutationIR> {
+    let checked = match typecheck_query_decl(catalog, decl)? {
+        CheckedQuery::Mutation(checked) => checked,
+        CheckedQuery::Read(_) => return Err(read_at_a_mutation_entry_point()),
+    };
+    let ir = lower_mutation_query(catalog, &checked)?;
+    enforce_no_mixed_destructive_constructive(&ir)?;
+    Ok(ir)
 }
 
 fn read_at_a_mutation_entry_point() -> OmniError {
@@ -1091,14 +1160,59 @@ impl Session {
     ) -> Result<crate::MutationReceipt> {
         let decl = omnigraph_compiler::find_named_query(query_source, query_name)
             .map_err(query_lookup_error)?;
+        self.mutate_declaration(branch, &decl, query_source, params, actor_id, expected_head)
+            .await
+    }
+
+    /// Executes a mutation given as a declaration, for a caller that builds one
+    /// without GQ text. Every rule of
+    /// [`Self::mutate_as_with_optional_branch_receipt`] holds: the declaration
+    /// is checked against the schema of the branch it writes, on each attempt.
+    /// The session's settings apply, since a declaration carries none.
+    ///
+    /// A declaration can hold what no GQ statement spells: the
+    /// [`ExpectRows`] of a statement, and the edge statements `Link`, `Unlink`
+    /// and `Relink`.
+    ///
+    /// # Errors
+    ///
+    /// A statement that addresses a number of rows its `expect` does not admit
+    /// refuses the whole mutation with
+    /// [`ManifestConflictDetails::RowExpectationFailed`], and an edge statement
+    /// that matches more than one edge with
+    /// [`ManifestConflictDetails::AmbiguousEdge`]. Both publish nothing.
+    ///
+    /// [`ManifestConflictDetails::RowExpectationFailed`]: crate::error::ManifestConflictDetails::RowExpectationFailed
+    /// [`ManifestConflictDetails::AmbiguousEdge`]: crate::error::ManifestConflictDetails::AmbiguousEdge
+    pub async fn mutate_declaration_as_with_receipt(
+        &self,
+        branch: Option<&str>,
+        decl: &QueryDecl,
+        params: &ParamMap,
+        actor_id: Option<&str>,
+        expected_head: Option<&str>,
+    ) -> Result<crate::MutationReceipt> {
+        self.mutate_declaration(branch, decl, "", params, actor_id, expected_head)
+            .await
+    }
+
+    /// `source` is the text whose settings prefix applies.
+    async fn mutate_declaration(
+        &self,
+        branch: Option<&str>,
+        decl: &QueryDecl,
+        source: &str,
+        params: &ParamMap,
+        actor_id: Option<&str>,
+        expected_head: Option<&str>,
+    ) -> Result<crate::MutationReceipt> {
         let (route, branch) = self
             .resolve_write_route(&decl.write_mode, branch, params, actor_id)
             .await?;
-        let settings = self.effective(query_source)?;
+        let settings = self.effective(source)?;
         self.mutate_with_current_actor(
             &branch,
-            query_source,
-            query_name,
+            decl,
             params,
             actor_id,
             expected_head,
@@ -1162,8 +1276,7 @@ impl Session {
         let attempts = || {
             self.mutate_with_current_actor(
                 &branch,
-                query_source,
-                query_name,
+                &decl,
                 params,
                 actor_id,
                 expected_head,
@@ -1355,17 +1468,21 @@ impl Omnigraph {
         // batched probe in the storage adapter.
         for (table, keys) in &staging.strict_keys {
             if staging.pending[table].mode == PendingMode::Upsert {
+                let keys: Vec<String> = keys
+                    .iter()
+                    .filter(|id| !staging.removes(table, id))
+                    .cloned()
+                    .collect();
+                if keys.is_empty() {
+                    continue;
+                }
                 let path = &staging.paths[table];
                 let pinned = self
                     .open_pinned_for_write(&path.full_path, &path.entry)
                     .await?;
                 if let Some(id) = self
                     .storage()
-                    .first_existing_id(
-                        &pinned,
-                        &keys.iter().cloned().collect::<Vec<_>>(),
-                        txn.catalog.system_columns,
-                    )
+                    .first_existing_id(&pinned, &keys, txn.catalog.system_columns)
                     .await?
                 {
                     return Err(OmniError::key_conflict(table, id));
@@ -1376,17 +1493,23 @@ impl Omnigraph {
             .pending
             .iter()
             .filter(|(_, pending)| !pending.batches.is_empty())
-            .map(|(table, pending)| WriteTable {
-                table: table.clone(),
-                delta: DeltaClass::Upsert,
-                rows: pending.batches.iter().map(|b| b.num_rows() as u64).sum(),
-                deleted_ids: Vec::new(),
+            .map(|(table, pending)| {
+                Ok(WriteTable {
+                    table: table.clone(),
+                    delta: DeltaClass::Upsert,
+                    rows: pending.batches.iter().map(|b| b.num_rows() as u64).sum(),
+                    deleted_ids: staging.vacated_ids(table, txn.catalog.system_columns)?,
+                })
             })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
             .chain(
                 staging
                     .deleted_ids
                     .iter()
-                    .filter(|(_, ids)| !ids.is_empty())
+                    .filter(|(table, ids)| {
+                        !ids.is_empty() && staging.pending_batches(table).is_empty()
+                    })
                     .map(|(table, ids)| WriteTable {
                         table: table.clone(),
                         delta: DeltaClass::Removal,
@@ -1462,8 +1585,7 @@ impl Omnigraph {
     async fn mutate_with_current_actor(
         &self,
         branch: &str,
-        query_source: &str,
-        query_name: &str,
+        decl: &QueryDecl,
         params: &ParamMap,
         actor_id: Option<&str>,
         expected_head: Option<&str>,
@@ -1481,8 +1603,7 @@ impl Omnigraph {
             let first_attempt = reprepares.is_first();
             let result = crate::db::write_queue::preparing(self.mutate_one_attempt(
                 branch,
-                query_source,
-                query_name,
+                decl,
                 &resolved_params,
                 actor_id,
                 expected_head,
@@ -1506,8 +1627,7 @@ impl Omnigraph {
     async fn mutate_one_attempt(
         &self,
         branch: &str,
-        query_source: &str,
-        query_name: &str,
+        decl: &QueryDecl,
         params: &ParamMap,
         actor_id: Option<&str>,
         expected_head: Option<&str>,
@@ -1574,11 +1694,11 @@ impl Omnigraph {
         // Only pure creates and replacements can cross an identity change. A query that no longer
         // lowers is judged as one that selects rows, so a schema changed under
         // a later attempt is reported as that change.
-        let lowered = self.lower_named_mutation(&txn.catalog, query_source, query_name);
+        let lowered = lower_declared_mutation(&txn.catalog, decl);
         let selects_rows = lowered.as_ref().map_or(true, |ir| {
-            !ir.ops.iter().all(|op| {
+            !ir.ops.iter().all(|statement| {
                 matches!(
-                    op,
+                    statement.op,
                     MutationOpIR::Insert {
                         mode: InsertMode::Insert | InsertMode::Replace,
                         ..
@@ -1588,11 +1708,6 @@ impl Omnigraph {
         });
         attempt.admit(&txn, selects_rows)?;
         let ir = lowered?;
-        debug_assert!(
-            route.agrees_with(&ir.write_mode),
-            "the lowered write mode {:?} disagrees with the pre-parsed route",
-            ir.write_mode
-        );
         fill_declared_params(&mut resolved_params, &ir.params)?;
         validate_params(&resolved_params, &ir.params)?;
 
@@ -1759,38 +1874,9 @@ impl Omnigraph {
         .await
     }
 
-    /// Lower + validate a named mutation query into its IR.
-    ///
-    /// Hoisted out of [`Self::execute_named_mutation`] so the caller can
-    /// inspect the IR before execution — specifically to compute the
-    /// touched-dataset set (see [`Self::touched_table_keys`]) for up-front
-    /// write-queue acquisition. Performs the same find → typecheck → lower
-    /// → D₂ checks that execution previously did inline, so error behavior
-    /// is unchanged.
-    fn lower_named_mutation(
-        &self,
-        catalog: &omnigraph_compiler::catalog::Catalog,
-        query_source: &str,
-        query_name: &str,
-    ) -> Result<omnigraph_compiler::ir::MutationIR> {
-        let query_decl = omnigraph_compiler::find_named_query(query_source, query_name)
-            .map_err(query_lookup_error)?;
-
-        let checked = typecheck_query_decl(catalog, &query_decl)?;
-        let mutation_ctx = match checked {
-            CheckedQuery::Mutation(ctx) => ctx,
-            CheckedQuery::Read(_) => return Err(read_at_a_mutation_entry_point()),
-        };
-
-        let ir = lower_mutation_query(catalog, &mutation_ctx)?;
-        // D₂: reject mixed insert/update + delete before any I/O.
-        enforce_no_mixed_destructive_constructive(&ir)?;
-        Ok(ir)
-    }
-
     async fn execute_named_mutation(
         &self,
-        ir: &omnigraph_compiler::ir::MutationIR,
+        ir: &MutationIR,
         params: &ParamMap,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
@@ -1801,7 +1887,7 @@ impl Omnigraph {
         // the unassigned Blob and vector columns, so no other write to the
         // table can join it in the one keyed write the table stages.
         let mut writes_per_node_type: HashMap<&str, usize> = HashMap::new();
-        for op in &ir.ops {
+        for Statement { op, .. } in &ir.ops {
             if let MutationOpIR::Insert {
                 target: MutationTarget::Node { type_name },
                 ..
@@ -1818,8 +1904,8 @@ impl Omnigraph {
                 *writes_per_node_type.entry(type_name.as_str()).or_default() += 1;
             }
         }
-        for op in &ir.ops {
-            let result = match op {
+        for (index, Statement { op, expect }) in ir.ops.iter().enumerate() {
+            let StatementEffect { selected, result } = match op {
                 MutationOpIR::Insert {
                     mode,
                     target,
@@ -1828,7 +1914,7 @@ impl Omnigraph {
                     let sole_node_write = matches!(target,
                         MutationTarget::Node { type_name }
                             if writes_per_node_type.get(type_name.as_str()) == Some(&1));
-                    Box::pin(self.execute_insert(
+                    let result = Box::pin(self.execute_insert(
                         *mode,
                         target,
                         assignments,
@@ -1837,7 +1923,11 @@ impl Omnigraph {
                         txn,
                         sole_node_write,
                     ))
-                    .await?
+                    .await?;
+                    StatementEffect {
+                        selected: 1,
+                        result,
+                    }
                 }
                 MutationOpIR::Update {
                     target,
@@ -1853,30 +1943,77 @@ impl Omnigraph {
                     // the update's own write budget not shared, so only there
                     // may a cheaper row rewrite carry payload a patch would not.
                     let only_write = ir.ops.len() == 1;
-                    self.execute_update(
-                        target,
-                        assignments,
-                        predicate,
-                        params,
-                        staging,
-                        txn,
-                        sole_write,
-                        only_write,
-                    )
-                    .await?
+                    let result = self
+                        .execute_update(
+                            target,
+                            assignments,
+                            predicate,
+                            params,
+                            staging,
+                            txn,
+                            sole_write,
+                            only_write,
+                        )
+                        .await?;
+                    StatementEffect {
+                        selected: result.affected_nodes as u64,
+                        result,
+                    }
                 }
                 MutationOpIR::Delete { target, predicate } => {
                     self.execute_delete(target, predicate, params, staging, txn)
                         .await?
                 }
+                MutationOpIR::Link {
+                    type_name,
+                    from,
+                    to,
+                    key,
+                    on_create,
+                } => {
+                    let edge = EdgeStatement::new(txn, type_name, key, params)?
+                        .between(Some(from), Some(to))?;
+                    Box::pin(self.execute_link(&edge, key, on_create, staging)).await?
+                }
+                MutationOpIR::Unlink {
+                    type_name,
+                    from,
+                    to,
+                    key,
+                } => {
+                    let edge = EdgeStatement::new(txn, type_name, key, params)?
+                        .between(Some(from), Some(to))?;
+                    Box::pin(self.execute_unlink(&edge, staging)).await?
+                }
+                MutationOpIR::Relink {
+                    type_name,
+                    end,
+                    anchor,
+                    was,
+                    now,
+                    key,
+                } => {
+                    let edge = EdgeStatement::new(txn, type_name, key, params)?;
+                    let now = edge.node_id(now)?;
+                    let edge = match end {
+                        EdgeEnd::From => edge.between(was.as_ref(), Some(anchor)),
+                        EdgeEnd::To => edge.between(Some(anchor), was.as_ref()),
+                    }?;
+                    Box::pin(self.execute_relink(&edge, *end, now, staging)).await?
+                }
             };
+            if !expect.admits(selected) {
+                return Err(OmniError::row_expectation_failed(
+                    &ir.name, index, *expect, selected,
+                ));
+            }
             total.affected_nodes += result.affected_nodes;
             total.affected_edges += result.affected_edges;
         }
         Ok(total)
     }
 
-    async fn execute_insert(
+    pub(super) async fn execute_insert(
         &self,
         mode: InsertMode,
         target: &MutationTarget,
@@ -1898,34 +2035,8 @@ impl Omnigraph {
                 let schema = node_type.arrow_schema.clone();
                 let resolved = resolve_assignments(type_name, &schema, assignments, params)?;
                 let blob_props = node_type.blob_properties.clone();
-                let id = if let Some(key_properties) = node_type.key.as_ref() {
-                    let mut typed_keys = Vec::with_capacity(key_properties.len());
-                    for key_prop in key_properties {
-                        let key_literal = resolved.get(key_prop).ok_or_else(|| {
-                            OmniError::manifest(format!(
-                                "{verb} missing @key property '{}'",
-                                key_prop
-                            ))
-                        })?;
-                        let key_field = schema.field_with_name(key_prop).map_err(|_| {
-                            OmniError::manifest_internal(format!(
-                                "@key property '{}' is missing from node {} Arrow schema",
-                                key_prop, node_type.name
-                            ))
-                        })?;
-                        typed_keys.push(literal_to_typed_array(
-                            key_literal,
-                            key_field.data_type(),
-                            1,
-                        )?);
-                    }
-                    crate::loader::canonical_key_id(&typed_keys, 0)?.ok_or_else(|| {
-                        let key_description = match key_properties.as_slice() {
-                            [key] => format!("@key property '{key}'"),
-                            _ => format!("@key properties ({})", key_properties.join(", ")),
-                        };
-                        OmniError::manifest(format!("{verb} {key_description} cannot contain null"))
-                    })?
+                let id = if node_type.key.is_some() {
+                    node_key_id(node_type, &resolved, verb)?
                 } else {
                     crate::dst_ids::new_ulid().to_string()
                 };
@@ -2018,26 +2129,7 @@ impl Omnigraph {
         record_mutation_table_open();
         staging.register_table(self, txn, &table_key)?;
         if keyed && mode == InsertMode::Insert {
-            // For pure inserts the set is the entire pending key space.
-            // Only a mixed table can also contain a non-strict pending row.
-            if !staging
-                .strict_keys
-                .entry(table_key.clone())
-                .or_default()
-                .insert(id.clone())
-                || (staging
-                    .pending
-                    .get(&table_key)
-                    .is_some_and(|p| p.mode == PendingMode::Upsert)
-                    && super::upsert::pending_row(
-                        staging.pending_batches(&table_key),
-                        system.id,
-                        &id,
-                    )?
-                    .is_some())
-            {
-                return Err(OmniError::key_conflict(&table_key, id));
-            }
+            claim_strict_key(staging, &table_key, &id, system)?;
         }
 
         // A single statement against a matched node can use exactly the
@@ -2147,6 +2239,8 @@ impl Omnigraph {
                 super::upsert::pending_row(staging.pending_batches(&table_key), system.id, &id)?
             {
                 super::upsert::overlay(batch, &supplied, system.id, &[row])?
+            } else if staging.removes(&table_key, &id) {
+                batch
             } else {
                 let budget = PendingScanBudget::new(
                     &table_key,
@@ -2471,7 +2565,7 @@ impl Omnigraph {
         params: &ParamMap,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
-    ) -> Result<MutationResult> {
+    ) -> Result<StatementEffect> {
         match target {
             MutationTarget::Node { type_name } => {
                 self.execute_delete_node(type_name, predicate, params, staging, txn)
@@ -2491,7 +2585,7 @@ impl Omnigraph {
         params: &ParamMap,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
-    ) -> Result<MutationResult> {
+    ) -> Result<StatementEffect> {
         let node_type = txn.catalog.node_types.get(type_name).ok_or_else(|| {
             OmniError::manifest_internal(format!(
                 "checked mutation node type '{type_name}' is missing from catalog"
@@ -2515,7 +2609,7 @@ impl Omnigraph {
         // skipped by its recorded row address, so it is counted once.
         let mut deleted_ids = Vec::new();
         let mut deleted_addrs = RowAddrTreeMap::new();
-        scan_deleted_ids(
+        let selected = scan_deleted_ids(
             self,
             &ds,
             txn.catalog.system_columns.id,
@@ -2528,9 +2622,9 @@ impl Omnigraph {
         .await?;
 
         if deleted_ids.is_empty() {
-            return Ok(MutationResult {
-                affected_nodes: 0,
-                affected_edges: 0,
+            return Ok(StatementEffect {
+                selected,
+                result: MutationResult::default(),
             });
         }
 
@@ -2662,9 +2756,12 @@ impl Omnigraph {
         self.invalidate_graph_index_for(cascaded_edge_tables.iter().map(String::as_str))
             .await;
 
-        Ok(MutationResult {
-            affected_nodes,
-            affected_edges,
+        Ok(StatementEffect {
+            selected,
+            result: MutationResult {
+                affected_nodes,
+                affected_edges,
+            },
         })
     }
 
@@ -2675,7 +2772,7 @@ impl Omnigraph {
         params: &ParamMap,
         staging: &mut MutationStaging,
         txn: &crate::db::WriteTxn,
-    ) -> Result<MutationResult> {
+    ) -> Result<StatementEffect> {
         let edge_type = txn.catalog.edge_types.get(type_name).ok_or_else(|| {
             OmniError::manifest_internal(format!(
                 "checked mutation edge type '{type_name}' is missing from catalog"
@@ -2700,7 +2797,7 @@ impl Omnigraph {
         // validation re-scan.
         let mut deleted_ids = Vec::new();
         let mut deleted_addrs = RowAddrTreeMap::new();
-        scan_deleted_ids(
+        let selected = scan_deleted_ids(
             self,
             &ds,
             txn.catalog.system_columns.id,
@@ -2720,9 +2817,12 @@ impl Omnigraph {
             self.invalidate_graph_index_for([table_key.as_str()]).await;
         }
 
-        Ok(MutationResult {
-            affected_nodes: 0,
-            affected_edges: affected,
+        Ok(StatementEffect {
+            selected,
+            result: MutationResult {
+                affected_nodes: 0,
+                affected_edges: affected,
+            },
         })
     }
 }
@@ -2800,14 +2900,14 @@ async fn key_id_conjunct(
 /// The rows one scan of [`scan_deleted_ids`] reads: those `filter` selects on
 /// `fragments` (`None`: the whole table), or, with `matcher`, every row of
 /// `fragments` that it keeps (`crate::validate::RemovalEdgeReads`).
-struct DeletedRowsRead<'r, 'm> {
+pub(super) struct DeletedRowsRead<'r, 'm> {
     filter: Option<Expr>,
     fragments: Option<Vec<lance_table::format::Fragment>>,
     matcher: Option<&'r crate::validate::EndpointMatch<'m>>,
 }
 
 impl DeletedRowsRead<'_, '_> {
-    fn filtered(filter: Expr) -> Self {
+    pub(super) fn filtered(filter: Expr) -> Self {
         Self {
             filter: Some(filter),
             fragments: None,
@@ -2822,7 +2922,8 @@ impl DeletedRowsRead<'_, '_> {
 /// and addresses accumulate into `removed` and `addrs` across a statement's
 /// reads; a row already in `addrs` (an earlier read of this statement) or in
 /// `scheduled` (an earlier statement's rows) is skipped before it is charged.
-async fn scan_deleted_ids(
+/// Answers how many rows `read` selected, the skipped ones included.
+pub(super) async fn scan_deleted_ids(
     db: &Omnigraph,
     snapshot: &SnapshotHandle,
     id_column: &str,
@@ -2831,7 +2932,7 @@ async fn scan_deleted_ids(
     budget: &mut DeletedIdBudget,
     removed: &mut Vec<String>,
     addrs: &mut RowAddrTreeMap,
-) -> Result<()> {
+) -> Result<u64> {
     // The id column first: the walk reads it as column 0.
     let projection: Vec<&str> = std::iter::once(id_column)
         .chain(read.matcher.iter().flat_map(|matcher| matcher.columns()))
@@ -2841,6 +2942,7 @@ async fn scan_deleted_ids(
         .scan_filtered_row_addrs(snapshot, &projection, read.filter, read.fragments)
         .await?;
     let mut scanned = RowAddrTreeMap::new();
+    let mut selected = 0;
     let mut found = Vec::new();
     while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
         let batch = match read.matcher {
@@ -2870,6 +2972,7 @@ async fn scan_deleted_ids(
                     "delete id scan returned one row address twice",
                 ));
             }
+            selected += 1;
             if addrs.contains(addr) || scheduled.is_some_and(|rows| rows.contains(addr)) {
                 continue;
             }
@@ -2882,7 +2985,7 @@ async fn scan_deleted_ids(
     for addr in found {
         addrs.insert(addr);
     }
-    Ok(())
+    Ok(selected)
 }
 
 /// Concat the matched batches from `scan_with_pending` into a single batch.
@@ -3045,7 +3148,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         let mutation = |op: MutationOpIR| MutationIR {
             name: "q".into(),
             params: Vec::new(),
-            ops: vec![op],
+            ops: vec![op.into()],
             write_mode: omnigraph_compiler::query::ast::MutationWriteMode::Publish,
         };
         for (ir, is_insert) in [
@@ -3069,7 +3172,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
                 false,
             ),
         ] {
-            let retained = match &ir.ops[0] {
+            let retained = match &ir.ops[0].op {
                 MutationOpIR::Insert { target, .. } | MutationOpIR::Delete { target, .. } => target,
                 other => panic!("unexpected operation: {other:?}"),
             };
@@ -3107,7 +3210,7 @@ edge Shared: Endpoint -> Endpoint { label: String }
         });
         let MutationOpIR::Update {
             target: retained, ..
-        } = &ir.ops[0]
+        } = &ir.ops[0].op
         else {
             panic!("expected update");
         };

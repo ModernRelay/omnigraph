@@ -48,6 +48,17 @@ pub(crate) struct Violation {
     pub message: String,
 }
 
+/// The refusal of an edge statement whose endpoint names no node, spelled as
+/// the one of a write that would leave such an edge.
+pub(crate) fn missing_endpoint(
+    edge_table: &str,
+    label: &str,
+    endpoint: &str,
+    node_type: &str,
+) -> OmniError {
+    kernels::orphan_violation(edge_table, "", label, endpoint, node_type).into_omni_error()
+}
+
 impl Violation {
     pub(crate) fn into_merge_conflict(self) -> MergeConflict {
         MergeConflict {

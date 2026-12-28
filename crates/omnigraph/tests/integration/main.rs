@@ -16,6 +16,7 @@ mod checkpoint_retention_cost;
 mod composite_flow;
 mod consistency;
 mod durable_head_lookup_cost;
+mod edge_statements;
 mod end_to_end;
 mod engine_v2;
 mod engine_v2_memory;

@@ -203,7 +203,7 @@ pub(crate) struct CheckedOrder {
 pub struct CheckedMutationQuery {
     pub(crate) name: String,
     pub(crate) params: Vec<CheckedParam>,
-    pub(crate) ops: Vec<CheckedMutationOp>,
+    pub(crate) ops: Vec<Statement<CheckedMutationOp>>,
     pub(crate) write_mode: MutationWriteMode,
 }
 
@@ -223,6 +223,40 @@ pub(crate) enum CheckedMutationOp {
         target: MutationTarget,
         predicate: TypedExpr,
     },
+    Link {
+        target: MutationTarget,
+        from: CheckedNodeRef,
+        to: CheckedNodeRef,
+        key: Vec<CheckedAssignment>,
+        on_create: Vec<CheckedAssignment>,
+    },
+    Unlink {
+        target: MutationTarget,
+        from: CheckedNodeRef,
+        to: CheckedNodeRef,
+        key: Vec<CheckedAssignment>,
+    },
+    Relink {
+        target: MutationTarget,
+        end: EdgeEnd,
+        anchor: CheckedNodeRef,
+        was: Option<CheckedNodeRef>,
+        now: CheckedNodeRef,
+        key: Vec<CheckedAssignment>,
+    },
+}
+
+/// A [`NodeRef`] with the node type its edge declares at that end.
+#[derive(Debug, Clone)]
+pub(crate) struct CheckedNodeRef {
+    pub(crate) type_name: String,
+    pub(crate) by: CheckedNodeBy,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum CheckedNodeBy {
+    Id(TypedExpr),
+    Key(Vec<CheckedAssignment>),
 }
 
 impl CheckedMutationOp {
@@ -230,7 +264,10 @@ impl CheckedMutationOp {
         match self {
             Self::Insert { target, .. }
             | Self::Update { target, .. }
-            | Self::Delete { target, .. } => target,
+            | Self::Delete { target, .. }
+            | Self::Link { target, .. }
+            | Self::Unlink { target, .. }
+            | Self::Relink { target, .. } => target,
         }
     }
 }
@@ -707,8 +744,11 @@ pub fn typecheck_query_decl(catalog: &Catalog, query: &QueryDecl) -> Result<Chec
         let (params, param_types) = checked_params(&query.params)?;
         typecheck_unattached_base(&query.write_mode, &param_types)?;
         let mut ops = Vec::with_capacity(query.mutations.len());
-        for mutation in &query.mutations {
-            ops.push(typecheck_mutation(catalog, mutation, &param_types)?);
+        for statement in &query.mutations {
+            ops.push(Statement {
+                op: typecheck_mutation(catalog, &statement.op, &param_types)?,
+                expect: statement.expect,
+            });
         }
         Ok(CheckedQuery::Mutation(CheckedMutationQuery {
             name: query.name.clone(),
@@ -1160,6 +1200,9 @@ fn typecheck_mutation(
         Mutation::Insert(insert) => &insert.type_name,
         Mutation::Update(update) => &update.type_name,
         Mutation::Delete(delete) => &delete.type_name,
+        Mutation::Link(link) => &link.type_name,
+        Mutation::Unlink(unlink) => &unlink.type_name,
+        Mutation::Relink(relink) => &relink.type_name,
     })?;
     match mutation {
         Mutation::Insert(insert) => {
@@ -1347,6 +1390,218 @@ fn typecheck_mutation(
                 typecheck_mutation_where(catalog, &target, &delete.predicate, param_types)?;
             Ok(CheckedMutationOp::Delete { target, predicate })
         }
+        Mutation::Link(link) => {
+            let edge = EdgeStatement::resolve(catalog, "link", &link.type_name, param_types)?;
+            let key = edge.key(&link.key)?;
+            let on_create = link
+                .on_create
+                .iter()
+                .map(|assignment| {
+                    if edge
+                        .key_properties()
+                        .any(|name| name == assignment.property)
+                    {
+                        return Err(CompilerError::typed(
+                            T13,
+                            format!(
+                                "`{}` is part of the `@key` of `{}`; give it in `key` alone",
+                                assignment.property, link.type_name
+                            ),
+                        ));
+                    }
+                    edge.assignment(assignment)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut assigned = assignment_names(&link.on_create)?;
+            assigned.extend(edge.key_properties());
+            // An edge that is there needs none of these, but whether it is
+            // there is known only inside the write.
+            for (name, ty) in &edge.edge_type.properties {
+                if !ty.nullable && !assigned.contains(name.as_str()) {
+                    return Err(CompilerError::typed(
+                        T12,
+                        format!(
+                            "link for `{}` must provide non-nullable property `{name}`",
+                            link.type_name
+                        ),
+                    ));
+                }
+            }
+            Ok(CheckedMutationOp::Link {
+                from: edge.node(EdgeEnd::From, &link.from)?,
+                to: edge.node(EdgeEnd::To, &link.to)?,
+                target: edge.target(),
+                key,
+                on_create,
+            })
+        }
+        Mutation::Unlink(unlink) => {
+            let edge = EdgeStatement::resolve(catalog, "unlink", &unlink.type_name, param_types)?;
+            Ok(CheckedMutationOp::Unlink {
+                from: edge.node(EdgeEnd::From, &unlink.from)?,
+                to: edge.node(EdgeEnd::To, &unlink.to)?,
+                key: edge.key(&unlink.key)?,
+                target: edge.target(),
+            })
+        }
+        Mutation::Relink(relink) => {
+            let edge = EdgeStatement::resolve(catalog, "relink", &relink.type_name, param_types)?;
+            let fixed = match relink.end {
+                EdgeEnd::From => EdgeEnd::To,
+                EdgeEnd::To => EdgeEnd::From,
+            };
+            Ok(CheckedMutationOp::Relink {
+                end: relink.end,
+                anchor: edge.node(fixed, &relink.anchor)?,
+                was: relink
+                    .was
+                    .as_ref()
+                    .map(|was| edge.node(relink.end, was))
+                    .transpose()?,
+                now: edge.node(relink.end, &relink.now)?,
+                key: edge.key(&relink.key)?,
+                target: edge.target(),
+            })
+        }
+    }
+}
+
+/// The edge type an edge statement names, with what checking its members
+/// needs.
+struct EdgeStatement<'a> {
+    catalog: &'a Catalog,
+    verb: &'static str,
+    edge_type: &'a EdgeType,
+    params: &'a HashMap<String, PropType>,
+}
+
+impl<'a> EdgeStatement<'a> {
+    fn resolve(
+        catalog: &'a Catalog,
+        verb: &'static str,
+        type_name: &str,
+        params: &'a HashMap<String, PropType>,
+    ) -> Result<Self> {
+        match resolve_mutation_target(catalog, Some(MutationKind::Edge), type_name)? {
+            ResolvedMutationTarget::Edge(edge_type) => Ok(Self {
+                catalog,
+                verb,
+                edge_type,
+                params,
+            }),
+            ResolvedMutationTarget::Node(_) => Err(CompilerError::Plan(format!(
+                "edge target `{type_name}` resolved to a node type"
+            ))),
+        }
+    }
+
+    fn target(&self) -> MutationTarget {
+        MutationTarget::Edge {
+            type_name: self.edge_type.name.clone(),
+        }
+    }
+
+    /// The members of the type's `@key` that are properties.
+    fn key_properties(&self) -> impl Iterator<Item = &'a str> + use<'a> {
+        let edge_type = self.edge_type;
+        edge_type
+            .key
+            .iter()
+            .flatten()
+            .map(String::as_str)
+            .filter(move |name| edge_type.properties.contains_key(*name))
+    }
+
+    fn assignment(&self, assignment: &MutationAssignment) -> Result<CheckedAssignment> {
+        let name = &self.edge_type.name;
+        let property = &assignment.property;
+        let ty = self.edge_type.properties.get(property).ok_or_else(|| {
+            CompilerError::typed(
+                T11,
+                format!(
+                    "type `{name}` has no property `{property}`{}",
+                    identity_assignment_hint(property)
+                ),
+            )
+        })?;
+        typecheck_assignment(self.catalog, assignment, self.params, ty, name)
+    }
+
+    /// `given` as the property members of the edge's `@key`, all of them.
+    fn key(&self, given: &[MutationAssignment]) -> Result<Vec<CheckedAssignment>> {
+        self.complete_key(&self.edge_type.name, self.key_properties(), given)?;
+        given.iter().map(|one| self.assignment(one)).collect()
+    }
+
+    fn complete_key<'k>(
+        &self,
+        type_name: &str,
+        members: impl Iterator<Item = &'k str>,
+        given: &[MutationAssignment],
+    ) -> Result<()> {
+        let verb = self.verb;
+        let mut unknown = assignment_names(given)?;
+        for member in members {
+            if !unknown.remove(member) {
+                return Err(CompilerError::typed(
+                    T12,
+                    format!("{verb} must provide `@key` property `{member}` of `{type_name}`"),
+                ));
+            }
+        }
+        match unknown.into_iter().min() {
+            Some(other) => Err(CompilerError::typed(
+                T11,
+                format!("`{other}` is not a property of the `@key` of `{type_name}`"),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn node(&self, end: EdgeEnd, node: &NodeRef) -> Result<CheckedNodeRef> {
+        let type_name = match end {
+            EdgeEnd::From => &self.edge_type.from_type,
+            EdgeEnd::To => &self.edge_type.to_type,
+        };
+        let by = match node {
+            NodeRef::Id(id) => CheckedNodeBy::Id(typecheck_constant(
+                self.catalog,
+                id,
+                self.params,
+                &meta_field_type(),
+                SYSTEM_COLUMNS_META.id,
+                ConstantClause::Assignment,
+                type_name,
+            )?),
+            NodeRef::Key(given) => {
+                let node_type = self.catalog.node_types.get(type_name).ok_or_else(|| {
+                    CompilerError::Plan(format!(
+                        "edge `{}` names node type `{type_name}`, which the catalog lacks",
+                        self.edge_type.name
+                    ))
+                })?;
+                let Some(key) = &node_type.key else {
+                    return Err(CompilerError::typed(
+                        T60,
+                        format!("`{type_name}` has no `@key`; name its node by id"),
+                    ));
+                };
+                self.complete_key(type_name, key.iter().map(String::as_str), given)?;
+                CheckedNodeBy::Key(
+                    given
+                        .iter()
+                        .map(|one| {
+                            let ty = &node_type.properties[&one.property];
+                            typecheck_assignment(self.catalog, one, self.params, ty, type_name)
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
+        };
+        Ok(CheckedNodeRef {
+            type_name: type_name.clone(),
+            by,
+        })
     }
 }
 

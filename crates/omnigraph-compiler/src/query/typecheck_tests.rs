@@ -186,7 +186,7 @@ fn mutation_target_retains_its_namespace_when_an_edge_shares_its_name_issue_921(
             CheckedQuery::Mutation(ctx) => assert_eq!(
                 ctx.ops
                     .iter()
-                    .map(CheckedMutationOp::target)
+                    .map(|statement| statement.op.target())
                     .cloned()
                     .collect::<Vec<_>>(),
                 vec![expected],
@@ -1477,7 +1477,7 @@ insert Person {
     let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
     match checked {
         CheckedQuery::Mutation(ctx) => assert_eq!(
-            *ctx.ops[0].target(),
+            *ctx.ops[0].op.target(),
             MutationTarget::Node {
                 type_name: "Person".to_string(),
             }
@@ -1638,7 +1638,7 @@ insert Doc {
     let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
     match checked {
         CheckedQuery::Mutation(ctx) => assert_eq!(
-            *ctx.ops[0].target(),
+            *ctx.ops[0].op.target(),
             MutationTarget::Node {
                 type_name: "Doc".to_string(),
             }
@@ -1714,7 +1714,7 @@ insert Knows {
     let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
     match checked {
         CheckedQuery::Mutation(ctx) => assert_eq!(
-            *ctx.ops[0].target(),
+            *ctx.ops[0].op.target(),
             MutationTarget::Edge {
                 type_name: "Knows".to_string(),
             }
@@ -1754,7 +1754,7 @@ delete Knows where from = $from
     let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
     match checked {
         CheckedQuery::Mutation(ctx) => assert_eq!(
-            *ctx.ops[0].target(),
+            *ctx.ops[0].op.target(),
             MutationTarget::Edge {
                 type_name: "Knows".to_string(),
             }
@@ -1796,7 +1796,7 @@ insert Knows { from: $name, to: $friend }
             assert_eq!(
                 ctx.ops
                     .iter()
-                    .map(CheckedMutationOp::target)
+                    .map(|statement| statement.op.target())
                     .cloned()
                     .collect::<Vec<_>>(),
                 vec![
@@ -3006,7 +3006,7 @@ fn expected_visits(query: &QueryDecl) -> Vec<Visit> {
         expr(&ordering.expr, &mut out);
     }
     for mutation in &query.mutations {
-        match mutation {
+        match &mutation.op {
             Mutation::Insert(insert) => {
                 for assignment in &insert.assignments {
                     expr(&assignment.value, &mut out);
@@ -3019,6 +3019,9 @@ fn expected_visits(query: &QueryDecl) -> Vec<Visit> {
                 expr(&update.predicate, &mut out);
             }
             Mutation::Delete(delete) => expr(&delete.predicate, &mut out),
+            Mutation::Link(_) | Mutation::Unlink(_) | Mutation::Relink(_) => {
+                unreachable!("no GQ text parses to an edge statement")
+            }
         }
     }
     out
@@ -3305,4 +3308,152 @@ limit 5
     ));
     assert_eq!(checked.limit, Some(5));
     assert_eq!(checked.params.len(), 2);
+}
+
+/// What the checker refuses in an edge statement, whose AST no GQ text spells.
+#[test]
+fn edge_statements_name_an_edge_by_its_whole_key_and_real_properties() {
+    let catalog = build_catalog(
+        &parse_schema(
+            "node Person { slug: String @key }\n\
+             node Region { zone: String number: I32 @key(zone, number) }\n\
+             node Note { text: String }\n\
+             edge Stint: Person -> Region { year: I32 role: String note: String? @key(@src, @dst, year) }\n\
+             edge About: Note -> Person\n",
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let set = |property: &str, value: Literal| MutationAssignment {
+        property: property.to_string(),
+        value: Expr::Literal(value),
+    };
+    let word = |value: &str| Literal::String(value.to_string());
+    let person = || NodeRef::Key(vec![set("slug", word("ann"))]);
+    let region = || {
+        NodeRef::Key(vec![
+            set("number", Literal::Integer(1)),
+            set("zone", word("eu")),
+        ])
+    };
+    let year = || vec![set("year", Literal::Integer(2020))];
+    let role = || vec![set("role", word("lead"))];
+    let link = |from: NodeRef, to: NodeRef, key, on_create| {
+        Mutation::Link(LinkMutation {
+            type_name: "Stint".to_string(),
+            from,
+            to,
+            key,
+            on_create,
+        })
+    };
+    let check = |mutation: Mutation| {
+        let mut query = parse_query("query q() { delete Person where slug = \"\" }")
+            .unwrap()
+            .single_decl()
+            .clone();
+        query.mutations = vec![mutation.into()];
+        typecheck_query_decl(&catalog, &query)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    assert_eq!(check(link(person(), region(), year(), role())), Ok(()));
+    let half = NodeRef::Key(vec![set("zone", word("eu"))]);
+    let note = Mutation::Unlink(UnlinkMutation {
+        type_name: "About".to_string(),
+        from: NodeRef::Key(Vec::new()),
+        to: person(),
+        key: Vec::new(),
+    });
+    let of_a_node = Mutation::Unlink(UnlinkMutation {
+        type_name: "Person".to_string(),
+        from: person(),
+        to: person(),
+        key: Vec::new(),
+    });
+    let mut year_twice = role();
+    year_twice.extend(year());
+    for (mutation, code, message) in [
+        (
+            link(person(), region(), Vec::new(), role()),
+            "T12",
+            "`@key` property `year` of `Stint`",
+        ),
+        (
+            link(person(), half, year(), role()),
+            "T12",
+            "`@key` property `number` of `Region`",
+        ),
+        (
+            link(person(), region(), year(), Vec::new()),
+            "T12",
+            "non-nullable property `role`",
+        ),
+        (
+            link(person(), region(), role(), role()),
+            "T12",
+            "property `year`",
+        ),
+        (
+            link(person(), region(), year(), year_twice),
+            "T13",
+            "give it in `key` alone",
+        ),
+        (note, "T60", "`Note` has no `@key`"),
+        (of_a_node, "T4", "unknown edge type `Person`"),
+        (
+            link(
+                NodeRef::Id(Expr::Literal(Literal::Integer(1))),
+                region(),
+                year(),
+                role(),
+            ),
+            "T3",
+            "String",
+        ),
+    ] {
+        let error = check(mutation).unwrap_err();
+        assert!(error.contains(code) && error.contains(message), "{error}");
+    }
+}
+
+#[test]
+fn a_row_count_admits_exactly_its_named_range() {
+    use std::num::NonZeroU64;
+    let two = NonZeroU64::new(2).unwrap();
+    for (count, plain, capped) in [
+        (
+            RowCount::One,
+            [false, true, false, false],
+            [false, true, false, false],
+        ),
+        (
+            RowCount::Optional,
+            [true, true, false, false],
+            [true, true, false, false],
+        ),
+        (
+            RowCount::Some,
+            [false, true, true, true],
+            [false, true, true, false],
+        ),
+        (
+            RowCount::Many,
+            [true, true, true, true],
+            [true, true, true, false],
+        ),
+    ] {
+        let expect = ExpectRows::new(count);
+        assert_eq!(
+            [0, 1, 2, 3].map(|rows| expect.admits(rows)),
+            plain,
+            "{expect}"
+        );
+        let expect = expect.at_most(two);
+        assert_eq!(
+            [0, 1, 2, 3].map(|rows| expect.admits(rows)),
+            capped,
+            "{expect}"
+        );
+    }
 }

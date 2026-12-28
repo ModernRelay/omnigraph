@@ -827,7 +827,7 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
                                         "mutation statement cannot be empty".to_string(),
                                     )
                                 })?;
-                                mutations.push(parse_mutation_stmt(stmt)?);
+                                mutations.push(parse_mutation_stmt(stmt)?.into());
                             }
                         }
                     }

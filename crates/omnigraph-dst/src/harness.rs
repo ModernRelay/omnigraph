@@ -764,6 +764,10 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
         "branch_merge.adopt_between_insert_chunks",
         "a merge adopts a delta only from a forked source table (adopt_advances_head)",
     ),
+    (
+        "mutation.post_removal_pre_replacement",
+        "only a relink of a keyed edge crosses it, and no workload op builds that declaration",
+    ),
 ];
 
 pub fn expected_dark_reason(window: &str) -> Option<&'static str> {

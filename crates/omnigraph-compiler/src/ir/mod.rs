@@ -13,8 +13,8 @@ use std::collections::HashMap;
 
 use crate::error::{CompilerError, Result};
 use crate::query::ast::{
-    AggFunc, BinaryOp, CompOp, InsertMode, Literal, MutationWriteMode, NOW_PARAM_NAME, Param,
-    Precedence,
+    AggFunc, BinaryOp, CompOp, EdgeEnd, InsertMode, Literal, MutationWriteMode, NOW_PARAM_NAME,
+    Param, Precedence, Statement,
 };
 use crate::query::typecheck::MutationTarget;
 use crate::traversal::EdgeSelection;
@@ -88,7 +88,7 @@ impl QueryIR {
 pub struct MutationIR {
     pub name: String,
     pub params: Vec<IRParam>,
-    pub ops: Vec<MutationOpIR>,
+    pub ops: Vec<Statement<MutationOpIR>>,
     /// The declaration's write clause: the branch head, an unpublished
     /// commit, or an unattached snapshot with its optional base.
     pub write_mode: MutationWriteMode,
@@ -113,6 +113,42 @@ pub enum MutationOpIR {
         target: MutationTarget,
         predicate: IRExpr,
     },
+    /// `key` and `on_create` together hold every property a created edge gets.
+    Link {
+        type_name: String,
+        from: NodeRefIR,
+        to: NodeRefIR,
+        key: Vec<IRAssignment>,
+        on_create: Vec<IRAssignment>,
+    },
+    Unlink {
+        type_name: String,
+        from: NodeRefIR,
+        to: NodeRefIR,
+        key: Vec<IRAssignment>,
+    },
+    Relink {
+        type_name: String,
+        end: EdgeEnd,
+        anchor: NodeRefIR,
+        was: Option<NodeRefIR>,
+        now: NodeRefIR,
+        key: Vec<IRAssignment>,
+    },
+}
+
+/// One node of `type_name`: by its id, or by a constant for each property of
+/// the type's `@key`.
+#[derive(Debug, Clone)]
+pub struct NodeRefIR {
+    pub type_name: String,
+    pub by: NodeByIR,
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeByIR {
+    Id(IRExpr),
+    Key(Vec<IRAssignment>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

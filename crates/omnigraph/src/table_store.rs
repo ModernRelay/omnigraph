@@ -6371,7 +6371,7 @@ impl TableStore {
                 selection.include_batch(&descriptors)?;
                 if selection.external_cell_count() != 0 {
                     return Err(OmniError::manifest(format!(
-                        "upsert on '{}' cannot preserve an omitted external Blob in a row rewrite. Use a column update or supply a complete replacement",
+                        "a row rewrite of '{}' cannot preserve an external Blob it does not replace. Use a column update or supply a complete replacement",
                         account.table_key()
                     )));
                 }

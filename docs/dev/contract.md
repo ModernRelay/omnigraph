@@ -347,7 +347,7 @@ this page promises.
 | | sees | changes | refuses when | cost grows with |
 |---|---|---|---|---|
 | **read** | head at start, or a named commit | nothing | commit reclaimed; search index missing | rows touched |
-| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
+| **write** | head at publish; a `.gq` mutation may require a named head `D3` `D4` | one commit on one branch; none when no value would change `G6` | constraint broken; named head moved; a declared count not met or an edge named by several (`write:9`, `write:10`); a staged file the store dates more than seven days before the write's detached commit, or no longer holds, because the write stalled past `cleanup`'s orphan age (`StagedObjectExpired`, `staged_object_expired`: nothing published, sending it again can succeed) | what changed |
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
@@ -541,6 +541,32 @@ Full rules: [queries](../user/queries/index.md),
    refused with `overwrite`. Every JSONL door answers one report: how the load
    ended, counts per type, the commit, the rejected records by line, the
    index states and stage timings.
+9. `write:9` A statement can declare how many entities it must address:
+   exactly one, at most one, at least one or any number, and a highest
+   number. The count is of the distinct entities the statement itself
+   names, before its assignments and its cascade; one that does not change
+   counts, and so does one an earlier statement already deletes. Every count
+   holds in the view the mutation publishes on. One that does not refuses the
+   whole mutation, so two statements that each need one entity are told from
+   one that finds two and one that finds none. Only an embedded caller can
+   declare it, on a mutation it builds without `.gq` text.
+10. `write:10` A `link` ensures one edge between two nodes and an `unlink`
+   removes it. Each names the edge by its endpoints and the rest of its
+   `@key`; for a type with no `@key` the directed pair is the name. A link
+   that finds its edge keeps the edge's id and properties, one that finds
+   none creates it, and an unlink that finds none removes nothing. More than
+   one match, or an endpoint that names no node, is refused. Two links of one
+   name on one branch leave one edge, however they overlap. This is no
+   uniqueness constraint: an `insert` can add a parallel edge, and links made
+   on two branches can both survive a merge. Same door as `write:9`.
+11. `write:11` A `relink` moves one end of an edge to another node in one
+   commit, so an edge its type requires is never missing (`E3`). It names the
+   edge by the end that stays, the rest of its `@key` and, if given, the node
+   it leaves; more than one match is refused and none moves nothing. The
+   edge keeps its properties; one that holds an external Blob is refused,
+   since moving it would replace the reference with a copy. Without an `@key` it keeps its id; with one,
+   the endpoints are its identity, so the move is the delete of one edge and
+   the insert of another. Same door as `write:9`.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 

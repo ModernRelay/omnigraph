@@ -150,10 +150,10 @@ delete Knows where (@src = "a" and to = "b") or not since is null
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    let MutationOpIR::Delete { target, predicate } = &ir.ops[0] else {
+    let MutationOpIR::Delete { target, predicate } = &ir.ops[0].op else {
         panic!("expected a delete");
     };
-    assert_eq!(target, ctx.ops[0].target());
+    assert_eq!(target, ctx.ops[0].op.target());
     assert_eq!(
         target,
         &MutationTarget::Edge {
@@ -241,7 +241,7 @@ fn test_lower_constants_are_carried_as_expressions() {
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    let MutationOpIR::Insert { assignments, .. } = &ir.ops[0] else {
+    let MutationOpIR::Insert { assignments, .. } = &ir.ops[0].op else {
         panic!("expected an insert");
     };
     assert_eq!(assignments[1].value, IRExpr::logical_not(cut_above_one));
@@ -426,7 +426,7 @@ update Person set { hit: $t contains "li" } where tags contains "li"
     let ops: Vec<(CompOp, CompOp)> = ir
         .ops
         .iter()
-        .map(|op| match op {
+        .map(|statement| match &statement.op {
             MutationOpIR::Update {
                 assignments,
                 predicate,
@@ -540,7 +540,7 @@ fn test_lower_folds_literal_only_constants() {
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    let MutationOpIR::Insert { assignments, .. } = &ir.ops[0] else {
+    let MutationOpIR::Insert { assignments, .. } = &ir.ops[0].op else {
         panic!("expected an insert");
     };
     assert_eq!(
@@ -801,13 +801,13 @@ update Person set { age: $age } where name = $name
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    match &ir.ops[0] {
+    match &ir.ops[0].op {
         MutationOpIR::Update {
             target,
             assignments,
             predicate,
         } => {
-            assert_eq!(target, ctx.ops[0].target());
+            assert_eq!(target, ctx.ops[0].op.target());
             assert_eq!(
                 target,
                 &MutationTarget::Node {
@@ -915,7 +915,7 @@ update Event set { updated_at: now() } where updated_at = now()
         panic!("expected a mutation context");
     };
     let ir = lower_mutation_query(&catalog, &ctx).unwrap();
-    match &ir.ops[0] {
+    match &ir.ops[0].op {
         MutationOpIR::Update {
             assignments,
             predicate,
@@ -960,7 +960,7 @@ replace Knows { from: $name, to: $friend }
     let targets = ctx
         .ops
         .iter()
-        .map(CheckedMutationOp::target)
+        .map(|statement| statement.op.target())
         .collect::<Vec<_>>();
     assert_eq!(
         targets,
@@ -985,12 +985,12 @@ replace Knows { from: $name, to: $friend }
         (InsertMode::Upsert, 1),
         (InsertMode::Replace, 2),
     ];
-    for ((op, expected), (expected_mode, count)) in ir.ops.iter().zip(targets).zip(modes) {
+    for ((statement, expected), (expected_mode, count)) in ir.ops.iter().zip(targets).zip(modes) {
         let MutationOpIR::Insert {
             mode,
             target,
             assignments,
-        } = op
+        } = &statement.op
         else {
             panic!("expected an insert");
         };
@@ -1910,7 +1910,7 @@ fn contextual_read_nulls_do_not_expand_mutation_assignment_admission() {
     let catalog = build_catalog(&schema).unwrap();
     let base = parse_query("query q() { insert Flag { name: \"x\", active: true } }").unwrap();
     let mut query = base.single_decl().clone();
-    let Mutation::Insert(insert) = &mut query.mutations[0] else {
+    let Mutation::Insert(insert) = &mut query.mutations[0].op else {
         unreachable!()
     };
     insert.assignments[1].value = Expr::Not(Box::new(Expr::Literal(Literal::Null)));

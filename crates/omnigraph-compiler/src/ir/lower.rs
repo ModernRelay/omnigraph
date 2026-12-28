@@ -6,8 +6,8 @@ use crate::error::{CompilerError, Result};
 use crate::query::ast::*;
 use crate::query::typecheck::{
     BoundVariable, CheckedBinding, CheckedBlock, CheckedBlockAggregate, CheckedClause,
-    CheckedMutationOp, CheckedMutationQuery, CheckedParam, CheckedReadQuery, CheckedScope,
-    MutationTarget, ResolvedTraversal, ResolvedType, TypedExpr,
+    CheckedMutationOp, CheckedMutationQuery, CheckedNodeBy, CheckedNodeRef, CheckedParam,
+    CheckedReadQuery, CheckedScope, MutationTarget, ResolvedTraversal, ResolvedType, TypedExpr,
 };
 use crate::traversal::{EDGE_TYPE_COLUMN, EDGE_TYPE_META};
 use crate::types::{PropType, ScalarType};
@@ -260,7 +260,12 @@ pub fn lower_mutation_query(catalog: &Catalog, query: &CheckedMutationQuery) -> 
     let ops = query
         .ops
         .iter()
-        .map(|op| lower_single_mutation(catalog, op))
+        .map(|statement| {
+            Ok(Statement {
+                op: lower_single_mutation(catalog, &statement.op)?,
+                expect: statement.expect,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
 
     Ok(MutationIR {
@@ -311,7 +316,56 @@ fn lower_single_mutation(catalog: &Catalog, op: &CheckedMutationOp) -> Result<Mu
             })
             .collect::<Result<_>>()
     };
+    let lower_node = |node: &CheckedNodeRef| {
+        Ok::<_, CompilerError>(NodeRefIR {
+            type_name: node.type_name.clone(),
+            by: match &node.by {
+                CheckedNodeBy::Id(id) => NodeByIR::Id(lower_expr(id, &assignment_ctx)?),
+                CheckedNodeBy::Key(key) => NodeByIR::Key(lower_assignments(key)?),
+            },
+        })
+    };
+    let type_name = || op.target().type_name().to_string();
     match op {
+        CheckedMutationOp::Link {
+            target: _,
+            from,
+            to,
+            key,
+            on_create,
+        } => Ok(MutationOpIR::Link {
+            type_name: type_name(),
+            from: lower_node(from)?,
+            to: lower_node(to)?,
+            key: lower_assignments(key)?,
+            on_create: lower_assignments(on_create)?,
+        }),
+        CheckedMutationOp::Unlink {
+            target: _,
+            from,
+            to,
+            key,
+        } => Ok(MutationOpIR::Unlink {
+            type_name: type_name(),
+            from: lower_node(from)?,
+            to: lower_node(to)?,
+            key: lower_assignments(key)?,
+        }),
+        CheckedMutationOp::Relink {
+            target: _,
+            end,
+            anchor,
+            was,
+            now,
+            key,
+        } => Ok(MutationOpIR::Relink {
+            type_name: type_name(),
+            end: *end,
+            anchor: lower_node(anchor)?,
+            was: was.as_ref().map(lower_node).transpose()?,
+            now: lower_node(now)?,
+            key: lower_assignments(key)?,
+        }),
         CheckedMutationOp::Insert {
             mode,
             target,

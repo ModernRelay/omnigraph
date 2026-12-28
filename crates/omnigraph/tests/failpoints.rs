@@ -1458,6 +1458,258 @@ async fn issue_1331_fragment_company(db: &Session, prefix: &str) {
     }
 }
 
+const LINK_RACE_SCHEMA: &str = r#"
+node Person { slug: String @key  team: String? }
+node Service { slug: String @key }
+edge OwnedBy: Service -> Person @card(1..1) { @key(@src, @dst) }
+edge DependsOn: Service -> Service { reason: String }
+"#;
+
+const LINK_RACE_SEED: &str = r#"{"type":"Person","data":{"slug":"ann","team":"a"}}
+{"type":"Person","data":{"slug":"bob","team":"b"}}
+{"type":"Person","data":{"slug":"cy","team":"b"}}
+{"type":"Service","data":{"slug":"billing"}}
+{"type":"Service","data":{"slug":"ledger"}}
+{"edge":"OwnedBy","from":"billing","to":"ann","data":{}}
+{"edge":"OwnedBy","from":"ledger","to":"ann","data":{}}"#;
+
+async fn seed_link_race_graph(dir: &tempfile::TempDir) -> Arc<Session> {
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, LINK_RACE_SCHEMA).await.unwrap());
+    // Two loads give each table two fragments for `optimize` to compact.
+    db.load("main", LINK_RACE_SEED, LoadMode::Append)
+        .await
+        .unwrap();
+    for (slug, owner) in [("s1", "ann"), ("s2", "ann"), ("s3", "ann")] {
+        let more = format!(
+            "{{\"type\":\"Service\",\"data\":{{\"slug\":\"{slug}\"}}}}\n{{\"edge\":\"OwnedBy\",\"from\":\"{slug}\",\"to\":\"{owner}\",\"data\":{{}}}}"
+        );
+        db.load("main", &more, LoadMode::Append).await.unwrap();
+    }
+    Arc::new(db)
+}
+
+async fn edge_pairs(db: &Session, edge: &str) -> Vec<(String, String)> {
+    let batches = read_table(db, &format!("edge:{edge}")).await;
+    let column = |name| collect_column_strings(&batches, name);
+    let mut pairs: Vec<_> = column("__src").into_iter().zip(column("__dst")).collect();
+    pairs.sort();
+    pairs
+}
+
+/// Two writers ensure one unkeyed edge. The one that staged its own edge
+/// before the other published looks again on the new head and finds it.
+// contract: write:10
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn racing_links_of_one_unkeyed_pair_leave_one_edge() {
+    use helpers::statements::{link, run, set, text};
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+    let ensure = |reason: &str| {
+        vec![link(
+            "DependsOn",
+            "billing",
+            "ledger",
+            vec![set("reason", text(reason))],
+        )]
+    };
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let parked = {
+        let db = Arc::clone(&db);
+        let statements = ensure("parked");
+        tokio::spawn(async move { run(&db, statements).await })
+    };
+    rendezvous.wait_until_reached().await;
+    let winner = run(&db, ensure("winner")).await.unwrap();
+    assert!(winner.commit.is_some());
+    rendezvous.release();
+    let parked = parked.await.unwrap().unwrap();
+    assert!(!rendezvous.timed_out());
+    assert_eq!(
+        (parked.commit.is_some(), parked.result.affected_edges),
+        (false, 0),
+        "the loser finds the winner's edge and changes nothing"
+    );
+    assert_eq!(
+        collect_column_strings(&read_table(&db, "edge:DependsOn").await, "reason"),
+        ["winner"]
+    );
+}
+
+/// A statement's row count holds for the view the mutation publishes on: a
+/// second match that lands after the first attempt counted one refuses it.
+// contract: write:9
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_match_that_lands_during_the_write_is_counted() {
+    use helpers::statements::{details, expecting, gq, run};
+    use omnigraph::error::ManifestConflictDetails;
+    use omnigraph_compiler::query::ast::RowCount;
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let parked = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move {
+            let statement = gq("update Person set { team: \"c\" } where team = \"a\"").remove(0);
+            run(&db, vec![expecting(statement, RowCount::One)]).await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    run(&db, gq("insert Person { slug: \"dee\", team: \"a\" }"))
+        .await
+        .unwrap();
+    let head = version_main(&db).await.unwrap();
+    rendezvous.release();
+    let error = parked.await.unwrap().unwrap_err();
+    assert!(!rendezvous.timed_out());
+    assert!(matches!(
+        details(&error),
+        ManifestConflictDetails::RowExpectationFailed { selected: 2, .. }
+    ));
+    assert_eq!(version_main(&db).await.unwrap(), head);
+}
+
+/// A keyed relink commits the removal of the old identity before it stages
+/// the new one. A failure between the two leaves the graph as it was, on the
+/// writer's handle and on a fresh one, and the next relink applies.
+// contract: E2, write:11
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_failure_between_a_keyed_relinks_two_commits_changes_nothing() {
+    use helpers::statements::{relink, run};
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+    let before = (
+        version_main(&db).await.unwrap(),
+        edge_pairs(&db, "OwnedBy").await,
+    );
+    for seam in [
+        &catalog::MUTATION_POST_REMOVAL_PRE_REPLACEMENT,
+        &catalog::MUTATION_POST_TABLE_COMMIT,
+        &catalog::MUTATION_POST_FINALIZE_PRE_PUBLISHER,
+    ] {
+        let _failure = seam.fail_once_at(1);
+        let error = run(&db, vec![relink("OwnedBy", "billing", None, "bob")])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(seam.name()), "{error:?}");
+        let fresh = helpers::session(Omnigraph::open(uri).await.unwrap());
+        for db in [&*db, &fresh] {
+            assert_eq!(
+                before,
+                (
+                    version_main(db).await.unwrap(),
+                    edge_pairs(db, "OwnedBy").await
+                )
+            );
+        }
+    }
+    run(&db, vec![relink("OwnedBy", "billing", None, "bob")])
+        .await
+        .unwrap();
+    let mut expected = before.1;
+    expected[0].1 = "bob".to_string();
+    assert_eq!(edge_pairs(&db, "OwnedBy").await, expected);
+}
+
+/// A write whose table commit sits on its own earlier commit cannot be
+/// carried over an optimize that compacted the table: it prepares again.
+// contract: write:11
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_keyed_relink_overtaken_by_optimize_prepares_again() {
+    use helpers::statements::{relink, run};
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+    let probes = QueryIoProbes::default();
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let parked = {
+        let db = Arc::clone(&db);
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            with_query_io_probes(
+                probes,
+                run(&db, vec![relink("OwnedBy", "billing", None, "bob")]),
+            )
+            .await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    let compacted = db
+        .optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap()
+        .datasets
+        .into_iter()
+        .any(|table| table.type_key == "edge:OwnedBy" && table.committed());
+    assert!(compacted, "optimize must move the edge table's pin");
+    rendezvous.release();
+    parked.await.unwrap().unwrap();
+    assert!(!rendezvous.timed_out());
+    assert_eq!(probes.mutation_reprepares.load(Ordering::Relaxed), 1);
+    let pairs = edge_pairs(&db, "OwnedBy").await;
+    assert_eq!(pairs.len(), 5);
+    assert_eq!(pairs[0], ("billing".to_string(), "bob".to_string()));
+}
+
+/// The commit beneath a keyed relink names a head that has moved, so `cleanup`
+/// may delete it. A write overtaken by maintenance of another table alone
+/// prepares again too, and never publishes on what was deleted.
+// contract: write:11, reclaim:1
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_keyed_relink_overtaken_beside_a_cleanup_publishes_no_deleted_file() {
+    use helpers::statements::{relink, run};
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+    // With its indexes current, `optimize` moves a table by one commit, whose
+    // chain a `cleanup` leaves readable, so the write could be carried.
+    db.ensure_indices_as(None).await.unwrap();
+    let probes = QueryIoProbes::default();
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let parked = {
+        let db = Arc::clone(&db);
+        let probes = probes.clone();
+        tokio::spawn(async move {
+            with_query_io_probes(
+                probes,
+                run(&db, vec![relink("OwnedBy", "billing", None, "bob")]),
+            )
+            .await
+        })
+    };
+    rendezvous.wait_until_reached().await;
+    let edges = pinned_version(&db, "main", "edge:OwnedBy").await;
+    let request = omnigraph::db::OptimizeRequest::default().with_datasets(["node:Service"]);
+    let tables = db.optimize_as(None, request).await.unwrap().datasets;
+    assert!(tables.iter().any(|table| table.committed()));
+    assert_eq!(pinned_version(&db, "main", "edge:OwnedBy").await, edges);
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    rendezvous.release();
+    parked.await.unwrap().unwrap();
+    assert!(!rendezvous.timed_out());
+    let fresh = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let pairs = edge_pairs(&fresh, "OwnedBy").await;
+    assert_eq!(pairs.len(), 5);
+    assert_eq!(pairs[0], ("billing".to_string(), "bob".to_string()));
+    assert_eq!(probes.mutation_reprepares.load(Ordering::Relaxed), 1);
+}
+
 /// Run `optimize` while a write is parked after staging, and prove it
 /// published a compaction of `node:Company` only.
 async fn issue_1331_optimize_company_only(db: &Session) {

@@ -250,7 +250,7 @@ fn per_query_warnings(query: &QueryDecl) -> Vec<String> {
 
 fn collect_update_coverage(query: &QueryDecl, coverage: &mut BTreeMap<String, UpdateCoverage>) {
     for mutation in &query.mutations {
-        if let Mutation::Update(update) = mutation {
+        if let Mutation::Update(update) = &mutation.op {
             let entry = coverage.entry(update.type_name.clone()).or_default();
             entry.query_names.insert(query.name.clone());
             for assignment in &update.assignments {

@@ -124,6 +124,17 @@ pub enum ManifestConflictDetails {
     /// `PublishedDatasetVersionMismatch`: the caller's expectations (if any) still
     /// hold against the new manifest state, so the publisher will retry.
     RowLevelCasContention,
+    /// A mutation statement addressed a number of rows its declared count does
+    /// not admit. Nothing was written.
+    RowExpectationFailed {
+        /// The statement's position in its mutation, from 0.
+        statement: usize,
+        expected: omnigraph_compiler::query::ast::ExpectRows,
+        selected: u64,
+    },
+    /// An edge statement that names one edge matched several. Nothing was
+    /// written.
+    AmbiguousEdge { type_key: String, matched: u64 },
     /// A publish addressed an unattached snapshot (RFC "Unattached graph
     /// branches"), a kind that never publishes; distinct from the
     /// authority-moved conflict of a publishable proposal.
@@ -1124,6 +1135,48 @@ impl OmniError {
             }
             other => other,
         }
+    }
+
+    /// A statement of mutation `name` that addressed `selected` rows.
+    pub fn row_expectation_failed(
+        name: &str,
+        statement: usize,
+        expected: omnigraph_compiler::query::ast::ExpectRows,
+        selected: u64,
+    ) -> Self {
+        Self::Manifest(
+            ManifestError::new(
+                ManifestErrorKind::Conflict,
+                format!(
+                    "statement {} of mutation '{name}' must address {expected} and addresses \
+                     {selected}; nothing was written",
+                    statement + 1
+                ),
+            )
+            .with_details(ManifestConflictDetails::RowExpectationFailed {
+                statement,
+                expected,
+                selected,
+            }),
+        )
+    }
+
+    /// `verb` on an edge of `type_key` that `matched` edges answer to.
+    pub fn ambiguous_edge(verb: &str, type_key: &str, matched: u64) -> Self {
+        Self::Manifest(
+            ManifestError::new(
+                ManifestErrorKind::Conflict,
+                format!(
+                    "{verb} names one edge of {} and {matched} match; address one of them by its \
+                     id. Nothing was written",
+                    graph_type_subject(type_key)
+                ),
+            )
+            .with_details(ManifestConflictDetails::AmbiguousEdge {
+                type_key: type_key.to_string(),
+                matched,
+            }),
+        )
     }
 
     pub fn key_conflict(type_key: impl Into<String>, entity_id: impl Into<String>) -> Self {

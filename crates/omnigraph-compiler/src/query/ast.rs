@@ -1,4 +1,5 @@
 use std::fmt::Write as _;
+use std::num::NonZeroU64;
 
 use crate::settings::{SettingId, SettingValue};
 use crate::types::{ExprType, ScalarType};
@@ -498,7 +499,7 @@ pub struct QueryDecl {
     pub distinct: bool,
     pub order_clause: Vec<Ordering>,
     pub limit: Option<u64>,
-    pub mutations: Vec<Mutation>,
+    pub mutations: Vec<Statement<Mutation>>,
     /// The clause before the body. Only `Publish` on a read declaration (the
     /// parser refuses the other two there).
     pub write_mode: MutationWriteMode,
@@ -1179,6 +1180,86 @@ pub enum Mutation {
     Insert(InsertMutation),
     Update(UpdateMutation),
     Delete(DeleteMutation),
+    Link(LinkMutation),
+    Unlink(UnlinkMutation),
+    Relink(RelinkMutation),
+}
+
+/// One statement of a mutation, as written, checked or lowered, and the number
+/// of rows it may address.
+#[derive(Debug, Clone)]
+pub struct Statement<Op> {
+    pub op: Op,
+    pub expect: ExpectRows,
+}
+
+impl<Op> From<Op> for Statement<Op> {
+    fn from(op: Op) -> Self {
+        Self {
+            op,
+            expect: ExpectRows::default(),
+        }
+    }
+}
+
+/// How many distinct rows a statement must address: `count`, and at most
+/// `max` of them. No bound contradicts another, so every value can be met.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ExpectRows {
+    pub count: RowCount,
+    pub max: Option<NonZeroU64>,
+}
+
+/// The named row counts of an [`ExpectRows`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum RowCount {
+    /// Exactly one.
+    One,
+    /// None or one.
+    Optional,
+    /// At least one.
+    Some,
+    /// Any number.
+    #[default]
+    Many,
+}
+
+impl ExpectRows {
+    pub fn new(count: RowCount) -> Self {
+        Self { count, max: None }
+    }
+
+    pub fn at_most(self, max: NonZeroU64) -> Self {
+        Self {
+            max: Some(max),
+            ..self
+        }
+    }
+
+    pub fn admits(self, rows: u64) -> bool {
+        let named = match self.count {
+            RowCount::One => rows == 1,
+            RowCount::Optional => rows <= 1,
+            RowCount::Some => rows >= 1,
+            RowCount::Many => true,
+        };
+        named && self.max.is_none_or(|max| rows <= max.get())
+    }
+}
+
+impl std::fmt::Display for ExpectRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.count {
+            RowCount::One => "exactly one row",
+            RowCount::Optional => "at most one row",
+            RowCount::Some => "at least one row",
+            RowCount::Many => "any number of rows",
+        })?;
+        match self.max {
+            Some(max) => write!(f, ", no more than {max}"),
+            None => Ok(()),
+        }
+    }
 }
 
 /// The namespace a mutation target names with `node:` or `edge:`.
@@ -1241,6 +1322,62 @@ pub struct DeleteMutation {
 pub struct MutationAssignment {
     pub property: String,
     pub value: Expr,
+}
+
+/// One node an edge statement names: its id, or every property of its type's
+/// `@key`, each with a constant.
+#[derive(Debug, Clone)]
+pub enum NodeRef {
+    Id(Expr),
+    Key(Vec<MutationAssignment>),
+}
+
+/// Ensure one edge of `type_name` from `from` to `to`. An edge that is there
+/// keeps its id and properties; otherwise one is created with `key` and
+/// `on_create`. More than one match is refused.
+///
+/// `key` holds the non-endpoint properties of the type's `@key`, all of them.
+/// On an unkeyed type it is empty and the directed pair is the match.
+#[derive(Debug, Clone)]
+pub struct LinkMutation {
+    pub type_name: String,
+    pub from: NodeRef,
+    pub to: NodeRef,
+    pub key: Vec<MutationAssignment>,
+    pub on_create: Vec<MutationAssignment>,
+}
+
+/// Delete the edge a [`LinkMutation`] of the same `from`, `to` and `key`
+/// would find. No match deletes nothing; more than one is refused.
+#[derive(Debug, Clone)]
+pub struct UnlinkMutation {
+    pub type_name: String,
+    pub from: NodeRef,
+    pub to: NodeRef,
+    pub key: Vec<MutationAssignment>,
+}
+
+/// An endpoint of an edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EdgeEnd {
+    From,
+    To,
+}
+
+/// Move the `end` of one edge to `now`, keeping its properties. The edge is
+/// the one whose other end is `anchor` and, when given, whose moved end is
+/// `was`. No match moves nothing; more than one is refused.
+///
+/// An unkeyed edge keeps its id. The id of a keyed edge is its `@key`, which
+/// holds both endpoints, so a move gives it another.
+#[derive(Debug, Clone)]
+pub struct RelinkMutation {
+    pub type_name: String,
+    pub end: EdgeEnd,
+    pub anchor: NodeRef,
+    pub was: Option<NodeRef>,
+    pub now: NodeRef,
+    pub key: Vec<MutationAssignment>,
 }
 
 impl Expr {

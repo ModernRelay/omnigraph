@@ -476,7 +476,7 @@ fn test_parse_contains_and_starts_with_in_mutation_predicate() {
         ),
     ] {
         let qf = parse_query(input).unwrap();
-        let Mutation::Delete(delete) = &qf.single_decl().mutations[0] else {
+        let Mutation::Delete(delete) = &qf.single_decl().mutations[0].op else {
             panic!("expected a delete");
         };
         let (left, parsed_op, right) = comparison(&delete.predicate);
@@ -640,7 +640,7 @@ fn test_parse_boolean_words_are_word_bounded_and_reserved_words_never_edge_names
         Expr::comparison(prop("p", "trueish"), CompOp::Eq, int(1))
     );
     let qf = parse_query("query q() { delete Person where falsey = 1 and false_ = true }").unwrap();
-    let Mutation::Delete(delete) = &qf.single_decl().mutations[0] else {
+    let Mutation::Delete(delete) = &qf.single_decl().mutations[0].op else {
         panic!("expected a delete");
     };
     assert_eq!(
@@ -735,7 +735,7 @@ fn test_parse_reserved_words() {
     assert_eq!(binding.prop_matches[0].prop_name, "and");
     assert_eq!(binding.prop_matches[1].prop_name, "null");
     let insert = parse_query("query q() { insert Person { and: 1, is: 2 } }").unwrap();
-    let Mutation::Insert(insert) = &insert.single_decl().mutations[0] else {
+    let Mutation::Insert(insert) = &insert.single_decl().mutations[0].op else {
         panic!("expected an insert");
     };
     assert_eq!(insert.assignments[0].property, "and");
@@ -789,7 +789,7 @@ delete Knows where @src = "a" and @dst = "b" or not since is null
 "#,
     )
     .unwrap();
-    let Mutation::Delete(delete) = &qf.single_decl().mutations[0] else {
+    let Mutation::Delete(delete) = &qf.single_decl().mutations[0].op else {
         panic!("expected a delete");
     };
     let endpoint = |field: &str, value: &str| {
@@ -839,7 +839,7 @@ return { $p.name }
     let qf =
         parse_query("query q($cut: I64) { insert Person { active: not $cut > 3, name: @id } }")
             .unwrap();
-    let Mutation::Insert(insert) = &qf.single_decl().mutations[0] else {
+    let Mutation::Insert(insert) = &qf.single_decl().mutations[0].op else {
         panic!("expected an insert");
     };
     assert_eq!(
@@ -956,7 +956,7 @@ insert Person {
 "#;
     let qf = parse_query(input).unwrap();
     let q = qf.single_decl();
-    match q.mutations.first().expect("expected mutation") {
+    match &q.mutations.first().expect("expected mutation").op {
         Mutation::Insert(ins) => {
             assert_eq!(ins.type_name, "Person");
             assert_eq!(ins.assignments.len(), 2);
@@ -976,7 +976,7 @@ update Person set {
 "#;
     let qf = parse_query(input).unwrap();
     let q = qf.single_decl();
-    match q.mutations.first().expect("expected mutation") {
+    match &q.mutations.first().expect("expected mutation").op {
         Mutation::Update(upd) => {
             assert_eq!(upd.type_name, "Person");
             assert_eq!(upd.assignments.len(), 1);
@@ -997,7 +997,7 @@ delete Person where name = $name
 "#;
     let qf = parse_query(input).unwrap();
     let q = qf.single_decl();
-    match q.mutations.first().expect("expected mutation") {
+    match &q.mutations.first().expect("expected mutation").op {
         Mutation::Delete(del) => {
             assert_eq!(del.type_name, "Person");
             let (property, op, _) = comparison(&del.predicate);
@@ -1065,7 +1065,7 @@ update Event set { updated_at: now() } where created_at <= now()
 "#,
     )
     .unwrap();
-    match mutation.single_decl().mutations.first().unwrap() {
+    match &mutation.single_decl().mutations.first().unwrap().op {
         Mutation::Update(update) => {
             assert!(matches!(update.assignments[0].value, Expr::Now));
             let (property, op, value) = comparison(&update.predicate);
@@ -1088,8 +1088,8 @@ insert Knows { from: $name, to: $friend }
     let qf = parse_query(input).unwrap();
     let q = qf.single_decl();
     assert_eq!(q.mutations.len(), 2);
-    assert!(matches!(&q.mutations[0], Mutation::Insert(ins) if ins.type_name == "Person"));
-    assert!(matches!(&q.mutations[1], Mutation::Insert(ins) if ins.type_name == "Knows"));
+    assert!(matches!(&q.mutations[0].op, Mutation::Insert(ins) if ins.type_name == "Person"));
+    assert!(matches!(&q.mutations[1].op, Mutation::Insert(ins) if ins.type_name == "Knows"));
 }
 
 #[test]
@@ -1103,8 +1103,8 @@ delete Person where name = $old
     let qf = parse_query(input).unwrap();
     let q = qf.single_decl();
     assert_eq!(q.mutations.len(), 2);
-    assert!(matches!(&q.mutations[0], Mutation::Insert(_)));
-    assert!(matches!(&q.mutations[1], Mutation::Delete(_)));
+    assert!(matches!(&q.mutations[0].op, Mutation::Insert(_)));
+    assert!(matches!(&q.mutations[1].op, Mutation::Delete(_)));
 }
 
 #[test]

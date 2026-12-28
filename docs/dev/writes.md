@@ -317,7 +317,7 @@ physical-effect proofs:
 
 | Writer | Physical adapter | Publication |
 |---|---|---|
-| Mutation / Load | One exact staged keyed, overwrite, or delete transaction per touched table | One graph commit |
+| Mutation / Load | One exact staged keyed, overwrite, or delete transaction per touched table; a table whose `relink` changed an edge's `@key` identity commits a delete and then a keyed insert chained on it ([below](#rows-that-change-identity)) | One graph commit |
 | SchemaApply | Existing-table metadata-only schema evolution (a detached `Project` for renamed and dropped columns, then a detached `Merge` adding nullable columns over the unchanged fragments; no data file written, no row read); original added-type Create or qualified reuse/detached replacement; complete table delta and replacement schema-contract row | One main-branch graph commit |
 | BranchMerge | Per table. A table the target left at the merge base: a pointer switch, the target's registration taking the source's pin. A table both sides changed: a chain of detached chunk commits on the target's pin (the bounded ordered diff), published as one pin per table (`exec/merge.rs`) | One target-branch graph commit |
 | EnsureIndices / full-text rebuild | One detached `CreateIndex` batch per productive table, published as a pin like a mutation's effect (ADR 0067); ordinary ensure leaves untrainable vector work pending, explicit FTS rebuild replaces postings from rows | One graph publication when work lands |
@@ -891,6 +891,27 @@ per table. Strict inserts check earlier pending rows. When another statement
 makes the table use the upsert adapter, one batched probe of the original
 strict ids checks the pinned base too. A retry recomputes the fill and the
 probes. A single node upsert can use the column patch below on a match.
+
+### Rows that change identity
+
+A `relink` of an edge whose type has a `@key` replaces the edge's id, since
+the key holds both endpoints. `MutationStaging::supersede` records the old
+row, by its address at the pin, beside the pending row that replaces it. This
+is the one case in which a table of one mutation has both pending rows and
+rows to remove; statements that delete stay apart from statements that write.
+`stage_all` commits the removal as a detached version of the pin, before the
+writer gates, and stages the pending rows on that version (`commit_removal`,
+`TableBase::Own`). The manifest names the second commit only, so no reader
+sees one without the other, and a failure between them leaves two versions no
+manifest names. Later statements see neither the old row nor its id
+(`MutationStaging::removes`), and validation judges as removed only an id
+that gets no new row (`vacated_ids`).
+
+Such an attempt is never carried over a publication that changed no row; it
+prepares again. `rebase_staged_write` moves a write from the pin it reads, and
+this one reads a commit of its own. That commit records the head it was staged
+against, so once the head has moved, by maintenance of any table, `cleanup` may
+delete it and its deletion file.
 
 ### Column-patch updates
 

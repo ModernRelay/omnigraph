@@ -102,6 +102,7 @@ omnigraph_seams::catalog! {
     crate::exec::mutation::MUTATION_POST_NO_EFFECT_PRE_GATE,
     crate::exec::mutation::MUTATION_POST_STAGE_PRE_EFFECT_GATE,
     crate::exec::staging::LOAD_BETWEEN_TABLE_STAGES,
+    crate::exec::staging::MUTATION_POST_REMOVAL_PRE_REPLACEMENT,
     crate::exec::staging::MUTATION_POST_TABLE_COMMIT,
     crate::loader::LOAD_POST_BRANCH_CREATE_PRE_STAGE,
     crate::runtime_cache::GRAPH_INDEX_BUILD_QUEUED,

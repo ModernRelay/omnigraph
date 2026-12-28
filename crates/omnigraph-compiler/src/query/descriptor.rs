@@ -104,16 +104,19 @@ fn describe_checked_query_operation(
                 .collect::<Result<Vec<_>>>()?
         }
         CheckedQuery::Mutation(query) => {
-            for op in &query.ops {
+            for op in query.ops.iter().map(|statement| &statement.op) {
                 let fact = target_fact(op.target());
                 reads.insert(fact.clone());
                 writes.insert(fact);
 
-                match op {
-                    CheckedMutationOp::Insert {
-                        target: MutationTarget::Edge { type_name },
-                        ..
-                    } => {
+                match (op, op.target()) {
+                    (
+                        CheckedMutationOp::Insert { .. }
+                        | CheckedMutationOp::Link { .. }
+                        | CheckedMutationOp::Unlink { .. }
+                        | CheckedMutationOp::Relink { .. },
+                        MutationTarget::Edge { type_name },
+                    ) => {
                         let edge = catalog.edge_types.get(type_name).ok_or_else(|| {
                             CompilerError::Plan(format!(
                                 "typechecked edge type `{type_name}` is absent from the catalog"
@@ -122,10 +125,7 @@ fn describe_checked_query_operation(
                         reads.insert(node_fact(&edge.from_type));
                         reads.insert(node_fact(&edge.to_type));
                     }
-                    CheckedMutationOp::Delete {
-                        target: MutationTarget::Node { type_name },
-                        ..
-                    } => {
+                    (CheckedMutationOp::Delete { .. }, MutationTarget::Node { type_name }) => {
                         for edge in catalog.edge_types.values().filter(|edge| {
                             edge.from_type == *type_name || edge.to_type == *type_name
                         }) {
@@ -137,9 +137,15 @@ fn describe_checked_query_operation(
                             writes.insert(edge_fact);
                         }
                     }
-                    CheckedMutationOp::Insert { .. }
-                    | CheckedMutationOp::Update { .. }
-                    | CheckedMutationOp::Delete { .. } => {}
+                    (
+                        CheckedMutationOp::Insert { .. }
+                        | CheckedMutationOp::Link { .. }
+                        | CheckedMutationOp::Unlink { .. }
+                        | CheckedMutationOp::Relink { .. },
+                        MutationTarget::Node { .. },
+                    )
+                    | (CheckedMutationOp::Delete { .. }, MutationTarget::Edge { .. })
+                    | (CheckedMutationOp::Update { .. }, _) => {}
                 }
             }
             Vec::new()
