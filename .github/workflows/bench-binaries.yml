@@ -114,13 +114,13 @@ jobs:
           version: "v0.16.0"
 
       - name: Build omnigraph
-        run: cargo build --release --locked -p omnigraph-cli
+        run: cargo build --release --locked -p omnigraph-cli --timings
 
       - name: Build omnigraph-bench
-        run: cargo build --release --locked -p omnigraph-bench
+        run: cargo build --release --locked -p omnigraph-bench --timings
 
       - name: Build omnigraph-server
-        run: cargo build --release --locked -p omnigraph-server
+        run: cargo build --release --locked -p omnigraph-server --timings
 
       # The CLI has no `--version` flag (`disable_version_flag`); `version` is
       # its subcommand. The harness takes the flag. The server has neither and
@@ -186,6 +186,20 @@ jobs:
           if-no-files-found: error
           retention-days: 90
           compression-level: 0
+
+      # One `--timings` page a build, without cargo's copy of the newest; how to
+      # read one is in docs/dev/ci.md, Full correctness graphs. It runs last and
+      # may fail: no page costs the product or the job's result.
+      - name: Retain Cargo build timings
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bench-build-timings
+          path: target/cargo-timings/cargo-timing-*.html
+          if-no-files-found: warn
+          retention-days: 14
+          overwrite: true
 
   # The artifact, started the way the lab's campaign machine starts it. That
   # machine holds no checkout, no `git` and no toolchain: it installs
