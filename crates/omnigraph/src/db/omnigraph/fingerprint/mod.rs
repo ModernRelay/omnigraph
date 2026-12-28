@@ -7,6 +7,7 @@ use crate::db::DatasetEntry;
 use crate::db::manifest::CommitBuffer;
 use crate::ordered_cursor::{KeyOrder, OrderedRowCursor, WalkSubject};
 use futures::TryStreamExt;
+use omnigraph_core::metadata::PinnedDataset;
 use sha2::{Digest as _, Sha256};
 use std::time::Duration;
 
@@ -365,9 +366,10 @@ impl Omnigraph {
             let ty = Type::new(&catalog, key)?;
             // A snapshot without attached read caches opens each exact pin
             // afresh, including historical pins that cleanup may have removed.
-            let ds = cut.snapshot.open_lance_dataset(key).await?;
+            let pin = cut.snapshot.open_pin(key).await?;
             let declared = schema_for_table_key(&catalog, key)?;
-            verify_pin(entry, &ds, &declared)?;
+            verify_pin(entry, &pin, &declared)?;
+            let ds = pin.into_dataset();
             crate::engine::check_stored_schema(
                 &ds,
                 &declared,
@@ -422,8 +424,8 @@ impl Omnigraph {
 }
 
 // A digest, and every later reuse of it, needs positive evidence of the exact manifest.
-fn verify_pin(entry: &DatasetEntry, ds: &Dataset, declared: &Schema) -> Result<()> {
-    if !entry.witnesses(ds, declared) {
+fn verify_pin(entry: &DatasetEntry, pin: &PinnedDataset, declared: &Schema) -> Result<()> {
+    if !entry.witnesses(pin, declared) {
         return Err(OmniError::manifest(
             "fingerprint table pin differs from its manifest",
         ));
@@ -458,11 +460,11 @@ async fn evaluate(
         if base.identity != entry.identity || !cut.is_linear(image, linear, stats).await? {
             continue;
         }
-        let source = match snapshot.open_lance_dataset(key).await {
-            Ok(ds) => {
+        let source = match snapshot.open_pin(key).await {
+            Ok(pin) => {
                 // A base has the same accepted schema as `cut`.
-                verify_pin(base, &ds, declared)?;
-                Some(ds)
+                verify_pin(base, &pin, declared)?;
+                Some(pin.into_dataset())
             }
             Err(OmniError::HistoricalVersionReclaimed { .. }) => None,
             Err(error) => return Err(error),
@@ -597,20 +599,20 @@ mod tests {
             "c3ea5bd42857cc680036d61cc9cb4ebe55e2f95e018f50849a832da2c31f82f4"
         );
         let cut = db.fingerprint_cut(head.clone()).await.unwrap();
-        let ds = cut.snapshot.open_lance_dataset("node:A").await.unwrap();
+        let opened = cut.snapshot.open_pin("node:A").await.unwrap();
         let catalog = db.accepted_catalog_for_snapshot(&cut.snapshot).await;
         let declared = schema_for_table_key(&catalog.unwrap().0, "node:A").unwrap();
         let mut entry = cut.snapshot.dataset("node:A").unwrap().clone();
         let mut pin = serde_json::to_value(&entry.version_metadata).unwrap();
         pin["e_tag"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        verify_pin(&entry, &ds, &declared).unwrap();
+        verify_pin(&entry, &opened, &declared).unwrap();
         pin["transaction_uuid"] = "foreign".into();
         entry.version_metadata = serde_json::from_value(pin.clone()).unwrap();
-        assert!(verify_pin(&entry, &ds, &declared).is_err());
+        assert!(verify_pin(&entry, &opened, &declared).is_err());
         pin["transaction_uuid"] = serde_json::Value::Null;
         entry.version_metadata = serde_json::from_value(pin).unwrap();
-        assert!(verify_pin(&entry, &ds, &declared).is_err());
+        assert!(verify_pin(&entry, &opened, &declared).is_err());
 
         {
             let mut images = db.read_caches.fingerprints.0.lock().unwrap();

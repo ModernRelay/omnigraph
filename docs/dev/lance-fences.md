@@ -748,19 +748,42 @@ Every graph-table write is a Lance detached commit
 pass, and it is the table's version for its whole life: nothing replays it
 linearly, no `Restore` is used, a graph table's linear HEAD stays at its `v1`
 create, and the registration's `omnigraph.last_linear_version` records where the
-linear history stopped. Every manifest names its transaction file
-`{read_version}-{uuid}.txn`, which is how the engine matches a pin's
-`transaction_uuid` and follows a chain of detached commits by `read_version`
-links without a second request (the collector, `walk_chain`); the pure-insert
-merge proof follows the same links and also reads each link's transaction file
-to certify it, crossing a `CreateIndex` link as moving no row because Lance
-applies it with every fragment of the version it read. A detached commit never
-triggers Lance auto-cleanup: `auto_cleanup_hook` runs only from
-`commit_transaction`, and every engine commit passes `skip_auto_cleanup: true`.
+linear history stopped.
 
-**Owners:** `lance_surface_guards.rs` (`rfc_0067_*`, including
-`rfc_0067_create_index_keeps_every_fragment_of_its_read_version`),
-`collector.rs` tests
+A successful detached commit preserves its input UUID and `read_version`,
+including when Lance retries a version collision. The writer can therefore
+hold the identity of the final successful transaction with its handle.
+A reopened pin uses `Dataset::read_transaction`. Lance prefers the inline
+record and falls back to the object the manifest names when the record is
+external. Treat that file name as opaque. Even on Lance 15 an idempotent
+linear append can name the file after an attempt while recording another
+UUID. Every held or derived hit checks the physical version and recorded
+UUID against the registration.
+
+Lance can cache a transaction when it fits in the manifest tail. For a
+detached open, `load_detached` can read a larger tail on a small-block store
+to avoid separate transaction reads. It skips the larger read when
+`peek_resident_with_key` finds the transaction. Recheck Lance's
+dataset-scoped `TransactionKey` against `read_transaction` on upgrade.
+Residency only selects the read size. Every pin still needs verification.
+The original store serves subsequent reads. The lower-level
+`load_by_uri` can fall back to the latest manifest, so check the version
+before returning a handle. A fresh open that must observe reclamation or
+branch recreation shares only the store registry and releases its temporary
+metadata budget before returning. Verification still works with an empty
+cache.
+
+Change planning uses the child's record while the pin is open. The
+collector and the pure-insert merge proof follow `read_version` to the
+physical parent. A `CreateIndex` link moves no rows because Lance keeps
+every fragment of its read version. A detached commit never triggers Lance
+auto-cleanup. Only `commit_transaction` runs `auto_cleanup_hook`, and every
+engine commit passes `skip_auto_cleanup: true`.
+
+**Owners:** `lance_surface_guards.rs` (`rfc_0067_*`),
+`omnigraph-core/src/handle_cache.rs`, `collector.rs`,
+`integration/maintenance.rs`, `integration/changes_cost.rs`,
+`integration/merge_fast_forward.rs`
 
 ### Catalog publication
 

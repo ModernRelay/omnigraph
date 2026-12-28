@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use lance::Dataset;
 use lance::dataset::transaction::Transaction;
 use serde::{Deserialize, Serialize};
 
@@ -9,18 +8,11 @@ use crate::graph_commit_id::is_valid_graph_commit_id;
 
 /// Stable identity of one Lance transaction.
 ///
-/// Lance persists both fields in the transaction file referenced by the
-/// committed manifest. The pair, rather than a numeric table version alone,
-/// proves that an observed version was produced by a given staged effect.
-/// The UUID distinguishes two writers that started from the same version.
-/// Lance may preserve both fields while rebasing, so callers of the exact
-/// linear commit must also require the achieved table version to be exactly
-/// `read_version + 1`.
-///
-/// ADR 0067 reads the same pair from the transaction file name the manifest
-/// records (`{read_version}-{uuid}.txn`, pinned in `lance_surface_guards`),
-/// so checking a pin's transaction or following a chain of detached
-/// commits costs no request beyond the manifest itself.
+/// The read version links a commit to its base. The UUID distinguishes
+/// transactions on that base. Lance can give the transaction file a new
+/// attempt id, so only the recorded transaction supplies these fields.
+/// A rebase may preserve both. An exact linear commit must additionally
+/// land at the immediate successor of its base.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StagedTransactionIdentity {
     pub read_version: u64,
@@ -36,23 +28,12 @@ impl From<&Transaction> for StagedTransactionIdentity {
     }
 }
 
-impl StagedTransactionIdentity {
-    /// The identity a manifest records, or `None` when it names no
-    /// transaction file or the name has an unrecognized shape.
-    pub fn recorded_by(dataset: &Dataset) -> Option<Self> {
-        let name = dataset.manifest().transaction_file.as_deref()?;
-        let (read_version, uuid) = name.strip_suffix(".txn")?.split_once('-')?;
-        Some(Self {
-            read_version: read_version.parse().ok()?,
-            uuid: uuid.to_string(),
-        })
-    }
-
-    /// Whether the transaction was staged on a detached version, which is
-    /// how a chain of detached commits links itself without manifest history.
-    pub fn base_is_detached(&self) -> bool {
-        is_detached_version(self.read_version)
-    }
+/// A detached registration and each detached parent in its history
+/// need an identifiable transaction, including during retention planning.
+pub fn required_transaction(version: u64, record: Option<&Transaction>) -> Result<&Transaction> {
+    record.filter(|tx| !tx.uuid.is_empty()).ok_or_else(|| {
+        OmniError::manifest_internal(format!("version {version} records no transaction identity"))
+    })
 }
 
 /// Whether a Lance version id names a detached version (ADR 0067).
@@ -148,5 +129,61 @@ impl StagingWitness {
             self.graph_head.clone().unwrap_or_default(),
         );
         transaction.transaction_properties = Some(Arc::new(properties));
+    }
+}
+
+/// Edit one synthetic detached commit on disk without shifting any offsets.
+/// Reopen the fixture on a fresh session to observe the edit.
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod transaction_fixture {
+    use std::path::PathBuf;
+
+    pub enum Edit {
+        FileName,
+        InlineUuid,
+    }
+
+    pub async fn edit(dataset: &lance::Dataset, edit: Edit) -> String {
+        let table = match dataset.uri() {
+            uri if uri.starts_with("file:") => {
+                url::Url::parse(uri).unwrap().to_file_path().unwrap()
+            }
+            uri => PathBuf::from(uri),
+        };
+        let name = dataset.manifest_location().path.filename().unwrap();
+        let path = table.join("_versions").join(name);
+        let mut bytes = std::fs::read(&path).unwrap();
+        let tx = dataset.read_transaction().await.unwrap().unwrap();
+        let mut other = tx.uuid.clone();
+        other.replace_range(..1, if tx.uuid.starts_with('0') { "1" } else { "0" });
+        let file = dataset.manifest().transaction_file.as_deref().unwrap();
+        let renamed = format!("{}-{other}.txn", tx.read_version);
+        assert_eq!(file.len(), renamed.len());
+        assert_ne!(file, renamed);
+        let at = bytes
+            .windows(file.len())
+            .position(|w| w == file.as_bytes())
+            .unwrap();
+        match edit {
+            Edit::FileName => {
+                let dir = table.join("_transactions");
+                std::fs::rename(dir.join(file), dir.join(&renamed)).unwrap();
+                bytes[at..at + file.len()].copy_from_slice(renamed.as_bytes());
+            }
+            Edit::InlineUuid => {
+                let start = dataset.manifest().transaction_section.unwrap();
+                let section = &mut bytes[start..at];
+                let mut matches = section
+                    .windows(tx.uuid.len())
+                    .enumerate()
+                    .filter_map(|(i, w)| (w == tx.uuid.as_bytes()).then_some(i));
+                let offset = matches.next().unwrap();
+                assert_eq!(matches.next(), None);
+                section[offset..offset + other.len()].copy_from_slice(other.as_bytes());
+            }
+        }
+        std::fs::write(path, bytes).unwrap();
+        other
     }
 }
