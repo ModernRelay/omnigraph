@@ -13338,7 +13338,7 @@ async fn v17_a_claim_by_another_process_fences_the_owners_next_publish() {
     assert_eq!(
         refused.to_string(),
         "writer fenced on branch 'main': the branch is at writer epoch 2 and this process held \
-         epoch 1 there; nothing was published"
+         epoch 1 there; the refused publication wrote nothing"
     );
     let latest = open_manifest_dataset(uri, None).await.unwrap();
     assert_eq!(latest.version().version, version);

@@ -654,7 +654,7 @@ pub struct BranchMergeOutput {
     /// itself still succeeded — see `branch_delete_error_details`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_deleted: Option<bool>,
-    /// Why the requested source-branch deletion did not happen. Present iff
+    /// Why the requested source-branch deletion did not finish. Present iff
     /// `branch_deleted` is `false`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_delete_error_details: Option<ErrorOutput>,
@@ -2904,7 +2904,7 @@ error_codes! {
     UnattachedCannotPublish = "unattached_cannot_publish", [409];
     /// The branch's writer epoch refused the write: another process claimed
     /// the branch, or the serving process holds no claim on it; see
-    /// `writer_fenced`. Nothing was written.
+    /// `writer_fenced`. The refused publication wrote nothing.
     WriterFenced = "writer_fenced", [409];
     /// A staged file the write added was collected, or is old enough that a
     /// `cleanup` may collect it, before the write could publish; see
@@ -3405,7 +3405,7 @@ pub struct ErrorOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_set_conflict: Option<ReadSetConflictOutput>,
     /// Set with HTTP 409 and `writer_fenced` when the branch's writer epoch
-    /// refused a publish or a claim. Nothing was written.
+    /// refused a publish or a claim, which wrote nothing itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub writer_fenced: Option<WriterFencedOutput>,
     /// Set when a strict keyed insert found an existing or concurrently

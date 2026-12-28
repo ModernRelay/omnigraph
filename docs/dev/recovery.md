@@ -180,7 +180,11 @@ publishes the retired row (`-` under the branch's key) on `main`. A crash
 between the two leaves a tombstoned branch that refuses reads and writes with
 `branch_deleted` and lists as retirement pending; the next `branch delete`
 finishes it, since a delete that finds its tombstone already landed completes
-the retirement. Two creates of one name race on `main`'s version: the loser
+the retirement. A delete that fails after it published its tombstone reports
+the tombstone as an earlier publication, so a refusal there, or a failure to
+settle the branch's history, answers `effects: partial`; a delete that found
+the tombstone landed published none.
+Two creates of one name race on `main`'s version: the loser
 reloads, finds the name live and refuses `branch_exists` before it has written
 a native ref or tree. The
 collector reclaims every tree under `__manifest/tree/` that no live row names
