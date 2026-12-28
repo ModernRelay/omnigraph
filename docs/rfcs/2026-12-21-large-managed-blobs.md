@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - Codex
 created: 2026-12-21
-updated: 2026-12-27
+updated: 2026-12-28
 discussion: null
 supersedes: []
 superseded_by: []
@@ -2215,6 +2215,55 @@ Two yields in B gave 1,311 and 1,313. The session check at step 26
 again reread the edge page. Two passes can repeat the same extra
 work. Keep both checks.
 
+### Checking Lance 17 beta.6
+
+Repeat the pin, search and storage fixtures on
+[GQ 3](https://github.com/ModernRelay/omnigraph/tree/b0587e6c084989e2cafa81f9b136fd493c51d2d6)
+with streaming PUT and prepared change pages. Compare Lance 15 with
+the same build using
+[recorded transaction identities](https://github.com/ModernRelay/omnigraph/commit/ef8ff0edb718e39a90fe6522a0f8e0eacc14e913)
+and the isolated [beta.6 port](https://github.com/lance-format/lance/tree/12ba70b58b8041983e4ce27bb6cecef4bc023106).
+Keep the raw PUT ceiling. None of these fixtures qualifies a provider.
+
+**Read a populated table before accepting a writer.** The original
+reader listed beta commits and rejected all six populated queries.
+Checking the physical version and recorded UUID passed all 64 cross
+reads involving the revised Lance 15 build. Run all four operations
+at each of the four stages, pairing the revised build with the other
+two in both directions. Also alternate four writes of 4 MiB plus 131
+bytes, matching each replacement against the preceding ETag. After
+each write both readers checked the current bytes and read 182 bytes
+starting 83 bytes before the 4 MiB boundary on every commit so far.
+All 32 full reads and 80 pinned ranges matched.
+
+**Check the query results separately.** The two Lance 15 builds
+agreed on all 48 searches. The revised reader and beta disagreed on
+36 of 48 in each direction, including on the field without a full-text
+index. Even after normalizing documents and queries to NFC, nine of
+twelve native searches differed across the reopened indexes. Rebuilding
+an index cannot repair a change in the exact scan.
+
+**Carry the configured handler through cleanup.** For `reclaim:1`,
+extend the handler fixture in `lance_clone` with a staged version 3.
+List that one version, resolve the tip and an explicit version 4 at
+the staging path, and return a distinct registered path as the record
+backing version 3. The wrapper used the default cleanup listing and
+returned no entry. Forwarding all three
+[cleanup methods](https://github.com/lance-format/lance/blob/12ba70b58b8041983e4ce27bb6cecef4bc023106/rust/lance-table/src/io/commit.rs#L1284-L1340)
+passed the same test. Discovery and lookup must leave staging in place.
+An ordinary checkout can repair a commit. Never use that side effect
+to establish what collection may delete.
+
+**Keep both storage checks.** Of 340 counts, 113 changed between the
+original Lance 15 build and beta. Total calls fell from 6,157 to 5,893
+while `Optimize` added 44 reads and 12 writes. One of twelve beta
+runs replayed at 5,894 calls. The extra read was in `ExistsBlockFewKeys`.
+Run that scenario alone 128 times per build with `arm_with_paths`.
+Both Lance 15 builds made 23 reads every time. Beta made 18 reads
+126 times and 19 twice. Both longer traces fetched the same node
+index page range `0..639` twice within one run. The earlier replay
+had no path trace. We cannot identify the extra object in that run.
+
 ### Comparison and delivery at scale
 
 The comparison must hold two slices to test exact equality. It can issue
@@ -2808,3 +2857,8 @@ count each comparison against the operation's work limit.
 activation of Managed writes. The port affected an ordinary table pin
 and the results of a text scan before any large Blob was written.
 Keep the raw PUT ceiling and the existing compatibility checks.
+
+2026-12-28. The [beta.6 trial](#checking-lance-17-beta6) separated the
+reader fix from search and storage qualification. Require read-only
+cleanup discovery through the configured handler, including staged
+versions absent from ordinary listings.
