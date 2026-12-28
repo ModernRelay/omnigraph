@@ -106,6 +106,12 @@ entry in the directory. The oldest required sidecar must pass the same
 store-clock freshness test as the parent data file. A short file fails
 the range check. The verifier never opens the payload or an external URI.
 
+The parent file check and the descriptor scan can run concurrently.
+If cleanup collected the parent, its missing-file result decides the
+retryable staged-object conflict even when the scan failed first. A
+scan failure on a fresh parent still refuses publication as a read or
+integrity error.
+
 Scalar column patches that keep the existing Blob file skip this scan.
 The verifier holds one range end per distinct sidecar of each file being
 checked, and asks the scanner to read ahead one batch.

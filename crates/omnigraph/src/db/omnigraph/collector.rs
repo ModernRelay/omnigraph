@@ -260,6 +260,9 @@ pub(crate) async fn verify_staged_objects(
                 .filter(|field| file.fields.contains(&field.id))
                 .map(|field| field.name.clone())
                 .collect();
+            // The scan reads this file. Its own HEAD must decide expiry
+            // before a failed scan can report a missing input as a read error.
+            objects.push(StagedObject::File(store.clone(), path));
             if !columns.is_empty() {
                 let stem = file
                     .path
@@ -268,14 +271,13 @@ pub(crate) async fn verify_staged_objects(
                     .and_then(|name| name.strip_suffix(".lance"))
                     .ok_or_else(|| OmniError::blob_integrity("missing Blob data file stem"))?;
                 objects.push(StagedObject::Sidecars {
-                    store: store.clone(),
+                    store,
                     data: probe_directory(committed, file.base_id, "data")?,
                     stem: stem.to_owned(),
                     fragment_index,
                     columns,
                 });
             }
-            objects.push(StagedObject::File(store, path));
         }
         if let Some(deletion) = fragment
             .deletion_file
@@ -381,7 +383,7 @@ pub(crate) async fn verify_staged_objects(
             .map_err(|error| OmniError::storage(lance::Error::from(error)))
     };
     // Each object's store time, `None` for one the store no longer holds.
-    let dated = futures::stream::iter(objects.into_iter().map(|object| async move {
+    let probe = |object| async move {
         let head = |store: std::sync::Arc<lance::io::ObjectStore>,
                     path: object_store::path::Path| async move {
             match object_store::ObjectStoreExt::head(store.inner.as_ref(), &path).await {
@@ -431,12 +433,24 @@ pub(crate) async fn verify_staged_objects(
                 .await
             }
         }
-    }))
-    .buffer_unordered(concurrency);
-    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<Result<_>>>());
-    let named_at = named_at?.last_modified;
+    };
+    // Retain dependency order without letting a slow probe hold up the
+    // next request when another slot in the I/O budget becomes free.
+    let dated = futures::stream::iter(objects.into_iter().enumerate())
+        .map(|(index, object)| async move { (index, probe(object).await) })
+        .buffer_unordered(concurrency);
+    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<_>>());
+    check_staged_dates(named_at?.last_modified, dated)
+}
+
+type StagedDates = Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>;
+
+fn check_staged_dates(
+    named_at: chrono::DateTime<chrono::Utc>,
+    dated: Vec<(usize, Result<StagedDates>)>,
+) -> Result<()> {
     let threshold = chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
-    for result in dated {
+    let check = |result: Result<StagedDates>| {
         for (object, written_at) in result? {
             let expired = match written_at {
                 None => true,
@@ -450,8 +464,13 @@ pub(crate) async fn verify_staged_objects(
                 ));
             }
         }
-    }
-    Ok(())
+        Ok(())
+    };
+    dated
+        .into_iter()
+        .filter_map(|(index, result)| check(result).err().map(|error| (index, error)))
+        .min_by_key(|(index, _)| *index)
+        .map_or(Ok(()), |(_, error)| Err(error))
 }
 
 /// Packed values can share a sidecar. Check the furthest required end once
@@ -464,7 +483,7 @@ async fn verify_sidecars(
     store: &lance::io::ObjectStore,
     data: object_store::path::Path,
     stem: &str,
-) -> Result<Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>> {
+) -> Result<StagedDates> {
     use futures::TryStreamExt;
     let mut stream = crate::table_store::TableStore::scan_stream_with(
         committed,
@@ -3294,6 +3313,42 @@ mod path_probe_tests {
     use lance_index::{IndexType, scalar::ScalarIndexParams};
     use object_store::ObjectStoreExt;
     use std::sync::Arc;
+
+    #[test]
+    fn parent_expiry_precedes_dependent_scan_failure_issue_1619() {
+        use crate::error::ManifestConflictDetails;
+
+        let now = chrono::DateTime::UNIX_EPOCH;
+        for scan_first in [false, true] {
+            for written_at in [None, Some(now)] {
+                let mut probes = vec![
+                    (0, Ok(vec![("rows.lance".to_owned(), written_at)])),
+                    (1, Err(OmniError::blob_integrity("descriptor scan failed"))),
+                ];
+                if scan_first {
+                    probes.reverse();
+                }
+                let error = check_staged_dates(now, probes).unwrap_err();
+                if written_at.is_some() {
+                    assert!(
+                        matches!(error, OmniError::BlobIntegrity { .. }),
+                        "{error:?}"
+                    );
+                    continue;
+                }
+                let (cause, _) = error.into_completion_evidence();
+                assert!(
+                    matches!(
+                        cause,
+                        OmniError::Manifest(ref conflict)
+                            if matches!(&conflict.details, Some(ManifestConflictDetails::StagedObjectExpired(expiry))
+                                if expiry.object == "rows.lance" && expiry.written_at.is_none())
+                    ),
+                    "{cause:?}"
+                );
+            }
+        }
+    }
 
     async fn indexed_dataset(
         uri: &str,
