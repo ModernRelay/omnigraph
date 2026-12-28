@@ -1700,7 +1700,9 @@ mod tests {
                 let dir = tempfile::tempdir().unwrap();
                 let uri = dir.path().to_str().unwrap();
                 log_graph(uri).await;
-                let position = ManifestCoordinator::open(uri).await.unwrap().version() + offset;
+                publish_many(uri, 1).await;
+                let before = ManifestCoordinator::open(uri).await.unwrap();
+                let position = before.version() + offset;
                 let fault = ManifestRequestFault::new(mode).at_log_entry(position);
                 let mut graph = open_with_fault(uri, &fault).await;
                 let error = graph.create_branch("fix", None).await.unwrap_err();
@@ -1715,12 +1717,27 @@ mod tests {
                     "{message}"
                 );
 
-                // The late entry cannot install the branch ref that creation never reached.
+                // Check the entry before reopening main, which can append a missing registration.
                 drop(graph);
+                let store = LogStore::open(uri, &before.control_session(), &LOG_PREFIX)
+                    .await
+                    .unwrap();
+                assert!(store.read_raw(position).await.unwrap().is_none());
                 assert!(fault.land().await);
-                let reopened = ManifestCoordinator::open_at_branch(uri, "fix").await;
+                let entry = store
+                    .read_raw(position)
+                    .await
+                    .unwrap()
+                    .expect("the held create landed at the attempted position");
+                assert_eq!(entry.head_commit_id, before.head().graph_commit_id);
+                assert_eq!(entry.native_branch.is_some(), offset == 2);
+
+                let main = ManifestCoordinator::open(uri).await.unwrap();
+                assert_eq!(main.head(), before.head());
+                assert_eq!(main.version(), before.version() + 1);
+                let fix = ManifestCoordinator::open_at_branch(uri, "fix").await;
                 assert!(
-                    matches!(reopened, Err(super::OmniError::BranchNotReady { branch }) if branch == "fix"),
+                    matches!(fix, Err(super::OmniError::BranchNotReady { branch }) if branch == "fix"),
                     "{mode:?} at {position}"
                 );
             }

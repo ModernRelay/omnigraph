@@ -11702,13 +11702,13 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             && matches!(options.mode, object_store::PutMode::Create);
         let log_create = directory.as_ref() == "entries"
             && matches!(options.mode, object_store::PutMode::Create);
-        if numbered_manifest {
-            self.fault.manifest_puts.fetch_add(1, Ordering::SeqCst);
-        }
         if let Some(position) = self.fault.only_log_entry
             && (!log_create || name.as_ref().parse() != Ok(position))
         {
             return self.original.put_opts(location, payload, options).await;
+        }
+        if numbered_manifest {
+            self.fault.manifest_puts.fetch_add(1, Ordering::SeqCst);
         }
         let first = |hit: bool| hit && !self.fault.fired.swap(true, Ordering::SeqCst);
         match self.fault.fault {
