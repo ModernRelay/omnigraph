@@ -21,5 +21,6 @@
 /crates/omnigraph-seams/                @azimafroozeh @aaltshuler
 /crates/omnigraph-server/               @aaltshuler
 /crates/omnigraph-storage/              @azimafroozeh @aaltshuler
+/crates/omnigraph-workspace-hack/       @azimafroozeh
 /skills/                                @aaltshuler
 /tools/omnigraph-vocabulary-guard/      @azimafroozeh @aaltshuler

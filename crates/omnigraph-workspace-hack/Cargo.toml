@@ -1,0 +1,161 @@
+[package]
+name = "omnigraph-workspace-hack"
+version = "0.19.0"
+edition = "2024"
+description = "One dependency feature set for the workspace's test builds. An empty library."
+license = "MIT"
+repository = "https://github.com/ModernRelay/omnigraph"
+publish = false
+
+# Cargo unifies dependency features over the packages a command selects, so
+# `cargo test -p omnigraph-gqt -p omnigraph-gqt-core` and `cargo test
+# --workspace` resolve `tokio` two ways, and each compiles its own copy of
+# `tokio` and of everything above it. This crate names every third-party
+# dependency a workspace member declares, with every feature any member asks
+# for, and every member under `crates/` but two depends on it:
+#
+#     [target.'cfg(tokio_unstable)'.dev-dependencies]
+#     omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+#
+# A test build that selects one of them then resolves the whole third-party
+# graph. The edge is a dev-dependency, so `cargo build` and every release
+# build resolve without it. It sits behind the cfg the workspace
+# `.cargo/config.toml` sets, so a build that sets `RUSTFLAGS` itself (the
+# flagless test jobs, every release build) does not see it either: the
+# flagless shape keeps the feature sets it exists to test. `omnigraph-seams`
+# and `omnigraph-formats` carry no edge, since each has a test that holds its
+# manifest to no such dependency.
+#
+# `scripts/check-workspace-hack.py` holds the tables below to the members'
+# manifests and prints the line to add or drop. A member's normal and dev
+# dependencies are normal dependencies here; its build dependencies are build
+# dependencies here, and `build.rs` exists because Cargo activates those only
+# for a package that has a build script. Its one line keeps Cargo from
+# running it again when another file of the crate changes.
+
+[lib]
+test = false
+doctest = false
+
+[dependencies]
+ahash = { workspace = true }
+aho-corasick = { workspace = true }
+arc-swap = { workspace = true }
+arrow-array = { workspace = true }
+arrow-cast = { workspace = true }
+arrow-ipc = { workspace = true }
+arrow-json = { workspace = true }
+arrow-ord = { workspace = true }
+arrow-schema = { workspace = true }
+arrow-select = { workspace = true }
+arrow-string = { workspace = true }
+assert_cmd = "2"
+async-trait = { workspace = true }
+aws-config = { version = "1", default-features = false, features = ["credentials-process", "rt-tokio", "rustls", "sso"] }
+aws-sdk-secretsmanager = { version = "1", default-features = false, features = ["default-https-client", "rt-tokio"] }
+axum = { workspace = true }
+base64 = { workspace = true }
+bytes = { workspace = true }
+cedar-policy = { workspace = true }
+chrono = { workspace = true }
+clap = { workspace = true }
+color-eyre = { workspace = true }
+csv-core = "0.1.13"
+ctor = { workspace = true }
+datafusion = { workspace = true }
+datatest-stable = "0.3"
+frostem = { workspace = true }
+futures = { workspace = true }
+globset = { workspace = true }
+hashbrown = "0.17"
+headers = "0.4.1"
+hmac = { workspace = true }
+http-body-util = "0.1"
+httpdate = { workspace = true }
+jsonwebtoken = { version = "10", default-features = false, features = ["aws_lc_rs", "use_pem"] }
+lance = { workspace = true }
+lance-core = { workspace = true }
+lance-datafusion = { workspace = true }
+lance-encoding = "=15.0.0"
+lance-file = { workspace = true }
+lance-index = { workspace = true }
+lance-io = { workspace = true, features = ["test-util"] }
+lance-linalg = { workspace = true }
+lance-namespace = { workspace = true }
+lance-namespace-impls = { workspace = true }
+lance-select = { workspace = true }
+lance-table = { workspace = true }
+lance-tokenizer = { workspace = true }
+libc = "0.2"
+libm = "=0.2.16"
+libyaml-rs = "0.3.0"
+object_store = { workspace = true }
+opentelemetry = { version = "0.31", default-features = false, features = ["trace"] }
+opentelemetry-otlp = { version = "0.31", default-features = false, features = ["http-proto", "internal-logs", "reqwest-blocking-client", "reqwest-rustls-webpki-roots", "trace"] }
+opentelemetry-proto = { version = "0.31", default-features = false, features = ["gen-tonic-messages", "trace"] }
+opentelemetry_sdk = { version = "0.31", default-features = false, features = ["testing", "trace"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
+pest = { workspace = true }
+pest_derive = { workspace = true }
+predicates = "3"
+proc-macro2 = { workspace = true }
+proptest = "1"
+prost = "0.14"
+quote = { workspace = true }
+rand = { workspace = true }
+rcgen = "0.13.2"
+regex = { workspace = true }
+reqwest = { workspace = true, features = ["blocking", "rustls-tls-native-roots", "stream"] }
+rmcp = { version = "=3.9.0", default-features = false, features = ["server", "transport-streamable-http-server"] }
+roaring = { workspace = true }
+rsa = "0.9"
+serde = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
+serial_test = "3"
+sha2 = { workspace = true }
+stop-words = { workspace = true }
+subtle = { workspace = true }
+syn = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+time = { workspace = true, features = ["parsing"] }
+tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "test-util"] }
+tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12"] }
+toml = "0.9"
+tower = { workspace = true }
+tracing = { workspace = true }
+tracing-opentelemetry = { version = "0.32", default-features = false }
+tracing-subscriber = { workspace = true, features = ["json"] }
+ulid = { workspace = true }
+unicode-normalization = { workspace = true }
+url = { workspace = true }
+utoipa = { workspace = true }
+uuid = { workspace = true }
+walkdir = { workspace = true }
+workos = { version = "=3.4.0", default-features = false }
+yaml_serde = { workspace = true }
+
+[build-dependencies]
+sha2 = { workspace = true }
+toml = "0.9"
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+keyring = { version = "3.6.3", features = ["crypto-rust", "sync-secret-service", "vendored"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+keyring = { version = "3.6.3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3"
+security-framework-sys = { version = "2.17", default-features = false }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3.6.3", features = ["windows-native"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["fs", "process", "signal"] }
+percent-encoding = "2"
+
+[lints]
+workspace = true

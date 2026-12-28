@@ -84,7 +84,10 @@ Workspace members live under `crates/`, plus `skills/` and
 - **Other test infrastructure:** `omnigraph-dst` (deterministic
   simulation testing; needs `--cfg tokio_unstable`, set by the workspace
   `.cargo/config.toml` for every build; the workspace test gate excludes the
-  crate by name), `omnigraph-bench` (benchmark harness).
+  crate by name), `omnigraph-bench` (benchmark harness),
+  `omnigraph-workspace-hack` (an empty library; its manifest gives test builds
+  one dependency feature set, see
+  [local builds](docs/dev/local-builds.md#one-feature-set)).
 
 See [architecture](docs/dev/architecture.md) for the current component and
 authority model.

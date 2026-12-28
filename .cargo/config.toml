@@ -22,7 +22,11 @@
 
 [build]
 # tokio's seeded scheduler (`Builder::rng_seed`) sits behind this cfg;
-# `omnigraph-dst` and the GQT DST runner need it, no other crate names it.
+# `omnigraph-dst` and the GQT DST runner need it, and no other crate's code
+# names it. Member manifests name it too: their dev-dependency on
+# `omnigraph-workspace-hack` sits behind it, so it applies to a test build
+# that carries this list and to no build that replaces the list
+# (docs/dev/local-builds.md).
 # In tokio 1.52 the cfg also compiles in runtime metrics counters, a
 # spawn-location pointer per task and per-poll checks of optional (unset)
 # hooks; that runtime cost is unmeasured. The DST suite stays out of

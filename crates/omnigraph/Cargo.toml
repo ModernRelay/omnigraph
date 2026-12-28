@@ -99,5 +99,9 @@ syn = { workspace = true }
 toml = "0.9"
 libc = "0.2"
 
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+
 [lints]
 workspace = true
