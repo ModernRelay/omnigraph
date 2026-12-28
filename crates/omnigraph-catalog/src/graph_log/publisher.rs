@@ -1690,25 +1690,40 @@ mod tests {
     async fn unresolved_branch_entries_report_the_create_and_read_back_failures() {
         // The registration lands first, then its log entry and the branch's own start.
         for offset in [1, 2] {
-            let dir = tempfile::tempdir().unwrap();
-            let uri = dir.path().to_str().unwrap();
-            log_graph(uri).await;
-            let position = ManifestCoordinator::open(uri).await.unwrap().version() + offset;
-            let fault =
-                ManifestRequestFault::new(ManifestFault::LandsAfterGiveUp).at_log_entry(position);
-            let mut graph = open_with_fault(uri, &fault).await;
-            let error = graph.create_branch("fix", None).await.unwrap_err();
-            assert!(fault.land().await);
-            assert_eq!(
-                error.completion_evidence(),
-                Some(super::CompletionEvidence::Uncertain)
-            );
-            let message = error.to_string();
-            assert!(message.contains("request timed out"), "{message}");
-            assert!(
-                message.contains(&format!("log entry {position} has no visible winner")),
-                "{message}"
-            );
+            for (mode, cause) in [
+                (ManifestFault::LandsAfterGiveUp, "request timed out"),
+                (
+                    ManifestFault::InFlightConflict,
+                    "conditional request conflicts with pending create",
+                ),
+            ] {
+                let dir = tempfile::tempdir().unwrap();
+                let uri = dir.path().to_str().unwrap();
+                log_graph(uri).await;
+                let position = ManifestCoordinator::open(uri).await.unwrap().version() + offset;
+                let fault = ManifestRequestFault::new(mode).at_log_entry(position);
+                let mut graph = open_with_fault(uri, &fault).await;
+                let error = graph.create_branch("fix", None).await.unwrap_err();
+                assert_eq!(
+                    error.completion_evidence(),
+                    Some(super::CompletionEvidence::Uncertain)
+                );
+                let message = error.to_string();
+                assert!(message.contains(cause), "{message}");
+                assert!(
+                    message.contains(&format!("log entry {position} has no visible winner")),
+                    "{message}"
+                );
+
+                // The late entry cannot install the branch ref that creation never reached.
+                drop(graph);
+                assert!(fault.land().await);
+                let reopened = ManifestCoordinator::open_at_branch(uri, "fix").await;
+                assert!(
+                    matches!(reopened, Err(super::OmniError::BranchNotReady { branch }) if branch == "fix"),
+                    "{mode:?} at {position}"
+                );
+            }
         }
     }
 
