@@ -209,7 +209,7 @@ physical tree lowered to operators, every read operator omnigraph's own
 (`ScanExec`, `ExpandExec`, `HashJoinExec`, `FilterExec`, `ProjectionExec`,
 `SortExec`, `LimitExec`, `HydrateExec`, `CrossJoinExec`, `ContainsJoinExec`,
 `AntiJoinMaskExec`, `RankFuseExec`,
-`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec`, one
+`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec` (inside `FloatOrderAggregateExec` for a float group key, `min` or `max`), one
 row per operator with `depth` from
 its nesting and `detail` the operator's own text (a filter's predicate, a
 sort's keys, a scan's columns; `AntiJoinMaskExec` serves every correlated

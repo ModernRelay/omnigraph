@@ -452,9 +452,11 @@ the guide has the full rules and this page keeps the promise.
 
 10. `read:10` A comparison with null is neither true nor false, and a filter
     keeps only the rows that are true. Null sorts first ascending and last
-    descending. `distinct` and grouping treat nulls as equal. An aggregate
-    skips nulls; over no rows `count` is 0 and every other aggregate is
-    null `D25`.
+    descending. `distinct` and grouping treat nulls as equal, and otherwise
+    find two values equal exactly when `=` does; `min` and `max` are the
+    first and the last value of an ascending `order`. For floats, `-0.0` is
+    unequal to `0.0` and below it. An aggregate skips nulls; over no rows
+    `count` is 0 and every other aggregate is null `D25`.
 11. `read:11` A read at a named commit returns the same rows every time,
     whatever maintenance ran in between `G14`. Two values come from outside
     the commit: `now()`, which is one clock reading for the whole request,

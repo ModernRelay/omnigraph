@@ -66,7 +66,7 @@ Numeric comparisons use the property's type for exactly representable literals
 and a common numeric type otherwise. Parameters keep their declared types.
 An `F32` property storing `0.1` differs from the `F64` literal `0.1`, while `0.5`
 compares exactly. Signed integers and `U64` compare without losing precision.
-GQ orders `-0.0` below `0.0` and treats them as unequal. Integer zero equals
+GQ orders `-0.0` below `0.0`, unequal, also in grouping, `distinct`, `min` and `max`. Integer zero equals
 `0.0`, so `delete P where n = -0.0` leaves an integer zero in place.
 For integer properties, `x in [a, b]` and `[a, b] contains x` compare each numeric
 literal as in `x = a or x = b`. Thus `$p.n in [9007199254740993, 0.5]` skips

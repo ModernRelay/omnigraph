@@ -128,11 +128,12 @@ fn fold_extremum(
     {
         return Ok(());
     }
+    // `total_cmp` is the order of `=` and `order`, -0.0 below 0.0.
     let ordering = extremum
         .as_ref()
         .and_then(|current| match (current, &value) {
-            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => a.partial_cmp(b),
-            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => a.partial_cmp(b),
+            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => Some(a.total_cmp(b)),
+            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => Some(a.total_cmp(b)),
             _ => current.partial_cmp(&value),
         });
     if extremum.is_none() || ordering == Some(replace) {
@@ -642,8 +643,8 @@ mod tests {
 
     /// GQT cannot seed non-finite values or inspect signed-zero accumulator bits.
     #[test]
-    fn extrema_skip_nan_and_preserve_first_signed_zero() {
-        for func in [AggFunc::Min, AggFunc::Max] {
+    fn extrema_skip_nan_and_order_signed_zeros() {
+        for (func, extremum) in [(AggFunc::Min, -0.0_f32), (AggFunc::Max, 0.0)] {
             let predicate = column_predicate(
                 func,
                 ScalarType::F32,
@@ -658,7 +659,7 @@ mod tests {
             let ScalarValue::Float32(Some(value)) = aggregate.aggregate(0).unwrap() else {
                 panic!("extremum must preserve its F32 type");
             };
-            assert_eq!(value.to_bits(), (-0.0_f32).to_bits());
+            assert_eq!(value.to_bits(), extremum.to_bits());
             assert_eq!(aggregate.aggregate(1).unwrap(), ScalarValue::Float32(None));
         }
     }
