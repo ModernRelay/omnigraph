@@ -399,8 +399,7 @@ impl Unrouted {
 #[derive(Debug, Clone)]
 pub enum Decision {
     PendingQuery(Box<PreparedQuery>),
-    /// A registered change-feed or merge shape: the engine's push operators
-    /// (`engine/push/`) run `plan`.
+    /// A registered change-feed or merge shape.
     Routed {
         plan: PhysicalPlan,
         entry: &'static Entry,
@@ -948,16 +947,12 @@ fn dump_explain(source: &dyn PlanSource, explain: &Explain) {
     }
 }
 
-/// The first node whose declared retained-memory limit exceeds the bound its
-/// operator enforces: a build side wider than the executor's key cap (the
-/// limit comes from manifest rows), or a hydration declared wider than its
-/// chunk ceiling. A node kind with no operator bound is never compared.
+/// The first node whose declared retained-memory limit exceeds its bound: a
+/// hydration declared wider than `Bounds::hydration_chunk_hard_bytes`. No
+/// other node kind is compared.
 pub fn over_bound(plan: &PhysicalPlan, bounds: &Bounds) -> Option<NodeId> {
     plan.live().map(|(id, _)| id).find(|id| {
         let bound = match plan.node(*id) {
-            Some(PhysicalNode::SortMergeJoin { build: true, .. }) => bounds
-                .key_width_bytes
-                .saturating_mul(bounds.build_key_cap_rows),
             Some(PhysicalNode::HydrateByAddress { .. }) => bounds.hydration_chunk_hard_bytes,
             _ => return false,
         };
