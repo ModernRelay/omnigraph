@@ -1717,7 +1717,7 @@ mod tests {
                     "{message}"
                 );
 
-                // A missing branch ref gives the same error whether the held entry lands or not.
+                // Check the log directly because branch checkout stops at the missing ref.
                 drop(graph);
                 let store = LogStore::open(uri, &before.control_session(), &LOG_PREFIX)
                     .await
