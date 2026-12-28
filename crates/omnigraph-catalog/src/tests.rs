@@ -11577,6 +11577,7 @@ type DeferredCreate = (
 #[derive(Debug, Clone)]
 pub(super) struct ManifestRequestFault {
     fault: ManifestFault,
+    only_log_entry: Option<u64>,
     pub(super) fired: Arc<std::sync::atomic::AtomicBool>,
     manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
     deferred: Arc<std::sync::Mutex<Option<DeferredCreate>>>,
@@ -11588,11 +11589,17 @@ impl ManifestRequestFault {
     pub(super) fn new(fault: ManifestFault) -> Self {
         Self {
             fault,
+            only_log_entry: None,
             fired: Arc::default(),
             manifest_puts: Arc::default(),
             deferred: Arc::default(),
             healed: Arc::default(),
         }
+    }
+
+    pub(super) fn at_log_entry(mut self, position: u64) -> Self {
+        self.only_log_entry = Some(position);
+        self
     }
 
     fn candidate_probe_unavailable(&self) -> bool {
@@ -11692,6 +11699,11 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             && matches!(options.mode, object_store::PutMode::Create);
         let log_create = directory.as_ref() == "entries"
             && matches!(options.mode, object_store::PutMode::Create);
+        if let Some(position) = self.fault.only_log_entry
+            && (!log_create || name.as_ref().parse() != Ok(position))
+        {
+            return self.original.put_opts(location, payload, options).await;
+        }
         if numbered_manifest {
             self.fault.manifest_puts.fetch_add(1, Ordering::SeqCst);
         }

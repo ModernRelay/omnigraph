@@ -125,8 +125,8 @@ pub(crate) struct Entry {
     pub(crate) folded: bool,
 }
 
-/// Freeze the create once. A cached entry may already be folded and even
-/// encoding the same batch again need not preserve the metadata order.
+/// Compare the bytes sent to the store. A cached entry may already hold
+/// the folded catalog in place of the original delta or checkpoint pointer.
 pub(super) struct EncodedEntry {
     position: u64,
     bytes: Bytes,
