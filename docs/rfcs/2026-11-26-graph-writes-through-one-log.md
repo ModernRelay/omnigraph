@@ -870,18 +870,26 @@ The first row requires a known exit before submission. An absent entry after a t
 
 **Entry identity (E4).** With the experimental publisher, create a graph and publish 20 times on main. In four processes, decode each stored entry and re-encode it with the [entry writer](../../crates/omnigraph-catalog/src/graph_log/log.rs). All 21 entries matched the original bytes in every process, including after changing the metadata map's iteration order. The pinned Arrow IPC writer sorts those keys. Encoding the folded catalog instead matched only 2 of 21 entries. The round trip on one build gives no guarantee across encoder versions.
 
-After one publication on main, hold the registration entry or the branch start until the caller receives a timeout or a conflict with a pending create. Save the attempted bytes separately. Let the create land and open the graph in a new process. In all four cases, read-back confirmed the saved bytes and rejected a different base version with the same head. Opening the unfinished branch returned `BranchNotReady`.
+**Why the matches differ.** In a two-publication control, the second update changed two of five rows. With the same publisher, position 4 contained those two rows. Reopening before the second update put all five there. The [row comparison](../../crates/omnigraph-catalog/src/graph_log/log.rs) includes schema metadata. A batch decoded from the log still carried the log headers. Repeating the comparison with the same columns and the incoming batch's metadata selected two rows again. Only the five-row entry matched the encoding of the folded catalog at position 4.
 
-**Restart after a lost reply.** In the local store fixture, stop the writer just before the conditional create at position 4 or just after the store accepts it, before the caller gets a reply. In two more runs stop before the create and have another process fill position 4. Give that writer a different commit id, then repeat with the same id and a different creation time as a control. In each case resolve in a fresh process and open again to check the resulting head.
+**Delayed branch creation.** After one publication on main, the test store held either the registration entry or the branch start until the caller received a timeout or a conflict with a pending create. The probe saved the request bytes separately and released the create before reopening. In all four cases a fresh process confirmed the saved bytes. The folded encoding also matched here. Changing only its base version kept the same head but failed read-back. Main retained its head and advanced one position. The unfinished branch returned `BranchNotReady` because creation stopped before installing its ref.
 
-| Occupant at restart | Read-back with the saved request | Next open |
+**Reopening before delivery.** Repeat those four cases with a fresh reader while the create is still pending. Opening main left the slot empty at either position. The reader saw version 3 with the registration at 4 pending, or version 4 with the branch start at 5 pending. All four delayed creates then landed.
+
+In four more runs, also [load a fresh writer](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) on main before delivery. It filled the missing registration at 4 in both runs. The delayed create found the position taken. The stored entry and the saved request had the same head, base version and column values, but their snapshot and coverage metadata differed. Exact read-back rejected the match. A writer on main left position 5 free in both branch-start cases. The delayed creates there landed. All eight runs ended at version 4 on main with the original head and an unfinished branch.
+
+**Restart after a lost reply.** A local test writer exited either before submitting the create at position 4 or after the store accepted it but before the caller saw a reply. In two more cases a second process filled the empty position after the first exited. One used another id. The other reused the first id with a different creation time. The probe saved the original request separately, checked it in a new process through the log store and opened the graph again to verify the head.
+
+| Occupant at restart | Probe with the saved request | Next open |
 |---|---|---|
-| Absent | Unresolved. Send the original bytes once at position 4. | Original entry at 4 |
+| Absent | Unresolved. The probe submitted the saved bytes once at position 4. | Original entry at 4 |
 | Original entry | Match. No resend. | Original entry at 4 |
 | Other commit id | Different. No resend. | Other entry at 4 |
 | Same commit id, different time | Different. No resend. | Other entry at 4 |
 
-Repeat all four without saving the request. The recovery process sent no creates. The empty case stayed at 3 and each occupant at 4 remained visible. Encoding the folded state reproduced the stored bytes in all three occupied cases, even when the other writer won. That comparison uses the winner for both inputs. It cannot establish what the first writer sent. This exercise used the log store directly with one writer at a time. Recovery under takeover and repair after collection remain open.
+Without the saved request the probe skipped submission in all four cases. The empty case stayed at 3. The three occupants remained visible at 4. Each was its writer's first entry after opening the graph. Encoding the folded state matched even when the other writer won. Both inputs to that comparison describe the winner.
+
+Only the probe saved and resubmitted bytes across processes. It knew the absent create had never been sent. Absence after a timeout gives no such guarantee. These runs used one active writer at a time. A takeover while the old writer is active and repair after collection remain open.
 
 **Controls.** All eight branch creation schedules passed. A registration names an existing head, so placing its control record later did not assign two content commits the same position. An unfinished branch remained listed and returned `BranchNotReady`. All eight schema schedules passed with an optional property addition and no live sibling at apply time, as D6 requires.
 

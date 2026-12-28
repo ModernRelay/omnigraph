@@ -1717,7 +1717,7 @@ mod tests {
                     "{message}"
                 );
 
-                // Check the entry before reopening main, which can append a missing registration.
+                // A missing branch ref gives the same error whether the held entry lands or not.
                 drop(graph);
                 let store = LogStore::open(uri, &before.control_session(), &LOG_PREFIX)
                     .await
