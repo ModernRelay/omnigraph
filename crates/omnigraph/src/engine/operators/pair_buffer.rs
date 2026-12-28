@@ -11,7 +11,7 @@ use datafusion::common::{DataFusionError, Result as DfResult};
 use omnigraph_compiler::ir::{IRExpr, ParamMap};
 
 use super::filter::conjoined_mask;
-use super::memory::WorkMemory;
+use super::memory::{WorkMemory, held_bytes};
 use super::shape::BatchSender;
 use super::{conform, external};
 use crate::engine::scan::hconcat_batches;
@@ -231,9 +231,7 @@ impl PairBuffer {
         self.pending.hold(&kept)?;
         self.pending.entries::<RecordBatch>(1)?;
         self.kept_rows += kept.num_rows();
-        self.kept_bytes =
-            self.kept_bytes
-                .saturating_add(self.pending.slice_bytes(&kept, 0, kept.num_rows())?);
+        self.kept_bytes = self.kept_bytes.saturating_add(held_bytes(&kept));
         self.kept.push(kept);
         drop(work);
         if self.kept_rows >= self.size || self.kept_bytes >= self.budget {

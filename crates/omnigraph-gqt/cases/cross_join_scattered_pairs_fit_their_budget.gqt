@@ -1,0 +1,56 @@
+# issue: none
+# red_on: 6d2d2de0 refuses the read at 1 MiB with `query_memory_bytes`, though the 1,000 pairs it keeps hold some 60 KB of values.
+# notes: The join's filter keeps about one pair of each batch it tests, so the join gathers many batches of one pair.
+# notes: Holding a batch charges a fixed cost per buffer beside its values. Gathering by the values alone passed the byte target many times over.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node L {
+    slug: String @key
+    n: I64
+}
+node R {
+    slug: String @key
+    n: I64
+}
+
+--- seed generate: v1 seed: 1
+tables:
+  - kind: node
+    name: L
+    rows: 1000
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: l, width: 4}
+      n: {kind: ordinal, start: 0, step: 1}
+  - kind: node
+    name: R
+    rows: 1000
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: r, width: 4}
+      n: {kind: ordinal, start: 0, step: 1}
+
+--- query
+set query_memory_bytes = 1048576;
+query scattered_pairs() {
+    match {
+        $l: L
+        $r: R
+        $l.n = $r.n
+    }
+    return { count($l) as pairs, min($r.slug) as first, max($l.slug) as last }
+}
+
+--- expect unordered
+{"pairs":1000,"first":"r0000","last":"l0999"}
+
+--- expect shape
+pairs: I64
+first: String?
+last: String?
