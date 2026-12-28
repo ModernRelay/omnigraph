@@ -11,6 +11,7 @@ use lance_table::format::IndexMetadata;
 
 use crate::error::{OmniError, Result};
 use crate::fts_compat::verify_index;
+use crate::fts_fuzzy;
 
 /// Whether a `key_col IN (...)` scan on a dataset will be served by the
 /// persisted scalar (BTREE) index, or silently fall back to a full filtered
@@ -25,9 +26,10 @@ pub enum IndexCoverage {
     Degraded { reason: String },
 }
 
-/// Which FTS-index columns a filter expression reads through
-/// `contains_tokens(column, ...)`. `all_columns` is the fail-closed verdict
-/// for a call whose first argument is not a plain column.
+/// Which columns a filter expression reads with their full-text index's
+/// analyzer, through `contains_tokens(column, ...)` or the `fuzzy` predicate
+/// ([`crate::fts_fuzzy`]). `all_columns` is the fail-closed verdict for a call
+/// whose first argument is not a plain column.
 #[derive(Debug, Default)]
 pub struct FtsFilterDemand {
     pub all_columns: bool,
@@ -40,7 +42,10 @@ impl FtsFilterDemand {
         filter
             .apply(|expr| {
                 if let Expr::ScalarFunction(function) = expr
-                    && function.name() == "contains_tokens"
+                    && matches!(
+                        function.name(),
+                        "contains_tokens" | fts_fuzzy::FUNCTION_NAME
+                    )
                 {
                     match function.args.first() {
                         Some(Expr::Column(column)) => {
@@ -82,7 +87,7 @@ pub async fn validate_full_text_scan(
 
 /// The validation proper, over an already-derived demand: `columns` is
 /// the full-text query's column set (`Some(empty)` = every FTS column),
-/// `filter_demand` what the filters read through `contains_tokens`.
+/// `filter_demand` what the filters read through a full-text function.
 pub async fn validate_full_text_demand(
     ds: &Dataset,
     columns: Option<HashSet<String>>,

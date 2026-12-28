@@ -189,10 +189,13 @@ stems, so `"deep"` matches `"Deep Learning"`. `search`, `fuzzy` and
 `= false`, `not search(...)` and `or` are refused (`T38`). Negate with a
 block: `not { search($d.title, $q) }`.
 
-`fuzzy` matches nothing under the default tokenizer today: a misspelled term
-such as `"pubic"` for `"public"` returns no rows, and only the exact token
-matches (the GQT case `text_search_fuzzy_and_match_text_filters` pins this).
-Use `search` or `match_text` until that changes.
+`fuzzy` keeps a row when one term of its text is within `max_edits` (default 2)
+of one query term, so `"pubic"` finds `"public"`. Both sides go through the
+index's analyzer: case costs no edit, and edits are counted on the stem
+(`"Introduction"` is stored as `introduct`). Two swapped letters are two edits.
+Use 1 or 2; a count near a term's length matches almost anything. `fuzzy` reads
+the text of every row the other filters keep instead of searching the index, so
+scope it on a large type. At most 256 distinct query terms.
 
 ## The Key Pattern: Scope First, Rank Second
 

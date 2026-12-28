@@ -164,6 +164,21 @@ builds postings where no segment covers a fragment.
 `lance_surface_guards.rs::fts_untrained_segment_applies_its_analyzer_to_rows_it_does_not_cover`
 (the untrained segment carries its analyzer)
 
+### Fuzzy full-text search
+
+Lance's fuzzy `MatchQuery` is not used. At a nonzero edit budget it splits the
+query without the index's analyzer (`tokenizer_for_match_query_from_base`), so
+case and stemming spend edits, and it keeps at most `max_expansions` (50)
+terms for the whole query, so a common word can push out an exact match of
+another. Its matches then depend on the vocabulary, not on the row. `fuzzy`
+is Omnigraph's own row predicate over the same analyzer. Drop this fence when
+Lance analyzes the query at every budget and reports or removes the cap.
+
+**Owners:** `fts_fuzzy.rs`,
+`cases/issue_748_fuzzy_query_bypasses_index_analyzer.gqt`,
+`cases/issue_748_fuzzy_keeps_every_match_of_every_word.gqt`,
+`cases/issue_749_index_state_changes_text_matches.gqt`
+
 ### Full-text compatibility
 
 Lance 15 retains English negation in the default full-text analyzer. A query

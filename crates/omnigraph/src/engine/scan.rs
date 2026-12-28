@@ -37,8 +37,8 @@ pub(crate) fn id_in_list_expr(ids: &[String], id_col: &str) -> datafusion::prelu
 }
 
 /// One node scan resolved before any Lance read: the dataset, the pushed
-/// filter (the literal filters, a gate's eligible set, a BM25 filter's member
-/// ids), the hoisted full-text query and the columns it reads.
+/// filter (the literal filters, `fuzzy` predicates, a gate's eligible set, a
+/// BM25 filter's member ids), the hoisted full-text query and the columns it reads.
 pub(super) struct NodeRead<'n> {
     ds: Dataset,
     pub(super) node_type: &'n omnigraph_compiler::catalog::NodeType,
@@ -175,8 +175,16 @@ impl<'n> NodeRead<'n> {
         let ranking = search_mode.bm25.as_ref();
         let mut hoisted_fts_queries: Vec<FullTextSearchQuery> = Vec::new();
         for filter in filters {
-            let Some(query) = search_filter_query(filter, params)? else {
-                continue;
+            let query = match search_filter(filter, params)? {
+                Some(SearchFilter::Index(query)) => query,
+                Some(SearchFilter::Row(predicate)) => {
+                    filter_expr = Some(match filter_expr {
+                        Some(expr) => expr.and(predicate),
+                        None => predicate,
+                    });
+                    continue;
+                }
+                None => continue,
             };
             let ranked_matches_only = match ranking {
                 Some(target) => {
@@ -930,7 +938,7 @@ pub(super) fn scan_output_schema(
     let nearest = search_mode.nearest.is_some();
     let mut scores_fts = search_mode.bm25.is_some();
     for filter in filters {
-        scores_fts |= search_filter_query(filter, params)?.is_some();
+        scores_fts |= matches!(search_filter(filter, params)?, Some(SearchFilter::Index(_)));
     }
     let columns = ScanColumns::new(
         node_type,
@@ -997,18 +1005,20 @@ pub(super) fn add_null_blob_columns(
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).map_err(OmniError::arrow_internal)
 }
 
-/// Build a full-text query, refusing invalid supplied constant values.
-pub(super) fn build_fts_query(
+/// What answers a full-text call, refusing invalid supplied constant values.
+pub(super) fn build_search_filter(
     expr: &IRExpr,
     params: &ParamMap,
-) -> Result<Option<lance_index::scalar::FullTextSearchQuery>> {
-    let (prop, query) = match expr {
+) -> Result<Option<SearchFilter>> {
+    match expr {
         IRExpr::Search { field, query, .. } | IRExpr::MatchText { field, query, .. } => {
             let Some(prop) = extract_property(field) else {
                 return Ok(None);
             };
-            let q = resolve_to_string(query, params)?;
-            (prop, lance_index::scalar::FullTextSearchQuery::new(q))
+            FullTextSearchQuery::new(resolve_to_string(query, params)?)
+                .with_column(prop)
+                .map(|query| Some(SearchFilter::Index(query)))
+                .map_err(|error| OmniError::storage_context("full_text_search", error))
         }
         IRExpr::Fuzzy {
             field,
@@ -1025,10 +1035,8 @@ pub(super) fn build_fts_query(
                     .map_err(|_| OmniError::manifest("fuzzy max_edits must fit U32"))?,
                 None => 2,
             };
-            (
-                prop,
-                lance_index::scalar::FullTextSearchQuery::new_fuzzy(q, Some(edits)),
-            )
+            omnigraph_core::fts_fuzzy::predicate(&prop, &q, edits)
+                .map(|predicate| Some(SearchFilter::Row(predicate)))
         }
         IRExpr::PropAccess { .. }
         | IRExpr::Nearest { .. }
@@ -1042,12 +1050,8 @@ pub(super) fn build_fts_query(
         | IRExpr::Binary { .. }
         | IRExpr::Not(_, _)
         | IRExpr::Cast { .. }
-        | IRExpr::IsNull { .. } => return Ok(None),
-    };
-    query
-        .with_column(prop)
-        .map(Some)
-        .map_err(|error| OmniError::storage_context("full_text_search", error))
+        | IRExpr::IsNull { .. } => Ok(None),
+    }
 }
 
 /// Extract the property name from a PropAccess expression.
