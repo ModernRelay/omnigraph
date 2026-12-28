@@ -85,7 +85,7 @@ query replace_doc() { replace Doc { slug: "guide", title: "Hello" } }
 This also applies to lists, vectors and Blobs. To clear a nullable field, bind a nullable parameter to null or supply null in JSONL.
 **To keep a field in GQ, leave its assignment out.** If you write `body: $body`, omitting the nullable parameter `$body` binds null and clears the field.
 A supplied list replaces the entire list. If a value cannot be stored as the declared element type, the mutation fails.
-Creating or replacing a row requires every required property. An upsert on an existing key may omit required properties.
+Creating or replacing a row requires every required property, even an [`@embed`](../search/embeddings.md#schema-annotation) vector whose source is assigned (`T12`). An upsert on an existing key may omit required properties.
 
 `upsert` and `replace` require `@key` (`T60`). Supply the key and both endpoints for edges.
 An unkeyed insert generates a new id. An `update` cannot change a key or target an edge.

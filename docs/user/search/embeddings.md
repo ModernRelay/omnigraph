@@ -98,12 +98,13 @@ When `model` is recorded, a text `nearest` query is rejected unless the active
 provider resolves to exactly that model id. Changing the recorded source or
 model is not an in-place schema migration; rebuild or re-embed the data instead.
 
-`@embed` does not populate the property during a load, even with an embedding
-provider configured. Supplied vectors are preserved. An `upsert` keeps an
+`@embed` does not populate the property during a load or a mutation, even with an
+embedding provider configured. Supplied vectors are preserved. An `upsert` keeps an
 omitted vector on a match, even when the source text changes. Regenerate
 and supply a replacement vector when editing its source. On creation or
 whole-row replacement an omitted nullable vector becomes null and a missing
-required vector refuses the load. Supply vectors in
+required vector refuses the write. A GQ `insert` or `replace` that omits it is
+refused before it runs (`T12`), even when it assigns the source. Supply vectors in
 input data or prepare seed files with the offline command.
 
 Successful HTTP and CLI JSON load results include `embedding_generation`:

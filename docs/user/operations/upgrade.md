@@ -52,6 +52,16 @@ releases ran it on the node type. Find the affected stored queries with the
 new CLI before you start the new server: see
 [before you upgrade](../mutations/shared-type-names.md#before-you-upgrade).
 
+## Mutations that omit a required `@embed` vector
+
+An `insert` or `replace` that assigns the source of a required `@embed` vector
+but not the vector is refused with `T12`. Earlier releases accepted the query and
+refused every run of it with `missing required property`. A graph that stores
+one is quarantined when the new server starts. Startup fails when no healthy
+graph remains or `--require-all-graphs` is set. With the new CLI, run
+`omnigraph queries validate --target <cluster-root>` before you start the new
+server. Then assign the vector from a parameter, or remove the query.
+
 ## Rust storage API
 
 The engine and control plane use the same `omnigraph_storage::StorageAdapter`.

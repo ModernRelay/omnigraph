@@ -1621,34 +1621,45 @@ fn only_insert_accepts_unkeyed_nodes_and_edges_issue_1278() {
     }
 }
 
+/// No write embeds, so an assigned source never supplies its required vector.
 #[test]
-fn test_mutation_insert_allows_embed_target_omission_when_source_present() {
-    let catalog = setup_embed_vector();
-    let qf = parse_query(
+fn a_required_embed_vector_must_be_assigned_beside_its_source() {
+    let schema = parse_schema(
         r#"
-query add_doc($slug: String, $body: String) {
-insert Doc {
-    slug: $slug
-    body: $body
-}
-}
+node Doc { slug: String @key body: String embedding: Vector(2) @embed(body) }
+node Note { slug: String @key body: String embedding: Vector(2)? @embed(body) }
 "#,
     )
     .unwrap();
-    let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
-    match checked {
-        CheckedQuery::Mutation(ctx) => assert_eq!(
-            *ctx.ops[0].target(),
-            MutationTarget::Node {
-                type_name: "Doc".to_string(),
-            }
-        ),
-        _ => panic!("expected mutation typecheck result"),
+    let catalog = build_catalog(&schema).unwrap();
+    let check = |stmt: &str| {
+        let file = parse_query(&format!("query q($v: Vector(2)) {{ {stmt} }}")).unwrap();
+        typecheck_query_decl(&catalog, file.single_decl())
+    };
+    for mode in ["insert", "replace"] {
+        let err = check(&format!(r#"{mode} Doc {{ slug: "s", body: "b" }}"#))
+            .expect_err(mode)
+            .to_string();
+        assert!(
+            err.contains(&format!(
+                "T12: {mode} for `Doc` must provide non-nullable property `embedding`"
+            )) && err.contains("assigning its @embed source `body` does not provide it"),
+            "{err}"
+        );
+    }
+    // Only execution sees whether an upsert creates its row.
+    check(r#"upsert Doc { slug: "s", body: "b" }"#).unwrap();
+    for mode in ["insert", "replace", "upsert"] {
+        check(&format!(
+            r#"{mode} Doc {{ slug: "s", body: "b", embedding: $v }}"#
+        ))
+        .unwrap();
+        check(&format!(r#"{mode} Note {{ slug: "s", body: "b" }}"#)).unwrap();
     }
 }
 
 #[test]
-fn test_mutation_insert_requires_embed_source_when_target_omitted() {
+fn test_mutation_insert_requires_embed_target_when_source_omitted() {
     let catalog = setup_embed_vector();
     let qf = parse_query(
         r#"
