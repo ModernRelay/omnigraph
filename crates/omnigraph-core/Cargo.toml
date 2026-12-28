@@ -29,6 +29,7 @@ stop-words = { workspace = true }
 unicode-normalization = { workspace = true }
 lance-namespace = { workspace = true }
 lance-table = { workspace = true }
+lance-table-runtime = { workspace = true }
 arrow-schema = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }
@@ -51,6 +52,10 @@ tempfile = { workspace = true }
 lance-file = { workspace = true }
 arrow-array = { workspace = true }
 toml = "0.9"
+
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
 
 [lints]
 workspace = true

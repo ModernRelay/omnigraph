@@ -230,7 +230,6 @@ pub(crate) fn engine_bounds(
         key_width_bytes: KEY_WIDTH_BYTES,
         ordered_scan_memory_bytes: crate::table_store::ORDERED_SCAN_MEMORY_BYTES,
         ordered_scan_max_input_batch_bytes: crate::table_store::ORDERED_SCAN_MAX_INPUT_BATCH_BYTES,
-        build_key_cap_rows: super::push::BUILD_KEY_CAP_ROWS as u64,
         query_memory_pool_bytes: memory_limit,
         late_materialization_only: false,
         load_workers_max: u32::try_from(load_workers_max).unwrap_or(u32::MAX).max(1),

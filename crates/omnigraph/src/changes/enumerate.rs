@@ -445,11 +445,16 @@ async fn plan_intervals(
                 }
             }
             (Some(from), Some(to)) => {
-                let from_dataset = store.open_at_entry_verified(from).await?;
-                let to_dataset = store.open_at_entry_verified(to).await?;
+                let from_dataset = store
+                    .open_at_entry_verified(from)
+                    .await?
+                    .into_pin()
+                    .into_dataset();
+                let child_pin = store.open_at_entry_verified(to).await?;
+                let to_dataset = child_pin.pin().dataset();
                 system_columns_at_image(from_dataset.schema(), table_key)?;
                 system_columns_at_image(to_dataset.schema(), table_key)?;
-                if user_schema_fingerprint(&from_dataset) != user_schema_fingerprint(&to_dataset) {
+                if user_schema_fingerprint(&from_dataset) != user_schema_fingerprint(to_dataset) {
                     return Err(schema_boundary(graph_commit_id, table_key));
                 }
                 let (kind, type_name) = parse_table_key(table_key);
@@ -465,7 +470,7 @@ async fn plan_intervals(
                         from,
                         to,
                         &from_dataset,
-                        &to_dataset,
+                        &child_pin,
                         pair_rows_by_identity,
                     )
                     .await?
@@ -478,7 +483,7 @@ async fn plan_intervals(
                     type_name: type_name.to_string(),
                     type_key: from.type_key.clone(),
                     from_dataset,
-                    to_dataset,
+                    to_dataset: child_pin.into_pin().into_dataset(),
                     candidate_plan,
                 });
             }
