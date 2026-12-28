@@ -94,9 +94,12 @@ Keep only a position saved with its effects. Use `--max-spool-bytes N`
 for the local temporary file. It defaults to 89,478,488 bytes per page.
 Zero prevents payload writes to disk. The CLI opens the file only for
 encoded bytes that fit the budget. On managed targets the CLI allows
-300 seconds per page including download and limits the rest of the
-page to 8 MiB. Lowering `--limit` cannot split
-one change. A first-page `--json` refusal returns an error document on
+300 seconds per page request including download and limits the rest of the
+page to 8 MiB. When comparing branches with large images, use the
+`branch diff` command. The GQ `branch diff` statement keeps the default
+30 seconds and 8 MiB for the whole response.
+Lowering `--limit` cannot split one change.
+A first-page `--json` refusal returns an error document on
 stdout. Check the exit status before using any position. A scratch
 refusal reports `resource_limit` and needs a changed allowance.
 For a busy response stream (`429 too_many_requests`), honor
