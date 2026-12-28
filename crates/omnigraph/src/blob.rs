@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::changes::EntityKind;
-use crate::db::manifest::open_dataset_entry;
+use crate::db::manifest::open_fresh_dataset_entry;
 use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, ReadTarget, ResolvedTarget};
 use crate::error::{OmniError, Result};
@@ -1449,19 +1449,14 @@ impl Omnigraph {
 
         fail(&BLOB_READ_POST_CAPTURE)?;
 
-        let dataset = Arc::new(if entry.native_dataset_branch.is_some() {
+        let pin = if entry.native_dataset_branch.is_some() {
             // Local filesystems provide no manifest e-tag, so the ordinary
             // live-read cache key cannot distinguish delete/recreate ABA at the
             // same named branch and numeric table version. Blob reads need a
             // coherent physical-incarnation witness; bypass the held handle for
             // named-native-branch tables and prove the graph ref again below.
-            let fresh = crate::lance_access::statement_session(
-                self.read_caches().session.store_registry(),
-                0,
-                0,
-            );
-            match open_dataset_entry(entry, self.uri(), Some(&fresh)).await {
-                Ok(dataset) => dataset,
+            match open_fresh_dataset_entry(entry, self.uri(), &self.read_caches().session).await {
+                Ok(opened) => opened.into_pin(),
                 Err(error @ OmniError::HistoricalVersionReclaimed { .. }) => {
                     // Incarnation-suffixed refs put a recreated branch on a new
                     // path, so a live-branch capture racing delete/recreate
@@ -1490,9 +1485,9 @@ impl Omnigraph {
         } else {
             resolved_target
                 .snapshot
-                .open_lance_dataset(&resolved_cell.table_key)
+                .open_pin(&resolved_cell.table_key)
                 .await?
-        });
+        };
         if entry.native_dataset_branch.is_some() {
             // A named Lance branch can be deleted and recreated at the same
             // path and numeric version. Neither the table counter nor Lance's
@@ -1541,7 +1536,7 @@ impl Omnigraph {
         } else {
             schema_for_table_key(&catalog, &resolved_cell.table_key)?
         };
-        if !entry.witnesses(&dataset, &declared) {
+        if !entry.witnesses(&pin, &declared) {
             return Err(OmniError::blob_integrity(format!(
                 "selected dataset for {} type '{}' opened a different Lance manifest incarnation at published dataset version {}",
                 entity_label(cell.entity),
@@ -1550,6 +1545,7 @@ impl Omnigraph {
             )));
         }
 
+        let dataset = Arc::new(pin.into_dataset());
         let field = dataset.schema().field(&cell.property).ok_or_else(|| {
             OmniError::manifest(format!(
                 "Blob property '{}.{}' is unavailable at the selected target",
@@ -1647,9 +1643,8 @@ impl Omnigraph {
             BlobDescriptor::Managed { length } => {
                 // Lance's branch identifier is resolved from the *current*
                 // named ref and can change underneath an older pinned Dataset
-                // after branch delete/recreate. The transaction-file identity
-                // is stored in this exact immutable manifest and carries the
-                // UUID of the transaction that produced this table version.
+                // after branch delete/recreate. This immutable manifest's
+                // opaque transaction-file name is stable across those changes.
                 let etag = managed_blob_etag(
                     &dataset,
                     stable_table_id,

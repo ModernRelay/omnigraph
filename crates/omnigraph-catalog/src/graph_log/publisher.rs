@@ -887,7 +887,13 @@ impl GraphLogCommit {
                 return Err(err);
             }
         };
-        rows.branch_rows = Arc::new(crate::BranchRows::decode(landed.manifest())?);
+        rows.branch_rows = match crate::BranchRows::decode(landed.manifest()) {
+            Ok(decoded) => Arc::new(decoded),
+            Err(err) => {
+                self.owe(store, native.as_deref());
+                return Err(err.with_completion_evidence(CompletionEvidence::Uncertain));
+            }
+        };
         match self.record_row(&landed, rows).await {
             Ok(number) => Ok(Committed::at(landed, number)),
             Err(err) => {

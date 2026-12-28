@@ -10,7 +10,8 @@ formats! {
         V1 = 1 => ["export"], ["export"], [Specimen];
     }
     session("cli.session", "omnigraph-cli", Operator("keychain credential:<sha256>"), Json("version"), Rewritten) {
-        V2: u8 = 2 => ["restore"], ["save", "renew"], [Specimen];
+        V2: u8 = 2 => ["restore"], [], [Specimen];
+        V3: u8 = 3 => ["restore"], ["save", "renew"], [Specimen];
     }
     session_index("cli.session_index", "omnigraph-cli", Operator("keychain origin"), Json("version"), Rewritten) {
         V2: u8 = 2 => ["lookup"], ["save", "remove"], [Specimen];

@@ -13,7 +13,23 @@ Three things keep that cost paid once: one feature set for every loop, a warm
 
 ## One feature set
 
-Cargo builds a separate copy of every crate whose features differ, so
+Cargo builds a separate copy of every crate whose features differ, and it
+unifies features over the packages a command selects. Two things keep one
+copy.
+
+**Third-party crates.** `crates/omnigraph-workspace-hack` is an empty
+library. Its manifest names every third-party dependency a member declares,
+with every feature any member asks for, and every member under `crates/` but
+`omnigraph-seams` and `omnigraph-formats` depends on it under
+`[target.'cfg(tokio_unstable)'.dev-dependencies]`. A test build that selects
+any of those members, `-p <member>` included, then resolves the same
+third-party graph as the whole workspace; a selection of the other members
+alone resolves its own. `cargo build`, a release build and a build that sets
+`RUSTFLAGS` itself resolve without it. After a dependency edit in any
+`Cargo.toml`, `python3 scripts/check-workspace-hack.py` prints the line that
+manifest needs.
+
+**Workspace crates.** A member's own features still follow the selection, so
 alternating `cargo test -p omnigraph-engine` with the failpoint graph rebuilds
 the engine and everything above it each time. The test aliases in
 `.cargo/config.toml` all build the canonical CI graph from
@@ -30,10 +46,12 @@ cargo dev-clippy                           # default features; the failpoints pa
 ```
 
 Narrow a run with a nextest filterset or a libtest name filter, not with `-p`:
-a package selection resolves its own features, which is the rebuild these
-aliases exist to avoid. `cargo dev-test` keeps doctests, which nextest does not
-run. A plain `cargo test -p <crate>` still works and is the cheaper choice when
-only that crate is built in this `target/`.
+a package selection resolves the workspace crates' own features, which is the
+rebuild these aliases exist to avoid. `cargo dev-test` keeps doctests, which
+nextest does not run. A plain `cargo test -p <crate>` still works. In an empty
+`target/` it now compiles the whole third-party graph for a crate that carries
+the dev-dependency, also one with few dependencies of its own such as
+`omnigraph-compiler`: that is the price of one graph across selections.
 
 ## Warm worktrees
 

@@ -45,6 +45,7 @@ use lance_table::format::IndexMetadata;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::{SYSTEM_COLUMNS_V3, SystemColumns};
 use omnigraph_core::graph_commit_id::commit_id_answers;
+use omnigraph_core::metadata::{OpenedPin, PinnedDataset};
 
 pub mod graph;
 #[cfg(any(test, feature = "dst"))]
@@ -706,6 +707,12 @@ impl Snapshot {
     /// holds this type in a private field, so no engine consumer can reach it.
     #[doc(hidden)]
     pub async fn open_lance_dataset(&self, type_key: &str) -> Result<Dataset> {
+        Ok(self.open_pin(type_key).await?.into_dataset())
+    }
+
+    /// Keep the transaction evidence when the caller must check this pin again.
+    #[doc(hidden)]
+    pub async fn open_pin(&self, type_key: &str) -> Result<PinnedDataset> {
         let entry = self
             .entries
             .get(type_key)
@@ -730,11 +737,11 @@ impl Snapshot {
                     )
                     .await
             }
-            None => {
-                let session =
-                    crate::lance_access::statement_session(self.session.store_registry(), 0, 0);
-                open_dataset_entry(entry, &self.root_uri, Some(&session)).await
-            }
+            None => Ok(
+                open_fresh_dataset_entry(entry, &self.root_uri, &self.session)
+                    .await?
+                    .into_pin(),
+            ),
         }
     }
 
@@ -1334,6 +1341,27 @@ pub enum NativeRefPin {
 
 pub type ExpectedTableVersions = HashMap<TableIdentity, TableVersionExpectation>;
 
+/// Reopen a possibly reclaimed or recreated pin. Lance puts small inline
+/// transactions from the manifest tail in its session cache. Give that
+/// handoff one block for this open, then release it before returning the
+/// handle. The owner supplies only the registry and never sees these entries.
+pub async fn open_fresh_dataset_entry(
+    entry: &DatasetEntry,
+    root_uri: &str,
+    owner: &Arc<lance::session::Session>,
+) -> Result<OpenedPin> {
+    let session = crate::lance_access::statement_session(
+        owner.store_registry(),
+        0,
+        crate::instrumentation::DETACHED_MANIFEST_TAIL_BYTES,
+    );
+    let pin = open_dataset_entry(entry, root_uri, Some(&session)).await?;
+    session
+        .set_metadata_cache_capacity(0)
+        .map_err(OmniError::storage)?;
+    Ok(pin)
+}
+
 /// Open `entry` at its pinned version by location. Lance keeps a branch's versions
 /// under `{table_path}/tree/{branch}/_versions`, so the location must name the branch.
 ///
@@ -1344,7 +1372,7 @@ pub async fn open_dataset_entry(
     entry: &DatasetEntry,
     root_uri: &str,
     session: Option<&Arc<lance::session::Session>>,
-) -> Result<Dataset> {
+) -> Result<OpenedPin> {
     let location = table_uri_for_path(
         root_uri,
         &entry.dataset_path,
@@ -3346,10 +3374,10 @@ impl ManifestCoordinator {
         }
         fail(&BRANCH_DELETE_PRE_TOMBSTONE).map_err(OmniError::before_effect)?;
         self.publisher.withdraw_held_version(name, &row.native);
-        if ready {
+        let ended = if ready {
             let tombstone = TombstoneRow {
                 attempt_id: attempt_id.clone(),
-                deleted_at: unix_seconds()?,
+                deleted_at: unix_seconds().map_err(OmniError::before_effect)?,
             };
             let branch_publisher = match (held, chain) {
                 (true, _) => Arc::clone(&self.publisher),
@@ -3370,6 +3398,42 @@ impl ManifestCoordinator {
                     &tombstone,
                 ))
                 .await?;
+            Some(ended)
+        } else {
+            None
+        };
+        let retirement = RowIntent::retired_row(&row.native, attempt_id);
+        let published_tombstone = ended.as_ref().is_some_and(|ended| {
+            ended
+                .branch_rows
+                .tombstone()
+                .is_some_and(|landed| landed.attempt_id == retirement.attempt_id())
+        });
+        let retired = self
+            .retire_branch(&row.native, &retirement, ended)
+            .await
+            .map_err(|error| {
+                if published_tombstone {
+                    error.after_earlier_publication()
+                } else {
+                    error
+                }
+            })?;
+        self.publisher.release_writer_epoch(name, &row.native);
+        self.adopt_main(retired);
+        Ok(())
+    }
+
+    /// Every step of a delete that can fail once `ended`, the branch's tombstone, is
+    /// durable, or at once for a row with no tree: the history settled, then
+    /// `retirement` published on main.
+    async fn retire_branch(
+        &mut self,
+        native: &str,
+        retirement: &RowIntent,
+        ended: Option<PublishOutcome>,
+    ) -> Result<PublishOutcome> {
+        if let Some(ended) = ended {
             fail(&BRANCH_DELETE_POST_TOMBSTONE)?;
             let records = BranchRecords {
                 buffer: ended.buffer.clone(),
@@ -3380,18 +3444,16 @@ impl ManifestCoordinator {
                 merge_base: None,
                 registry: ended.registry.clone(),
             };
-            if held {
+            if self.native_branch.as_deref() == Some(native) {
                 self.install_outcome(ended, Vec::new());
             }
-            self.settle_records(records, &row.native).await?;
+            self.settle_records(records, native)
+                .await
+                .map_err(OmniError::unpublished)?;
         }
-        let retired = main_publisher
-            .publish_rows(&RowIntent::retired_row(&row.native, attempt_id))
-            .await?;
-        fail(&BRANCH_DELETE_POST_RETIRED_ROW)?;
-        self.publisher.release_writer_epoch(name, &row.native);
-        self.adopt_main(retired);
-        Ok(())
+        let retired = self.main_publisher().publish_rows(retirement).await?;
+        fail(&BRANCH_DELETE_POST_RETIRED_ROW).map_err(OmniError::after_earlier_publication)?;
+        Ok(retired)
     }
 
     /// Logical branch names, `main` first. A logical name with two live native

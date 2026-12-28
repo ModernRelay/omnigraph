@@ -276,6 +276,15 @@ jobs:
       - name: Check dependency sources
         run: python3 scripts/check-dependency-sources.py
 
+      # One third-party feature set for the test builds that carry the
+      # workspace flags: the tables of `crates/omnigraph-workspace-hack` are
+      # the members' own declarations. Manifests only; `Test Workspace` asks
+      # Cargo's resolver.
+      - name: Check the workspace-hack crate against the member manifests
+        run: |
+          python3 scripts/check-workspace-hack.py --self-test
+          python3 scripts/check-workspace-hack.py
+
       # `arguments` replaces the action's default `--all-features`; the
       # `[graph] all-features` line in `deny.toml` is what keeps the AWS
       # SDK crates in scope. `--locked` refuses a rewritable Cargo.lock.
@@ -721,6 +730,12 @@ jobs:
       - name: Verify catalogue inventories against the built CLI
         run: python3 scripts/check-catalogue-docs.py --binary target/debug/omnigraph
 
+      # The build above fetched every crate, so this only runs the resolver:
+      # the test selections CI runs, and each member that carries the
+      # dev-dependency, must resolve the workspace's third-party features.
+      - name: Check the test selections resolve one dependency feature set
+        run: python3 scripts/check-workspace-hack.py --resolve
+
       - name: Run workspace and failpoint tests once
         id: workspace_tests
         run: |
@@ -885,6 +900,13 @@ jobs:
       contents: read
     env:
       CARGO_TERM_COLOR: always
+      # A set RUSTFLAGS, empty included, replaces the workspace `[build]
+      # rustflags` (.cargo/config.toml). Under that list the test step would
+      # resolve the `omnigraph-workspace-hack` dev-dependency and the build
+      # step, which activates no dev-dependency, would not: the job would
+      # compile `tokio` and every crate above it twice. Empty, both steps
+      # build without the cfg, as the release archives build this feature.
+      RUSTFLAGS: ""
       RUSTC_WRAPPER: sccache
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_GHA_RW_MODE: ${{ github.ref == 'refs/heads/main' && 'READ_WRITE' || 'READ_ONLY' }}

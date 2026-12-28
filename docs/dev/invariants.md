@@ -27,8 +27,9 @@ five more changes like this one?**
    visible table pointer, accepted schema contract and graph-lineage update.
    A write to an existing registered table never moves its linear HEAD: its effects are detached commits the `__manifest`
    pin `(published_dataset_version, staged_version, transaction_uuid)`
-   names, every pin is a detached version that opens, and the pin is the
-   table's version for its whole life. A graph table's linear HEAD stays at
+   names. Opening a pin verifies its physical version and recorded transaction
+   UUID, including on a cache hit. The pin identifies the same version for
+   its whole life. A graph table's linear HEAD stays at
    its creation version, recorded per registration as
    `omnigraph.last_linear_version`; the collector reads it to list foreign
    versions. Added-type
@@ -112,6 +113,9 @@ five more changes like this one?**
    Numeric comparison conversions are explicit Cast nodes; execution and scan
    pushdown never select a domain from values. The internal exact integer
    carrier cannot appear in a declared property, parameter or public result.
+   A mutation target resolves to one node or edge type from what the
+   statement says, or the statement is refused: the compiler never completes
+   the kind of a name both namespaces contain by preference.
    Mutation statements retain the compiler-selected node or edge target;
    execution does not choose again when both namespaces contain the same name.
    Binding validates every declared parameter, including unused declarations;

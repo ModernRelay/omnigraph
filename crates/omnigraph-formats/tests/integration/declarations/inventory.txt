@@ -206,6 +206,18 @@ crates/omnigraph-cli/src/managed/auth/provider.rs#Config [cli.session]
   token_endpoint: String,
 }
 
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Access [cli.session]
+#[serde(deny_unknown_fields)] struct Access {
+  token: String,
+  expires_at: String,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Deferral [cli.session]
+#[serde(deny_unknown_fields)] struct Deferral {
+  failures: u32,
+  not_before: String,
+}
+
 crates/omnigraph-cli/src/managed/auth/renewal.rs#Identity [cli.session]
 #[serde(deny_unknown_fields)] struct Identity {
   principal_id: String,
@@ -220,10 +232,15 @@ crates/omnigraph-cli/src/managed/auth/renewal.rs#Index [cli.session_index]
   sessions: std::collections::BTreeMap<String, String>,
 }
 
-crates/omnigraph-cli/src/managed/auth/renewal.rs#RefreshState [cli.session]
-#[serde(rename_all = "snake_case")] enum RefreshState {
-  Ready,
-  Pending,
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Renewal [cli.session]
+#[serde(rename_all = "snake_case", deny_unknown_fields)] enum Renewal {
+  Exchange {
+    deferred: Option<Deferral>,
+  },
+  Verify {
+    rotation: Unverified,
+    deferred: Option<Deferral>,
+  },
   LoginRequired,
 }
 
@@ -233,12 +250,41 @@ crates/omnigraph-cli/src/managed/auth/renewal.rs#Session [cli.session]
   origin: String,
   config: provider::Config,
   identity: Identity,
+  verified: Verified,
+  refresh_token: String,
+  refresh_expires_at: String,
+  renewal: Renewal,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#SessionV2 [cli.session]
+#[serde(deny_unknown_fields)] struct SessionV2 {
+  version: u8,
+  origin: String,
+  config: provider::Config,
+  identity: Identity,
   access_token: String,
   expires_at: String,
   refresh_token: String,
   refresh_expires_at: String,
-  state: RefreshState,
+  state: StateV2,
 }
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#StateV2 [cli.session]
+#[serde(rename_all = "snake_case")] enum StateV2 {
+  Ready,
+  Pending,
+  LoginRequired,
+}
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Unverified [cli.session]
+#[serde(transparent)] struct Unverified(
+  Access,
+)
+
+crates/omnigraph-cli/src/managed/auth/renewal.rs#Verified [cli.session]
+#[serde(transparent)] struct Verified(
+  Access,
+)
 
 crates/omnigraph-cli/src/managed/data.rs#Credential [cli.credential]
 #[serde(deny_unknown_fields)] struct Credential {

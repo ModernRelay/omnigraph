@@ -3428,7 +3428,7 @@ fn branch_method_not_allowed(action: Option<BranchAction>) -> Response {
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
-        (status = 409, description = "Another process holds `main` (`writer_fenced`); nothing was written", body = ErrorOutput),
+        (status = 409, description = "Another process holds `main` (`writer_fenced`); with `effects: partial` the delete had ended the branch first, otherwise nothing was written", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
         (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
@@ -3696,11 +3696,10 @@ async fn delete_merged_source_branch(
             target_branch: Some(source.to_string()),
         },
     )
-    .map_err(|mut error| {
+    .map_err(|error| {
         // The engine was not called, so a policy failure leaves no doubt about the
         // branch.
-        error.completion_uncertain = false;
-        error
+        error.applied_nothing()
     })?;
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     handle

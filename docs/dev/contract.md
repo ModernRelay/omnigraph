@@ -233,7 +233,9 @@ one stays, and the answer says so (`effects: partial`) `D12`.
 
 **E1. It sees one commit.** An operation reads the graph as of one commit,
 every type together, for its whole run. It never sees part of another
-operation's change.
+operation's change. When a commit identifies a table version by its
+transaction, opening that version must verify the recorded transaction.
+A missing or different transaction cannot stand in for it.
 *Why:* an agent decides from what it read, and a mixed view is a state that
 never existed. *Kept by:* invariant 3.
 *Named:* a snapshot read. With `E2`, one branch is a linearizable object

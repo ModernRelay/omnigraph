@@ -1101,6 +1101,26 @@ fn parse_mutation_stmt(pair: pest::iterators::Pair<Rule>) -> Result<Mutation> {
     }
 }
 
+/// The namespace a `mutation_target` names, if any, and its type name.
+fn parse_mutation_target(pair: pest::iterators::Pair<Rule>) -> (Option<MutationKind>, String) {
+    let mut kind = None;
+    let mut type_name = String::new();
+    for part in pair.into_inner() {
+        match part.as_rule() {
+            Rule::load_kind => {
+                kind = Some(match part.as_str() {
+                    "node" => MutationKind::Node,
+                    "edge" => MutationKind::Edge,
+                    other => unreachable!("grammar: load_kind admits no {other}"),
+                });
+            }
+            Rule::type_name => type_name = part.as_str().to_string(),
+            other => unreachable!("grammar: mutation_target holds no {other:?}"),
+        }
+    }
+    (kind, type_name)
+}
+
 fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMutation> {
     let mut inner = pair.into_inner();
     let mode = match inner
@@ -1113,7 +1133,7 @@ fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMuta
         "replace" => InsertMode::Replace,
         other => unreachable!("grammar: insert_mode admits no {other}"),
     };
-    let type_name = inner.next().unwrap().as_str().to_string();
+    let (kind, type_name) = parse_mutation_target(inner.next().unwrap());
     let mut assignments = Vec::new();
     for item in inner {
         if let Rule::mutation_assignment = item.as_rule() {
@@ -1122,6 +1142,7 @@ fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMuta
     }
     Ok(InsertMutation {
         mode,
+        kind,
         type_name,
         assignments,
     })
@@ -1129,7 +1150,7 @@ fn parse_insert_mutation(pair: pest::iterators::Pair<Rule>) -> Result<InsertMuta
 
 fn parse_update_mutation(pair: pest::iterators::Pair<Rule>) -> Result<UpdateMutation> {
     let mut inner = pair.into_inner();
-    let type_name = inner.next().unwrap().as_str().to_string();
+    let (kind, type_name) = parse_mutation_target(inner.next().unwrap());
 
     let mut assignments = Vec::new();
     let mut predicate = None;
@@ -1151,6 +1172,7 @@ fn parse_update_mutation(pair: pest::iterators::Pair<Rule>) -> Result<UpdateMuta
     })?;
 
     Ok(UpdateMutation {
+        kind,
         type_name,
         assignments,
         predicate,
@@ -1159,7 +1181,7 @@ fn parse_update_mutation(pair: pest::iterators::Pair<Rule>) -> Result<UpdateMuta
 
 fn parse_delete_mutation(pair: pest::iterators::Pair<Rule>) -> Result<DeleteMutation> {
     let mut inner = pair.into_inner();
-    let type_name = inner.next().unwrap().as_str().to_string();
+    let (kind, type_name) = parse_mutation_target(inner.next().unwrap());
     let predicate = inner
         .next()
         .ok_or_else(|| {
@@ -1167,6 +1189,7 @@ fn parse_delete_mutation(pair: pest::iterators::Pair<Rule>) -> Result<DeleteMuta
         })
         .and_then(|pair| parse_mutation_predicate(pair, &type_name))?;
     Ok(DeleteMutation {
+        kind,
         type_name,
         predicate,
     })

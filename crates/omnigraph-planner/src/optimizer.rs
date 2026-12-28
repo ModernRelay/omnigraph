@@ -59,13 +59,12 @@ pub struct Bounds {
     /// The ordered scan's single input batch cap; one fragment of complete
     /// rows past it is refused.
     pub ordered_scan_max_input_batch_bytes: u64,
-    /// Key rows a join's build side may hold before the executor refuses.
-    pub build_key_cap_rows: u64,
     /// The effective memory limit of the query, captured once where the
     /// source is gathered; the run's memory pool is sized from this value.
     pub query_memory_pool_bytes: u64,
-    /// Set by the engine after a one-pass shape was refused at open: pass 6
-    /// then hydrates by address whatever the manifest says.
+    /// The answer to a one-pass shape refused at open: when set, pass 6
+    /// hydrates by address whatever the manifest says. The engine's bounds
+    /// leave it unset.
     pub late_materialization_only: bool,
     /// The most parsers, probe chunks or writers a load operator runs at
     /// once; the phases are sequential, so the cap never multiplies.
@@ -4366,8 +4365,8 @@ impl Lowering<'_> {
     }
 
     /// Pass 6's cost rule for a join: late materialization wins when the join
-    /// is scoped, a statistic is unknown, the engine asked for it after a
-    /// refused one-pass open, or a full-width sort would spill or be refused.
+    /// is scoped, a statistic is unknown, the bounds ask for it
+    /// (`late_materialization_only`), or a full-width sort would spill or be refused.
     fn late_materialization_wins(&mut self, kind: KeyJoinKind, scans: &[NodeId]) -> bool {
         if kind == KeyJoinKind::LeftOuter || self.bounds.late_materialization_only {
             return true;
@@ -5564,7 +5563,7 @@ mod tests {
     }
 
     /// A build fragment with no manifest row count declares no limit and says
-    /// so: a declared `0` would pass `over_bound` while bounding nothing.
+    /// so: a declared `0` would read as a bound and bound nothing.
     #[test]
     fn build_side_with_unknown_rows_declares_no_limit() {
         let source = source(true).with_fragments(
@@ -5587,7 +5586,6 @@ mod tests {
         assert_eq!(properties.retained_limit, None);
         assert_eq!(properties.sources[0].statistic, "build_side_key_bytes");
         assert_eq!(properties.sources[0].value, "unknown");
-        assert_eq!(crate::gate::over_bound(&optimized.physical, &BOUNDS), None);
     }
 
     /// FNV-1a over the plan version, kind names and input counts: the literal

@@ -21,9 +21,10 @@ recovery audit. Table pins are not promoted onto linear history. A manifest with
 Every table effect is a detached commit of the table's pinned base, and the
 branch's `__manifest` registration names it as the pin
 `(published_dataset_version, staged_version, transaction_uuid)`. The pin is
-final: readers open `staged_version` and check that its transaction file
-carries `transaction_uuid`, nothing replays the commit onto the table's
-linear history, and the linear HEAD stays at the table's creation version.
+final. Readers open `staged_version` and check `transaction_uuid` against the
+[transaction Lance records](lance-fences.md#detached-commits). A missing
+record or a mismatched UUID refuses the open. Nothing replays the commit
+onto linear history. The linear HEAD stays at the table's creation version.
 Each registration records that stopping point as
 `omnigraph.last_linear_version` (`TableVersionMetadata`,
 `crates/omnigraph-core/src/metadata.rs`); a row at or below it that names no
@@ -180,7 +181,11 @@ publishes the retired row (`-` under the branch's key) on `main`. A crash
 between the two leaves a tombstoned branch that refuses reads and writes with
 `branch_deleted` and lists as retirement pending; the next `branch delete`
 finishes it, since a delete that finds its tombstone already landed completes
-the retirement. Two creates of one name race on `main`'s version: the loser
+the retirement. A delete that fails after it published its tombstone reports
+the tombstone as an earlier publication, so a refusal there, or a failure to
+settle the branch's history, answers `effects: partial`; a delete that found
+the tombstone landed published none.
+Two creates of one name race on `main`'s version: the loser
 reloads, finds the name live and refuses `branch_exists` before it has written
 a native ref or tree. The
 collector reclaims every tree under `__manifest/tree/` that no live row names

@@ -413,11 +413,17 @@ fn metadata_for(seconds: i64, principal: &str, organization: &str) -> IntentRepl
     )
 }
 
+/// A scripted provider reply that never arrives: the request was sent, so the
+/// provider may have acted on it.
+pub(super) const LOST_RESPONSE: u16 = 0;
+
 #[derive(Default)]
 pub(super) struct MockTransport {
     pub requests: Mutex<Vec<HttpRequest>>,
     pub responses: Mutex<VecDeque<(u16, Value)>>,
     pub raw_error_body: Option<Vec<u8>>,
+    /// A `Retry-After` value sent with every error reply.
+    pub retry_after: Option<&'static str>,
     pending: bool,
 }
 
@@ -446,9 +452,20 @@ impl HttpTransport for MockTransport {
         let (status, value) = self.responses.lock().unwrap().pop_front().ok_or_else(|| {
             TransportError::other(std::io::Error::other("unexpected provider call"))
         })?;
+        if status == LOST_RESPONSE {
+            return Err(TransportError::timeout(std::io::Error::other(
+                "response lost after the request was sent",
+            )));
+        }
         Ok(HttpResponse {
             status: reqwest::StatusCode::from_u16(status).unwrap(),
-            headers: reqwest::header::HeaderMap::new(),
+            headers: match self.retry_after {
+                Some(value) if status >= 400 => reqwest::header::HeaderMap::from_iter([(
+                    reqwest::header::RETRY_AFTER,
+                    reqwest::header::HeaderValue::from_static(value),
+                )]),
+                _ => reqwest::header::HeaderMap::new(),
+            },
             body: if status >= 400 {
                 self.raw_error_body
                     .clone()
@@ -697,7 +714,7 @@ async fn api_verifies_new_provider_identity_before_the_cache_accepts_it() {
         let api = IntentApiFixture::new(vec![reply]);
         crate::operator_routing::test_transport_scope(&[&api.origin], async {
             let response = serde_json::from_value(tokens(120, "user_one")).unwrap();
-            let result = renewal::accept(&api.origin, config(), response, None).await;
+            let result = renewal::accept(&api.origin, config(), response).await;
             if valid {
                 let (saved, output) = result.unwrap();
                 let store = MemoryStore::default();
@@ -731,7 +748,7 @@ async fn cached_login_does_not_restart_provider_authorization() {
     ]);
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
         let tokens = serde_json::from_value(tokens(120, "user_one")).unwrap();
-        let (saved, _) = renewal::accept(&api.origin, config(), tokens, None)
+        let (saved, _) = renewal::accept(&api.origin, config(), tokens)
             .await
             .unwrap();
         let deadline = saved.refresh_expires_at.clone();
@@ -818,7 +835,7 @@ async fn rejected_resource_identity_never_becomes_a_cached_session() {
     crate::operator_routing::test_transport_scope(&[&api.origin], async {
         let tokens = serde_json::from_value(tokens(120, "user_one")).unwrap();
         assert!(
-            renewal::accept(&api.origin, config(), tokens, None)
+            renewal::accept(&api.origin, config(), tokens)
                 .await
                 .is_err()
         );
@@ -947,7 +964,6 @@ async fn organization_discovery_starts_fresh_with_zero_one_or_multiple_cached_or
                 &api.origin,
                 config(),
                 serde_json::from_value(supplied).unwrap(),
-                None,
             )
             .await
             .unwrap();
@@ -1460,14 +1476,9 @@ fn device_tokens(organization: Option<&str>, session: &str, refresh: &str) -> Va
 
 async fn cache_original_session(store: &MemoryStore, origin: &str) {
     let original = device_tokens(Some("org_test"), "cached_session", "cached-refresh");
-    let (saved, _) = renewal::accept(
-        origin,
-        config(),
-        serde_json::from_value(original).unwrap(),
-        None,
-    )
-    .await
-    .unwrap();
+    let (saved, _) = renewal::accept(origin, config(), serde_json::from_value(original).unwrap())
+        .await
+        .unwrap();
     renewal::save(store, &saved).unwrap();
 }
 

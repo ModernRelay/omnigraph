@@ -52,7 +52,7 @@ property or system field in a value is refused, for example ``T45: `age` cannot
 appear in an assignment value; assignments and binding matches are constants per
 invocation``.
 
-Group inserts, upserts, replacements and updates in one mutation. Run deletes separately.
+Group inserts, upserts, replacements and updates in one mutation. Run deletes separately. When a node type and an edge type share a name, [name the kind](shared-type-names.md): `insert edge:Link { … }`.
 
 ## Atomicity
 

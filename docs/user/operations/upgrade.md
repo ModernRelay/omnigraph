@@ -40,6 +40,17 @@ The compiler no longer exports `SYSTEM_COLUMNS_LEGACY`. Use
 for query references such as `@id`. Bare `id`, `src` and `dst` name
 user properties. Replace `NodeType::key_property()` with
 `node.key.as_deref()` to read every property of a composite key in order.
+`InsertMutation`, `UpdateMutation` and `DeleteMutation` carry
+`kind: Option<MutationKind>`, the `node:` or `edge:` a statement wrote; set
+`None` for a bare name.
+
+## Mutations on a shared type name
+
+A mutation that names a type both a node type and an edge type declare must
+say `node:Name` or `edge:Name`; the bare name is refused with `T62`. Earlier
+releases ran it on the node type. Find the affected stored queries with the
+new CLI before you start the new server: see
+[before you upgrade](../mutations/shared-type-names.md#before-you-upgrade).
 
 ## Rust storage API
 
