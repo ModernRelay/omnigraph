@@ -181,6 +181,7 @@ UpdatePatchBlob1M            l.put        calls=6
 UpdateRowsBlob1M             l.get        calls=14
 UpdateRowsBlob1M             l.list       calls=2
 UpdateRowsBlob1M             l.put        calls=8
+UpdateUnchangedBlob1M        l.get        calls=5
 UpdateRowsOverBudget         l.get        calls=20
 UpdateRowsOverBudget         l.list       calls=2
 UpdateRowsOverBudget         l.put        calls=6

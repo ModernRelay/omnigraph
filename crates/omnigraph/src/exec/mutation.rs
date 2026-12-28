@@ -1,6 +1,7 @@
 use super::*;
 use omnigraph_compiler::query::ast::InsertMode;
 
+use crate::changes::row_compare::values_equal;
 use crate::db::manifest::HistoryReleaseBytes;
 use crate::engine::{
     MAX_NULL_SPLIT_COLUMNS, evaluate_constant, exceeds_null_split_columns, fill_declared_params,
@@ -635,6 +636,50 @@ fn rebind_by_name(schema: &SchemaRef, batches: Vec<RecordBatch>) -> Result<Vec<R
             RecordBatch::try_new(schema.clone(), columns).map_err(OmniError::arrow_internal)
         })
         .collect()
+}
+
+/// The rows of an update's matched `batches` that `assignments` changes, by the
+/// change feed's equality. An assigned Blob is absent from the match scan, and
+/// comparing it would read its payload, so every row is then kept.
+fn changed_rows(
+    batches: Vec<RecordBatch>,
+    assignments: &HashMap<String, Literal>,
+) -> Result<Vec<RecordBatch>> {
+    let mut changed = Vec::with_capacity(batches.len());
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let schema = batch.schema();
+        let mut assigned = Vec::with_capacity(assignments.len());
+        for (field, stored) in schema.fields().iter().zip(batch.columns()) {
+            if let Some(value) = assignments.get(field.name()) {
+                assigned.push((stored, literal_to_typed_array(value, field.data_type(), 1)?));
+            }
+        }
+        if assigned.len() < assignments.len() {
+            changed.push(batch);
+            continue;
+        }
+        let mask = (0..batch.num_rows())
+            .map(|row| {
+                Some(
+                    assigned
+                        .iter()
+                        .any(|(stored, value)| !values_equal(&stored.slice(row, 1), value)),
+                )
+            })
+            .collect::<BooleanArray>();
+        match mask.true_count() {
+            0 => {}
+            rows if rows == batch.num_rows() => changed.push(batch),
+            _ => changed.push(
+                arrow_select::filter::filter_record_batch(&batch, &mask)
+                    .map_err(OmniError::arrow_internal)?,
+            ),
+        }
+    }
+    Ok(changed)
 }
 
 /// Rebuild a matched batch, which lacks the Blobs it assigns, on `full_schema`
@@ -2307,9 +2352,10 @@ impl Omnigraph {
                 rows_bytes = matches.cost.rows_bytes() as u64,
                 "update write mode"
             );
-            if affected_count == 0 {
+            let batches = changed_rows(matches.batches, &resolved)?;
+            if batches.is_empty() {
                 return Ok(MutationResult {
-                    affected_nodes: 0,
+                    affected_nodes: affected_count,
                     affected_edges: 0,
                 });
             }
@@ -2332,13 +2378,11 @@ impl Omnigraph {
                 };
             match matches.mode {
                 crate::table_store::UpdateWriteMode::ColumnPatch => {
-                    stage_patch(staging, matches.batches)?;
+                    stage_patch(staging, batches)?;
                 }
                 crate::table_store::UpdateWriteMode::Rows => {
-                    let matched = concat_match_batches_to_schema(
-                        &schema,
-                        rebind_by_name(&schema, matches.batches)?,
-                    )?;
+                    let matched =
+                        concat_match_batches_to_schema(&schema, rebind_by_name(&schema, batches)?)?;
                     let updated = apply_assignments(
                         &schema,
                         &matched,
@@ -2426,16 +2470,16 @@ impl Omnigraph {
                 .await?
         };
 
-        if batches.is_empty() || batches.iter().all(|b| b.num_rows() == 0) {
+        let affected_count = batches.iter().map(RecordBatch::num_rows).sum();
+        let batches = changed_rows(batches, &resolved)?;
+        if batches.is_empty() {
             return Ok(MutationResult {
-                affected_nodes: 0,
+                affected_nodes: affected_count,
                 affected_edges: 0,
             });
         }
 
         let matched = concat_match_batches_to_schema(&scan_schema, batches)?;
-
-        let affected_count = matched.num_rows();
 
         let updated = apply_assignments(
             &schema,

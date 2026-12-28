@@ -306,7 +306,7 @@ If its effective head differs, the server returns `412` with
 decide again. The four mutation routes take `from`, the branch a missing `branch` is created from before the write; see [create the branch with the first write](../mutations/conditional.md#over-http-and-mcp).
 
 A published mutation or load returns its exact `commit` receipt with `"kind":"published"` and `"published":true`.
-A mutation with no matches, a checked load or a load that rejects every record returns `"commit": null`.
+A mutation that matches nothing or updates rows only to values they already hold, a checked load or a load that rejects every record returns `"commit": null`.
 
 ## Load NDJSON
 

@@ -33,7 +33,7 @@ routes operations; diagnostics go to stderr.
 
 With `--json`, a successful effectful data `mutate` or `load` returns `commit` with
 the exact `graph_commit_id` and metadata published by that attempt. A successful
-mutation that matches nothing returns `"commit": null`.
+mutation that matches nothing, or whose updates change no value, returns `"commit": null`.
 
 GQ branch statements are different: inspect `outcome`. Creation/deletion return
 null commits despite their branch effects. A merge returns the exact commit it

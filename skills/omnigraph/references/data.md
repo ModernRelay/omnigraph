@@ -182,7 +182,10 @@ one-shot review-branch flow below). Without `--from`, the target `--branch`
   certain every row is new.
 
 With `--json`, an effectful `mutate` or `load` returns the exact published
-`commit`; a no-op mutation returns `commit: null`. For compare-and-swap writes,
+`commit`; a no-op mutation returns `commit: null`. An `update` that assigns only
+values its rows already hold is a no-op and still counts them as affected; an
+`upsert`, a `replace`, a load or an `update` that assigns a Blob publishes a
+commit even if nothing changed. For compare-and-swap writes,
 feeds, and diff inspection, see [`changes.md`](changes.md).
 
 These are data-mutation receipts. A GQ branch statement through `mutate` instead

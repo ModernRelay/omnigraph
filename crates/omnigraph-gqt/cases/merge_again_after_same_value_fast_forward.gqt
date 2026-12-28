@@ -1,5 +1,7 @@
 # issue: none
-# notes: Known gap: a same-value Company update in the first fast forward keeps main's Company registration, so the repeat merge is merged.
+# notes: A same-value Company update stages nothing, so the branch keeps main's Company registration
+# notes: and the repeat merge is a fast forward. Known gap: a same-value upsert still rewrites its row,
+# notes: so after it the repeat merge is merged.
 
 --- runner
 timeout_ms: 10000
@@ -34,6 +36,26 @@ query insert_b() { insert Person { name: "b" } }
 
 --- mutate
 branch merge b0
+--- expect outcome: fast_forward
+
+--- mutate
+branch create b1
+--- expect ok
+
+--- mutate branch: b1
+query insert_c_same_size() { insert Person { name: "c" } upsert Company { name: "c0", size: 5 } }
+--- expect affected: nodes=2 edges=0
+
+--- mutate
+branch merge b1
+--- expect outcome: fast_forward
+
+--- mutate branch: b1
+query insert_d() { insert Person { name: "d" } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch merge b1
 --- expect outcome: merged
 
 --- query
@@ -41,5 +63,7 @@ query main_people() { match { $p: Person } return { $p.name } }
 --- expect unordered
 {"p.name": "a"}
 {"p.name": "b"}
+{"p.name": "c"}
+{"p.name": "d"}
 --- expect shape
 p.name: String

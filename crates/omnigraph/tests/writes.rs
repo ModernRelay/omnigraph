@@ -5882,20 +5882,40 @@ async fn mutate_expected_head_precondition_issue_365() {
     // A successful conditional no-op has a fresh linearization check but no
     // table or manifest publication, so its receipt carries no commit.
     let current_head = commit.graph_commit_id;
-    let no_op = db
-        .mutate_as_with_expected_head_receipt(
-            "main",
-            MUTATION_QUERIES,
-            "set_age",
-            &mixed_params(&[("$name", "Missing")], &[("$age", 99)]),
-            None,
-            Some(&current_head),
-        )
-        .await
-        .unwrap();
-    assert_eq!(no_op.result.affected_nodes, 0);
-    assert!(no_op.commit.is_none());
-    assert_eq!(head_commit_id(&uri).await, current_head);
+    // Alice already is 33, so her update changes nothing either.
+    for (name, age, matched) in [("Missing", 99, 0), ("Alice", 33, 1)] {
+        let set_age = mixed_params(&[("$name", name)], &[("$age", age)]);
+        let no_op = db
+            .mutate_as_with_expected_head_receipt(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &set_age,
+                None,
+                Some(&current_head),
+            )
+            .await
+            .unwrap();
+        assert_eq!(no_op.result.affected_nodes, matched);
+        assert!(no_op.commit.is_none());
+        assert_eq!(head_commit_id(&uri).await, current_head);
+
+        let stale = db
+            .mutate_as_with_expected_head(
+                "main",
+                MUTATION_QUERIES,
+                "set_age",
+                &set_age,
+                None,
+                Some(&stale_head),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(stale, OmniError::PreconditionFailed { .. }),
+            "{name}: {stale}"
+        );
+    }
 
     // A fresh named branch has no materialized `graph_head:feature` row, but
     // it inherits main's exact lineage head. The read token must expose that

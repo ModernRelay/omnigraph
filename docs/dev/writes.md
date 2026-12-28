@@ -756,6 +756,16 @@ Delete transactions remain serial. The setting changes only
 fragment preparation: every participant still commits detached and crosses
 one graph-manifest publication.
 
+An `update` stages only the matched rows it changes
+(`changed_rows` in `exec/mutation.rs`), comparing each assigned column with
+the value its match scan already read, by the equality the change feed uses
+(`changes::row_compare::values_equal`). A mutation whose updates change no row
+therefore stages nothing and takes the path of one that matches nothing: no
+detached commit, no publication, the head probe or the named-head check under
+the gates. The affected counts are the rows matched. An assigned Blob is not
+in the match scan, so such an update stages every row it matched; an `upsert`
+or `replace` does not read the values it supplies, and stages its row.
+
 The D2 rule keeps one mutation query constructive (insert, upsert, replace
 or update) or destructive (delete). Compose mixed work through separate
 mutations, or through a branch when a later merge must expose one combined

@@ -120,6 +120,25 @@ async fn write_receipts_identify_exact_commits_and_mutation_noops() {
     assert!(no_op.commit.is_none());
     assert_eq!(snapshot_id(&db, "main").await.unwrap(), head_before_no_op);
 
+    // An update that assigns the value its row already holds is the same no-op,
+    // whichever publication its declaration asks for.
+    for mode in ["", "as commit", "as unattached branch"] {
+        let unchanged = db
+            .mutate_with_receipt(
+                "main",
+                &format!(
+                    r#"query same_age() {mode} {{ update Person set {{ age: 22 }} where name = "Eve" }}"#
+                ),
+                "same_age",
+                &params(&[]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unchanged.result.affected_nodes, 1, "{mode:?}");
+        assert!(unchanged.commit.is_none(), "{mode:?}: {unchanged:?}");
+        assert_eq!(snapshot_id(&db, "main").await.unwrap(), head_before_no_op);
+    }
+
     let load_receipt = db
         .load_with_receipt(
             "main",
