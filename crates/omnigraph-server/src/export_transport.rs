@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
+use crate::ApiError;
 use crate::redacted_cause::RedactedCause;
 
 /// At most two produced chunks may wait behind the response consumer.
@@ -21,7 +22,7 @@ const EXPORT_OUTSTANDING_FRAMES: usize = EXPORT_QUEUE_CHUNKS + 1;
 /// One response reserves payload capacity for outstanding and pending chunks.
 pub(crate) const EXPORT_QUEUE_RESERVED_BYTES: usize =
     (EXPORT_QUEUE_CHUNKS + 2) * EXPORT_CHUNK_MAX_BYTES;
-/// At most eight fully reserved export responses may coexist process-wide.
+/// Exports, baselines and deferred change pages share eight reservations.
 pub(crate) const EXPORT_PROCESS_QUEUE_RESERVED_BYTES: usize = 8 * EXPORT_QUEUE_RESERVED_BYTES;
 /// A saturated request waits only briefly for a queue reservation.
 pub(crate) const EXPORT_RESERVATION_TIMEOUT: Duration = Duration::from_millis(250);
@@ -35,7 +36,6 @@ static PROCESS_EXPORT_QUEUE_BYTES: OnceLock<Arc<Semaphore>> = OnceLock::new();
 pub(crate) struct ExportTransport {
     available_bytes: Arc<Semaphore>,
     queue_reserved_bytes: u32,
-    process_queue_reserved_bytes: usize,
     reservation_timeout: Duration,
 }
 
@@ -49,7 +49,6 @@ impl ExportTransport {
             available_bytes,
             queue_reserved_bytes: u32::try_from(EXPORT_QUEUE_RESERVED_BYTES)
                 .expect("served export response reservation fits in u32"),
-            process_queue_reserved_bytes: EXPORT_PROCESS_QUEUE_RESERVED_BYTES,
             reservation_timeout: EXPORT_RESERVATION_TIMEOUT,
         }
     }
@@ -67,12 +66,11 @@ impl ExportTransport {
         Self {
             available_bytes: Arc::new(Semaphore::new(process_queue_reserved_bytes)),
             queue_reserved_bytes,
-            process_queue_reserved_bytes,
             reservation_timeout,
         }
     }
 
-    pub(crate) async fn reserve(&self) -> Result<Arc<ExportQueueLease>> {
+    pub(crate) async fn reserve(&self) -> std::result::Result<Arc<ExportQueueLease>, ApiError> {
         let acquisition =
             Arc::clone(&self.available_bytes).acquire_many_owned(self.queue_reserved_bytes);
         match timeout(self.reservation_timeout, acquisition).await {
@@ -80,17 +78,14 @@ impl ExportTransport {
                 _permit: permit,
                 frames: Arc::new(Semaphore::new(EXPORT_OUTSTANDING_FRAMES)),
             })),
-            Ok(Err(_closed)) => Err(OmniError::manifest_internal(
-                "served export transport byte budget closed unexpectedly",
+            Ok(Err(_closed)) => Err(ApiError::internal(
+                "response stream capacity closed unexpectedly",
             )),
-            Err(_elapsed) => Err(OmniError::ResourceLimitExceeded {
-                resource: "stream_export_transport_bytes".to_string(),
-                limit: self.process_queue_reserved_bytes as u64,
-                actual: self
-                    .process_queue_reserved_bytes
-                    .saturating_add(self.queue_reserved_bytes as usize)
-                    as u64,
-            }),
+            // Every response fits on its own. Other responses hold the
+            // capacity, so the caller can retry the same request.
+            Err(_elapsed) => Err(ApiError::too_many_requests(
+                "too many concurrent response streams",
+            )),
         }
     }
 }
@@ -339,6 +334,7 @@ impl Stream for ExportBodyStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use futures::StreamExt;
     use omnigraph::db::Omnigraph;
 
@@ -431,19 +427,16 @@ mod tests {
         let first = transport.reserve().await.unwrap();
 
         let error = transport.reserve().await.unwrap_err();
-        assert!(matches!(
-            error,
-            OmniError::ResourceLimitExceeded {
-                ref resource,
-                limit: 4,
-                actual: 8,
-            } if resource == "stream_export_transport_bytes"
-        ));
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
 
         drop(first);
         let second = transport.reserve().await.unwrap();
         drop(second);
         assert_eq!(transport.available_bytes.available_permits(), 4);
+
+        transport.available_bytes.close();
+        let closed = transport.reserve().await.unwrap_err();
+        assert_eq!(closed.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -466,19 +459,20 @@ mod tests {
         drop(yielded);
         drop(sender);
         drop(body);
-        assert!(matches!(
-            transport.reserve().await.unwrap_err(),
-            OmniError::ResourceLimitExceeded { .. }
-        ));
+        assert_eq!(
+            transport.reserve().await.unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         drop(producer_lease);
-        assert!(matches!(
+        assert_eq!(
             transport
                 .reserve()
                 .await
-                .expect_err("a retained slice must keep its whole chunk charged"),
-            OmniError::ResourceLimitExceeded { .. }
-        ));
+                .expect_err("a retained slice must keep its whole chunk charged")
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         drop(cloned);
         assert_eq!(transport.available_bytes.available_permits(), 0);
         assert_eq!(retained.as_ref(), b"x");

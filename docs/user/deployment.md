@@ -164,19 +164,17 @@ consume only a read observer; slow reads cannot exhaust write-body or write-resp
 capacity. Status routes bypass
 ordinary admission so they remain callable during saturation.
 
-Export and change-baseline responses reserve 256 KiB each from a fixed 2 MiB
-process allowance, permitting eight simultaneous reservations. Each response
-allows three outstanding 64 KiB chunks plus one pending producer chunk; at most
-two chunks wait in its queue. Yielded chunks, including retained clones and
-slices, keep their reservation until released. A new response waits at most
-250 ms for process capacity before HTTP 413. Once admitted, a producer waits
-for chunk capacity or disconnect without a per-chunk deadline; ordinary queue
-backpressure has no additional deadline. An interrupted baseline supplies no
-usable terminal cursor. Consumers must release each received server buffer to
-continue; an in-process consumer retaining every buffer can exhaust its lane.
-An HTTP client may still collect its received response: those client buffers are
-separate from the server's transport buffers. These limits cover transport
-payload buffers, not engine row/Arrow encoding, native work or total process RSS.
+Exports, change baselines and change pages with deferred Blob reads share
+eight 256 KiB reservations per process (2 MiB). Other pages need no reservation.
+After 250 ms without a slot the server returns HTTP 429. Honor `Retry-After`
+and retry the same request. Each stream allows three outstanding 64 KiB chunks
+and one pending producer chunk. At most two chunks wait in the queue.
+Clones and slices keep their chunk charged until released. Producers wait for
+capacity or disconnect without a per-chunk deadline. An in-process consumer
+must release server buffers to make progress. HTTP clients can collect their
+own buffers independently. An interrupted baseline has no usable terminal
+cursor. The allowance covers only payload buffers. Engine encoding, native
+work and total process memory have separate costs.
 
 The engine separately limits retained keyed batches, keyed parse estimates
 and removed-ID collections across each operation's tables; see

@@ -178,12 +178,16 @@ deferred images. A solo change can exceed its packing target and still
 face the collection limit. The JSON writers in `change_json.rs`
 preserve field order, including the distinct query and HTTP diff
 representations. A deferred response shares the export transport's
-process reservation. After headers, a producer error interrupts the body.
+process reservation. If the wait times out, `ExportTransport::reserve`
+returns `too_many_requests` before headers. The same request can
+succeed when another stream releases its reservation. After headers,
+a producer error interrupts the body.
 Disconnect drops the writer. A held chunk owns its credit until drop.
 
 The CLI's `output/change_page.rs` reads small pages in memory.
-For a page above the response threshold, spool encoded suffixes to
-a temporary file and check the page before printing. The threshold
+For a page above the response threshold, check the page before printing.
+Open the temporary file only after the first nonempty encoded suffix
+passes the spool budget check. The threshold
 applies to the whole page. Several small fields can cross it together.
 Seeking to restore an ordinary field flushes the buffered writes. The receiver checks `ChangePageLimits::max_spool_bytes` across
 both images. Only the row limit travels with the request. The disk
@@ -200,6 +204,7 @@ Export emits managed values as base64 and whole-object external values as URI de
 
 ## Test owners
 
+- Shared response capacity and replay from the same cursor: `crates/omnigraph-server/tests/multi_graph.rs::served_export_process_queue_budget_refuses_then_releases`.
 - Engine logical reads and ingestion: `crates/omnigraph/tests/integration/end_to_end.rs`, `integration/branching.rs`, and in-source Blob/table-store tests.
 - Engine cell writes: `integration/end_to_end.rs::blob_put_and_clear_replace_one_cell_by_exact_id` (node and edge, preconditions, the receipt), `writes.rs` (`blob_put_*` and `blob_write_*`: the inclusive bound, carried siblings, a denied carried reference), `policy_engine_chassis.rs`, the `BlobPut` and `BlobClear` writers of `detached_commit_matrix.rs`, and `failpoints.rs` (a competing write re-evaluates the precondition and re-carries the row, a schema or branch change refuses the retry, a lost acknowledgement publishes once, a write after publication leaves the receipt unchanged).
 - `integration/export.rs` covers ordered selection, mixed small and large fields, null siblings, base64 boundaries and a rejected first chunk. `integration/changes.rs` covers exact comparison, range reads, complete images and the serialized byte boundary. `forbidden_apis.rs::lance_batched_blob_read_call_counts_are_pinned` guards the two selections.

@@ -480,8 +480,12 @@ async fn cluster_boot_serves_applied_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn served_export_process_queue_budget_refuses_then_releases() {
+    use base64::Engine as _;
+    use futures::TryStreamExt;
+    use omnigraph_server::api::{DispositionAction, DispositionEffects, ErrorCode, IngestRequest};
+
     let temp = tempfile::tempdir().unwrap();
-    let schema = "\nnode Person {\n  name: String @key\n}\n";
+    let schema = "\nnode Person {\n  name: String @key\n  photo: Blob?\n}\n";
     let mut graphs = Vec::new();
     for index in 0..9 {
         let graph_id = format!("g{index}");
@@ -509,56 +513,117 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
     .await
     .unwrap();
     let app = build_app(state);
-    let request = |graph_id: &str| {
+    fn post(path: &str, body: impl serde::Serialize) -> Request<Body> {
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
             .method(Method::POST)
-            .uri(format!("/graphs/{graph_id}/export"))
+            .uri(path)
             .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::to_vec(&ExportRequest {
-                    branch: Some("main".to_string()),
-                    type_names: Vec::new(),
-                })
-                .unwrap(),
-            ))
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
             .unwrap()
+    }
+    let export = |graph_id: &str| {
+        post(
+            &format!("/graphs/{graph_id}/export"),
+            ExportRequest {
+                branch: Some("main".to_owned()),
+                type_names: Vec::new(),
+            },
+        )
+    };
+    let baseline = || {
+        post(
+            "/graphs/g8/changes/baseline",
+            omnigraph_server::api::ChangeBaselineRequest::default(),
+        )
+    };
+    let poll = |position: &str| {
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(format!("/graphs/g8/changes?{position}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let load = async |size: usize| {
+        let photo = format!(
+            "base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(vec![0; size])
+        );
+        let request = IngestRequest {
+            branch: Some("main".to_owned()),
+            from: None,
+            mode: LoadMode::Replace,
+            data: serde_json::json!({"type":"Person","data":{"name":"a","photo":photo}})
+                .to_string(),
+        };
+        let (status, body) = json_response(&app, post("/graphs/g8/load", request)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        photo
     };
 
     let mut held = Vec::new();
     for index in 0..8 {
         let response = app
             .clone()
-            .oneshot(request(&format!("g{index}")))
+            .oneshot(export(&format!("g{index}")))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         held.push(response);
     }
 
-    let refused = app.clone().oneshot(request("g8")).await.unwrap();
-    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
-    let error: ErrorOutput = serde_json::from_slice(&body).unwrap();
-    let limit = error.resource_limit.expect("typed process queue ceiling");
-    assert_eq!(limit.resource, "stream_export_transport_bytes");
-    assert_eq!((limit.limit, limit.actual), (2_097_152, 2_359_296));
+    // An image that fits in one base64 chunk can advance the feed even
+    // with every reservation held. One more byte requires a stream.
+    let cursor = |page: &Value| format!("cursor={}", page["cursor"].as_str().unwrap());
+    let (status, start) = json_response(&app, poll("start=now")).await;
+    assert_eq!(status, StatusCode::OK, "{start}");
+    let raw_chunk = omnigraph::db::EXPORT_CHUNK_MAX_BYTES / 4 * 3;
+    let small = load(raw_chunk).await;
+    let (status, direct) = json_response(&app, poll(&cursor(&start))).await;
+    assert_eq!(status, StatusCode::OK, "{direct}");
+    assert_eq!(
+        direct["blocks"][0]["changes"][0]["after"]["properties"]["photo"],
+        small
+    );
+    let position = cursor(&direct);
+    let large = load(raw_chunk + 1).await;
+    for attempt in [export("g8"), baseline(), poll(&position)] {
+        let refused = app.clone().oneshot(attempt).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(refused.headers()["retry-after"], "60");
+        let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
+        let error: ErrorOutput = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error.code, Some(ErrorCode::TooManyRequests));
+        let disposition = error.disposition.unwrap();
+        assert_eq!(disposition.effects, DispositionEffects::None);
+        assert_eq!(disposition.action, DispositionAction::Retry);
+        assert!(error.resource_limit.is_none());
+    }
 
-    drop(held);
-    let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let response = app.clone().oneshot(request("g8")).await.unwrap();
-            if response.status() == StatusCode::OK {
-                break response;
+    // The same cursor must succeed when just one slot is free.
+    drop(held.pop().unwrap());
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let receive = async |request: Request<Body>| {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            let mut bytes = Vec::new();
+            while let Some(chunk) = stream.try_next().await.unwrap() {
+                bytes.extend_from_slice(&chunk);
             }
-            assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-            drop(response);
-            tokio::task::yield_now().await;
-        }
+            bytes
+        };
+        let replay: Value = serde_json::from_slice(&receive(poll(&position)).await).unwrap();
+        assert_eq!(
+            replay["blocks"][0]["changes"][0]["after"]["properties"]["photo"],
+            large
+        );
+        assert_ne!(cursor(&replay), position);
+        receive(export("g8")).await;
+        receive(baseline()).await;
     })
     .await
-    .expect("disconnecting every held body must release the process queue budget");
-    to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    .expect("each response must return its reservation for the next stream");
 }
 
 #[tokio::test]

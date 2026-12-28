@@ -92,11 +92,14 @@ the encoded bytes. The CLI checks a complete page before printing
 that page. Earlier pages may have printed if a later page fails.
 Keep only a position saved with its effects. Use `--max-spool-bytes N`
 for the local temporary file. It defaults to 89,478,488 bytes per page.
-Zero prevents payload writes to disk. Managed connections retain an
+Zero prevents payload writes to disk. The CLI opens the file only for
+encoded bytes that fit the budget. Managed connections retain an
 8 MiB limit on the rest of the page. Lowering `--limit` cannot split
 one change. A first-page `--json` refusal returns an error document on
 stdout. Check the exit status before using any position. A scratch
 refusal reports `resource_limit` and needs a changed allowance.
+For a busy response stream (`429 too_many_requests`), honor
+`Retry-After` and retry from the same position.
 
 ## Compare two points or review a branch
 

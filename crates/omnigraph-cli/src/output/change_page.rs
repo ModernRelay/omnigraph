@@ -157,7 +157,7 @@ impl Input {
             self.prefix.extend_from_slice(bytes);
             return Ok(());
         }
-        let mut reader = Reader::new(self.limit, self.max_spool_bytes)?;
+        let mut reader = Reader::new(self.limit, self.max_spool_bytes);
         reader.push(&self.prefix).await?;
         self.prefix = Vec::new();
         reader.push(bytes).await?;
@@ -214,7 +214,7 @@ struct Reader {
     frame: Vec<u8>,
     start: Option<usize>,
     escaped: bool,
-    scratch: tokio::io::BufWriter<tokio::fs::File>,
+    scratch: Option<tokio::io::BufWriter<tokio::fs::File>>,
     written: u64,
     ranges: HashMap<usize, Range<u64>>,
     pending: Option<(usize, u64)>,
@@ -223,25 +223,20 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(max: Option<usize>, max_spool_bytes: u64) -> Result<Self> {
-        Ok(Self {
+    fn new(max: Option<usize>, max_spool_bytes: u64) -> Self {
+        Self {
             max,
             max_spool_bytes,
             frame: Vec::new(),
             start: None,
             escaped: false,
-            // Small fields share a bounded write buffer. Seeking to
-            // restore an ordinary string flushes it before the read.
-            scratch: tokio::io::BufWriter::with_capacity(
-                CHUNK,
-                tokio::fs::File::from_std(tempfile::tempfile()?),
-            ),
+            scratch: None,
             written: 0,
             ranges: HashMap::new(),
             pending: None,
             buffer: Vec::with_capacity(CHUNK),
             decoded: vec![0; CHUNK / 4 * 3],
-        })
+        }
     }
 
     async fn push(&mut self, mut chunk: &[u8]) -> Result<()> {
@@ -261,9 +256,15 @@ impl Reader {
                 }
                 let last = chunk[0] == b'"';
                 if chunk[0] == b'\\' || !self.canonical(last) {
-                    self.restore(offset..self.written).await?;
-                    self.written = offset;
-                    self.scratch.seek(SeekFrom::Start(offset)).await?;
+                    if self.written != offset {
+                        self.restore(offset..self.written).await?;
+                        self.scratch
+                            .as_mut()
+                            .ok_or_else(invalid)?
+                            .seek(SeekFrom::Start(offset))
+                            .await?;
+                        self.written = offset;
+                    }
                     self.frame.append(&mut self.buffer);
                     self.start = Some(at);
                     self.pending = None;
@@ -329,15 +330,18 @@ impl Reader {
         if self.max.is_some_and(|limit| end > limit) {
             return Err(exceeded());
         }
-        if n != 0 {
-            self.scratch.seek(SeekFrom::Start(range.start)).await?;
-            self.frame.resize(end, 0);
-            self.scratch.read_exact(&mut self.frame[start..]).await?;
-        }
+        // Seeking flushes any buffered writes before the read.
+        let scratch = self.scratch.as_mut().ok_or_else(invalid)?;
+        scratch.seek(SeekFrom::Start(range.start)).await?;
+        self.frame.resize(end, 0);
+        scratch.read_exact(&mut self.frame[start..]).await?;
         Ok(())
     }
 
     async fn transfer(&mut self) -> Result<()> {
+        if self.buffer.is_empty() {
+            return Ok(());
+        }
         let size = self
             .written
             .checked_add(self.buffer.len() as u64)
@@ -350,7 +354,16 @@ impl Reader {
             )
             .into());
         }
-        self.scratch.write_all(&self.buffer).await?;
+        // An ordinary page can cross the parsing threshold without
+        // needing a temporary file. Open one only for admitted bytes.
+        let scratch = match &mut self.scratch {
+            Some(writer) => writer,
+            slot @ None => slot.insert(tokio::io::BufWriter::with_capacity(
+                CHUNK,
+                tokio::fs::File::from_std(tempfile::tempfile()?),
+            )),
+        };
+        scratch.write_all(&self.buffer).await?;
         self.written = size;
         self.buffer.clear();
         Ok(())
@@ -398,8 +411,9 @@ impl Reader {
             return Received::checked(page, None);
         }
 
-        self.scratch.flush().await?;
-        let file = self.scratch.into_inner().into_std().await;
+        let mut scratch = self.scratch.ok_or_else(invalid)?;
+        scratch.flush().await?;
+        let file = scratch.into_inner().into_std().await;
         Received::checked(page, Some(Payloads { file, fields }))
     }
 }
@@ -560,7 +574,7 @@ mod tests {
     use serde_json::json;
 
     async fn read(bytes: &[u8], step: usize) -> Result<Received<CommitChangesOutput>> {
-        let mut reader = Reader::new(Some(4096), crate::client::DEFAULT_SPOOL_BYTES)?;
+        let mut reader = Reader::new(Some(4096), crate::client::DEFAULT_SPOOL_BYTES);
         for chunk in bytes.chunks(step) {
             reader.push(chunk).await?;
         }
@@ -580,6 +594,38 @@ mod tests {
                 }
             }],"next_page_token":"t"
         })
+    }
+
+    #[tokio::test]
+    async fn change_page_opens_scratch_only_for_admitted_bytes() {
+        // The example includes empty base64 values. The escaped string
+        // leaves candidate mode before any bytes need to be restored.
+        let text = "x".repeat(crate::client::MANAGED_JSON_BYTES);
+        let expected = example(&text, "base64:abc\n");
+        let wire = serde_json::to_vec(&expected).unwrap();
+        let mut input = Input::new(None, 0);
+        let (prefix, tail) = wire.split_at(crate::client::MANAGED_JSON_BYTES);
+        input.push(prefix).await.unwrap();
+        assert!(input.spill.is_none());
+        input.push(tail).await.unwrap();
+        assert!(input.spill.as_ref().unwrap().scratch.is_none());
+        let page = input.finish::<CommitChangesOutput>().await.unwrap();
+        assert!(page.payloads.is_none());
+        let mut output = Vec::new();
+        write_change_page_json(&page, &mut output).unwrap();
+        assert!(serde_json::from_slice::<serde_json::Value>(&output).unwrap() == expected);
+
+        let mut reader = Reader::new(None, 0);
+        let error = reader.push(br#""base64:YQ==""#).await.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<OmniError>(),
+            Some(OmniError::ResourceLimitExceeded {
+                limit: 0,
+                actual: 4,
+                ..
+            })
+        ));
+        assert!(reader.scratch.is_none());
     }
 
     #[tokio::test]
@@ -735,7 +781,7 @@ mod tests {
             let expected: api::CommitChangesOutput = serde_json::from_slice(&wire).unwrap();
             let metadata = wire.len() - chunk.len() * 4;
             for max in [None, Some(metadata), Some(metadata - 1)] {
-                let mut input = Reader::new(max, crate::client::DEFAULT_SPOOL_BYTES).unwrap();
+                let mut input = Reader::new(max, crate::client::DEFAULT_SPOOL_BYTES);
                 let result = async {
                     for frame in wire.chunks(CHUNK - 3) {
                         input.push(frame).await?;
@@ -786,7 +832,7 @@ mod tests {
             let trailer = page.to_string();
             page["blocks"] = json!([empty, block]);
             let wire = serde_json::to_vec(&page).unwrap();
-            let mut reader = Reader::new(Some(4096), crate::client::DEFAULT_SPOOL_BYTES).unwrap();
+            let mut reader = Reader::new(Some(4096), crate::client::DEFAULT_SPOOL_BYTES);
             for part in wire.chunks(CHUNK - 1) {
                 reader.push(part).await.unwrap();
             }

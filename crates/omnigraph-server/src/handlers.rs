@@ -1547,7 +1547,8 @@ fn redact_blob_api_error(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Export authority conflict", body = ErrorOutput),
-        (status = 413, description = "Export cut or transport capacity exhausted", body = ErrorOutput),
+        (status = 413, description = "Export cut exceeds a resource limit", body = ErrorOutput),
+        (status = 429, description = "All response streams are busy", body = ErrorOutput),
         (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
@@ -1581,11 +1582,7 @@ pub(crate) async fn server_export(
     )?;
     // Reserve the response transport before the cut, so that clients waiting for
     // process memory never hold graph authority. Both finish before the 200 headers.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let cut = handle
         .engine
         .capture_served_export_cut(&branch, &request.type_names)
@@ -4636,11 +4633,7 @@ async fn stream_changes<Fut>(
 where
     Fut: std::future::Future<Output = omnigraph::error::Result<()>> + Send + 'static,
 {
-    let lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let lease = state.export_transport.reserve().await?;
     let body = export_transport::json_page(lease, stream, write)
         .await
         .map_err(change_route_error)?;
@@ -5213,7 +5206,8 @@ pub(crate) async fn server_changes_feed(
         (status = 401, description = "Unauthorized", body = api::ChangeErrorOutput),
         (status = 403, description = "Forbidden", body = api::ChangeErrorOutput),
         (status = 404, description = "Branch not found", body = api::ChangeErrorOutput),
-        (status = 413, description = "Baseline cut or transport capacity exhausted", body = api::ChangeErrorOutput),
+        (status = 413, description = "Baseline cut exceeds a resource limit", body = api::ChangeErrorOutput),
+        (status = 429, description = "All response streams are busy", body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while capturing the baseline", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required", body = api::ChangeErrorOutput),
     ),
@@ -5245,11 +5239,7 @@ pub(crate) async fn server_changes_baseline(
         },
     )?;
     // Transport first, then the cut, as in `server_export`.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let scope = api::change_scope(&request.kind, &request.r#type, &request.op);
     let (handshake, cut) = handle
         .engine

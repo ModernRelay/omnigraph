@@ -6768,7 +6768,7 @@
             }
           },
           "413": {
-            "description": "Baseline cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit",
+            "description": "Baseline cut exceeds a resource limit; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -6789,7 +6789,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9137,7 +9137,7 @@
             }
           },
           "413": {
-            "description": "Export cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit",
+            "description": "Export cut exceeds a resource limit; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9179,7 +9179,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {

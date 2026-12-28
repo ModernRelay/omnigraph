@@ -50,9 +50,13 @@ as an empty change.
 One update can carry several Blobs in each image. Lowering `--limit`
 cannot split an update. Read the whole page before saving its position.
 Even an HTTP 200 response can break halfway through a value.
+When all [response streams](../deployment.md#admission-limits) are busy,
+the server can return `429 too_many_requests` before sending a page.
+Honor `Retry-After` and retry from the same cursor or page token.
 
 For `commit changes`, `diff`, `branch diff` and `changes poll`, the CLI
-can spool base64 to a temporary file. The default 89,478,488 bytes per
+can spool base64 to a temporary file. It opens the file only when it
+has encoded bytes to store within the budget. The default 89,478,488 bytes per
 page fit two encoded 32 MiB values. Set `--max-spool-bytes` to zero
 to keep payloads off disk or raise it if you have room. This example
 allows 256 MiB. Managed connections limit the remaining fields to 8 MiB.
