@@ -935,6 +935,9 @@ async fn test_snapshot_open_sub_table() {
     let snap = mc.snapshot();
     let person_ds = snap.open_dataset("node:Person").await.unwrap();
 
+    let session = person_ds.dataset.session();
+    assert!(!Arc::ptr_eq(&session, &mc.control_session()));
+    assert_eq!(session.file_metadata_cache().capacity_bytes(), Some(0));
     assert_eq!(person_ds.schema().fields.len(), 3);
     assert_eq!(person_ds.count_rows(None).await.unwrap(), 0);
 }

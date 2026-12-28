@@ -207,6 +207,37 @@ async fn append_only_fast_forward_merge_is_a_pointer_switch() {
     );
 }
 
+/// The pure-insert proof follows the source's commits by the transactions
+/// their manifests record, whatever Lance named those transactions' files, so
+/// the pointer switch still applies.
+#[tokio::test]
+async fn pointer_switch_proof_follows_recorded_transactions_not_file_names() {
+    use omnigraph_core::staging::transaction_fixture::{Edit, edit};
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let main = init_and_load(&dir).await;
+    main.branch_create("feature").await.unwrap();
+    let feature = helpers::session(Omnigraph::open(uri).await.unwrap());
+    append_new_persons(&feature, "feature", 1).await;
+    let table = open_pinned_dataset_for_test(&main, "feature", "node:Person").await;
+    drop(feature);
+    drop(main);
+    edit(&table, Edit::FileName).await;
+
+    let main = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let probes = MergeWriteProbes::default();
+    let outcome = with_merge_write_probes(probes.clone(), main.branch_merge("feature", "main"))
+        .await
+        .unwrap();
+    assert_eq!(outcome.outcome, MergeOutcome::FastForward);
+    assert_eq!(
+        probes.table_walk_interval_count(),
+        0,
+        "a proven pointer switch bypasses the general three-way table walk"
+    );
+}
+
 /// A lazy target adopts the exact source endpoint after main advances.
 /// A subsequent target write stages its own pin and leaves the source's.
 #[tokio::test]

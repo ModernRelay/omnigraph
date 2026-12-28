@@ -7,7 +7,9 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::staging::required_transaction;
 use futures::StreamExt;
+use lance::dataset::transaction::Transaction;
 use lance::index::DatasetIndexExt;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
@@ -1272,15 +1274,15 @@ pub(crate) async fn capture_dataset_paths(
                 .join("_transactions")
                 .join(transaction.as_str()),
         );
-        if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?
-            .as_ref()
-            .and_then(deleted_ids_record)
-        {
-            snapshot.insert(location, local, probe_join(&base, &relative));
-        }
+    }
+    if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
+        .read_transaction()
+        .await
+        .map_err(OmniError::storage)?
+        .as_ref()
+        .and_then(deleted_ids_record)
+    {
+        snapshot.insert(location, local, probe_join(&base, &relative));
     }
     for index in dataset
         .load_indices()
@@ -2393,10 +2395,14 @@ async fn trace_table(
             continue;
         };
         cost.table_opens += 1;
+        let transaction = recorded_transaction(&handle, cost).await?;
         if pins.detached.contains_key(&root) {
-            pins.check_transaction(root, &db.storage().transaction_identity(&handle)?.uuid)?;
+            pins.check_transaction(
+                root,
+                &required_transaction(root, transaction.as_ref())?.uuid,
+            )?;
         }
-        trace_root(plan, &handle, cost).await?;
+        trace_root(plan, &handle, transaction.as_ref(), cost).await?;
     }
     let outside = judge_outside(
         db,
@@ -2580,9 +2586,17 @@ struct Traced {
 async fn trace_root(
     plan: &mut TableCollectionPlan,
     handle: &SnapshotHandle,
+    transaction: Option<&Transaction>,
     cost: &mut CollectorCost,
 ) -> Result<()> {
-    let paths = referenced_paths(handle, Fate::Kept, &mut plan.pending_blob_ends, cost).await?;
+    let paths = referenced_paths_with(
+        handle,
+        transaction,
+        Fate::Kept,
+        &mut plan.pending_blob_ends,
+        cost,
+    )
+    .await?;
     plan.referenced_paths.extend(paths.iter().cloned());
     plan.marked_paths.extend(paths);
     plan.borrowed_origins
@@ -2618,22 +2632,28 @@ async fn discover_published(
                 published.remove(&version);
                 break;
             };
-            let link = db.storage().transaction_identity(&handle)?;
+            let transaction = recorded_transaction(&handle, cost).await?;
+            let link = required_transaction(version, transaction.as_ref())?;
             pins.check_transaction(version, &link.uuid)?;
             walk.push(version);
             cost.table_opens += 1;
             if plan.roots.contains(&version) {
-                trace_root(plan, &handle, cost).await?;
+                trace_root(plan, &handle, transaction.as_ref(), cost).await?;
             } else {
                 // A published link that is not a root is swept.
-                let paths =
-                    referenced_paths(&handle, Fate::Removed, &mut plan.pending_blob_ends, cost)
-                        .await?;
+                let paths = referenced_paths_with(
+                    &handle,
+                    transaction.as_ref(),
+                    Fate::Removed,
+                    &mut plan.pending_blob_ends,
+                    cost,
+                )
+                .await?;
                 plan.referenced_paths.extend(paths.iter().cloned());
                 traced.swept_paths.extend(paths);
             }
             traced.versions.insert(version);
-            if !link.base_is_detached() {
+            if !crate::staging::is_detached_version(link.read_version) {
                 break;
             }
             version = link.read_version;
@@ -2733,11 +2753,7 @@ async fn judge_outside(
             continue;
         };
         cost.table_opens += 1;
-        let transaction = handle
-            .dataset()
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?;
+        let transaction = recorded_transaction(&handle, cost).await?;
         let verdict = match transaction
             .as_ref()
             .and_then(StagingWitness::from_transaction)
@@ -2749,8 +2765,14 @@ async fn judge_outside(
             Some(witness) => judge_staging(&witness, views, post_inventory_live).await?,
         };
         // Judged before it is read: the verdict decides what the read proves.
-        let paths =
-            referenced_paths(&handle, verdict.fate(), &mut plan.pending_blob_ends, cost).await?;
+        let paths = referenced_paths_with(
+            &handle,
+            transaction.as_ref(),
+            verdict.fate(),
+            &mut plan.pending_blob_ends,
+            cost,
+        )
+        .await?;
         plan.referenced_paths.extend(paths.iter().cloned());
         outside.unpublished.insert(*version, paths);
         if !matches!(verdict, StagingVerdict::Dead(_)) {
@@ -3058,6 +3080,34 @@ async fn referenced_paths(
     pending_blob_ends: &mut BTreeMap<String, u64>,
     cost: &mut CollectorCost,
 ) -> Result<BTreeSet<String>> {
+    let transaction = recorded_transaction(handle, cost).await?;
+    referenced_paths_with(handle, transaction.as_ref(), fate, pending_blob_ends, cost).await
+}
+
+/// The transaction a version's manifest records, read once per visit of the
+/// version: the caller derives the identity and the paths from the one read.
+async fn recorded_transaction(
+    handle: &SnapshotHandle,
+    cost: &mut CollectorCost,
+) -> Result<Option<Transaction>> {
+    let manifest = handle.dataset().manifest();
+    if manifest.transaction_file.is_some() || manifest.transaction_section.is_some() {
+        cost.transaction_reads += 1;
+    }
+    handle
+        .dataset()
+        .read_transaction()
+        .await
+        .map_err(OmniError::storage)
+}
+
+async fn referenced_paths_with(
+    handle: &SnapshotHandle,
+    transaction: Option<&Transaction>,
+    fate: Fate,
+    pending_blob_ends: &mut BTreeMap<String, u64>,
+    cost: &mut CollectorCost,
+) -> Result<BTreeSet<String>> {
     let dataset = handle.dataset();
     let manifest = dataset.manifest();
     let mut paths = BTreeSet::new();
@@ -3097,16 +3147,9 @@ async fn referenced_paths(
     }
     if let Some(transaction_file) = &manifest.transaction_file {
         paths.insert(format!("_transactions/{transaction_file}"));
-        cost.transaction_reads += 1;
-        if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?
-            .as_ref()
-            .and_then(deleted_ids_record)
-        {
-            paths.insert(relative);
-        }
+    }
+    if let Some(DeletedIdsRecord::Spilled(relative)) = transaction.and_then(deleted_ids_record) {
+        paths.insert(relative);
     }
     let indices = dataset.load_indices().await.map_err(OmniError::storage)?;
     cost.index_reads += 1;
@@ -3660,9 +3703,15 @@ mod path_probe_tests {
         let current = SnapshotHandle::new(current);
         let mut cost = CollectorCost::default();
         let mut plan = TableCollectionPlan::default();
-        trace_root(&mut plan, &current, &mut cost).await.unwrap();
+        let tx = recorded_transaction(&current, &mut cost).await.unwrap();
+        trace_root(&mut plan, &current, tx.as_ref(), &mut cost)
+            .await
+            .unwrap();
         assert_eq!(plan.pending_blob_ends[packed], fixture.sizes[0] as u64);
-        trace_root(&mut plan, &retained, &mut cost).await.unwrap();
+        let tx = recorded_transaction(&retained, &mut cost).await.unwrap();
+        trace_root(&mut plan, &retained, tx.as_ref(), &mut cost)
+            .await
+            .unwrap();
         assert_eq!(plan.pending_blob_ends[packed], packed_size);
         for relative in [packed, fixture.independent.first().unwrap()] {
             let path = fixture.root.join(relative);
@@ -3681,8 +3730,14 @@ mod path_probe_tests {
                     location: fixture.location(),
                     ..Default::default()
                 };
-                trace_root(&mut plan, &retained, &mut cost).await.unwrap();
-                trace_root(&mut plan, &current, &mut cost).await.unwrap();
+                let tx = recorded_transaction(&retained, &mut cost).await.unwrap();
+                trace_root(&mut plan, &retained, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
+                let tx = recorded_transaction(&current, &mut cost).await.unwrap();
+                trace_root(&mut plan, &current, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
                 assert_eq!(plan.pending_blob_ends[packed], packed_size);
                 let before = listed(&fixture.root);
                 let listings = cost.listings;
@@ -3893,7 +3948,10 @@ mod path_probe_tests {
             };
             for root in roots {
                 let handle = SnapshotHandle::new(fixture.versions[*root].clone());
-                trace_root(&mut plan, &handle, &mut cost).await.unwrap();
+                let tx = recorded_transaction(&handle, &mut cost).await.unwrap();
+                trace_root(&mut plan, &handle, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
             }
             let mut outside = Outside {
                 linear: BTreeSet::new(),

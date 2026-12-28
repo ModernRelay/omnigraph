@@ -48,13 +48,6 @@ mod lower;
 mod operators;
 pub(crate) mod plan_source;
 mod planned_scans;
-/// The push-based pipeline for change-feed and merge plans; the planner's
-/// registry routes neither operation to it.
-#[expect(
-    dead_code,
-    reason = "change-feed and merge plans have no engine callers; reads run through engine/run.rs"
-)]
-pub(crate) mod push;
 mod report;
 mod run;
 mod scan;

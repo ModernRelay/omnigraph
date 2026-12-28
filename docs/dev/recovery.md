@@ -21,9 +21,10 @@ recovery audit. Table pins are not promoted onto linear history. A manifest with
 Every table effect is a detached commit of the table's pinned base, and the
 branch's `__manifest` registration names it as the pin
 `(published_dataset_version, staged_version, transaction_uuid)`. The pin is
-final: readers open `staged_version` and check that its transaction file
-carries `transaction_uuid`, nothing replays the commit onto the table's
-linear history, and the linear HEAD stays at the table's creation version.
+final. Readers open `staged_version` and check `transaction_uuid` against the
+[transaction Lance records](lance-fences.md#detached-commits). A missing
+record or a mismatched UUID refuses the open. Nothing replays the commit
+onto linear history. The linear HEAD stays at the table's creation version.
 Each registration records that stopping point as
 `omnigraph.last_linear_version` (`TableVersionMetadata`,
 `crates/omnigraph-core/src/metadata.rs`); a row at or below it that names no

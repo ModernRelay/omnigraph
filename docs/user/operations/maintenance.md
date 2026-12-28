@@ -182,24 +182,21 @@ guessed replacement; see [unsupported inventory](upgrade.md#unsupported-index-in
 
 ## Cleanup
 
-Cleanup is a tracing collector over the graph's table storage. Every table write
-is a detached Lance commit that a graph commit pins, so what a table keeps is
-decided by which graph commits the run retains. Per live branch the run computes
-the graph commits its policy keeps, takes the table versions those commits pin
-as roots, marks every file the root manifests reference (base and overlay data
-files, deletion files, index directories, transaction files), and deletes
-unretained table versions and the files only they reference. Selected merge
-bases that remain eligible and valid native tagged snapshots are retained in addition to the versions
-selected by the policy. Historical table lifetimes participate even after a type
-is dropped or its name is re-added under a new identity. Blob sidecars follow
-their parent data file's reachability.
+For each live branch, `omnigraph cleanup` traces the table versions pinned
+by retained graph commits, eligible merge bases and valid native tags. It
+keeps their data and overlay files, deletion files, index directories and
+transaction files. Blob sidecars follow their parent data file. Dropping a
+type or reusing its name leaves its retained history intact.
 
-`omnigraph cleanup` is the supported way to reclaim storage from a graph.
-Lance 15's dataset cleanup retains every detached version. Only Omnigraph
-can determine which table versions a retained graph snapshot needs. Use graph
-cleanup for the catalog and all of its tables. If an external tool has removed
-versions or files, stop writes and check the affected snapshots. Restore the
-graph from a verified backup if data is missing.
+Cleanup checks each pinned detached version against the transaction Lance
+records. The file name can differ from the transaction ID. A missing or
+mismatched record stops cleanup before it can sweep that table.
+
+Use graph cleanup for the catalog and all its tables. It removes unretained
+versions and the files only they reference. Lance 15's dataset cleanup keeps
+every detached version. If another tool removed versions or files, stop
+writes, check the affected snapshots and restore from a verified backup if
+data is missing.
 
 A table version no graph commit ever named is unpublished staging: a write
 in flight, or one that failed before its publication. Unless a native tag

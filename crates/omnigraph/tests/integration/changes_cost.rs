@@ -13,8 +13,8 @@
 //!
 //!  * dataset opens per page — at most parent + child of each changed
 //!    interval; an untouched table contributes zero opens;
-//!  * candidate transaction reads — exactly one for an adjacent interval and
-//!    zero for a wider interval (fallback happens before history I/O);
+//!  * transaction operations inspected after pin verification — exactly one
+//!    for an adjacent interval and zero for a wider interval;
 //!  * pruned-path data reads — flat in dataset extent without index coverage;
 //!  * fragment-metadata steps — logarithmic lookup plus touched fragments, not
 //!    a walk of the complete parent/child manifests;
@@ -32,6 +32,66 @@ use omnigraph::changes::ChangeFeedScope;
 use omnigraph::db::{Omnigraph, ReadTarget};
 use omnigraph::loader::LoadMode;
 use omnigraph_compiler::ir::ParamMap;
+
+/// A commit's adjacent interval is proved by the transaction its child
+/// manifest records, whatever Lance named that transaction's file: the page
+/// uses that same record to plan the interval.
+#[tokio::test]
+async fn changes_page_proves_adjacency_by_the_recorded_transaction_not_its_file_name() {
+    use omnigraph_core::staging::transaction_fixture::{Edit, edit};
+
+    cost_harness(async {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(
+                uri,
+                "node Person {\n    name: String @key\n    age: I32?\n}\n",
+            )
+            .await
+            .unwrap(),
+        );
+        db.load_with_receipt(
+            "main",
+            r#"{"type":"Person","data":{"name":"a","age":1}}"#,
+            LoadMode::Replace,
+        )
+        .await
+        .unwrap();
+        let updated = db
+            .load_with_receipt(
+                "main",
+                r#"{"type":"Person","data":{"name":"a","age":2}}"#,
+                LoadMode::Replace,
+            )
+            .await
+            .unwrap();
+        let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+        drop(db);
+        edit(&table, Edit::FileName).await;
+
+        let db = helpers::session(Omnigraph::open(uri).await.unwrap());
+        let (page, io) = measure(db.commit_changes_page(
+            &updated.commit.graph_commit_id,
+            &ChangeFeedScope::default(),
+            None,
+            Some(10),
+            None,
+        ))
+        .await;
+        let page = page.unwrap();
+        assert_eq!(
+            page.block.changes.len(),
+            1,
+            "the commit is a one-row update"
+        );
+        assert_eq!(
+            io.candidate_transaction_reads, 1,
+            "the child's recorded transaction proves the adjacent interval"
+        );
+    })
+    .await;
+}
 
 /// One page over a Δ=1 update commit: opens stay bounded by the changed
 /// interval AND the data-read term stays flat in the changed table's physical
@@ -1052,6 +1112,10 @@ fn assert_targeted_diff_reads(curve: &[(u64, IoCounts)], max_reads: u64) {
     for (rows_per_load, io) in curve {
         assert_eq!(io.change_intervals_row_identity, 1);
         assert_eq!(io.change_intervals_exact_merge, 0);
+        assert_eq!(
+            io.candidate_transaction_reads, 0,
+            "the pin ruled out adjacency"
+        );
         assert_eq!(io.change_images_materialized, 20);
         assert_eq!(io.candidate_fragment_metadata_steps, 6);
         assert!(
