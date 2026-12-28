@@ -7207,3 +7207,41 @@ fn every_method_named(trait_file: &str, trait_name: &str, impls: &[(&str, &str)]
         );
     }
 }
+
+#[test]
+fn a_physical_plan_has_one_executor_issue_1263() {
+    let src = engine_src_root();
+    let mut walks = BTreeSet::new();
+    let mut decomposed = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, false) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        for implementation in impl_blocks(&ast.items) {
+            if implementation
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| syn_path_ends_with(path, &["Lower"]))
+                && let Some(owner) = type_final_ident(&implementation.self_ty)
+            {
+                walks.insert((relative.clone(), owner.to_string()));
+            }
+        }
+        if let Some(calls) = call_inventory(&ast).counts.get("pipelines") {
+            decomposed.insert(relative, *calls);
+        }
+    }
+    assert_eq!(
+        walks,
+        BTreeSet::from([("engine/lower.rs".to_string(), "Walk".to_string())]),
+        "`Walk` is the one `impl Lower` of the engine: a physical node has one operator, and a \
+         second walk is a second executor"
+    );
+    assert_eq!(
+        decomposed,
+        BTreeMap::new(),
+        "the engine runs a plan through `PhysicalPlan::lower` and never builds from \
+         `PhysicalPlan::pipelines()`, the decomposition explain prints: an executor built on it \
+         is a second implementation of every node it runs"
+    );
+}
