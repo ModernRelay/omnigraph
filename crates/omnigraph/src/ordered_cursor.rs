@@ -42,7 +42,7 @@ use crate::table_store::TableStore;
 /// hydration streams through a byte-governed scan and hard-charges every
 /// retained batch, so an over-budget chunk is dropped mid-stream and retried
 /// with half the rows regardless of how it was planned.
-pub(crate) const HYDRATION_CHUNK_TARGET_BYTES: u64 = KEYED_WRITE_MAX_BYTES;
+const HYDRATION_CHUNK_TARGET_BYTES: u64 = KEYED_WRITE_MAX_BYTES;
 /// Hard retained-byte ceiling for one hydration chunk. Crossing it aborts
 /// the chunk's scan and halves the row count (down to one row, which is
 /// always accepted — a single indivisible row must hydrate whatever its
@@ -50,9 +50,9 @@ pub(crate) const HYDRATION_CHUNK_TARGET_BYTES: u64 = KEYED_WRITE_MAX_BYTES;
 /// what a merge may actually write). Peak resident hydration is therefore
 /// bounded by this ceiling plus one in-flight scanner batch for every data
 /// shape, including widths no sampling could have predicted.
-pub(crate) const HYDRATION_CHUNK_HARD_BYTES: u64 = 2 * KEYED_WRITE_MAX_BYTES;
+const HYDRATION_CHUNK_HARD_BYTES: u64 = 2 * KEYED_WRITE_MAX_BYTES;
 /// First-chunk row count before any width measurement exists.
-pub(crate) const HYDRATION_CHUNK_SEED_ROWS: usize = 4;
+const HYDRATION_CHUNK_SEED_ROWS: usize = 4;
 /// Row and decoded-byte targets for the hydration scan's emitted batches.
 /// Small batches make the hard charge granular: the accumulation check runs
 /// per batch, so the one uncharged in-flight batch stays near this byte
@@ -60,12 +60,12 @@ pub(crate) const HYDRATION_CHUNK_SEED_ROWS: usize = 4;
 const HYDRATION_SCAN_BATCH_ROWS: usize = 1024;
 pub(crate) const HYDRATION_SCAN_BATCH_BYTES: u64 = 8 * 1024 * 1024;
 
-pub(crate) fn row_id_at(batch: &RecordBatch, row: usize, id_col: &str) -> Result<String> {
+fn row_id_at(batch: &RecordBatch, row: usize, id_col: &str) -> Result<String> {
     row_id_ref(batch, row, id_col).map(str::to_string)
 }
 
 /// The id of `row` borrowed from `batch`, for a comparison that keeps no copy.
-pub(crate) fn row_id_ref<'a>(batch: &'a RecordBatch, row: usize, id_col: &str) -> Result<&'a str> {
+fn row_id_ref<'a>(batch: &'a RecordBatch, row: usize, id_col: &str) -> Result<&'a str> {
     let ids = batch
         .column_by_name(id_col)
         .ok_or_else(|| OmniError::manifest(format!("batch missing '{id_col}' column")))?

@@ -715,9 +715,6 @@ fn compiler_rejects_five_surveyed_lance_virtual_system_columns() {
         assert!(error.contains("reserved"), "unexpected error: {error}");
         assert!(error.contains(name), "unexpected error: {error}");
     }
-    // The engine drops exactly the names `is_system_column` matches from
-    // change images, export and push comparison. The match must stay exact,
-    // so a property a persisted contract may still declare is never hidden.
     for name in [
         "_row",
         "_rowdy",
@@ -726,7 +723,12 @@ fn compiler_rejects_five_surveyed_lance_virtual_system_columns() {
         "id",
         "rowid",
     ] {
-        assert!(!is_system_column(name), "Lance now reserves {name}");
+        assert!(
+            !is_system_column(name),
+            "Lance now reserves {name}: the engine drops every name `is_system_column` matches \
+             from change images, export and row comparison, so a property a persisted contract \
+             declares would be hidden"
+        );
     }
 }
 

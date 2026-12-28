@@ -68,7 +68,6 @@ base64 = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 tracing = { workspace = true }
-thiserror = { workspace = true }
 regex = { workspace = true }
 roaring = { workspace = true }
 tempfile = { workspace = true }
