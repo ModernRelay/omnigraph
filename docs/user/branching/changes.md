@@ -45,6 +45,34 @@ that crosses a schema boundary returns `409` with reason
 `schema_boundary`; take a new baseline instead of treating either response
 as an empty change.
 
+### Receiving large change images
+
+One update can carry several Blobs in each image. Lowering `--limit`
+cannot split an update. Read the whole page before saving its position.
+Even an HTTP 200 response can break halfway through a value.
+
+For `commit changes`, `diff`, `branch diff` and `changes poll`, the CLI
+can spool base64 to a temporary file. The default 89,478,488 bytes per
+page fit two encoded 32 MiB values. Set `--max-spool-bytes` to zero
+to keep payloads off disk or raise it if you have room. This example
+allows 256 MiB. Managed connections limit the remaining fields to 8 MiB.
+
+```bash
+omnigraph commit changes <commit-id> --target ./graph.omni --json --max-spool-bytes 268435456
+```
+
+With `--json`, errors go to stdout before any rows and to stderr once
+output starts. For a disk limit, `resource_limit` reports the bytes
+needed so far. The full page may need more. Discard incomplete output
+and retry from the last position you saved with its changes. Use
+`blob get` to download one value as raw bytes.
+
+In Rust, `collect_with_limit(max_change_bytes)` counts both images across
+all blocks of a prepared page. If the serialized changes exceed the limit,
+`collected_change_bytes` reports their total before collection reads
+deferred images. This excludes envelopes and memory overhead. Use
+`write_to` to stream. Ordinary `collect()` needs space for the full result.
+
 ## Compare copies in Rust
 
 The embedded Rust SDK can check a rebuilt graph against its source, even

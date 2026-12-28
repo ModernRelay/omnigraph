@@ -154,6 +154,37 @@ The CLI exposes `blob get` and `blob stat` for embedded and remote graphs. `get`
 
 `blob put` and `blob clear` (`crates/omnigraph-cli`) parse `--if-match` and check the put size before dispatch. The [CLI input rules](../user/blobs.md) describe which sources are captured and which are streamed. That bound is the put limit's fixed cap (`BLOB_WRITE_MAX_BYTES`), which a served caller can rely on without seeing the server's `write_max_bytes`; a direct-target put is then bounded by the process `write_max_bytes` in the engine, itself capped by the same constant for puts. The embedded arm calls the engine writes and renders a precondition failure through `engine_error_output`, the body a server answers; the served arm sends the raw `If-Match` value and the bytes once, with no retry. A served 412 whose only detail is `blob_precondition_failure` is a verified request precondition, so a single-request command exits 4, as for a graph-commit precondition; the embedded arm exits 4 too, because the engine's refusal precedes any effect.
 
+### Change images
+
+Keep `read:5`, `read:6`, `read:7` and `read:12` for Sync. A page can
+contain two complete images of a managed value. Select once on the
+accepted cut with `prepare_commit_changes`, `prepare_diff_page` or
+`prepare_change_feed`. Selection compares equal-length values exactly
+when their physical identities differ. A block holds the read protection
+needed by its remaining images. Polling reacquires capture for the
+next pair of pins before releasing its prior snapshot.
+
+Use `write_to` with a `ChangeBlockSink` for bounded delivery. Only a
+successful writer receives the next position. The collecting APIs
+still allocate complete results. The optional `collect_with_limit` checks
+the sum of the original packing charges for all blocks before fetching
+deferred images. A solo change can exceed its packing target and still
+face the collection limit. The JSON writers in `change_json.rs`
+preserve field order, including the distinct query and HTTP diff
+representations. A deferred response shares the export transport's
+process reservation. After headers, a producer error interrupts the body.
+Disconnect drops the writer. A held chunk owns its credit until drop.
+
+The CLI's `output/change_page.rs` reads small pages in memory.
+For a page above the response threshold, spool encoded suffixes to
+a temporary file and check the page before printing. The threshold
+applies to the whole page. Several small fields can cross it together.
+Seeking to restore an ordinary field flushes the buffered writes. The receiver checks `ChangePageLimits::max_spool_bytes` across
+both images. Only the row limit travels with the request. The disk
+budget defaults to `DEFAULT_SPOOL_BYTES` and is independent of
+`MANAGED_JSON_BYTES`. A valid large ordinary value can still exceed
+the latter. General query and MCP results retain their own limits.
+
 ## Maintenance and export
 
 Export emits managed values as base64 and whole-object external values as URI descriptors; a ranged external descriptor is refused, because a bare URI reloads as the whole object; change-feed images, the change-feed baseline and entity reads describe it as `{uri, offset, length}`. The streaming writer retains the ordinary fields of a row, one bounded stream buffer per populated small-value column and one large input range plus encoding scratch. The `export_jsonl` convenience method collects the complete output.

@@ -1555,6 +1555,161 @@ fn blob_write_args<'a>(verb: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
     args
 }
 
+/// Exercise a complete update whose two JSON images together exceed the
+/// ordinary response budget. The twins have independent commit ids, so use
+/// each arm's own continuation and compare every byte against the input.
+#[test]
+fn parity_blob_change_pages_preserve_both_images() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let p = blob_write_parity();
+    let path = p._temp.path().join("pair.bin");
+    let put = |value: &[u8]| {
+        std::fs::write(&path, value).unwrap();
+        let (l, r) = p.run(&blob_write_args("put", &["--file", path.to_str().unwrap()]));
+        [l, r].map(|out| {
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            parse_stdout_json(&out)["commit"]["graph_commit_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+    };
+    let before = vec![0xfe; 4 * 1024 * 1024 + 1];
+    let mut after = before.clone();
+    *after.last_mut().unwrap() = 1;
+    let [lb, rb] = put(&before);
+    let (l, r) = p.run(&["changes", "poll", "--start", "now", "--json"]);
+    let [lc, rc] = [l, r].map(|out| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        parse_stdout_json(&out)["cursor"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    });
+    let [left, right] = put(&after);
+    let before = format!("base64:{}", STANDARD.encode(before));
+    let after = format!("base64:{}", STANDARD.encode(after));
+    for (arm, local, remote) in [
+        (
+            "diff",
+            &[
+                "diff", "--from", &lb, "--to", &left, "--limit", "1", "--json",
+            ][..],
+            &[
+                "diff", "--from", &rb, "--to", &right, "--limit", "1", "--json",
+            ][..],
+        ),
+        (
+            "commit",
+            &["commit", "changes", &left, "--limit", "1", "--json"][..],
+            &["commit", "changes", &right, "--limit", "1", "--json"][..],
+        ),
+        (
+            "feed",
+            &["changes", "poll", "--cursor", &lc, "--limit", "1", "--json"][..],
+            &["changes", "poll", "--cursor", &rc, "--limit", "1", "--json"][..],
+        ),
+    ] {
+        // The storage allowance is per response page, shared by both
+        // images. A failed first page may publish neither rows nor a cursor.
+        let total = before.len() + after.len() - 2 * "base64:".len();
+        let short = (total - 1).to_string();
+        let limited = ["--max-spool-bytes", short.as_str()];
+        let (l, r) = run_twins(
+            &p.local,
+            &p.local_operator_home,
+            &p.server,
+            &[local, &limited].concat(),
+            &[remote, &limited].concat(),
+        );
+        for out in [l, r] {
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "{arm} accepted a short allowance"
+            );
+            // Before the first row, --json returns one failure document on
+            // stdout. A partial page or a second document must fail parsing.
+            let failure = parse_stdout_json(&out);
+            assert_eq!(failure["disposition"]["effects"], "none", "{arm}");
+            assert_eq!(failure["disposition"]["action"], "fix", "{arm}");
+            assert_eq!(failure["code"], "payload_too_large", "{arm}");
+            let reason = failure["error"].as_str().unwrap();
+            assert!(
+                reason.contains("scratch budget")
+                    && reason.contains(&short)
+                    && reason.contains("--max-spool-bytes"),
+                "{arm} {reason}"
+            );
+            assert_eq!(failure["resource_limit"]["limit"], total - 1, "{arm}");
+            assert_eq!(failure["resource_limit"]["actual"], total, "{arm}");
+            for key in [
+                "changes",
+                "blocks",
+                "next_page_token",
+                "cursor",
+                "caught_up",
+            ] {
+                assert!(
+                    failure.get(key).is_none(),
+                    "{arm} returned {key} after refusal"
+                );
+            }
+        }
+        let exact = total.to_string();
+        let limits = ["--max-spool-bytes", exact.as_str()];
+        for limits in [&[][..], &limits[..]] {
+            let (l, r) = run_twins(
+                &p.local,
+                &p.local_operator_home,
+                &p.server,
+                &[local, limits].concat(),
+                &[remote, limits].concat(),
+            );
+            for (out, commit) in [(l, &left), (r, &right)] {
+                assert!(
+                    out.status.success(),
+                    "{arm} {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                assert!(out.stdout.len() > 8 * 1024 * 1024);
+                let page = parse_stdout_json(&out);
+                assert!(page.get("next_page_token").is_none());
+                let block = if arm == "feed" {
+                    assert!(page["cursor"].as_str().is_some_and(|c| !c.is_empty()));
+                    assert_eq!(page["caught_up"], true);
+                    assert_eq!(page["blocks"].as_array().unwrap().len(), 1);
+                    &page["blocks"][0]
+                } else {
+                    &page
+                };
+                assert_eq!(
+                    (if arm == "diff" {
+                        &block["to_commit_id"]
+                    } else {
+                        &block["cause"]["graph_commit_id"]
+                    })
+                    .as_str(),
+                    Some(commit.as_str())
+                );
+                let changes = block["changes"].as_array().unwrap();
+                assert_eq!(changes.len(), 1);
+                assert_eq!(changes[0]["op"], "update");
+                assert!(changes[0]["before"]["properties"]["content"] == before);
+                assert!(changes[0]["after"]["properties"]["content"] == after);
+            }
+        }
+    }
+}
+
 #[test]
 fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     let p = blob_write_parity();

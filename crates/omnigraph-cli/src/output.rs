@@ -3,6 +3,9 @@
 
 use super::*;
 use crate::app::Completion;
+mod change_page;
+use change_page::{Payloads, Shape, Side};
+pub(crate) use change_page::{Received, receive, receive_embedded, send_chunk};
 use omnigraph_api_types::{BranchListOutput, CommitListOutput};
 
 pub(crate) fn graph_type_subject(type_key: &str) -> String {
@@ -1390,6 +1393,7 @@ pub(crate) fn write_change_cause_human(
 }
 
 fn write_entity_change_row(
+    payloads: Option<&Payloads>,
     change: &omnigraph_api_types::EntityChangeOutput,
     writer: &mut dyn Write,
 ) -> Result<()> {
@@ -1419,9 +1423,13 @@ fn write_entity_change_row(
     // previous output dropped them. Show inserted/deleted values, or the
     // changed keys of an update as `before -> after`.
     match (&change.before, &change.after) {
-        (None, Some(after)) => write_change_properties("  +", &after.properties, writer)?,
-        (Some(before), None) => write_change_properties("  -", &before.properties, writer)?,
-        (Some(before), Some(after)) => write_change_property_diff(before, after, writer)?,
+        (None, Some(after)) => {
+            write_change_properties("  +", &after.properties, Side::After, payloads, writer)?
+        }
+        (Some(before), None) => {
+            write_change_properties("  -", &before.properties, Side::Before, payloads, writer)?
+        }
+        (Some(before), Some(after)) => write_change_property_diff(before, after, payloads, writer)?,
         (None, None) => {}
     }
     Ok(())
@@ -1468,11 +1476,17 @@ const ABSENT_PROPERTY: &str = "<absent>";
 fn write_change_properties(
     marker: &str,
     properties: &serde_json::Value,
+    side: Side,
+    payloads: Option<&Payloads>,
     writer: &mut dyn Write,
 ) -> Result<()> {
     if let Some(map) = properties.as_object() {
         for (key, value) in map {
-            writeln!(writer, "{marker} {key}: {}", render_change_value(value))?;
+            write!(writer, "{marker} {key}: {}", render_change_value(value))?;
+            if let Some(p) = payloads {
+                p.write_suffix(side, key, writer)?;
+            }
+            writeln!(writer)?;
         }
     }
     Ok(())
@@ -1481,6 +1495,7 @@ fn write_change_properties(
 fn write_change_property_diff(
     before: &omnigraph_api_types::ChangeImageOutput,
     after: &omnigraph_api_types::ChangeImageOutput,
+    payloads: Option<&Payloads>,
     writer: &mut dyn Write,
 ) -> Result<()> {
     let (Some(before_map), Some(after_map)) =
@@ -1494,26 +1509,68 @@ fn write_change_property_diff(
     for key in keys {
         let before_value = before_map.get(key);
         let after_value = after_map.get(key);
-        if before_value != after_value {
+        if before_value != after_value
+            || !payloads.map(|p| p.equal(key)).transpose()?.unwrap_or(true)
+        {
             let before_str = before_value
                 .map(render_change_value)
                 .unwrap_or_else(|| ABSENT_PROPERTY.to_string());
             let after_str = after_value
                 .map(render_change_value)
                 .unwrap_or_else(|| ABSENT_PROPERTY.to_string());
-            writeln!(writer, "  {key}: {before_str} -> {after_str}")?;
+            write!(writer, "  {key}: {before_str}")?;
+            if let Some(p) = payloads {
+                p.write_suffix(Side::Before, key, writer)?;
+            }
+            write!(writer, " -> {after_str}")?;
+            if let Some(p) = payloads {
+                p.write_suffix(Side::After, key, writer)?;
+            }
+            writeln!(writer)?;
         }
     }
     Ok(())
 }
 
+pub(crate) fn write_change_page_json(
+    page: &Received<impl serde::Serialize>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    if let Some(p) = &page.payloads {
+        p.write_json(&page.page, Shape::Block, out)?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    write_json(&page.page, out)
+}
+
+fn write_change_json<W: Write>(
+    writer: &mut W,
+    change: &omnigraph_api_types::EntityChangeOutput,
+    indent: usize,
+    payloads: Option<&Payloads>,
+) -> Result<()> {
+    if let Some(p) = payloads {
+        let mut output = PrettyContinuation {
+            writer,
+            indent,
+            at_line_start: false,
+        };
+        p.write_json(change, Shape::Entity, &mut output)
+    } else {
+        write_pretty_inline(writer, change, indent)
+    }
+}
+
 pub(crate) fn write_commit_changes_human(
-    page: &omnigraph_api_types::CommitChangesOutput,
+    received: &Received<omnigraph_api_types::CommitChangesOutput>,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    let page = &received.page;
+    let payloads = received.payloads.as_ref();
     write_change_cause_human(&page.cause, writer)?;
     for change in &page.changes {
-        write_entity_change_row(change, writer)?;
+        write_entity_change_row(payloads, change, writer)?;
     }
     if let Some(next_page_token) = &page.next_page_token {
         writeln!(writer, "next_page_token: {}", next_page_token)?;
@@ -1596,8 +1653,10 @@ impl<W: Write> CommitChangesJsonStream<W> {
 
     pub(crate) fn write_page(
         &mut self,
-        page: &omnigraph_api_types::CommitChangesOutput,
+        received: &Received<omnigraph_api_types::CommitChangesOutput>,
     ) -> Result<()> {
+        let page = &received.page;
+        let payloads = received.payloads.as_ref();
         match &self.cause {
             None => {
                 self.writer.write_all(b"{\n  \"cause\": ")?;
@@ -1613,7 +1672,7 @@ impl<W: Write> CommitChangesJsonStream<W> {
                 self.writer.write_all(b",")?;
             }
             self.writer.write_all(b"\n    ")?;
-            write_pretty_inline(&mut self.writer, change, 4)?;
+            write_change_json(&mut self.writer, change, 4, payloads)?;
             self.first_change = false;
         }
         // Make the incremental behavior real even when stdout is a pipe: a
@@ -1655,8 +1714,10 @@ impl<W: Write> CommitChangesHumanStream<W> {
 
     pub(crate) fn write_page(
         &mut self,
-        page: &omnigraph_api_types::CommitChangesOutput,
+        received: &Received<omnigraph_api_types::CommitChangesOutput>,
     ) -> Result<()> {
+        let page = &received.page;
+        let payloads = received.payloads.as_ref();
         match &self.cause {
             None => {
                 write_change_cause_human(&page.cause, &mut self.writer)?;
@@ -1666,7 +1727,7 @@ impl<W: Write> CommitChangesHumanStream<W> {
             Some(_) => bail!("commit changes continuation changed its cause while auto-paginating"),
         }
         for change in &page.changes {
-            write_entity_change_row(change, &mut self.writer)?;
+            write_entity_change_row(payloads, change, &mut self.writer)?;
         }
         self.writer.flush()?;
         Ok(())
@@ -1703,12 +1764,13 @@ fn write_diff_endpoints_human(header: &DiffEndpointsHeader, writer: &mut dyn Wri
 }
 
 pub(crate) fn write_diff_human(
-    page: &omnigraph_api_types::DiffOutput,
+    received: &Received<omnigraph_api_types::DiffOutput>,
     writer: &mut dyn Write,
 ) -> Result<()> {
+    let page = &received.page;
     write_diff_endpoints_human(&DiffEndpointsHeader::of(page), writer)?;
     for change in &page.changes {
-        write_entity_change_row(change, writer)?;
+        write_entity_change_row(received.payloads.as_ref(), change, writer)?;
     }
     if let Some(next_page_token) = &page.next_page_token {
         writeln!(writer, "next_page_token: {}", next_page_token)?;
@@ -1734,7 +1796,11 @@ impl<W: Write> DiffJsonStream<W> {
         }
     }
 
-    pub(crate) fn write_page(&mut self, page: &omnigraph_api_types::DiffOutput) -> Result<()> {
+    pub(crate) fn write_page(
+        &mut self,
+        received: &Received<omnigraph_api_types::DiffOutput>,
+    ) -> Result<()> {
+        let page = &received.page;
         let header = DiffEndpointsHeader::of(page);
         match &self.header {
             None => {
@@ -1757,7 +1823,7 @@ impl<W: Write> DiffJsonStream<W> {
                 self.writer.write_all(b",")?;
             }
             self.writer.write_all(b"\n    ")?;
-            write_pretty_inline(&mut self.writer, change, 4)?;
+            write_change_json(&mut self.writer, change, 4, received.payloads.as_ref())?;
             self.first_change = false;
         }
         self.writer.flush()?;
@@ -1793,7 +1859,11 @@ impl<W: Write> DiffHumanStream<W> {
         }
     }
 
-    pub(crate) fn write_page(&mut self, page: &omnigraph_api_types::DiffOutput) -> Result<()> {
+    pub(crate) fn write_page(
+        &mut self,
+        received: &Received<omnigraph_api_types::DiffOutput>,
+    ) -> Result<()> {
+        let page = &received.page;
         let header = DiffEndpointsHeader::of(page);
         match &self.header {
             None => {
@@ -1804,7 +1874,7 @@ impl<W: Write> DiffHumanStream<W> {
             Some(_) => bail!("diff continuation changed its endpoints while auto-paginating"),
         }
         for change in &page.changes {
-            write_entity_change_row(change, &mut self.writer)?;
+            write_entity_change_row(received.payloads.as_ref(), change, &mut self.writer)?;
         }
         self.writer.flush()?;
         Ok(())
@@ -1855,8 +1925,10 @@ impl<W: Write> ChangeFeedJsonStream<W> {
 
     pub(crate) fn write_page(
         &mut self,
-        page: &omnigraph_api_types::ChangeFeedOutput,
+        received: &Received<omnigraph_api_types::ChangeFeedOutput>,
     ) -> Result<()> {
+        let page = &received.page;
+        let payloads = received.payloads.as_ref();
         if !self.started {
             self.writer.write_all(b"{\n  \"blocks\": [")?;
             self.started = true;
@@ -1888,7 +1960,7 @@ impl<W: Write> ChangeFeedJsonStream<W> {
                     self.writer.write_all(b",")?;
                 }
                 self.writer.write_all(b"\n        ")?;
-                write_pretty_inline(&mut self.writer, change, 8)?;
+                write_change_json(&mut self.writer, change, 8, payloads)?;
                 self.first_change = false;
             }
         }
@@ -1951,8 +2023,10 @@ impl<W: Write> ChangeFeedHumanStream<W> {
 
     pub(crate) fn write_page(
         &mut self,
-        page: &omnigraph_api_types::ChangeFeedOutput,
+        received: &Received<omnigraph_api_types::ChangeFeedOutput>,
     ) -> Result<()> {
+        let page = &received.page;
+        let payloads = received.payloads.as_ref();
         for block in &page.blocks {
             let same_block = match &self.current_cause {
                 Some(cause) if cause == &block.cause => true,
@@ -1970,7 +2044,7 @@ impl<W: Write> ChangeFeedHumanStream<W> {
                 self.wrote_block = true;
             }
             for change in &block.changes {
-                write_entity_change_row(change, &mut self.writer)?;
+                write_entity_change_row(payloads, change, &mut self.writer)?;
             }
         }
         self.writer.flush()?;
@@ -2874,8 +2948,8 @@ mod tests {
         };
 
         let mut stream = CommitChangesJsonStream::new(Vec::new());
-        stream.write_page(&first).unwrap();
-        stream.write_page(&second).unwrap();
+        stream.write_page(&first.clone().into()).unwrap();
+        stream.write_page(&second.clone().into()).unwrap();
         let bytes = stream.finish().unwrap();
         let expected = omnigraph_api_types::CommitChangesOutput {
             cause: first.cause.clone(),
@@ -2901,15 +2975,15 @@ mod tests {
 
         let mut human = Vec::new();
         let mut stream = CommitChangesHumanStream::new(&mut human);
-        stream.write_page(&first).unwrap();
-        stream.write_page(&second).unwrap();
+        stream.write_page(&first.clone().into()).unwrap();
+        stream.write_page(&second.clone().into()).unwrap();
         assert_eq!(
             String::from_utf8(human).unwrap(),
             "commit: commit-1\nbranch: main\nparent: parent\nactor: act-test\nauthored_at: 42\n\
              insert node Person a\n  + name: a\ninsert node Person b\n  + name: b\n"
         );
         let mut single_page = Vec::new();
-        super::write_commit_changes_human(&first, &mut single_page).unwrap();
+        super::write_commit_changes_human(&first.clone().into(), &mut single_page).unwrap();
         assert_eq!(
             String::from_utf8(single_page).unwrap(),
             "commit: commit-1\nbranch: main\nparent: parent\nactor: act-test\nauthored_at: 42\n\
@@ -2945,8 +3019,8 @@ mod tests {
         };
 
         let mut stream = ChangeFeedJsonStream::new(Vec::new());
-        stream.write_page(&first).unwrap();
-        stream.write_page(&second).unwrap();
+        stream.write_page(&first.clone().into()).unwrap();
+        stream.write_page(&second.clone().into()).unwrap();
         let bytes = stream
             .finish(second.cursor.as_deref(), second.caught_up)
             .unwrap();
@@ -2986,8 +3060,8 @@ mod tests {
         assert_eq!(rendered.caught_up, Some(true));
 
         let mut human = ChangeFeedHumanStream::new(Vec::new());
-        human.write_page(&first).unwrap();
-        human.write_page(&second).unwrap();
+        human.write_page(&first.clone().into()).unwrap();
+        human.write_page(&second.clone().into()).unwrap();
         let bytes = human
             .finish(second.cursor.as_deref(), second.caught_up)
             .unwrap();
@@ -3022,8 +3096,8 @@ mod tests {
             ..first.clone()
         };
         let mut json = DiffJsonStream::new(Vec::new());
-        json.write_page(&first).unwrap();
-        json.write_page(&second).unwrap();
+        json.write_page(&first.clone().into()).unwrap();
+        json.write_page(&second.clone().into()).unwrap();
         let aggregate = omnigraph_api_types::DiffOutput {
             changes: vec![change("a"), change("b")],
             next_page_token: None,
@@ -3036,15 +3110,15 @@ mod tests {
 
         let mut human = Vec::new();
         let mut stream = DiffHumanStream::new(&mut human);
-        stream.write_page(&first).unwrap();
-        stream.write_page(&second).unwrap();
+        stream.write_page(&first.clone().into()).unwrap();
+        stream.write_page(&second.clone().into()).unwrap();
         assert_eq!(
             String::from_utf8(human).unwrap(),
             "merge_base: base\nfrom: from\nto: to\n\
              insert node Person a\n  + name: a\ninsert node Person b\n  + name: b\n"
         );
         let mut single_page = Vec::new();
-        super::write_diff_human(&first, &mut single_page).unwrap();
+        super::write_diff_human(&first.into(), &mut single_page).unwrap();
         assert_eq!(
             String::from_utf8(single_page).unwrap(),
             "merge_base: base\nfrom: from\nto: to\n\
@@ -3150,22 +3224,22 @@ mod tests {
         };
         for fault in [WriterFault::AfterPrefix, WriterFault::Flush] {
             assert_writer_failure("commit JSON", fault, |writer| {
-                CommitChangesJsonStream::new(writer).write_page(&commit)
+                CommitChangesJsonStream::new(writer).write_page(&commit.clone().into())
             });
             assert_writer_failure("commit human", fault, |writer| {
-                CommitChangesHumanStream::new(writer).write_page(&commit)
+                CommitChangesHumanStream::new(writer).write_page(&commit.clone().into())
             });
             assert_writer_failure("diff JSON", fault, |writer| {
-                DiffJsonStream::new(writer).write_page(&diff)
+                DiffJsonStream::new(writer).write_page(&diff.clone().into())
             });
             assert_writer_failure("diff human", fault, |writer| {
-                DiffHumanStream::new(writer).write_page(&diff)
+                DiffHumanStream::new(writer).write_page(&diff.clone().into())
             });
             assert_writer_failure("feed JSON", fault, |writer| {
-                ChangeFeedJsonStream::new(writer).write_page(&feed)
+                ChangeFeedJsonStream::new(writer).write_page(&feed.clone().into())
             });
             assert_writer_failure("feed human", fault, |writer| {
-                ChangeFeedHumanStream::new(writer).write_page(&feed)
+                ChangeFeedHumanStream::new(writer).write_page(&feed.clone().into())
             });
             assert_writer_failure("feed human terminal cursor", fault, |writer| {
                 ChangeFeedHumanStream::new(writer)

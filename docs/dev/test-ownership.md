@@ -121,6 +121,8 @@ When adding a new writer, update all of these layers. See [recovery.md](recovery
 
 Blob coverage is deliberately split:
 
+- `change_feed_releases_capture_before_opening_blob_images` covers pin handoff, `commit_changes_and_change_feed_stream_the_collecting_dtos` covers HTTP bytes and `parity_blob_change_pages_preserve_both_images` covers the CLI. The CLI's `output/change_page.rs` owns split input and incomplete trailers.
+
 - engine `integration/end_to_end.rs`, `integration/branching.rs`, and in-source Blob tests own logical cell selection, snapshots, integrity, ranges, external classification, and write admission;
 - engine `integration/export.rs` owns ordered whole-value and range selection, export backpressure within a Blob and the change-feed baseline. `integration/changes.rs` owns exact comparisons, image reads and page admission.
 - engine `integration/maintenance.rs` owns Blob compaction (the batch derived from a row's summed Blob columns, fragments with deleted rows, per-task sizing in `integration/maintenance.rs::optimize_sizes_each_compaction_task_from_its_own_fragments`, external references counting nothing in `integration/maintenance.rs::optimize_does_not_size_a_blob_batch_by_external_references`);

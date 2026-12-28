@@ -289,6 +289,8 @@ pub(crate) fn parse_set_flags(flags: &[String]) -> Result<Vec<(SettingId, Settin
     Ok(settings)
 }
 
+pub(crate) const MANAGED_JSON_BYTES: usize = 8 * 1024 * 1024;
+
 pub(crate) enum GraphClient {
     /// Local engine at `uri`. Reads (`resolve()`) leave `actor` empty;
     /// writes (`resolve_with_policy()`) attribute the resolved actor.
@@ -426,7 +428,7 @@ impl GraphClient {
             http: Box::new(GraphHttpClient::managed(endpoint)?.with_credential(credential)?),
             base_url,
             token: Some(token),
-            response_limit: Some(8 * 1024 * 1024),
+            response_limit: Some(MANAGED_JSON_BYTES),
             catalogue,
         })
     }
@@ -1203,10 +1205,11 @@ impl GraphClient {
         &self,
         commit_id: &str,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
         settings: &[(SettingId, SettingValue)],
-    ) -> Result<CommitChangesOutput> {
+    ) -> Result<crate::output::Received<CommitChangesOutput>> {
+        let limit = limits.limit;
         match self {
             GraphClient::Remote {
                 http,
@@ -1231,14 +1234,12 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, &["commits", commit_id, "changes"], &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -1249,9 +1250,26 @@ impl GraphClient {
                     Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let scope = change_scope(filter.kinds, filter.types, filter.ops);
                 let page = session
-                    .commit_changes_page(commit_id, &scope, page_token, limit, None)
+                    .db()
+                    .prepare_commit_changes(
+                        commit_id,
+                        &scope,
+                        page_token,
+                        limit,
+                        None,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(commit_changes_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(commit_changes_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_commit_changes(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit changes page")),
         }
@@ -1266,10 +1284,11 @@ impl GraphClient {
         cursor: Option<&str>,
         start: Option<&str>,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
         settings: &[(SettingId, SettingValue)],
-    ) -> Result<ChangeFeedOutput> {
+    ) -> Result<crate::output::Received<ChangeFeedOutput>> {
+        let limit = limits.limit;
         // A page token continues one poll and supersedes the start position.
         let (cursor, start) = if page_token.is_some() {
             (None, None)
@@ -1309,14 +1328,12 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, &["changes"], &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -1335,16 +1352,30 @@ impl GraphClient {
                     )?)
                 };
                 let page = session
-                    .poll_change_feed(omnigraph::changes::ChangeFeedRequest {
-                        branch: branch.map(str::to_string),
-                        position,
-                        scope: change_scope(filter.kinds, filter.types, filter.ops),
-                        max_changes: limit,
-                        max_bytes: None,
-                        max_commits: None,
-                    })
+                    .db()
+                    .prepare_change_feed(
+                        omnigraph::changes::ChangeFeedRequest {
+                            branch: branch.map(str::to_string),
+                            position,
+                            scope: change_scope(filter.kinds, filter.types, filter.ops),
+                            max_changes: limit,
+                            max_bytes: None,
+                            max_commits: None,
+                        },
+                        &mut |_| true,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(change_feed_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(change_feed_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_change_feed(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("poll changes page")),
         }
@@ -2831,9 +2862,10 @@ impl GraphClient {
         &self,
         sides: DiffSidesArg<'_>,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
-    ) -> Result<DiffOutput> {
+    ) -> Result<crate::output::Received<DiffOutput>> {
+        let limit = limits.limit;
         match self {
             GraphClient::Remote {
                 http,
@@ -2863,14 +2895,12 @@ impl GraphClient {
                         .iter()
                         .map(|(name, value)| (*name, value.as_str())),
                 );
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, segments, &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -2893,15 +2923,29 @@ impl GraphClient {
                     }
                 };
                 let page = session
-                    .diff_page(&omnigraph::changes::GraphDiffRequest {
-                        sides,
-                        scope: change_scope(filter.kinds, filter.types, filter.ops),
-                        page_token: page_token.map(str::to_string),
-                        max_changes: limit,
-                        max_bytes: None,
-                    })
+                    .db()
+                    .prepare_diff_page(
+                        &omnigraph::changes::GraphDiffRequest {
+                            sides,
+                            scope: change_scope(filter.kinds, filter.types, filter.ops),
+                            page_token: page_token.map(str::to_string),
+                            max_changes: limit,
+                            max_bytes: None,
+                        },
+                        None,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(diff_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(diff_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_diff(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("diff page")),
         }
@@ -3364,7 +3408,7 @@ impl GraphClient {
                     None,
                     token.as_deref(),
                     None,
-                    response_limit.or(Some(8 * 1024 * 1024)),
+                    response_limit.or(Some(MANAGED_JSON_BYTES)),
                 )
                 .await
             }
@@ -3454,6 +3498,22 @@ pub(crate) enum DiffSidesArg<'a> {
     Between { from: &'a str, to: &'a str },
     /// A source branch against its merge base with a target branch.
     Branch { source: &'a str, target: &'a str },
+}
+
+// Keep the initial read allowance for a pair of 32 MiB images independent of PUT policy.
+pub(crate) const DEFAULT_SPOOL_BYTES: u64 = 2 * (32_u64 * 1024 * 1024).div_ceil(3) * 4;
+
+/// The page length travels to the engine. Scratch space belongs only to the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Args)]
+pub(crate) struct ChangePageLimits {
+    /// Changes per page, up to 8192. Automatic paging requests the maximum.
+    /// A single-page fetch uses the server default unless set.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Maximum temporary file bytes per change page for encoded image data.
+    /// Zero disables temporary file writes.
+    #[arg(long,default_value_t=DEFAULT_SPOOL_BYTES)]
+    pub(crate) max_spool_bytes: u64,
 }
 
 /// Shared spelling of the change-surface filters across the three verbs; one
@@ -4675,7 +4735,10 @@ mod tests {
                             None,
                             None,
                             None,
-                            None,
+                            ChangePageLimits {
+                                limit: None,
+                                max_spool_bytes: DEFAULT_SPOOL_BYTES,
+                            },
                             &ChangeFilterArgs {
                                 kinds: &[],
                                 types: &[],

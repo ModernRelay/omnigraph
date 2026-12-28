@@ -26,15 +26,15 @@ pub use omnigraph::{
     CollectorReport, CollectorRowSummary, CommitListPage, ConfigurationClear, DatasetCleanupStats,
     DatasetOptimizeStats, DeferReason, EXPORT_CHUNK_MAX_BYTES, ExportCut,
     FullTextIndexRebuildResult, GraphCreateReconciliation, IndexBuildResult, IndexRemedy,
-    IndexState, IndexStateCounts, IndexStatus, IndexStatusReport, InitOptions, MergeOutcome,
-    MergeResult, Omnigraph, OpenMode, OptimizeBeforePublish, OptimizeCancellation,
+    IndexState, IndexStateCounts, IndexStatus, IndexStatusReport, InitOptions, JsonChunks,
+    MergeOutcome, MergeResult, Omnigraph, OpenMode, OptimizeBeforePublish, OptimizeCancellation,
     OptimizeConcurrency, OptimizeLimits, OptimizePublication, OptimizeReport, OptimizeRequest,
     PendingIndex, PreparedGraphCreate, PreparedSchemaApply, PreparedSchemaSettlement,
     PublicationLookup, ReadCheck, RebuiltFullTextIndex, ResourceExceeded, ResourceMeasure,
     RetainedManifestVersions, RunCancellation, SchemaApplyReconciliation, SchemaApplyResult,
     SchemaApplySettlement, SchemaContractDigest, SchemaNonPublicationProof, StagingVerdict,
     TableCeilings, TableCollectionPlan, TableOptimizeOutcome, UnattachedTagRecord,
-    UnpublishedManifest, unattached_release_order,
+    UnpublishedManifest, json_field_range, unattached_release_order,
 };
 pub(crate) use omnigraph::{EarlyRevalidation, WriteAuthorityToken, WriteRevalidation, WriteTxn};
 pub(crate) use omnigraph::{ImageBlobs, managed_blob_rows_equal, prepare_row_image};

@@ -155,7 +155,7 @@ fn blob_read_buffer(
     for cell in cells {
         match cell {
             BlobDescriptor::Managed { length } => {
-                if super::super::export::needs_ranges(*length) {
+                if super::super::export::needs_ranges(*length, BLOB_READ_IO_BUFFER_BYTES) {
                     bytes += size_of::<crate::blob::ManagedFile>() as u64;
                     if !*range_reserved {
                         bytes += crate::BLOB_READ_RANGE_MAX_BYTES;

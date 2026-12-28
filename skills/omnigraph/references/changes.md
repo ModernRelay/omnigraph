@@ -86,6 +86,18 @@ Large results use `next_page_token`. The CLI normally follows every page;
 is not a feed cursor. Parentless commits and unsupported schema-boundary diffs return `409`;
 capture a baseline instead of treating them as empty changes.
 
+For `commit changes`, `diff`, `branch diff` and `changes poll`, one
+update can carry both full Blob images. Allow temporary disk for
+the encoded bytes. The CLI checks a complete page before printing
+that page. Earlier pages may have printed if a later page fails.
+Keep only a position saved with its effects. Use `--max-spool-bytes N`
+for the local temporary file. It defaults to 89,478,488 bytes per page.
+Zero prevents payload writes to disk. Managed connections retain an
+8 MiB limit on the rest of the page. Lowering `--limit` cannot split
+one change. A first-page `--json` refusal returns an error document on
+stdout. Check the exit status before using any position. A scratch
+refusal reports `resource_limit` and needs a changed allowance.
+
 ## Compare two points or review a branch
 
 ```bash
