@@ -1,0 +1,98 @@
+# issue: none
+# notes: An update that names the key an earlier statement staged reads that staged row alone. Its other
+# notes: conjuncts see the staged values, never the stored ones: a stored value that no longer holds does
+# notes: not match, a staged one does. A disjunction or another key still reads the stored rows. Doc
+# notes: carries a Blob and Plain does not, so both scans of an update's rows run.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    n: I32
+    note: String?
+    content: Blob?
+}
+node Plain {
+    slug: String @key
+    n: I32
+    note: String?
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"d1","n":1,"content":"base64:AQID"}}
+{"type":"Doc","data":{"slug":"d2","n":1}}
+{"type":"Plain","data":{"slug":"p1","n":1}}
+{"type":"Plain","data":{"slug":"p2","n":1}}
+
+--- mutate
+query staged_values_decide() {
+    update Doc set { n: 2 } where slug = "d1"
+    update Doc set { note: "stored" } where slug = "d1" and n = 1
+    update Doc set { note: "staged" } where slug = "d1" and n = 2
+    update Plain set { n: 2 } where slug = "p1"
+    update Plain set { note: "stored" } where slug = "p1" and n = 1
+    update Plain set { note: "staged" } where @id = "p1" and n = 2
+}
+
+--- expect affected: nodes=4 edges=0
+
+--- mutate
+query stored_rows_still_match() {
+    update Doc set { n: 3 } where slug = "d1"
+    update Doc set { n: 4 } where slug = "d1" or slug = "d2"
+    update Plain set { n: 3 } where slug = "p1"
+    update Plain set { n: 4 } where slug = "p2"
+}
+
+--- expect affected: nodes=5 edges=0
+
+--- mutate
+query after_insert_and_upsert() {
+    insert Doc { slug: "d3", n: 5 }
+    update Doc set { note: "inserted" } where slug = "d3" and n = 5
+    upsert Plain { slug: "p2", note: "upserted" }
+    update Plain set { n: 5 } where slug = "p2" and note = "upserted" and n = 4
+}
+
+--- expect affected: nodes=4 edges=0
+
+--- query
+query docs() {
+    match { $d: Doc }
+    return { $d.slug, $d.n, $d.note }
+}
+
+--- expect unordered
+{"d.slug": "d1", "d.n": 4, "d.note": "staged"}
+{"d.slug": "d2", "d.n": 4}
+{"d.slug": "d3", "d.n": 5, "d.note": "inserted"}
+
+--- expect shape
+d.slug: String
+d.n: I32
+d.note: String?
+
+--- query
+query plains() {
+    match { $p: Plain }
+    return { $p.slug, $p.n, $p.note }
+}
+
+--- expect unordered
+{"p.slug": "p1", "p.n": 3, "p.note": "staged"}
+{"p.slug": "p2", "p.n": 5, "p.note": "upserted"}
+
+--- expect shape
+p.slug: String
+p.n: I32
+p.note: String?

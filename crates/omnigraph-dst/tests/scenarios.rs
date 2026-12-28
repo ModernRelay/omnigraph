@@ -2989,7 +2989,10 @@ fn instrument_filtered_update_cost_over_per_commit_fragments() {
 /// equal. A 16 KiB Blob is stored inline in the data file (64 KiB or less),
 /// which changes how the patch's scan reads the other columns of that file.
 /// Beside a second statement on the type it rewrites the whole row
-/// (`UpdateRowsBlob1M`), reading the carried Blob. `UpdateRowsOverBudget`
+/// (`UpdateRowsBlob1M`), reading the carried Blob. A second statement that
+/// names the key the first one staged (`UpdateStagedKeyBlob1M`) reads no stored
+/// row. `UpdateStagedKeyFragments17` is that pair on 17 fragments with no id
+/// index, where only the first statement reads the key column of each. `UpdateRowsOverBudget`
 /// pins the fallback: the estimate prefers rewriting a row that holds a wide
 /// vector, which fits the write budget as matched, but its 8 KiB title
 /// assignment takes it past the budget at staging, so the update reads the
@@ -3004,6 +3007,10 @@ query patch() {
 query rewrite() {
     update Doc set { score: 2 } where slug = "d1"
     update Doc set { score: 2 } where slug = "nobody"
+}
+query staged_key() {
+    update Doc set { score: 2 } where slug = "d1"
+    update Doc set { age: 20 } where slug = "d1"
 }
 query widen($title: String) {
     update Doc set { title: $title } where slug = "d1"
@@ -3033,6 +3040,7 @@ query widen($title: String) {
         schema: &'static str,
         dimensions: u32,
         blob_bytes: usize,
+        appends: u32,
         query: &'static str,
         write_max_bytes: Option<u64>,
         label: &'static str,
@@ -3071,6 +3079,10 @@ query widen($title: String) {
                 .collect::<Vec<_>>()
                 .join("\n");
             db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
+            for append in 0..self.appends {
+                let rows = rows.replace("\"slug\":\"d", &format!("\"slug\":\"a{append}-"));
+                db.load_jsonl(&rows, LoadMode::Append).await.unwrap();
+            }
             drop(db);
             let mut settings = SessionSettings::default();
             if let Some(bytes) = self.write_max_bytes {
@@ -3095,20 +3107,64 @@ query widen($title: String) {
             omnigraph_dst::cost::set_label(self.label);
             let result = db.mutate("main", UPDATES, self.query, &params).await;
             omnigraph_dst::cost::set_label("_update_verify");
-            assert_eq!(result.unwrap().affected_nodes, 1);
+            let matched = if self.query == "staged_key" { 2 } else { 1 };
+            assert_eq!(result.unwrap().affected_nodes, matched);
         }
     }
 
     let mut rows = String::new();
-    for (schema, dimensions, blob_bytes, query, write_max_bytes, label) in [
-        (SCHEMA, 8, 16 * 1024, "patch", None, "UpdatePatchBlob16K"),
-        (SCHEMA, 8, 128 * 1024, "patch", None, "UpdatePatchBlob128K"),
-        (SCHEMA, 8, 1024 * 1024, "patch", None, "UpdatePatchBlob1M"),
-        (SCHEMA, 8, 1024 * 1024, "rewrite", None, "UpdateRowsBlob1M"),
+    for (schema, dimensions, blob_bytes, appends, query, write_max_bytes, label) in [
+        (SCHEMA, 8, 16 * 1024, 0, "patch", None, "UpdatePatchBlob16K"),
+        (
+            SCHEMA,
+            8,
+            128 * 1024,
+            0,
+            "patch",
+            None,
+            "UpdatePatchBlob128K",
+        ),
+        (
+            SCHEMA,
+            8,
+            1024 * 1024,
+            0,
+            "patch",
+            None,
+            "UpdatePatchBlob1M",
+        ),
+        (
+            SCHEMA,
+            8,
+            1024 * 1024,
+            0,
+            "rewrite",
+            None,
+            "UpdateRowsBlob1M",
+        ),
+        (
+            SCHEMA,
+            8,
+            1024 * 1024,
+            0,
+            "staged_key",
+            None,
+            "UpdateStagedKeyBlob1M",
+        ),
+        (
+            SCHEMA,
+            8,
+            48 * 1024,
+            16,
+            "staged_key",
+            None,
+            "UpdateStagedKeyFragments17",
+        ),
         (
             WIDE_SCHEMA,
             2048,
             1024,
+            0,
             "widen",
             Some(12 * 1024),
             "UpdateRowsOverBudget",
@@ -3120,6 +3176,7 @@ query widen($title: String) {
                 schema,
                 dimensions,
                 blob_bytes,
+                appends,
                 query,
                 write_max_bytes,
                 label,
