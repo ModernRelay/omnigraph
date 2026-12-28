@@ -5638,6 +5638,7 @@ dependencies = [
  "lance-io",
  "lance-namespace",
  "lance-table",
+ "lance-table-runtime",
  "lance-tokenizer",
  "object_store 0.14.2",
  "omnigraph-compiler",

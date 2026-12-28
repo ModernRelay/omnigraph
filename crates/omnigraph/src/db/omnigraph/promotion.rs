@@ -81,5 +81,5 @@ pub(crate) async fn open_pinned_for_write(
             None,
         )
         .await
-        .map(SnapshotHandle::new)
+        .map(|pin| SnapshotHandle::new(pin.into_dataset()))
 }

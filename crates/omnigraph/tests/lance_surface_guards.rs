@@ -7459,10 +7459,8 @@ async fn branch_ref_read_survives_concurrent_metadata_rewrite() {
 // linear commit rebases over a moved HEAD even at zero retries (why the
 // design stages detached); a detached commit from a pinned base ignores the
 // HEAD, never moves it, chains, and needs a retry budget; replaying a
-// recorded transaction linearly produces an identical twin, and every
-// manifest names its transaction file `{read_version}-{uuid}.txn`, which is
-// how the engine reads a version's transaction identity without a second
-// request; and a replay over its own twin is refused only for the
+// recorded transaction linearly produces an identical twin. Its file name
+// can depend on the commit attempt. A replay is refused only for the
 // transaction kinds whose conflict rules see the twin, which decides what
 // may be staged as its own detached commit. A Lance bump that changes any
 // of them is a design review, not a test to weaken.
@@ -7644,7 +7642,7 @@ async fn rfc_0067_detached_commit_from_a_pin_is_private_chains_and_needs_a_retry
     let d1 = CommitBuilder::new(Arc::new(base))
         .with_detached(true)
         .with_skip_auto_cleanup(true)
-        .execute(transaction)
+        .execute(transaction.clone())
         .await
         .unwrap();
     let d1_version = d1.version().version;
@@ -7667,6 +7665,9 @@ async fn rfc_0067_detached_commit_from_a_pin_is_private_chains_and_needs_a_retry
     assert_eq!(linear, vec![1, 2], "detached versions are not listed");
 
     let reopened = rfc0067_pinned(uri, d1_version).await;
+    let recorded = reopened.read_transaction().await.unwrap().unwrap();
+    assert_eq!(recorded.uuid, transaction.uuid);
+    assert_eq!(recorded.read_version, transaction.read_version);
     let chained = rfc0067_staged_append(&reopened, &["d1"]).await;
     assert_eq!(
         chained.read_version, d1_version,
@@ -7675,12 +7676,20 @@ async fn rfc_0067_detached_commit_from_a_pin_is_private_chains_and_needs_a_retry
     let d2 = CommitBuilder::new(Arc::new(reopened))
         .with_detached(true)
         .with_skip_auto_cleanup(true)
-        .execute(chained)
+        .execute(chained.clone())
         .await
         .unwrap();
     assert!(lance_table::format::is_detached_version(
         d2.version().version
     ));
+    let recorded = rfc0067_pinned(uri, d2.version_id())
+        .await
+        .read_transaction()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(recorded.uuid, chained.uuid);
+    assert_eq!(recorded.read_version, chained.read_version);
     assert_eq!(rfc0067_ids(&d2).await, vec!["a1", "a2", "c1", "d1"]);
     assert_eq!(root.list_detached_manifests().await.unwrap().len(), 2);
     assert_eq!(
@@ -8077,6 +8086,51 @@ async fn rfc_0067_replaying_a_detached_transaction_promotes_an_identical_twin() 
     let d2_fragments: Vec<usize> = d2.get_fragments().iter().map(|f| f.id()).collect();
     let twin2_fragments: Vec<usize> = promoted2.get_fragments().iter().map(|f| f.id()).collect();
     assert_eq!(d2_fragments, twin2_fragments);
+}
+
+/// Lance 15 gives an idempotent append a fresh attempt id in its file
+/// name while preserving the original UUID in the recorded transaction.
+#[tokio::test]
+async fn rfc_0067_transaction_file_name_can_carry_an_attempt_id_not_the_recorded_uuid() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().join("t.lance");
+    let uri = uri.to_str().unwrap();
+    let _v1 = rfc0067_create(uri).await;
+    let base = rfc0067_pinned(uri, 1).await;
+
+    let mut transaction = rfc0067_staged_append(&base, &["c1"]).await;
+    transaction.transaction_properties = Some(Arc::new(
+        [("job_id".to_string(), "job-1".to_string())].into(),
+    ));
+    let uuid = transaction.uuid.clone();
+    let keyed = CommitBuilder::new(Arc::new(base.clone()))
+        .with_skip_auto_cleanup(true)
+        .with_append_idempotency_property("job_id")
+        .execute(transaction.clone())
+        .await
+        .unwrap();
+    let recorded = keyed.read_transaction().await.unwrap().unwrap();
+    assert_eq!(
+        recorded.uuid, uuid,
+        "the recorded transaction keeps its UUID"
+    );
+    assert_eq!(recorded.read_version, 1);
+    let file = keyed.manifest().transaction_file.clone().unwrap();
+    let (prefix, attempt) = file.strip_suffix(".txn").unwrap().split_once('-').unwrap();
+    assert_eq!(prefix, "1", "the read version still prefixes the name");
+    assert_ne!(attempt, uuid, "the name carries a fresh attempt id");
+    assert_ne!(file, format!("1-{uuid}.txn"));
+
+    let detached = CommitBuilder::new(Arc::new(base.clone()))
+        .with_detached(true)
+        .with_skip_auto_cleanup(true)
+        .with_append_idempotency_property("job_id")
+        .execute(rfc0067_staged_append(&base, &["d1"]).await)
+        .await;
+    assert!(
+        detached.is_err(),
+        "Lance refuses an idempotency key on a detached commit"
+    );
 }
 
 /// ADR 0067: two promoters racing on one pin both replay the same

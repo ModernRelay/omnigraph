@@ -71,6 +71,7 @@ lance-namespace = "=15.0.0"
 # compiled a second Lance/DataFusion world beside the two-feature one above.
 lance-namespace-impls = { version = "=15.0.0", default-features = false }
 lance-table = "=15.0.0"
+lance-table-runtime = { version = "=15.0.0", default-features = false }
 # Persistent FTS certificates identify this analyzer generation. A change needs
 # the ADR 0043 compatibility audit, not just a transitive lockfile refresh.
 lance-tokenizer = "=15.0.0"

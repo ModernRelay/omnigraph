@@ -4,6 +4,7 @@
 // `cleanup`, and the keep-versions cap that protects head.
 
 use crate::helpers;
+use omnigraph_core::staging::transaction_fixture::{Edit, edit};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -5792,6 +5793,64 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
     assert_eq!(
         db.cleanup_plan_missing_paths(&report).await.unwrap(),
         Vec::<(String, String)>::new()
+    );
+}
+
+/// ADR 0067: a registration pins the transaction it staged, and everything
+/// that opens the pin proves it against the transaction the manifest records.
+/// Lance can name that transaction's file by an attempt id other than its
+/// UUID, so the file name is not evidence: the pin still verifies, the
+/// collector still walks and plans, and the next write still stages on it.
+#[tokio::test]
+async fn pin_verifies_when_its_transaction_file_is_named_by_another_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "Eve").await;
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    let rows = count_rows(&db, "node:Person").await;
+    drop(db);
+    edit(&table, Edit::FileName).await;
+
+    let reopened = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    assert_eq!(count_rows(&reopened, "node:Person").await, rows);
+    let report = reopened.cleanup_plan(keep_one()).await.unwrap();
+    for plan in &report.tables {
+        assert!(
+            plan.errors.is_empty(),
+            "{}: {:?}",
+            plan.location,
+            plan.errors
+        );
+    }
+    insert_person(&reopened, "main", "Fay").await;
+    assert_eq!(count_rows(&reopened, "node:Person").await, rows + 1);
+}
+
+/// A pin that does not match the transaction its manifest records is
+/// refused, wherever it is opened, even when the transaction file's name still
+/// carries the pin's UUID.
+#[tokio::test]
+async fn pin_is_refused_when_the_recorded_transaction_is_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "Eve").await;
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    drop(db);
+    edit(&table, Edit::InlineUuid).await;
+
+    let reopened = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    let snapshot = snapshot_main(&reopened).await.unwrap();
+    let error = snapshot.open_dataset("node:Person").await.unwrap_err();
+    assert!(error.to_string().contains("transaction"), "{error}");
+    let report = reopened.cleanup_plan(keep_one()).await;
+    assert!(
+        report.is_err()
+            || report
+                .unwrap()
+                .tables
+                .iter()
+                .any(|plan| !plan.errors.is_empty()),
+        "the collector must not plan over a pin its manifest does not record"
     );
 }
 
