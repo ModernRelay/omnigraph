@@ -1,0 +1,1 @@
+- Cache and validate the opened Lance dataset once per `Lookup` operator instead of reopening and rechecking the stored schema on every 256-row slice.

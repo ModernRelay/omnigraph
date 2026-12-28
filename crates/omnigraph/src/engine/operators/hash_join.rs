@@ -270,7 +270,7 @@ struct Probe {
 enum Side {
     Pending,
     Hashed(Box<Built>),
-    Lookup(Lookup),
+    Lookup(Box<Lookup>),
     /// The build held no row: nothing joins, the probe stops.
     Empty,
 }
@@ -301,10 +301,10 @@ impl Probe {
                         limit_bytes: limit,
                     });
                 }
-                Side::Lookup(Lookup {
-                    spec: Arc::clone(&self.lookup),
-                    declared: Arc::clone(&self.declared),
-                })
+                Side::Lookup(Box::new(Lookup::new(
+                    Arc::clone(&self.lookup),
+                    Arc::clone(&self.declared),
+                )))
             }
             Err(error) => return Err(error),
         };
