@@ -932,7 +932,7 @@ gateway_surfaces! {
     ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::ReadOrPure => [
         "validate_initial_empty_table",
-        "transaction_identity", "row_preserving_chain",
+        "row_preserving_chain",
         "open_snapshot_at_entry", "open_snapshot_at_table", "open_dataset_head",
         "branch_identifier",
         "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
@@ -964,7 +964,6 @@ gateway_surfaces! {
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::ReadOrPure => [
         "session", "validate_initial_empty_table",
-        "transaction_identity",
         "new", "root_uri", "dataset_uri", "open_snapshot_table", "open_at_entry",
         "open_at_entry_verified", "open_dataset_head",
         "named_fork_is_absent",
@@ -1017,7 +1016,7 @@ gateway_surfaces! {
         "is_btree_details", "is_vector_index",
     ],
     "omnigraph-core/staging.rs" => "(free fn)" => GatewayDisposition::ReadOrPure => [
-        "is_detached_version",
+        "is_detached_version", "required_transaction",
     ],
     "omnigraph-catalog/publisher.rs" => "ManifestBatchPublisher" => GatewayDisposition::ReadOrPure => [
         "cached_rows",
@@ -1104,6 +1103,7 @@ durable_calls! {
     ("omnigraph-core/fts_compat.rs", ".put(", 1, WriteProtocol::Composed("staged index artifact")),
     ("omnigraph-core/lance_commit.rs", "CommitBuilder::new(", 1, WriteProtocol::Exact("the one commit constructor, which runs every commit on the session its `CommitDestination` carries (an opened dataset's own, or one named beside a URI), never Lance's default, and applies the commit-timeout policy (Lance's default in production, none while the simulation clock is installed); every commit the engine and the catalog make calls `commit_builder(` and is counted at its own site")),
     ("table_store.rs", ".put(", 1, WriteProtocol::Composed("deleted-ids record spilled to `_omnigraph/deleted_ids/<uuid>.json` before the detached delete commit that names it in its transaction properties; marked by the collector as one of the root's files")),
+    ("omnigraph-core/handle_cache.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // The `__manifest` Create write is the manifest's entire birth: entries,
     // genesis lineage, and the internal-schema stamp all ride the one commit,
     // so the stamp is atomic with birth and no bootstrap write follows it.
@@ -1112,6 +1112,8 @@ durable_calls! {
     ("omnigraph-catalog/graph.rs", "Dataset::write(", 2, WriteProtocol::Bootstrap),
     ("omnigraph-catalog/history.rs", ".commit(", 4, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/history.rs", ".put_if_absent(", 2, WriteProtocol::Composed("create-only puts of immutable `__history` objects: an extent of settled commit records (`write_extent`), issued by the publisher before its `__manifest` CAS and by branch deletion before the ref is retired, and a schema content object named by its hash")),
+    ("omnigraph-catalog/lib.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    ("omnigraph-catalog/state.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/publisher.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/publisher.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("manifest publisher trait forwarding")),
     ("omnigraph-catalog/publisher.rs", ".tags(", 2, WriteProtocol::Composed("proposal or candidate tag put-if-absent at the detached candidate version, and its readback when the creation reports a conflict; one arm shared by the unpublished and the unattached writer")),
@@ -1164,10 +1166,12 @@ durable_calls! {
     ("omnigraph-storage/simulated_bucket.rs", ".abort(", 1, WriteProtocol::Composed("simulated bucket, compiled into a test or a DST build alone: its caller's multipart abort forwarded to the bucket's own `InMemory` upload, in this process and never durable")),
     ("engine/operators/memory.rs", ".abort(", 1, WriteProtocol::ReadTaskCancellation),
     ("omnigraph-storage/lib.rs", ".rename(", 1, WriteProtocol::Composed("object storage rename primitive")),
+    ("table_store.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("storage_layer.rs", ".commit_staged_create_exact(", 1, WriteProtocol::Exact("sealed TableStorage create forwarding")),
     ("storage_layer.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
-    ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 1, WriteProtocol::ReadOnlyAccess),
-    ("storage_layer.rs", ".dataset()", 39, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("db/omnigraph/promotion.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 2, WriteProtocol::ReadOnlyAccess),
+    ("storage_layer.rs", ".dataset()", 38, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("storage_layer.rs", ".into_arc()", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("storage_layer.rs", "SnapshotHandle::new(", 3, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("table_store.rs", "Dataset::write(", 2, WriteProtocol::EphemeralScratch),
@@ -1230,9 +1234,11 @@ durable_calls! {
     // coverage lag, and deferred full-text coverage.
     ("db/omnigraph/table_ops.rs", ".dataset()", 8, WriteProtocol::ReadOnlyAccess),
     // Two pinned entity row scans and one schema read for system-role resolution.
+    ("db/omnigraph/fingerprint/mod.rs", ".into_dataset()", 2, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/export.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Blob live-branch recheck: lists the table's refs to prove a vanished
     // fork before the incarnation refusal; read-only access to the handle.
+    ("blob.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("blob.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("exec/blob_write.rs", ".dataset()", 4, WriteProtocol::ReadOnlyAccess),
     // A delete cascade plans its edge-table reads from the edge table's index
@@ -1241,12 +1247,13 @@ durable_calls! {
     // Commit-change enumeration: pinned parent/child handles for the ordered
     // merge's typed row comparison. Read-only by construction — the enumerator
     // stages no transaction and publishes nothing.
-    ("changes/enumerate.rs", ".dataset()", 2, WriteProtocol::ReadOnlyAccess),
+    ("changes/enumerate.rs", ".into_dataset()", 2, WriteProtocol::ReadOnlyAccess),
+    ("changes/enumerate.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Candidate-pruning emitter: pinned parent/child handles for the O(delta)
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
-    ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 20, WriteProtocol::ReadOnlyAccess),
+    ("changes/candidate_scan.rs", ".dataset()", 6, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 21, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: unretained manifests (links before tips), then dead staging manifests, then their files. A stopped pass leaves unreferenced files subject to the orphan age")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
@@ -7206,4 +7213,42 @@ fn every_method_named(trait_file: &str, trait_name: &str, impls: &[(&str, &str)]
             "a method of {trait_name} that `{owner}` leaves out runs its default body, which answers for no second implementation"
         );
     }
+}
+
+#[test]
+fn a_physical_plan_has_one_executor_issue_1263() {
+    let src = engine_src_root();
+    let mut walks = BTreeSet::new();
+    let mut decomposed = BTreeMap::new();
+    for (relative, file) in labeled_scan_files(&src, false) {
+        let contents = std::fs::read_to_string(&file)
+            .unwrap_or_else(|error| panic!("failed to read {}: {error}", file.display()));
+        let ast = parse_rust_source(&contents, &relative);
+        for implementation in impl_blocks(&ast.items) {
+            if implementation
+                .trait_
+                .as_ref()
+                .is_some_and(|(_, path, _)| syn_path_ends_with(path, &["Lower"]))
+                && let Some(owner) = type_final_ident(&implementation.self_ty)
+            {
+                walks.insert((relative.clone(), owner.to_string()));
+            }
+        }
+        if let Some(calls) = call_inventory(&ast).counts.get("pipelines") {
+            decomposed.insert(relative, *calls);
+        }
+    }
+    assert_eq!(
+        walks,
+        BTreeSet::from([("engine/lower.rs".to_string(), "Walk".to_string())]),
+        "`Walk` is the one `impl Lower` of the engine: a physical node has one operator, and a \
+         second walk is a second executor"
+    );
+    assert_eq!(
+        decomposed,
+        BTreeMap::new(),
+        "the engine runs a plan through `PhysicalPlan::lower` and never builds from \
+         `PhysicalPlan::pipelines()`, the decomposition explain prints: an executor built on it \
+         is a second implementation of every node it runs"
+    );
 }

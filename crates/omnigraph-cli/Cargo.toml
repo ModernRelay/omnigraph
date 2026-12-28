@@ -70,6 +70,10 @@ serde_json = { workspace = true }
 tempfile = { workspace = true }
 lance = { workspace = true }
 
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+
 [lints]
 workspace = true
 

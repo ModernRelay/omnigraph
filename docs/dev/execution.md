@@ -593,8 +593,8 @@ producer/stream bridge, not a parallel graph-partition scheduler.
 Whether an operator holds its input is one planner fact,
 `PhysicalNode::shape()` (`PipelineShape::Streaming` or `Breaker`), and the
 inputs a node drains whole before its streamed input runs are
-`PhysicalNode::collected_sides()`; explain's `pipelines`, the push executor
-and the engine read both. The engine's lowering checks the fact at `built`,
+`PhysicalNode::collected_sides()`; explain's `pipelines` reads both. The
+engine's lowering checks the fact at `built`,
 where every node meets its operator: a node whose operator's emission
 (`EmissionType::Final` for a `Breaker`, `Incremental` for `Streaming`)
 disagrees with its cut is refused, so the cut explain's `pipelines` prints
@@ -927,9 +927,9 @@ including across concurrent partitions. They are not additive query latency.
 
 The read engine's implementation is `Walk` in `engine/lower.rs`, with
 `Op = Arc<dyn ExecutionPlan>`. `sort_merge_join`, `hydrate_by_address`,
-`row_compare`, `classify_three_way` and `page` return an error, since those
-variants belong to the push pipeline, and so does `delta_source`, the
-executor's staged delta; each refusal is an explicit method.
+`row_compare`, `classify_three_way` and `page` return an error, since no
+engine operator executes those change-feed and merge variants, and so does
+`delta_source`, the executor's staged delta; each refusal is an explicit method.
 Every other node method builds exactly one operator and records it against the
 node's id; `finish` builds nothing. The lowered tree therefore has the plan's
 shape node for node: an operator's children are its node's inputs' operators,

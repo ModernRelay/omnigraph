@@ -44,5 +44,9 @@ tempfile = { workspace = true }
 sha2 = { workspace = true }
 toml = "0.9"
 
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+
 [lints]
 workspace = true

@@ -122,6 +122,7 @@ alias is reused. See [invariants.md](invariants.md) and
 | `omnigraph-gqt`, `omnigraph-gqt-served` | The `.gqt` logic-test corpus and its runner, one named test per case, and the same corpus run against an in-process `omnigraph-server`. |
 | `omnigraph-dst` | Deterministic simulation testing. |
 | `omnigraph-bench` | Declarative benchmark planning and execution, and the store of frozen fixture bases the GQT runner shares. |
+| `omnigraph-workspace-hack` | An empty library. Its manifest names every third-party dependency of the workspace with every feature a member asks for, and most members depend on it for test builds, so a test selection that includes one of them resolves the workspace's whole third-party graph ([local builds](local-builds.md#one-feature-set)). |
 | `tools/omnigraph-vocabulary-guard` | The audit tool CI's `Graph Vocabulary Guard` job runs. |
 
 The server mounts `omnigraph-mcp` at `/mcp` on its existing listener. Its adapter
