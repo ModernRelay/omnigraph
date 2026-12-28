@@ -25,9 +25,12 @@ must also be non-null; vector elements must convert to finite F32 values.
 Filters in the `match` block are applied before ranking, so `limit 10` means the
 top ten matches that satisfy the graph and property filters.
 
-A `bm25()` ordering reads every match before applying the final limit. Scores
-include statistics from indexed and newly appended rows, so an append can
-change the scores and order of earlier matches. Equal scores are ordered by
+A `bm25()` ordering reads every match before applying the final limit. A score
+depends on every live entity of the type that has text: how many there are,
+how long their texts are, and how many hold each word. A write can therefore
+change the scores and order of other matches. A deleted or replaced text no
+longer counts, and building, rebuilding or optimizing an index changes no
+score. Equal scores are ordered by
 entity identity even beyond the first search candidates. When a traversal
 constrains the ranked variable, the scan first takes the entities that can
 satisfy the traversal's first hop: those with a neighbor over its edge, and

@@ -3109,3 +3109,228 @@ async fn nearest_stays_exact_over_a_quantized_index_issue_1297() {
     }
     assert!(result.ranking().unwrap().exhaustive);
 }
+
+// ─── BM25 statistics over live rows ────────────────────────────────────────
+
+const LIVE_CORPUS_SCHEMA: &str = r#"
+node Doc {
+    slug: String @key
+    text: String? @index
+    n: I64
+}
+node Tag {
+    slug: String @key
+}
+edge Tagged: Doc -> Tag
+"#;
+
+const LIVE_CORPUS_QUERIES: &str = r#"
+query plain($q: String) {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query compared($q: String) {
+    match { $d: Doc $d.n >= 3 }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query searched($q: String) {
+    match { $d: Doc search($d.text, "alpha") }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query fuzzed($q: String) {
+    match { $d: Doc fuzzy($d.text, "alpho", 1) }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query scoped($q: String) {
+    match {
+        $t: Tag { slug: "even" }
+        $d tagged $t
+    }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query fused($q: String) {
+    match { $d: Doc }
+    return { $d.slug, rrf(bm25($d.text, $q), bm25($d.text, "delta gamma")) as score }
+    order { rrf(bm25($d.text, $q), bm25($d.text, "delta gamma")) }
+    limit 100
+}
+"#;
+
+const LIVE_CORPUS_MUTATIONS: &str = r#"
+query add($slug: String, $text: String) { insert Doc { slug: $slug, text: $text, n: 9 } }
+query rewrite($slug: String, $text: String) { update Doc set { text: $text } where slug = $slug }
+query clear($slug: String, $none: String?) { update Doc set { text: $none } where slug = $slug }
+query renumber($slug: String) { update Doc set { n: 40 } where slug = $slug }
+query drop($slug: String) { delete Doc where slug = $slug }
+query drop_most() { delete Doc where n < 5 }
+"#;
+
+/// Text `at` of a small vocabulary: 0 to 39 words, some of them stop words,
+/// capitalized or inflected, so documents differ in length and term counts.
+fn live_corpus_text(at: usize) -> String {
+    const WORDS: [&str; 12] = [
+        "alpha", "Beta", "gammas", "delta", "the", "running", "epsilon", "of", "beta", "alphas",
+        "zeta", "Delta",
+    ];
+    let mut state = at.wrapping_mul(2_654_435_761) ^ 0x9e37;
+    (0..at * 7 % 40)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+            WORDS[(state >> 16) % WORDS.len()]
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A BM25 score is a function of the live rows (contract `E7`): after every
+/// kind of write and after `optimize`, the scores on `main` are, bit for bit,
+/// those of a branch whose full-text index was just rebuilt from the same
+/// rows. Every form that ranks by `bm25` is compared, and the document that
+/// is left out of the statistics differs per step: deleted, moved to a new
+/// fragment, patched in place, set to null, compacted away.
+#[tokio::test]
+#[serial]
+async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
+    use omnigraph::instrumentation::{QueryMemoryProbes, with_query_memory_probes};
+    type Mutation = (&'static str, &'static [(&'static str, &'static str)]);
+
+    let mut data = String::from("{\"type\":\"Tag\",\"data\":{\"slug\":\"even\"}}\n");
+    for at in 0..60 {
+        let text = match at {
+            7 => "null".to_string(),
+            8 => "\"the of\"".to_string(),
+            _ => format!("{:?}", live_corpus_text(at)),
+        };
+        data.push_str(&format!(
+            "{{\"type\":\"Doc\",\"data\":{{\"slug\":\"d{at:02}\",\"text\":{text},\"n\":{}}}}}\n",
+            at % 7
+        ));
+        if at % 2 == 0 {
+            data.push_str(&format!(
+                "{{\"edge\":\"Tagged\",\"from\":\"d{at:02}\",\"to\":\"even\"}}\n"
+            ));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(Omnigraph::init(uri, LIVE_CORPUS_SCHEMA).await.unwrap());
+    db.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+
+    async fn answers(db: &Session, branch: &str) -> Vec<(String, arrow_array::RecordBatch)> {
+        let mut out = Vec::new();
+        for name in ["plain", "compared", "searched", "fuzzed", "scoped", "fused"] {
+            for text in [
+                "alpha",
+                "delta beta",
+                "zeta alpha beta delta running epsilon gamma",
+                "beta beta alpha the unknown",
+            ] {
+                let result = query_branch(
+                    db,
+                    branch,
+                    LIVE_CORPUS_QUERIES,
+                    name,
+                    &params(&[("$q", text)]),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name} {text:?} on {branch}: {error}"));
+                let rows = result.concat_batches().unwrap();
+                assert!(rows.num_rows() > 0, "{name} {text:?} on {branch}");
+                out.push((format!("{name} {text:?}"), rows));
+            }
+        }
+        out
+    }
+
+    let steps: [(&str, &[Mutation]); 9] = [
+        ("indexed", &[]),
+        (
+            "deleted",
+            &[("drop", &[("$slug", "d05")]), ("drop", &[("$slug", "d39")])],
+        ),
+        (
+            "appended",
+            &[
+                (
+                    "add",
+                    &[("$slug", "e1"), ("$text", "alpha beta beta delta")],
+                ),
+                ("add", &[("$slug", "e2"), ("$text", "the of")]),
+            ],
+        ),
+        (
+            "rewritten",
+            &[
+                (
+                    "rewrite",
+                    &[("$slug", "d11"), ("$text", "gamma zeta alpha")],
+                ),
+                ("rewrite", &[("$slug", "e1"), ("$text", "running delta")]),
+                ("clear", &[("$slug", "d17")]),
+            ],
+        ),
+        ("renumbered", &[("renumber", &[("$slug", "d23")])]),
+        ("optimized", &[]),
+        (
+            "deleted again",
+            &[("drop", &[("$slug", "e1")]), ("drop", &[("$slug", "d11")])],
+        ),
+        ("optimized", &[]),
+        ("mostly deleted", &[("drop_most", &[])]),
+    ];
+    let mut checked = Vec::new();
+    for (at, (state, mutations)) in steps.iter().enumerate() {
+        for (name, values) in *mutations {
+            mutate_main(&db, LIVE_CORPUS_MUTATIONS, name, &params(values))
+                .await
+                .unwrap();
+        }
+        if *state == "optimized" {
+            db.optimize_as(None, Default::default()).await.unwrap();
+        }
+        let probes = QueryMemoryProbes::default();
+        with_query_memory_probes(
+            probes.clone(),
+            query_main(
+                &db,
+                LIVE_CORPUS_QUERIES,
+                "plain",
+                &params(&[("$q", "alpha")]),
+            ),
+        )
+        .await
+        .unwrap();
+        checked.extend(
+            probes
+                .execution_metrics()
+                .iter()
+                .filter_map(|metric| metric.values.get("bm25_rows_checked").copied()),
+        );
+        let branch = format!("rebuilt-{at}");
+        db.branch_create(&branch).await.unwrap();
+        db.rebuild_full_text_indices_on_as(&branch, None)
+            .await
+            .unwrap();
+        for ((query, main), (_, rebuilt)) in answers(&db, "main")
+            .await
+            .into_iter()
+            .zip(answers(&db, &branch).await)
+        {
+            assert_eq!(
+                main.columns(),
+                rebuilt.columns(),
+                "{state} (step {at}): {query}"
+            );
+        }
+    }
+    // The manifest proves the first state. Later the rows looked up are the
+    // ids outside the index's live rows (64 assigned by the end), or its live
+    // rows once those are fewer.
+    assert_eq!(checked, [0, 2, 4, 6, 7, 7, 7, 7, 15]);
+}

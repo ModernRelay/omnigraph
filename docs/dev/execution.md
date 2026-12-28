@@ -1185,6 +1185,16 @@ fusion arms one traversal connects as a lowering defect, an internal error.
 BM25 scans have no candidate cap. The final ordering applies the score,
 secondary keys and every binding's identity before the query limit; a full
 candidate window cannot prove that it contains the leading tied identities.
+A score is a function of the live rows (`engine/live_statistics.rs`). When the
+manifest proves that the index covers every fragment the table ever allocated
+and none has lost a row, Lance's stored index statistics are used as they are.
+After an append, a delete, an update or a compaction it cannot, and the
+scan subtracts the documents of rows that are not live, by row id: it reads
+the index's document lengths and row ids and the query terms' postings, never
+the text. The work grows with the smaller of the live rows the index covers
+and all other row ids the table ever assigned. The scan's runtime metric
+`bm25_rows_checked` holds that count, 0 on the proven path. A plan with no
+search the statistics could go to is an internal error, not an old score.
 A BM25 scan declares where it applies its eligibility (its pushed filter, a
 gate's eligible set and the members of its search predicates):
 `before_scoring`, Lance's prefilter, only when the property's full-text index

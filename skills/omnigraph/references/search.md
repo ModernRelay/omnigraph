@@ -79,7 +79,8 @@ ascending distance and `bm25` by descending relevance; secondary keys follow
 the score, then entity IDs break ties. This order also holds through traversals.
 A `bm25` ordering reads every text match before the final sort, so equal-score
 rows at a `limit` cutoff are chosen by the secondary keys and then entity ID,
-not by scan order.
+not by scan order. A score counts every live row of the type, so any write can
+change it; rebuilding or optimizing an index cannot.
 
 Omit a direction on a search key: a relevance ranking orders most relevant
 first, so `asc` on a `bm25(...)` or `rrf(...)` key is refused at type checking

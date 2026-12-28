@@ -149,6 +149,24 @@ Drop this fence when Lance replays the complete prefilter for every clause.
 `cases/v2/planner/access_path_id_lookup.gqt`,
 `cases/v2/planner/access_path_hash_join.gqt`
 
+### BM25 statistics of deleted rows
+
+Lance's index statistics still count rows deleted or replaced after indexing
+(`Scanner::plan_corpus_query` says so), so a score would follow the history of
+the index and change at a rebuild. `engine/live_statistics.rs` gives Lance's
+plan the statistics of the live rows (`MatchQueryExec::with_base_scorer`,
+`FlatMatchQueryExec::with_base_scorer`). It relies on these public behaviors:
+`DatasetPreFilter::create_restricted_deletion_mask` answers `None` only when
+the table still holds every fragment it ever allocated, the segment covers
+them and none has a deletion file; `InvertedIndex::bm25_row_stats_for_terms`
+leaves out a set of row ids; a flat search adds its rows to the scorer it is
+given and shares the sum with the indexed search. Drop this fence when Lance
+scores from live rows.
+
+**Owners:** `search.rs::bm25_scores_do_not_change_when_the_index_is_rebuilt`,
+`cases/v2/bm25_scores_count_live_rows_only.gqt`, `omnigraph-dst` storage-cost
+rows `RankedTextIntact` and `RankedTextAfterDelete`
+
 ### Full-text analyzer
 
 Every selected FTS segment needs artifact-scoped compatibility proof. Explicit
