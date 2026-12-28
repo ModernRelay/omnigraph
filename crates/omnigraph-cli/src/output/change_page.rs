@@ -14,6 +14,9 @@ use serde::de::DeserializeOwned;
 use serde_json::value::RawValue;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
+use crate::graph_http::{GraphHttpClient, RequestDeadline};
+use crate::helpers::{apply_bearer_token, remote_response_json_bounded};
+
 const CHUNK: usize = 64 * 1024;
 const PREFIX: &[u8] = b"\"base64:";
 
@@ -95,16 +98,24 @@ impl Received<ChangeFeedOutput> {
     }
 }
 
+fn page_request(
+    http: &GraphHttpClient,
+    url: String,
+    token: Option<&str>,
+) -> Result<reqwest::RequestBuilder> {
+    // Even a page of one update must transfer both complete images.
+    let request = http.request_within(reqwest::Method::GET, url, RequestDeadline::Data)?;
+    Ok(apply_bearer_token(request, token))
+}
+
 pub(crate) async fn receive<T: ChangePage>(
-    http: &crate::graph_http::GraphHttpClient,
+    http: &GraphHttpClient,
     url: String,
     token: Option<&str>,
     limit: Option<usize>,
     max_spool_bytes: u64,
 ) -> Result<Received<T>> {
-    use crate::helpers::{apply_bearer_token, remote_response_json_bounded};
-    let request = apply_bearer_token(http.request(reqwest::Method::GET, url)?, token);
-    let mut response = http.send(request).await?;
+    let mut response = http.send(page_request(http, url, token)?).await?;
     if !response.status().is_success() {
         return remote_response_json_bounded::<T>(response, token, limit)
             .await
@@ -572,6 +583,24 @@ mod tests {
     use crate::output::{write_change_page_json, write_commit_changes_human};
     use omnigraph_api_types as api;
     use serde_json::json;
+
+    #[test]
+    fn change_page_uses_the_data_deadline_only_on_managed_targets() {
+        let root = "https://data.example";
+        for (http, expected) in [
+            (
+                GraphHttpClient::managed(root).unwrap(),
+                Some(RequestDeadline::Data.managed()),
+            ),
+            (GraphHttpClient::new(root).unwrap(), None),
+        ] {
+            let request = page_request(&http, format!("{root}/graphs/knowledge/changes"), None)
+                .unwrap()
+                .build()
+                .unwrap();
+            assert_eq!(request.timeout().copied(), expected);
+        }
+    }
 
     async fn read(bytes: &[u8], step: usize) -> Result<Received<CommitChangesOutput>> {
         let mut reader = Reader::new(Some(4096), crate::client::DEFAULT_SPOOL_BYTES);

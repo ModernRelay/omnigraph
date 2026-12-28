@@ -93,8 +93,9 @@ that page. Earlier pages may have printed if a later page fails.
 Keep only a position saved with its effects. Use `--max-spool-bytes N`
 for the local temporary file. It defaults to 89,478,488 bytes per page.
 Zero prevents payload writes to disk. The CLI opens the file only for
-encoded bytes that fit the budget. Managed connections retain an
-8 MiB limit on the rest of the page. Lowering `--limit` cannot split
+encoded bytes that fit the budget. On managed targets the CLI allows
+300 seconds per page including download and limits the rest of the
+page to 8 MiB. Lowering `--limit` cannot split
 one change. A first-page `--json` refusal returns an error document on
 stdout. Check the exit status before using any position. A scratch
 refusal reports `resource_limit` and needs a changed allowance.

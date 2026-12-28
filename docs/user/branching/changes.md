@@ -59,7 +59,8 @@ can spool base64 to a temporary file. It opens the file only when it
 has encoded bytes to store within the budget. The default 89,478,488 bytes per
 page fit two encoded 32 MiB values. Set `--max-spool-bytes` to zero
 to keep payloads off disk or raise it if you have room. This example
-allows 256 MiB. Managed connections limit the remaining fields to 8 MiB.
+allows 256 MiB. On a managed target the CLI allows 300 seconds per page,
+including the download, and limits the remaining fields to 8 MiB.
 
 ```bash
 omnigraph commit changes <commit-id> --target ./graph.omni --json --max-spool-bytes 268435456

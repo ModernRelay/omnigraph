@@ -1,3 +1,3 @@
-- Change pages stream Blob images. Limit temporary files with
-  `--max-spool-bytes` or SDK collection with `collect_with_limit`.
-  Busy streams return HTTP 429. Honor `Retry-After` and retry.
+- Change pages stream Blobs. The CLI allows 300 seconds per managed page.
+  Limit disk with `--max-spool-bytes` or SDK collection with
+  `collect_with_limit`. On HTTP 429, honor `Retry-After`.
