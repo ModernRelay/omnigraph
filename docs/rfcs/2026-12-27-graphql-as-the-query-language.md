@@ -20,98 +20,88 @@ blocked_on:
 
 ## Summary
 
-GraphQL becomes Omnigraph's query language, and its only one. GQ is retired.
-Its text, parser and type checker go, and stored queries are converted. Storage,
-branches, commits and policy stay. The typed plan and the engine stay too, and
-gain limits for each parent, tree assembly and a guard for each written field.
+GraphQL becomes Omnigraph's only query language. GQ is retired once its stored
+queries are converted or rewritten.
 
-This is not a GraphQL API in front of a database language. **GraphQL is the
-database language.** Each graph's accepted `.pg` schema generates a typed
-vocabulary of valid questions and changes. Omnigraph defines exactly what each
-of them means, and compiles a whole request into one plan against one version
-of the graph.
+**GraphQL is the database language, not an API layer in front of one.** Each
+graph's accepted `.pg` schema generates the types that define its valid questions
+and changes. Omnigraph defines what each one means, and compiles the whole request
+into one plan at one graph version.
 
-The reason is correctness. Omnigraph's users are agents. An agent writes a
-query that nobody reviews and acts on an answer that nobody checks. For that
-user, **the language itself is a correctness mechanism**. It should make a wrong
-question hard to write and an ambiguous question impossible to run. A
-vocabulary generated from the schema can do that. GraphQL supplies the grammar,
-the type system, the validators and the tools to build it on.
+The reason is correctness. Agents write queries that nobody reviews and act on
+answers that nobody checks. **The language is therefore a correctness mechanism.**
+It makes wrong questions hard to write and refuses ambiguous ones.
 
-The argument is in [Motivation](#motivation) and [Why GraphQL](#why-graphql).
-The [principles](#principles) decide every later question. The exact rules are in
-[Design](#design), and [What replaces GQ](#what-replaces-gq) covers the change.
+| Changes | Stays |
+| --- | --- |
+| Query text, parser and type checker | Storage, branches, commits and policy |
+| Answers are trees instead of flat rows | The typed plan and the engine, extended with limits for each parent, tree assembly and a guard for each written field |
+| HTTP, CLI, MCP and stored queries take GraphQL | |
 
 **Proposed [contract](../dev/contract.md) impact.** Keep E1–E5, E7,
-`read:2`, `read:5–6`, `read:10`, `read:12`, `write:1–3`, `write:6–7` and
-`schema:1`. Extend E6, `read.sees`, `read:1`, `read:3–4`, `read:11`,
-`write.sees` and the time boundary. Clarify [Not promised](../dev/contract.md#not-promised).
+`read:2`, `read:5–6`, `read:10–12`, `write:1–3`, `write:6–7` and `schema:1`.
+Extend E6, `read.sees`, `read:1`, `read:3–4`, `write.sees` and the time boundary.
+Clarify [Not promised](../dev/contract.md#not-promised).
 Add per-field write guards and a way to ensure a link exists on a branch.
 Close `D25` and `G14`. See [Contract changes](#contract-changes) for the scope of these decisions.
 
 ## Motivation
 
-### A query language used to be half of a system
+### What agents lack
 
-SQL was designed for a person at a terminal. The language found the rows. The
-person supplied everything else, and Cypher and GQL kept that arrangement. An
-agent supplies none of it, so each part needs a new home.
+SQL, Cypher and GQL rely on a person to supply five things. An agent does not
+supply them.
 
-| What the person supplied | What happens with an agent | Where it has to go |
+| The person supplies | With an agent | Moves to |
 | --- | --- | --- |
-| Knowledge of the data: which names repeat, which dates are missing | It sees names and types, and guesses the rest | The schema, and a vocabulary generated from it |
-| Intent, held in mind while reading the result | The intent is in a prompt and the query is somewhere else. Nothing compares them | Expectations written in the request and checked by the engine |
-| Doubt: "zero customers in Berlin can't be right" | Zero rows is taken as the answer | Refusals where a mistake can be recognized, a stated expectation where it cannot, and answers that say what they rest on |
-| Review by a colleague | Thousands of queries, none reviewed | Validation before anything runs |
-| Memory of last week | Every session starts cold | Past states and changes as part of the language |
+| Knowledge of the data | It sees names and types, and guesses which values repeat or are missing | The vocabulary generated from the schema |
+| Intent | It stays in the prompt. Nothing compares it with the query | Expectations in the request, checked by the engine |
+| Doubt about a strange result | Zero rows is taken as the answer | Refusals, stated expectations and evidence in the answer |
+| Review | Nobody reviews thousands of queries | Validation before execution |
+| Memory | Each session starts without it | Past states and changes in the language |
 
 ### Wrong queries run
 
-Models write fluent queries. The mistakes that remain are the ones that no
-engine reports.
+Most wrong queries raise no error.
 
-- In [one study](https://arxiv.org/html/2503.11984v2), 98.8% of a model's SQL
-  errors on one benchmark and 98.7% on another were semantic. The query was
-  valid and did not mean what was asked.
-- In a [2026 benchmark](https://arxiv.org/html/2602.11745v2), six large models
-  wrote Cypher that parsed 95% to 97% of the time and gave the right answer 48%
-  to 54% of the time.
-- Asking a model to review the query does not help much. In
-  [another study](https://doi.org/10.14778/3836663.3836721), a direct review
-  accepted 77.5% of the wrong queries.
-- An explicit failure does help. In
-  [1,920 trials](https://arxiv.org/abs/2610.10062) with injected tool faults,
-  agents treated the failure as a problem in 91.3% of cases when the tool
-  returned an error, and in 58.8% when it returned a plausible wrong value.
+- **SQL.** In [one study](https://arxiv.org/html/2503.11984v2), 98.8% and 98.7% of
+  a model's errors on two benchmarks were semantic: valid queries with the wrong
+  meaning.
+- **Cypher.** In a [2026 benchmark](https://arxiv.org/html/2602.11745v2), queries
+  from six large models parsed 95% to 97% of the time and were right 48% to 54% of
+  the time.
+- **Review.** A [direct review by a model](https://doi.org/10.14778/3836663.3836721)
+  accepted 77.5% of wrong queries.
+- **Explicit errors.** In [1,920 trials](https://arxiv.org/abs/2610.10062) with
+  injected tool faults, agents treated the failure as a problem in 91.3% of cases
+  after an error, and in 58.8% after a plausible wrong value.
 
-The last figure is the brief for this design: **turn a plausible wrong answer
-into an explicit refusal.**
+**Design goal: turn a plausible wrong answer into an explicit refusal.**
 
-We ran seven common mistakes on a small service graph, as SQL in SQLite and as
-GQ in Omnigraph 0.18.1. SQLite is a permissive engine and reported none of
-them. GQ refused two.
+We ran seven common mistakes on a small service graph, in SQLite and in GQ on
+Omnigraph 0.18.1. SQLite is a permissive engine and reported none. GQ refused two.
 
-| Mistake | SQLite | GQ today | In this language |
+| Mistake | SQLite | GQ today | Proposed behavior |
 | --- | --- | --- | --- |
 | Join three incidents and four dependencies, then count the incidents | 12 | 12 | 3, whatever else is selected |
-| Test for the status `actve` | Nothing | Nothing | Refused. It is not a status |
+| Spell `active` without the `i` in a status test | Nothing | Nothing | Refused by the generated enum |
 | Ask for services not reviewed since January | Leaves out the one never reviewed | Leaves out the one never reviewed | Refused until the author says what a missing date means |
 | Put no link between two types | All 15 pairs | All 15 pairs | Cannot be written. Links are fields |
 | Take the first two with no order | Two arbitrary rows | Two arbitrary rows | Refused |
 | Test for equality with null | Nothing | Refused | Refused. The test is `isMissing` |
 | Compare a number with a word | Nothing | Refused | Refused |
 
-"Nothing" is the dangerous result. To an agent it reads as "nobody matches".
+An agent reads "nothing" as "no matches". The
+[wrong-answer test](#wrong-answer-test) checks the last column.
 
-### What agents ask
+### Questions agents ask
 
-The language follows from the [work](../dev/workload.md), and not from the
-feature list of an older language.
+These come from the [workload](../dev/workload.md).
 
 | Work | A real question | In the language |
 | --- | --- | --- |
 | Look up | "Everything about billing: its owner, incidents and dependencies" | A nested selection |
-| Find | "Have we seen an error like this? Only open ones" | `search` or `nearest`, then `where` |
+| Find | "Have we seen an error like this? Only open ones" | `where` on status, then `rank` by text or vector |
 | Count and rank | "Which five services have the most open incidents?" | `…Totals`, `…Groups` |
 | Find gaps | "Which services have no owner, or were never reviewed?" | `exists: false`, `isMissing` |
 | Trace impact | "What breaks if the payments database goes down?" | Reverse links, `hops` |
@@ -120,42 +110,58 @@ feature list of an older language.
 | Record | "Remember that Ann owns billing" | `upsert`, `link` |
 | Change safely | "Retire this service, only this one, and only if nothing changed since I read it" | A key, `@expect`, `@ifHead` |
 
-One test decides what else belongs: **could the agent do this itself from a
-small answer?** An agent cannot read a million rows, follow links it has not
-seen, search by meaning or keep a promise about concurrent writers. The
-database must do those. An agent can do arithmetic, ask a second question and
-write a paragraph. So running totals, report formatting, merged lists and
-hand-written joins stay out. They solved problems that belonged to printed
-reports and slow connections.
+**Scope rule:** the language covers what an agent cannot do from a small answer.
+
+| In the language | Left to the agent |
+| --- | --- |
+| Filter, count and rank large data | Arithmetic on returned values, including running totals |
+| Follow links | Combining two answers |
+| Search by text or meaning | Formatting and prose |
+| Guarantee writes against concurrent changes | |
 
 ## Why GraphQL
 
-GraphQL is known as a way for web pages to fetch data. Four of its properties
-make it a strong foundation for a database language, and they reinforce each
-other.
+### The language to build on
+
+This is a choice of foundation. Every question and every change that an agent makes
+passes through the query language, so it is the one place where all of them can be
+checked before they run. The best foundation is the language that can check the most.
+
+| A language for agents needs | SQL | Cypher and GQL | GQ | GraphQL as defined here |
+| --- | --- | --- | --- | --- |
+| Links in the language | No. Joins are written by hand | Yes | Yes | Yes, as generated fields |
+| Unknown names refused | Yes | Cypher returns null. In GQL it depends on the graph type | Yes | Yes, by the standard validator |
+| An explicit rule for missing values | No. They are dropped silently | No. They are dropped silently | No. They are dropped silently | Yes. The author decides |
+| Answers that keep entities apart | No. Flat rows | Flat rows, nested by hand | No. Flat rows | Yes. A tree |
+| Room for exact rules | Only by breaking its own | Only by breaking its own | With new grammar | Yes, in types, arguments and directives |
+| Independent tools | Many | Some | None | Many |
+
+**GraphQL is the only candidate that can meet every requirement.** Four properties make
+this possible: the schema defines the language, the result shape expresses intent, the
+specification leaves the meaning open, and the whole request can be compiled as one plan.
 
 ### The schema defines the language
 
-A schema usually describes data. Here it also generates the language. `Service`
-becomes `services`. The edge `DependsOn` becomes the fields `dependsOn` and
-`dependents`, and only services have them. The status `retired` becomes a word
-that is legal in a status filter and nowhere else. A date that can be missing
-gets a filter that demands a decision about missing dates. A declared key
-becomes an exact way to address one entity.
+The `.pg` schema generates the words that a request may use.
 
-A general language checks a query against a schema. A generated language is made
-from the schema, so many wrong questions have no spelling at all. The
-standard GraphQL validator enforces the result. Much of the database's type
-system comes for free: names, types, fixed values and required decisions, with
-the line and column of each mistake. The [other checks](#validate-and-collect-the-operation)
-are ours to write.
+| In the schema | In the language |
+| --- | --- |
+| `node Service` | `services` |
+| `edge DependsOn` | `dependsOn` and `dependents`, on services only |
+| `status: enum(live, retired)` | Two legal values in a status filter |
+| `reviewed: Date?` | A filter that requires a rule for missing dates |
+| `slug: String @key` | An exact way to address one service |
+
+Many wrong questions therefore cannot be written. The standard GraphQL validator
+refuses unknown names, wrong types, illegal enum values and missing decisions, and
+gives the line and column. Omnigraph adds the
+[checks](#validate-and-collect-the-operation) that types cannot express.
 
 ### The shape of the result expresses intent
 
-A service has three incidents and four dependencies. Joining both lists into
-one set of rows gives twelve pairs. Counting the incidents in those rows gives
-twelve, unless the author compensates for the join. The graph already knows
-that incidents and dependencies are independent. The query should preserve that.
+A service has three incidents and four dependencies. A flat join gives twelve
+rows, and counting the incidents in them gives twelve. A tree keeps the two lists
+apart.
 
 ```graphql
 {
@@ -171,138 +177,92 @@ that incidents and dependencies are independent. The query should preserve that.
 }
 ```
 
-The answer contains one service. Each list belongs to that service. Adding
-`dependsOn` leaves `count` at three. If a fourth incident arrives, `recent`
-still contains three and `count` becomes four. The limit belongs to one field.
-Moving it to the service would ask a different question.
+- Each list belongs to its service. Selecting `dependsOn` leaves `count` at three.
+- Each limit belongs to one field. With a fourth incident, `recent` still has
+  three items and `count` becomes four.
+- A condition on the parent, a condition on a child list and a count each have
+  their own place.
 
-Nesting says which facts belong together. A condition on the parent, a
-restriction on a child list and a count over that list each have their own
-place. A whole class of mistakes disappears. In
-[one study](https://arxiv.org/abs/2611.29009) of eight agents, joins that
-multiplied rows spoiled 18.4% of runs before the authors gave the agents extra
-information about the data.
+In [one study](https://arxiv.org/abs/2611.29009) of eight agents, joins that
+multiplied rows caused errors in 18.4% of baseline runs.
 
-### The meaning is ours to define
+### Omnigraph defines the meaning
 
-The GraphQL specification covers syntax, types, validation and how fields are
-collected. It says nothing about what a filter keeps, what a count counts, what
-a traversal reaches or what a mutation commits. For a web API this is a gap. For
-a database it is the opening we need. We can define missing values, order,
-duplicates, traversal and write safety exactly, and still use standard syntax
-and tools.
+The GraphQL specification defines syntax, types, validation and field collection.
+It does not define what a filter keeps, what a count counts, what a traversal
+reaches or what a mutation commits. Omnigraph defines these exactly and keeps
+standard syntax and tools.
 
-SQL and Cypher do not offer that. Their rules for nulls, duplicates and order
-are part of the language. A strict SQL would look like SQL and behave
-differently, and a model would trust the rules it already knows. That is worse
-than an unfamiliar language.
+SQL and Cypher fix their own rules for nulls, duplicates and order. A stricter
+version would look the same and behave differently.
 
-Models also know the habits of other GraphQL servers. Those fail loudly here.
-`edges { node { … } }`, `first: 10` as an argument, `order_by` and `_eq` are all
-refused by the standard validator, because the generated schema has no such
-words.
+Habits from other GraphQL servers fail validation. `edges { node { … } }`,
+`first: 10` as an argument, `order_by` and `_eq` do not exist in the generated
+schema.
 
-### The whole request is one program
+### The whole request is one plan
 
-GraphQL has a reputation for one database call per field. That is how many
-servers run it, and the language does not require it. Omnigraph compiles the
-complete request. The planner can narrow the services first, fetch the incidents
-of many services together, stop at three for each and enforce one snapshot and
-one budget. A mutation can check every precondition before it publishes
-anything.
+GraphQL does not require one database call for each field. Omnigraph compiles the
+complete request, so the planner can:
+
+- filter the services first
+- fetch the incidents of many services together
+- stop at three incidents for each service
+- apply one snapshot and one budget
+- check every write precondition before publishing
 
 ### What GraphQL lacks
 
-Validation alone does not make an answer right. In
-[one test](https://arxiv.org/html/2611.19982v1), 85.7% of a model's GraphQL
-queries fit the schema and 58.4% matched the expected query. Exact matching is
-strict, so some of the others may be correct. The rest of the gap is why we need
-our own meaning, guards and refusals.
+Schema validation alone is not enough. In
+[one test](https://arxiv.org/html/2611.19982v1), 85.7% of a model's GraphQL queries
+fit the schema and 58.4% matched the expected query. Exact matching is strict, so
+some of the others may be correct.
 
 | A database needs to | Standard GraphQL | Here |
 | --- | --- | --- |
 | Filter, sort and limit | Undefined. Each server invents its own | One definition, generated for each type |
 | Say which step comes first | [Arguments have no order](https://spec.graphql.org/September2025/#sec-Language.Arguments) | `steps`, a list that runs in order |
-| Count, total and group | Undefined | `…Totals` and `…Groups` |
+| Count, total and group | Undefined | `…Totals` and `…Groups` with reductions such as `countDistinct` |
 | Follow a link several times | Write out each level | `hops` |
 | Compare two items | Not possible | Names and `_expr` |
 | State what should come back | Not possible | `@expect`, keys and `@ifHead` |
 | Keep a condition the author wrote | A variable that is not sent removes its argument | `NO_VANISHING` refuses the request |
 | Answer fully or not at all | Can return part of the data beside an error | `data` or `errors`, never both |
 
-There are costs. Requests are longer, which matters to people and hardly at all
-to agents. The generated schema is large, so an agent works from a
-[shorter guide](#how-an-agent-learns-the-language). Comparing two linked items
-takes several lines.
+The costs:
 
-### Why replace GQ
-
-GQ got a lot right: typed links, finite hops, refusals with a code and a fix,
-and one commit for each read. All of that is meaning, and it stays.
-
-Could we improve GQ instead? In part. A few new checks would stop the misspelled
-status, the unlinked pair and the limit without an order. They would not stop the
-wrong count, because GQ returns flat rows. An author who remembers
-`count(distinct …)` gets three. The right answer should not depend on
-remembering, and that needs a result tree. Ordered
-steps, expectations and a stated treatment of missing values then each need new
-grammar. At the end we would have designed a second GQ, and we would still be the
-only people with a parser, a validator, an editor and examples for it.
-
-GraphQL already has the tree and a place for each of the others. We still write a
-generator, our own checks and the translation, so this does not remove work. It
-moves our work from grammar to meaning, which is the part nobody else can do
-for us. GQ's front end is about 8,800 lines without tests, and a grammar and
-parser are the parts of it that we stop owning.
-
-**GraphQL is not a second path beside GQ.** Two languages need two guides, two
-skills and two sets of tests, and an agent will mix them. GQ gets no new
-features once this is accepted, and one release removes it.
-
-The best time is now. Omnigraph is before 1.0, and no document promises that
-query syntax stays the same (`D26`). Every month adds stored queries, clients
-and habits that would have to move later.
+- Requests are longer.
+- The generated schema is large, so agents use a [guide](#agent-guide).
+- Comparing two linked items takes several lines.
+- Omnigraph still has to write the schema generator, its own checks and the translation.
 
 ## Principles
 
-These ten rules decide the design. When a later question is not covered by this
-RFC, they decide that too.
+These rules also decide questions that this RFC does not cover.
 
-1. **Agents are the main user.** They write quickly, read literally and act at
-   once. An extra word costs them almost nothing. A wrong answer can cost
-   everything they do next. So the language asks for more than SQL does, and we
-   judge it by one thing: how often a request runs and is wrong.
-2. **A wrong question does not run.** If a rule can be a type, the generated
-   schema enforces it. If it cannot, a check refuses the request before
-   execution. A refusal names the place, the reason and the fix, because it is
-   often the only feedback the agent gets. Where only the spelling differs,
-   normalise. Where the meaning could differ, refuse. Never guess.
-3. **Nothing important is silent.** Missing values, order, duplicates, direction
-   and cut-off results are written in the request, refused, reported in the
-   answer, or listed in [one table of defaults](#what-silence-means).
-4. **Authors state what they expect.** They say how many results, which exact
-   entity, and which commit the decision rests on. The engine checks it. A
-   mismatch is a failure and not a warning, because an agent can ignore a
-   warning.
-5. **The shape is part of the meaning.** Each object is one entity in one place.
-   A list belongs to its parent. Adding a field adds to the answer and never
-   changes the rest of it.
-6. **One request, one meaning, one plan.** A request has the same meaning
-   whether it runs locally, from storage or over HTTP. A small set of typed
-   steps defines the answer. The planner may change how it finds that answer
-   while preserving what the steps mean.
-7. **An answer carries its evidence.** It names its commit, says what was cut
-   and reports whether a ranking searched everything. It arrives whole or
-   not at all.
-8. **The database does what the agent cannot.** It shrinks a large graph to a
-   small answer, follows links, finds by meaning and keeps guarantees. What an
-   agent can do from a small answer stays out of the language.
-9. **Facts and judgements stay apart.** A write selects its targets using
-   stored facts and explicit inputs. A model's judgement cannot select
-   those targets in the same request.
-10. **Extend the standard, never fork it.** Every request parses and validates in
-    a conforming, unmodified GraphQL implementation. The added power comes from
-    generated types, arguments and directives.
+1. **Agents are the main user.** Success means fewer plausible wrong answers and
+   at least as many completed tasks.
+2. **A wrong question does not run.** Types enforce what they can, and checks refuse
+   the rest before execution with the place, the reason and the fix. Normalise a
+   difference in spelling. Refuse a difference in meaning.
+3. **Nothing important is silent.** Missing values, order, duplicates, direction and
+   cuts are written in the request, refused, reported in the answer or listed under
+   [Defaults](#defaults).
+4. **Authors state what they expect.** The engine checks the count, the identity and
+   the base commit. A mismatch fails the request.
+5. **The shape is part of the meaning.** Each object is one entity, each list belongs
+   to its parent, and adding a field never changes the rest of the answer.
+6. **One request, one meaning, one plan.** Typed steps define the answer, whether the
+   request runs locally, from storage or over HTTP. The planner changes only how the
+   answer is found.
+7. **An answer carries its evidence.** It gives its commit, its clock reading if used,
+   its cuts and its ranking coverage. It arrives whole or not at all.
+8. **The database does what the agent cannot.** The
+   [scope rule](#questions-agents-ask) decides what belongs in the language.
+9. **Facts and judgements stay apart.** A write selects its targets from stored facts
+   and explicit inputs, never from a model's judgement in the same request.
+10. **Extend the standard, never fork it.** Every request parses and validates in a
+    conforming, unmodified GraphQL implementation.
 
 ## User and operational behavior
 
@@ -310,7 +270,7 @@ The examples use a small graph of services, the people who own them and the
 incidents that affect them. The [schema](#generate-the-language-from-the-accepted-schema)
 is in the design section.
 
-### Decide which services qualify and which incidents to show
+### Filter a service and its incidents separately
 
 ```graphql
 {
@@ -345,7 +305,7 @@ The second list contains only services with a review date on or after
 January 1. A missing date leaves the comparison unknown. Negating it still
 gives unknown, so the service stays out of the list.
 
-### Ask whether the newest incident is still open
+### Test the newest linked item
 
 ```graphql
 {
@@ -571,9 +531,9 @@ is visible and where the most specific check can enforce it.**
 | Fields and selection sets | Properties, links, `…Edges`, `…Totals`, `…Groups`, `…Changes` and mutation receipts | Each has a result type. Nesting and aliases say where each answer belongs. |
 | Field arguments | `where`, `steps`, `hops`, `by`, `since`, keys and assignments | They determine the result or effect of one field. GraphQL checks their types and detects conflicting arguments on merged fields. |
 | Input objects, enums, scalars and `@oneOf` | Comparisons, sort keys, alternatives and value domains | The generated schema can exclude illegal choices and expose the legal ones through introspection. |
-| Directives | `@branch` and `@at` select the view. `@ifHead` and `@expect` assert preconditions. | They govern the operation or require it to fail. A successful assertion leaves the field's meaning intact. |
+| Directives | `@branch` and `@at` select the view. `@ifHead` and `@expect` assert preconditions. `@now` binds a variable to the engine clock. | Each applies at its declared scope. The variable declaration tells the caller which input the engine owns. |
 | Additional validation | Scope, bounds, safe inputs and cross-field rules | A type alone cannot say whether a preceding step established an order or a bound name is visible here. |
-| Response `extensions` | Commit, cuts and ranking coverage | A client needs these facts even when it selects no corresponding data field. |
+| Response `extensions` | Commit, request time, cuts and ranking coverage | A client needs these facts even when it selects no corresponding data field. |
 
 For example, two fragments requesting `incidents` with different `steps`
 under the same response name conflict under standard validation. A custom
@@ -651,29 +611,40 @@ Introspection, validation and compilation use the same generated view.
 
 ### Keep graph names readable and unambiguous
 
-Node and edge names occupy [separate namespaces](../user/mutations/shared-type-names.md).
-Give the edge object and ordinary edge mutations an `Edge` suffix. A node
-and an edge both named `Link` then yield `Link` and `LinkEdge`, with
-`insertLink` and `insertLinkEdge`. The verbs `link` and `unlink` already
-identify an edge. Bind each generated name to its kind and schema identity.
+**Nodes and edges** occupy [separate namespaces](../user/mutations/shared-type-names.md).
 
-A suffix alone cannot handle a node already named `LinkEdge`. Within each
-GraphQL namespace reserve the built-ins and system fields first. Keep
-property names. Qualify every remaining collision, including a traversal
-that would hide a property, using the reserved `_g` prefix, a role tag and
-the original name components encoded separately as lowercase UTF-8 hex,
-separated by underscores. Include owner, kind, direction and operation
-where relevant. For example, the colliding edge type becomes
-`_gEdge_4c696e6b`. Apply the same escape to invalid or reserved spellings.
-Expose the mapping through introspection and report changed names during
-schema planning. Never choose by declaration order or silently retarget a
-stored operation.
+- The edge object and the ordinary edge mutations get an `Edge` suffix. A node and an
+  edge both named `Link` yield `Link` and `LinkEdge`, with `insertLink` and
+  `insertLinkEdge`.
+- `link` and `unlink` already identify an edge and need no suffix.
+- Each generated name is bound to its kind and schema identity.
 
-For enum members, first replace each hyphen with `__`. Use the result only
-if it is a legal GraphQL enum token, avoids the reserved `__` and `_e`
-prefixes, and decoding non-overlapping `__` pairs left to right exactly
-recovers the original. Otherwise use `_e` followed by lowercase hex of
-the original UTF-8 bytes. Include the original in the description.
+**Collisions** are resolved in this order within each GraphQL namespace.
+
+1. Reserve the built-ins and system fields.
+2. Keep property names.
+3. Qualify every remaining collision, including a traversal that would hide a
+   property and a node already named `LinkEdge`.
+
+A qualified name has the reserved `_g` prefix, a role tag and the original name
+components, separated by underscores. Each component is encoded separately as
+lowercase UTF-8 hex. Include owner, kind, direction and operation where relevant.
+The colliding edge type above becomes `_gEdge_4c696e6b`. Use the same escape for
+invalid or reserved spellings.
+
+- Expose the mapping through introspection.
+- Report changed names during schema planning.
+- Never choose by declaration order or silently retarget a stored operation.
+
+**Enum members** keep a readable spelling when it is reversible.
+
+1. Replace each hyphen with `__`.
+2. Use the result if it is a legal GraphQL enum token, avoids the reserved `__` and
+   `_e` prefixes, and decoding non-overlapping `__` pairs from left to right recovers
+   the original exactly.
+3. Otherwise use `_e` followed by lowercase hex of the original UTF-8 bytes.
+
+The description always includes the original.
 
 | Stored value | GraphQL token |
 | --- | --- |
@@ -751,15 +722,16 @@ is invalid. Use the same rules in reads and mutation filters.
   preserving parallel links and their properties. It has no multi-hop
   form. Counting these edges and counting the dependencies can differ.
 
-### What silence means
+### Defaults
 
-An agent will leave things out. This table is the complete list of what happens
-then. A default that is not listed here is a bug.
+This table lists every default. A default that is missing from it is a bug.
 
 | The request does not say | What happens |
 | --- | --- |
 | The order of a list | No order is promised, and `first` is refused |
-| A limit | The whole list, or a refusal if it is over the budget. It is never cut without a report |
+| A limit | The whole list or a budget refusal. `nearest` and `fuse` require an immediate `first` |
+| Secondary keys for `rank` | Break score ties by identity. With `thenBy`, use its keys before identity and before the cut |
+| The `k` in `fuse` | 60. Each text arm includes all matches and each vector arm takes the following `first` as its window |
 | What a missing value means in a comparison | Refused |
 | `where` on a read | Every item |
 | `where` or `@expect` on a plural update or delete | Refused |
@@ -767,63 +739,141 @@ then. A default that is not listed here is a bug.
 | `hops` | Exactly one |
 | Whether parallel links count twice | A link returns each item once. `…Edges` returns each link |
 | Where missing values sort | First ascending, last descending |
-| How ties break | By identity, or by the whole key in a group |
-| What `sum`, `avg`, `min` and `max` do with missing values | Leave them out. `count` still counts the item |
+| How other ties break | By identity, or by the whole key in a group |
+| Which values to count | `count` includes every item. `countPresent` and `countDistinct` skip missing values, as do `sum`, `avg`, `min` and `max` |
 | What group an item without the link belongs to | The group whose key is missing |
 | Whether anything had to be found | An empty list is a true answer. Use `@expect(rows: ONE)` when one must exist |
 | Whether `unlink` had to find a link | Finding none is allowed |
 | `@ifHead` on a mutation | The change lands on the newest commit, and can overwrite one made since you read |
 | The branch | `main` |
 | The version | The newest commit at the start of the read, named in the answer |
+| The value of a `DateTime! @now` variable | The engine reads its clock once for the operation. A caller value or default is refused |
 | A value for an ordinary variable that is used | Refused, unless the declaration has a default |
 
-The direction of a link cannot be left out, because it is part of the field's
-name.
+Link direction has no default. It is part of the field name.
 
 ### Search and ranking
 
+`search` in a filter tests every item. `rank` orders items, so that `first` can cut the
+list. The same text can serve both.
+
 ```graphql
-{
+query Billing($q: String!) {
+  servicesTotals(where: {name: {search: $q}}) { count }
   matches: services(steps: [
-    {search: {name: "billing"}}
+    {rank: {by: {search: {name: $q}}, thenBy: [{name: ASC}]}}
     {first: 5}
   ]) { slug _score }
   similar: services(where: {status: {eq: live}}, steps: [
-    {nearest: {embedding: [0.25, 0.5, 0.75]}}
+    {rank: {
+      by: {nearest: {embedding: {vector: [0.25, 0.5, 0.75]}}}
+      thenBy: [{name: DESC}]
+    }}
     {first: 5}
   ]) { slug _distance }
+  combined: services(steps: [
+    {rank: {by: {fuse: {arms: [
+      {search: {name: $q}}
+      {search: {slug: $q}}
+    ]}}}}
+    {first: 5}
+  ]) { slug _rrf }
 }
 ```
 
-`search` admits full-text matches and orders them by descending BM25.
-Generate it only for eligible free-text node properties with a single-field
-`@index` or `@key`. Refuse unavailable full-text search. `nearest` ranks
-its input by ascending squared L2 distance and requires an immediately
-following `first` to supply the candidate limit. A later `where` can remove
-winners without replacement. Each ranking replaces the current order.
-Break ranking ties by entity identity. `_score` and `_distance` expose
-`F32` values from the last `search` and
-`nearest` respectively on this list. A later sort reorders the rows with
-their scores. Selecting a score without its ranking is an error.
+**Match: `search` in a filter**
 
-Keep the [search contract](../user/search/index.md#what-a-ranked-read-reports).
-`extensions.ranking` reports the function, order and actual `exhaustive`
-flag for each ranked list by response path and step. Returned distances
-are exact even when a nearer candidate may have been missed. `more`
-reports known cuts in the evaluated stream. Its absence cannot establish
-exhaustiveness. Scope ranking to returned collections in this proposal.
-Refuse search inside predicates, aggregate inputs and write targeting,
-where omitted candidates could silently change a truth value or a count.
+- It tests for matching tokens with the
+  [property's analyzer](../user/search/index.md#full-text-search). `contains` tests a
+  literal, case-sensitive substring.
+- It is generated only for free-text node strings with a single-property `@index` or
+  `@key`. The usual missing-value rule applies.
+- It evaluates every eligible row, including rows outside index coverage. It refuses
+  if the property cannot be searched completely.
+- It has no score and no implicit limit.
+- It works under `_not`, in `some` and `none`, and in totals and groups. For example,
+  `dependsOn: {none: {name: {search: $q}}}` tests every dependency.
+
+If twenty services match in the example, the total is `"20"` and the ranked list
+returns five.
+
+**Rank: `rank` on a returned collection**
+
+- `rank.by` chooses exactly one ranking and replaces the current order.
+- The field's `where` and the earlier steps run first.
+- Items are compared by score, then by the optional nonempty `thenBy` list of ordinary
+  sort keys, then by canonical identity.
+- Ties are resolved **before** `first`. A later `orderBy` cannot recover a discarded
+  item. A later filter removes winners without replacement.
+
+| Ranking | Candidates and order | Projected value |
+| --- | --- | --- |
+| `search` | All text matches, highest BM25 first | `_score: F32` |
+| `nearest` | Present vectors, smallest squared L2 distance first | `_distance: F32` |
+| `fuse` | Union of the two rankings, highest reciprocal rank sum first | `_rrf: F64` |
+
+**Nearest**
+
+- `nearest` and `fuse` require `first: N` as the very next step.
+- Each vector property takes exactly one of `vector` and `text`.
+  `nearest: {embedding: {text: $q}}` embeds the text as supplied through the
+  [configured provider](../user/search/embeddings.md#schema-annotation).
+- Check the recorded model when present, and the vector dimensions. Refuse an
+  unavailable provider or an incompatible result.
+- Bind the query vector once per input for the operation.
+
+**Fuse**
+
+- It takes exactly two arms on the same input collection. Each arm chooses `search` or
+  `nearest`, so it covers title plus description, two vectors, and text plus vector.
+  An arm cannot be a fusion.
+- Each arm ranks each identity once, by its own score and then identity, starting at
+  one. A text arm contributes all matches. A vector arm contributes its first N.
+- An identity scores the sum of `1 / (k + rank)` over the arms in which it appears.
+  Absence adds zero. `k` is a positive `U32` and defaults to 60.
+- `thenBy` applies to the fused result, and then the first N are taken.
+
+**Scores and placement**
+
+- A score field refers to the last corresponding ranking on this list. A later sort
+  carries the scores along.
+- Refuse an unbound score, including one that exists only inside a fusion.
+- Refuse ranking steps in link tests, reductions and write targets.
+- Full-text predicates are read-only until the engine can search the complete staged
+  write view.
+
+**Reporting** follows the
+[search contract](../user/search/index.md#what-a-ranked-read-reports).
+
+- `extensions.ranking` gives the response path, step, function, order and actual
+  `exhaustive` flag.
+- A fusion reports the window and coverage of each arm. It is exhaustive for those
+  windows only if both searches are.
+- A returned distance is exact even when an unsearched partition might hold a nearer
+  row.
+- `more` reports known cuts. Its absence does not establish coverage.
 
 ### Reductions and groups
 
-`…Totals` preserves its parent. `count` returns the number of items as `I64`.
-`sum` and `avg` return `F64` for numeric inputs. `min` and `max` preserve
-the ordered property type. Property reductions skip nulls. With no values
-they return null, while an empty collection has count zero. The input is
-explicit wherever a reduction is used. For example,
+`…Totals` preserves its parent. `count` counts items. `countPresent(of:)`
+counts non-null values and `countDistinct(of:)` counts different non-null
+values. All three return `I64!` and give `"0"` on empty input. `sum` and
+`avg` return `F64` for numeric inputs. `min` and `max` preserve the ordered
+property type. These four skip nulls and return null with no values.
+
+Each `of` selects one path to a comparable scalar, enum or `_id` with
+a single `true` leaf. Follow only to-one links. A missing link gives null.
+Use typed value equality for a property and stable entity identity for
+`_id`. A distinct count has its own set per parent or group. It never
+removes rows from another reduction.
+
+The input is explicit wherever a reduction is used. For example,
 `incidentsTotals: {where: {status: {eq: open}}, count: {gt: "2"}}`
 tests a service. The same filter and `by: {count: DESC}` rank services.
+Pair `of` with `test` in a filter or `order` in a sort key. For example,
+`incidentsTotals: {countDistinct: {of: {status: true}, test: {gt: "1"}}}`
+finds a service with both open and closed incidents. The reduction need
+not appear in the selection.
 
 `…Groups` changes the unit of the answer. Filter input items with `where`,
 partition by the nonempty tuple of `true` leaves in `by`, compute reductions
@@ -836,6 +886,29 @@ determined by a complete declared key at the same path. Thus grouping by
 owner slug permits owner name, while grouping by name alone forbids slug.
 Use a generated group result type and check the merged selection against
 `by`. Never pick a representative row to fill an ungrouped field.
+
+For example, count dependency links and distinct destinations for each
+source tier. An edge collection exposes `_from` and `_to` as required
+to-one endpoints in the declared direction. Its `…EdgeGroups` and
+`…EdgesTotals` use the same rules as node groups and totals.
+
+```graphql
+{
+  dependsOnEdgeGroups(
+    by: {_from: {tier: true}}
+    steps: [{orderBy: [{countDistinct: {of: {_to: {_id: true}}, order: DESC}}]}]
+  ) {
+    _from { tier }
+    count
+    documented: countPresent(of: {reason: true})
+    targets: countDistinct(of: {_to: {_id: true}})
+  }
+}
+```
+
+If four links in a tier reach three services and two links have a reason,
+the counts are `"4"`, `"2"` and `"3"`. Grouping by destination instead
+would produce three groups and lose the single total for the tier.
 
 ### Compare values across a traversal
 
@@ -869,6 +942,34 @@ No duplicate bindings, shadowing, sibling capture or escape through a
 fragment. Regular variables remain ordinary parameters. Compare only
 compatible domains with explicit typed conversions. Nullable operands
 require an explicit `ifMissing` choice for the comparison.
+
+### Bind the request time
+
+In the [Beads cookbook](https://github.com/ModernRelay/omnigraph-cookbooks/blob/2347ded76cf6cece4755501fc00633fbafe2816e/beads/queries/mutations.gq#L34-L37),
+`reclaim_expired` tests a lease against `now()` and stamps the update with
+the same time. Turning that time into a caller parameter would let someone
+invoking the stored mutation reclaim a live lease by sending tomorrow's date.
+
+```graphql
+query AlreadyOpened($t: DateTime! @now) {
+  incidents(where: {opened: {lt: $t}}) { slug opened _now }
+}
+```
+
+Generate `directive @now on VARIABLE_DEFINITION`. It requires `DateTime!`.
+Reject a default or a caller binding, even null. At admission, before
+variable coercion, the engine reads its clock once in UTC at millisecond
+precision. All `@now` variables and the `_now: DateTime!` field on each
+result item share that instant. A successful operation that uses the clock
+also reports `extensions.now`, even on an empty result.
+
+The value works wherever a `DateTime!` variable works. For example, the
+lease mutation can use `lease_expires_at: {compare: {lt: $t, ifMissing: SKIP}}`
+and `set: {updated_at: $t, …}`. Every field, batch and internal retry shares
+the instant. A historical read still uses request time. Replaying a bound
+plan retains it, while a new invocation of the same document or stored
+operation samples again. For a caller-chosen cutoff, declare an ordinary
+`DateTime!` parameter.
 
 ### Resolve a view and its history
 
@@ -915,31 +1016,31 @@ without live traversals.
 A projection can show equal values on an update. Use the change feed for
 intermediate commits (`read:5`).
 
-### How an agent learns the language
+### Agent guide
 
-The largest of seven example graphs generates about 6,000 lines of GraphQL
-schema. An agent should not read that. It needs three things.
+The largest of seven example graphs generates about 6,000 lines of GraphQL schema.
+Agents do not read it. They get:
 
-- **The `.pg` schema**, which Omnigraph already serves. It is short, and the
-  generated names follow from it by the rules above.
-- **One page of patterns**: the examples in this RFC, the table of defaults and
-  the common habits from other languages beside their correct form. For example,
-  `limit: 10` becomes `steps`, and `reviewed: null` becomes `isMissing`.
-- **Refusals that teach.** Each one has a code, a position and a fix.
+- **The `.pg` schema**, which Omnigraph already serves. The generated names follow
+  from it.
+- **One page of patterns.** It holds the examples in this RFC, the
+  [defaults](#defaults), and common habits from other languages with the correct form.
+  For example, `limit: 10` becomes `steps`, and `reviewed: null` becomes `isMissing`.
+- **Refusals** with a code, a position and a fix.
 
-Test the page against the compiler. Every example on it must validate, and every
-check code must appear on it. Then the guide cannot drift from the language.
-Editors and client generators use the full schema through introspection.
+Tests keep the page in step with the compiler. Every example on it must validate, and
+every check code must appear on it. Editors and client generators use the full schema
+through introspection.
 
 ### Validate and collect the operation
 
 Parse and validate the complete document against the generated schema.
 **An argument the author wrote cannot disappear during binding.** Preserve
-which arguments and input members were written before coercion. After
-applying defaults and coercing variables, verify them recursively on every
-invocation, including stored operations. Reject an ordinary variable
-reference that resolves to no value. Explicit null remains valid where the operation
-defines it, such as clearing a nullable property.
+which arguments and input members were written before coercion. Bind
+`@now`, apply defaults and coerce variables, then verify the written inputs
+recursively on every invocation, including stored operations. Reject an
+ordinary variable reference that resolves to no value. Explicit null remains
+valid where the operation defines it, such as clearing a nullable property.
 
 Require non-null variable declarations for predicates, OneOf members and
 controls such as `steps`, `hops`, limits, snapshot selectors and guards.
@@ -960,8 +1061,9 @@ have their own binding rules above.
 | `ONE_KEY` | Zero, multiple or null choices in a step, order term or other exclusive input. Check [OneOf](https://spec.graphql.org/September2025/#sec-OneOf-Input-Objects) before and after coercion. |
 | `FIRST_NEEDS_ORDER` | Cutting an unordered collection, including inside a predicate |
 | `NAME_SCOPE` and `NAME_HAS_NO_VALUE` | A reference escaping its binding or acquiring a caller-supplied value |
+| `ENGINE_TIME` | An `@now` declaration of the wrong type, a default or an attempt to supply its value |
 | `SCALAR_FORMAT` | Lossy integers, invalid dates or vectors of the wrong dimension |
-| `BOUNDS` | Reversed hop ranges, nonpositive limits or contradictory cardinality bounds |
+| `BOUNDS` | Reversed hop ranges, nonpositive limits or fusion constants, the wrong number of arms or contradictory cardinality bounds |
 
 Follow [field collection](https://spec.graphql.org/September2025/#sec-Field-Collection)
 through fragments, type conditions, `@include` and `@skip`. Merge active
@@ -992,10 +1094,10 @@ operation-wide count cannot distinguish that case from one plus one.
 | `link` | Ensure one edge. Create on zero matches, preserve the edge on one, refuse ambiguity. |
 | `unlink` | Delete one matching edge. Absence counts zero and is allowed by default (`OPTIONAL`). `ONE` requires its presence. Refuse ambiguity. |
 
-Assignments are constants per invocation. Omission preserves a value on a
-patch, null clears a nullable property, and `clear` lists nullable properties
-to clear explicitly. Reject an empty update, overlap with `set` and changes
-to a key.
+Assignments are constants per invocation, including `@now`. On a patch,
+omission preserves a value. Null clears a nullable property. `clear` lists
+nullable properties to clear explicitly. Reject an empty update, overlap
+with `set` and changes to a key.
 
 ### Link identity and ordinary edge writes
 
@@ -1031,70 +1133,90 @@ and an observable gap. Each mutation must independently satisfy cardinality.
 
 ### Publish and retry
 
-Execute one typed mutation in collected root order. Inserts, upserts,
-updates and links see earlier staged rows, including when filtering through
-links or resolving endpoints. Deletes and unlinks all select from the
-starting snapshot. Refuse mixing these two modes. Validate endpoints,
-cascades and final cardinalities over the complete change. Today's
-[row filters](../user/mutations/index.md#statements) cannot select through
-links. Enable those predicates only when the engine can evaluate them
-against the correct staged view.
+**Order.** One request is one typed mutation, executed in collected root order.
 
-The engine must bind each guard to its field's target set inside the same
-write attempt. The receipt's `nodes` or `edges` reports how many direct
-entities the field changes relative to its input view. Cascades are excluded.
-Overlapping deletes each report their own selection against the starting view.
-Check every guard before the single publication. A preliminary read can
-race a second match. A check on a published receipt arrives too late.
+- Inserts, upserts, updates and links see earlier staged rows, including when they
+  filter through links or resolve endpoints.
+- Deletes and unlinks all select from the starting snapshot.
+- Refuse a request that mixes these two modes.
+- Validate endpoints, cascades and final cardinalities over the complete change.
+- Today's [row filters](../user/mutations/index.md#statements) cannot select through
+  links. Enable those predicates only when the engine can evaluate them against the
+  correct staged view.
 
-Compare `@ifHead(commit:)` at publication. A moved named head is a
-terminal `PreconditionFailed`. Apply the [existing retry rules](../dev/writes.md)
-to the whole mutation. A write that selects existing rows, including an
-update, delete, upsert, link, unlink or a batch containing one, must retain
-the first attempt's branch incarnation and accepted schema identity. Refuse
-drift with `ReadSetChanged` even if the text would still type-check. The
-engine's exception for pure inserts and replacements does not extend to a
-batch that reads existing rows.
+**Guards.** Each guard is bound to its field's target set inside the same write
+attempt, and every guard is checked before the single publication. A preliminary read
+can race a second match. A check on a published receipt arrives too late.
 
-On a permitted retry, capture a fresh view, recheck authority, repeat
-selection and check all guards again. Keep request constants fixed. An
-internal retry is distinct from a caller replaying a request after losing
-the reply. Writes have no request identity (`G7`). A replay can overwrite
-a later edit or insert another unkeyed edge.
+**Receipts.** `nodes` or `edges` reports how many direct entities the field changes
+relative to its input view. Cascades are excluded. Overlapping deletes each report
+their own selection against the starting view.
+
+**Named head.** `@ifHead(commit:)` is compared at publication. A moved head is a
+terminal `PreconditionFailed`.
+
+**Internal retry** applies the [existing retry rules](../dev/writes.md) to the whole
+mutation.
+
+- A write that selects existing rows must keep the first attempt's branch incarnation
+  and accepted schema identity. This covers update, delete, upsert, link, unlink and
+  any batch that contains one.
+- Refuse drift with `ReadSetChanged`, even if the text would still type-check.
+- The engine's exception for pure inserts and replacements does not extend to a batch
+  that reads existing rows.
+- A permitted retry captures a fresh view, rechecks authority, repeats the selection
+  and checks all guards again. Request constants, including `@now`, stay fixed.
+
+**Caller replay.** A caller that resubmits after losing the reply starts a new
+invocation, with a new clock reading. Writes have no request identity (`G7`), so a replay
+can overwrite a later edit or insert another unkeyed edge.
 
 ### Compile once and assemble the tree
 
-The proposed `omnigraph-graphql` crate owns generation, validation and
-translation. It has no storage access. It lowers the collected operation
-to typed scans, traversals, filters, correlated tests, reductions, sorts,
-cuts, ranks and guarded writes. The planner sees these together with the
-response shape. The planner and engine never see GraphQL text, as they never see GQ text
-today. Today's plan holds one pipeline, one order and one limit, so it has to
-grow to hold several related lists. There is no query text generation or
-resolver per object.
-A missing typed operation is implementation work and blocks that feature.
+**Compiler.** The proposed `omnigraph-graphql` crate owns generation, validation and
+translation. It has no storage access.
 
-Use [query shredding](https://arxiv.org/abs/1404.7078) to keep relational
-execution flat. Compile a bounded set of flat subplans from the collected
-list fields. Join to-one projections into the parent where safe. Execute
-each child plan for a batch of parents without joining sibling lists to
-each other. More parents can mean more data and batches, never one new
-plan or resolver call per row.
+- It lowers the collected operation to typed scans, traversals, filters, correlated
+  tests, reductions, sorts, cuts, ranks and guarded writes.
+- The planner sees these together with the response shape. There is no query text
+  generation and no resolver per object.
+- Today's plan holds one pipeline, one order and one limit. It has to grow to hold
+  several related lists.
+- A missing typed operation is implementation work and blocks that feature.
 
-Carry a parent **occurrence** and child ordinal on the rows until assembly.
-If A reaches D through both B and C in two nested selections, D appears
-under each. Its children must attach to both occurrences in the requested
-order. A map keyed only by D's id loses this distinction. A single bounded
-`hops` traversal from A instead returns D once. Aliases have separate
-occurrences, even if the planner shares work.
+**Saved plans.** A [saved plan](../../crates/omnigraph-planner/src/validate/replay.rs)
+carries its source and operation name for revalidation.
 
-Hold the accepted read view through assembly, plus the explicit comparison
-endpoints for `…Changes`. Charge one operation budget for document size,
-fragment expansion, depth, aliases, plan work, memory, history, output
-occurrences and encoded bytes. Check expansion before materializing it.
-A hundred individually small fields can together exceed the budget.
-Refuse before sending any data. Bound and validate mutation receipts before
-publication so a formatting or size error cannot masquerade as a rollback.
+- Version the replay envelope, compiler semantics and cache keys by language.
+- At the cutover, refuse old envelopes as requiring a replan before parsing their
+  source. Never try the new grammar on an old plan.
+
+**Flat subplans.** [Query shredding](https://arxiv.org/abs/1404.7078) keeps relational
+execution flat.
+
+- Compile a bounded set of flat subplans from the collected list fields.
+- Join to-one projections into the parent where safe.
+- Execute each child plan for a batch of parents, without joining sibling lists to
+  each other.
+- More parents can mean more data and batches, never one new plan or resolver call
+  per row.
+
+**Parent occurrences.** Carry a parent occurrence and a child ordinal on the rows until
+assembly. If A reaches D through both B and C in two nested selections, D appears under
+each, and its children attach to both in the requested order. A map keyed only by D's
+id loses this distinction. A single bounded `hops` traversal from A returns D once.
+Aliases have separate occurrences, even if the planner shares work.
+
+**One view and one budget.**
+
+- Hold the accepted read view through assembly, plus the explicit comparison endpoints
+  for `…Changes`.
+- Charge one operation budget for document size, fragment expansion, depth, aliases,
+  plan work, memory, history, output occurrences and encoded bytes. A hundred small
+  fields can together exceed it.
+- Check expansion before materializing it, and refuse before sending any data.
+- Bound and validate mutation receipts before publication, so that a formatting or
+  size error cannot look like a rollback.
 
 ### Contract changes
 
@@ -1106,8 +1228,8 @@ On acceptance, update the [contract](../dev/contract.md) before shipping.
 | `read:1`, `D10` | Return trees with separate target and edge multiplicities. Require a total order for cuts, including group ties. |
 | `read.sees` and `read:3` | Add selection by recorded creation time. Keep supported type renames readable by identity and retain the refusal for renamed properties (`D18`). |
 | Commit, the time boundary and [Not promised](../dev/contract.md#not-promised) | Permit comparing recorded timestamps to a cutoff on the captured lineage. The exclusion covers reconstructing past wall-clock visibility. Timestamps imply neither publication order nor business validity (`D22`). |
-| `read:4` | A rank acts on the input at that step. Filters after its cut do not refill the list. Preserve search coverage reporting. |
-| `read:11` | Remove `now()` from the values that come from outside the commit. The caller supplies the time as a variable. |
+| `read:4` | Full-text predicates test every eligible row. Rank the input at that step and resolve ties before cutting. Preserve coverage reporting for each ranking, including both arms of a fusion. |
+| `read:11` and `write:1` | Keep one engine clock reading per request, including retries. Expose it through `@now` and `_now`. Text embeddings also remain external inputs to a read. |
 | `D25`, `G14` | Close both. They describe an earlier draft of the language. This RFC decides those statements, and a cut without an order is refused. |
 | `write.sees`, `D3` and new write rules | Allow a named head on GraphQL mutations. Guard each field inside the publishing attempt. Ensure a link by full key or an unambiguous directed pair. Preserve unkeyed parallel edges and existing retry rules. |
 
@@ -1117,8 +1239,7 @@ gaps (`G3`, `G6`, `G7`).
 
 ## What replaces GQ
 
-GraphQL is the only language after the cutover, so everything GQ does today needs
-an answer: a form here, a home elsewhere, or a reason to drop it.
+Each GQ capability gets a GraphQL form, moves elsewhere or is dropped.
 
 | GQ today | After the cutover |
 | --- | --- |
@@ -1127,23 +1248,22 @@ an answer: a form here, a home elsewhere, or a reason to drop it.
 | `not { … }`, `exists { … }` | `none`, `exists` |
 | `count { … } > n`, `sum(…) { … } > n` | `…Totals` inside `where` |
 | Comparisons, `in`, `contains`, `starts_with` | The same tests in each filter |
-| Aggregates and grouping in `return` | `…Totals`, `…Groups` |
-| `distinct`, `count(distinct …)` | Not needed for items, which appear once. `…Groups` gives the distinct values of a property |
-| Edge bindings and their properties | `…Edges` |
-| `search`, `bm25`, `nearest` | The `search` and `nearest` steps |
-| `search` inside `exists { … }` or `count { … }` | Dropped. A ranked search may leave matches out, which would silently change a test or a count. Start from the matching items, or use `contains` |
+| Aggregates and grouping in `return` | `…Totals` and `…Groups`. Use `countPresent(of:)` to count non-null property values |
+| `return distinct` | Group by the projected tuple, including one group for a null key. Preserve the original input multiplicity until grouping |
+| `count(distinct …)` | `countDistinct(of:)` within a total or group, using `_id` to count entities |
+| Edge bindings and their properties | `…Edges` with `_from` and `_to`, including edge totals and groups |
+| `search`, `match_text`, including in existence tests and counts | The exhaustive `search` predicate in `where` |
+| `bm25`, `nearest`, `rrf` | `rank` by `search`, `nearest` with text or a vector, or `fuse` with two independent arms. `thenBy` breaks ties before `first` |
 | `insert`, `upsert`, `update`, `delete` | The same words, one field per type, and also `link` and `unlink` |
 | Branch, snapshot and expected commit as request options | `@branch`, `@at`, `@ifHead` |
 | Flat rows | The tree. `export` still writes one record per line. One sorted list of pairs has no form |
-| `now()` | The caller sends the time as a variable. The read can then be repeated exactly |
+| `now()` | `$t: DateTime! @now` for use in expressions and assignments, `_now` for projection |
 | `branch`, `commit`, `show` and `set` statements | Commands, routes and request settings. Most exist already |
 | `load csv`, `explain` and the engine catalogue | Commands and route options. They are operations and not questions about the graph |
 
-Seven more need a decision before the cutover, and each has a proposal in
-[Unresolved questions](#unresolved-questions).
-
-The logic tests decide when this is finished. `omnigraph-gqt` holds 576 case
-files. Each one is ported to GraphQL, or removed with a recorded reason.
+Five capabilities still need a decision before the cutover. See
+[Unresolved questions](#unresolved-questions). The [migration test](#migration-test)
+also records where a flat result has no equivalent tree.
 
 ## Invariants
 
@@ -1161,61 +1281,123 @@ The [architectural invariants](../dev/invariants.md) apply unchanged.
 
 ## Compatibility and reversibility
 
-This is a breaking change, and it happens once.
+This is one breaking change. Query syntax has no stability promise before 1.0 (`D26`),
+so it costs least now.
 
-- **Stored graphs do not change.** There is no data migration, and existing
-  graphs open as before.
-- **Every query and every client that reads rows changes.** The text is
-  different, and an answer is a tree. The HTTP contract version moves with it.
-- **There is one release of overlap for stored queries.** GraphQL is a preview
-  until then. The release before the cutover can store both languages, so that
-  operators can move a running cluster. GQ is already frozen, and no guide
-  recommends it. The overlap is for moving, and it is not an alternative.
-- **Credentials that can only write need one more permission.** A GraphQL
-  mutation needs `read` as well as `change`.
-- **Conversion is checked.** `omnigraph queries convert` starts from the checked
-  GQ query and not from its text. For a read, it runs both on the same commit
-  and compares the distinct items and their values. For a mutation, it runs each
-  on its own temporary branch and compares the resulting graphs. Where the
-  meaning cannot be carried over, it says so and writes nothing.
+- **Stored graphs do not change.** There is no data migration.
+- **Every query and every client that reads rows changes.** The text differs, answers
+  are trees and the HTTP contract version moves.
+- **Stored queries overlap for one release.** GraphQL is a preview until then. The
+  release before the cutover stores both languages, so that operators can move a
+  running cluster. No guide recommends GQ during that release.
+- **Write-only credentials need one more permission.** A mutation needs `read` as well
+  as `change`.
+- **Conversion is conservative.** The overlap release supplies
+  `omnigraph queries convert`. An operation without a checked mapping needs a rewrite
+  and a review by its owner.
 
-Stored queries cross a durable boundary. The cluster currently persists
-`{digest}.gq` and can quarantine a graph on a parse failure. Version the stored
-resource and include its language in its identity, digest, deployment,
-activation, backup and recovery. The cutover release refuses to activate a
-cluster that still holds `.gq` entries, and lists them. Require incompatible
-readers to refuse the format before use.
+**Stored query format.** The cluster currently persists `{digest}.gq` and can
+quarantine a graph on a parse failure.
 
-[Edge keys](../user/schema/index.md#constraints) can be declared only at
-type creation. Existing graphs can use `link` without a key migration.
-New edges may carry `@inverse` metadata. Existing schemas work with derived
-reverse names. The current migration planner does not generally allow
-changing annotations on accepted edges. Adding or changing `@inverse` there
-requires explicit migration support and revalidation of stored operations.
+- Version the stored resource. Include its language in its identity, digest,
+  deployment, activation, backup and recovery.
+- Require incompatible readers to refuse the format before use.
+- During the overlap, keep one active definition per graph, name and kind. Activation
+  switches that binding atomically. Never dispatch by trying both languages.
+- The cutover release refuses to activate a cluster that still holds `.gq` entries,
+  and lists them.
 
-**Reverting.** Until GraphQL operations can be stored, turning off one route
-returns everything to today's behavior. During the overlap release, stored
-GraphQL operations must be removed first. After the cutover, going back means an
-older release, an older cluster format and the original query files. Treat the cutover as a one-way decision.
-That is why it has its own gate in the [rollout](#rollout).
+**Schemas.**
+
+- [Edge keys](../user/schema/index.md#constraints) can be declared only at type
+  creation. Existing graphs can use `link` without a key migration.
+- New edges may carry `@inverse` metadata. Existing schemas work with derived reverse
+  names.
+- The current migration planner does not generally allow changing annotations on
+  accepted edges. Adding or changing `@inverse` there requires explicit migration
+  support and revalidation of stored operations.
+
+**Reverting.**
+
+| Stage | To go back |
+| --- | --- |
+| Before GraphQL operations can be stored | Turn off one route |
+| During the overlap release | Remove the stored GraphQL operations, then turn off the route |
+| After the cutover | Restore an older release, an older cluster format and the original query files |
+
+The cutover is a one-way decision and has its own gate in the [rollout](#rollout).
+
+### Conversion rules
+
+Comparing sets of values is not enough. The
+[membership example](../../crates/omnigraph-gqt/cases/issue_953_return_distinct.gqt)
+returns six names, three of them Ann Lee. With `distinct` it returns three. A set
+comparison would accept either query as a conversion of the other. The first converts to
+`_to { name }` on the matching `HasMember` edges. Only the second groups those edges by
+`_to.name`. Comparing final graphs has the same weakness: it misses a write that
+succeeds with zero changes where the original refuses.
+
+**Approve by rule, not by sample.**
+
+- Start from the checked operation, its language version, the accepted schema and the
+  invocation contract. Type-check the candidate against that schema.
+- Compare the two typed plans using only reviewed rewrite rules whose conditions hold
+  for **all legal inputs**.
+- Check identities, types, parameter defaults, null handling, scope, ordering, limits
+  and preconditions.
+- Derive uniqueness from keys and cardinalities. A graph with no parallel links today
+  proves nothing about later input.
+
+**Map the result.** Emit a mapping from selected tree paths back to the source result
+columns.
+
+- It may rename, decode scalars and expand parent occurrences.
+- It may not sort, deduplicate, invent values or run a second query to repair a result.
+- Use an edge collection when one source row means one link.
+
+**Refuse:**
+
+- an unordered limit
+- a global cut turned into per-parent cuts
+- a flat ranking across bindings with no equivalent collection
+
+Never invent `@expect(rows: MANY)`, a missing-value policy or permission to read.
+
+**Test the rule.** Run both forms on the same snapshot with the same parameters, actor,
+branch context and limits. Bind the same clock instant and embedding vectors. Use
+boundary cases as well as the supplied examples. A passing sample cannot authorize an
+unknown rule.
+
+- **Reads.** Check column types and nullability even for empty answers.
+  Distinguish a null from an absent field. Compare ordered rows position
+  by position and unordered rows as bags, retaining every occurrence.
+  Check ties, cuts, ranking coverage and snapshot identity. Verify new
+  metadata such as `more` against the uncut input.
+- **Writes.** Use isolated disposable copies of the same starting state,
+  with no effects on the source graph. Compare direct targets per statement,
+  counts, returned identities, cascades, endpoints and final values. Match
+  ids for newly created entities one to one across all references. Check
+  publication count and parentage. Exercise a miss, repeat, conflict and
+  failed precondition. A refused write must publish nothing.
+- **Both.** Compare success or refusal, the failure class, effects and
+  whether retry is safe. A new guard, a change in required permissions or
+  a result shape the mapping cannot express requires a caller migration.
+
+On a failed check, missing evidence or unsupported construct, report the
+operation, source location and first difference. Write no converted file
+and leave the registered operation unchanged. An owner can revise the
+contract and its expected results explicitly. Record that as a rewrite.
 
 ## Alternatives
 
 ### Another language
 
-| | SQL | Cypher and GQL | GQ | GraphQL here |
-| --- | --- | --- | --- | --- |
-| Links are part of the language | No. Joins are written by hand | Yes | Yes | Yes, as generated fields |
-| A misspelled property | Refused | Cypher returns null. In GQL it depends on the graph type | Refused | Refused by the standard validator |
-| A missing value in a negated test | Dropped silently | Dropped silently | Dropped silently | The author decides |
-| The answer | Flat rows | Flat rows, nested by hand | Flat rows | A tree |
-| Room for our rules | Only by breaking its own | Only by breaking its own | Yes, with new grammar | Yes, in types, arguments and directives |
-| Tools we do not have to build | Many | Some | None | Many |
+[The language to build on](#the-language-to-build-on) compares the candidates.
 
-- **Improve GQ.** This costs least today, and nobody has to migrate. See
-  [Why replace GQ](#why-replace-gq) for why it is not enough.
-- **Keep GQ and add GraphQL beside it.** Also no migration. Every feature,
-  guide and test then exists twice, for good.
+- **Improve GQ.** No migration. It needs new grammar for result trees, ordered steps,
+  expectations and missing values, and Omnigraph stays its only implementer.
+- **Keep GQ and add GraphQL beside it.** No migration. Every feature, guide, skill and
+  test exists twice, and agents mix the two languages.
 - **Put a GraphQL API in front of GQ.** The usual architecture. The request is
   translated into text, so its shape, its guards and its per-parent limits are
   lost before the planner sees them.
@@ -1237,17 +1419,21 @@ That is why it has its own gate in the [rollout](#rollout).
 
 ### Limits of the proposal
 
-The proposed vocabulary cannot express arbitrary correlated
-subqueries, set inclusion between two dependency lists or a single total
-across two to-many links that retains parents with no matches. Grouping
-incidents by owner omits owners with none. General path algorithms, window
+The proposed vocabulary cannot express arbitrary correlated subqueries,
+set inclusion between two dependency lists or a single total across two
+to-many links that retains parents with no matches. Grouping incidents by
+owner omits owners with none. A global ranking of flat joined rows, fusion
+across different bindings and reductions over a vector shortlist also need
+a rewrite or a decision to retire the use. General path algorithms, window
 functions, subscriptions and federation are outside this decision.
 
 ## Evidence and tests
 
-The studies in [Motivation](#motivation) show how other languages fail their
-AI authors. They do not show that agents do better with this one. That has to
-be measured once the preview runs, by counting requests that run and are wrong.
+The studies in [Motivation](#motivation) cover other languages. Two tests cover this
+one: the [migration test](#migration-test) and the
+[wrong-answer test](#wrong-answer-test).
+
+### Results so far
 
 An external prototype reported agreement on 64 earlier validation cases
 (27 accepted and 37 refused) and generated schemas for seven graphs.
@@ -1273,6 +1459,85 @@ declaration for a OneOf member at document validation. Check
 independently. Require a conforming front end or an explicit compatibility
 layer covering validation, coercion **and** introspection.
 
+### Migration test
+
+**Manifest.** Freeze it before assessing conversion. Key each entry by graph, file and
+declaration. Include:
+
+- every step in the 576 logic-test files (573 regular and 3 slow)
+- every registered operation in the migration inventory
+- all 807 named operations in the
+  [pinned cookbooks](https://github.com/ModernRelay/omnigraph-cookbooks/tree/2347ded76cf6cece4755501fc00633fbafe2816e):
+  523 reads and 284 mutations, in 44 files across seven graphs
+
+These are inventory counts. They say nothing about how many operations already work.
+
+**Baseline.** Record the source release, fixture, parameters, expected typed result or
+refusal, and expected effects.
+
+- Use the [logic-test expectations](../../crates/omnigraph-gqt/FORMAT.md#expectations)
+  for rows, ordering, errors and counts. Extend them for trees and metadata.
+- Run the original first. The cookbooks target 0.13.0, so resolve differences such as
+  the old keyed `insert` behavior before judging the translation.
+- Include repeated calls, all 18 operations that use `now()`, both kinds of fusion and
+  the four unordered limits in Beads.
+
+**Outcome.** Every entry has one reviewed outcome.
+
+| Outcome | Requirement |
+| --- | --- |
+| Converted | The [conversion rules](#conversion-rules) pass |
+| Rewritten | A named owner approves the changed contract and the caller migration. The replacement passes its independent tests |
+| Retired | The removed behavior, affected callers, their migration and the approving decision are recorded. A converter refusal alone cannot retire an operation. A required workflow needs a passing replacement |
+
+Report counts and failures by graph and operation kind. A missing entry, an unexplained
+baseline failure or an untested replacement blocks the switch. Keep the expected answers
+and the GraphQL cases after removing the old runner.
+
+### Wrong-answer test
+
+**Regressions.** Turn each of the seven mistakes in [Motivation](#motivation) into a
+regression with a correct control. Check the predicted answer or refusal, and run the
+corrected request. Refusing both versions fails the test.
+
+**Comparison.** Compare the two languages on the same held-out tasks drawn from
+[the work](../dev/workload.md).
+
+- Before the run, freeze the tasks, graphs, expected answers and effects, model versions,
+  guides, budgets and number of trials.
+- Pair trials by task, fixture and model.
+- Use independent sessions with equal time and tool budgets and the same access to the
+  schema and diagnostics.
+- Give each language its own tested guide.
+- Judge results against the task, never by matching query text or assuming that the old
+  engine's answer is right.
+
+| Outcome | What to record |
+| --- | --- |
+| Correct | The answer and effects meet the task, including any required refusal |
+| Plausible but wrong | The author accepts an incorrect result as the answer, including a false empty result, or makes a wrong change |
+| Refused | An unexpected diagnostic stops the request. Record whether the author can correct it within budget |
+| Inexpressible | A reviewer confirms the language lacks a required operation. Record the missing capability |
+
+**Scoring.**
+
+- Score the first attempt and the final outcome separately. A corrected refusal can
+  become a final success.
+- Count every silent error and unintended write separately, even when corrected.
+- Use **all assigned trials** as the denominator for both rates below. Report abstentions
+  and timeouts as incomplete.
+- Publish the paired results by task family, including new failures on tasks that
+  previously worked.
+
+**Pass only if** GraphQL produces fewer plausible wrong final answers
+and at least as many correct completions, with zero unintended writes
+on any attempt. Require the paired 95% confidence interval for the change
+in wrong-answer rate (GraphQL minus GQ) to lie below zero. Estimate it by
+resampling whole tasks with their paired trials. Inconclusive evidence
+keeps the preview open.
+
+### Checks by owner
+
 Use the [existing test owners](../dev/test-ownership.md). Each phase
 requires all applicable cases to pass.
 
@@ -1281,12 +1546,14 @@ requires all applicable cases to pass.
 | Front end and compiler | Check every example, shared node and edge names, suffix and traversal clashes, reversible enum escapes and lossless scalars. Reject omitted or null `max` and `steps` bindings before execution, including in stored calls. Cover nested empty filters, symbols, fragments and conflicting directives. |
 | Executable definition of the core | Before the engine work, write down what each step returns on any small graph as a runnable definition in Lean. Use it as the expected answer on random graphs. Prove the planner rules that move a filter, a count or a limit. |
 | `omnigraph-gqt-core` and `omnigraph-gqt/cases` | Compare complete typed trees and errors to independent results. Cover Boolean truth tables, missing values under negation, empty lists, equal names, ties, parallel edges, diamonds, aliases and filters around a cut. Adding a sibling or display field must preserve prior counts. |
+| Counts and rankings in the logic tests | Keep [four likes on three comments](../../crates/omnigraph-gqt/cases/issue_954_count_distinct.gqt) in the same group. Cover nulls, empty input and ordering by an unselected distinct count. Count [all twenty text matches](../../crates/omnigraph-gqt/cases/issue_563_aggregate_uncapped.gqt) beside a short list. Test negated membership, [secondary keys](../../crates/omnigraph-gqt/cases/nearest_alias_secondary_key.gqt) at the cutoff, both text and vector arms, model mismatches and incomplete coverage. |
+| Compiler, engine and replay | Reject clock overrides and defaults. With a controlled clock, check one instant across batches, guards, assignments and a forced retry. An unexpired lease stays held. A fresh call can see it expire. Replaying a bound read retains its clock and vectors. Reject old envelopes before parsing. |
 | Engine `writes.rs` and `failpoints.rs` | Prove one publication for a changing success and zero on guard failure. Distinguish 0 + 2 from 1 + 1. Race a second match and a moved head. Cover staged lookup, cascades, unchanged matches, lost replies and `ReadSetChanged` on schema drift. |
 | Edge mutation cases and engine failpoints | Race two `link` calls on an unkeyed pair. Check one surviving id, unchanged properties on reuse, refusal on parallel matches, explicit insertion and deletion by id, composite keys and parallel edges after merge. |
 | Engine `schema_apply.rs`, `search.rs`, `integration/point_in_time.rs` and `integration/changes.rs` | Distinguish type renames, property renames and re-created identities. Assert `op` on changes. Exercise reclaimed winners, equal and skewed timestamps, late proposals, forks, merges, reverts, coverage and unavailable search. |
 | Server `auth_policy`, `data_routes`, `mcp`, `openapi` and CLI `cli_data` | Deny wrong-kind writes and unauthorized endpoints without effects or data leakage. Verify operation selection, response paths, limits, dispositions and API contract. |
 | Cluster, `omnigraph-formats`, server `stored_queries` and `boot_settings` | Restart, restore and downgrade across the overlap release. Refuse unknown formats before activation. At the cutover, refuse a cluster that still holds `.gq` entries. |
-| Conversion | For each GQ case, compare the converted query's values with the original at the same commit. Refuse to write a file when the meaning cannot be carried over. |
+| Conversion | Run the [migration test](#migration-test). Deliberately drop a duplicate, swap tied rows, change a type on empty input or turn a refusal into a no-op. Each difference must block conversion. |
 | Benchmarks and DST | At fixed query shape, increasing parent count must not increase logical subplan count. Measure rows and peak bytes for sibling fan-out. Verify shared limits and account for changed storage operations in the cost golden. |
 
 Reuse the existing [Lance 15.0.0](../dev/lance.md) integration for pinned
@@ -1298,34 +1565,37 @@ Graph lineage, field cardinalities and response assembly belong to Omnigraph.
 GQ takes fixes only from the day this is accepted.
 
 1. **Reads, as a preview.** Prove the front end and tree plan. Enable selections,
-   filters, ordered steps, traversals, totals, groups, references, `@expect`,
-   `@branch` and `@at(commit:)`. Omit unsupported fields from the schema.
+   filters, ordered steps, traversals, totals, distinct counts, groups,
+   references, `@now`, `@expect`, `@branch` and `@at(commit:)`. Omit
+   unsupported fields from the schema.
 2. **Guarded mutations.** Require staged edge lookup, per-field guards,
-   policy checks, `@ifHead`, schema checks on retry and one publication.
-3. **Ranking and history.** Enable search once coverage and cut reporting
-   pass. Independently gate `@at(time:)` and `…Changes` on bounded history,
-   authorization and endpoint tests.
-4. **Stored operations and conversion.** Enable persistence after format, restart
-   and downgrade checks. Ship `omnigraph queries convert`. This is the overlap
-   release.
-5. **Cutover.** Remove the GQ grammar, parser, type checker, linter, routes and
-   stored format in one release. Move the documentation, the agent skill, the
-   MCP tools and the examples to GraphQL in the same release. The gate is:
-   every row of [What replaces GQ](#what-replaces-gq) is settled, the corpus is
-   ported, and every stored query we know of converts or has a recorded reason.
+   policy checks, `@ifHead`, a fixed request clock, schema checks on retry
+   and one publication.
+3. **Ranking and history.** Gate full-text tests on complete membership.
+   Gate ranking, text embeddings and fusion on ordering, coverage and cut
+   reporting. Independently gate `@at(time:)` and `…Changes` on bounded
+   history, authorization and endpoint tests.
+4. **Stored operations and conversion.** Enable persistence after format,
+   restart and downgrade checks. Ship `omnigraph queries convert` in this
+   overlap release. Run the migration and task comparisons on that release.
+5. **Cutover.** Require every [replacement decision](#what-replaces-gq),
+   a complete [migration test](#migration-test) with passing checks
+   and a passing [comparison of task outcomes](#wrong-answer-test).
+   Until then keep the overlap release supported. Once all three pass,
+   remove the GQ grammar, parser, type checker, linter, routes and stored
+   format in one release. Move the documentation, agent skill, MCP tools
+   and examples to GraphQL in that release.
 
 Move `implementation` to `in-progress` with the first implementation,
 `partial` when the preview ships and `complete` after the cutover.
 
 ## Unresolved questions
 
-GQ can do seven things that this design does not yet cover. Settle each before
-the cutover. None blocks the preview.
+Five GQ capabilities remain open. Settle each before the cutover. None
+blocks the preview.
 
 | Question | Proposal |
 | --- | --- |
-| How are two rankings combined, as `rrf` does today? | Add a `fuse` step that takes a `search` and a `nearest`. Fused ranking is part of the [most common read](../dev/workload.md), so this one cannot be dropped |
-| Can `nearest` take text, as it does today? | Yes, as `nearest: {embedding: {text: "…"}}` through the configured embedding provider. Agents have text and not vectors, so this one cannot be dropped either |
 | How do you follow a chain of single links, such as five managers above someone? | A single link gives an object, which has no room for several. Add a list field beside it, `reportsToChain(hops:)`, for links between items of one type |
 | Is there a whole-record write, as `replace` is today? | Yes, as `replaceService(values:)`. It clears the nullable properties that are left out, and a sync needs that |
 | How does a mutation store its result without publishing it, as `as commit` and `as unattached branch` do? | An operation directive, because it governs the whole request |
@@ -1341,39 +1611,46 @@ found. It matches the singular `updateService`.
 
 ### Model-assisted queries
 
-What caused last quarter's incidents? When the answer is buried in
-thousands of titles, a model could classify them and the database could
-count the results. This section sketches an optional extension. Retiring
-GQ does not depend on it.
+Some answers exist only in text. "What caused last quarter's incidents?" has no stored
+property. A model can read each title, and the database can count the answers.
 
-Two kinds of model are useful here. A **regular LLM** writes text. A
-**decision model**, such as [Jev](https://docs.typesafe.ai/models.md), only
-chooses. It returns a probability for yes, or for each label in a list.
-Those answers have types, so they fit a typed query.
+This extension is optional. Retiring GQ does not depend on it.
+
+**Two kinds of model**
+
+| | Regular LLM | Decision model, such as [Jev](https://docs.typesafe.ai/models.md) |
+| --- | --- | --- |
+| Returns | Text | A probability for yes, or for each label in a list |
+| Fits a typed query | Only when the text can be checked against the source | Directly |
+| Step | `quote` | `judge`, `classify` |
+
+**Where each one helps**
 
 | When | Regular LLM | Decision model |
 | --- | --- | --- |
-| Before the query | Write the GraphQL. The schema and the typed refusals guide it. | Pick one stored operation from a list. |
-| Inside the query | `quote` a passage from each text. | `judge` yes or no, or `classify` into labels, for each text. |
-| After the query | Explain the answer to a person and cite `_id` and commit. | Decide whether an answer is good enough to act on or needs review. |
+| Before the query | Writes the GraphQL, guided by the schema and typed refusals | Picks one stored operation from a list |
+| Inside the query | Quotes a passage from each text | Answers yes or no, or picks a label, for each text |
+| After the query | Explains the answer to a person and cites `_id` and commit | Decides whether an answer is good enough to act on or needs review |
 
-Only the middle row changes Omnigraph. An agent can do the rest with the
-answers it already gets. The test for the middle row is the same as for any
-other step: use it when there is too much text for the agent to read.
+Only the middle row changes Omnigraph. It applies when there is more text than the agent
+can read. The agent does the rest with the answers it already gets.
 
-A model call is one more step in the plan, as in
-[Quail](https://github.com/fsdatalab/quail). The database does the cheap work
-first and the model reads what is left. Links help here. "Open incidents on
-services Ann owns that customers noticed" needs a model only for the last
-condition.
+**Execution.** A model call is one step in the plan, as in
+[Quail](https://github.com/fsdatalab/quail). The database filters first, and the model
+reads what is left. In "open incidents on services Ann owns that customers noticed",
+only the last condition needs a model.
+
+**Steps**
 
 | Step | Adds to each item | Model |
 | --- | --- | --- |
-| `judge` | `_probability` of yes. `atLeast` keeps the items at or above it. | Decision model, or an LLM that reports probabilities |
+| `judge` | `_probability` of yes. `atLeast` keeps the items at or above it | Decision model, or an LLM that reports probabilities |
 | `classify` | `_label`, one of `into`, and its `_probability` | The same |
 | `quote` | `_quote`, a passage with its property and position, or null | Regular LLM |
 
-### Ask what only the text can tell
+### Model step examples
+
+The five newest open incidents that customers noticed, with a score of at least 0.8:
 
 ```graphql
 {
@@ -1388,9 +1665,8 @@ condition.
 }
 ```
 
-The graph records no property for whether customers noticed. A model
-reads open incident titles and scores each one. The query asks for the
-five newest incidents scoring at least 0.8.
+Four counts from thousands of titles. The model labels each title, and the database
+counts the labels:
 
 ```graphql
 {
@@ -1408,80 +1684,52 @@ five newest incidents scoring at least 0.8.
 }
 ```
 
-The model gives each title one label. The database counts the labels.
-This would extend `by` with a computed grouping key so the caller can
-get four counts from thousands of titles.
+This extends `by` with a computed grouping key.
 
-### Limits and evidence
+### Model step rules
 
-- **Fixed input.** `read` names string properties of the item. The model
-  sees their text and the question, and nothing else from the graph.
-- **Fixed output.** Refuse an answer outside `into`. Refuse a quote that is
-  not in the text word for word. There is no step that writes free text. The
-  agent can write a summary itself from a small answer.
-- **Bounded.** Require `atMost` and count the items reaching the step in
-  the written order. In the first example, 501 open incidents must trigger
-  a refusal even if the first five titles qualify. With 500 or fewer,
-  finding five matches fills the list. To decide whether to report `more`,
-  find a sixth match or exhaust the input. Optimizations must preserve
-  both the refusal and the completeness report.
-- **Whole or refused.** If a model call still fails after bounded retries,
-  refuse the operation.
-- **Placement.** Allow these steps on returned lists, and `_label` in `by`.
-  Refuse them inside link tests, totals and write targeting, like `search`.
-- **No direct writes.** To act on a judgement, read first and then write by
-  key with `@ifHead`. To keep one, save it as an ordinary property together
-  with the model and version.
+- **Input.** `read` names string properties of the item. The model sees their text and
+  the question, and nothing else from the graph.
+- **Output.** Refuse a label outside `into`. Refuse a quote that is not in the text word
+  for word. No step writes free text.
+- **Limit.** `atMost` is required. It counts the items that reach the step in the written
+  order. In the first example, 501 open incidents are refused even if the first five
+  titles qualify.
+- **Early stop.** With 500 or fewer, finding five matches fills the list. Deciding whether
+  to report `more` takes a sixth match or the end of the input. Optimizations must
+  preserve both the refusal and the completeness report.
+- **Failure.** If a model call still fails after bounded retries, refuse the operation.
+- **Placement.** Allow these steps on returned lists, and `_label` in `by`. Refuse them in
+  link tests, totals and write targets, like `rank`.
+- **Writes.** To act on a judgement, read first and then write by key with `@ifHead`. To
+  keep one, save it as an ordinary property together with the model and version.
+- **Repeatability.** Save each answer under the model version, question, labels and exact
+  text, and reuse it. Saved answers are a cache and not part of the graph, so a repeat can
+  differ if one is lost. For each step, `extensions.models` reports the exact model, the
+  number of items and how many answers were reused.
+- **Providers.** The operator binds names such as `decision` to providers in
+  `cluster.yaml`, next to the [embedding provider](../user/search/embeddings.md). Nothing is
+  bound by default. Pin an exact model version, and refuse an alias that the provider can
+  move.
+- **Permission.** Text leaves the server and calls cost money, so require a separate
+  `use_model` permission.
 
-The operator binds names such as `decision` to providers in
-`cluster.yaml`, next to the [embedding provider](../user/search/embeddings.md).
-Nothing is bound by default. Pin an exact model version and refuse an alias
-that the provider can move. Text leaves the server and calls cost money, so
-require a separate `use_model` permission.
+### Model risks
 
-**A model answer is not a fact.** One
-[study](https://arxiv.org/abs/2611.11480) found that only 66% of the pairs
-Jev scored above 0.9 were relevant. Choose `atLeast` from labelled examples
-of your own, and repeat that when the version changes. Use the database for
-counts and dates, which TypeSafe lists among
-[Jev's weak points](https://docs.typesafe.ai/model-jaggedness.md). Stored text
-can also try to steer the model.
-[Scale](https://labs.scale.com/blog/to-jev-or-not-to-jev) reports that such
-text reversed up to 49% of correct verdicts across models of this kind. This
-is why a judgement cannot select a write.
+| Risk | Evidence | Response |
+| --- | --- | --- |
+| A high score can be wrong | In [one study](https://arxiv.org/abs/2611.11480), 66% of the pairs that Jev scored above 0.9 were relevant | Choose `atLeast` from labelled examples of your own. Repeat this when the version changes |
+| Weak at counting and dates | TypeSafe lists both among [Jev's weak points](https://docs.typesafe.ai/model-jaggedness.md) | The database counts and compares dates |
+| Stored text can steer the model | [Scale](https://labs.scale.com/blog/to-jev-or-not-to-jev) reports that such text reversed up to 49% of correct verdicts across models of this kind | A judgement cannot select a write |
+| The same question can get a different answer | | Answers are saved, reused and reported |
 
-**Repeating a read.** The same question can get a different answer. Save each
-answer under the model version, question, labels and exact text, and reuse it.
-Saved answers are a cache and not part of the graph. If one is lost, a repeat
-can differ. `extensions.models` therefore reports, for each step, the exact
-model, the number of items and how many answers were reused.
+**Before adoption:**
 
-Before adopting these steps, specify how `use_model` changes E6 and how
-model answers affect repeatability under `read:11`. Use a mock provider
-to test limits, permissions, cache reuse, invalid labels, altered quotes
-and failures. Measure errors on labelled data, including text that tries
-to steer the model.
-
-## Decision log
-
-- **2026-12-27** — Initial proposal.
-- **2026-12-27** — Review made grouping explicit, applied ordered steps
-  inside link tests, separated identity from cardinality and placed guards
-  inside publication attempts. It also specified snapshot time, response
-  metadata and the compatibility gate for stored operations.
-- **2026-12-27** — Added `judge`, `classify` and `quote` as separate, opt-in
-  model steps. No step writes free text and none can select a write.
-- **2026-12-27** — Extended `link` to unkeyed edges, separated presence
-  from insertion, and retained the engine's retry and rename rules. Added
-  Boolean and missing-value tests, protected argument binding, qualified
-  colliding names and made enum spelling reversible. Aligned `op` and the
-  exclusion for past wall-clock visibility with the contract.
-- **2026-12-28** — GraphQL became the only language and not a second front end.
-  Added the argument, the principles, the table of defaults, the replacement
-  of GQ and a cutover. Refused `MATCH` under a negation. Listed seven GQ
-  capabilities that still need a form.
-- **2026-12-28** — Moved model-assisted queries to future development.
-  The cutover has no dependency on model calls or their permissions.
+- Specify how `use_model` changes E6 and how model answers affect repeatability under
+  `read:11`.
+- Use a mock provider to test limits, permissions, cache reuse, invalid labels, altered
+  quotes and failures.
+- Measure errors on labelled data, including text that tries to steer the model.
 
 ## Where these ideas come from
 
