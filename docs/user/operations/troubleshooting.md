@@ -172,8 +172,12 @@ policy refusal precedes every publication, a `load --from` fork included, so it
 has `effects: none` on both planes, as does a `load csv` source over a storage
 root. After a fork that published, a typed refusal has `effects: partial` on
 both planes, and an error the engine cannot prove wrote nothing has `unknown`. A
-`load --from` onto a branch that already exists forks nothing. Any later
-failure, such as rendering a committed receipt, stays `unknown`.
+`load --from` onto a branch that already exists forks nothing. A `branch delete`
+that ended the branch and then failed at a step that wrote nothing has
+`effects: partial` too, on its own and as the deletion step of a merge: the
+branch lists as [retirement pending](../branching/index.md) until a delete
+finishes it. Any later failure, such as rendering a committed receipt, stays
+`unknown`.
 Disconnecting an admitted HTTP write does not cancel it: the server keeps
 running the original operation, and a lost response can leave the caller's
 outcome unknown. There is no durable request-result lookup in this release.

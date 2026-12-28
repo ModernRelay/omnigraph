@@ -7011,9 +7011,14 @@ async fn branch_merge_delete_branch_refusal_is_non_fatal() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(branch_merge_pre_return)]
-async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_slow_reads() {
-    use omnigraph::seams::catalog::BRANCH_DELETE_PRE_TOMBSTONE;
-    for compound in [false, true] {
+async fn delete_failure_preserves_receipt_and_write_capacity_under_slow_reads_issue_1774() {
+    use omnigraph::seams::catalog::{BRANCH_DELETE_POST_TOMBSTONE, BRANCH_DELETE_PRE_TOMBSTONE};
+    for (seam, compound, effects) in [
+        (&BRANCH_DELETE_PRE_TOMBSTONE, false, "none"),
+        (&BRANCH_DELETE_PRE_TOMBSTONE, true, "none"),
+        (&BRANCH_DELETE_POST_TOMBSTONE, false, "partial"),
+        (&BRANCH_DELETE_POST_TOMBSTONE, true, "partial"),
+    ] {
         let temp = init_loaded_graph().await;
         let graph = graph_path(temp.path());
         let workload = omnigraph_server::workload::WorkloadController::with_limits(
@@ -7062,7 +7067,7 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
         assert_eq!(held_read.status(), StatusCode::OK);
         assert_eq!(operations.snapshot().active_reads, 1);
         let (status, output) = {
-            let _before_any_effect = BRANCH_DELETE_PRE_TOMBSTONE.fire_always();
+            let _fault = seam.fire_always();
             if compound {
                 json_response(
                     &app,
@@ -7093,6 +7098,10 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
                 output["branch_delete_error_details"]["code"], "bad_request",
                 "the injected seam failure is a manifest error: {output}"
             );
+            assert_eq!(
+                output["branch_delete_error_details"]["disposition"]["effects"], effects,
+                "{output}"
+            );
             assert!(
                 !output["commit"]["graph_commit_id"]
                     .as_str()
@@ -7101,11 +7110,11 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
             );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{output}");
-            assert_eq!(output["disposition"]["effects"], "none", "{output}");
+            assert_eq!(output["disposition"]["effects"], effects, "{output}");
         }
         assert!(
             !operations.snapshot().closed,
-            "a failure proven before the delete's first effect closes nothing"
+            "a delete failure whose effects the engine names closes nothing"
         );
         assert_eq!(workload.snapshot().ingress_count, 0);
         let (status, sentinel) = json_response(

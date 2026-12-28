@@ -1320,7 +1320,7 @@ impl OmniError {
             ),
             None => format!(
                 "writer fenced on branch '{branch}': the branch is at writer epoch {current} and \
-                 this process held {held_text} there; nothing was published"
+                 this process held {held_text} there; the refused publication wrote nothing"
             ),
         };
         Self::Manifest(
