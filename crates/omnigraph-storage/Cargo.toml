@@ -24,6 +24,10 @@ tempfile = { workspace = true }
 # Paused time for the scope's deadline tests and the conditional re-issue tests.
 tokio = { workspace = true, features = ["test-util"] }
 
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+
 [lints]
 workspace = true
 
