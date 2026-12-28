@@ -309,7 +309,9 @@ def check(root: Path) -> tuple[list[str], str]:
 
 def tree(root: Path, selection: list[str]) -> dict[str, frozenset[str]]:
     """Third-party packages of a selection's target-side graph, each with its features."""
-    command = ["cargo", "tree", "--locked", "-e", "features,no-build,no-proc-macro", "--prefix", "none", "-f", "{p}\t{f}", *selection]
+    # Uncolored whatever CARGO_TERM_COLOR says: a colored tree wraps the `(*)`
+    # of a repeated package in escape codes, and the suffix below would stay.
+    command = ["cargo", "tree", "--locked", "--color", "never", "-e", "features,no-build,no-proc-macro", "--prefix", "none", "-f", "{p}\t{f}", *selection]
     run = subprocess.run(command, cwd=root, capture_output=True, text=True)
     if run.returncode != 0:
         raise SystemExit(f"{' '.join(command)} failed:\n{run.stderr}")
