@@ -2171,17 +2171,18 @@ impl ApiError {
         self.with_request_facts().into_judged_output()
     }
 
-    /// The output of one step's error, such as a merge's optional source
-    /// deletion, judged by that step alone: it may have taken effect only when
-    /// its own completion is uncertain.
+    /// The output of the error of a step that is a write of its own, such as a
+    /// merge's optional source deletion: judged as that write's own request
+    /// is, so a delete answers alike on its route and as a merge's step.
     pub(crate) fn into_step_output(self) -> ErrorOutput {
-        self.into_step().into_judged_output()
+        self.after_owned_write().into_judged_output()
     }
 
-    /// The facts of one step's error, judged by that step alone.
+    /// The facts of an embedded step's error, judged by that step alone: it may
+    /// have taken effect only when its completion is uncertain or an earlier
+    /// publication of its own stands, as the tombstone of a delete does.
     fn into_step(mut self) -> Self {
-        self.owned_write = self.completion_uncertain;
-        self.compound = false;
+        self.owned_write = self.completion_uncertain || self.compound;
         self
     }
 
@@ -2457,6 +2458,39 @@ mod api_error_tests {
             publish["disposition"],
             serde_json::json!({"effects": "none", "action": "refresh"}),
             "{publish}"
+        );
+
+        let after_a_tombstone =
+            || OmniError::manifest_writer_fenced("main", None, None, 1).after_earlier_publication();
+        let partial = serde_json::json!({"effects": "partial", "action": "refresh"});
+        let delete =
+            conflict_body(ApiError::from_omni(after_a_tombstone()).after_owned_write()).await;
+        assert_eq!(delete["code"], "writer_fenced", "{delete}");
+        assert_eq!(delete["disposition"], partial, "{delete}");
+        let step = ApiError::from_omni(after_a_tombstone()).into_step_output();
+        assert_eq!(
+            serde_json::to_value(step.disposition).unwrap(),
+            partial,
+            "a merge's deletion step reports its own earlier publication"
+        );
+        let embedded = engine_error_output(after_a_tombstone());
+        assert_eq!(
+            serde_json::to_value(embedded.disposition).unwrap(),
+            partial,
+            "an embedded merge judges its deletion step the same way"
+        );
+        let lost_commit =
+            || ApiError::from_omni(OmniError::RetryableCommitConflict("lost the commit".into()));
+        let request = lost_commit().after_owned_write().into_judged_output();
+        assert_eq!(
+            serde_json::to_value(request.disposition).unwrap(),
+            serde_json::json!({"effects": "unknown", "action": "reconcile"}),
+            "a typed failure that is no refusal may follow the request's write"
+        );
+        assert_eq!(
+            lost_commit().into_step_output().disposition,
+            request.disposition,
+            "a deletion step is a write of its own and answers as its request does"
         );
 
         let claim = conflict_body(ApiError::from_omni(OmniError::manifest_writer_fenced(

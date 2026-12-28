@@ -466,6 +466,29 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
         assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     }
 
+    let after_a_publication = Some(CompletionEvidence::PartlyPublished {
+        step_unpublished: false,
+    });
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("feature")
+            .await
+            .expect_err("a fault before the tree is the create's error");
+    }
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_RETIRED_ROW.fire_always();
+        let failed = db
+            .branch_delete("feature")
+            .await
+            .expect_err("a fault after the retired row is the delete's error");
+        assert_eq!(
+            failed.completion_evidence(),
+            after_a_publication,
+            "the retired row of a row with no tree was published: {failed}"
+        );
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+
     {
         let _fp = catalog::BRANCH_CREATE_POST_TREE.fire_always();
         db.branch_create("feature")
@@ -480,9 +503,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
 
     {
         let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
-        db.branch_delete("feature")
+        let failed = db
+            .branch_delete("feature")
             .await
             .expect_err("a fault after the tombstone is the delete's error");
+        assert_eq!(failed.completion_evidence(), after_a_publication);
     }
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
     let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
@@ -493,9 +518,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     db.branch_create("feature").await.unwrap();
     {
         let _fp = catalog::BRANCH_DELETE_POST_RETIRED_ROW.fire_always();
-        db.branch_delete("feature")
+        let failed = db
+            .branch_delete("feature")
             .await
             .expect_err("a fault after the retired row is the delete's error");
+        assert_eq!(failed.completion_evidence(), after_a_publication);
     }
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(
@@ -531,6 +558,44 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
         4,
         "the branch holds the commit's rows, not main's head"
     );
+
+    db.mutate(
+        "at-load",
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Frank")], &[("$age", 30)]),
+    )
+    .await
+    .unwrap();
+    let extents = ["blocks", "singletons"].map(|kind| dir.path().join("__history").join(kind));
+    let aside = |extent: &std::path::Path| extent.with_extension("aside");
+    std::fs::create_dir_all(dir.path().join("__history")).unwrap();
+    for extent in &extents {
+        if extent.exists() {
+            std::fs::rename(extent, aside(extent)).unwrap();
+        }
+        std::fs::write(extent, b"").unwrap();
+    }
+    let failed = db
+        .branch_delete("at-load")
+        .await
+        .expect_err("history that cannot be written is the delete's error");
+    assert_eq!(
+        failed.completion_evidence(),
+        Some(CompletionEvidence::PartlyPublished {
+            step_unpublished: true
+        }),
+        "settling the branch's history publishes nothing: {failed}"
+    );
+    for extent in &extents {
+        std::fs::remove_file(extent).unwrap();
+        if aside(extent).exists() {
+            std::fs::rename(aside(extent), extent).unwrap();
+        }
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "at-load"]);
+    db.branch_delete("at-load").await.unwrap();
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
 }
 
 /// A fork after cleanup has removed the manifest but before it has removed
@@ -15748,7 +15813,7 @@ async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589(
 /// until the holder's delete finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() {
+async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete_issue_1774() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -15769,6 +15834,13 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
         .await
         .unwrap()
         .expect_err("the retired row asserts main's epoch");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::PartlyPublished {
+            step_unpublished: false
+        }),
+        "the tombstone was published: {refused}"
+    );
     let (_, _, current) = writer_fenced(refused);
     assert_eq!(current, 1, "the claim that landed under the delete");
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
@@ -15794,10 +15866,53 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     );
     assert!(tree_exists(&dir, &native));
 
+    drop(parked);
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
+        let again = db
+            .branch_delete("feature")
+            .await
+            .expect_err("a fault after the tombstone is the delete's error");
+        assert_eq!(
+            again.completion_evidence(),
+            None,
+            "the tombstone that stands is the first delete's: {again}"
+        );
+    }
     db.branch_delete("feature").await.unwrap();
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(manifest_cleanup(&db).await, (1, 1));
     assert!(!tree_exists(&dir, &native));
+
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("treeless")
+            .await
+            .expect_err("a fault before the tree leaves a row with no tree");
+    }
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_PRE_TOMBSTONE);
+    let deleter = Arc::clone(&db);
+    let delete = tokio::spawn(async move { deleter.branch_delete("treeless").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_claim", "main=3")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = delete
+        .await
+        .unwrap()
+        .expect_err("the retired row asserts main's epoch");
+    assert!(
+        !matches!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::PartlyPublished { .. })
+        ),
+        "a row with no tree has no tombstone: {:?}, {refused}",
+        refused.completion_evidence()
+    );
+    assert_eq!(writer_fenced(refused).2, 3);
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "treeless"]);
 }
 
 /// A grandchild's live row keeps its deleted parent's and grandparent's trees

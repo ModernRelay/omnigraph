@@ -3374,10 +3374,10 @@ impl ManifestCoordinator {
         }
         fail(&BRANCH_DELETE_PRE_TOMBSTONE).map_err(OmniError::before_effect)?;
         self.publisher.withdraw_held_version(name, &row.native);
-        if ready {
+        let ended = if ready {
             let tombstone = TombstoneRow {
                 attempt_id: attempt_id.clone(),
-                deleted_at: unix_seconds()?,
+                deleted_at: unix_seconds().map_err(OmniError::before_effect)?,
             };
             let branch_publisher = match (held, chain) {
                 (true, _) => Arc::clone(&self.publisher),
@@ -3398,6 +3398,42 @@ impl ManifestCoordinator {
                     &tombstone,
                 ))
                 .await?;
+            Some(ended)
+        } else {
+            None
+        };
+        let retirement = RowIntent::retired_row(&row.native, attempt_id);
+        let published_tombstone = ended.as_ref().is_some_and(|ended| {
+            ended
+                .branch_rows
+                .tombstone()
+                .is_some_and(|landed| landed.attempt_id == retirement.attempt_id())
+        });
+        let retired = self
+            .retire_branch(&row.native, &retirement, ended)
+            .await
+            .map_err(|error| {
+                if published_tombstone {
+                    error.after_earlier_publication()
+                } else {
+                    error
+                }
+            })?;
+        self.publisher.release_writer_epoch(name, &row.native);
+        self.adopt_main(retired);
+        Ok(())
+    }
+
+    /// Every step of a delete that can fail once `ended`, the branch's tombstone, is
+    /// durable, or at once for a row with no tree: the history settled, then
+    /// `retirement` published on main.
+    async fn retire_branch(
+        &mut self,
+        native: &str,
+        retirement: &RowIntent,
+        ended: Option<PublishOutcome>,
+    ) -> Result<PublishOutcome> {
+        if let Some(ended) = ended {
             fail(&BRANCH_DELETE_POST_TOMBSTONE)?;
             let records = BranchRecords {
                 buffer: ended.buffer.clone(),
@@ -3408,18 +3444,16 @@ impl ManifestCoordinator {
                 merge_base: None,
                 registry: ended.registry.clone(),
             };
-            if held {
+            if self.native_branch.as_deref() == Some(native) {
                 self.install_outcome(ended, Vec::new());
             }
-            self.settle_records(records, &row.native).await?;
+            self.settle_records(records, native)
+                .await
+                .map_err(OmniError::unpublished)?;
         }
-        let retired = main_publisher
-            .publish_rows(&RowIntent::retired_row(&row.native, attempt_id))
-            .await?;
-        fail(&BRANCH_DELETE_POST_RETIRED_ROW)?;
-        self.publisher.release_writer_epoch(name, &row.native);
-        self.adopt_main(retired);
-        Ok(())
+        let retired = self.main_publisher().publish_rows(retirement).await?;
+        fail(&BRANCH_DELETE_POST_RETIRED_ROW).map_err(OmniError::after_earlier_publication)?;
+        Ok(retired)
     }
 
     /// Logical branch names, `main` first. A logical name with two live native
