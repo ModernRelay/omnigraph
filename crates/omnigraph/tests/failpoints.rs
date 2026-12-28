@@ -12280,15 +12280,7 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     assert!(!hold.timed_out(), "the hold was released, not timed out");
     let error =
         outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
-    assert!(
-        format!("{error:?}").contains("StagedObjectExpired"),
-        "the refusal is the typed staged-object conflict: {error:?}"
-    );
-    assert_eq!(
-        error.completion_evidence(),
-        Some(CompletionEvidence::Unpublished),
-        "the refusal says nothing was published: {error:?}"
-    );
+    assert_staged_object_expired(error, &staged[0], false);
 
     let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
     assert_eq!(
@@ -12308,8 +12300,24 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     );
 }
 
-/// Keep the parent data file fresh. Only its sidecar is expired, collected
-/// or truncated. The second packed range must be covered as well as the first.
+fn assert_staged_object_expired(error: OmniError, path: &std::path::Path, present: bool) {
+    use omnigraph::error::ManifestConflictDetails;
+
+    let (cause, evidence) = error.into_completion_evidence();
+    assert_eq!(evidence, Some(CompletionEvidence::Unpublished));
+    let OmniError::Manifest(ref conflict) = cause else {
+        panic!("expected a staged object conflict, got {cause:?}");
+    };
+    assert_eq!(conflict.kind, ManifestErrorKind::Conflict);
+    let Some(ManifestConflictDetails::StagedObjectExpired(expiry)) = &conflict.details else {
+        panic!("expected staged object expiry, got {conflict:?}");
+    };
+    assert!(path.ends_with(&expiry.object), "{path:?} vs {expiry:?}");
+    assert_eq!(expiry.written_at.is_some(), present);
+}
+
+/// Cleanup can collect both the data file and the sidecar whose descriptors
+/// it holds. A truncated sidecar must cover the second packed range too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
@@ -12317,9 +12325,15 @@ async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
     enum State {
         Expired,
         Collected,
+        CollectedWithParent,
         Truncated,
     }
-    for state in [State::Expired, State::Collected, State::Truncated] {
+    for state in [
+        State::Expired,
+        State::Collected,
+        State::CollectedWithParent,
+        State::Truncated,
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
         let uri = table_uri(&db, "Document").await;
@@ -12347,6 +12361,10 @@ async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
             .collect();
         assert_eq!(sidecars.len(), 1);
         let path = sidecars[0];
+        let parent = staged
+            .iter()
+            .find(|p| p.extension().is_some_and(|ext| ext == "lance"))
+            .unwrap();
         let file = std::fs::File::options().write(true).open(path).unwrap();
         if matches!(state, State::Truncated) {
             let size = file.metadata().unwrap().len();
@@ -12355,13 +12373,22 @@ async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
         } else {
             file.set_modified(std::time::SystemTime::UNIX_EPOCH)
                 .unwrap();
+            if matches!(state, State::CollectedWithParent) {
+                std::fs::File::options()
+                    .write(true)
+                    .open(parent)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
             let report = db.cleanup_plan(keep_one()).await.unwrap();
             let plan = main_plan(&report, "node:Document");
             let relative = path.strip_prefix(&uri).unwrap().to_str().unwrap();
             assert!(plan.orphan_paths.contains(relative));
-            if matches!(state, State::Collected) {
+            if matches!(state, State::Collected | State::CollectedWithParent) {
                 db.cleanup_as(keep_one(), None).await.unwrap();
                 assert!(!path.exists());
+                assert_eq!(parent.exists(), matches!(state, State::Collected));
             } else {
                 assert!(!std::fs::read(path).unwrap().is_empty());
             }
@@ -12373,21 +12400,22 @@ async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
         assert!(!hold.timed_out());
         let error = result.expect_err("invalid sidecar must prevent publication");
         match state {
-            State::Truncated => assert!(
-                error
-                    .to_string()
-                    .contains("staged Blob range exceeds sidecar size"),
-                "{error:?}"
-            ),
-            _ => assert!(
-                format!("{error:?}").contains("StagedObjectExpired"),
-                "{error:?}"
-            ),
+            State::Truncated => {
+                assert_eq!(
+                    error.completion_evidence(),
+                    Some(CompletionEvidence::Unpublished)
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("staged Blob range exceeds sidecar size"),
+                    "{error:?}"
+                );
+            }
+            State::CollectedWithParent => assert_staged_object_expired(error, parent, false),
+            State::Collected => assert_staged_object_expired(error, path, false),
+            State::Expired => assert_staged_object_expired(error, path, true),
         }
-        assert_eq!(
-            error.completion_evidence(),
-            Some(CompletionEvidence::Unpublished)
-        );
         let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
         assert_eq!(
             branch_head_commit_id(dir.path(), "main").await.unwrap(),

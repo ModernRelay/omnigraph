@@ -140,7 +140,10 @@ Over HTTP:
 - both verbs take `branch` (default `main`) and refuse `snapshot` or any other
   unknown parameter with a `400`. A missing branch is a `404`;
 - before reading a put, the server checks `change` and reserves the declared
-  `Content-Length` or the full put limit if the length is unknown.
+  `Content-Length` or the full put limit if the length is unknown. The
+  reservation lasts until the write finishes. Send `Content-Length` when
+  possible. If the actor's byte budget is below the put limit, even a small
+  upload without a length receives `429` on every attempt.
 - success is a `200` with a receipt: `selector`, `branch`, `kind` (`managed` or
   `null`), `size` and `etag` for a managed value, `actor_id`, and `commit`,
   which is `null` only for a clear of a cell that was already null. A `PUT` also
