@@ -506,6 +506,14 @@ its cache namespace. Cargo can print `Compiling` on a cache hit:
 use the action's post-step hit/miss counts and build timings to measure
 reuse.
 
+The `Bench Binaries` build job retains those timings. Each of its three
+builds runs under `--timings`, and the job's last step, on a red run too,
+uploads the pages those builds wrote as `bench-build-timings`, kept 14 days:
+one page a build, which names its package in its `Targets` row. A page times
+its own call on the arm64 runner: a unit the restored archive or an earlier
+call left fresh reads `0.0s`. The binary's own unit holds the release
+profile's thin LTO and the link, and no cache serves it.
+
 A cache is derived state, and no job may need one to fit its budget. The
 repository's caches exceed GitHub's cap, so every save evicts the least
 recently used entries: within one `main` run, the jobs that finish first are
