@@ -91,7 +91,9 @@ When several entities tie at the distance of the last place, the query's order
 decides which of them `limit` keeps: the keys written after `nearest(...)`,
 then the entity ids, never the order the rows were stored in. Inside `rrf(...)`
 and under an aggregate the smaller ids take the last places of the `nearest`
-window. A capped scan chooses among the entities it searched.
+window. A capped scan chooses among the entities it searched. The scan reads
+every entity of that tie, so a tie of very many (thousands of equal vectors) can
+exceed `query_memory_bytes` and is then refused.
 
 A capped scan that returns fewer candidates than requested with partitions
 left unread is rerun with the cap raised four-fold, then without a cap, until
