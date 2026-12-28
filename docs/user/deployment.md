@@ -145,8 +145,8 @@ warn and use the default; zero capacity refuses the corresponding lane.
 The default ingress allowances total 320 MiB across the independent lanes;
 configure both byte limits when setting an instance's input budget.
 Body timeouts above 86400 seconds also warn and use the 30-second default.
-Ingress reserves the route's maximum before reading, then reduces the reservation
-to the actual body size. Body collection limits remain 1 MiB for ordinary JSON
+Blob PUT reserves `Content-Length` or the full limit if absent. Other routes reserve
+their maximum and release unused bytes after collection. Limits are 1 MiB for ordinary JSON
 requests, 32 MiB for bulk load and 64 KiB for MCP. Cluster deployment POSTs
 allow 16 MiB plus 1 KiB for the request envelope; the captured bundle itself is
 limited to 16 MiB. MCP uses the read-body lane after authentication. Only registered

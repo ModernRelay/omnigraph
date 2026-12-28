@@ -1025,8 +1025,8 @@ impl AppState {
 
     /// The bytes one Blob put may store, inclusive: the process
     /// `write_max_bytes`, at most `BLOB_WRITE_MAX_BYTES`. A put takes no
-    /// request settings, so this is known before its body is read; ingress
-    /// reserves it and the route refuses a body past it.
+    /// request settings. Ingress reserves this much for an unknown length
+    /// and uses the declared size for a body that fits.
     pub(crate) fn blob_put_limit(&self) -> u64 {
         self.process_defaults
             .settings

@@ -1617,6 +1617,31 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     }
     assert_eq!(local["error"], remote["error"]);
 
+    // An empty file and a file of exactly the limit are written whole on both
+    // arms; the served arm streams the file under its exact Content-Length.
+    // `blob get` then returns each value byte for byte on both arms, so the
+    // receipt's size is backed by the stored bytes. The exact-limit payload
+    // is patterned, not zero-filled, so a misplaced range cannot pass.
+    for (label, length) in [("empty", 0_u64), ("exact limit", 32 * 1024 * 1024)] {
+        let path = p._temp.path().join(format!("parity-{length}.bin"));
+        let bytes = (0..length)
+            .map(|index| (index % 251) as u8)
+            .collect::<Vec<u8>>();
+        std::fs::write(&path, &bytes).unwrap();
+        let (local, remote) = p.run(&with("put", &["--file", path.to_str().unwrap()]));
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            assert!(output.status.success(), "{label} {arm}: {output:?}");
+            assert_eq!(parse_stdout_json(output)["size"], length, "{label} {arm}");
+        }
+        let (local, remote) = p.run(&["blob", "get", "node", "Document", "readme", "content"]);
+        assert_blob_bytes_parity(
+            &format!("blob get after {label} put"),
+            &local,
+            &remote,
+            &bytes,
+        );
+    }
+
     // Input over the limit is refused identically before either arm starts.
     let oversized = p._temp.path().join("parity-oversized.bin");
     std::fs::File::create(&oversized)

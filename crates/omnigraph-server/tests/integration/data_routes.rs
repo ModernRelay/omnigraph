@@ -892,6 +892,7 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     let graph = graph_path(temp.path());
     let workload = omnigraph_server::workload::WorkloadController::with_limits(
         omnigraph_server::workload::WorkloadLimits {
+            ingress_bytes_max: LIMIT as u64,
             body_timeout: Duration::from_secs(2),
             ..Default::default()
         },
@@ -924,6 +925,39 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(!polled.load(Ordering::SeqCst), "415 precedes the body");
     assert_admission_open(&operations, &workload, "415").await;
+
+    // Another request leaves one byte of ingress capacity. Admit an exact
+    // fit. A larger or unframed body must wait for a retry. No refusal
+    // gets to poll the body or publish a change.
+    let held = workload.try_ingress(LIMIT as u64 - 1).unwrap();
+    let start = main_commit_count(&app).await;
+    let oversized = (LIMIT + 1).to_string();
+    for (declared, expected) in [
+        (Some("1"), StatusCode::OK),
+        (Some("2"), StatusCode::TOO_MANY_REQUESTS),
+        (None, StatusCode::TOO_MANY_REQUESTS),
+        (Some("invalid"), StatusCode::BAD_REQUEST),
+        (Some(oversized.as_str()), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (polled, body) = watched_body();
+        let mut request = blob_write_request(Method::PUT, &uri, body, None);
+        if let Some(length) = declared {
+            request
+                .headers_mut()
+                .insert("content-length", HeaderValue::from_str(length).unwrap());
+        }
+        let (status, _, bytes) = blob_exchange(&app, request).await;
+        assert_eq!(
+            status,
+            expected,
+            "length {declared:?}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(polled.load(Ordering::SeqCst), expected.is_success());
+    }
+    drop(held);
+    assert_admission_open(&operations, &workload, "one byte left").await;
+    assert_eq!(main_commit_count(&app).await, start + 1);
 
     let (polled, body) = watched_body();
     let mut request = blob_write_request(Method::PUT, &uri, body, None);
@@ -1046,6 +1080,205 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+/// The raw PUT body streams into the engine. Chunked bodies with an exact
+/// or absent length are stored byte for byte, and an empty body stores an
+/// empty value. A false `Content-Length`, a transport abort and an expired
+/// deadline refuse, and an unknown-length body is pulled only up to its
+/// first byte past the limit. Every refusal publishes nothing, leaves the
+/// stored value unchanged and leaves admission open.
+#[tokio::test(flavor = "multi_thread")]
+async fn blob_put_streams_chunks_and_publishes_nothing_on_a_failed_body() {
+    let temp = init_graph_with_schema_and_data(BLOB_HTTP_SCHEMA, BLOB_HTTP_DATA).await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            body_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let (settings, sources) = omnigraph::settings::from_env_with(|variable| {
+        (variable == "OMNIGRAPH_WRITE_MAX_BYTES").then(|| "4093".to_string())
+    })
+    .unwrap();
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    )
+    .with_process_defaults(ProcessDefaults { settings, sources });
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let uri = blob_uri("node", "Document", "readme", "content", "");
+    let put = |body: Body, length: Option<&str>| {
+        let mut request = blob_write_request(Method::PUT, &uri, body, None);
+        if let Some(length) = length {
+            request
+                .headers_mut()
+                .insert("content-length", HeaderValue::from_str(length).unwrap());
+        }
+        request
+    };
+    let chunked = |parts: &[&'static [u8]]| {
+        Body::from_stream(futures::stream::iter(
+            parts
+                .iter()
+                .map(|part| Ok::<Bytes, Infallible>(Bytes::from_static(part)))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let stored = |app: axum::Router| {
+        let uri = uri.clone();
+        async move {
+            let (status, _, bytes) = blob_exchange(
+                &app,
+                blob_write_request(Method::GET, &uri, Body::empty(), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            bytes
+        }
+    };
+
+    // Successes: exact and unknown length over several chunks, then empty.
+    let parts: &[&'static [u8]] = &[b"ab", b"cd", b"", b"ef", b"g"];
+    for (length, expected) in [(Some("7"), &b"abcdefg"[..]), (None, &b"abcdefg"[..])] {
+        let commits = main_commit_count(&app).await;
+        let (status, _, body) = blob_exchange(&app, put(chunked(parts), length)).await;
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["size"], 7);
+        assert_eq!(stored(app.clone()).await, expected);
+        assert_eq!(
+            main_commit_count(&app).await,
+            commits + 1,
+            "one publication"
+        );
+        assert_admission_open(&operations, &workload, "chunked").await;
+    }
+    for (body, length) in [(Body::empty(), Some("0")), (chunked(&[]), None)] {
+        let (status, _, body) = blob_exchange(&app, put(body, length)).await;
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(
+            receipt["size"], 0,
+            "an empty body is an empty value, not null"
+        );
+        assert!(stored(app.clone()).await.is_empty());
+        assert_admission_open(&operations, &workload, "empty").await;
+    }
+    let (status, _, _) = blob_exchange(&app, put(chunked(&[b"kept"]), Some("4"))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Refusals. Each names its status and code; none publishes.
+    let commits = main_commit_count(&app).await;
+    let aborted = Body::from_stream(futures::stream::iter([
+        Ok(Bytes::from_static(b"partial")),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client went away",
+        )),
+    ]));
+    let cases: Vec<(&str, Body, Option<&str>, StatusCode, &str)> = vec![
+        (
+            "short",
+            chunked(&[b"abc"]),
+            Some("10"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "long",
+            chunked(&[b"ab", b"c"]),
+            Some("2"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "abort",
+            aborted,
+            None,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "stalled",
+            Body::from_stream(futures::StreamExt::chain(
+                futures::stream::once(async { Ok::<Bytes, Infallible>(Bytes::from_static(b"x")) }),
+                futures::stream::pending(),
+            )),
+            Some("4"),
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+        ),
+    ];
+    for (step, body, length, expected, code) in cases {
+        let (status, _, body) = tokio::time::timeout(
+            Duration::from_secs(10),
+            blob_exchange(&app, put(body, length)),
+        )
+        .await
+        .expect("every failed body settles within its deadline");
+        assert_eq!(
+            status,
+            expected,
+            "{step}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let refused: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refused["code"], code, "{step}: {refused}");
+        let action = if expected == StatusCode::REQUEST_TIMEOUT {
+            "retry"
+        } else {
+            "fix"
+        };
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects": "none", "action": action}),
+            "{step} failed before the input was complete"
+        );
+        assert_eq!(
+            main_commit_count(&app).await,
+            commits,
+            "{step} publishes nothing"
+        );
+        assert_eq!(stored(app.clone()).await, b"kept", "{step}");
+        assert_admission_open(&operations, &workload, step).await;
+    }
+
+    // An unknown-length body past the limit is read only to its first
+    // excess byte: the engine pulls the fifth 1000-byte chunk, refuses it,
+    // and drops the transport without pulling another.
+    let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&pulled);
+    let endless = futures::stream::repeat_with(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok::<Bytes, Infallible>(Bytes::from(vec![7_u8; 1000]))
+    });
+    let (status, _, body) = blob_exchange(&app, put(Body::from_stream(endless), None)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let refused = serde_json::from_slice::<ErrorOutput>(&body)
+        .unwrap()
+        .resource_limit
+        .unwrap();
+    assert_eq!(
+        (refused.resource.as_str(), refused.limit, refused.actual),
+        ("Blob write payload bytes", 4093, 5000)
+    );
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        5,
+        "no chunk past the refusal is read"
+    );
+    assert_eq!(
+        main_commit_count(&app).await,
+        commits,
+        "413 publishes nothing"
+    );
+    assert_eq!(stored(app.clone()).await, b"kept");
+    assert_admission_open(&operations, &workload, "streamed 413").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2286,13 +2519,14 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         "{\"edge\":\"WorksAt\",\"from\":\"Owned\",\"to\":\"OwnedCo\"}\n"
     );
     const PHOTO: &str = "owned photo";
-    for door in [
-        "/mutate",
-        "/load",
-        "/load/ndjson",
-        "/branches/merge",
-        "PUT /blob",
-        "DELETE /blob",
+    for (door, declared) in [
+        ("/mutate", None),
+        ("/load", None),
+        ("/load/ndjson", None),
+        ("/branches/merge", None),
+        ("PUT /blob", Some(PHOTO.len() as u64)),
+        ("PUT /blob", None),
+        ("DELETE /blob", None),
     ] {
         // A Blob door writes Alice's photo on the standard rows; it adds no
         // Person, so its Person counts stay one lower.
@@ -2329,7 +2563,14 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
                 .await
                 .unwrap();
         }
-        let workload = omnigraph_server::workload::WorkloadController::new(1, 1_000_000);
+        // A streaming PUT acquires both reservations before the first
+        // byte. With no declared size it must be able to hold the limit.
+        let cap = if door == "PUT /blob" && declared.is_none() {
+            omnigraph::BLOB_WRITE_MAX_BYTES
+        } else {
+            1_000_000
+        };
+        let workload = omnigraph_server::workload::WorkloadController::new(1, cap);
         let state = AppState::new_multi(
             vec![Arc::new(omnigraph_server::registry::GraphHandle {
                 key: omnigraph_server::identity::GraphKey::cluster(
@@ -2364,7 +2605,21 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
                 .header("content-type", "application/x-ndjson")
                 .body(Body::from(BATCH))
                 .unwrap(),
-            "PUT /blob" => blob_write_request(Method::PUT, &alice_photo_uri(), PHOTO, None),
+            "PUT /blob" => {
+                let put = || blob_write_request(Method::PUT, &alice_photo_uri(), PHOTO, None);
+                let mut request = put();
+                if let Some(length) = declared {
+                    // Same input without a length cannot fit the smaller
+                    // operation budget. Refusal must leave the slot free.
+                    let (status, _, _) = blob_exchange(&app, put()).await;
+                    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                    assert_admission_open(&operations, &workload, "unframed PUT").await;
+                    request
+                        .headers_mut()
+                        .insert("content-length", HeaderValue::from(length));
+                }
+                request
+            }
             "DELETE /blob" => {
                 blob_write_request(Method::DELETE, &alice_photo_uri(), Body::empty(), None)
             }
@@ -2437,8 +2692,12 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         assert_eq!(workload.snapshot().operation_count, 1);
         assert_eq!(workload.snapshot().ingress_count, 1);
         match door {
-            // The raw put body's reservation shrank to the bytes received.
-            "PUT /blob" => assert_eq!(workload.snapshot().ingress_bytes, PHOTO.len() as u64),
+            "PUT /blob" => {
+                let held = declared.unwrap_or(omnigraph::BLOB_WRITE_MAX_BYTES);
+                let snapshot = workload.snapshot();
+                assert_eq!(snapshot.ingress_bytes, held);
+                assert_eq!(snapshot.operation_bytes, held);
+            }
             "DELETE /blob" => assert_eq!(workload.snapshot().ingress_bytes, 0),
             _ => assert!(
                 workload.snapshot().ingress_bytes > 0,
@@ -2475,6 +2734,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         assert_eq!(operations.snapshot().active_writes, 0);
         assert_eq!(operations.snapshot().uncertain_writes, 0);
         assert_eq!(workload.snapshot().operation_count, 0);
+        assert_eq!(workload.snapshot().operation_bytes, 0);
         assert_eq!(workload.snapshot().ingress_count, 0);
         assert_eq!(workload.snapshot().ingress_bytes, 0);
         tokio::time::timeout(Duration::from_secs(10), transition.wait_requests())

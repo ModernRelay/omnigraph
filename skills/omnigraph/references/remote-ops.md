@@ -124,7 +124,8 @@ header. Never fall back to the unconditional route after a refusal.
   into an upsert.
 - `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
   write that stalled between staging and publishing for about seven days, or
-  whose staged file the store no longer holds, was refused before it published.
+  whose staged file (including a Blob sidecar) the store no longer holds,
+  was refused before it published.
   Send the same request again; it stages fresh files.
 - `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
   admission?, current_admission?}`): the branch's writer epoch refused the

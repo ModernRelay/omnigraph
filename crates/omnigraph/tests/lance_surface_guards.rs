@@ -9564,6 +9564,105 @@ async fn delete_chunk_reads_by_filter_form_issue_1295() {
     }
 }
 
+/// Before enabling independent Managed objects, replace this negative guard
+/// with a successful update that preserves the omitted object's identity.
+/// A working rewrite must not open the old payload, even when the source
+/// changes a sibling Blob. The positive control uses the same input.
+#[tokio::test]
+async fn keyed_blob_update_requires_the_omitted_managed_payload() {
+    use lance::dataset::MergeInsertWriteMode;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("managed.lance");
+    let key = Field::new("id", DataType::Int32, false);
+    let preview = lance::blob::blob_field("preview", true);
+    let mut content = BlobArrayBuilder::new(1);
+    content.push_bytes(vec![7; 5 * 1024 * 1024 + 1]).unwrap();
+    let mut empty = BlobArrayBuilder::new(1);
+    empty.push_null().unwrap();
+    let schema = Arc::new(
+        Schema::new(vec![
+            key.clone(),
+            preview.clone(),
+            lance::blob::blob_field("content", true),
+        ])
+        .with_metadata([("lance.blob.managed".into(), "true".into())].into()),
+    );
+    let id = Arc::new(Int32Array::from(vec![1]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            id.clone(),
+            empty.finish().unwrap(),
+            content.finish().unwrap(),
+        ],
+    )
+    .unwrap();
+    let ds = Arc::new(
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            root.to_str().unwrap(),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let mut replacement = BlobArrayBuilder::new(1);
+    replacement.push_bytes([9]).unwrap();
+    let source = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![key, preview])),
+        vec![id, replacement.finish().unwrap()],
+    )
+    .unwrap();
+    let stage = |mode| {
+        let job = MergeInsertBuilder::try_new(ds.clone(), vec!["id".into()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(mode)
+            .conflict_retries(0)
+            .try_build()
+            .unwrap();
+        let source = source.clone();
+        async move { job.execute_uncommitted_batches(vec![source]).await }
+    };
+    let paths = helpers::files_under(&root.join("_blobs"));
+    assert_eq!(paths.len(), 1);
+    let path = paths.first().unwrap();
+    let hidden = dir.path().join("held");
+    std::fs::rename(path, &hidden).unwrap();
+    let columns = stage(MergeInsertWriteMode::RewriteColumns)
+        .await
+        .err()
+        .expect("Blob column patch unsupported");
+    assert!(
+        columns.to_string().contains("source carries a blob column"),
+        "{columns}"
+    );
+    let rows = stage(MergeInsertWriteMode::RewriteRows)
+        .await
+        .err()
+        .expect("the pinned row rewrite reads the omitted payload");
+    assert!(
+        matches!(rows,lance::Error::NotFound{ ref uri,.. } if uri.ends_with(path.file_name().unwrap().to_str().unwrap())),
+        "{rows}"
+    );
+    std::fs::rename(hidden, path).unwrap();
+    let update = stage(MergeInsertWriteMode::RewriteRows).await.unwrap();
+    assert_eq!(update.stats.num_updated_rows, 1);
+    assert_eq!(update.stats.num_inserted_rows, 0);
+    assert!(update.affected_rows.is_some());
+    assert_eq!(
+        helpers::files_under(&root.join("_blobs")).len(),
+        2,
+        "the row rewrite copied the omitted payload"
+    );
+}
+
 /// Issue #1264: a native RewriteColumns merge on the unenforced key writes
 /// only its non-key assignments, preserving the key index, Blob and vector
 /// files, stable row ids and the row versions of unmatched rows.

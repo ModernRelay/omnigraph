@@ -1,6 +1,6 @@
 //! Blob command input capture and execution against one resolved graph client.
 use super::{BlobCommand, TransferScope};
-use crate::blob_cli::{self, BlobRangeRequest, DeferredOutputFile};
+use crate::blob_cli::{self, BlobRangeRequest, DeferredOutputFile, PutInput};
 use crate::client::GraphClient;
 use crate::output::{write_blob_stat_human, write_blob_write_human, write_json};
 use color_eyre::eyre::Result;
@@ -21,7 +21,8 @@ pub(crate) enum BlobOperation {
     },
     Write {
         query: BlobWriteQuery,
-        bytes: Option<bytes::Bytes>,
+        /// `put`'s captured input; `clear` has none.
+        payload: Option<PutInput>,
         if_match: Option<String>,
         precondition: Option<BlobPrecondition>,
         json: bool,
@@ -29,7 +30,8 @@ pub(crate) enum BlobOperation {
 }
 
 /// Preserve the CLI's pre-resolution refusal order. This is the explicit input
-/// capture boundary: only `put` reads its bounded file/stdin payload here.
+/// capture boundary: only `put` opens its file, or spools its stdin to a
+/// bounded temporary file, here.
 pub(crate) fn capture_blob(
     command: BlobCommand,
     stdin: &mut dyn Read,
@@ -77,11 +79,11 @@ pub(crate) fn capture_blob(
             json,
         } => {
             let precondition = blob_cli::parse_if_match(if_match.as_deref())?;
-            let bytes = blob_cli::read_put_input(file.as_deref(), stdin, stdin_is_terminal)?;
+            let payload = blob_cli::open_put_input(file.as_deref(), stdin, stdin_is_terminal)?;
             let query = blob_cli::blob_write_query(entity.into(), type_name, id, property, branch);
             BlobOperation::Write {
                 query,
-                bytes: Some(bytes),
+                payload: Some(payload),
                 if_match,
                 precondition,
                 json,
@@ -100,7 +102,7 @@ pub(crate) fn capture_blob(
             let query = blob_cli::blob_write_query(entity.into(), type_name, id, property, branch);
             BlobOperation::Write {
                 query,
-                bytes: None,
+                payload: None,
                 if_match,
                 precondition,
                 json,
@@ -161,13 +163,13 @@ pub(crate) async fn execute_blob(
         }
         BlobOperation::Write {
             query,
-            bytes,
+            payload,
             if_match,
             precondition,
             json,
         } => {
             let output = client
-                .blob_write(&query, bytes, if_match.as_deref(), precondition, stderr)
+                .blob_write(&query, payload, if_match.as_deref(), precondition, stderr)
                 .await?;
             if json {
                 write_json(&output, stdout)?;

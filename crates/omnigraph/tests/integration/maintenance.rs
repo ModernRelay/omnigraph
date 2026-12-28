@@ -6481,6 +6481,589 @@ async fn collector_reclaims_blob_sidecars_after_the_last_retained_pin() {
     );
 }
 
+/// One graph journey over Blob values, from cell writes on a branch through
+/// merge, the change feed, export, a retained historical read and cleanup.
+/// Each value state is covered: a replacement, a clear to null, null to valid
+/// empty, an untouched empty and an untouched null, and one value of exactly
+/// the fixed put limit at default settings, which a byte more refuses before
+/// any graph effect. A row-writing merge (the target changed the same table
+/// after the fork) is refused when the values it takes exceed one operation's
+/// payload allowance, and admitted at exactly the allowance; an unmoved
+/// target takes the branch by fast-forward.
+/// Rust, not GQT: the format has no Blob put, merge, feed or cleanup step, and
+/// reclamation is a physical sidecar assertion.
+// contract: merge:2, read:5, E4, E5, reclaim:1, write:3
+#[test]
+fn blob_values_survive_branch_merge_change_feed_export_and_cleanup() {
+    on_big_stack(blob_value_journey);
+}
+
+/// Run the journey on a thread with a large stack, as `merge_cost.rs` does:
+/// the debug merge future of a 32 MiB row overflows the default test stack.
+fn on_big_stack<F>(body: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(body());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn blob_value_journey() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(async move {
+        use bytes::Bytes;
+        use omnigraph::changes::{
+            ChangeFeedContinuation, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedScope,
+            ChangeFeedStart, ChangeOpKind,
+        };
+        use omnigraph::{BLOB_WRITE_MAX_BYTES, BlobContent};
+
+        const LIMIT: usize = BLOB_WRITE_MAX_BYTES as usize;
+        assert_eq!(LIMIT, 32 * 1024 * 1024, "the acceptance size is 32 MiB");
+        let b64 = |bytes: &[u8]| {
+            format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let cell = |slug: &str| helpers::node_blob_cell("Doc", slug, "content");
+        let feed = |branch: &str, position: ChangeFeedPosition, max_bytes: Option<u64>| {
+            ChangeFeedRequest {
+                branch: Some(branch.to_string()),
+                position,
+                scope: ChangeFeedScope::default(),
+                max_changes: None,
+                max_bytes,
+                max_commits: None,
+            }
+        };
+        let cursor_of = |continuation: &ChangeFeedContinuation| match continuation {
+            ChangeFeedContinuation::AtBlockBoundary { cursor, .. } => cursor.clone(),
+            other => panic!("expected a block-boundary continuation, got {other:?}"),
+        };
+        let blob_sidecars = |root: &std::path::Path| {
+            let mut found = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "blob") {
+                        found.insert(path, entry.metadata().unwrap().len());
+                    }
+                }
+            }
+            found
+        };
+        let assert_null = |error: OmniError, slug: &str| {
+            assert!(
+                matches!(&error, OmniError::Manifest(manifest)
+                    if manifest.kind == omnigraph::error::ManifestErrorKind::NotFound
+                        && manifest.message.contains("is null")),
+                "{slug} must read as null, got {error:?}"
+            );
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(
+                uri,
+                "node Doc { slug: String @key content: Blob? note: String? }",
+            )
+            .await
+            .unwrap(),
+        );
+        let seed = [
+            serde_json::json!({"type": "Doc", "data": {"slug": "big", "content": b64(b"seed")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "replaced", "content": b64(b"v1")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "cleared", "content": b64(b"gone")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "emptied"}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "empty-kept", "content": "base64:"}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "null-kept"}}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
+        db.branch_create("feature").await.unwrap();
+        let fork = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Start(ChangeFeedStart::Now),
+                None,
+            ))
+            .await
+            .unwrap();
+        let feature_cursor = cursor_of(&fork.continuation);
+
+        // Small value states first, one cell write per commit.
+        db.put_blob_at_as(
+            "feature",
+            cell("replaced"),
+            Bytes::from_static(b"v2"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.clear_blob_at_as("feature", cell("cleared"), None, None)
+            .await
+            .unwrap();
+        db.put_blob_at_as("feature", cell("emptied"), Bytes::new(), None, None)
+            .await
+            .unwrap();
+
+        // The exact limit is admitted at default settings; one byte more is
+        // refused before the write captures anything.
+        let big = Bytes::from(
+            (0..LIMIT)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        db.put_blob_at_as("feature", cell("big"), big.clone(), None, None)
+            .await
+            .expect("a value of exactly the fixed put limit is admitted");
+        let feature_head = helpers::version_branch(&db, "feature").await.unwrap();
+        let over = db
+            .put_blob_at_as(
+                "feature",
+                cell("big"),
+                Bytes::from(vec![1_u8; LIMIT + 1]),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&over, OmniError::ResourceLimitExceeded { resource, limit, actual }
+                if resource == "Blob write payload bytes"
+                    && *limit == LIMIT as u64
+                    && *actual == LIMIT as u64 + 1),
+            "{over:?}"
+        );
+        assert_eq!(
+            helpers::version_branch(&db, "feature").await.unwrap(),
+            feature_head,
+            "the refusal precedes any graph effect"
+        );
+        assert!(
+            helpers::read_managed_blob_bytes(&db, ReadTarget::branch("feature"), cell("big")).await
+                == big,
+            "the exact-limit value reads back byte for byte on its branch"
+        );
+
+        // The feature feed delivers the three small commits with exact images,
+        // in order, then stops at the large commit's boundary.
+        let page = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Cursor(feature_cursor),
+                None,
+            ))
+            .await
+            .unwrap();
+        let images = page
+            .blocks
+            .iter()
+            .map(|block| {
+                assert_eq!(block.changes.len(), 1, "{block:?}");
+                let change = &block.changes[0];
+                assert_eq!(change.op, ChangeOpKind::Update, "{change:?}");
+                (
+                    change.id.clone(),
+                    change
+                        .before
+                        .as_ref()
+                        .unwrap()
+                        .properties
+                        .get("content")
+                        .cloned(),
+                    change
+                        .after
+                        .as_ref()
+                        .unwrap()
+                        .properties
+                        .get("content")
+                        .cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            images[..3.min(images.len())],
+            [
+                (
+                    "replaced".to_string(),
+                    Some(serde_json::json!(b64(b"v1"))),
+                    Some(serde_json::json!(b64(b"v2"))),
+                ),
+                (
+                    "cleared".to_string(),
+                    Some(serde_json::json!(b64(b"gone"))),
+                    Some(serde_json::Value::Null),
+                ),
+                (
+                    "emptied".to_string(),
+                    Some(serde_json::Value::Null),
+                    Some(serde_json::json!("base64:")),
+                ),
+            ],
+        );
+        assert_eq!(
+            images.len(),
+            3,
+            "the page ends at the large commit's boundary"
+        );
+        // The next poll at the default page budget delivers the large commit
+        // alone: one change whose exact images exceed the budget is still
+        // delivered whole, never cut off or skipped.
+        let page = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Cursor(cursor_of(&page.continuation)),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.blocks.len(), 1, "one commit per page");
+        let changes = &page.blocks[0].changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id, "big");
+        assert_eq!(changes[0].op, ChangeOpKind::Update);
+        assert!(
+            changes[0].before.as_ref().unwrap().properties["content"]
+                == serde_json::json!(b64(b"seed")),
+            "the large change's before image"
+        );
+        assert!(
+            changes[0].after.as_ref().unwrap().properties["content"]
+                == serde_json::json!(b64(&big)),
+            "the large change's after image carries the exact-limit value"
+        );
+        assert!(
+            matches!(
+                page.continuation,
+                ChangeFeedContinuation::AtBlockBoundary {
+                    caught_up: true,
+                    ..
+                }
+            ),
+            "the feature feed is caught up after the large commit"
+        );
+
+        // A row-writing merge materializes every value it takes from the source
+        // under one operation's payload allowance. A target that changed the same
+        // table after the fork therefore refuses the feature, whose exact-limit
+        // value and two-byte replacement together exceed it, before any effect.
+        db.branch_create("diverged").await.unwrap();
+        let main_only = serde_json::json!({"type": "Doc", "data": {"slug": "main-only", "content": b64(b"main")}})
+            .to_string();
+        db.load("diverged", &main_only, LoadMode::Append)
+            .await
+            .unwrap();
+        let diverged_head = helpers::version_branch(&db, "diverged").await.unwrap();
+        let refused = db.branch_merge("feature", "diverged").await.unwrap_err();
+        assert!(
+            matches!(&refused, OmniError::ResourceLimitExceeded { resource, limit, actual }
+                if resource == "materialized blob payload bytes"
+                    && *limit == LIMIT as u64
+                    && *actual == LIMIT as u64 + 2),
+            "{refused:?}"
+        );
+        assert_eq!(
+            helpers::version_branch(&db, "diverged").await.unwrap(),
+            diverged_head,
+            "the refused merge publishes nothing"
+        );
+        db.branch_delete("diverged").await.unwrap();
+
+        // `main` has not moved since the fork, so it takes the feature whole.
+        let main_before_merge = db
+            .poll_change_feed(feed(
+                "main",
+                ChangeFeedPosition::Start(ChangeFeedStart::Now),
+                None,
+            ))
+            .await
+            .unwrap();
+        let main_cursor = cursor_of(&main_before_merge.continuation);
+        let merged = db.branch_merge("feature", "main").await.unwrap();
+        assert_eq!(merged.outcome, MergeOutcome::FastForward);
+        let mut merge_receipts = BTreeSet::from([merged.commit.unwrap().graph_commit_id]);
+
+        // A second branch replaces the large value with another of exactly the
+        // limit while `main` changes the same table, so this merge writes rows
+        // and materializes exactly the allowance, which is inclusive.
+        db.branch_create("feature2").await.unwrap();
+        let big2 = Bytes::from(
+            (0..LIMIT)
+                .map(|index| (index % 241) as u8 ^ 0x5a)
+                .collect::<Vec<u8>>(),
+        );
+        db.put_blob_at_as("feature2", cell("big"), big2.clone(), None, None)
+            .await
+            .unwrap();
+        db.load("main", &main_only, LoadMode::Append).await.unwrap();
+        let merged = db.branch_merge("feature2", "main").await.unwrap();
+        assert_eq!(merged.outcome, MergeOutcome::Merged);
+        merge_receipts.insert(merged.commit.unwrap().graph_commit_id);
+        let merged_snapshot = db.resolve_snapshot("main").await.unwrap();
+
+        let expect_main = |slug: &'static str, bytes: Option<&'static [u8]>| (slug, bytes);
+        for (slug, expected) in [
+            expect_main("replaced", Some(b"v2")),
+            expect_main("emptied", Some(b"")),
+            expect_main("empty-kept", Some(b"")),
+            expect_main("main-only", Some(b"main")),
+            expect_main("cleared", None),
+            expect_main("null-kept", None),
+        ] {
+            match expected {
+                Some(bytes) => assert_eq!(
+                    helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell(slug))
+                        .await,
+                    bytes,
+                    "{slug} after merge"
+                ),
+                None => assert_null(
+                    db.read_blob_at(ReadTarget::branch("main"), cell(slug))
+                        .await
+                        .unwrap_err(),
+                    slug,
+                ),
+            }
+        }
+        assert!(
+            helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell("big")).await
+                == big2,
+            "the exact-limit value survives a row-writing merge byte for byte"
+        );
+
+        // `main`'s feed after the fork: the feature's four commits, taken by
+        // fast-forward, then `main`'s insert, then the merge commit, which
+        // carries the second large value without replaying the branch. Pages
+        // follow the default budget.
+        let mut delivered: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        let mut merge_commits = BTreeSet::new();
+        let mut position = ChangeFeedPosition::Cursor(main_cursor);
+        loop {
+            let page = db
+                .poll_change_feed(feed("main", position, None))
+                .await
+                .unwrap();
+            for block in &page.blocks {
+                if block.cause.merged_parent_commit_id.is_some() {
+                    merge_commits.insert(block.cause.graph_commit_id.clone());
+                }
+                for change in &block.changes {
+                    let content = |image: &Option<omnigraph::changes::EntityImage>| {
+                        image
+                            .as_ref()
+                            .map(|image| image.properties.get("content").cloned())
+                    };
+                    delivered.entry(change.id.clone()).or_default().push((
+                        change.op,
+                        content(&change.before),
+                        content(&change.after),
+                    ));
+                }
+            }
+            position = match page.continuation {
+                ChangeFeedContinuation::MidBlock { page_token } => {
+                    ChangeFeedPosition::PageToken(page_token)
+                }
+                ChangeFeedContinuation::AtBlockBoundary {
+                    caught_up: true, ..
+                } => break,
+                ChangeFeedContinuation::AtBlockBoundary { cursor, .. } => {
+                    ChangeFeedPosition::Cursor(cursor)
+                }
+            };
+        }
+        assert_eq!(
+            merge_commits, merge_receipts,
+            "the feed names each merge receipt's commit once: the fast-forward's and the row-writing merge's"
+        );
+        let json = |value: serde_json::Value| Some(Some(value));
+        assert_eq!(
+            delivered.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["big", "cleared", "emptied", "main-only", "replaced"],
+        );
+        assert!(
+            delivered["big"]
+                == [
+                    (
+                        ChangeOpKind::Update,
+                        json(serde_json::json!(b64(b"seed"))),
+                        json(serde_json::json!(b64(&big)))
+                    ),
+                    (
+                        ChangeOpKind::Update,
+                        json(serde_json::json!(b64(&big))),
+                        json(serde_json::json!(b64(&big2)))
+                    ),
+                ],
+            "main's feed carries both exact-limit values in order"
+        );
+        assert_eq!(
+            delivered["replaced"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::json!(b64(b"v1"))),
+                json(serde_json::json!(b64(b"v2")))
+            )]
+        );
+        assert_eq!(
+            delivered["cleared"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::json!(b64(b"gone"))),
+                json(serde_json::Value::Null)
+            )]
+        );
+        assert_eq!(
+            delivered["emptied"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::Value::Null),
+                json(serde_json::json!("base64:"))
+            )]
+        );
+        assert_eq!(
+            delivered["main-only"],
+            [(
+                ChangeOpKind::Insert,
+                None,
+                json(serde_json::json!(b64(b"main")))
+            )]
+        );
+
+        // Export reproduces every state: the exact-limit value as one base64
+        // line, valid empty as `base64:`, and null as an absent or null cell.
+        let exported = db.export_jsonl("main", &[]).await.unwrap();
+        let exported = exported
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|row| {
+                (
+                    row["data"]["slug"].as_str().unwrap().to_string(),
+                    row["data"]
+                        .get("content")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(exported.len(), 7, "{:?}", exported.keys());
+        assert!(
+            exported["big"] == serde_json::json!(b64(&big2)),
+            "big export"
+        );
+        assert_eq!(exported["replaced"], serde_json::json!(b64(b"v2")));
+        assert_eq!(exported["emptied"], serde_json::json!("base64:"));
+        assert_eq!(exported["empty-kept"], serde_json::json!("base64:"));
+        assert_eq!(exported["cleared"], serde_json::Value::Null);
+        assert_eq!(exported["null-kept"], serde_json::Value::Null);
+
+        // Replace the large value on `main` and drop the branch: the merged
+        // commit is now the large value's last retained reference.
+        db.put_blob_at_as(
+            "main",
+            cell("big"),
+            Bytes::from_static(b"small"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.branch_delete("feature").await.unwrap();
+        db.branch_delete("feature2").await.unwrap();
+        // Release the historical reader before testing reclamation of its files.
+        {
+            let retained = db
+                .read_blob_at(ReadTarget::snapshot(merged_snapshot.clone()), cell("big"))
+                .await
+                .unwrap();
+            let BlobContent::Managed { length, reader, .. } = retained.content else {
+                panic!("the retained version keeps a managed value")
+            };
+            assert_eq!(length, LIMIT as u64);
+            assert!(
+                helpers::read_managed_blob_bytes(
+                    &db,
+                    ReadTarget::snapshot(merged_snapshot.clone()),
+                    cell("big")
+                )
+                .await
+                    == big2,
+                "the retained version reads the replaced value byte for byte"
+            );
+            // An open reader protects its physical version even when the
+            // retention policy would otherwise release it.
+            let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+            assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+            assert_eq!(
+                reader.read_range(length - 64..length).await.unwrap(),
+                big2.slice(LIMIT - 64..)
+            );
+        }
+        let before_cleanup = blob_sidecars(dir.path());
+        assert!(
+            before_cleanup.values().sum::<u64>() >= LIMIT as u64,
+            "the exact-limit value is stored in Blob sidecars: {before_cleanup:?}"
+        );
+
+        let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+        let after_cleanup = blob_sidecars(dir.path());
+        for path in before_cleanup.keys() {
+            assert!(
+                !after_cleanup.contains_key(path),
+                "a sidecar of the unretained value remains: {path:?}"
+            );
+        }
+        let reclaimed = db
+            .read_blob_at(ReadTarget::snapshot(merged_snapshot), cell("big"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reclaimed, OmniError::HistoricalVersionReclaimed { .. }),
+            "{reclaimed:?}"
+        );
+        for (slug, bytes) in [
+            ("big", &b"small"[..]),
+            ("replaced", b"v2"),
+            ("emptied", b""),
+            ("empty-kept", b""),
+            ("main-only", b"main"),
+        ] {
+            assert_eq!(
+                helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell(slug)).await,
+                bytes,
+                "{slug} after cleanup"
+            );
+        }
+        for slug in ["cleared", "null-kept"] {
+            assert_null(
+                db.read_blob_at(ReadTarget::branch("main"), cell(slug))
+                    .await
+                    .unwrap_err(),
+                slug,
+            );
+        }
+    })
+}
+
 /// Issue 1252: the sweep sends a table's freed files as one delete stream,
 /// which S3 answers as one `DeleteObjects` request per 1,000 objects, and
 /// sends no HEAD for a file whose size its listing gave. The published

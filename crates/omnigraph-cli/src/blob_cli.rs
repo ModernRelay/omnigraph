@@ -215,35 +215,98 @@ pub(crate) fn parse_if_match(raw: Option<&str>) -> Result<Option<BlobPreconditio
     omnigraph_api_types::parse_blob_if_match(raw.map(str::as_bytes)).map_err(|error| eyre!(error))
 }
 
-/// Read `blob put`'s bytes from `--file` or stdin, never both, before any
+/// The bytes one transfer chunk carries, and the most `blob put` holds in
+/// memory at once while it spools or sends its input.
+const PUT_CHUNK_BYTES: usize = 64 * 1024;
+
+/// The description the CLI gives a put input that changed length between
+/// capture and transfer.
+const PUT_INPUT_CHANGED: &str = "the input changed size while it was read";
+
+/// Where `blob put`'s bytes come from, for its error messages.
+#[derive(Debug, Clone)]
+enum PutSource {
+    File(PathBuf),
+    Stdin,
+}
+
+impl PutSource {
+    fn read_error(&self, error: impl std::fmt::Display) -> Report {
+        match self {
+            Self::File(path) => eyre!("cannot read --file {}: {error}", path.display()),
+            Self::Stdin => eyre!("cannot read stdin: {error}"),
+        }
+    }
+
+    fn spool_error(&self, error: impl std::fmt::Display) -> Report {
+        match self {
+            Self::File(path) => eyre!(
+                "cannot copy --file {} to a temporary file: {error}",
+                path.display()
+            ),
+            Self::Stdin => eyre!("cannot copy stdin to a temporary file: {error}"),
+        }
+    }
+}
+
+/// `blob put`'s input, captured before any graph is addressed, with its exact
+/// length known and within the put limit. A regular `--file` that reports a
+/// length is used in place; stdin and any other file are copied once to an
+/// anonymous temporary file, so the input is never held in memory and an
+/// oversized or failing input is refused before the graph is addressed.
+#[derive(Debug)]
+pub(crate) struct PutInput {
+    content: PutContent,
+    source: PutSource,
+}
+
+#[derive(Debug)]
+enum PutContent {
+    /// Proven empty at capture. Nothing is read after it: a body with a zero
+    /// Content-Length may complete without its transport ever polling it.
+    Empty,
+    /// A file expected to hold exactly `length` bytes.
+    File {
+        file: File,
+        length: std::num::NonZeroU64,
+    },
+}
+
+impl PutInput {
+    fn captured(file: File, length: u64, source: PutSource) -> Self {
+        let content = match std::num::NonZeroU64::new(length) {
+            Some(length) => PutContent::File { file, length },
+            None => PutContent::Empty,
+        };
+        Self { content, source }
+    }
+}
+
+/// Capture `blob put`'s bytes from `--file` or stdin, never both, before any
 /// graph is addressed. Input over the put limit is refused with the resource
 /// the engine and the server report, without reading past one more byte;
 /// an interactive stdin is refused rather than waited on.
-pub(crate) fn read_put_input(
+pub(crate) fn open_put_input(
     file: Option<&Path>,
     stdin: &mut dyn Read,
     stdin_is_terminal: bool,
-) -> Result<bytes::Bytes> {
-    let limit = omnigraph::BLOB_WRITE_MAX_BYTES;
-    let too_large = |actual: u64| -> Report {
-        OmniError::resource_limit(omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE, limit, actual).into()
-    };
-    let mut buffer = Vec::new();
+) -> Result<PutInput> {
     match file {
         Some(path) => {
-            let file = File::open(path)
-                .map_err(|error| eyre!("cannot read --file {}: {error}", path.display()))?;
-            let length = file
-                .metadata()
-                .map_err(|error| eyre!("cannot read --file {}: {error}", path.display()))?
-                .len();
-            if length > limit {
-                return Err(too_large(length));
+            let source = PutSource::File(path.to_owned());
+            let file = File::open(path).map_err(|error| source.read_error(error))?;
+            let metadata = file.metadata().map_err(|error| source.read_error(error))?;
+            let length = metadata.len();
+            if !metadata.is_file() || length == 0 {
+                // A pipe, a device or a directory has no length to declare,
+                // and a regular file reporting zero bytes may still hold some
+                // (procfs does). Read either to its end now, before dispatch.
+                return spool_put_input(file, source);
             }
-            buffer.reserve(usize::try_from(length).unwrap_or(0));
-            file.take(limit + 1)
-                .read_to_end(&mut buffer)
-                .map_err(|error| eyre!("cannot read --file {}: {error}", path.display()))?;
+            if length > omnigraph::BLOB_WRITE_MAX_BYTES {
+                return Err(put_input_too_large(length));
+            }
+            Ok(PutInput::captured(file, length, source))
         }
         None => {
             if stdin_is_terminal {
@@ -251,17 +314,189 @@ pub(crate) fn read_put_input(
                     "blob put reads its bytes from stdin; pipe them in or pass --file PATH"
                 ));
             }
-            stdin
-                .take(limit + 1)
-                .read_to_end(&mut buffer)
-                .map_err(|error| eyre!("cannot read stdin: {error}"))?;
+            spool_put_input(stdin, PutSource::Stdin)
         }
     }
-    let read = buffer.len() as u64;
-    if read > limit {
-        return Err(too_large(read));
+}
+
+fn put_input_too_large(actual: u64) -> Report {
+    OmniError::resource_limit(
+        omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
+        omnigraph::BLOB_WRITE_MAX_BYTES,
+        actual,
+    )
+    .into()
+}
+
+/// Copy at most the put limit plus one byte of `input` to an anonymous
+/// temporary file, one chunk at a time.
+fn spool_put_input(mut input: impl Read, source: PutSource) -> Result<PutInput> {
+    let limit = omnigraph::BLOB_WRITE_MAX_BYTES;
+    let mut spool = tempfile::tempfile().map_err(|error| source.spool_error(error))?;
+    let mut buffer = vec![0; PUT_CHUNK_BYTES];
+    let mut length = 0_u64;
+    while length <= limit {
+        let want = usize::try_from(limit + 1 - length)
+            .unwrap_or(usize::MAX)
+            .min(buffer.len());
+        let read = match input.read(&mut buffer[..want]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(source.read_error(error)),
+        };
+        length += read as u64;
+        if length > limit {
+            return Err(put_input_too_large(length));
+        }
+        spool
+            .write_all(&buffer[..read])
+            .map_err(|error| source.spool_error(error))?;
+    }
+    spool
+        .flush()
+        .and_then(|()| io::Seek::rewind(&mut spool))
+        .map_err(|error| source.spool_error(error))?;
+    Ok(PutInput::captured(spool, length, source))
+}
+
+impl PutInput {
+    pub(crate) fn len(&self) -> u64 {
+        match &self.content {
+            PutContent::Empty => 0,
+            PutContent::File { length, .. } => length.get(),
+        }
+    }
+
+    /// The whole input for the embedded engine, which takes one buffer. It
+    /// must still hold exactly the length captured.
+    pub(crate) fn into_bytes(self) -> Result<bytes::Bytes> {
+        let PutContent::File { file, length } = self.content else {
+            return Ok(bytes::Bytes::new());
+        };
+        let length = length.get();
+        let capacity = usize::try_from(length)
+            .map_err(|_| self.source.read_error("the input does not fit in memory"))?;
+        let mut buffer = Vec::with_capacity(capacity);
+        file.take(length + 1)
+            .read_to_end(&mut buffer)
+            .map_err(|error| self.source.read_error(error))?;
+        if buffer.len() as u64 != length {
+            return Err(self.source.read_error(PUT_INPUT_CHANGED));
+        }
+        Ok(bytes::Bytes::from(buffer))
+    }
+
+    /// The input as a request body of exactly [`Self::len`] bytes, read one
+    /// chunk at a time. A read failure, or an input that ends early or holds
+    /// more than its length, fails the body before its last byte is yielded,
+    /// so the receiver never holds a complete body; [`PutBodyFailure::take`]
+    /// then names the cause. An empty input is a fixed empty body that reads
+    /// nothing, so no failure can be recorded after it completes.
+    pub(crate) fn into_body(self) -> (reqwest::Body, PutBodyFailure) {
+        if matches!(self.content, PutContent::Empty) {
+            let failure = PutBodyFailure {
+                cause: std::sync::Arc::new(std::sync::Mutex::new(None)),
+                source: self.source,
+            };
+            return (reqwest::Body::from(bytes::Bytes::new()), failure);
+        }
+        let (stream, failure) = self.into_stream();
+        (reqwest::Body::wrap_stream(stream), failure)
+    }
+
+    fn into_stream(
+        self,
+    ) -> (
+        impl futures::Stream<Item = io::Result<bytes::Bytes>> + Send + 'static,
+        PutBodyFailure,
+    ) {
+        let failure = PutBodyFailure {
+            cause: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            source: self.source,
+        };
+        let (file, remaining) = match self.content {
+            PutContent::Empty => (None, 0),
+            PutContent::File { file, length } => {
+                (Some(tokio::fs::File::from_std(file)), length.get())
+            }
+        };
+        let state = (file, remaining, failure.cause.clone());
+        let stream =
+            futures::stream::try_unfold(state, |(mut file, mut remaining, cause)| async move {
+                // The final chunk was yielded only after its end was proven.
+                let Some(reader) = file.as_mut().filter(|_| remaining > 0) else {
+                    return Ok(None);
+                };
+                match next_put_chunk(reader, &mut remaining).await {
+                    Ok(chunk) => Ok(Some((chunk, (file, remaining, cause)))),
+                    Err(error) => {
+                        let reported = io::Error::new(error.kind(), error.to_string());
+                        *cause.lock().expect("put body failure poisoned") = Some(error);
+                        Err(reported)
+                    }
+                }
+            });
+        (stream, failure)
+    }
+}
+
+/// The next chunk of at most `remaining` bytes. The last chunk is yielded
+/// only once the input is proven to end there.
+async fn next_put_chunk(
+    file: &mut tokio::fs::File,
+    remaining: &mut u64,
+) -> io::Result<bytes::Bytes> {
+    use tokio::io::AsyncReadExt;
+    let want = usize::try_from(*remaining)
+        .unwrap_or(usize::MAX)
+        .min(PUT_CHUNK_BYTES);
+    let mut buffer = vec![0; want];
+    let mut filled = 0;
+    while filled < want {
+        match file.read(&mut buffer[filled..]).await {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    PUT_INPUT_CHANGED,
+                ));
+            }
+            Ok(read) => filled += read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    *remaining -= want as u64;
+    if *remaining == 0 {
+        let mut probe = [0_u8; 1];
+        loop {
+            match file.read(&mut probe).await {
+                Ok(0) => break,
+                Ok(_) => return Err(io::Error::other(PUT_INPUT_CHANGED)),
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     Ok(bytes::Bytes::from(buffer))
+}
+
+/// Why a put body stopped early, once its stream failed.
+#[derive(Debug)]
+pub(crate) struct PutBodyFailure {
+    cause: std::sync::Arc<std::sync::Mutex<Option<io::Error>>>,
+    source: PutSource,
+}
+
+impl PutBodyFailure {
+    /// The input failure that cut the body short, if one did.
+    pub(crate) fn take(&self) -> Option<Report> {
+        self.cause
+            .lock()
+            .expect("put body failure poisoned")
+            .take()
+            .map(|error| self.source.read_error(error))
+    }
 }
 
 pub(crate) fn whole_external_uri(reference: &ExternalBlobRef) -> Result<&str> {
@@ -381,6 +616,10 @@ mod tests {
         }
     }
 
+    fn captured(input: PutInput) -> Vec<u8> {
+        input.into_bytes().unwrap().to_vec()
+    }
+
     #[test]
     fn put_input_preserves_empty_and_binary_stdin_after_interruption() {
         for input in [b"".as_slice(), b"\0\xff\nblob\r\n".as_slice()] {
@@ -388,16 +627,35 @@ mod tests {
                 remaining: input,
                 interrupted: false,
             };
-            assert_eq!(read_put_input(None, &mut stdin, false).unwrap(), input);
+            let spooled = open_put_input(None, &mut stdin, false).unwrap();
+            assert_eq!(spooled.len(), input.len() as u64);
+            assert_eq!(captured(spooled), input);
             assert!(stdin.interrupted);
             assert!(stdin.remaining.is_empty());
         }
     }
 
     #[test]
+    fn put_input_spools_short_reads_whole() {
+        struct ShortReads<'a>(&'a [u8]);
+        impl Read for ShortReads<'_> {
+            fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+                let count = self.0.len().min(buffer.len()).min(3);
+                buffer[..count].copy_from_slice(&self.0[..count]);
+                self.0 = &self.0[count..];
+                Ok(count)
+            }
+        }
+        let input: Vec<u8> = (0..=255).cycle().take(PUT_CHUNK_BYTES + 7).collect();
+        let spooled = open_put_input(None, &mut ShortReads(&input), false).unwrap();
+        assert_eq!(spooled.len(), input.len() as u64);
+        assert_eq!(captured(spooled), input);
+    }
+
+    #[test]
     fn put_input_refuses_terminal_before_reading_and_file_ignores_stdin() {
         assert_eq!(
-            read_put_input(None, &mut UnreadInput, true)
+            open_put_input(None, &mut UnreadInput, true)
                 .unwrap_err()
                 .to_string(),
             "blob put reads its bytes from stdin; pipe them in or pass --file PATH"
@@ -406,7 +664,7 @@ mod tests {
         let mut file = tempfile::NamedTempFile::new().unwrap();
         file.write_all(b"file\0bytes").unwrap();
         assert_eq!(
-            read_put_input(Some(file.path()), &mut UnreadInput, true).unwrap(),
+            captured(open_put_input(Some(file.path()), &mut UnreadInput, true).unwrap()),
             b"file\0bytes".as_slice()
         );
     }
@@ -434,26 +692,68 @@ mod tests {
                 remaining: length,
                 read: 0,
             };
-            let result = read_put_input(None, &mut stdin, false);
+            let result = open_put_input(None, &mut stdin, false);
             if length == limit {
-                assert_eq!(result.unwrap().len() as u64, limit);
+                let spooled = result.unwrap();
+                assert_eq!(spooled.len(), limit);
                 assert_eq!(stdin.read, limit);
+                assert_eq!(spooled.into_bytes().unwrap().len() as u64, limit);
             } else {
-                let error = result.unwrap_err();
-                assert!(matches!(
-                    error.downcast_ref::<OmniError>(),
-                    Some(OmniError::ResourceLimitExceeded {
-                        resource,
-                        limit: reported_limit,
-                        actual,
-                    }) if resource == omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE
-                        && *reported_limit == limit
-                        && *actual == limit + 1
-                ));
+                assert_limit_refusal(result.unwrap_err(), limit + 1);
                 assert_eq!(stdin.read, limit + 1);
                 assert_eq!(stdin.remaining, 1, "the oversized suffix stays unread");
             }
         }
+    }
+
+    fn assert_limit_refusal(error: Report, expected: u64) {
+        let limit = omnigraph::BLOB_WRITE_MAX_BYTES;
+        assert!(
+            matches!(
+                error.downcast_ref::<OmniError>(),
+                Some(OmniError::ResourceLimitExceeded {
+                    resource,
+                    limit: reported_limit,
+                    actual,
+                }) if resource == omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE
+                    && *reported_limit == limit
+                    && *actual == expected
+            ),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn put_input_refuses_an_oversized_regular_file_from_its_length() {
+        let limit = omnigraph::BLOB_WRITE_MAX_BYTES;
+        for length in [limit, limit + 1] {
+            let file = tempfile::NamedTempFile::new().unwrap();
+            file.as_file().set_len(length).unwrap();
+            let result = open_put_input(Some(file.path()), &mut UnreadInput, false);
+            if length == limit {
+                assert_eq!(result.unwrap().len(), limit);
+            } else {
+                assert_limit_refusal(result.unwrap_err(), limit + 1);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn put_input_spools_non_regular_files_and_refuses_unreadable_ones() {
+        let device = open_put_input(Some(Path::new("/dev/null")), &mut UnreadInput, false);
+        assert_eq!(captured(device.unwrap()), b"");
+        let directory = tempfile::tempdir().unwrap();
+        let error = open_put_input(Some(directory.path()), &mut UnreadInput, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.starts_with(&format!(
+                "cannot read --file {}: ",
+                directory.path().display()
+            )),
+            "{error}"
+        );
     }
 
     #[test]
@@ -468,10 +768,138 @@ mod tests {
 
         let mut stdin = b"prefix".as_slice().chain(FailedInput);
         assert_eq!(
-            read_put_input(None, &mut stdin, false)
+            open_put_input(None, &mut stdin, false)
                 .unwrap_err()
                 .to_string(),
             "cannot read stdin: input closed"
+        );
+    }
+
+    /// Drain a put body; return its chunks and the error that ended it.
+    async fn drain(input: PutInput) -> (Vec<bytes::Bytes>, Option<io::Error>, Option<String>) {
+        drain_with(input, || {}).await
+    }
+
+    /// [`drain`], running `after_first` once the first chunk is yielded.
+    async fn drain_with(
+        input: PutInput,
+        after_first: impl FnOnce(),
+    ) -> (Vec<bytes::Bytes>, Option<io::Error>, Option<String>) {
+        use futures::StreamExt;
+        let (stream, failure) = input.into_stream();
+        let mut stream = std::pin::pin!(stream);
+        let mut chunks = Vec::new();
+        let mut error = None;
+        let mut after_first = Some(after_first);
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    chunks.push(chunk);
+                    if let Some(after_first) = after_first.take() {
+                        after_first();
+                    }
+                }
+                Err(failed) => {
+                    error = Some(failed);
+                    assert!(stream.next().await.is_none(), "a failed body ends");
+                    break;
+                }
+            }
+        }
+        (chunks, error, failure.take().map(|cause| cause.to_string()))
+    }
+
+    #[tokio::test]
+    async fn put_body_streams_exact_bytes_in_bounded_chunks() {
+        for length in [0, 1, PUT_CHUNK_BYTES, 3 * PUT_CHUNK_BYTES + 5] {
+            let bytes: Vec<u8> = (0..length).map(|index| (index % 251) as u8).collect();
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            file.write_all(&bytes).unwrap();
+            let input = open_put_input(Some(file.path()), &mut UnreadInput, false).unwrap();
+            let (chunks, error, cause) = drain(input).await;
+            assert!(error.is_none() && cause.is_none(), "{length}: {error:?}");
+            assert!(chunks.iter().all(|chunk| chunk.len() <= PUT_CHUNK_BYTES));
+            assert_eq!(chunks.concat(), bytes, "{length}");
+        }
+    }
+
+    #[tokio::test]
+    async fn put_body_fails_before_its_last_byte_when_the_file_changes() {
+        let length = 2 * PUT_CHUNK_BYTES + 3;
+        for (label, change) in [("shrunk", length as u64 - 1), ("grown", length as u64 + 1)] {
+            for mid_stream in [false, true] {
+                let mut file = tempfile::NamedTempFile::new().unwrap();
+                file.write_all(&vec![9; length]).unwrap();
+                let input = open_put_input(Some(file.path()), &mut UnreadInput, false).unwrap();
+                assert_eq!(input.len(), length as u64);
+                let resize = || file.as_file().set_len(change).unwrap();
+                let (chunks, error, cause) = if mid_stream {
+                    drain_with(input, resize).await
+                } else {
+                    resize();
+                    drain(input).await
+                };
+                let delivered: usize = chunks.iter().map(bytes::Bytes::len).sum();
+                assert!(
+                    delivered < length,
+                    "{label}: a changed input never yields a complete body"
+                );
+                assert!(error.is_some(), "{label}");
+                assert_eq!(
+                    cause.as_deref(),
+                    Some(
+                        format!(
+                            "cannot read --file {}: {PUT_INPUT_CHANGED}",
+                            file.path().display()
+                        )
+                        .as_str()
+                    ),
+                    "{label}"
+                );
+            }
+        }
+    }
+
+    /// A file that reports zero bytes is read to its end at capture, before
+    /// any dispatch. Proven empty, it becomes a fixed empty body that reads
+    /// nothing later, so its growth after capture can neither reach the body
+    /// nor record a failure after the transport completed the request.
+    #[test]
+    fn put_input_preflights_a_zero_length_file_before_dispatch() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let input = open_put_input(Some(file.path()), &mut UnreadInput, false).unwrap();
+        assert!(matches!(input.content, PutContent::Empty));
+        std::fs::write(file.path(), b"grown").unwrap();
+        let (body, failure) = input.into_body();
+        assert_eq!(body.as_bytes(), Some(&[][..]), "a fixed body, not a stream");
+        assert!(failure.take().is_none());
+        let reopened = open_put_input(Some(file.path()), &mut UnreadInput, false).unwrap();
+        assert_eq!(reopened.into_bytes().unwrap(), b"grown".as_slice());
+
+        // A regular file whose metadata reports zero bytes but which holds
+        // some (procfs) is captured whole rather than sent empty.
+        #[cfg(target_os = "linux")]
+        {
+            let path = Path::new("/proc/self/status");
+            assert_eq!(std::fs::metadata(path).unwrap().len(), 0);
+            let input = open_put_input(Some(path), &mut UnreadInput, false).unwrap();
+            assert!(input.len() > 0);
+            assert!(input.into_bytes().unwrap().starts_with(b"Name:"));
+        }
+    }
+
+    #[test]
+    fn put_input_into_bytes_refuses_a_changed_file() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(b"four").unwrap();
+        let input = open_put_input(Some(file.path()), &mut UnreadInput, false).unwrap();
+        file.write_all(b"+").unwrap();
+        assert!(
+            input
+                .into_bytes()
+                .unwrap_err()
+                .to_string()
+                .ends_with(PUT_INPUT_CHANGED)
         );
     }
 
