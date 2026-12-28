@@ -870,6 +870,7 @@ fn parse_query_decl(pair: pest::iterators::Pair<Rule>) -> Result<QueryDecl> {
         distinct,
         order_clause,
         limit,
+        limit_per: 0,
         mutations,
         write_mode,
     })

@@ -81,6 +81,44 @@ Stable code owners:
 
 Avoid line-number links in documentation; these modules are the stable owners.
 
+## Tree reads
+
+`Session::query_tree_with_head` answers a `TreeRead`
+(`omnigraph-compiler`, `query/tree.rs`): a read with lists on its bindings,
+each list a read of its own. No GQ text spells one. `shred` splits it into one
+`QueryDecl` per level before any type check, and each goes through the read
+pipeline above unchanged: checked, lowered, planned, accepted and run. A
+list's flat read adds to its clauses:
+
+- the parent binding, kept to a list of ids, so a list may test and return
+  the parent's properties;
+- the parent's id as the leading return item and the leading order key;
+- its limit within that key (`QueryDecl::limit_per` = 1);
+- after its own columns, the ids of the bindings its own lists hang on.
+
+A limit within `n` leading order keys is one field from the declaration to the
+plan. The `Sort` holds it as `fetch` within `fetch_per` keys and no `Limit`
+stands above it, since no count of the whole result bounds the rows. `SortExec`
+keeps the best rows of each run while its input streams, so a parent with many
+matches costs what it keeps. Plan acceptance holds both numbers to the query's
+and refuses such a cut anywhere but the final sort. A saved plan writes it
+under a node tag of its own, `SortWithin`.
+
+`engine/tree.rs` runs the levels in order under one snapshot, one clock reading
+and one `QueryContext`, whose memory pool, scratch quota and traversal work
+limit they share. A level is planned when the rows it hangs on are there, so
+the cost model prices it by their number, and runs once over their distinct
+ids. Its rows are then repeated under each occurrence of their parent, with
+`parent_occurrence_id` (the parent's row number in its level) and
+`child_ordinal` in front. The size of that repetition is charged before a row
+is copied, and every level's rows stay charged until the tree is whole. A list
+that returns aggregates alone gets its row over no match here, since a grouped
+read has no row for a parent it matched nothing for.
+
+What a tree does not do: order a list by `nearest`, `bm25` or `rrf`, whose
+window is one per result; report which lists a limit cut; or read a level
+without looking its parents up by id in their table, one read per level.
+
 ## Traversal and joins
 
 Ordinary unbound named traversal and eligible bulk `AntiJoin` probes can use a

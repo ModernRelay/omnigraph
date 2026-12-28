@@ -1889,6 +1889,13 @@ crates/omnigraph-planner/src/mirror.rs#NodeMirror [plan.bound, plan.replay, plan
     fetch: Option<usize>,
     tiebreak: Vec<ColumnRef>,
   },
+  SortWithin {
+    input: NodeId,
+    order_by: Vec<OrderingMirror>,
+    fetch: Option<usize>,
+    fetch_per: usize,
+    tiebreak: Vec<ColumnRef>,
+  },
   CsvSource {
     spec: CsvSourceSpec,
     max_partitions: u32,

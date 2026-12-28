@@ -68,8 +68,16 @@ impl Fixture {
     }
 
     fn with_schema(schema: &str, query: &str, params: &[(&str, Literal)]) -> Self {
-        let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
         let decl = omnigraph_compiler::find_named_query(query, "q").unwrap();
+        Self::of(schema, decl, params)
+    }
+
+    fn of(
+        schema: &str,
+        decl: omnigraph_compiler::query::ast::QueryDecl,
+        params: &[(&str, Literal)],
+    ) -> Self {
+        let catalog = build_catalog(&parse_schema(schema).unwrap()).unwrap();
         let checked = CheckedRead::check(&catalog, &decl).unwrap();
         let ir = omnigraph_compiler::lower_query(&catalog, checked.query()).unwrap();
         let mut source = MemorySource::default().with_edge_version("Cites", 1);
@@ -629,6 +637,75 @@ fn edited_hop_bounds_fail_traversal_identity() {
     assert_eq!(check, "traversal identity", "{detail}");
 }
 
+/// A `limit` within the leading order key is the final sort's own cut: no
+/// `Limit` stands above it, acceptance holds both of its numbers to the query,
+/// and a saved plan keeps them under a tag an older reader refuses.
+#[test]
+fn a_cut_within_keys_is_the_final_sorts_alone() {
+    let mut decl = omnigraph_compiler::find_named_query(
+        "query q() { match { $d: Doc } return { $d.year, $d.slug } order { $d.year, $d.rank desc } limit 2 }",
+        "q",
+    )
+    .unwrap();
+    decl.limit_per = 1;
+    let fixture = Fixture::of(SCHEMA, decl, &[]);
+    let plan = fixture.plan();
+    assert!(matches!(
+        plan.node(plan.root()),
+        Some(PhysicalNode::Sort {
+            fetch: Some(2),
+            fetch_per: 1,
+            ..
+        })
+    ));
+    assert_eq!(plan.node(plan.root()).unwrap().row_cut(), None);
+    assert!(
+        !plan
+            .live()
+            .any(|(_, node)| matches!(node, PhysicalNode::Limit { .. }))
+    );
+    fixture
+        .accept(plan.clone())
+        .expect("the planned cut is accepted");
+
+    let saved = serde_json::to_value(crate::mirror::PlanMirror::from(&plan)).unwrap();
+    assert!(
+        saved.to_string().contains("\"node\":\"SortWithin\""),
+        "{saved}"
+    );
+    let read: crate::mirror::PlanMirror = serde_json::from_value(saved).unwrap();
+    assert_eq!(PhysicalPlan::try_from(read).unwrap(), plan);
+
+    let edits: [fn(&mut PhysicalPlan); 3] = [
+        |plan| {
+            if let Some(PhysicalNode::Sort { fetch_per, .. }) = plan.node_mut(plan.root()) {
+                *fetch_per = 0;
+            }
+        },
+        |plan| {
+            if let Some(PhysicalNode::Sort { fetch, .. }) = plan.node_mut(plan.root()) {
+                *fetch = Some(3);
+            }
+        },
+        |plan| {
+            let root = plan.root();
+            let sort = plan.node(root).cloned().unwrap();
+            let properties = plan.properties(root).cloned().unwrap();
+            let below = plan.add(sort);
+            plan.set_properties(below, properties);
+            if let Some(PhysicalNode::Sort { input, .. }) = plan.node_mut(root) {
+                *input = below;
+            }
+        },
+    ];
+    for edit in edits {
+        let mut plan = plan.clone();
+        edit(&mut plan);
+        let (check, detail) = fixture.refused(plan);
+        assert_eq!(check, "row cut", "{detail}");
+    }
+}
+
 /// The first key of the final sort, removed.
 fn drop_first_sort_key(plan: &mut PhysicalPlan) {
     for id in node_ids(plan, |node| matches!(node, PhysicalNode::Sort { .. })) {
@@ -790,6 +867,7 @@ fn an_unwritten_row_cut_fails_the_row_cut() {
                 input,
                 order_by,
                 fetch: Some(0),
+                fetch_per: 0,
                 tiebreak,
             },
             input,

@@ -237,6 +237,7 @@ pub fn lower_query(catalog: &Catalog, query: &CheckedReadQuery) -> Result<QueryI
         distinct: query.distinct,
         order_by,
         limit: query.limit,
+        limit_per: query.limit_per,
     };
     super::validate::validate_query(&ir)?;
     Ok(ir)

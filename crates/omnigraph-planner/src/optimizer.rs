@@ -462,6 +462,7 @@ fn resolve_query(
         distinct,
         order_by,
         limit,
+        limit_per,
     } = ir;
     let mut next_binding = 0u16;
     let mut current = resolve_pipeline(plan, pipeline, source, &mut next_binding, None)?;
@@ -556,12 +557,15 @@ fn resolve_query(
                 keys,
                 order_by: bound,
                 fetch: limit.and_then(|limit| usize::try_from(limit).ok()),
+                fetch_per: *limit_per,
                 tiebreak,
             },
             schema.clone(),
         );
     }
-    if let Some(limit) = *limit {
+    // A cut within order keys is the sort's own; a `Limit` counts the whole
+    // result.
+    if let (Some(limit), 0) = (*limit, *limit_per) {
         current = plan.add(
             LogicalNode::Limit {
                 input: current,
@@ -2361,6 +2365,7 @@ fn node_reads(node: &LogicalNode) -> Vec<ColumnRef> {
             keys,
             order_by: _,
             fetch: _,
+            fetch_per: _,
             tiebreak,
         } => {
             out.extend(
@@ -3358,6 +3363,7 @@ impl Lowering<'_> {
                 input,
                 order_by,
                 fetch,
+                fetch_per,
                 tiebreak,
                 ..
             } => {
@@ -3370,6 +3376,7 @@ impl Lowering<'_> {
                     input: lowered,
                     order_by,
                     fetch: *fetch,
+                    fetch_per: *fetch_per,
                     tiebreak: tiebreak.clone(),
                 }))
             }

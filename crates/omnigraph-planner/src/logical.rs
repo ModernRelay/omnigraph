@@ -541,12 +541,14 @@ pub enum LogicalNode {
     },
     /// `keys` for the passes; `order_by`, `fetch` and `tiebreak` for the
     /// engine's sort. `tiebreak` declares metadata columns in binding order;
-    /// a selected edge's concrete type precedes its id.
+    /// a selected edge's concrete type precedes its id. `fetch_per` leading
+    /// keys divide the rows `fetch` counts ([`QueryIR::limit_per`]).
     Sort {
         input: LogicalId,
         keys: Vec<String>,
         order_by: Vec<IROrdering>,
         fetch: Option<usize>,
+        fetch_per: usize,
         tiebreak: Vec<ColumnRef>,
     },
     /// Required input ordering for a diff or change-feed plan.
@@ -973,15 +975,20 @@ impl LogicalPlan {
                 keys,
                 order_by,
                 fetch,
+                fetch_per,
                 tiebreak,
                 ..
-            } => json!({
-                "node": "Sort",
-                "keys": keys,
-                "typed_keys": order_by.iter().map(|key| crate::typed::expr(&key.expr)).collect::<Vec<_>>(),
-                "fetch": fetch,
-                "tiebreak": tiebreak_text(tiebreak),
-            }),
+            } => crate::explain::with_nonzero(
+                "fetch_per",
+                *fetch_per,
+                json!({
+                    "node": "Sort",
+                    "keys": keys,
+                    "typed_keys": order_by.iter().map(|key| crate::typed::expr(&key.expr)).collect::<Vec<_>>(),
+                    "fetch": fetch,
+                    "tiebreak": tiebreak_text(tiebreak),
+                }),
+            ),
             LogicalNode::Ordered { keys, .. } => json!({
                 "node": "Sort", "keys": keys, "fetch": null,
             }),

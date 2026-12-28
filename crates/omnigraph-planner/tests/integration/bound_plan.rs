@@ -93,6 +93,7 @@ fn query(order_by: IRExpr) -> QueryIR {
             descending: false,
         }],
         limit: Some(3),
+        limit_per: 0,
     }
 }
 
@@ -474,6 +475,7 @@ fn two_docs(filter: Option<IRExpr>) -> PhysicalPlan {
         distinct: false,
         order_by: vec![],
         limit: Some(3),
+        limit_per: 0,
     };
     futures::executor::block_on(plan_query(&query, &source(), &fixture_bounds::BOUNDS))
         .expect("the query plans")

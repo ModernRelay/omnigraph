@@ -167,7 +167,20 @@ impl<'a> QuerySource<'a> {
         params: &ParamMap,
         settings: &'a SessionSettings,
     ) -> Result<QuerySource<'a>> {
-        let params = resolve_params(&query.ir, params)?;
+        Self::gather_at(query, catalog, snapshot, params, settings, &query_clock()?).await
+    }
+
+    /// [`Self::gather`] under a clock reading taken before, for a request that
+    /// runs several reads at one time.
+    pub(crate) async fn gather_at(
+        query: &CompiledQuery,
+        catalog: &'a Arc<Catalog>,
+        snapshot: Option<&'a Snapshot>,
+        params: &ParamMap,
+        settings: &'a SessionSettings,
+        now: &Literal,
+    ) -> Result<QuerySource<'a>> {
+        let params = resolve_params(&query.ir, params, now)?;
         let ir = super::constant::fold_query_constants(&query.ir, params.shared())?;
         let table_stats = match snapshot {
             Some(snapshot) => query_table_statistics(&ir, snapshot).await?,
@@ -576,9 +589,9 @@ fn no_plan(reason: impl std::fmt::Display) -> OmniError {
 }
 
 /// The query's parameters with every omitted nullable one bound to null and
-/// `now()` bound to the clock; an omitted required one is the error the query
+/// `now()` bound to `now`; an omitted required one is the error the query
 /// answers.
-fn resolve_params(ir: &QueryIR, params: &ParamMap) -> Result<ResolvedParams> {
+fn resolve_params(ir: &QueryIR, params: &ParamMap, now: &Literal) -> Result<ResolvedParams> {
     let mut resolved = params.clone();
     fill_declared_params(&mut resolved, &ir.params)?;
     let now_name = omnigraph_compiler::query::ast::NOW_PARAM_NAME;
@@ -587,13 +600,18 @@ fn resolve_params(ir: &QueryIR, params: &ParamMap) -> Result<ResolvedParams> {
             "param '{now_name}': reserved for now() and cannot be bound"
         )));
     }
-    let now = time::OffsetDateTime::from(crate::dst_clock::system_time_now())
-        .truncate_to_millisecond()
-        .format(&time::format_description::well_known::Rfc3339)
-        .map_err(|error| OmniError::manifest(format!("failed to format now(): {error}")))?;
-    resolved.insert(now_name.to_string(), Literal::DateTime(now));
+    resolved.insert(now_name.to_string(), now.clone());
     validate_params(&resolved, &ir.params)?;
     Ok(ResolvedParams(Arc::new(resolved)))
+}
+
+/// The clock as `now()` reads it.
+pub(crate) fn query_clock() -> Result<Literal> {
+    time::OffsetDateTime::from(crate::dst_clock::system_time_now())
+        .truncate_to_millisecond()
+        .format(&time::format_description::well_known::Rfc3339)
+        .map(Literal::DateTime)
+        .map_err(|error| OmniError::manifest(format!("failed to format now(): {error}")))
 }
 
 /// The canonical id of the node of `type_key` whose single String key is

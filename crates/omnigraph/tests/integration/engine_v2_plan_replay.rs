@@ -1993,6 +1993,7 @@ async fn an_unwritten_row_cut_refuses_the_replay() {
                     input,
                     order_by,
                     fetch: Some(0),
+                    fetch_per: 0,
                     tiebreak,
                 });
                 if let Some(properties) = properties {

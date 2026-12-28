@@ -349,6 +349,16 @@ pub enum NodeMirror {
         fetch: Option<usize>,
         tiebreak: Vec<ColumnRef>,
     },
+    /// A [`Self::Sort`] whose cut counts within its leading `fetch_per` keys.
+    /// Its own tag, so a reader that does not know the division refuses the
+    /// plan instead of cutting the whole result.
+    SortWithin {
+        input: NodeId,
+        order_by: Vec<OrderingMirror>,
+        fetch: Option<usize>,
+        fetch_per: usize,
+        tiebreak: Vec<ColumnRef>,
+    },
     CsvSource {
         spec: CsvSourceSpec,
         max_partitions: u32,
@@ -581,11 +591,25 @@ impl From<&PhysicalNode> for NodeMirror {
                 input,
                 order_by,
                 fetch,
+                fetch_per: 0,
                 tiebreak,
             } => Self::Sort {
                 input: *input,
                 order_by: order_by.iter().map(OrderingMirror::from).collect(),
                 fetch: *fetch,
+                tiebreak: tiebreak.clone(),
+            },
+            PhysicalNode::Sort {
+                input,
+                order_by,
+                fetch,
+                fetch_per,
+                tiebreak,
+            } => Self::SortWithin {
+                input: *input,
+                order_by: order_by.iter().map(OrderingMirror::from).collect(),
+                fetch: *fetch,
+                fetch_per: *fetch_per,
                 tiebreak: tiebreak.clone(),
             },
             PhysicalNode::CsvSource {
@@ -822,6 +846,20 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 input,
                 order_by: order_by.into_iter().map(IROrdering::from).collect(),
                 fetch,
+                fetch_per: 0,
+                tiebreak,
+            },
+            NodeMirror::SortWithin {
+                input,
+                order_by,
+                fetch,
+                fetch_per,
+                tiebreak,
+            } => Self::Sort {
+                input,
+                order_by: order_by.into_iter().map(IROrdering::from).collect(),
+                fetch,
+                fetch_per,
                 tiebreak,
             },
             NodeMirror::CsvSource {

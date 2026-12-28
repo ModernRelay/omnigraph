@@ -222,3 +222,15 @@ impl Explain {
         serde_json::to_value(self).expect("explain serializes")
     }
 }
+
+/// `node` with `name`, which it lacks where the value is 0 and says nothing.
+pub(crate) fn with_nonzero(
+    name: &str,
+    value: usize,
+    mut node: serde_json::Value,
+) -> serde_json::Value {
+    if value > 0 {
+        node[name] = value.into();
+    }
+    node
+}

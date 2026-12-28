@@ -5445,6 +5445,141 @@ fn endpoint_probe_cost_rows(replay: &str) -> String {
     )
 }
 
+/// One tree read, three levels and four lists, over 4 parents and over 64 on
+/// indexed tables: the requests are the levels', not the parents'.
+fn tree_read_cost_rows(replay: &str) -> String {
+    use omnigraph_compiler::query::tree::{TreeLevel, TreeList, TreeRead};
+    struct TreeReadCost;
+    const SCHEMA: &str = "node Service { slug: String @key }\n\
+        node Incident { slug: String @key severity: I32 }\n\
+        edge DependsOn: Service -> Service\n\
+        edge Affects: Incident -> Service\n";
+
+    fn level(body: &str, lists: Vec<TreeList>) -> TreeLevel {
+        let file =
+            omnigraph_compiler::query::parser::parse_query(&format!("query l() {{ {body} }}"))
+                .unwrap();
+        let decl = file.single_decl().clone();
+        TreeLevel {
+            match_clause: decl.match_clause,
+            return_clause: decl.return_clause,
+            distinct: decl.distinct,
+            order_clause: decl.order_clause,
+            limit: decl.limit,
+            lists,
+        }
+    }
+    fn list(name: &str, parent: &str, body: &str, lists: Vec<TreeList>) -> TreeList {
+        TreeList {
+            name: name.to_string(),
+            parent: parent.to_string(),
+            level: level(body, lists),
+        }
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for TreeReadCost {
+        type Output = ();
+
+        async fn run(
+            &self,
+            resources: &mut omnigraph_dst::memory::MemoryStorage,
+            _workload_seed: u64,
+        ) {
+            omnigraph_dst::cost::set_label("_tree_read_setup");
+            let db = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut seed = String::new();
+            for n in 0..256 {
+                seed.push_str(&format!(
+                    "{{\"type\":\"Service\",\"data\":{{\"slug\":\"s{n:03}\"}}}}\n\
+                     {{\"type\":\"Incident\",\"data\":{{\"slug\":\"i{n:03}\",\"severity\":{}}}}}\n\
+                     {{\"edge\":\"DependsOn\",\"from\":\"s{n:03}\",\"to\":\"s{:03}\"}}\n\
+                     {{\"edge\":\"Affects\",\"from\":\"i{n:03}\",\"to\":\"s{n:03}\"}}\n",
+                    n % 5,
+                    (n + 1) % 256,
+                ));
+            }
+            db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
+            db.ensure_indices_as(None).await.unwrap();
+
+            let affects =
+                |service: &str| format!("match {{ $i: Incident  $i affects ${service} }}");
+            for (label, parents) in [
+                // The first read opens the tables both counted ones read.
+                ("_tree_read_setup", 1),
+                ("TreeReadParents4", 4),
+                ("TreeReadParents64", 64),
+            ] {
+                let tree = TreeRead {
+                    name: "tree".to_string(),
+                    params: Vec::new(),
+                    root: level(
+                        &format!(
+                            "match {{ $s: Service }} return {{ $s.slug }} order {{ $s.slug }} limit {parents}"
+                        ),
+                        vec![
+                            list(
+                                "worst",
+                                "s",
+                                &(affects("s")
+                                    + " return { $i.slug } order { $i.severity desc } limit 2"),
+                                vec![],
+                            ),
+                            list(
+                                "total",
+                                "s",
+                                &(affects("s") + " return { count($i) as n }"),
+                                vec![],
+                            ),
+                            list(
+                                "needs",
+                                "s",
+                                "match { $s dependsOn $d  $d: Service } return { $d.slug }",
+                                vec![list(
+                                    "incidents",
+                                    "d",
+                                    &(affects("d") + " return { $i.slug }"),
+                                    vec![],
+                                )],
+                            ),
+                        ],
+                    ),
+                };
+                omnigraph_dst::cost::set_label(label);
+                let (result, _) = db
+                    .query_tree_with_head(
+                        omnigraph::db::ReadTarget::branch("main"),
+                        &tree,
+                        &Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                omnigraph_dst::cost::set_label("_tree_read_verify");
+                assert!(
+                    result
+                        .levels
+                        .iter()
+                        .all(|level| level.rows.num_rows() == parents)
+                );
+            }
+        }
+    }
+
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-tree-read-cost-{replay}"),
+        &TreeReadCost,
+        &["TreeReadParents4", "TreeReadParents64"],
+    )
+}
+
 /// Two inserts on the branch `review` of a fresh handle, each run twice. With
 /// a base: refused while the request names none, created and written, then
 /// written. Without one: `branch create`, then the same two writes.
@@ -5731,6 +5866,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&writer_claim_cost_rows("a"));
     table.push_str(&direct_graph_admission_cost_rows("a"));
     table.push_str(&mutation_base_cost_rows("a"));
+    table.push_str(&tree_read_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -5756,6 +5892,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&writer_claim_cost_rows("b"));
     table2.push_str(&direct_graph_admission_cost_rows("b"));
     table2.push_str(&mutation_base_cost_rows("b"));
+    table2.push_str(&tree_read_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

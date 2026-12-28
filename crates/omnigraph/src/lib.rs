@@ -70,6 +70,8 @@ pub use blob::{
     ExternalBlobRef, RangedExternalBlob, StorageRootConflict,
 };
 pub use changes::EntityKind;
+pub use engine::tree::{TreeResult, TreeRows};
+pub use omnigraph_compiler::query::tree::{CHILD_ORDINAL, PARENT_OCCURRENCE};
 pub use omnigraph_compiler::settings;
 pub use session::Session;
 pub use table_store::{ExternalSourceProbe, IndexCoverage};

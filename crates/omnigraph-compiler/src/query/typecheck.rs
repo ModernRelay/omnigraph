@@ -81,6 +81,8 @@ pub struct CheckedReadQuery {
     pub(crate) distinct: bool,
     pub(crate) orders: Vec<CheckedOrder>,
     pub(crate) limit: Option<u64>,
+    /// See [`QueryDecl::limit_per`].
+    pub(crate) limit_per: usize,
 }
 
 impl CheckedReadQuery {
@@ -960,6 +962,22 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
         ));
     }
 
+    // A key that is a constant leaves the sort, and a ranking has one window
+    // over its whole result, so neither can divide the rows.
+    if query.limit_per > 0
+        && (query.limit.is_none()
+            || query.limit_per > query.order_clause.len()
+            || query.order_clause[..query.limit_per]
+                .iter()
+                .any(|key| !matches!(key.expr, Expr::PropAccess { .. })))
+    {
+        return Err(CompilerError::Plan(format!(
+            "a limit within {} order keys needs a limit and that many leading keys that are \
+             properties",
+            query.limit_per
+        )));
+    }
+
     // T9: If any return expression is an aggregate, non-aggregate expressions
     // must be valid group-by keys (PropAccess or Variable).
     if query.distinct && has_agg {
@@ -1002,6 +1020,7 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
         distinct: query.distinct,
         orders,
         limit: query.limit,
+        limit_per: query.limit_per,
     })
 }
 
@@ -4310,7 +4329,7 @@ fn expr_references_any(expr: &Expr, vars: &[String]) -> bool {
     }
 }
 
-fn expr_contains_aggregate(expr: &Expr) -> bool {
+pub(super) fn expr_contains_aggregate(expr: &Expr) -> bool {
     match expr {
         Expr::Aggregate { .. } => true,
         Expr::Binary { left, right, .. }

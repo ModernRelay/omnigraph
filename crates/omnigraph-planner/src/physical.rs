@@ -1033,13 +1033,17 @@ physical_nodes! {
         input: NodeId,
         order_by: Vec<IROrdering>,
         fetch: Option<usize>,
+        /// How many leading `order_by` keys divide the rows `fetch` counts:
+        /// the sort keeps `fetch` rows of each run equal on them, and of the
+        /// whole input at 0.
+        fetch_per: usize,
         /// The metadata columns following `order_by`, ascending nulls first,
         /// so the order is total; empty where they cannot change visible order.
         tiebreak: Vec<ColumnRef>,
     } => "Sort" [input: NodeId]
         shape: PipelineShape::Breaker,
         sides: vec![],
-        cut: *fetch,
+        cut: fetch.filter(|_| *fetch_per == 0),
         order: Some(
             order_by
                 .iter()
@@ -1593,15 +1597,20 @@ impl PhysicalPlan {
             PhysicalNode::Sort {
                 order_by,
                 fetch,
+                fetch_per,
                 tiebreak,
                 ..
-            } => json!({
-                "node": "Sort",
-                "keys": order_by.iter().map(ordering_text).collect::<Vec<String>>(),
-                "typed_keys": order_by.iter().map(|key| crate::typed::expr(&key.expr)).collect::<Vec<_>>(),
-                "fetch": fetch,
-                "tiebreak": tiebreak_text(tiebreak),
-            }),
+            } => crate::explain::with_nonzero(
+                "fetch_per",
+                *fetch_per,
+                json!({
+                    "node": "Sort",
+                    "keys": order_by.iter().map(ordering_text).collect::<Vec<String>>(),
+                    "typed_keys": order_by.iter().map(|key| crate::typed::expr(&key.expr)).collect::<Vec<_>>(),
+                    "fetch": fetch,
+                    "tiebreak": tiebreak_text(tiebreak),
+                }),
+            ),
             PhysicalNode::CrossJoin { filters, .. } if !filters.is_empty() => json!({
                 "node": "CrossJoin",
                 "filters": filters_json(filters),

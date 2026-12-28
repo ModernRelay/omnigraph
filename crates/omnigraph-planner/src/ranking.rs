@@ -249,6 +249,7 @@ mod tests {
                 descending: false,
             }],
             limit: Some(2),
+            limit_per: 0,
         };
         let plan = futures::executor::block_on(crate::plan_query(&query, &source, &BOUNDS))
             .expect("the query plans");

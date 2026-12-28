@@ -726,11 +726,23 @@ impl Requirements {
         }
         let final_sort = matches!(plan.node(id), Some(PhysicalNode::Sort { .. })).then_some(id);
         for (id, node) in plan.live() {
+            // A cut within order keys keeps no fixed number of rows, so it is
+            // no `row_cut`; `check_order` holds the final sort's to the query.
+            if matches!(node, PhysicalNode::Sort { fetch_per, .. } if *fetch_per > 0)
+                && Some(id) != final_sort
+            {
+                return Err(ValidationError::violated(
+                    "row cut",
+                    format!("node {id} (Sort) cuts within its keys below the final sort"),
+                ));
+            }
             let Some(cut) = node.row_cut() else {
                 continue;
             };
             let required = match node {
-                PhysicalNode::Limit { .. } => id == root && limit == Some(cut),
+                PhysicalNode::Limit { .. } => {
+                    id == root && limit == Some(cut) && self.limit_per == 0
+                }
                 PhysicalNode::Sort { .. } => Some(id) == final_sort && limit == Some(cut),
                 PhysicalNode::Scan {
                     ranked: Some(_), ..
@@ -1060,7 +1072,7 @@ impl Requirements {
         budget: &mut Budget,
     ) -> Result<(), ValidationError> {
         let mut id = below_hydration(plan, plan.root());
-        if let Some(limit) = self.limit {
+        if let (Some(limit), 0) = (self.limit, self.limit_per) {
             let rows = usize::try_from(limit).unwrap_or(usize::MAX);
             match plan.node(id) {
                 Some(PhysicalNode::Limit { input, rows: cut }) if *cut == rows => id = *input,
@@ -1099,6 +1111,7 @@ impl Requirements {
         let Some(PhysicalNode::Sort {
             order_by,
             fetch,
+            fetch_per,
             tiebreak,
             ..
         }) = plan.node(id)
@@ -1113,11 +1126,12 @@ impl Requirements {
             ));
         }
         let expected_fetch = self.limit.and_then(|limit| usize::try_from(limit).ok());
-        if *fetch != expected_fetch {
+        if (*fetch, *fetch_per) != (expected_fetch, self.limit_per) {
             return Err(ValidationError::violated(
                 "row cut",
                 format!(
-                    "the final sort keeps {fetch:?} rows; the query's `limit` is {expected_fetch:?}"
+                    "the final sort keeps {fetch:?} rows within {fetch_per} keys; the query's `limit` is {expected_fetch:?} within {}",
+                    self.limit_per
                 ),
             ));
         }

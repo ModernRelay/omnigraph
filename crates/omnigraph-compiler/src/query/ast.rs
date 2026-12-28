@@ -498,6 +498,10 @@ pub struct QueryDecl {
     pub distinct: bool,
     pub order_clause: Vec<Ordering>,
     pub limit: Option<u64>,
+    /// How many leading order keys `limit` counts within: it keeps that many
+    /// rows of each run of rows equal on those keys. 0 keeps that many rows of
+    /// the whole result, which is all GQ text spells.
+    pub limit_per: usize,
     pub mutations: Vec<Mutation>,
     /// The clause before the body. Only `Publish` on a read declaration (the
     /// parser refuses the other two there).

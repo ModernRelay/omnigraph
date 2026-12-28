@@ -1265,6 +1265,7 @@ impl Lower for Walk<'_, '_> {
         id: NodeId,
         order_by: &[IROrdering],
         fetch: Option<usize>,
+        fetch_per: usize,
         tiebreak: &[ColumnRef],
         input: Plan,
     ) -> Lowers<Plan> {
@@ -1341,7 +1342,7 @@ impl Lower for Walk<'_, '_> {
                 nulls_first: true,
             });
         }
-        let sort = SortExec::try_new(input, keys, fetch)?;
+        let sort = SortExec::try_new(input, keys, fetch, fetch_per)?;
         self.built(id, sort)
     }
 
@@ -1684,6 +1685,7 @@ mod tests {
             input: 0,
             order_by: Vec::new(),
             fetch: None,
+            fetch_per: 0,
             tiebreak: Vec::new(),
         };
         assert_eq!(declared_shape(&sort), Some(PipelineShape::Breaker));

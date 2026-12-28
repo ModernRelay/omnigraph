@@ -188,6 +188,7 @@ fn ir(pipeline: Vec<IROp>, returns: Vec<IRExpr>, order_by: Vec<IRExpr>) -> Opera
             })
             .collect(),
         limit: Some(10),
+        limit_per: 0,
     }))
 }
 

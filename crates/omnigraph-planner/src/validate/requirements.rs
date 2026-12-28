@@ -142,6 +142,7 @@ pub struct Requirements {
     /// key is a constant still orders its rows by the identity tie-break.
     pub(crate) ordered: bool,
     pub(crate) limit: Option<u64>,
+    pub(crate) limit_per: usize,
     /// Whether the rows are groups: an aggregate return or `return distinct`.
     pub(crate) aggregate: bool,
 }
@@ -241,12 +242,12 @@ impl Requirements {
                 ));
             }
         }
-        if ir.limit != decl.limit {
+        if (ir.limit, ir.limit_per) != (decl.limit, decl.limit_per) {
             return Err(ValidationError::violated(
                 "lowering",
                 format!(
-                    "the query's `limit` is {:?}; its lowering's is {:?}",
-                    decl.limit, ir.limit
+                    "the query's `limit` is {:?} within {} keys; its lowering's is {:?} within {}",
+                    decl.limit, decl.limit_per, ir.limit, ir.limit_per
                 ),
             ));
         }
@@ -321,6 +322,7 @@ impl Requirements {
             order,
             ordered: !ir.order_by.is_empty(),
             limit: ir.limit,
+            limit_per: ir.limit_per,
             aggregate: grouped,
         })
     }

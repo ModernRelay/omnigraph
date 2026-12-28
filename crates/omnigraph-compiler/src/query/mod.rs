@@ -6,4 +6,5 @@ pub mod descriptor;
 pub mod diagnostic;
 pub mod lint;
 pub mod parser;
+pub mod tree;
 pub mod typecheck;

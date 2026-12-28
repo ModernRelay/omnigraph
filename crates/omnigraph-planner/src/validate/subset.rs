@@ -193,7 +193,7 @@ impl Fragment<'_> {
 /// outside the fragment.
 pub(crate) fn membership(input: &AcceptInput<'_>) -> Option<Member> {
     let ir = input.ir;
-    if ir.distinct {
+    if ir.distinct || ir.limit_per > 0 {
         return None;
     }
     let mut pipeline = ir.pipeline.iter();
@@ -1262,6 +1262,7 @@ fn chain_of(
                 input,
                 order_by,
                 fetch,
+                fetch_per: 0,
                 tiebreak,
             } => (
                 ChainNode::Sort {

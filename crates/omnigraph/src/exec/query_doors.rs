@@ -6,6 +6,7 @@ use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::error::CompilerError;
 use omnigraph_compiler::ir::{IROp, ParamMap, QueryIR};
 use omnigraph_compiler::query::ast::LoadStmt;
+use omnigraph_compiler::query::tree::{TreeRead, shred};
 use omnigraph_compiler::result::QueryResult;
 use omnigraph_compiler::settings::SessionSettings;
 use omnigraph_compiler::{CheckedRead, lower_query};
@@ -82,6 +83,55 @@ impl Session {
             )
             .await?;
         Ok((result, head))
+    }
+
+    /// Answer a tree of lists from one snapshot, with that snapshot's head
+    /// commit id as [`Self::query_with_head`] returns it.
+    ///
+    /// The tree runs as one flat read per level, whatever the number of rows:
+    /// each list is read for all its parents at once, and lists on one row do
+    /// not multiply each other. All of them share one memory pool, one
+    /// traversal work limit and one `now()`. A list's order and limit apply
+    /// within one parent, and rows its order leaves equal follow their ids.
+    ///
+    /// No GQ text spells a tree, so the caller builds the [`TreeRead`].
+    ///
+    /// # Errors
+    ///
+    /// The refusals of [`shred`]; for each level, every error of
+    /// [`Self::query`] on a read of its clauses; a limit of the query that the
+    /// levels exceed together. A list cannot be ordered by a search. No error
+    /// comes with a part of the tree.
+    pub async fn query_tree_with_head(
+        &self,
+        target: impl Into<ReadTarget>,
+        tree: &TreeRead,
+        params: &ParamMap,
+    ) -> Result<(engine::tree::TreeResult, Option<String>)> {
+        let shredded = shred(tree)?;
+        let (resolved, catalog) = self.capture_read_view(target).await?;
+        let historical = matches!(&resolved.requested, ReadTarget::Snapshot(_));
+        let mut levels = Vec::with_capacity(shredded.levels.len());
+        for flat in shredded.levels {
+            let checked = CheckedRead::check(&catalog, &flat.decl)?;
+            let ir = Arc::new(lower_query(&catalog, checked.query())?);
+            admit_wildcard_target(historical, ir.has_wildcard_traversal())?;
+            levels.push(engine::tree::CompiledLevel {
+                graph_index: self.query_graph_index(&ir, &resolved.snapshot, &catalog),
+                query: CompiledQuery { ir, checked },
+                flat,
+            });
+        }
+        let result = engine::tree::execute_tree(
+            levels,
+            params,
+            &resolved.snapshot,
+            &catalog,
+            &engine::EmbeddingResolver::new(self.embedding_cell(), self.embedding_config_ref()),
+            self.settings(),
+        )
+        .await?;
+        Ok((result, resolved.graph_commit_id.clone()))
     }
 
     /// Run a named query against the graph at a historical snapshot version.

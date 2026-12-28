@@ -37,6 +37,8 @@ pub struct QueryIR {
     pub distinct: bool,
     pub order_by: Vec<IROrdering>,
     pub limit: Option<u64>,
+    /// See [`QueryDecl::limit_per`](crate::query::ast::QueryDecl::limit_per).
+    pub limit_per: usize,
 }
 
 impl QueryIR {

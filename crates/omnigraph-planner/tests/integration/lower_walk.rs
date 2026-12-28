@@ -205,6 +205,7 @@ impl Lower for Trace {
         id: NodeId,
         _: &[IROrdering],
         _: Option<usize>,
+        _: usize,
         _: &[ColumnRef],
         input: String,
     ) -> Result<String, PlanError> {
@@ -514,6 +515,7 @@ fn parent_of_names_the_consumer_and_the_root_has_none() {
         input: source,
         order_by: Vec::new(),
         fetch: None,
+        fetch_per: 0,
         tiebreak: Vec::new(),
     });
     plan.set_root(sort);

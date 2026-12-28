@@ -288,3 +288,5 @@ WriteAfterBranchCreate       l.put        calls=6
 SecondWriteAfterBranchCreate l.get        calls=23
 SecondWriteAfterBranchCreate l.list       calls=2
 SecondWriteAfterBranchCreate l.put        calls=6
+TreeReadParents4             l.get        calls=14
+TreeReadParents64            l.get        calls=14

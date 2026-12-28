@@ -2243,6 +2243,7 @@ return { $d.name }
         distinct: false,
         order_clause: Vec::new(),
         limit: None,
+        limit_per: 0,
         mutations: Vec::new(),
         write_mode: MutationWriteMode::Publish,
     };
@@ -3305,4 +3306,31 @@ limit 5
     ));
     assert_eq!(checked.limit, Some(5));
     assert_eq!(checked.params.len(), 2);
+}
+
+/// A limit within order keys has rows to count and keys that divide them.
+#[test]
+fn a_limit_within_order_keys_needs_that_many_property_keys() {
+    let catalog =
+        build_catalog(&parse_schema("node Person { name: String age: I32? }").unwrap()).unwrap();
+    let check = |clauses: &str, limit_per| {
+        let mut query = parse_query(&format!(
+            "query q() {{ match {{ $p: Person }} return {{ $p.name, 1 as one }} {clauses} }}"
+        ))
+        .unwrap()
+        .single_decl()
+        .clone();
+        query.limit_per = limit_per;
+        typecheck_query_decl(&catalog, &query).map(|_| ())
+    };
+    check("order { $p.age, $p.name } limit 2", 1).unwrap();
+    check("order { $p.age, $p.name } limit 2", 2).unwrap();
+    for (clauses, limit_per) in [
+        ("order { $p.age }", 1),
+        ("order { $p.age } limit 2", 2),
+        ("order { one, $p.age } limit 2", 1),
+    ] {
+        let error = check(clauses, limit_per).unwrap_err().to_string();
+        assert!(error.contains("leading keys that are"), "{error}");
+    }
 }

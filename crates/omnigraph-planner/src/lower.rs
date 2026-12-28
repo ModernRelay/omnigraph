@@ -275,6 +275,7 @@ pub trait Lower {
         id: NodeId,
         order_by: &[IROrdering],
         fetch: Option<usize>,
+        fetch_per: usize,
         tiebreak: &[ColumnRef],
         input: Self::Op,
     ) -> Result<Self::Op, Self::Error>;
@@ -589,10 +590,11 @@ impl PhysicalPlan {
                 input,
                 order_by,
                 fetch,
+                fetch_per,
                 tiebreak,
             } => {
                 let input = self.lower_node(*input, l)?;
-                l.sort(id, order_by, *fetch, tiebreak, input)
+                l.sort(id, order_by, *fetch, *fetch_per, tiebreak, input)
             }
             PhysicalNode::DeltaSource { spec } => l.delta_source(id, DeltaSourceFields { spec }),
             PhysicalNode::CsvSource {

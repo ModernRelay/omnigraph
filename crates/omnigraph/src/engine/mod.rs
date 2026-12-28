@@ -52,6 +52,7 @@ mod report;
 mod run;
 mod scan;
 mod search;
+pub(crate) mod tree;
 mod typed_value;
 
 use expr::*;
@@ -524,15 +525,24 @@ pub(crate) async fn execute(
 ) -> Result<PlanRun> {
     // Acceptance checked the plan's aggregate specs, output schemas and
     // fusion row keys; only what depends on this run's admission is left.
+    let plan = &accepted.bound().plan;
+    let traversal_limit = validate_traversal_admission(plan)?;
+    let ctx = QueryContext::with_traversal_limit(plan.assumptions().memory_limit, traversal_limit)?;
+    ctx.run_owned(execute_admitted(accepted, context, &ctx))
+        .await
+}
+
+/// Run a plan whose traversal admission was checked, under a budget it may
+/// share with other plans of its request.
+async fn execute_admitted(
+    accepted: AcceptedBoundPlan,
+    context: &EngineContext<'_>,
+    ctx: &QueryContext,
+) -> Result<PlanRun> {
     let (bound, evidence) = accepted.into_parts();
-    let traversal_limit = validate_traversal_admission(&bound.plan)?;
     let ranking = omnigraph_planner::planned_ranking(&bound.plan)
         .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
-    let ctx =
-        QueryContext::with_traversal_limit(bound.plan.assumptions().memory_limit, traversal_limit)?;
-    let (mut run, scans) = ctx
-        .run_owned(execute_with_context(bound, evidence, context, &ctx))
-        .await?;
+    let (mut run, scans) = execute_with_context(bound, evidence, context, ctx).await?;
     // A nearest scan the run never reached reported nothing and is not
     // exact; the ranking is exhaustive only on evidence.
     run.result = run.result.with_ranking(ranking.map(|ranking| {

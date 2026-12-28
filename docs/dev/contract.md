@@ -464,6 +464,19 @@ the guide has the full rules and this page keeps the promise.
     from the view its first page fixed, whatever its branches did since. A
     page whose history was reclaimed is refused, never answered from
     another view.
+13. `read:13` An embedded caller can read a tree: rows with lists on them,
+   and lists on those rows. The whole tree is one request: one view (`E1`),
+   one `now()` and one set of limits (`E5`), and it is answered whole or
+   refused. A list holds what a read of its clauses for its parent row alone
+   would return. Its order and its `limit` apply within that one parent, and
+   entities its order leaves equal follow their ids. Lists on one row do not
+   change each other. A list that returns aggregates alone has one row for
+   every parent, over no match too (`read:10`). A list cannot be ordered by
+   a search. No `.gq` syntax spells a tree. *Named:* query shredding [CLW14].
+14. `read:14` In a tree, a row belongs to its place and not to its entity: an
+   entity under two parents is there twice, each time with its own lists.
+   Each row of a list says which row of the level above it belongs to and
+   where it stands in that list.
 
 Full rules: [queries](../user/queries/index.md),
 [traversal](../user/queries/traversal.md),
@@ -884,6 +897,8 @@ For the terms on this page.
   "Coordination Avoidance in Database Systems", PVLDB 2015.
 - [C70] Codd, "A Relational Model of Data for Large Shared Data Banks", CACM
   1970.
+- [CLW14] Cheney, Lindley and Wadler, "Query Shredding: Efficient Relational
+  Evaluation of Queries over Nested Multisets", SIGMOD 2014.
 - [FLO05] Fekete, Liarokapis, O'Neil, O'Neil and Shasha, "Making Snapshot
   Isolation Serializable", TODS 2005.
 - [HW90] Herlihy and Wing, "Linearizability: A Correctness Condition for

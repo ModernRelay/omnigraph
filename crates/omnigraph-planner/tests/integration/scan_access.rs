@@ -156,6 +156,7 @@ fn query(two: bool) -> QueryIR {
         distinct: false,
         order_by: vec![],
         limit: None,
+        limit_per: 0,
     }
 }
 fn prepared(query: &QueryIR, source: &ProbeSource) -> Decision {

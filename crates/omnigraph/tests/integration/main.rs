@@ -53,6 +53,7 @@ mod scan_limit_cost;
 mod shallow_clone;
 mod traversal_adaptive;
 mod traversal_indexed;
+mod tree_reads;
 mod validators;
 mod warm_read_cost;
 mod write_cost;
