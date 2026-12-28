@@ -1,0 +1,1 @@
+- Drain `RankFuseExec` arms concurrently via `tokio::try_join!` and fuse entity IDs by `&str` slice without per-row `String` allocations.

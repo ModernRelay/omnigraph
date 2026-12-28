@@ -87,10 +87,20 @@ pub(super) fn fused_schema(
 }
 
 /// Fuse arms sorted by search score and identity; BM25 arms must be uncapped.
+struct FusedEntity {
+    arm: u8,
+    primary_rank: Option<usize>,
+    secondary_rank: Option<usize>,
+    rows: Vec<u32>,
+}
+
 /// Rank each entity once, sum `1 / (k + rank)` over the arms that hold it,
 /// and emit every one of its rows with that sum in `fused_score`; the
 /// `Sort` above orders by the sum and the query's `limit` cuts rows there
 /// (ADR 0047 §Total order).
+///
+/// Borrows `&str` entity IDs directly from the input `StringArray`s and stores
+/// one entry per unique entity, avoiding per-row `String` heap allocations.
 pub(super) fn fuse_arms(
     primary_batch: &RecordBatch,
     secondary_batch: &RecordBatch,
@@ -104,107 +114,101 @@ pub(super) fn fuse_arms(
         .map_err(|error| memory.error(error))?;
     let memory = &work;
     memory.check().map_err(|error| memory.error(error))?;
-    let rows = primary_batch
-        .num_rows()
-        .saturating_add(secondary_batch.num_rows());
+    let primary_ids = id_string_array(primary_batch, id_col_name)?;
+    let secondary_ids = id_string_array(secondary_batch, id_col_name)?;
+    let rows = primary_ids.len().saturating_add(secondary_ids.len());
     memory
-        .entries::<(String, usize)>(rows.saturating_mul(5))
+        .entries::<(&str, usize)>(rows)
         .map_err(|error| memory.error(error))?;
-    let id_bytes = [primary_batch, secondary_batch]
-        .into_iter()
-        .filter_map(|batch| batch.column_by_name(id_col_name))
-        .map(|column| column.get_array_memory_size())
-        .sum::<usize>();
     memory
-        .string(id_bytes.saturating_mul(6))
+        .entries::<FusedEntity>(rows)
         .map_err(|error| memory.error(error))?;
-    let primary_ids = extract_id_column_by_name(primary_batch, id_col_name)?;
-    let secondary_ids = extract_id_column_by_name(secondary_batch, id_col_name)?;
+    memory
+        .entries::<u32>(rows)
+        .map_err(|error| memory.error(error))?;
 
-    let mut primary_rank: HashMap<String, usize> = HashMap::new();
-    let mut primary_unique: Vec<String> = Vec::new();
-    for id in &primary_ids {
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(rows);
+    let mut entities: Vec<FusedEntity> = Vec::with_capacity(rows);
+    let mut primary_unique = 0usize;
+    for row in 0..primary_ids.len() {
         memory.check().map_err(|error| memory.error(error))?;
-        if !primary_rank.contains_key(id) {
-            primary_rank.insert(id.clone(), primary_unique.len());
-            primary_unique.push(id.clone());
+        let id = primary_ids.value(row);
+        if let Some(&idx) = by_id.get(id) {
+            entities[idx].rows.push(row as u32);
+        } else {
+            let idx = entities.len();
+            by_id.insert(id, idx);
+            entities.push(FusedEntity {
+                arm: 0,
+                primary_rank: Some(primary_unique),
+                secondary_rank: None,
+                rows: vec![row as u32],
+            });
+            primary_unique += 1;
         }
     }
-    let mut secondary_rank: HashMap<String, usize> = HashMap::new();
-    let mut secondary_unique: Vec<String> = Vec::new();
-    for id in &secondary_ids {
+
+    let mut secondary_unique = 0usize;
+    for row in 0..secondary_ids.len() {
         memory.check().map_err(|error| memory.error(error))?;
-        if !secondary_rank.contains_key(id) {
-            secondary_rank.insert(id.clone(), secondary_unique.len());
-            secondary_unique.push(id.clone());
+        let id = secondary_ids.value(row);
+        if let Some(&idx) = by_id.get(id) {
+            let entry = &mut entities[idx];
+            if entry.secondary_rank.is_none() {
+                entry.secondary_rank = Some(secondary_unique);
+                secondary_unique += 1;
+            }
+            if entry.arm == 1 {
+                entry.rows.push(row as u32);
+            }
+        } else {
+            let idx = entities.len();
+            by_id.insert(id, idx);
+            entities.push(FusedEntity {
+                arm: 1,
+                primary_rank: None,
+                secondary_rank: Some(secondary_unique),
+                rows: vec![row as u32],
+            });
+            secondary_unique += 1;
         }
-    }
-
-    let mut all_ids: Vec<String> = primary_unique;
-    for id in &secondary_unique {
-        if !primary_rank.contains_key(id) {
-            all_ids.push(id.clone());
-        }
-    }
-
-    let k = rrf.k as f64;
-    let scored: Vec<(String, f64)> = all_ids
-        .iter()
-        .map(|id| {
-            let p = primary_rank
-                .get(id)
-                .map(|&r| 1.0 / (k + r as f64 + 1.0))
-                .unwrap_or(0.0);
-            let s = secondary_rank
-                .get(id)
-                .map(|&r| 1.0 / (k + r as f64 + 1.0))
-                .unwrap_or(0.0);
-            (id.clone(), p + s)
-        })
-        .collect();
-
-    let mut primary_rows: HashMap<String, Vec<u32>> = HashMap::new();
-    for (i, id) in primary_ids.iter().enumerate() {
-        primary_rows.entry(id.clone()).or_default().push(i as u32);
-    }
-    let mut secondary_rows: HashMap<String, Vec<u32>> = HashMap::new();
-    for (i, id) in secondary_ids.iter().enumerate() {
-        secondary_rows.entry(id.clone()).or_default().push(i as u32);
     }
 
     build_fused_batch(
-        &scored,
+        &entities,
+        rrf.k as f64,
         primary_batch,
-        &primary_rows,
         secondary_batch,
-        &secondary_rows,
         fused_score,
         memory,
     )
 }
 
+fn id_string_array<'a>(batch: &'a RecordBatch, col_name: &str) -> Result<&'a StringArray> {
+    let col = batch.column_by_name(col_name).ok_or_else(|| {
+        OmniError::manifest(format!("batch missing '{}' column for RRF", col_name))
+    })?;
+    col.as_any()
+        .downcast_ref::<StringArray>()
+        .ok_or_else(|| OmniError::manifest(format!("'{}' column is not Utf8", col_name)))
+}
+
+#[cfg(test)]
 pub(super) fn extract_id_column_by_name(
     batch: &RecordBatch,
     col_name: &str,
 ) -> Result<Vec<String>> {
-    let col = batch.column_by_name(col_name).ok_or_else(|| {
-        OmniError::manifest(format!("batch missing '{}' column for RRF", col_name))
-    })?;
-    let ids = col
-        .as_any()
-        .downcast_ref::<StringArray>()
-        .ok_or_else(|| OmniError::manifest(format!("'{}' column is not Utf8", col_name)))?;
+    let ids = id_string_array(batch, col_name)?;
     Ok((0..ids.len()).map(|i| ids.value(i).to_string()).collect())
 }
 
-/// Gather primary rows, then secondary-only rows, in scored entity order
-/// within each arm, preserving each entity's row order and fused score.
+/// Gather primary rows, then secondary-only rows, in entity order, preserving
+/// each entity's row order and fused score.
 fn build_fused_batch(
-    scored: &[(String, f64)],
+    entities: &[FusedEntity],
+    k: f64,
     primary_batch: &RecordBatch,
-    primary_rows: &HashMap<String, Vec<u32>>,
     secondary_batch: &RecordBatch,
-    secondary_rows: &HashMap<String, Vec<u32>>,
     fused_score: &str,
     memory: &WorkMemory,
 ) -> Result<RecordBatch> {
@@ -214,21 +218,14 @@ fn build_fused_batch(
     let memory = &work;
     memory.check().map_err(|error| memory.error(error))?;
     let empty = || RecordBatch::new_empty(fused_schema(&primary_batch.schema(), fused_score));
-    if scored.is_empty() {
+    if entities.is_empty() {
         return Ok(empty());
     }
 
-    let selected_rows = |id| match (primary_rows.get(id), secondary_rows.get(id)) {
-        (Some(rows), _) => Some((0, rows)),
-        (None, Some(rows)) => Some((1, rows)),
-        (None, None) => None,
-    };
     let mut counts = [0usize; 2];
-    for (id, _) in scored {
+    for entity in entities {
         memory.check().map_err(|error| memory.error(error))?;
-        if let Some((arm, rows)) = selected_rows(id) {
-            counts[arm] = counts[arm].saturating_add(rows.len());
-        }
+        counts[entity.arm as usize] = counts[entity.arm as usize].saturating_add(entity.rows.len());
     }
     let rows = counts[0].saturating_add(counts[1]);
     memory
@@ -246,14 +243,18 @@ fn build_fused_batch(
             Vec::<f64>::with_capacity(count),
         )
     });
-    for (id, score) in scored {
+    for entity in entities {
         memory.check().map_err(|error| memory.error(error))?;
-        let Some((arm, rows)) = selected_rows(id) else {
-            continue;
-        };
-        let (indices, scores) = &mut arms[arm];
-        indices.extend_from_slice(rows);
-        scores.extend(std::iter::repeat_n(*score, rows.len()));
+        let p = entity
+            .primary_rank
+            .map_or(0.0, |r| 1.0 / (k + r as f64 + 1.0));
+        let s = entity
+            .secondary_rank
+            .map_or(0.0, |r| 1.0 / (k + r as f64 + 1.0));
+        let score = p + s;
+        let (indices, scores) = &mut arms[entity.arm as usize];
+        indices.extend_from_slice(&entity.rows);
+        scores.extend(std::iter::repeat_n(score, entity.rows.len()));
     }
 
     let schema = fused_schema(&primary_batch.schema(), fused_score);
