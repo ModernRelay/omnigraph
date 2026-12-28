@@ -866,6 +866,7 @@ mod tests {
         let produced = Arc::new(AtomicU64::new(0));
         let consumed = Arc::new(AtomicU64::new(0));
         let chunk = Bytes::from(vec![0x5a_u8; CHUNK as usize]);
+        let expected = chunk.clone();
         let source_produced = Arc::clone(&produced);
         let source = futures::stream::unfold(0_u64, move |sent| {
             let chunk = chunk.clone();
@@ -894,7 +895,10 @@ mod tests {
                 if read == 0 {
                     return total;
                 }
-                assert!(buffer[..read].iter().all(|byte| *byte == 0x5a));
+                assert!(
+                    buffer[..read] == expected[..read],
+                    "unexpected bytes in read starting at offset {total}"
+                );
                 total += read as u64;
                 sink_consumed.store(total, Ordering::SeqCst);
                 reads += 1;
