@@ -7,10 +7,10 @@
 //! until a plan route has integration and differential evidence. The planner
 //! reads no environment and opens no data: every statistic a pass consults comes
 //! through [`PlanSource`], which the engine implements over its pinned
-//! snapshot, and every physical node is executed by an engine operator: the
-//! [`Lower`] trait has one method per [`PhysicalNode`] variant,
-//! [`PhysicalPlan::lower`] walks the plan itself, and the engine's report
-//! names an operator of every node (`docs/dev/execution.md`, "V2 plan
+//! snapshot, and every node of a plan the engine runs is executed by an
+//! engine operator: the [`Lower`] trait has one method per [`PhysicalNode`]
+//! variant, [`PhysicalPlan::lower`] walks the plan itself, and the engine's
+//! report names an operator of every node (`docs/dev/execution.md`, "V2 plan
 //! lowering and operator ownership").
 //!
 //! [`plan_query`] builds executable read plans. [`route`] returns routing
