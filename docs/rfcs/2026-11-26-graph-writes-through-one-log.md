@@ -3,11 +3,11 @@ rfc: "2026-11-26-graph-writes-through-one-log"
 title: "Graph writes through one log: WAL, group commit, memtable"
 track: maintainer
 status: draft
-implementation: not-started
+implementation: partial
 authors:
   - azimafroozeh
 created: 2026-11-26
-updated: 2026-12-26
+updated: 2026-12-28
 discussion: null
 supersedes: []
 superseded_by: []
@@ -16,6 +16,7 @@ blocked_on:
   - "Measure key, vector and ranked full-text reads after an hour of agents writing on separate branches through the carrying publisher. Compare compacted and rebuilt pins, fragment counts and recovery. The local one-hour and sibling trials isolate these costs. They leave the engine threshold open."
   - "Measure end-to-end cold opens including Lance table pins and directory misses at N of 8, 64 and 512 with 1, 8 and 64 active branches. The December 26 RustFS matrix validates static name discovery and the branch walk with synthetic bodies. Use the engine and representative stores for defaults."
   - "A checked-in instrument for the 2026-12-15 evidence: the model of the log with a delayed create, a takeover and retention, and the request-count cases, in the owners Evidence and tests names. The model is proposed for check-in under `verification/tla/GraphLog` (pull request 1718); the simulator, the Lance probes and the request-count cases are not in this repository, and the first draft's failures at four writers are not reproduced by a checked-in configuration (Evidence)"
+  - "Prove that only an accepted entry can expose a graph commit. After a writer exits, check exact reads, feed replay and subsequent writes on both branches. Repeat across catalog snapshots, history spills, schema and branch transitions, delayed requests and reclamation."
   - "Claim liveness under sustained load. Verify the bound after managed admission transfer and establish which deployments can enforce it. A bounded refusal alone cannot demonstrate a successful takeover."
   - "Idle branches. Validate recovery, release and directory costs on the graph publisher with 1,000 and 10,000 branches. Include churn, unavailable owners and saturated metadata."
   - "Engine verification of shared change discovery for the feed, diff and fingerprints, the one-commit proof, compaction and collector roots over per-commit table versions that share a base and row-version stamp (The WAL carries the write)"
@@ -28,6 +29,8 @@ blocked_on:
 > A term set in ***bold italics*** is being defined at that exact spot.
 >
 > **This draft is not ready to accept.** The [review](#open-questions-from-review) tracks the questions by their original numbers. Six counterexamples can violate the contract. Test stale admission (3), cleanup (4), endpoint loss (5), duplicate visibility (17), uniqueness and cardinality (26) and retirement (27) before enabling the corresponding paths. A model result or a proposed rule alone does not close a gate.
+>
+> **Implementation status.** The [experimental publisher](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) exercises log entries and detached table versions. Its [restart failure](#recovery-through-the-engine-2026-12-28) blocks adoption. Release builds still use the manifest chain. Carried writes and group commit remain proposals. The [change feed](2026-12-25-waiting-on-change-feeds.md) works independently of this rollout.
 >
 > The [writer epoch fence](2026-11-09-writer-epoch-fence.md) dependency
 > concerns ownership and takeover. The catalog already records writer epochs.
@@ -45,7 +48,17 @@ Surveyed again for the revision of 2026-12-15: `main` at `c77b3876`, which pins 
 
 ## Summary
 
-A graph is its log; its manifests are views of it. The title's three parts follow from that sentence: the WAL, changes 1 and 2 below, which make the log the catalog and the carrier of the write; group commit, change 3; and the memtable, the fold state the paragraph after them defines. Each keeps Omnigraph's one ***commit point***, the single conditional create at which a write becomes permanent and findable, durable and visible in the same request. Today that create is the branch's next `__manifest` version; in this RFC it is the graph's next log ***entry***, one object holding one or more ***records***, where a record is the catalog row set one publication adds: a commit's, or one of the other kinds Design defines below, a claim's, a control fact's, a snapshot's or a checkpoint's. A commit has an opaque graph commit id and an internal ***position*** (P, k): P the entry's sequence number across the graph, k the record's place in the entry.
+Once a reader sees a commit, every subsequent writer must agree on which commit owns that position. In the [restart experiment](#recovery-through-the-engine-2026-12-28), a reader saw a commit on main through the change feed. A writer on a sibling branch then successfully took the same position.
+
+Keep one ***commit point***, the conditional create that makes a graph write durable, visible and discoverable in the same request.
+
+| Path | What makes a commit visible | What a new writer can rely on after a crash |
+|---|---|---|
+| Default manifest chain | Create the branch's next `__manifest` version. | That version identifies the accepted change on the branch. |
+| Experimental log at a physical checkpoint | Write an attached manifest version, then record it in the graph log. | The manifest can already expose a commit while its log position is still free. |
+| Proposed graph log | Prepare unreachable data, then conditionally create the graph's next log ***entry***. | The same operation publishes the commit and occupies its position. Manifests are views of the accepted log. |
+
+An entry is one object with one or more ***records***. Each record contains the catalog rows for a commit, claim, control fact, snapshot or checkpoint. A commit keeps its opaque `graph_commit_id`. Its internal ***position*** (P, k) gives the entry number P across the graph and the record's place k in that entry. The [change feed](2026-12-25-waiting-on-change-feeds.md#summary) follows logical commits in first-parent order. It skips control records and preserves individual commit boundaries when several writes share a publication.
 
 1. ***The log is the catalog.*** A graph has one ***WAL***, its write-ahead log, where a write-ahead log is the ordered, durable record of writes: the objects `__log/entries/<P>`, one per publication, each created only if absent and never deleted, and the entry is the object readers open. Every publication of the graph is an entry. The newest entry selects the ***branch map*** of heads, snapshots and flushes through an exact directory pin and a bounded set of changes. Callers select a published commit by id. The engine resolves that id to the position used internally wherever a `__manifest` version addressed it before: the pin, the branch created at a commit, the read at a commit, the merge base, graph diff and the candidate routes among them. The `__manifest` dataset stays as each branch's ***anchor***, the one Lance version per branch that its native ref and its detached candidates hang from, and holds no published catalog rows. Only an accepted entry can install a catalog change.
 2. ***The WAL carries the write.*** An eligible small write carries its changed and replaced rows in the entry as Arrow batches. A group shares one publication put. Count reads, verification, staging and recovery separately. Every N commits of a branch, publish a ***snapshot record*** of its complete catalog rows. A ***flush*** materializes carried rows in Lance, sharing data files where possible while giving each covered commit its own exact pins. A ***checkpoint*** records those pins. Acknowledgement of the carried write can precede its flush.
@@ -125,6 +138,16 @@ After a proven loss discover the latest prefix from the winner and repeat admiss
 Require a conditional replacement atomic with respect to tombstoning. On local storage, where compare then rename is insufficient across processes, repair and destructive collection require exclusive offline access to the root. Drain or fence every other writer, collector, repairer and reader first. Without that guarantee refuse the operation. A process-local lock or a timeout does not establish exclusion.
 
 ## Design
+
+### From preparation to publication
+
+Use the [catalog's existing interface](../../crates/omnigraph-catalog/src/publisher.rs). A `Publication` describes an attempt. In the proposed log path, only the entry writer can construct the success returned as `Committed::Landed` by `CommitPoint::commit`. Require a successful conditional create or verification of the complete attempted bytes at the original position, using the retained digest after collection. A completed Lance write supplies a pin. It cannot advance a graph head, emit a change or authorize a receipt.
+
+1. **Prepare.** Build on one accepted predecessor. Put periodic catalog snapshots and any history segment they close in the entry if they fit. Larger bodies can be staged at immutable, detached locations. Include their exact verified pins in the entry and refuse before publication if the result still exceeds the budget. Staged objects must remain unreachable through every graph read path.
+2. **Publish.** After waiting, recheck the branch lifetime, exact predecessor, writer epoch, schema and caller's head condition against the accepted state. Create the next entry only if absent. If a different entry wins the position, discard the attempt and prepare again only when the request allows a retry. A timeout leaves the outcome uncertain until the complete entry is resolved at its original position under [the retry rules](#user-and-operational-behavior).
+3. **Recover.** Derive heads, historical reads, feed blocks and recorded outcomes from the accepted prefix. Never adopt staged data to fill a gap in the accepted history. A lost reply cannot free an occupied position. A later flush checkpoint can replace the physical representation of an accepted commit while preserving its id, parent and feed images.
+
+The same rule covers schema commits and catalog control records. A claim, registration or retirement can change which writes are legal without emitting a content commit. A process-local list of unfinished appends disappears with its writer. Checking for a collision on reopen can detect the disagreement only after a second writer has succeeded. Neither mechanism can reserve the position for a visible commit.
 
 ### The log is the catalog
 
@@ -813,10 +836,45 @@ The existing same-process tests for a paused query and a managed Blob reader pas
 
 The local CLI refused serial uniqueness, cardinality and missing endpoint violations without feed progress. Questions 5 and 26 require the same refusals against the tentative state of a group. A delete that initially matched nothing removed a later insert when sent again without a guard. A lookup of successful commits alone cannot reproduce a first answer with no commit under E4 and G7. A bounded receipt window that refuses a previously answered request would itself narrow E4. State that change explicitly before acceptance or preserve the first answer for the promised lifetime.
 
+### Recovery through the engine, 2026-12-28
+
+**What failed.** The [experimental publisher](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) periodically writes an attached manifest to capture the catalog. This is the role of a snapshot in the proposal. A flush checkpoint serves a separate purpose by recording materialized table pins.
+
+On main, a writer stopped after its attached manifest landed, before it submitted the log entry. It had received 13 successful replies since the saved cursor. A fresh read-only process exported 15 rows including the seed and replayed 14 commits. The last id matched the interrupted write. A sibling then received position 19 for a different commit. Both ordinary and read-only opens refused the graph. Reversing the branches produced a conflict at 21. Even the last acknowledged snapshot on that named branch became inaccessible. This establishes loss of access and progress. The experiment did not establish deletion of data.
+
+A reader may see a commit before its writer receives a reply. No other writer may then take its position. On `4e3eade62` both exports, both cursors and three historical row counts passed in the main case. A separate process then failed to append to main. A test that stops after the reads misses the failure.
+
+**How to reproduce.** Use the experimental publisher with Lance on a temporary local graph. Insert a common seed, fork a sibling and save both cursors. Append distinct keyed rows until a periodic catalog snapshot. Exit the writer before the snapshot, after the attached manifest lands, after the entry lands or after the reply. Interrupt each branch in turn and let either branch write first on restart. Repeat with a read-only observer before the first restart write.
+
+The first trace above used merge tree `a2eeb99d7`, built from [upstream](https://github.com/ModernRelay/omnigraph/commit/4e3eade620ffeb94db7f4810dca9e77402c12c01) and the [implementation branch](https://github.com/ragnorc/omnigraph/commit/83b44216e86401140b9d63d601c401c62924686b) in that order. The runs used temporary exit hooks. The alternative layouts were isolated experiments. The counts describe coverage of these schedules. They say nothing about failure rates.
+
+| Layout | Schedules recovered | Observation |
+|---|---:|---|
+| Attached periodic checkpoint | 14/16 on each input and the combined tree | Both failures followed a manifest write with the sibling writing first. |
+| Periodic Arrow snapshot in the entry | 12/12 on each build | Removing the separate manifest write removes one exit point per ordering. |
+| Same snapshot, attached history spill | 8/10 on the combined tree | With a 1,024-byte history buffer, 65 registry rows triggered a spill. Positions 136 and 134 were reused. |
+| Snapshot and closed history segment in the entry | 6/6 at each of two spills on the combined tree | Earlier segments were linked by position. Both branches advanced in every sibling-first schedule. |
+
+**Which state survives.** In the linked prototype, interrupt main at its second spill. A new process compares every published segment with the writer's saved registry rows before the sibling writes. Then append on main from a fresh process and verify its exact parent.
+
+| Exit on main | Registry rows visible | Sibling position | Next main position | Parent of the new main commit |
+|---|---:|---:|---:|---|
+| Before sending the create | 129 | 266 | 267 | Last acknowledged commit |
+| After creation, before reply | 130 | 267 | 268 | Commit at 266 |
+| After reply | 130 | 267 | 268 | Commit at 266 |
+
+The first row requires a known exit before submission. An absent entry after a timeout can still arrive. Resolve that attempt at its original position. The prototype exercised small keyed appends. It leaves byte limits, traversal cost and the lifetime of linked segments under cleanup open.
+
+**Controls.** All eight branch creation schedules passed. A registration names an existing head, so placing its control record later did not assign two content commits the same position. An unfinished branch remained listed and returned `BranchNotReady`. All eight schema schedules passed with an optional property addition and no live sibling at apply time, as D6 requires.
+
+In the first cleanup run, four comparisons used different sets of registered branches. The test must compare the stored release separately from eligibility derived on read. After correcting that comparison, all twelve local schedules on the chain and log preserved six heads and five distinct fork points through two sweeps. These controls did not exercise reclamation of linked history or concurrent takeover.
+
+**Required regression (E1, E2, E4, read:5, reclaim:1).** Hold retention, branch lifetimes and access fixed. Check the commit id and branch at every occupied position, reopen each retained commit by id, compare exports and replay both original [feed cursors](2026-12-25-waiting-on-change-feeds.md#evidence-and-tests). Advance both branches from their exact parents on fresh handles and reopen again. Repeat for every path that publishes catalog state, including a second spill. Vary retention, takeover and delayed creates separately and check the specified refusals.
+
 ## Rollout
 
 1. Establish the baseline on the supported Lance version. Keep the transaction file on the chain and on detached commits. The [staging identity](../../crates/omnigraph-core/src/staging.rs) and managed Blob validator use its name. Reading an inline transaction alone cannot supply all those witnesses. Removing the file might save a PUT per eligible dataset commit, but requires a separate identity and recovery change. The experimental log already reduced catalog work in the warm fixtures without that change.
-2. Move catalog publication to entries of one content commit. Keep data on exact detached table pins. Establish managed handoff, named heads, exact id lookup, directory recovery, branch snapshots, release decisions and tombstones before removing the old head lookup. A detached write covers itself. Gate identified writes separately on the receipt protocol and its versioned interfaces. Measure the whole publication, including ownership checks and directory work.
+2. Move catalog publication to entries of one content commit. Keep data on exact detached table pins. Require the [restart regression](#recovery-through-the-engine-2026-12-28) before enabling this path. Establish managed handoff, named heads, exact id lookup, directory recovery, branch snapshots, release decisions and tombstones before removing the old head lookup. A detached write covers itself. Gate identified writes separately on the receipt protocol and its versioned interfaces. Measure the whole publication, including ownership checks and directory work.
 3. Allow eligible carried batches once all readers implement the masked scan, the memtable is disposable, saturation is safe and each covered commit has exact pins. Prove one entry put for an uncontended eligible group. Account for every other request separately.
 4. Group independent branches and eligible strict keyed inserts. Enable nonzero linger only with workload evidence. Compare every interior commit and refusal with serial execution. Keep merges on the same target serial until their correctness and cost gates pass. Do not mark the implementation complete while any required gate is open.
 
@@ -824,8 +882,9 @@ Each stop is meant to be safe on its own, and is so only once the open questions
 
 ## Unresolved questions
 
-Three decisions still require end-to-end evidence. The narrower draft rules above are the candidates to test.
+The following decisions still require end-to-end evidence.
 
+- **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed two spills. It does not settle that format choice.
 - **Takeover.** Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
 - **Idle branches.** Repeat the 1,000 and 10,000 branch directory and release trials on the graph publisher with real table pins. Verify that the idle uncovered head survives physical collection, stale installations lose, takeover can recover at capacity and short inventories refuse safely. Measure recovery work, including verified decisions, and bound full enumeration or provide explicit resumable progress.
 - **Request identity.** Prove the versioned input and answer for the first identified operation. Test current permission checks across schema and policy changes. Leave creation and other write kinds unsupported until they have their own replay proof. Test byte saturation, prolonged no-op traffic, two owners, lost responses, retirement, cleanup and migration to a fresh root. Quantify durable growth, index maintenance and privacy costs. Keep G7 open.
@@ -834,7 +893,7 @@ One was asked and closed: the position does not share `generation`'s field, sinc
 
 ## Open questions from review
 
-Review numbers remain stable. The December 22 review withdrew 21. Twenty-six questions have draft rules, including restricted answers for 5, 12, 13, 15, 25 and 26. Two still need decisions or measurements here (4 and 24). A draft rule needs engine verification before acceptance. Keep the contract counterexamples in 3, 4, 5, 17, 26 and 27 as mandatory tests. The three architectural gates above remain open.
+Review numbers remain stable. The December 22 review withdrew 21. Twenty-six questions have draft rules, including restricted answers for 5, 12, 13, 15, 25 and 26. Two still need decisions or measurements here (4 and 24). A draft rule needs engine verification before acceptance. Keep the contract counterexamples in 3, 4, 5, 17, 26 and 27 as mandatory tests. The [architectural decisions](#unresolved-questions) also need engine evidence.
 
 1. **A flush over an interleaved detached write** Addressed in the draft on 2026-12-25. Finish coverage through the parent and make the detached result the next base. See The WAL carries the write.
 2. **A named head under group admission** Addressed in the draft on 2026-12-25. Compare against each tentative branch head in order and recompute provisional decisions after losing the slot (Group commit at the log).
@@ -956,3 +1015,4 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 - 2026-12-26. Verified the complete-entry rule for the experimental publisher after reproducing a duplicate edge through a store client retry. Preserve the attempt id when a claim remains in doubt. Release builds still use the chain.
 - 2026-12-26. Use full content coordinates for release decisions and verify detached decision bodies at the accepted cut. Replaced flat request estimates with measured per-shape ceilings and an explicit discovery bound for a static suffix. The actual publisher still needs qualification. Questions 4 and 24 remain open.
 - 2026-12-26. Retain transaction files and require detached versions for Blob-bearing tables. Schedule cold reads by distinct prior entries while retaining exact first parents. This supersedes the transaction skip prerequisite and eight coordinates per commit.
+- 2026-12-28. Require [one publication point](#from-preparation-to-publication) across snapshots and history spills. A sibling could take the position of a commit already visible to a feed reader. Require both branches to accept their next write after restart. Leave the physical history layout open.

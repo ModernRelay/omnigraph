@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-26
+updated: 2026-12-28
 discussion: null
 supersedes: []
 superseded_by: []
@@ -199,6 +199,8 @@ Immediate polling alone is deployable and simpler but spends requests while idle
 
 ## Evidence and tests
 
+**Writer restart (E1, E4, read:5).** In the [restart experiment](2026-11-26-graph-writes-through-one-log.md#recovery-through-the-engine-2026-12-28), the experimental publisher exposed a commit to a feed reader while its log position was still free. Save the cursor before the write, interrupt the writer and let a sibling append first. With the same branch lifetime, projection, permissions and retention, replay must reproduce the delivered prefix in order, with the same commit ids and images. Later commits may follow. Resume from the last completed boundary and verify that the next commit follows its exact parent. A consumer cannot repair a publication conflict by moving its cursor. Keep physical log positions out of the API.
+
 At `b66557a2df45`, a served [change feed](../../crates/omnigraph-server/tests/integration/data_routes.rs) rejected each of `after`, `branch_id`, `wait_ms` and `max_commits` as an unknown parameter with HTTP 400. Omitting the selector after a write returned an empty caught-up page. The saved cursor delivered the missing commit. The existing `start=after:K` returned no block after that commit. Sending the next contract number to the existing server returned `api_contract_mismatch` with its current contract.
 
 In a separate run, retaining 128 successful feed responses exhausted the default read observers. The next read received 429 while a load committed. Releasing one response restored reads. Keeping just one response prevented a serving transition from draining until release. Dropping a result receiver with a paused read producer still held the only observer in a one-slot runtime. The observer was released when that producer finished. These probes used immediate reads and controlled pauses. They establish ownership costs. They do not qualify a waiting server.
@@ -308,3 +310,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-26. Bind strict continuation to an independently verified deployment and the applied graph lifetime. A copied cluster shared every tested internal identifier through its first divergent write.
 - 2026-12-26. Filter by membership on either present image. Leave general query maintenance and event-specific conditions outside the first transport.
 - 2026-12-26. Require settlement of earlier destination writes before reporting delivery even when the new projection matches. A stale conditional update succeeded after a no-op with an unchanged head.
+- 2026-12-28. Add [replay across a writer restart](#evidence-and-tests) to the immediate and waiting read criteria. A commit observed before its writer receives a reply must remain replayable under the same access and retention conditions.
