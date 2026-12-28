@@ -615,6 +615,10 @@ mod tests {
         write_change_page_json(&page, &mut output).unwrap();
         assert!(serde_json::from_slice::<serde_json::Value>(&output).unwrap() == expected);
 
+        let mut managed = Input::new(Some(crate::client::MANAGED_JSON_BYTES), 0);
+        let error = managed.push(&wire).await.unwrap_err();
+        assert_eq!(error.to_string(), exceeded().to_string());
+
         let mut reader = Reader::new(None, 0);
         let error = reader.push(br#""base64:YQ==""#).await.unwrap_err();
         assert!(matches!(

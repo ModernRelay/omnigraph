@@ -537,13 +537,14 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
             omnigraph_server::api::ChangeBaselineRequest::default(),
         )
     };
-    let poll = |position: &str| {
+    let get = |path: &str| {
         Request::builder()
             .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(format!("/graphs/g8/changes?{position}"))
+            .uri(format!("/graphs/g8{path}"))
             .body(Body::empty())
             .unwrap()
     };
+    let poll = |position: &str| get(&format!("/changes?{position}"));
     let load = async |size: usize| {
         let photo = format!(
             "base64:{}",
@@ -558,7 +559,13 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
         };
         let (status, body) = json_response(&app, post("/graphs/g8/load", request)).await;
         assert_eq!(status, StatusCode::OK, "{body}");
-        photo
+        (
+            photo,
+            body["commit"]["graph_commit_id"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        )
     };
 
     let mut held = Vec::new();
@@ -578,7 +585,7 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
     let (status, start) = json_response(&app, poll("start=now")).await;
     assert_eq!(status, StatusCode::OK, "{start}");
     let raw_chunk = omnigraph::db::EXPORT_CHUNK_MAX_BYTES / 4 * 3;
-    let small = load(raw_chunk).await;
+    let (small, from) = load(raw_chunk).await;
     let (status, direct) = json_response(&app, poll(&cursor(&start))).await;
     assert_eq!(status, StatusCode::OK, "{direct}");
     assert_eq!(
@@ -586,9 +593,17 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
         small
     );
     let position = cursor(&direct);
-    let large = load(raw_chunk + 1).await;
-    for attempt in [export("g8"), baseline(), poll(&position)] {
-        let refused = app.clone().oneshot(attempt).await.unwrap();
+    let (status, branch) = json_response(
+        &app,
+        post(
+            "/graphs/g8/mutate",
+            serde_json::json!({"query":"branch create frozen"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{branch}");
+    let (large, commit) = load(raw_chunk + 1).await;
+    async fn assert_busy(refused: axum::response::Response) {
         assert_eq!(refused.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(refused.headers()["retry-after"], "60");
         let body = to_bytes(refused.into_body(), usize::MAX).await.unwrap();
@@ -599,28 +614,49 @@ async fn served_export_process_queue_budget_refuses_then_releases() {
         assert_eq!(disposition.action, DispositionAction::Retry);
         assert!(error.resource_limit.is_none());
     }
+    for attempt in [
+        export("g8"),
+        baseline(),
+        poll(&position),
+        get(&format!("/commits/{commit}/changes")),
+        get(&format!("/diff?from={from}&to=main")),
+        get("/branches/diff?source=main&target=frozen"),
+        post(
+            "/graphs/g8/query",
+            serde_json::json!({"query":"branch diff main into frozen"}),
+        ),
+    ] {
+        assert_busy(app.clone().oneshot(attempt).await.unwrap()).await;
+    }
 
-    // The same cursor must succeed when just one slot is free.
+    // Disconnect wakes the producer. Its last frame can outlive the
+    // response body, so allow the reservation to drain asynchronously.
     drop(held.pop().unwrap());
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let receive = async |request: Request<Body>| {
-            let response = app.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let mut stream = response.into_body().into_data_stream();
-            let mut bytes = Vec::new();
-            while let Some(chunk) = stream.try_next().await.unwrap() {
-                bytes.extend_from_slice(&chunk);
+    async fn receive(app: &axum::Router, request: impl Fn() -> Request<Body>) -> Vec<u8> {
+        let response = loop {
+            let response = app.clone().oneshot(request()).await.unwrap();
+            if response.status() == StatusCode::OK {
+                break response;
             }
-            bytes
+            assert_busy(response).await;
         };
-        let replay: Value = serde_json::from_slice(&receive(poll(&position)).await).unwrap();
+        let mut stream = response.into_body().into_data_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = stream.try_next().await.unwrap() {
+            bytes.extend_from_slice(&chunk);
+        }
+        bytes
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let replay: Value =
+            serde_json::from_slice(&receive(&app, || poll(&position)).await).unwrap();
         assert_eq!(
             replay["blocks"][0]["changes"][0]["after"]["properties"]["photo"],
             large
         );
         assert_ne!(cursor(&replay), position);
-        receive(export("g8")).await;
-        receive(baseline()).await;
+        receive(&app, || export("g8")).await;
+        receive(&app, baseline).await;
     })
     .await
     .expect("each response must return its reservation for the next stream");

@@ -1001,6 +1001,8 @@ pub(crate) fn access_body(
     Ok(output)
 }
 
+const STREAM_BUSY: &str = "All response streams are busy";
+
 #[utoipa::path(
     post,
     path = "/query",
@@ -1014,6 +1016,7 @@ pub(crate) fn access_body(
         (status = 409, description = "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
         (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 424, description = "A load explain could not probe an allowed external source", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
     ),
     security(("bearer_token" = [])),
@@ -1548,7 +1551,7 @@ fn redact_blob_api_error(
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Export authority conflict", body = ErrorOutput),
         (status = 413, description = "Export cut exceeds a resource limit", body = ErrorOutput),
-        (status = 429, description = "All response streams are busy", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
@@ -4548,6 +4551,7 @@ pub(crate) fn parse_change_query(
         (status = 409, description = "Commit cannot be entity-diffed (parentless commit or schema boundary); see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Required retained history is no longer readable; see change_feed_gap and capture a new baseline", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4703,6 +4707,7 @@ fn required_diff_param(value: Option<String>, name: &str) -> std::result::Result
         (status = 409, description = "The two sides cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for an endpoint is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4848,6 +4853,7 @@ pub(crate) fn authorize_branch_reads(
         (status = 409, description = "The base and the source head cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for the base is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -5096,6 +5102,7 @@ fn parse_change_feed_start(
         (status = 409, description = "The feed crossed an unprovable schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Feed gap: required history was reclaimed; reset via the baseline handshake", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -5207,7 +5214,7 @@ pub(crate) async fn server_changes_feed(
         (status = 403, description = "Forbidden", body = api::ChangeErrorOutput),
         (status = 404, description = "Branch not found", body = api::ChangeErrorOutput),
         (status = 413, description = "Baseline cut exceeds a resource limit", body = api::ChangeErrorOutput),
-        (status = 429, description = "All response streams are busy", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while capturing the baseline", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required", body = api::ChangeErrorOutput),
     ),

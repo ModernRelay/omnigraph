@@ -9835,8 +9835,15 @@ async fn commit_changes_limit_bounds_and_token_rejections() {
 
     let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=0"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
+    let (status, body) =
+        get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["code"], "payload_too_large");
+    assert_eq!(body["disposition"]["action"], "fix");
+    assert_eq!(
+        body["resource_limit"],
+        json!({"resource":"commit_changes_page_changes","limit":8192,"actual":8193})
+    );
 
     let (status, rejected) = get_json(
         &app,

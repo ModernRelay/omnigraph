@@ -175,6 +175,8 @@ must release server buffers to make progress. HTTP clients can collect their
 own buffers independently. An interrupted baseline has no usable terminal
 cursor. The allowance covers only payload buffers. Engine encoding, native
 work and total process memory have separate costs.
+A separate local slot per graph covers exports, baselines and fingerprints.
+If that slot is busy, export and baseline requests get 413 for `stream_export_slots`.
 
 The engine separately limits retained keyed batches, keyed parse estimates
 and removed-ID collections across each operation's tables; see

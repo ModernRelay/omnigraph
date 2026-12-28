@@ -5000,7 +5000,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -6454,7 +6454,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -8114,7 +8114,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -8806,7 +8806,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -14424,7 +14424,7 @@
             }
           },
           "429": {
-            "description": "too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
+            "description": "All response streams are busy; too_many_requests when server observer, ingress or operation admission capacity is exhausted; honor Retry-After",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
