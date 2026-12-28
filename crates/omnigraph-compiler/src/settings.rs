@@ -108,7 +108,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ANN_NPROBES",
         limits: &[],
-        doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
+        doc: "the partition cap per index delta of a `nearest` scan; `0` searches every partition",
     },
     SettingSpec {
         name: "stage_write_concurrency",
@@ -698,7 +698,7 @@ impl SessionSettings {
         self.change_lineage
     }
 
-    /// The probe cap; `None` is no cap (spelled `0`).
+    /// The probe cap; `None` searches every partition (spelled `0`).
     pub fn ann_nprobes(&self) -> Option<usize> {
         self.ann_nprobes
     }

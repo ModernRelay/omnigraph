@@ -47,6 +47,17 @@ pub(super) struct NearestTarget {
     pub(super) property: String,
     pub(super) vector: Vec<f32>,
     pub(super) k: usize,
+    pub(super) ties: BoundaryTies,
+}
+
+/// What a `nearest` scan returns when rows tie at the `k`-th distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundaryTies {
+    /// Exactly `k` rows, the tie going to the smaller ids.
+    CutById,
+    /// Every row at the `k`-th distance: the consumer has other keys to
+    /// choose by.
+    Keep,
 }
 
 /// `bm25($v.property, q)` as one scan runs it: the bound query text.
@@ -228,16 +239,17 @@ pub(crate) struct ProbeAttempt {
     pub(crate) maximum_nprobes: Option<usize>,
     /// The attempt scored every admitted row (`use_index(false)`).
     pub(crate) flat: bool,
-    /// Rows the attempt returned.
+    /// Rows of the window the attempt filled.
     pub(crate) rows: usize,
 }
 
 /// One nearest scan as `execute_node_scan`'s ladder left it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NearestScanReport {
-    /// Rows the scan returned.
+    /// Rows of the window the scan filled, at most `k`: rows kept beyond it
+    /// for a tie at its last place are not counted.
     pub(super) rows: usize,
-    /// Candidates the scan asked for.
+    /// The window's size.
     pub(super) k: usize,
     /// The probe cap the scan ran under; `None` is uncapped.
     pub(super) maximum_nprobes: Option<usize>,
@@ -919,11 +931,12 @@ pub(super) fn next_probe_budget(
 pub(super) enum LadderStep {
     /// The batches are final.
     Stop,
-    /// The IVF scan holds prefilter-admitted rows at `_distance = +inf`:
-    /// every matching row is here but out of `nearest` order. Rescan once as
-    /// the flat exact kNN over the admitted rows, uncapped.
+    /// Rescan once as the flat exact kNN over the admitted rows: the IVF scan
+    /// holds prefilter-admitted rows at `_distance = +inf`, out of `nearest`
+    /// order, or it ran without a cap and did not prove that it scored every
+    /// admitted row.
     FlatRescan,
-    /// Rescan with no cap: the ladder's last rung (`summary_missing:
+    /// Rescan with no cap: the ladder's last probe rung (`summary_missing:
     /// false`), or the fail-closed rescan of a capped short scan whose
     /// execution summary lacks the partition counters (`true`).
     RescanUncapped { summary_missing: bool },
@@ -951,7 +964,12 @@ pub(super) fn ladder_step(
         return LadderStep::FlatRescan;
     }
     let Some(maximum) = maximum else {
-        return LadderStep::Stop;
+        let covered = scored_every_row(rows, known_matches, dataset_rows, summary);
+        return if covered || !policy.flat_rescan_on_unreached {
+            LadderStep::Stop
+        } else {
+            LadderStep::FlatRescan
+        };
     };
     if rows >= k {
         return LadderStep::Stop;
@@ -991,6 +1009,28 @@ pub(super) fn ladder_step(
             summary_missing: false,
         },
     }
+}
+
+/// Whether an index scan that left no row at `+inf` scored every row it
+/// admitted. The scan uses a vector index only when it is IVF_FLAT by L2,
+/// which scores every row of a partition it searches exactly, so searching
+/// every ranked partition is enough; Lance reports neither partition counter
+/// when no index covers the column and it scores every row flat. `rows` is
+/// what Lance returned, not the window cut from it.
+pub(super) fn scored_every_row(
+    rows: usize,
+    known_matches: Option<usize>,
+    dataset_rows: Option<u64>,
+    summary: Option<(Option<u64>, Option<u64>)>,
+) -> bool {
+    let every_partition = match summary {
+        Some((None, None)) => true,
+        Some((Some(searched), Some(ranked))) => searched >= ranked,
+        Some((Some(_), None)) | Some((None, Some(_))) | None => false,
+    };
+    every_partition
+        || known_matches.is_some_and(|matches| rows >= matches)
+        || dataset_rows.is_some_and(|count| rows as u64 >= count)
 }
 
 /// Whether any row of a nearest scan carries `_distance = +inf`: Lance's
@@ -1227,11 +1267,43 @@ mod ann_probe_budget_tests {
 
     /// Rust test: a short IVF scan needs a trained index; no `.gqt` fixture has one.
     #[test]
-    fn ladder_stops_without_a_cap() {
-        assert_eq!(
-            ladder_step(POLICY, 3, 10, None, None, false, IVF_SHORT, None, None),
-            LadderStep::Stop
-        );
+    fn an_uncapped_scan_stops_only_when_it_scored_every_row() {
+        let step = |rows, known_matches, dataset_rows, summary| {
+            ladder_step(
+                POLICY,
+                rows,
+                10,
+                known_matches,
+                dataset_rows,
+                false,
+                summary,
+                None,
+                None,
+            )
+        };
+        for rows in [3, 10] {
+            for unproven in [
+                IVF_SHORT,
+                Some((Some(1), None)),
+                Some((None, Some(8))),
+                None,
+            ] {
+                assert_eq!(
+                    step(rows, None, Some(1_000), unproven),
+                    LadderStep::FlatRescan,
+                    "{rows} rows, summary {unproven:?}"
+                );
+            }
+            for proven in [Some((Some(8), Some(8))), Some((None, None))] {
+                assert_eq!(
+                    step(rows, None, Some(1_000), proven),
+                    LadderStep::Stop,
+                    "{rows} rows, summary {proven:?}"
+                );
+            }
+            assert_eq!(step(rows, Some(rows), None, None), LadderStep::Stop);
+            assert_eq!(step(rows, None, Some(rows as u64), None), LadderStep::Stop);
+        }
     }
 
     /// Rust test: a probe-capped scan needs a trained IVF index; no `.gqt` fixture has one.

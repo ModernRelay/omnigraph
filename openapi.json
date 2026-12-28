@@ -18468,7 +18468,7 @@
         "properties": {
           "ann_nprobes": {
             "type": "integer",
-            "description": "the partition cap per index delta of a `nearest` scan; `0` is no cap",
+            "description": "the partition cap per index delta of a `nearest` scan; `0` searches every partition",
             "minimum": 0
           },
           "change_lineage": {

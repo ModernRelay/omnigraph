@@ -87,12 +87,25 @@ Lance 15 preserves rank through parallel V2 row-stream payload hydration.
 Its scanner merges those streams in distance order before returning them. Graph writers
 select V2_2.
 
+Lance's top-k, flat or indexed, keeps whichever rows it meets first at the
+`k`-th distance, so a tie at a window's last place would follow fragment order.
+A `nearest` scan fetches one row past its window, widens the fetch while the
+farthest row still ties the last place, and resolves the tie itself
+(`engine/scan.rs`, `wider_fetch_for_a_boundary_tie` and `nearest_window`).
+
 **Owners:** `lance_surface_guards.rs::flat_knn_v2_late_payload_preserves_order`,
-`search.rs::nearest_large_k_preserves_global_order_through_payload_hydration`
+`search.rs::nearest_large_k_preserves_global_order_through_payload_hydration`,
+`cases/nearest_boundary_tie_follows_the_query_order.gqt`
 
 ### KNN probe budget
 
-A `nearest` scan sets `maximum_nprobes` per index delta and widens it from
+An uncapped `nearest` scan sets `search_effort(1.0)`, which puts every partition
+of each delta in Lance 15's initial probe. Leaving `maximum_nprobes` unset does
+not: the initial probe is then an adaptive share of the partitions, and Lance
+stops there once it fills `k`, so a full page can miss nearer rows. An uncapped
+index scan whose counters do not show every partition searched is rerun flat.
+
+A capped `nearest` scan sets `maximum_nprobes` per index delta and widens it from
 Lance's execution summary (`partitions_searched` / `partitions_ranked`, read
 through `scan_stats_callback`). Lance 15 can cover a small IVF index in its
 initial probe. If a later probe would be needed and the prefilter admits fewer
@@ -120,7 +133,8 @@ flat kNN), ranked exactly; one counter alone does not.
 **Owners:** `lance_surface_guards.rs`, `search.rs`
 (`issue_567_flat_scan_returns_the_admitted_rows_in_nearest_order`,
 `nearest_ranks_by_l2_over_a_cosine_index_issue_1297`,
-`nearest_stays_exact_over_a_quantized_index_issue_1297`),
+`nearest_stays_exact_over_a_quantized_index_issue_1297`,
+`nearest_without_a_probe_cap_searches_every_partition`),
 `integration/maintenance.rs::index_build_and_optimize_rebuild_a_vector_index_a_column_patch_left_empty`,
 `omnigraph-dst` storage-cost rows `VectorIndexRefreshEmptied` beside
 `VectorIndexRefreshLagging` (`scenarios.rs::vector_index_recovery_cost_rows`)

@@ -1186,18 +1186,27 @@ Lance scores uncovered fragments flat from statistics over the rows its
 prefilter admits, so filtering before scoring there would change scores.
 
 A `nearest` scan carries a probe cap per index delta (the `ann_nprobes`
-session setting, `request` scope, default 20, `0` is no cap; the process
+session setting, `request` scope, default 20, `0` searches every partition; the process
 default is `OMNIGRAPH_ANN_NPROBES`) and the adaptive policy the plan declares
 (`RankedAccess.policy`, `NearestPolicy`). `execute_node_scan` runs a probe
 ladder within it: a capped scan short of `k` with partitions unread reruns at
 the cap times `probe_factor` (4), repeatedly (20, 80, 320), and uncapped once
-the next cap would cover the ranked partitions. The stop rules
+the next cap would cover the ranked partitions. An uncapped scan searches
+every partition, and one that does not prove it scored every admitted row
+reruns once flat, a full window included. The stop rules
 (`ladder_step`) end the ladder on every other cause of a short scan, read
 from Lance's execution summary (`partitions_searched` / `partitions_ranked`)
 and from the `_distance = +inf` marker Lance emits when a prefilter admits
 fewer rows than `k`, which triggers one flat exact rescan; a missing summary
 fails closed into one uncapped rescan; a scan whose eligible set fits within
-`k` scores flat from its first attempt. Acceptance refuses a policy whose
+`k` scores flat from its first attempt. Lance decides a tie at the last
+fetched distance by storage order, so an attempt fetches one row past the
+window; while the farthest fetched row still ties the window's last place, the
+scan reruns with the fetch times 4, up to the type's live rows. The scan then
+cuts the tie by id where the id is the next sort key, or where a fusion or an
+aggregate takes the window whole (`BoundaryTies::CutById`), and otherwise
+returns every tied row for the `Sort` above to choose from
+(`BoundaryTies::Keep`). Acceptance refuses a policy whose
 ladder cannot terminate or that drops either fallback. Above the scan,
 `execute` runs the overfetch ladder the plan declares
 (`RankedAccess.overfetch`): a full scan whose result is short of `limit`

@@ -241,7 +241,7 @@ pub struct SettingsRequest {
     #[schema(schema_with = change_lineage_schema)]
     pub change_lineage: Option<ChangeLineage>,
     /// `ann_nprobes`: the partition cap per index delta of a `nearest` scan, `0`
-    /// is no cap. An `i64`, the settings model's integer: a value above its
+    /// searches every partition. An `i64`, the settings model's integer: a value above its
     /// range fails to decode, a negative one is refused by the settings
     /// validation with its own spelling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
