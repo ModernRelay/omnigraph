@@ -11580,7 +11580,7 @@ type DeferredCreate = (
 #[derive(Debug, Clone)]
 pub(super) struct ManifestRequestFault {
     fault: ManifestFault,
-    only_log_entry: Option<u64>,
+    only_log_entry: Option<(&'static str, u64)>,
     pub(super) fired: Arc<std::sync::atomic::AtomicBool>,
     manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
     deferred: Arc<std::sync::Mutex<Option<DeferredCreate>>>,
@@ -11600,8 +11600,8 @@ impl ManifestRequestFault {
         }
     }
 
-    pub(super) fn at_log_entry(mut self, position: u64) -> Self {
-        self.only_log_entry = Some(position);
+    pub(super) fn at_log_entry(mut self, branch: &'static str, position: u64) -> Self {
+        self.only_log_entry = Some((branch, position));
         self
     }
 
@@ -11700,10 +11700,13 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             && name.as_ref().ends_with(".manifest")
             && !name.as_ref().starts_with('d')
             && matches!(options.mode, object_store::PutMode::Create);
-        let log_create = directory.as_ref() == "entries"
+        let log_create = matches!(parts.as_slice(), [.., root, entries, _, _]
+            if root.as_ref() == "__log" && entries.as_ref() == "entries")
             && matches!(options.mode, object_store::PutMode::Create);
-        if let Some(position) = self.fault.only_log_entry
-            && (!log_create || name.as_ref().parse() != Ok(position))
+        if let Some((branch, position)) = self.fault.only_log_entry
+            && (!log_create
+                || name.as_ref().parse() != Ok(position)
+                || crate::branch_names::logical_branch_name(directory.as_ref()) != branch)
         {
             return self.original.put_opts(location, payload, options).await;
         }

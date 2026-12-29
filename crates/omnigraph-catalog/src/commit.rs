@@ -177,6 +177,8 @@ async fn overwrite_probed(
     metadata.insert(stamp_key, stamp_value);
     #[cfg(any(test, feature = "dst"))]
     metadata.remove(crate::migrations::DRAINED_THROUGH_KEY);
+    #[cfg(any(test, feature = "dst"))]
+    metadata.remove(crate::migrations::CHECKPOINT_OF_KEY);
     for (key, value) in extra_metadata {
         metadata.insert(key.clone(), value.clone());
     }

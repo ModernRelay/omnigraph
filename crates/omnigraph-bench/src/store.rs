@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 pub(crate) const RECORD_INVALID: &str = "record_invalid";
 
 /// The key algorithm; a term of every base key.
-pub const BASE_KEY_ALGORITHM: &str = "gqt-base-v1";
+pub const BASE_KEY_ALGORITHM: &str = "gqt-base-v2";
 /// The manifest object beside a published base root.
 pub const BASE_MANIFEST: &str = "base-manifest.json";
 /// The lease object a build holds under its entry until the manifest is up.

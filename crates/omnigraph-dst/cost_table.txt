@@ -221,6 +221,7 @@ UpsertStatementFragments16   l.get        calls=6
 UpsertStatementFragments16   l.list       calls=1
 UpsertStatementFragments16   l.put        calls=6
 BooleanTextFilter            l.get        calls=20
+FuzzyTextFilter              l.get        calls=7
 NearestOpen                  l.get        calls=3
 NearestOpen                  l.list       calls=2
 NearestColdIndexed           l.get        calls=9

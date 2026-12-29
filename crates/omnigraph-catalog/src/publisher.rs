@@ -264,7 +264,7 @@ pub struct UnattachedOutcome {
 /// The result of a manifest publish that may have folded in a graph commit.
 #[derive(Debug)]
 pub struct PublishOutcome {
-    /// The `__manifest` dataset the publication stands on: the advanced
+    /// The `__manifest` dataset the publication is answered with: the advanced
     /// version on the chain, where it is the published version; the branch's
     /// anchor on a catalog whose commit point is not a version of it.
     pub dataset: Dataset,
@@ -464,14 +464,15 @@ pub trait ManifestBatchPublisher: Send + Sync {
     /// nothing there from here on.
     fn release_writer_epoch(&self, _branch: &str, _native: &str) {}
 
-    /// The branch `native` is about to fork at `source`'s version; `rows`
-    /// reads the fork point's. A second catalog implementation records the
+    /// The branch `native` is about to fork at `source`'s version, its number
+    /// `fork_point`; `rows` reads the fork point's. A second catalog records the
     /// start before the ref exists, so a reachable tree has it; nothing on the chain.
     #[cfg(any(test, feature = "dst"))]
     async fn branch_started<'a>(
         &self,
         _source: &'a Dataset,
         _native: &'a str,
+        _fork_point: u64,
         _rows: ForkRows<'a>,
     ) -> Result<()> {
         Ok(())
@@ -537,17 +538,19 @@ pub(crate) enum Record<'a> {
         entries: &'a [(String, String)],
     },
     /// The start of the branch `native`, about to fork at `source`'s version,
-    /// before its ref exists; `rows` reads the fork point's catalog rows.
+    /// the number `fork_point` of its source, before its ref exists; `rows`
+    /// reads the fork point's catalog rows.
     #[cfg(any(test, feature = "dst"))]
     BranchStart {
         source: &'a Dataset,
         native: &'a str,
+        fork_point: u64,
         rows: ForkRows<'a>,
     },
 }
 
-/// Where a committed record stands: the version it stands on and the number
-/// it is named by.
+/// What a committed record is answered with: the number it is named by and a
+/// version, the one it stands on or the checkpoint written after it.
 pub(crate) struct Controlled {
     pub(crate) dataset: Dataset,
     pub(crate) number: u64,
@@ -626,6 +629,10 @@ pub(crate) trait CommitPoint: Send + Sync {
     /// Drop what this implementation holds of the branch after a retryable
     /// conflict, so the next attempt reads the store.
     fn forget(&self);
+
+    /// This process deleted the branch `native`: drop what the implementation
+    /// keeps of that branch for the process.
+    fn released(&self, native: &str);
 
     /// The commit point of main on the same graph over `chain`, main's
     /// storage, for the publisher a branch-bound coordinator writes main's
@@ -1828,6 +1835,22 @@ impl ChainCommit {
         }
     }
 
+    /// A second catalog implementation's checkpoint: `rows`, which its log
+    /// already holds, as `dataset`'s next version with `metadata`. A copy and
+    /// no commit, so it crosses no publish seam and has no read-back.
+    #[cfg(any(test, feature = "dst"))]
+    pub(crate) async fn write_checkpoint(
+        &self,
+        dataset: Dataset,
+        rows: &ManifestRows,
+        metadata: &[(String, String)],
+    ) -> Result<Dataset> {
+        let (landed, batch) =
+            commit::overwrite_with_metadata(dataset, rows, None, metadata).await?;
+        self.remember(&landed, batch).await;
+        Ok(landed)
+    }
+
     /// The chain's config-only version for `intent`: `entries` over `rows`,
     /// which the version keeps; a put with no answer is read back by them.
     pub(crate) async fn write_row(
@@ -2087,12 +2110,14 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
         &self,
         source: &'a Dataset,
         native: &'a str,
+        fork_point: u64,
         rows: ForkRows<'a>,
     ) -> Result<()> {
         self.commit
             .commit(Record::BranchStart {
                 source,
                 native,
+                fork_point,
                 rows,
             })
             .await?
@@ -2210,6 +2235,7 @@ impl ManifestBatchPublisher for GraphNamespacePublisher {
             self.holders
                 .release(&key, Some(native), self.admission, None);
         }
+        self.commit.released(native);
     }
 
     /// A claim's one durable effect is its version, so an opaque failure is
