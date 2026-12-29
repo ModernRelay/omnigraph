@@ -1,0 +1,1 @@
+- Probe blob compaction task row sizes concurrently up to the maintenance budget width instead of serially before staging rewrites.

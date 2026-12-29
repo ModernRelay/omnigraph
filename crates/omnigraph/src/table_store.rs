@@ -4998,21 +4998,28 @@ impl TableStore {
             ));
         }
         let has_blob_columns = ds.schema().fields_pre_order().any(|field| field.is_blob());
-        let mut tasks = plan.compaction_tasks().collect::<Vec<_>>();
-        if has_blob_columns {
-            for task in &mut tasks {
-                let derived =
-                    match Self::max_row_blob_bytes(ds, task.task.fragments.clone()).await? {
-                        Some(bytes) => compaction_blob_batch_rows(bytes),
-                        None => 1,
-                    };
-                let rows = task
-                    .options
-                    .batch_size
-                    .map_or(derived, |set| set.min(derived));
-                task.options.batch_size = Some(rows);
-            }
-        }
+        let tasks = plan.compaction_tasks().collect::<Vec<_>>();
+        let tasks = if has_blob_columns {
+            futures::stream::iter(tasks)
+                .map(|mut task| async move {
+                    let derived =
+                        match Self::max_row_blob_bytes(ds, task.task.fragments.clone()).await? {
+                            Some(bytes) => compaction_blob_batch_rows(bytes),
+                            None => 1,
+                        };
+                    let rows = task
+                        .options
+                        .batch_size
+                        .map_or(derived, |set| set.min(derived));
+                    task.options.batch_size = Some(rows);
+                    Ok::<_, OmniError>(task)
+                })
+                .buffered(limit.width().max(1))
+                .try_collect::<Vec<_>>()
+                .await?
+        } else {
+            tasks
+        };
         // Unordered, as Lance's `compact_files` runs them, so a slow task leaves no
         // slot empty. The sort makes the fragment ids assigned below independent of how
         // the tasks interleave.
