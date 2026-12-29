@@ -315,6 +315,8 @@ This spends an ownership read per managed entry and requires an admission check 
 - Keep all inputs needed by retained commits until their exact lineage, schema and versions are available from `__history` or another accepted representation. Preserve the lookup by commit id through the transfer. Retain both release references and bodies, receipt evidence, proposals, snapshots, fork and merge inputs, active readers and in-progress publications. Honor native and borrowed file roots. A cursor alone adds no root.
 - Retire a **whole entry** only when no required record or sole copy remains. One idle branch can retain an entry also containing other branches' changes. It cannot by itself retain unrelated later entries. Recheck all references under the same exclusion before physical deletion. A corrupt, missing or ambiguous input stops the sweep.
 
+**Preserve the next cleanup.** Start with every retained record, including independent bases below a floor. Trace each catalog delta to its snapshot and each live registry link through [every segment it still needs](#linked-history-through-a-second-cleanup). Keep any predecessor or coverage evidence the next inventory needs until another accepted representation proves the same facts at that cut. A tombstone can settle the original create without supplying any of those rows. [A second cleanup](#what-the-next-cleanup-needs) exposed a missing dependency after reads and writes had succeeded.
+
 Replace an eligible entry with a ***tombstone*** at its original name, retaining the incarnation, storage stamp, position, digest of the original bytes and each commit's branch, ordinal and id. Never vacate a name. A delayed create at a deleted name could otherwise succeed below the accepted head and its write would be invisible. A stale head reader restarts from a current cut. A named reader must preserve its selected commit. Use the same conditional replacement or exclusive offline rule as repair.
 
 This trades a simple minimum for a reachability walk. The walk and retained roots can grow with branch count and unreleased history. Account for their work and stop safely at the budget. Keep the recovery inputs until the next authorized sweep. A complete sweep can shrink payload retention while the number of occupied names and the receipt history continue to grow.
@@ -934,6 +936,88 @@ For an ordinary A-to-B update the fingerprint encoder processed 72 bytes with ei
 
 Even the age window allowed removal of 12 unrooted detached manifests and four abandoned stagings. Verify each promised snapshot and compare the planned removals with the physical versions gone. These runs kept every log entry and linked segment. They establish no right to retire an entry body.
 
+### Delayed creates after entry retirement
+
+**E1, E4, reclaim:1.** A clean restart and a successful append missed a change to an earlier position. In the [catalog test fixture](../../crates/omnigraph-catalog/src/graph_log/publisher.rs), hold the conditional create for position 3. Return a timeout or a pending conflict. Let an identical copy, a publication with a different commit id, or one with the same id and different actor and time win. Advance to 40. Keep the winner, replace it with a tombstone or vacate the name. Then deliver the original request to the file store.
+
+| At position 3 | Late create succeeded | Read-back of the held request |
+|---|---|---|
+| Entry | 0 of 6 | All six with the existing read-back |
+| Tombstone | 0 of 6 | All six with the prototype digest check. The existing reader refused the marker. |
+| Vacant name | 6 of 6 | Every read-back matched the late request. Four winners had different bytes. |
+
+In two of the four changed entries an exact lookup returned a different commit id. The other two kept the id. In all 18 trials a fresh handle still opened at 40 and appended 41 with the right parent. Verify the original position and the original request bytes even when later work succeeds.
+
+These local trials used tree `3f50def9d` from [the RFC revision](https://github.com/ragnorc/omnigraph/commit/dd1593abc250635b2e5226d419962e33dbe482c1) and [upstream](https://github.com/ModernRelay/omnigraph/commit/3171a478608ae463988a8ccf2d033e0c898cf0ce). The test controlled replacement offline and supplied the graph and format identifiers. A separate storage control on `4b150beec` repeated the late create with changed metadata at a delta and two checkpoint pointers. Only the three vacant names accepted it. Neither trial authorized collection or exercised a remote replacement.
+
+### What the next cleanup needs
+
+**E1, read:3, read:5, reclaim:1.** The keep rule selects logical commits. It cannot determine which log bodies a reader still needs. The [collector](../../crates/omnigraph/src/db/omnigraph/collector.rs) also needs enough information to prove a complete inventory on its next run.
+
+On the separate retention tree `4b150beec` above, fork at a shared row and advance the idle branch once. Append 40 rows in separate commits on the active branch. Repeat with main and the fork trading roles. Keep four commits. Each phase starts in a new process on local storage.
+
+- Replace eight older entries at positions 11 through 18 with test markers. Both heads, exact reads, the retained feed and the expected gap still worked. Both branches accepted new writes. Planning cleanup failed both before and after the writes. The inventory walks past snapshots to the first entry. Vacant names also stopped both plans.
+- Let **only the inventory** read a projection of the old headers. Preserve the branch lifetime, predecessor, coverage, time and directory information. Check the completed floor and exclude independent bases and pinned exceptions. The same eight replacements now allowed a second cleanup. Ordinary snapshot reconstruction still required the original bodies.
+- Try replacing 32 bodies below the floor. The four retained commits depended on seven of them on main and five on the fork. Even replacing just position 42, the delta immediately before the floor at 43, broke cold reads on both graphs. A release can prevent new forks at a commit whose delta still supplies a later snapshot.
+
+Follow each retained commit back to the snapshot that supplies its rows. Within those same 32 candidates, replace only the bodies outside those paths.
+
+| Active branch | Bodies replaced | Bytes before → after | Marker reads during one plan | Marker reads during the later plan and cleanup |
+|---|---:|---:|---:|---:|
+| Main | 25 | 213,192 → 11,170 | 50 | 150 |
+| Fork | 27 | 237,080 → 13,572 | 54 | 162 |
+
+Both cases reopened the common base and all four retained snapshots. The cursor after commit 38 delivered 39 and 40 with the expected rows. The cursor after 4 reported a gap at 5 with its original cursor. Both branches then advanced once. A second cleanup removed one more table manifest and both new baselines still resumed at the right child.
+
+These are counts of decoded test markers and sizes of the selected objects. The prototype kept a full branch map in each marker and walked the entire inventory. It establishes a control for testing a bounded representation. It does not select a permanent format. The tests supplied the replacement set offline and used single-commit entries.
+
+**A later merge (merge:1, read:5, reclaim:1).** Add a third branch at commit 9, position 15, and let it stay idle. Keep that entry but replace its predecessor at 14. Six exact reads, including the base, returned the expected row counts. The feed resumed correctly, the second cleanup succeeded and the new branch accepted a write with parent 9. The merge then failed while reading a log entry. The same failure occurred after replacing all four older deltas in the candidate range that the base needed. Both schedules failed with either branch active.
+
+When both the base and the active suffix kept their reconstruction paths, the test replaced 19 bodies with main active and 22 with the fork active. Each merge succeeded. Starting from the target's pre-merge cursor returned a single block with the correct two parents and just the source insertion. The merged export contained all 43 expected keys. Require that merge after cleanup even if the fork has made no write at the cut.
+
+A trace located the dependency. After the first write on the third branch, another cleanup plan, a merge preview and the merge itself all needed position 14. The merge pinned 15 and tried to reconstruct its catalog from 14. It failed before publication. In a control we made 15 a full snapshot when we first wrote it. Both merges then passed without 14.
+
+| Active branch | Bytes to reconstruct the base from log entries | With the extra snapshot | Bodies retired with the extra snapshot |
+|---|---:|---:|---:|
+| Main | 102,496 | 15,880 | 18 instead of 19 |
+| Fork | 89,616 | 16,456 | 19 instead of 22 |
+
+The snapshot shortened the base's path but also shifted the next periodic snapshot. More of the older entries then served the active suffix. These figures sum the encoded objects on the base's path before retirement. They exclude table data, caching and retries. The trial knew the future fork point. Keep the path until an accepted snapshot can replace it. Choose the snapshot interval against the cost of **all** retained paths.
+
+**What a summary proves.** Repeat the two-branch trial. Record one contiguous run of retired positions in the completed decision. Bind its lifetime, origin, predecessor and coverage at both ends. Retain a compact tombstone at each original name. Carry the summary through the next completion. Test both the original policy and a wider window of 100 commits and 30 days.
+
+| Active branch | Positions | Tombstones in bytes | Summary in bytes | Individual marker reads per plan |
+|---|---|---:|---:|---:|
+| Main | 11–35 | 5,321 | 130 | 50 → 0 |
+| Fork | 11–37 | 6,503 | 156 | 54 → 0 |
+
+Both plans and the later cleanup worked with all or alternate bodies replaced. The summaries saved individual reads. The collector still enumerated positions in memory. In a separate control leave position 16 vacant. Both plans on both graphs missed the gap. Requiring a presence check per position caught it, at a cost of 50 and 54 extra requests per successful plan. Presence alone says nothing about the original bytes.
+
+A summary records what the completed decision released. It cannot prove that the names remain occupied. Keep the continuous occupancy rule even with a summary. Require evidence for the replacement operation itself, including interrupted replacement and late creates, before removing per-entry checks. These trials used a single uninterrupted run on one branch and supplied its original headers offline. Interleaved lifetimes and multiple retained ranges still need a bounded representation.
+
+### Linked history through a second cleanup
+
+**E1, read:5, reclaim:1.** Combine the [linked history trial](#restart-and-table-cleanup-2026-12-29) with the inventory that reads projected headers on tree `4b150beec`. Advance one branch by 290 content commits. Keep four. Compare the [commit registry](../../crates/omnigraph-catalog/src/commit_graph.rs) before and after replacing bodies. Reopen in a new process at each step.
+
+- Replace only the older of the two entries that closed a history segment, or replace both. **All four registries failed to load.** Both heads, the common base and the four recent snapshots still opened. Both cursors gave their expected results. Each branch accepted another commit and a second cleanup succeeded in every case.
+- Keep both closing entries and the reconstruction paths. Replace 270 other bodies with main active or 268 with the named branch active. Repeat with a process exit just after publishing the first cleanup preparation or its completion, before sweeping. In all six cases the registry matched, the merge base was unchanged, the older cursor reported a gap at commit 5 and the recent cursor returned commits 289 and 290. Both branches advanced and resumed from fresh baselines after a second cleanup.
+- In those six cases a single plan still decoded 540 or 536 markers. Keeping the links proved enough for these two spills. A bounded layout still needs to limit both the work of walking links and the cost of verifying inventory.
+
+These exits exercised recovery of the retention branch's existing cleanup decision. A cold plan observed the expected phase with the old table still readable. Each trial finished the first cleanup before replacing any entries. It used offline replacement, one active writer and no overlapping reader.
+
+### A thousand named branches
+
+**E4, reclaim:1.** On the same retention tree use the unchanged publisher and real table pins. Create seven batches of branches from main. Advance the first named branch once and main after each batch. The other 999 named branches inherited their heads. Read the [branch directory](../../crates/omnigraph-catalog/src/graph_log/log.rs) from the entry after each main write.
+
+| Named branches | Directory bytes in that entry | Whole entry bytes | Bytes in all entry files |
+|---:|---:|---:|---:|
+| 1 | 49 | 8,584 | 52,720 |
+| 64 | 2,588 | 11,080 | 1,354,800 |
+| 512 | 20,974 | 29,512 | 20,384,904 |
+| 1,000 | 41,470 | 47,624 | 61,421,136 |
+
+At 1,000, planning found 1,001 branches and nine table roots. Cleanup removed one manifest. A cold process recovered the exact names, checked the main and idle exports and the last inherited head, and resumed the main cursor at its one successor before and after cleanup. In one local debug run, opening and planning took 12.5 seconds. Running cleanup and checking the retained paths took another 35.7 seconds. These times include the collector's full inventory. A small idle write set can still make each active publication carry a large directory. Test the proposed bounded directory with the same pins and measure the extra work of loading and installing its base.
+
 ## Rollout
 
 1. Establish the baseline on the supported Lance version. Keep the transaction file on the chain and on detached commits. An inline transaction can prove a detached pin. External records still need the object, and the [managed Blob validator](../../crates/omnigraph/src/blob.rs) still includes the manifest's opaque transaction filename. Evaluate omitting the file separately, including recovery and validator compatibility. The experimental log already reduced catalog work in the warm fixtures without that change.
@@ -947,9 +1031,9 @@ Each stop is meant to be safe on its own, and is so only once the open questions
 
 The following decisions still require end-to-end evidence.
 
-- **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed [two spills through table cleanup](#restart-and-table-cleanup-2026-12-29). Repeat after actual entry retirement and with an interrupted release before choosing the layout.
+- **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed [two spills through table cleanup](#restart-and-table-cleanup-2026-12-29). The [combined trial](#linked-history-through-a-second-cleanup) kept both closing entries through interrupted cleanup and body retirement. Bound the inventory, history walk and recovery work together before choosing the layout.
 - **Takeover.** Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
-- **Idle branches.** Repeat the 1,000 and 10,000 branch directory and release trials on the graph publisher with real table pins. Verify that the idle uncovered head survives physical collection, stale installations lose, takeover can recover at capacity and short inventories refuse safely. Measure recovery work, including verified decisions, and bound full enumeration or provide explicit resumable progress.
+- **Idle branches.** Use the [1,000-branch control](#a-thousand-named-branches) to compare the proposed directory and release layout at 1,000 and 10,000 branches with real table pins. Verify that the idle uncovered head survives physical collection, stale installations lose, takeover can recover at capacity and short inventories refuse safely. Measure recovery work, including verified decisions, and bound full enumeration or provide explicit resumable progress.
 - **Request identity.** Prove the versioned input and answer for the first identified operation. Test current permission checks across schema and policy changes. Leave creation and other write kinds unsupported until they have their own replay proof. Test byte saturation, prolonged no-op traffic, two owners, lost responses, retirement, cleanup and migration to a fresh root. Quantify durable growth, index maintenance and privacy costs. Keep G7 open.
 
 One was asked and closed: the position does not share `generation`'s field, since `generation`, the greatest generation among a commit's parents plus one, measures lineage depth and a sequence number across the graph cannot share it (the catalog owns P and k).
@@ -978,7 +1062,7 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 17. **Several carried images of one key** Addressed in the draft on 2026-12-26. Resolve the newest visible image, including deletion, before filtering. Compare scans and every index path at interior ordinals.
 18. **Two flushes of one branch that overlap** Addressed in the draft on 2026-12-25. Require the exact predecessor at admission and rebuild the uncovered suffix after a competing checkpoint (The WAL carries the write).
 19. **A fork above its parent's carried rows** Addressed in the draft on 2026-12-25. Register the child with the exact materialized pins for its selected commit. See The WAL carries the write.
-20. **A lost create that is the writer's own** Verified for the current experimental publisher on 2026-12-26. Read back even the first already-present reply before re-admission. Repeat for a grouped entry and a collected body (Failure posture).
+20. **A lost create that is the writer's own** Verified for the current experimental publisher on 2026-12-26. Read back even the first already-present reply before re-admission. A [held create](#delayed-creates-after-entry-retirement) confirmed the need to keep names occupied. Repeat digest read-back in the publisher with grouped commits and real collection.
 21. **Commit numbers after a revert.** Withdrawn on 2026-12-22. The decision of 2026-12-20 removed the revert this entry was about: a move to or from the log format is a rebuild into a fresh root, which carries no history and so no commit number over (Compatibility and reversibility). The number is not reused.
 22. **The process's carried limit and another branch's rows** Addressed in the draft on 2026-12-26. Select nonempty owners in the exhausted dimension. Keep retained payloads independently reclaimable across branches. Test replay with pinned readers, an unavailable sibling and a request on an empty branch.
 23. **`log repair` on a local directory** Addressed in the draft on 2026-12-26. A delayed local repair overwrote the tombstone in the adapter trial. Require atomic conditional replacement or exclusive offline access. Verify refusal without that guarantee in the actual command.
@@ -1081,3 +1165,4 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 - 2026-12-28. Require [one publication point](#from-preparation-to-publication) across snapshots and history spills. A sibling could take the position of a commit already visible to a feed reader. Require both branches to accept their next write after restart. Leave the physical history layout open.
 - 2026-12-28. Apply [recorded transaction verification](https://github.com/ModernRelay/omnigraph/pull/1823) to checkpoint pins. Keep the transaction file for external records and Blob validators. Verify table ancestry separately before reusing row stamps.
 - 2026-12-29. Keep [the verified table parent](#when-a-change-feed-misses-an-update) with the open pin. Test the resumed replica against a pinned export. Separate [table cleanup](#restart-and-table-cleanup-2026-12-29) from log entry retirement.
+- 2026-12-29. Preserve the evidence needed by [the next cleanup](#what-the-next-cleanup-needs). Test [delayed creates](#delayed-creates-after-entry-retirement) against the original position even when the current head advances.
