@@ -1,0 +1,297 @@
+# issue: none
+# notes: side's sixteenth publication and its thirty-second, the two whose entries carry the branch's whole row set,
+# notes: each lose their acknowledgement and their read-back and answer in doubt, and the process restarts after each.
+# notes: Both inserts landed under the numbers their rows name, and the writes between them land after the first. A
+# notes: branch forked from side before its writes merges into it, side merges back as a fast-forward, and each
+# notes: restart keeps every row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- mutate
+branch create side
+--- expect ok
+
+--- mutate
+branch create early from side
+--- expect ok
+
+--- mutate branch: early
+query on_early() { insert Person { name: "w1", age: 1 } }
+--- expect affected: nodes=1 edges=0
+
+--- loop $i 2 17
+--- mutate branch: side
+query add($name: String, $n: I32) { insert Person { name: $name, age: $n } }
+--- params
+{"name": "w${i}", "n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: side
+query at_the_sixteenth() { insert Person { name: "w17", age: 17 } }
+--- expect error: outcome is in doubt
+
+--- restart
+
+--- query branch: side
+query past_the_sixteenth() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "w2", "p.age": 2}
+{"p.name": "w3", "p.age": 3}
+{"p.name": "w4", "p.age": 4}
+{"p.name": "w5", "p.age": 5}
+{"p.name": "w6", "p.age": 6}
+{"p.name": "w7", "p.age": 7}
+{"p.name": "w8", "p.age": 8}
+{"p.name": "w9", "p.age": 9}
+{"p.name": "w10", "p.age": 10}
+{"p.name": "w11", "p.age": 11}
+{"p.name": "w12", "p.age": 12}
+{"p.name": "w13", "p.age": 13}
+{"p.name": "w14", "p.age": 14}
+{"p.name": "w15", "p.age": 15}
+{"p.name": "w16", "p.age": 16}
+{"p.name": "w17", "p.age": 17}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- loop $i 18 33
+--- mutate branch: side
+query add($name: String, $n: I32) { insert Person { name: $name, age: $n } }
+--- params
+{"name": "w${i}", "n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: side
+query at_the_thirty_second() { insert Person { name: "w33", age: 33 } }
+--- expect error: outcome is in doubt
+
+--- restart
+
+--- query branch: side
+query past_the_thirty_second() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "w2", "p.age": 2}
+{"p.name": "w3", "p.age": 3}
+{"p.name": "w4", "p.age": 4}
+{"p.name": "w5", "p.age": 5}
+{"p.name": "w6", "p.age": 6}
+{"p.name": "w7", "p.age": 7}
+{"p.name": "w8", "p.age": 8}
+{"p.name": "w9", "p.age": 9}
+{"p.name": "w10", "p.age": 10}
+{"p.name": "w11", "p.age": 11}
+{"p.name": "w12", "p.age": 12}
+{"p.name": "w13", "p.age": 13}
+{"p.name": "w14", "p.age": 14}
+{"p.name": "w15", "p.age": 15}
+{"p.name": "w16", "p.age": 16}
+{"p.name": "w17", "p.age": 17}
+{"p.name": "w18", "p.age": 18}
+{"p.name": "w19", "p.age": 19}
+{"p.name": "w20", "p.age": 20}
+{"p.name": "w21", "p.age": 21}
+{"p.name": "w22", "p.age": 22}
+{"p.name": "w23", "p.age": 23}
+{"p.name": "w24", "p.age": 24}
+{"p.name": "w25", "p.age": 25}
+{"p.name": "w26", "p.age": 26}
+{"p.name": "w27", "p.age": 27}
+{"p.name": "w28", "p.age": 28}
+{"p.name": "w29", "p.age": 29}
+{"p.name": "w30", "p.age": 30}
+{"p.name": "w31", "p.age": 31}
+{"p.name": "w32", "p.age": 32}
+{"p.name": "w33", "p.age": 33}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- mutate branch: side
+query after_both() { insert Person { name: "w34", age: 34 } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate branch: side
+query after_both_again() { insert Person { name: "w35", age: 35 } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch merge early into side
+--- expect outcome: merged
+
+--- restart
+
+--- mutate
+branch merge side into early
+--- expect outcome: fast_forward
+
+--- query branch: early
+query early_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "w1", "p.age": 1}
+{"p.name": "w2", "p.age": 2}
+{"p.name": "w3", "p.age": 3}
+{"p.name": "w4", "p.age": 4}
+{"p.name": "w5", "p.age": 5}
+{"p.name": "w6", "p.age": 6}
+{"p.name": "w7", "p.age": 7}
+{"p.name": "w8", "p.age": 8}
+{"p.name": "w9", "p.age": 9}
+{"p.name": "w10", "p.age": 10}
+{"p.name": "w11", "p.age": 11}
+{"p.name": "w12", "p.age": 12}
+{"p.name": "w13", "p.age": 13}
+{"p.name": "w14", "p.age": 14}
+{"p.name": "w15", "p.age": 15}
+{"p.name": "w16", "p.age": 16}
+{"p.name": "w17", "p.age": 17}
+{"p.name": "w18", "p.age": 18}
+{"p.name": "w19", "p.age": 19}
+{"p.name": "w20", "p.age": 20}
+{"p.name": "w21", "p.age": 21}
+{"p.name": "w22", "p.age": 22}
+{"p.name": "w23", "p.age": 23}
+{"p.name": "w24", "p.age": 24}
+{"p.name": "w25", "p.age": 25}
+{"p.name": "w26", "p.age": 26}
+{"p.name": "w27", "p.age": 27}
+{"p.name": "w28", "p.age": 28}
+{"p.name": "w29", "p.age": 29}
+{"p.name": "w30", "p.age": 30}
+{"p.name": "w31", "p.age": 31}
+{"p.name": "w32", "p.age": 32}
+{"p.name": "w33", "p.age": 33}
+{"p.name": "w34", "p.age": 34}
+{"p.name": "w35", "p.age": 35}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- restart
+
+--- query branch: side
+query cold_side_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "w1", "p.age": 1}
+{"p.name": "w2", "p.age": 2}
+{"p.name": "w3", "p.age": 3}
+{"p.name": "w4", "p.age": 4}
+{"p.name": "w5", "p.age": 5}
+{"p.name": "w6", "p.age": 6}
+{"p.name": "w7", "p.age": 7}
+{"p.name": "w8", "p.age": 8}
+{"p.name": "w9", "p.age": 9}
+{"p.name": "w10", "p.age": 10}
+{"p.name": "w11", "p.age": 11}
+{"p.name": "w12", "p.age": 12}
+{"p.name": "w13", "p.age": 13}
+{"p.name": "w14", "p.age": 14}
+{"p.name": "w15", "p.age": 15}
+{"p.name": "w16", "p.age": 16}
+{"p.name": "w17", "p.age": 17}
+{"p.name": "w18", "p.age": 18}
+{"p.name": "w19", "p.age": 19}
+{"p.name": "w20", "p.age": 20}
+{"p.name": "w21", "p.age": 21}
+{"p.name": "w22", "p.age": 22}
+{"p.name": "w23", "p.age": 23}
+{"p.name": "w24", "p.age": 24}
+{"p.name": "w25", "p.age": 25}
+{"p.name": "w26", "p.age": 26}
+{"p.name": "w27", "p.age": 27}
+{"p.name": "w28", "p.age": 28}
+{"p.name": "w29", "p.age": 29}
+{"p.name": "w30", "p.age": 30}
+{"p.name": "w31", "p.age": 31}
+{"p.name": "w32", "p.age": 32}
+{"p.name": "w33", "p.age": 33}
+{"p.name": "w34", "p.age": 34}
+{"p.name": "w35", "p.age": 35}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- query branch: early
+query cold_early_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "w1", "p.age": 1}
+{"p.name": "w2", "p.age": 2}
+{"p.name": "w3", "p.age": 3}
+{"p.name": "w4", "p.age": 4}
+{"p.name": "w5", "p.age": 5}
+{"p.name": "w6", "p.age": 6}
+{"p.name": "w7", "p.age": 7}
+{"p.name": "w8", "p.age": 8}
+{"p.name": "w9", "p.age": 9}
+{"p.name": "w10", "p.age": 10}
+{"p.name": "w11", "p.age": 11}
+{"p.name": "w12", "p.age": 12}
+{"p.name": "w13", "p.age": 13}
+{"p.name": "w14", "p.age": 14}
+{"p.name": "w15", "p.age": 15}
+{"p.name": "w16", "p.age": 16}
+{"p.name": "w17", "p.age": 17}
+{"p.name": "w18", "p.age": 18}
+{"p.name": "w19", "p.age": 19}
+{"p.name": "w20", "p.age": 20}
+{"p.name": "w21", "p.age": 21}
+{"p.name": "w22", "p.age": 22}
+{"p.name": "w23", "p.age": 23}
+{"p.name": "w24", "p.age": 24}
+{"p.name": "w25", "p.age": 25}
+{"p.name": "w26", "p.age": 26}
+{"p.name": "w27", "p.age": 27}
+{"p.name": "w28", "p.age": 28}
+{"p.name": "w29", "p.age": 29}
+{"p.name": "w30", "p.age": 30}
+{"p.name": "w31", "p.age": 31}
+{"p.name": "w32", "p.age": 32}
+{"p.name": "w33", "p.age": 33}
+{"p.name": "w34", "p.age": 34}
+{"p.name": "w35", "p.age": 35}
+--- expect shape
+p.name: String
+p.age: I32

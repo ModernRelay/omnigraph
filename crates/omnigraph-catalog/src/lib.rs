@@ -3240,7 +3240,7 @@ impl ManifestCoordinator {
                 Box::pin(async move { Ok(reader.rows_with_contract(fork_point, at).await?.0) })
             });
             self.publisher
-                .branch_started(&source, &native, fork_rows)
+                .branch_started(&source, &native, at, fork_rows)
                 .await?;
         }
         crate::branch_control::install_branch_ref(

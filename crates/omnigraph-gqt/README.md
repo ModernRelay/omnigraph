@@ -1563,8 +1563,8 @@ still apply.
 direct or DST worker creates are born on: `off`, empty or unset for the
 binary's own stamp, the `__manifest` chain; `graph_log` for the graph log,
 which the worker selects by configuring the process's catalog format as the
-log before it opens a graph, so every publication of a graph it creates is one entry under
-`__log/entries/` below the graph root, committed through the first writer's
+log before it opens a graph, so every publication of a graph it creates is one entry of
+its branch's log, under `__log/entries/<branch>/` below the graph root, committed through the first writer's
 loop in place of a `__manifest` version, and every read of the catalog is the
 log reader's. The log's writes and reads go through the engine's own store, so
 a case's request counts and its `--- expect requests` rows are the log's under
@@ -1607,7 +1607,11 @@ root is `invalid_case`, a bucket root included, since the runner looks in a
 `file://` directory alone. Under `off` a local `--store` or `--base` root born
 on the log is `invalid_case` too, and the message names the input to run it
 under; a bucket root is not looked at, so one born on the log fails when its
-graph is opened. A fixture store holds bases of both catalogs: the catalog is a
+graph is opened. A runner built before a branch had a log of its own looks for
+an entry directly under `__log/entries/`: under `off` it takes a root whose
+entries lie in branch directories for one born on the chain and answers from
+the anchor's stale rows, so a saved root is run by a runner of its own layout.
+A fixture store holds bases of both catalogs: the catalog is a
 term of a base's key, and the runner checks that the base it acquired holds log
 entries exactly when the worker runs on the log.
 
