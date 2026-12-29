@@ -30,7 +30,7 @@ blocked_on:
 >
 > **This draft is not ready to accept.** The [review](#open-questions-from-review) tracks the questions by their original numbers. Six counterexamples can violate the contract. Test stale admission (3), cleanup (4), endpoint loss (5), duplicate visibility (17), uniqueness and cardinality (26) and retirement (27) before enabling the corresponding paths. A model result or a proposed rule alone does not close a gate.
 >
-> **Implementation status.** The [experimental publisher](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) exercises log entries and detached table versions. Its [restart failure](#recovery-through-the-engine-2026-12-28) blocks adoption. Release builds still use the manifest chain. Carried writes and group commit remain proposals. The [change feed](2026-12-25-waiting-on-change-feeds.md) works independently of this rollout.
+> **Implementation status.** The [experimental publisher](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) exercises log entries and detached table versions. It [partitions entries by branch](#separating-publication-from-partitioning) and now writes periodic checkpoints after publication. History spills, schema contracts and branch rows still write the manifest first. Release builds still use the manifest chain. Carried writes and group commit remain proposals. The [change feed](2026-12-25-waiting-on-change-feeds.md) works independently of this rollout.
 >
 > The [writer epoch fence](2026-11-09-writer-epoch-fence.md) dependency
 > concerns ownership and takeover. The catalog already records writer epochs.
@@ -48,14 +48,15 @@ Surveyed again for the revision of 2026-12-15: `main` at `c77b3876`, which pins 
 
 ## Summary
 
-Once a reader sees a commit, every subsequent writer must agree on which commit owns that position. In the [restart experiment](#recovery-through-the-engine-2026-12-28), a reader saw a commit on main through the change feed. A writer on a sibling branch then successfully took the same position.
+Once a reader sees a commit, later writers must agree on which commit owns that position in that log. In the [original restart experiment](#recovery-through-the-engine-2026-12-28), a reader saw a commit on main through the change feed. A sibling then took its position in the shared sequence. The [branch log](#separating-publication-from-partitioning) passed the periodic checkpoint test. The order of publication and the scope of ordering are separate decisions.
 
 Keep one ***commit point***, the conditional create that makes a graph write durable, visible and discoverable in the same request.
 
 | Path | What makes a commit visible | What a new writer can rely on after a crash |
 |---|---|---|
 | Default manifest chain | Create the branch's next `__manifest` version. | That version identifies the accepted change on the branch. |
-| Experimental log at a physical checkpoint | Write an attached manifest version, then record it in the graph log. | The manifest can already expose a commit while its log position is still free. |
+| Earlier shared log at a periodic checkpoint | Write a manifest, then its entry. | The manifest can expose a commit while its position is free. |
+| Experimental branch log at a periodic checkpoint | Create the branch entry with the snapshot, then copy it to the manifest. | The entry stands even if the copy is missing. Its number is local to a branch lifetime. |
 | Proposed graph log | Prepare unreachable data, then conditionally create the graph's next log ***entry***. | The same operation publishes the commit and occupies its position. Manifests are views of the accepted log. |
 
 An entry is one object with one or more ***records***. Each record contains the catalog rows for a commit, claim, control fact, snapshot or checkpoint. A commit keeps its opaque `graph_commit_id`. Its internal ***position*** (P, k) gives the entry number P across the graph and the record's place k in that entry. The [change feed](2026-12-25-waiting-on-change-feeds.md#summary) follows logical commits in first-parent order. It skips control records and preserves individual commit boundaries when several writes share a publication.
@@ -82,7 +83,7 @@ The `__manifest` version is expensive because it is a Lance table: every commit 
 
 A small append can leave an entire new fragment outside existing index coverage. Reads must account for those rows. Compacting files can reduce the number of reads while leaving just as many rows outside an index.
 
-These are three costs, and one fact answers them: one conditional create at the graph's next position is the commit point, the fence and the publication order, and the three changes are what that one create makes cheap. The rows ride the entry because it is written anyway; the writes of every branch share it because nothing else orders them; the tail is served from memory because the entry already holds it. That is why they are one RFC. A storage format change needs an RFC.
+The proposal combines three optimizations. A catalog entry replaces a full rewrite, carried rows defer table work, and batching can share the publication put. Each can work within one branch. Sharing a log across branches is a workload hypothesis. The [contract](../dev/contract.md) requires a coherent commit across tables and serial admission on one branch. Measure the extra benefit of grouping independent branches against the cost of coupling them.
 
 ## User and operational behavior
 
@@ -456,6 +457,8 @@ proposed changes relative to the frozen ADRs. The ADR pages stay as written.
 | The log in front of `__manifest`, the chain kept as the truth and caught up every N commits | the single read path | a reader has to look in both places, the chain for the branch map and the log for the tail, so every cold open pays the chain's scan and the log's reads; the chain's version then still names the commit, and N minus one of every N commits have none until the catch-up |
 | The chain as a view of the log, a catalog version written off the acknowledgement path every N commits | the anchor alone | the version is a second copy of the snapshot record with no reader: the engine folds from the record, and the reader who opens the tables with Lance alone is told by [Detached-only tables](../adr/2026-09-21-detached-only-tables.md) to use `export`; its fields in the branch map are not records, so the map is stale by construction, and it is one more Lance commit per N |
 | A `__manifest` version reserved per entry, so the version stays the commit's name | the commit id and internal position | a Lance version is a file Lance mints when the manifest is written; a commit cannot be named by a file that does not exist yet, and a version-to-position index has the same hole; the create fixes a position for each published id |
+| [A partition per native branch](#separating-publication-from-partitioning) | One publication put across branches and a single directory cut | The experimental implementation isolates allocation and avoids a full position map in each entry. It still needs a registration protocol and stable cross-branch inventory. It keeps table writes separate. |
+
 | One log per branch: the entry as the branch's next `__manifest` version, several commits per version | the shared put across branches | the same records, memtable and flush, with no new prefix and a one-object read; B branches make B puts per round where this RFC makes one; it needs no boundary on how many processes write a graph, so it is the shape to take if the supported topology is widened per branch |
 | One log per server | the graph-addressed layout | shares the put with no boundary on processes, since positions are local to a server; but a branch's state then depends on which machine owned it, a read must know the owner, and a migrated branch is a chain across machines' logs; the state belongs to the graph on the store, not to a server |
 | ADR 0068 as drafted | the shared put; `__manifest` | one record object per commit per branch, a complete fold it called a checkpoint, and a hint, with `__manifest` retired; composes with group commit only as one graph commit per batch, the second row; this RFC takes the form of its checkpoint, the complete fold, as the snapshot record, and its hint, and puts the records of every branch in one entry |
@@ -843,13 +846,13 @@ The local CLI refused serial uniqueness, cardinality and missing endpoint violat
 
 ### Recovery through the engine, 2026-12-28
 
-**What failed.** The [experimental publisher](../../crates/omnigraph-catalog/src/graph_log/publisher.rs) periodically writes an attached manifest to capture the catalog. This is the role of a snapshot in the proposal. A flush checkpoint serves a separate purpose by recording materialized table pins.
+**What failed.** The [earlier publisher](https://github.com/ModernRelay/omnigraph/blob/4e3eade620ffeb94db7f4810dca9e77402c12c01/crates/omnigraph-catalog/src/graph_log/publisher.rs) wrote a periodic catalog snapshot to an attached manifest before its log entry. A flush checkpoint has a separate purpose. It records materialized table pins.
 
 On main, a writer stopped after its attached manifest landed, before it submitted the log entry. It had received 13 successful replies since the saved cursor. A fresh read-only process exported 15 rows including the seed and replayed 14 commits. The last id matched the interrupted write. A sibling then received position 19 for a different commit. Both ordinary and read-only opens refused the graph. Reversing the branches produced a conflict at 21. Even the last acknowledged snapshot on that named branch became inaccessible. This establishes loss of access and progress. The experiment did not establish deletion of data.
 
 A reader may see a commit before its writer receives a reply. No other writer may then take its position. On `4e3eade62` both exports, both cursors and three historical row counts passed in the main case. A separate process then failed to append to main. A test that stops after the reads misses the failure.
 
-**How to reproduce.** Use the experimental publisher with Lance on a temporary local graph. Insert a common seed, fork a sibling and save both cursors. Append distinct keyed rows until a periodic catalog snapshot. Exit the writer before the snapshot, after the attached manifest lands, after the entry lands or after the reply. Interrupt each branch in turn and let either branch write first on restart. Repeat with a read-only observer before the first restart write.
+**How to reproduce.** Use the earlier shared log below with Lance on a temporary local graph. Insert a common seed, fork a sibling and save both cursors. Append distinct keyed rows until a periodic catalog snapshot. Exit the writer before the snapshot, after the attached manifest lands, after the entry lands or after the reply. Interrupt each branch in turn and let either branch write first on restart. Repeat with a read-only observer before the first restart write.
 
 The first trace above used merge tree `a2eeb99d7`, built from [upstream](https://github.com/ModernRelay/omnigraph/commit/4e3eade620ffeb94db7f4810dca9e77402c12c01) and the [implementation branch](https://github.com/ragnorc/omnigraph/commit/83b44216e86401140b9d63d601c401c62924686b) in that order. The runs used temporary exit hooks. The alternative layouts were isolated experiments. The counts describe coverage of these schedules. They say nothing about failure rates.
 
@@ -936,6 +939,18 @@ For an ordinary A-to-B update the fingerprint encoder processed 72 bytes with ei
 
 Even the age window allowed removal of 12 unrooted detached manifests and four abandoned stagings. Verify each promised snapshot and compare the planned removals with the physical versions gone. These runs kept every log entry and linked segment. They establish no right to retire an entry body.
 
+### Separating publication from partitioning
+
+**E1, E2, E4, branch:1, read:5.** [The branch log at `2b95e7e9d`](https://github.com/ModernRelay/omnigraph/commit/2b95e7e9d175b237c5744d1d07e96a3ec78cf8cd) changes two things. A periodic snapshot lands in the entry before the checkpoint writes its attached copy. Each branch lifetime also allocates positions independently. The earlier [inline snapshot](#recovery-through-the-engine-2026-12-28) fixed the periodic failure while retaining a single sequence. A different partition key alone leaves the order of the two writes unresolved.
+
+Repeat on that upstream build with temporary process exits on a local graph. Stop before the entry, after it, after the checkpoint copy or after the reply. Interrupt either branch. Read through a fresh read-only process, append to either branch first, check both, append to the other and reopen. **All 16 schedules passed.** The 96 export and feed comparisons matched, including row contents, ids and parent order. Historical reads returned the expected counts in 40 checks. Only the four exits before the entry omitted the pending write.
+
+The surviving manifest-first path matters. With a 1,024-byte history buffer, exit on the named branch after its first history spill lands but before the entry. A fresh poll reported a deleted and recreated branch. The test never changed the lifetime. Keep the [feed check](../../crates/omnigraph/src/changes/enumerate.rs) and require a single accepted head for both the first read and its later verification.
+
+**Addressing.** The registration on main and the start on the new branch can have the same number and head. In the review harness, substitute the start at the registration's path. Checking the number alone classified it as a different winner. Checking the native branch as well refused the mismatch. A late reply must be settled in the exact log that received the write. This check uses the existing header.
+
+**Choice of order.** Two independent writes need one order per branch. A graph-wide entry can also publish a group across branches and select every head at one cut. It couples their admission, capacity and recovery. With B active branches and one ready group per branch the theoretical saving is at most B − 1 publication puts per round. With one ready branch it is zero. The partitioned alternative must coordinate branch registration, merge inputs, retirement and the inventory cut. Compare both with the same admission rules and arrival times before fixing the format. Neither layout changes the public commit id or feed order.
+
 ### Delayed creates after entry retirement
 
 **E1, E4, reclaim:1.** A clean restart and a successful append missed a change to an earlier position. In the [catalog test fixture](../../crates/omnigraph-catalog/src/graph_log/publisher.rs), hold the conditional create for position 3. Return a timeout or a pending conflict. Let an identical copy, a publication with a different commit id, or one with the same id and different actor and time win. Advance to 40. Keep the winner, replace it with a tombstone or vacate the name. Then deliver the original request to the file store.
@@ -956,7 +971,18 @@ These local trials used tree `3f50def9d` from [the RFC revision](https://github.
 
 On `3f50def9d` the 24 cases using literal fixture ids repeated an id at positions 3 and 41 four times. Replace those labels with the [catalog's generated ids](../../crates/omnigraph-catalog/src/publisher.rs), which incorporate the parent's history block and slot as well as the proposal nonce. In 64 cases no full id repeated. Re-encoding the same intent at 3 produced the same bytes in all 16 comparisons. Deliberately sharing its nonce while changing actor and time produced different bytes. With unconditional admission the live and digest checks then repeated the nonce at 41 in four cases. An exact head condition prevented every second publication. The extra id check left the mismatch unresolved. The existing reader could resolve none of the tombstones.
 
-These are single-record catalog tests with no table changes. The unconditional call is a test control. Sharing an internal proposal across writers is deliberate. The experiment does not demonstrate duplicate client writes. Test a winning group with only some of the same requests, including a no-op receipt, before enabling automatic retries across groups.
+The retention tree `4b150beec` above stamps each entry with `published_at_ns`. Repeat with that publisher and add the id check on a live entry. In all 20 re-encodings the rows, fields, other headers and generated id matched. The timestamp differed every time. The live and digest checks permitted a second use of the nonce in four unguarded cases. No complete id repeated in 80 cases. Both catalog fixtures deliberately shared a proposal across writers and used empty table changes. Retain the original bytes even when the caller knows the exact intent.
+
+**Overlapping requests (write:3, write:7).** A separate file prototype used conditional creates, a typed assignment and indexed detached Lance 15 receipt versions. Race six calls with five ids against a group containing any ordered subset of three of them and an unrelated write. Vary the position of that write and optionally reuse a fourth id with different input. Change writers, advance the value, install the receipt base captured before the advance and retire the old entry bodies. Retry in a new process.
+
+Across 98 schedules, 94 recovered at least one earlier success. All 588 answers agreed with an independent serial execution, including head conditions, conflicting inputs and the repeated id. A second retry made no change. Two alternative plans exposed different errors.
+
+| Retry rule | Consequence |
+|---|---|
+| Issue fresh ids | Changed the commit count in 95 schedules. Reissued a previously successful operation as a write in 92. |
+| Retain receipts only for writes that moved the head | Lost six no-ops. Added six commits and changed 17 answers. |
+
+For example, two requests set the value to 1. The second succeeded without a change. After another writer set 7, evaluating the second request again would write 1. Charge for the receipt even when the head stays still. Repeat with the grouped engine publisher and the proposed mutation contract before enabling retries.
 
 ### What the next cleanup needs
 
@@ -1029,9 +1055,13 @@ Repeat with three retained targets on each branch at both exits. Request commit 
 
 A preparation can be superseded. Keep its refusal retryable and check the exact same requested commit against a fresh decision. A completion sets the floor even while all old bytes remain. A wider policy can protect more of the history that is still retained. It cannot revive a released commit. These runs used the existing [release protocol](../../crates/omnigraph-catalog/src/cleanup_release.rs) with separate processes taking turns. They did not put the decisions in the proposed WAL header or run concurrent reclamation.
 
+**Which decision bodies must survive?** Repeat the eight exits with each decision's per-lifetime map in a detached Lance version. Verify the exact version, transaction, count and content on reopen. Keep the existing release publication and change only how it stores the body. All eight schedules preserved the fork and cleanup outcomes above.
+
+Hide one version at a time, run a fresh plan and restore it. During preparation both the new preparation and the previous completion were necessary. After completion only the new completion was necessary for this plan. All 12 missing required versions stopped planning. All 16 omissions of superseded versions allowed it. A later plan alone cannot authorize deleting a version while a historical reader can still need it. These two-branch trials establish the dependency, leaving the WAL publication and size limit open.
+
 ### A thousand named branches
 
-**E4, reclaim:1.** On the same retention tree use the unchanged publisher and real table pins. Create seven batches of branches from main. Advance the first named branch once and main after each batch. The other 999 named branches inherited their heads. Read the [branch directory](../../crates/omnigraph-catalog/src/graph_log/log.rs) from the entry after each main write.
+**E4, reclaim:1.** On the retention tree `4b150beec` use its shared log and real table pins. Create seven batches of branches from main. Advance the first named branch once and main after each batch. The other 999 named branches inherited their heads. Read the [branch directory](../../crates/omnigraph-catalog/src/graph_log/log.rs) from the entry after each main write.
 
 | Named branches | Directory bytes in that entry | Whole entry bytes | Bytes in all entry files |
 |---:|---:|---:|---:|
@@ -1045,7 +1075,7 @@ At 1,000, planning found 1,001 branches and nine table roots. Cleanup removed on
 ## Rollout
 
 1. Establish the baseline on the supported Lance version. Keep the transaction file on the chain and on detached commits. An inline transaction can prove a detached pin. External records still need the object, and the [managed Blob validator](../../crates/omnigraph/src/blob.rs) still includes the manifest's opaque transaction filename. Evaluate omitting the file separately, including recovery and validator compatibility. The experimental log already reduced catalog work in the warm fixtures without that change.
-2. Move catalog publication to entries of one content commit. Keep data on exact detached table pins. Require the [restart regression](#recovery-through-the-engine-2026-12-28) before enabling this path. Establish managed handoff, named heads, exact id lookup, directory recovery, branch snapshots, release decisions and tombstones before removing the old head lookup. A detached write covers itself. Gate identified writes separately on the receipt protocol and its versioned interfaces. Measure the whole publication, including ownership checks and directory work.
+2. Move catalog publication to entries of one content commit. Keep data on exact detached table pins. Require the [restart regression](#recovery-through-the-engine-2026-12-28) for every publication path and the [partition comparison](#separating-publication-from-partitioning) before selecting a shared sequence. Establish managed handoff, named heads, exact id lookup, directory recovery, branch snapshots, release decisions and tombstones before removing the old head lookup. A detached write covers itself. Gate identified writes separately on the receipt protocol and its versioned interfaces. Measure the whole publication, including ownership checks and directory work.
 3. Allow eligible carried batches once all readers implement the masked scan, the memtable is disposable, saturation is safe and each covered commit has exact pins. Prove one entry put for an uncontended eligible group. Account for every other request separately.
 4. Group independent branches and eligible strict keyed inserts. Enable nonzero linger only with workload evidence. Compare every interior commit and refusal with serial execution. Keep merges on the same target serial until their correctness and cost gates pass. Do not mark the implementation complete while any required gate is open.
 
@@ -1054,6 +1084,8 @@ Each stop is meant to be safe on its own, and is so only once the open questions
 ## Unresolved questions
 
 The following decisions still require end-to-end evidence.
+
+- **Scope of ordering.** Compare [one shared sequence and one per lifetime](#separating-publication-from-partitioning) under the same grouping, restart and cleanup tests. Demand a measured gain on concurrent branches at the target latency before accepting graph-wide serialization.
 
 - **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed [two spills through table cleanup](#restart-and-table-cleanup-2026-12-29). The [combined trial](#linked-history-through-a-second-cleanup) kept both closing entries through interrupted cleanup and body retirement. Bound the inventory, history walk and recovery work together before choosing the layout.
 - **Takeover.** Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
@@ -1086,7 +1118,7 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 17. **Several carried images of one key** Addressed in the draft on 2026-12-26. Resolve the newest visible image, including deletion, before filtering. Compare scans and every index path at interior ordinals.
 18. **Two flushes of one branch that overlap** Addressed in the draft on 2026-12-25. Require the exact predecessor at admission and rebuild the uncovered suffix after a competing checkpoint (The WAL carries the write).
 19. **A fork above its parent's carried rows** Addressed in the draft on 2026-12-25. Register the child with the exact materialized pins for its selected commit. See The WAL carries the write.
-20. **A lost create that is the writer's own** Verified for the current experimental publisher on 2026-12-26. Read back even the first already-present reply before re-admission. A [held create](#delayed-creates-after-entry-retirement) confirmed the need to keep names occupied. Repeat digest read-back in the publisher with grouped commits and real collection.
+20. **A lost create that is the writer's own** Verified for the shared log on 2026-12-26. Repeated on the partitioned review harness with both the branch and position checked. Read back even the first already-present reply before re-admission. A [held create](#delayed-creates-after-entry-retirement) confirmed the need to keep names occupied. Repeat digest read-back in the publisher with grouped commits and real collection.
 21. **Commit numbers after a revert.** Withdrawn on 2026-12-22. The decision of 2026-12-20 removed the revert this entry was about: a move to or from the log format is a rebuild into a fresh root, which carries no history and so no commit number over (Compatibility and reversibility). The number is not reused.
 22. **The process's carried limit and another branch's rows** Addressed in the draft on 2026-12-26. Select nonempty owners in the exhausted dimension. Keep retained payloads independently reclaimable across branches. Test replay with pinned readers, an unavailable sibling and a request on an empty branch.
 23. **`log repair` on a local directory** Addressed in the draft on 2026-12-26. A delayed local repair overwrote the tombstone in the adapter trial. Require atomic conditional replacement or exclusive offline access. Verify refusal without that guarantee in the actual command.
