@@ -7,7 +7,7 @@ implementation: partial
 authors:
   - azimafroozeh
 created: 2026-11-26
-updated: 2026-12-28
+updated: 2026-12-29
 discussion: null
 supersedes: []
 superseded_by: []
@@ -19,7 +19,7 @@ blocked_on:
   - "Prove that only an accepted entry can expose a graph commit. After a writer exits, check exact reads, feed replay and subsequent writes on both branches. Repeat across catalog snapshots, history spills, schema and branch transitions, delayed requests and reclamation."
   - "Claim liveness under sustained load. Verify the bound after managed admission transfer and establish which deployments can enforce it. A bounded refusal alone cannot demonstrate a successful takeover."
   - "Idle branches. Validate recovery, release and directory costs on the graph publisher with 1,000 and 10,000 branches. Include churn, unavailable owners and saturated metadata."
-  - "Engine verification of shared change discovery for the feed, diff and fingerprints, the one-commit proof, compaction and collector roots over per-commit table versions that share a base and row-version stamp (The WAL carries the write)"
+  - "Verify shared change discovery with the actual flush writer through compaction and entry retirement. The synthetic shared-base writer exposed a stale replica. Compare each resumed replica with a pinned export and each incremental fingerprint with a full scan."
   - "Review gates below, including the six contract counterexamples. A specified rule needs an engine test before acceptance"
   - "Request identity. Specify the versioned input and output for each supported write and demonstrate safe retry across takeover, directory folding and reclamation. Bound the cost and settle retention before closing G7."
 ---
@@ -195,7 +195,7 @@ A checkpoint records the position covered, its predecessor and the exact table v
 
 Lance stamps a changed row with the version its commit read plus one. Sibling versions can give different images of one row, or even different keys, the same row id and stamp. Two consecutive graph commits can point to siblings. Graph descent alone then proves neither table descent nor transaction adjacency.
 
-Use [row identity discovery](../../crates/omnigraph/src/changes/row_identity.rs) to check the opened pins for both [diff and feed candidates](../../crates/omnigraph/src/changes/candidate_scan.rs) and [incremental fingerprints](../../crates/omnigraph/src/changes/fingerprint.rs). Preserve exact pin reuse. For a one-transaction shortcut, require the same table incarnation and dataset branch, a supported operation and a recorded `read_version` equal to the source's physical version. Reuse row ids and stamps only with proof of table descent. Without that proof, compare the two tables in logical order for a diff or feed and scan the target table for a fingerprint. Refuse if a pin is ambiguous or missing or the work exceeds the budget. A full scan can be expensive. Requiring a fixed row order might preserve ids for simple appends, but would restrict rewrites and still leave sibling updates with equal stamps.
+Use [row identity discovery](../../crates/omnigraph/src/changes/row_identity.rs) to check the opened pins for both [diff and feed candidates](../../crates/omnigraph/src/changes/candidate_scan.rs) and [incremental fingerprints](../../crates/omnigraph/src/changes/fingerprint.rs). Preserve exact pin reuse. For a one-transaction shortcut, require the same table incarnation and dataset branch, a supported operation and a recorded `read_version` equal to the source's physical version. Reuse row ids and stamps only with proof of table descent. Carry the recorded `read_version` with the verified pin so both readers can use the [same proof](#when-a-change-feed-misses-an-update) without reopening the transaction. Keep commit order and physical ancestry separate through compaction. Without that proof, compare the two tables in logical order for a diff or feed and scan the target table for a fingerprint. Refuse if a pin is ambiguous or missing or the work exceeds the budget. A full scan can be expensive. Requiring a fixed row order might preserve ids for simple appends, but would restrict rewrites and still leave sibling updates with equal stamps.
 
 Start a flush on reaching N uncovered commits or a carried limit, on pressure from a waiting admission, or when an operation needs the pins. After takeover resume an overdue flush before admitting new dependent work. A failed flush leaves coverage unchanged. Retry with bounded attempts and backoff even on an idle branch. Before authorized cleanup, cover the required prefixes under the cleanup exclusion. A losing attempt leaves detached versions subject to ordinary reachability checks. A carried write never waits for its own flush. A subsequent operation needing materialized pins may wait for that prefix.
 
@@ -897,6 +897,43 @@ In the first cleanup run, four comparisons used different sets of registered bra
 
 **Required regression (E1, E2, E4, read:5, reclaim:1).** Hold retention, branch lifetimes and access fixed. Check the commit id and branch at every occupied position, reopen each retained commit by id, compare exports and replay both original [feed cursors](2026-12-25-waiting-on-change-feeds.md#evidence-and-tests). Advance both branches from their exact parents on fresh handles and reopen again. Repeat for every path that publishes catalog state, including a second spill. Vary retention, takeover and delayed creates separately and check the specified refusals.
 
+### When a change feed misses an update
+
+**Table ancestry (E1, read:5, read:6).** A consumer applied every block, saved each cursor with its rows and reached `caught_up=true` with a stale row. The test used a temporary writer to produce the shared-base layout proposed for a flush. Ordinary sequential writes passed. The experiment used the engine's actual change readers on local Lance tables.
+
+Start with 32 people aged 0. Commit A changes one person's age to 1. B changes it to 2 and names A as its graph parent. For the control, stage B on A's table. For the experiment, supply the complete replacement row to B on the same table version A read. The two detached versions have different recorded transaction UUIDs. Both snapshots open with the correct data. On the shared base the changed row has the same row id and update stamp in both versions.
+
+| Read from A to B | Ordinary writes | Shared physical base |
+|---|---|---|
+| Commit changes, feed and diff with `change_lineage=off` | Update 1 → 2 | Update 1 → 2 |
+| The same reads with `on` | Update 1 → 2 | Empty |
+| The same reads with `verify` | Agreement | Refused on divergence |
+| Incremental fingerprint of B using A | Matches a full scan | Returns A's digest even though the full scans differ |
+
+The results held for the chain and the experimental log, in the writer process and on reopening. A real compaction C left B's logical data unchanged. The optimized A-to-C diff still missed the update. In a separate retention build, removing the common base while keeping both pins also preserved the error. Releasing A then produced the expected feed gap.
+
+**Consumer consequence.** Start from a baseline at A and poll one commit at a time. Reading B twice returned the same empty block and advanced the cursor. Restart from that cursor with the exact comparison. C correctly yielded an empty maintenance block. D changed another person and arrived intact. The replica still had age 1 for the first person. Replaying from A with exact comparisons or installing a new baseline at D repaired it. The new baseline delivered the next change once. A check of commit ids and cursors alone misses this failure.
+
+**Control and cost.** Two temporary readers required the verified child transaction to name the exact source version before skipping rows by stamp. One reread the transaction. The other kept its `read_version` with the verified pin at open or commit and passed the pin to shared change discovery. Both used the existing exact fallback without proof. Both returned the right changes and fingerprints. The second also passed the replica test with no added transaction read in the code path. No persistent field was needed.
+
+For an ordinary A-to-B update the fingerprint encoder processed 72 bytes with either reader design. For the ordinary A-to-C comparison after compaction, requiring a direct parent increased that work from 72 to 904 bytes. These are payload bytes on 32 rows. Measure longer histories before adding a bounded proof of transitive table descent. Repeat with the real flush writer and entry retirement before enabling this layout.
+
+**Builds.** On 2026-12-29 the compaction and replica tests used tree `ec22814b4` from [upstream](https://github.com/ModernRelay/omnigraph/commit/43cdbe2db2cdc9d635727c9082772b1cd74a8ca9) and [the review branch](https://github.com/ragnorc/omnigraph/commit/d03beacc5dc11d765e238c36c11385842361e83e). This tree refuses cleanup under the log. The pin cleanup test used tree `4b150beec` from [the recorded transaction change](https://github.com/ModernRelay/omnigraph/commit/9589a40492b7fce89265ee33c8bf8bd918fcb7c3) and [the retention branch](https://github.com/ragnorc/omnigraph/commit/83b44216e86401140b9d63d601c401c62924686b). The change discovery and fingerprint code was identical.
+
+### Restart and table cleanup, 2026-12-29
+
+**Publication (E1, E2, E4).** Repeat the [restart schedules](#recovery-through-the-engine-2026-12-28) on `ec22814b4` with the sibling writing first. The experimental publisher recovered in six of eight cases. In the other two the interrupted branch lost position 19 or 21 after the attached manifest landed and before entry submission. On main both exports and feeds still agreed after the collision, but main could no longer append. On the named branch the feed reported recreation even before the sibling wrote. No branch had been recreated. Putting the periodic snapshot in the entry passed all six applicable schedules. It removes the separate exit point.
+
+**History (read:3, read:5, read:7, reclaim:1).** Repeat on the linked prototype at `a2eeb99d7` from the earlier restart test. At each of two spills, stop each branch before entry submission, after publication or after the reply. Let the other branch write first. All 12 schedules passed. Each phase reopened the graph in a separate process.
+
+| Cleanup or read | Result across 12 graphs |
+|---|---|
+| Keep one plus 30 days | All 2,372 covered commit snapshots reopened by id before and after cleanup with identical registrations, resolved physical versions and row counts. Both exports and both original feeds matched. |
+| Keep one without the age window | The collector removed 2,336 detached table manifests. Both heads and the common fork point survived on each graph. Each interrupted branch returned the original cursor and exact first unreadable commit in a gap. Every sibling cursor still worked. |
+| Install a baseline on each branch, append and sweep again | All 24 baselines matched their exports and resumed at the exact successor. The sweep removed 24 more table manifests and retained both new heads and the fork point. |
+
+Even the age window allowed removal of 12 unrooted detached manifests and four abandoned stagings. Verify each promised snapshot and compare the planned removals with the physical versions gone. These runs kept every log entry and linked segment. They establish no right to retire an entry body.
+
 ## Rollout
 
 1. Establish the baseline on the supported Lance version. Keep the transaction file on the chain and on detached commits. An inline transaction can prove a detached pin. External records still need the object, and the [managed Blob validator](../../crates/omnigraph/src/blob.rs) still includes the manifest's opaque transaction filename. Evaluate omitting the file separately, including recovery and validator compatibility. The experimental log already reduced catalog work in the warm fixtures without that change.
@@ -910,7 +947,7 @@ Each stop is meant to be safe on its own, and is so only once the open questions
 
 The following decisions still require end-to-end evidence.
 
-- **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed two spills. It does not settle that format choice.
+- **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed [two spills through table cleanup](#restart-and-table-cleanup-2026-12-29). Repeat after actual entry retirement and with an interrupted release before choosing the layout.
 - **Takeover.** Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
 - **Idle branches.** Repeat the 1,000 and 10,000 branch directory and release trials on the graph publisher with real table pins. Verify that the idle uncovered head survives physical collection, stale installations lose, takeover can recover at capacity and short inventories refuse safely. Measure recovery work, including verified decisions, and bound full enumeration or provide explicit resumable progress.
 - **Request identity.** Prove the versioned input and answer for the first identified operation. Test current permission checks across schema and policy changes. Leave creation and other write kinds unsupported until they have their own replay proof. Test byte saturation, prolonged no-op traffic, two owners, lost responses, retirement, cleanup and migration to a fresh root. Quantify durable growth, index maintenance and privacy costs. Keep G7 open.
@@ -1043,3 +1080,4 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 - 2026-12-26. Retain transaction files and require detached versions for Blob-bearing tables. Schedule cold reads by distinct prior entries while retaining exact first parents. This supersedes the transaction skip prerequisite and eight coordinates per commit.
 - 2026-12-28. Require [one publication point](#from-preparation-to-publication) across snapshots and history spills. A sibling could take the position of a commit already visible to a feed reader. Require both branches to accept their next write after restart. Leave the physical history layout open.
 - 2026-12-28. Apply [recorded transaction verification](https://github.com/ModernRelay/omnigraph/pull/1823) to checkpoint pins. Keep the transaction file for external records and Blob validators. Verify table ancestry separately before reusing row stamps.
+- 2026-12-29. Keep [the verified table parent](#when-a-change-feed-misses-an-update) with the open pin. Test the resumed replica against a pinned export. Separate [table cleanup](#restart-and-table-cleanup-2026-12-29) from log entry retirement.

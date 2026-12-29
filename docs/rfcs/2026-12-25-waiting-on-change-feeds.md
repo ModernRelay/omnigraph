@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-28
+updated: 2026-12-29
 discussion: null
 supersedes: []
 superseded_by: []
@@ -201,6 +201,8 @@ Immediate polling alone is deployable and simpler but spends requests while idle
 
 **Writer restart (E1, E4, read:5).** In the [restart experiment](2026-11-26-graph-writes-through-one-log.md#recovery-through-the-engine-2026-12-28), the experimental publisher exposed a commit to a feed reader while its log position was still free. Save the cursor before the write, interrupt the writer and let a sibling append first. With the same branch lifetime, projection, permissions and retention, replay must reproduce the delivered prefix in order, with the same commit ids and images. Later commits may follow. Resume from the last completed boundary and verify that the next commit follows its exact parent. A consumer cannot repair a publication conflict by moving its cursor. Keep physical log positions out of the API.
 
+**Replica contents (read:5, read:6, read:7).** In the [shared-base experiment](2026-11-26-graph-writes-through-one-log.md#when-a-change-feed-misses-an-update), a synthetic writer made two consecutive commits refer to sibling table versions. A consumer durably applied each returned block and reached `caught_up=true` with one stale row. An empty block can legitimately represent maintenance or a filter. The reader must prove which rows changed before advancing. Test immediate and waiting reads by installing a baseline, applying one complete block at a time, reopening from the stored cursor and comparing the replica with an independent export at the same commit. Include a real update followed by an empty maintenance block. If a consumer already saved incorrect state, replay from an earlier retained cursor with its matching state or install a new baseline.
+
 At `b66557a2df45`, a served [change feed](../../crates/omnigraph-server/tests/integration/data_routes.rs) rejected each of `after`, `branch_id`, `wait_ms` and `max_commits` as an unknown parameter with HTTP 400. Omitting the selector after a write returned an empty caught-up page. The saved cursor delivered the missing commit. The existing `start=after:K` returned no block after that commit. Sending the next contract number to the existing server returned `api_contract_mismatch` with its current contract.
 
 In a separate run, retaining 128 successful feed responses exhausted the default read observers. The next read received 429 while a load committed. Releasing one response restored reads. Keeping just one response prevented a serving transition from draining until release. Dropping a result receiver with a paused read producer still held the only observer in a one-slot runtime. The observer was released when that producer finished. These probes used immediate reads and controlled pauses. They establish ownership costs. They do not qualify a waiting server.
@@ -311,3 +313,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-26. Filter by membership on either present image. Leave general query maintenance and event-specific conditions outside the first transport.
 - 2026-12-26. Require settlement of earlier destination writes before reporting delivery even when the new projection matches. A stale conditional update succeeded after a no-op with an unchanged head.
 - 2026-12-28. Add [replay across a writer restart](#evidence-and-tests) to the immediate and waiting read criteria. A commit observed before its writer receives a reply must remain replayable under the same access and retention conditions.
+- 2026-12-29. Check the [resumed replica](#evidence-and-tests) against an independent export. A cursor can reach the correct commit after a reader missed a row.
