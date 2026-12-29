@@ -354,7 +354,7 @@ this page promises.
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
 | **maintain** | all heads | physical state, never an answer `G3` | graph is held; the branch moved since it began | what is out of shape |
-| **reclaim** | all branches | removes commits | consent missing; graph is held | history removed |
+| **reclaim** | all branches | removes commits | consent missing `G17`; graph is held | history removed |
 
 Not allowed (`E6`) and over a limit (`E5`) apply to every kind and are not
 repeated in the table. The cost column restates invariant 11 for each kind;
@@ -733,6 +733,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 | `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
+| `G17` | `reclaim.refuses`; Boundary, Failures covered | `cluster apply` removes every graph its source no longer declares and asks for no consent, at any door. An identity needs its deployment grants and the graph's `read` and `schema_apply`; a direct caller needs no permission on a graph with no applied policy. The plan that reports the removal is optional | [Consent for graph removal](../rfcs/2026-12-29-consent-for-graph-removal.md), draft |
 
 ## Decisions
 
@@ -800,7 +801,7 @@ says so in its contract line.
   A caller, an agent included, may make a valid but wrong change: it stays
   recoverable from history (`write:4`) until `cleanup` removes it. `cleanup`
   and removing a graph are the only operations that cannot be undone, and
-  they are guarded by consent.
+  they are guarded by consent `G17`.
 - **Time.** No promise about what is seen or in what order depends on a
   clock. Clocks are used for timestamps, for `now()` in a query, for
   `cleanup --older-than`, for the seven-day orphan rule, which reads each
