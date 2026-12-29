@@ -19,23 +19,25 @@ blocked_on:
 # RFC: Native writer recovery on the original storage
 
 Contract: keeps `E1`, `E2`, `E3`, `E4`, `E5`, `E6`, `E7`, `read.changes`,
-`read:2`, `write:8`, `merge:1`, `branch:1`, `branch:4`; changes `write:7`,
-`G2` and `D7`
+`read:2`, `write:8`, `merge:1`, `branch:1`, `branch:4` and the gap `G7`.
+Changes `write:7`, `G2` and `D7`.
 
 ## Summary
 
-After a crash, a new server can serve the same storage at once. It takes each
-branch over the first time it uses that branch:
+After a crash, a new server can serve the same storage once it has claimed
+`main`. It takes over ordinary named branches at first use.
 
 - **A write takes the branch over by itself.** It records the server's
-  generation in a row that every publication already rewrites. It sends no
-  extra request and makes no extra version.
+  generation in the same version as the write. A branch with only an
+  inherited row may need one extra read of `main`.
 - **A request that only reads the branch's head claims the branch first**, if
   a request of an earlier server could still be on its way there. A claim adds
   one version to the branch, at most once per server start.
 
-The promise: **once a server has answered from a branch, nothing that an
-earlier server sent can change that branch.**
+**Once a server publishes on a branch or answers from its settled head,
+no earlier admission can publish on that branch lifetime.** A branch
+deleted and recreated under the same name has a new lifetime. Branches
+with an explicit writer epoch keep their existing holder check.
 
 `main` keeps the claim that it gets at every start today. The server touches
 no other branch at startup. There is no recovery mode, no list of branches and
@@ -71,11 +73,10 @@ settles two cases that the decision left out:
 
 ### A read needs it as much as a write
 
-[`E4`](../dev/contract.md#rules-for-every-operation) tells a caller with an
-unknown outcome to settle it by reading history. A crash leaves exactly such
-callers. One of them reads the branch, does not find its write and sends it
-again. That is right only if the first write can no longer land. A takeover
-that waits for the next write comes too late for this caller.
+[`E4`](../dev/contract.md#rules-for-every-operation) tells a caller who
+lost a reply to look for its own mark in history. That check needs a
+settled head. Otherwise the original write can still land after the caller
+has checked. Waiting for the next write to take over comes too late.
 
 ### A claim is not free
 
@@ -98,30 +99,69 @@ still does not hold back the others.
 
 | Event | What happens |
 |---|---|
-| The first write to a branch | Nothing new |
-| The first request after a start that only reads a branch | It can wait for one claim. Requests that arrive together share it |
-| The claim fails | That request is refused with a typed error and can be sent again. Other branches are not affected |
-| A write has an unknown outcome after a crash | Read the branch on the new server. A write that is not there never will be |
-| The old server wakes up and writes to a branch that the new one has used, or deletes it | `writer_fenced` with both generations, as on `main` today. The old server then stops serving |
-| A direct command writes to a named branch of a stopped cluster | It needs no `--claim`, as today. A write to `main` still does |
+| The first write to an ordinary named branch | Its publication takes over the branch |
+| A named branch already has an explicit writer epoch | Only the current holder may use it for a settled read or a write. Otherwise the request returns `writer_fenced` |
+| The first read of an ordinary branch's current head | It can wait for one claim. Requests that arrive together share it |
+| The claim fails | Refuse that request with a typed error. A retry cannot acquire an explicit epoch. Other branches remain available |
+| A write has an unknown outcome after a crash | Check the original branch lifetime and the caller's mark before deciding whether to retry |
+| The old server wakes up and tries to write to or delete a branch the new one has settled | `writer_fenced` with both generations, as on `main` today. The old server then stops serving |
+| A direct command writes to an ordinary named branch of a stopped cluster | It needs no `--claim`, as today. The flag still applies only to `main` on cluster graphs |
 
 - **Send clients to the new server.** Until the old one learns that it was
   replaced, it can answer reads from memory.
-- **To settle a write, read the branch that it went to**, for example its
-  commit list. A lookup by commit ID is what a caller is told to use today. It
-  claims nothing, so "not found" settles nothing.
-  [Section 2](#2-a-request-that-only-reads-claims-first) lists the other
-  requests of that kind.
-- **To settle a whole cluster, read each live branch once.**
-- **The claim is the server's own act**, like the one on `main`. It asks no
-  permission of the caller, adds no commit and moves no head. A request that
-  policy refuses never causes one.
+- **A first read can fence an earlier writer.** The server does this only
+  after authorizing the request. This adds no commit and moves no head.
+  [Section 2](#2-a-request-that-only-reads-claims-first) lists the reads
+  that leave the branch unsettled.
+
+### When a reply is lost
+
+The caller starts a fresh history read on the successor. A mark unique to
+the attempt proves the write landed. To establish absence, verify the
+original branch lifetime and check every page from the settled head back
+to the last known head before the attempt. If the lifetime, mark or
+coverage is uncertain, keep the outcome unknown. Never replay automatically
+on a miss. This check is specific to the lost reply. Server startup
+requires no history walk.
+
+For example, a write on `feature` can reach `main` through a merge before
+someone deletes and recreates `feature`. The new branch's history can omit
+that write. Sending it again can apply the change twice. The fence stops
+late publication on the original lifetime. Client retries still follow
+[`G7`](../dev/contract.md#gaps).
 
 ## Design
 
 Each server start and each direct writing command is an ***admission***. The
 cluster ledger gives every admission a ***generation***, a number that only
 rises. "Earlier" means a lower generation.
+
+An **ordinary named branch** has a resolved writer epoch of zero. A fork
+inherits its source's row, but that row names a different native branch
+and resolves to zero on the fork. Key all cached decisions and shared
+claims by graph root, native branch lifetime and admission.
+
+### Explicit writer epochs
+
+For a named branch at epoch `E > 0`, require this process to hold `E` on
+that lifetime under the current admission before publishing data or
+answering from a settled head. A newer generation or a clean stop alone
+cannot confer ownership. If the holder check fails, return `writer_fenced`.
+The tombstone has its own rule in section 3.
+
+The admitted process can take over through the existing explicit
+[`claim_branch_writer_with_outcome_as`](../../crates/omnigraph/src/db/omnigraph.rs)
+with `branch_claim` authorization, separately from the user request and
+before taking its gates. The existing holder gets `AlreadyHeld` without
+writing. For a takeover, pin the native lifetime and the first observed
+epoch throughout the attempt. Publish `E + 1` with the current admission.
+Install the holder only after proving that exact claim landed. A lost
+reply requires checking the attempted version and attempt ID. A competing
+claim fences the loser. Never raise its expected epoch on retry.
+
+This keeps the embedded API's explicit claims intact. The cluster CLI
+cannot take over a named branch with `--claim`. Neither a read nor a
+retried write initiates an explicit claim.
 
 ### 1. Every write records its generation
 
@@ -135,8 +175,9 @@ branch's rows will fill it:
 
 The publisher already loads this row, checks it on every attempt and writes it
 back with the branch's other rows (`publish_attempts` in
-`crates/omnigraph-catalog/src/publisher.rs`). So the write sends the same
-requests and makes the same version. The epoch does not change.
+`crates/omnigraph-catalog/src/publisher.rs`). Recording the generation
+adds no version and leaves the epoch unchanged. Section 4 covers the
+extra read a new branch can need.
 
 The check exists too. `assert_writer_epoch` refuses a publisher whose
 generation is below the recorded one. After the new server's first write:
@@ -165,12 +206,12 @@ request on a named branch
         +-- not settled ----> claims, then answers
 ```
 
-A branch is settled when its row holds a generation of at least
-`unsettled_before` (section 5), or when this server registered the branch
-(section 4). It stays settled for as long as the server runs, so the server
-remembers it. A branch that is deleted or not ready answers as it does today. A
-direct writing command follows the same rule with its own generation. On `main`
-it keeps today's rules.
+For an ordinary named branch, first reject a generation above this
+admission's. A matching lifetime's row at or above `unsettled_before`
+(section 5) then proves settlement. So does registration by this server
+(section 4). A deleted or unready branch answers as it does today.
+A direct writing command follows the same rule with its own generation.
+On `main` it keeps today's rules.
 
 The claim publishes the next version with the same rows and the server's
 generation. It differs from today's claim in two ways:
@@ -185,18 +226,21 @@ generation. It differs from today's claim in two ways:
   merge that loses its version to a claim takes the next one, because a claim
   does not move the head that they check.
 
-If an old request wins the version first, the claim loads it and takes the
-next one. The request answers from the version that the claim made, so it sees
-that write. Attempts are bounded as for any publication. Requests of one server
-that need the same claim share it. A write that ended without a commit is
-prepared again if the claim found a new head. Each claim is logged and counted.
+On conflict, reload the same lifetime and repeat the checks. A winning
+tombstone gives `branch_deleted`. A changed lifetime, a competing explicit
+epoch or a higher generation stops the claim. If an older write won, claim
+the next version and answer from the resulting view, including that write.
+If this admission already settled the branch, reuse that result. Attempts
+are bounded as for any publication. Concurrent requests share the claim.
+If a write produced no commit and the claim found a new head, prepare
+the write again. Log and count each claim.
 
 These requests claim nothing, and their answers promise less:
 
 | Request | Why |
 |---|---|
 | A read or a lookup by commit ID | A commit that is found on a branch does not depend on its head. A lookup that finds nothing has read the head of every live branch, so "not found" is not final |
-| `branch list --detailed` | It reads every head. Its `held` field will mark the branches that this server has taken over |
+| `branch list --detailed` | It reads every head. `held` reports explicit epoch ownership. It cannot prove that a write was absent |
 | `cleanup` | It reads every head to decide what to keep. It keeps the files of a write that can still land |
 | A load check and a merge dry run | They promise to write nothing. Their result can change before the real run anyway |
 | A direct read-only command | It has no admission |
@@ -205,8 +249,8 @@ These requests claim nothing, and their answers promise less:
 
 A delete ends a branch with a tombstone on the branch's own chain. The
 tombstone checks nothing today (`EpochAssertion::None`). It will check the
-generation and still ignore the epoch. The attempt already loads the row, so
-the check sends no request.
+generation and still ignore the epoch. The attempt already loads the row.
+Section 4 applies when that row belongs to the parent.
 
 A tombstone that lands before the new server uses the branch counts as a
 delete that happened. Readers get `branch_deleted`, and the next
@@ -268,10 +312,16 @@ Two cases would lose a crash, so each needs a rule:
   it. The storage scope counts a numbered manifest as settled, although it
   "can still win and publish late" (`KeyClass::Immutable` in
   `crates/omnigraph-storage/src/scoped.rs`). A server that stops with one
-  writes its own generation plus one. The scope has a flag for an unanswered
-  manifest write (`hold_transaction_deletes`). It also stays set after a second
-  attempt settled that write, so it errs toward more claims. An owner whose
-  storage is not tracked leaves no number.
+  writes its own generation plus one. In
+  [`release_settled`](../../crates/omnigraph-cluster/src/store.rs), close
+  the original I/O scope and await `wait_idle()`. Preserve the existing
+  refusal on uncertain mutable requests. **Then** sample
+  `hold_transaction_deletes` on that same scope before writing the release
+  record. A cancellation during the drain can set the flag as the last
+  request drops. The fresh scope used to write the lock cannot see it.
+  If clear, carry forward `unsettled_before`. A flag left set after a
+  successful reissue merely costs extra claims. Untracked storage leaves
+  no number.
 - **A start that is refused.** It can replace a silent owner's record, be
   refused before it stamps the ledger, and release the lock
   (`acquire_with_store_checked` in `crates/omnigraph-cluster/src/admission.rs`).
@@ -302,10 +352,11 @@ removes it.
 
 The pull request for phase 1 changes [the contract](../dev/contract.md):
 
-- `write:7`: "nothing bounds how much later it lands" gains "until a newer
-  server has answered from the branch; after that it never lands".
-- `G2`: a displaced server "can still delete a branch" becomes "can still
-  delete a branch that the newer server has not used".
+- `write:7` gains a bound. An earlier admission cannot publish on the same
+  lifetime after its successor publishes or answers from the settled head.
+  The exempt reads in section 2 give no such guarantee. `G7` stays open.
+- `G2` limits a displaced server's delete to a branch the successor has
+  yet to settle.
 - `D7`: the first read of a branch can wait for its claim.
 - The `branch` row of [the kinds](../dev/contract.md#kinds-of-operation) gains
   the claim that a server makes before its first answer from a named branch.
@@ -324,8 +375,8 @@ which is a draft too:
   branch over with its first use.
 - "No other path writes the row" holds for the epoch. Every publication writes
   the generation.
-- Its open question is who may take over a named branch after a restart. The
-  answer is the admitted server.
+- The admitted server settles ordinary named branches. Existing explicit
+  epochs still require the [authorized claim](#explicit-writer-epochs).
 
 Standalone graphs have no admission. They keep the explicit claim and every
 other rule of that RFC.
@@ -338,12 +389,10 @@ does not look at the ledger, at a lease or at `main`. So each branch needs one
 new version of its own. The cheapest one is a version that was going to be
 written anyway.
 
-**The first use is early enough.** Until the new server has answered from a
-branch, nobody can tell whether an old write landed before the restart or
-after it. Both are correct, because its caller never got an answer. The order
-starts to matter with the first answer. Taking the branch over earlier buys
-nothing and costs a version on every branch that nobody uses. Work should
-follow the branches in use, not everything that is stored (invariant 11).
+**The first use is early enough.** An old write can win before the first
+settled answer. That answer must then include the write. A caller cannot
+draw the same conclusion from a listing or a dry run. Claiming every branch
+at startup would also charge one version for each unused branch (invariant 11).
 
 **One rule covers every case.** A crash, a clean restart, a direct command and
 an old server that wakes up all follow it: the higher generation takes the
@@ -351,7 +400,7 @@ branch and the lower one is refused. Phase 2 notices a clean stop only to save
 claims. A recovery mode would be a second path that runs only after a crash,
 and so the least tested one.
 
-**A generation, not an epoch.** The epoch says which process holds a branch.
+**Why keep epoch zero?** The epoch says which process holds a branch.
 Above 0 it refuses every process that holds nothing. If the first write raised
 it, the next server and every direct command would be refused on that branch
 until they claimed it. A generation only rises, so a newer admission passes
@@ -387,14 +436,16 @@ SlateDB makes a new writer check its epoch
 
 ### What it costs
 
-Extra versions on one named branch, per server start:
+The table counts extra versions on one ordinary named branch per start,
+assuming an uncontended claim. An explicit takeover at a nonzero epoch
+still costs its own version.
 
 | The branch | Claim every live branch at start | Separate claim at first use | This RFC |
 |---|---|---|---|
 | is not used | 1 | 0 | 0 |
 | is written first | 1 | 1 | 0 |
 | is read first | 1 | 1 | 1 |
-| is read first after a clean stop, with phase 2 | 1 | 1 | 0 |
+| is read first with a generation that passes the phase 2 check | 1 | 1 | 0 |
 | is created by this server | 1, before its first write | 1 | 0 |
 
 Each extra version also costs the requests of a claim. On `main` those are 2
@@ -423,8 +474,8 @@ The design trades these things for that:
 - **2 and 4, one publication.** The generation travels in the commit's own
   publication. A claim is a control fact, as today. It changes no table
   pointer, schema contract or lineage.
-- **3, one coherent view.** An answer uses one view, taken at or after the
-  claim. It holds every old write that landed, and no later one can follow.
+- **3, one coherent view.** A settled answer uses one view taken at or
+  after settlement of that lifetime, including any earlier write that won.
 - **5, crash convergence.** There is no side record of an effect. The number in
   the lock names admissions, and nothing is replayed from it.
 - **6, stable identity.** The row counts only on the native branch it names.
@@ -459,12 +510,6 @@ on every backend. No list of branches is stored. No invariant is weakened.
 - **A graph still belongs with its ledger.** An older ledger, restored alone,
   would hand out generations that the branches have already passed. That is
   true for `main` today.
-- **The proposed graph log needs one more step.** For a write and a claim it
-  gives what the rule needs: the next number has one winner. A delete there has
-  two numbers. It writes a `__manifest` version first and a log entry second
-  ([`GraphLogCommit`](../../crates/omnigraph-catalog/src/graph_log/publisher.rs)).
-  A claim that writes only an entry does not stop an old tombstone. The log must
-  close that before it ships.
 - **Phase 2 adds one lock state**: released, with the number. It needs its own
   lock version, as the leased state did, and older builds refuse it. No cluster
   is rebuilt, because every start rewrites the lock and a record without the
@@ -474,6 +519,29 @@ on every backend. No list of branches is stored. No invariant is weakened.
 
 Read-through clones, offline lock recovery, damaged storage and several
 servers at once stay outside this RFC.
+
+### Graph log (WAL)
+
+Qualify the manifest publisher first. Keep recovery on the
+[experimental graph log](https://github.com/ModernRelay/omnigraph/pull/1714)
+disabled until a claim and **every** competing publication have one
+durable order on the affected lifetime.
+
+[`GraphLogCommit`](../../crates/omnigraph-catalog/src/graph_log/publisher.rs)
+appends a claim directly to the log. It writes a manifest first for a
+history spill, a schema contract or a branch row, including registration,
+retirement and a tombstone. A crash between those writes can leave the
+manifest visible to one reader while another sees the log claim. A
+checkpoint copied from an already accepted entry has a different order
+and cannot establish safety for these cases.
+
+Before enabling takeover, show that an earlier publication either wins
+and is included in recovery or loses and can never become visible later.
+Resolve an ambiguous append at its original log, native lifetime and
+position. Compare the complete attempted entry, including the whole group,
+with the stored bytes or their retained digest. Keep the position occupied
+against delayed creates. If the evidence is insufficient, leave the
+outcome unknown and refuse to serve that branch.
 
 ## Alternatives
 
@@ -513,23 +581,27 @@ Extend the [existing owners](../dev/test-ownership.md):
 
 | Owner | Required evidence |
 |---|---|
-| Catalog `tests.rs` and engine `failpoints.rs` | Hold a write, a merge, an index build and a tombstone of the old server. Deliver each before and after the new server's first use, by a write and by a read. Refuse the old server's retry. Refuse its write, claim and delete on a branch that was registered after it was replaced. A claim moves no head, adds no commit and leaves the epoch at 0 |
+| Catalog `tests.rs` and engine `failpoints.rs` | Hold a write, a merge, an index build and a tombstone of the old server. Deliver each before and after the new server's first use, by a write and by a read. A winning tombstone must stop a pending claim. Refuse the old server's retry and its write, claim and delete on a new branch. An ordinary claim moves no head, adds no commit and leaves the epoch at 0 |
+| Engine `failpoints.rs` | Restart over an explicit epoch. Refuse takeover by a read, a write or a denied claim. Race two authorized claims from the same epoch and lose the winner's reply. Verify one increment, exact read-back, a fenced loser and a successful write by the winner. Repeat with the name reused |
+| Server and CLI history tests | Lose a write's reply, merge the branch elsewhere, delete and recreate it. The new history cannot settle the original request. Repeat with a partial page, a cursor from before recovery and a missing commit lookup. Check a fresh, complete read of the original lifetime as a positive control |
 | Engine `integration/branching.rs` | Requests that arrive together share one claim. A merge source, a fork source, a proposal, its drop and a write without a commit each claim. The requests that section 2 exempts do not. A first read does not wait for a running merge into its branch, and neither refuses the other |
 | `forbidden_apis.rs` | `branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder` changes on purpose. The epoch keeps one writer. The generation gets a second one, the publisher |
 | `lance_surface_guards.rs` | A clone onto an existing dataset is refused and changes nothing |
-| Cluster `state_lock.rs`, `admission.rs` and their fault tests | Phase 2: each row of the lock table, a stop with an unanswered publication, an owner without tracked storage, a start refused before its stamp, and a forced unlock |
+| Cluster `state_lock.rs`, `admission.rs` and their fault tests | Phase 2 covers each row of the lock table, untracked storage, a start refused before its stamp and a forced unlock. Cancel the last pending manifest write during shutdown drain. Verify the released number advances, then deliver the delayed write on either side of the successor's first claim |
 | CLI `cli_cluster_e2e.rs` | Crashes and clean restarts in turn, on a cluster with named branches. A direct command writes to one without `--claim`, and the next server takes it back. Repeat with a held request on a named branch in the [AWS qualification](../dev/native-s3-qualification.md#manual-release-qualification) |
-| DST, on today's `__manifest` chain | Crash, clean stop, refused start and late delivery among random operations on named branches. One oracle: after server *n* has answered from a branch, no publication of an admission below *n* lands there |
+| DST, on today's `__manifest` chain | Crash, clean stop, refused start and late delivery among random operations on named branches. Once admission *n* publishes or answers from a settled head, no earlier admission can publish on that lifetime. Exempt reads must leave the race open |
+| Graph log harness, before WAL takeover | Crash between manifest and entry for each case above. Race the claim in both orders. Reopen independently and compare head, lifetime, export and change feed. Also test a wrong log at the same position, a partial group match and a delayed create after retirement of an entry |
 | [Format tests](../dev/testing.md#internal-format-tests) | Phase 1: the stored declaration of `WriterEpochRow` does not change, and the released 0.18.1 server writes to a branch at epoch 0 with a generation and keeps that generation. Phase 2: a registry entry, a writer specimen and refusals for the new lock version |
 
 Cost acceptance, as rows of the golden for a server that holds `main`:
 
-- The first write to a named branch sends the requests that the same write
-  sends today and makes one version.
-- The first read of an unsettled branch adds one claim. The next one adds
-  nothing.
-- A delete adds nothing.
-- No existing row changes.
+- The first write on an ordinary named branch takes no extra version.
+  With a matching generation or a known current `main` row, the write and
+  delete each add zero requests. Measure the inherited row separately.
+  Allow one extra read of `main` per uncontended attempt in section 4.
+- The first read of an unsettled ordinary branch adds one claim. The
+  next one adds nothing.
+- Keep existing counts outside those cases. Measure explicit claims separately.
 
 ## Rollout
 
@@ -538,11 +610,12 @@ Cost acceptance, as rows of the golden for a server that holds `main`:
    branches. Then add the claim before a first answer. Every start treats all
    earlier admissions as unsettled. The documents of section 7, the operator
    guide and the agent skill change with it.
-2. **Phase 2. The number in the released lock record.** It removes the claim
-   after a clean stop. It adds a lock state, so ship it only if the claim count
-   of phase 1 shows that it pays.
+2. **Phase 2. The number in the released lock record.** It saves claims
+   after a clean stop when the branch passes the check in section 5. Ship
+   it only if the claim count of phase 1 shows that it pays.
 
-Each phase is safe alone. `implementation` moves to `partial` after phase 1.
+Phase 1 stands alone. Phase 2 requires phase 1. `implementation` moves to
+`partial` after phase 1.
 
 ## Unresolved questions
 
@@ -563,3 +636,7 @@ Each phase is safe alone. `implementation` moves to `partial` after phase 1.
   the `creating` state of a registration, the reservations in the operation
   record and the named `--claim` for direct commands. The open question about a
   late initial clone is answered by Lance 15, which refuses it.
+- 2026-12-29 — Limited the guarantee to a settled branch lifetime. Kept
+  explicit epochs under their holder check, required the original I/O
+  scope to drain before saving the clean-stop number, and separated WAL
+  qualification from the manifest path.
