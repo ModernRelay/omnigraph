@@ -112,7 +112,7 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 2. Resolve the selector once and poll from that boundary. Return any progress, continuation, refusal or incomplete catch-up immediately. If idle, register for a branch wakeup and recheck accepted history before sleeping. A periodic bounded probe covers missed notifications and writers in other processes. Notifications are hints. Release the snapshot, storage work and writer gate before sleeping. Keep the admitted request and its bounded response ownership.
 3. On wake or expiry recapture current graph state under the admitted serving view and poll from the same boundary. Keep the policy admitted for this request under E6. Check the requested branch and each authoring branch under that policy before deriving changes. At a denial return completed blocks with progress only up to the denied commit, or refuse if it comes first. Each new request, including a continuation, requires fresh admission. Bound the wait by the remaining credential lifetime and refuse on expiry. Account for the wait through the last owner as described below, including after disconnect. A lost notification may increase latency only.
 4. Follow `next_page_token` immediately with the same scope. Persist only the terminal `cursor` with the corresponding effects. On failure resume from the last durable cursor. Preserve the first-parent sequence, including a merge's net change. Use cursor equality only to detect unchanged progress. Never order cursors or graph commit ids.
-5. On a retention gap or schema boundary stop at the last complete commit. Validate a fresh mapping before atomically replacing the projection from a baseline. Surface policy denials and a changed branch lifetime to the operator. Never silently substitute a new branch of the same name.
+5. On a retention gap or schema boundary stop at the last complete commit. For a retention gap, name the [first change that cannot be derived](#resuming-after-cleanup), even when its own snapshot survives. Echo a durable cursor only if the request supplied one. Validate a fresh mapping before atomically replacing the projection from a baseline. Surface policy denials and a changed branch lifetime to the operator. Never silently substitute a new branch of the same name.
 
 An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect the accepted page through its final batch. The next page can encounter reclamation. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
 
@@ -249,6 +249,21 @@ At `1b4dc8ddb5b1` the Rust SDK ran with both the chain and test log catalogs. A 
 
 A disposable transport prototype at `f058f13c` passed the same commit budget through the existing poll command and HTTP handler. The direct and served CLI tests agreed with one change per page and one commit per page while a second commit waited. The HTTP test split a two-row commit across requests, advanced to the next commit from the terminal cursor and counted an empty filtered block. It accepted 512 and refused zero, 513, malformed and duplicate values. OpenAPI generation passed. These checks cover the budget alone. The proposed read name, waiting and query handoff remain unimplemented.
 
+### Resuming after cleanup
+
+**read:5, read:7, reclaim:1.** A consumer can resume **after** the oldest surviving snapshot even if the feed can no longer produce the change **to** that snapshot. The change also needs the preceding state. When commit 287 was the oldest of four retained snapshots, a cursor after 286 reported 287 as the first unreadable change. A cursor after 287 delivered 288.
+
+Use the [two-spill prototype](2026-11-26-graph-writes-through-one-log.md#linked-history-through-a-second-cleanup) on `4b150beec`. Append two rows per commit for 290 commits. Save each boundary and a page token after the first row of the next commit. In a new process at each stage, test every start from 1 through 289 with [one commit per page](../../crates/omnigraph/src/changes/model.rs). Compare a cursor, an explicit start after that commit and the page token. Run once on main and once on a named branch.
+
+| Stage | Starts that delivered the next commit | Starts that returned a gap |
+|---|---|---|
+| Before cleanup | 1–289 | None |
+| Keep the last four | 287–289 | 1–286 |
+| Replace the eligible log bodies | 287–289 | 1–286 |
+| Append once more and repeat cleanup | 288–289 | 1–287 |
+
+All three selectors agreed on the boundary. The 1,782 successful reads returned the expected parent, child, rows, final cursor and catch-up flag. Each resumed page finished exactly the original pair of rows. All 5,154 gaps named the correct next commit and returned the input cursor only for a cursor request. These are immediate engine reads on local files. Repeat across wait, wakeup and transport pagination before enabling the proposed interface.
+
 ### Destination measurements
 
 A local CLI experiment with Omnigraph 0.18.1 on macOS arm64 compared three existing paths. Each run began with a fresh keyed type containing a string and an integer. Each published one insert, one delete and the updates shown. All 72 runs checked every final row and one complete target block with the expected ids, operations and values. Times are median milliseconds from the first write command through target publication. They include CLI startup, branch creation and staging where applicable. Input materialization, journal I/O, source reads, verification and branch deletion are excluded.
@@ -314,3 +329,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-26. Require settlement of earlier destination writes before reporting delivery even when the new projection matches. A stale conditional update succeeded after a no-op with an unchanged head.
 - 2026-12-28. Add [replay across a writer restart](#evidence-and-tests) to the immediate and waiting read criteria. A commit observed before its writer receives a reply must remain replayable under the same access and retention conditions.
 - 2026-12-29. Check the [resumed replica](#evidence-and-tests) against an independent export. A cursor can reach the correct commit after a reader missed a row.
+- 2026-12-29. Test the [same retention boundary](#resuming-after-cleanup) with a cursor, an explicit commit and a page token. A partial change gives no durable progress.
