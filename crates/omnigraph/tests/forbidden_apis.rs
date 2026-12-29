@@ -1066,8 +1066,11 @@ gateway_surfaces! {
     "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's one `__manifest` version CAS of an attempt, between the two seams of the lost-acknowledgement window; the chain's commit point calls it for a claim")) => [
         "merge_rows",
     ],
-    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment, a schema contract or a checkpoint, then appends its own entry over the version")) => [
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment or a schema contract, then appends its own entry over the version")) => [
         "write_version",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("a second catalog implementation's checkpoint: rows its log already holds through a position, written as the anchor's next version with the mark of that position, after the entry that committed them; a copy and no commit, so it crosses no publish seam, has no read-back, and its failure fails no publication")) => [
+        "write_checkpoint",
     ],
     "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's config-only `__manifest` version of a row intent, the loaded fragments named again, and, where the put returned no answer, the read-back of the version it attempted by the intent's entries; the chain's commit point calls it for a branch row, and a second catalog implementation's too, then appends its own entry over the version")) => [
         "write_row",
@@ -6648,7 +6651,7 @@ const FIRST_READER_FILE: &str = "omnigraph-catalog/state.rs";
 
 /// How often each file that names a row reader does, tests aside: the first
 /// writer's three, whose reads are steps of a publication, the log's store,
-/// which reads the checkpoint version a pointer names, and the first reader's.
+/// which reads the version a pointer names, and the first reader's.
 const ROW_READER_MENTIONS: &[(&str, usize)] = &[
     ("omnigraph-catalog/chain_commit.rs", 2),
     ("omnigraph-catalog/commit.rs", 1),

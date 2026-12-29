@@ -92,10 +92,10 @@ pub trait ManifestRowsReader: Send + Sync {
 /// The branch a commit's number is resolved on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnBranch<'a> {
-    /// Whatever branch holds the number: the caller named none.
-    Any,
     Main,
     Named(&'a str),
+    /// A named branch by its native ref name.
+    Native(&'a str),
 }
 
 impl<'a> OnBranch<'a> {
@@ -107,11 +107,17 @@ impl<'a> OnBranch<'a> {
         }
     }
 
-    /// The named branch, `None` for main and for any.
+    /// The branch whose native ref name is `native`, `None` for main.
+    pub fn native(native: Option<&'a str>) -> Self {
+        native.map_or(Self::Main, Self::Native)
+    }
+
+    /// The named branch, `None` for main.
     pub fn name(self) -> Option<&'a str> {
         match self {
             Self::Named(name) => Some(name),
-            Self::Any | Self::Main => None,
+            Self::Native(native) => Some(crate::branch_names::logical_branch_name(native)),
+            Self::Main => None,
         }
     }
 }
@@ -245,13 +251,17 @@ impl<'r> dyn ManifestRowsReader + 'r {
         number: u64,
         session: &Arc<lance::session::Session>,
     ) -> Result<Resolved> {
-        let logical = native.map(crate::branch_names::logical_branch_name);
-        self.resolve_with(logical, number, || {
-            crate::layout::open_manifest_dataset_native_at_with_session(
+        match self.locate(OnBranch::native(native), number).await? {
+            Some(resolved) => Ok(resolved),
+            None => crate::layout::open_manifest_dataset_native_at_with_session(
                 root_uri, native, number, session,
             )
-        })
-        .await
+            .await
+            .map(|dataset| Resolved {
+                dataset,
+                at: number,
+            }),
+        }
     }
 
     /// [`Self::resolve`] with `chain`, the chain's own open of the version,
@@ -277,15 +287,28 @@ impl<'r> dyn ManifestRowsReader + 'r {
     }
 
     /// [`Self::resolve`] for a caller that holds a `__manifest` dataset of the
-    /// graph and would check `reference` out of it: the reader's own answer,
-    /// whatever branch it belongs to, else that checkout.
+    /// graph and would check `reference` out of it: the reader's own answer on
+    /// the branch the reference names, `dataset`'s for a plain number, else
+    /// that checkout. A tag names no branch and is refused.
     pub(crate) async fn resolve_from(
         &self,
         dataset: &Dataset,
         reference: impl Into<lance::dataset::refs::Ref>,
         number: u64,
     ) -> Result<Resolved> {
-        if let Some(resolved) = self.locate(OnBranch::Any, number).await? {
+        let reference: lance::dataset::refs::Ref = reference.into();
+        let branch = match &reference {
+            lance::dataset::refs::Ref::Version(native, _) => OnBranch::native(native.as_deref()),
+            lance::dataset::refs::Ref::VersionNumber(_) => {
+                OnBranch::native(dataset.manifest().branch.as_deref())
+            }
+            lance::dataset::refs::Ref::Tag(tag) => {
+                return Err(OmniError::manifest_internal(format!(
+                    "a commit's number is resolved on a branch, and the tag '{tag}' names none"
+                )));
+            }
+        };
+        if let Some(resolved) = self.locate(branch, number).await? {
             return Ok(resolved);
         }
         let dataset = crate::branch_base::checkout(dataset, reference)

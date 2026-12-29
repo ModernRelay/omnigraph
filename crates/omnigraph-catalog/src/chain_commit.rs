@@ -92,6 +92,8 @@ impl CommitPoint for ChainCommit {
 
     fn forget(&self) {}
 
+    fn released(&self, _native: &str) {}
+
     fn for_main(&self, chain: Arc<ChainCommit>) -> Arc<dyn CommitPoint> {
         chain
     }
