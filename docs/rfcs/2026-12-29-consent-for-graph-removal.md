@@ -11,8 +11,7 @@ updated: 2026-12-29
 discussion: null
 supersedes: []
 superseded_by: []
-blocked_on:
-  - "Confirm how the managed `cluster apply --plan` path submits a graph removal, and that it can show the removals and forward their names."
+blocked_on: []
 ---
 
 # RFC: Consent for graph removal
@@ -86,6 +85,10 @@ $ omnigraph cluster apply --target production --config . --remove-graph billing
 - `cluster plan` never refuses for this. Its text output adds the root and what
   goes with it under each removed graph, and the flag that apply will need. A
   plan against a server prints JSON only, which already carries `delete_root`.
+- A managed cluster follows the same rule: `cluster apply --plan PREVIEW_ID`
+  takes `--remove-graph` too. The managed service compares the names with the
+  saved plan before it submits, and forwards them. It never fills them in from
+  the plan, because then nobody would have named anything.
 - Resubmitting a recorded deployment ID only observes it, as today, whatever
   the names say.
 - Finishing an accepted removal with `--deployment-id` and `--writers-stopped`
@@ -162,9 +165,14 @@ control-object storage.
 
 - **HTTP.** A request that removed a graph without naming it is now refused.
   That is an incompatible behavior change, so the contract advances from `1` to
-  `2` under the wire rules, together with any other change waiting for `2`.
+  `2` under the wire rules, together with any other change waiting for `2`. A
+  client that decides from the error code whether a refusal had effects must know
+  `graph_removal_mismatch` before it talks to a server that sends it.
 - **CLI.** Automation that removes graphs must add `--remove-graph`. Automation
   that never removes one is unaffected.
+- **Managed clusters.** The managed service is a client of the same route, so it
+  supports contract `2`, the names and the new code before any server it manages
+  is upgraded. Until then those servers stay on their current release.
 - **Policy.** An actor that removes graphs today also needs `reclaim`. No
   existing grant gains authority. The permission is checked again when an
   accepted removal is recovered, and policy cannot change while a deployment is
@@ -210,6 +218,7 @@ Extend the existing owners:
 | `omnigraph-cluster` failpoints | Recovery finishes an accepted removal without names |
 | `omnigraph-server` `boot_settings.rs`, beside `deletion_of_missing_registry_entry_refuses_before_effects` | 409 with both lists and no effects; affected graphs keep serving; a caller with `schema_apply` and no `reclaim` is refused, and so is one with `reclaim` and no `schema_apply` |
 | `omnigraph-cli` `cluster_e2e_declared_graph_removal_deletes_owned_storage`, and the live removal inside `live_apply_changes_schema_queries_and_adds_graph_without_restart` | The flag at both doors, the plan text, and `--yes` alone refusing |
+| `omnigraph-cli` `managed/tests.rs` | `--remove-graph` with `--plan` sends the names, and a mismatch is reported as a refusal without effects |
 | Server OpenAPI test | The new field and error code |
 
 Tests that remove a graph today add the flag. That is the behavior this RFC
@@ -227,6 +236,9 @@ changes, not a weakened check.
    its own breaking note. The code does not depend on step 2, but both ship in
    one release so that one contract number covers them.
 
+The managed service is updated between the release of steps 2 and 3 and the
+upgrade of the servers it manages.
+
 `implementation` becomes `in-progress` with step 1 and `complete` with the
 last of the three.
 
@@ -240,3 +252,5 @@ last of the three.
 ## Decision log
 
 - 2026-12-29: drafted.
+- 2026-12-29: settled the managed path. The caller names removals there too, and
+  the managed service is updated before the servers.
