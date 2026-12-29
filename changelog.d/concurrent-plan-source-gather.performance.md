@@ -1,0 +1,1 @@
+- Query planning and replay verification now gather per-table statistics, index metadata, and full-text coverage concurrently (up to 8 tables at a time) instead of serially.
