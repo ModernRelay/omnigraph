@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-29
+updated: 2026-12-30
 discussion: null
 supersedes: []
 superseded_by: []
@@ -53,7 +53,7 @@ Expose the [engine commit budget](../../crates/omnigraph/src/changes/model.rs) a
 
 A branch name can be reused and several branches can share a commit. A branch-head query therefore returns two facts about the rows it read, `branch_id` and `graph_commit_id`. Together they identify the observed head. The first is opaque and identifies a branch lifetime within a graph history. A copied history can share that identity. It stays stable through writes, compaction and writer takeover. The second names the exact commit. A query by historical snapshot alone makes no claim about a live branch. Never manufacture a branch identity from its name, the commit or a second head lookup.
 
-1. Capture both fields with the query result. Install the complete projection and pair together. Refuse a handoff if either is unavailable. The proposed SDK takes the pair as a single value when following a query. Bind the intended feed filters to the local checkpoint before the first read.
+1. Capture both fields with the query result. Install the complete projection and pair together. Refuse a handoff if either is unavailable. The proposed SDK takes the pair as a single value when following a query. Bind the intended feed filters to the local checkpoint before the first read. [Resuming the same prefix](#capturing-the-query-and-resuming-its-feed) can yield different page boundaries after another commit.
 2. Read after the commit with the branch id as a precondition. Authorize the requested branch, then compare its lifetime and verify first-parent membership on the same captured cut. A newer head is expected. A different lifetime is a refusal even if it inherited the commit. On a wake revalidate the same lifetime. Never retry by dropping the precondition. Only `after` accepts this additional field. A cursor or page token already binds the lifetime and scope.
 3. On terminal success replace the initial pair with the scoped cursor in the same transaction as the effects. Until then retry with the original pair and filters. On a restart a missing half of the pair is an invalid checkpoint. Never silently start at now. An arbitrary query may require recomputation on change. The pair alone does not prove a mapping from entity changes to result rows.
 
@@ -109,7 +109,7 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 ### Read protocol
 
 1. For a state replica, install the complete baseline and its `cursor` together. Discard an interrupted baseline. Validate the graph, branch lifetime, filter scope and authorization on every poll. Retain the existing distinction between baseline export and feed read permission.
-2. Resolve the selector once and poll from that boundary. Return any progress, continuation, refusal or incomplete catch-up immediately. If idle, register for a branch wakeup and recheck accepted history before sleeping. A periodic bounded probe covers missed notifications and writers in other processes. Notifications are hints. Release the snapshot, storage work and writer gate before sleeping. Keep the admitted request and its bounded response ownership.
+2. Resolve the selector once and poll from that boundary. Return any progress, continuation, refusal or incomplete catch-up immediately. If idle, register for a branch wakeup and recheck accepted history before sleeping. A periodic bounded probe covers missed notifications and writers in other processes. Notifications are hints. [Share a periodic observation](#sharing-a-wakeup) only as a hint within the same serving view. Include branch lifetime as well as head. A changed or uncertain observation triggers individual checks. Never infer a waiter's result, permission or final progress from the shared observation. Release the snapshot, storage work and writer gate before sleeping. Keep the admitted request and its bounded response ownership.
 3. On wake or expiry recapture current graph state under the admitted serving view and poll from the same boundary. Keep the policy admitted for this request under E6. Check the requested branch and each authoring branch under that policy before deriving changes. At a denial return completed blocks with progress only up to the denied commit, or refuse if it comes first. Each new request, including a continuation, requires fresh admission. Bound the wait by the remaining credential lifetime and refuse on expiry. Account for the wait through the last owner as described below, including after disconnect. A lost notification may increase latency only.
 4. Follow `next_page_token` immediately with the same scope. Persist only the terminal `cursor` with the corresponding effects. On failure resume from the last durable cursor. Preserve the first-parent sequence, including a merge's net change. Use cursor equality only to detect unchanged progress. Never order cursors or graph commit ids.
 5. On a retention gap or schema boundary stop at the last complete commit. For a retention gap, name the [first change that cannot be derived](#resuming-after-cleanup), even when its own snapshot survives. Echo a durable cursor only if the request supplied one. Validate a fresh mapping before atomically replacing the projection from a baseline. Surface policy denials and a changed branch lifetime to the operator. Never silently substitute a new branch of the same name.
@@ -147,7 +147,7 @@ Before reporting delivery, settle earlier writes that can still reach the destin
 
 For a shared destination, require an explicit identity mapping, endpoint and constraint validation, and one publication per upstream transaction when transaction fidelity is requested. A keyed merge suffices for state upserts. It cannot remove absent keys or reproduce a mixed transaction. Refuse unsupported mixes and oversized transactions before writing. A lost reply to an unguarded mutation requires reconciliation. Use the observed `graph_commit_id` with `--if-commit` when a write depends on an unchanged head. Defer a new apply route until an atomic mixed-write contract and retry semantics exist.
 
-The [first identified operation under review](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior) covers an inline mutation on an existing branch. An HTTP experiment with the current `/mutate` handler returned a successful no-op. After an intervening insert, resending the same body with the same `Idempotency-Key` published a change. Never infer replay support from a successful HTTP status or apply it to a load by analogy.
+The [first identified operation under review](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior) covers an inline mutation on an existing branch. An HTTP experiment with the current `/mutate` handler returned a successful no-op. After an intervening insert, resending the same body with the same `Idempotency-Key` published a change. In the [WAL trial](2026-11-26-graph-writes-through-one-log.md#recovering-the-first-mutation-answer), recording the no-op with its original head preserved the answer through takeover. Omitting the receipt after a committed upsert let the same request publish a second time. A receiver can converge on the same rows while adding an extra commit. Keep the source cursor in the destination journal. Never infer replay support from a successful HTTP status or apply it to a load by analogy.
 
 If the destination later supports identified writes, journal the target deployment, graph and branch lifetime, the exact mapped request and a fresh `request_id` before the first submission. Reuse that binding on retry. A state replica may need several writes for one source commit. Give each a distinct identity. Transactional delivery requires a single target publication. A successful no-op can have a receipt without producing a feed block. After a lost reply, a later refusal alone cannot settle the earlier attempt. Advance the delivery checkpoint only after confirming every preceding target outcome. A request id proves neither source coverage nor destination equivalence. The first connector must work without this proposed capability.
 
@@ -257,6 +257,43 @@ A disposable transport prototype at `f058f13c` passed the same commit budget thr
 
 **Multi-table handoff (E1, read:5).** In the [three-table test](2026-11-26-graph-writes-through-one-log.md#a-visible-append-can-still-get-a-refusal) a load returned a key conflict on an edge that had already committed with its two endpoints. Across both builds, 198 single-entity pages reproduced the corresponding complete blocks after takeover, including edge endpoints and the exact parent. Only the end of the commit gives the consumer a new durable boundary. A maintenance commit can cross that boundary with no entity changes.
 
+### Capturing the query and resuming its feed
+
+**E1, read:2, read:5, branch:4.** A query reads a branch at commit H. A peer deletes the branch and recreates it from H. Reading after H alone can follow the replacement, even if the caller looks up the branch id immediately before polling. The caller needs the lifetime that produced the query rows.
+
+**Capture.** At `ee414fedd` use the [durable freshness check](2026-11-26-graph-writes-through-one-log.md#warm-reads-after-a-handoff) and take the existing branch witness from the coordinator that selected the query's pins. Check that witness against the poller's cut before resolving `after`. Carry the pair locally in the test. This adds no wire format.
+
+Run both publishers, three handle states, inherited and locally written heads, and six peer actions at four boundaries. Change the branch before capture, after capture during execution, between reply and poll or after the poll has fixed its cut.
+
+| Across 288 schedules | Outcome |
+|---|---|
+| Branch absent | 12 queries and 24 first polls found no branch. |
+| Replacement before the poll cut but after query capture | The pair refused all 48. Ancestry alone caught 24. With an inherited head, both commit alone and a late lookup silently switched lifetimes 24 times. Twelve read a replacement's write and twelve reported idle. |
+| Replacement after the poll cut | All 24 captured pages remained valid. The next cursor check refused the new lifetime. |
+| Same lifetime | Takeover preserved continuity. A write after capture appeared on the first read that included it. |
+
+**Restart.** Commit A during the query and B before its first poll. Give each three changes. Vary the budgets for changes and commits, including a filter that matches nothing. After the first page leave the branch alone, append C, delete it or replace it. Keep the old history on a fork in both removal cases. Restart in a new process. All 96 schedules agreed with the expected sequence, including 48 partial first pages. All 24 deletions and 24 replacements stopped resumption.
+
+With four changes and two commits per page the first page held all of A and the first change of B. When C arrived, the page token finished B alone and returned `caught_up: false`. Reading from that cursor returned C. Starting over from the original pair or cursor allowed the retry to combine the end of B with the first two changes of C. The guarantee is the same complete commit prefix. Page boundaries can change.
+
+A projection that depends on ranking still needs its own invalidation rule. In the [rebuild test](2026-11-26-graph-writes-through-one-log.md#ranked-reads-after-index-maintenance), ten limited queries changed winners while the feed correctly reported zero entity changes.
+
+### Sharing a wakeup
+
+**E1, E5, read:5.** Test a shared wakeup against a periodic poll per waiter. For the shared hint compare two observations of the same unfiltered `now` cursor. The control compares only the head commit. On any signal each waiter polls its own cursor and scope. All waiters still probe after registration and at expiry if idle.
+
+Run both publishers with 1, 8 and 32 waiters, four controlled ticks and eight schedules. Include a peer commit before subscription, a missed notification, an unrelated write, a claim, same-head recreation, quiet, partial cancellation and cancellation of the whole group. Alternate unfiltered and delete-only readers. The 144 runs use real engine reads and a local test scheduler.
+
+| 32 waiters on the branch log | Per waiter | Shared lifetime and head | Shared commit alone |
+|---|---:|---:|---:|
+| Quiet, tail lookups after registration and recheck | 128 | 35 | 35 |
+| Peer commit at tick 2 without a signal, completion tick | 2 | 2 | 2 |
+| Recreate at the same head at tick 2, refusal tick | 2 | 2 | 4 |
+
+In the quiet case each method also paid 64 initial and recheck polls. Sharing replaced three rounds of 32 with three hints, leaving 32 final checks. One waiter saved nothing. A commit before subscription reached all readers on recheck, including an empty block for each delete-only scope. All 366 cancelled tasks released their test permits. The other permits stayed held through the simulated response and all 1,968 were returned.
+
+This measures calls on a file store. The counters cover `LogStore::newest_position` in the reader process. The shared probe used a single local read context. Test the real request owners, deadlines, backpressure and serving epoch changes before setting limits.
+
 ### Resuming after cleanup
 
 **read:5, read:7, reclaim:1.** A consumer can resume **after** the oldest surviving snapshot even if the feed can no longer produce the change **to** that snapshot. The change also needs the preceding state. When commit 287 was the oldest of four retained snapshots, a cursor after 286 reported 287 as the first unreadable change. A cursor after 287 delivered 288.
@@ -310,7 +347,7 @@ The [writer guard](../../crates/omnigraph/tests/forbidden_apis.rs) forbids this 
 
 ### Remaining tests
 
-Extend the server integration suites `data_routes`, `auth_policy` and `openapi`. Test the commit budget on every continuation, including an empty filtered block and a server that ignores the parameter. Require identical complete blocks and terminal progress for immediate and waiting reads of each fixed history. Commit between query capture and response delivery, and again before the first feed read. Require both commits in order. Recreate the branch at the same head and require both the original pair and the old cursor to fail. Test the same cases for a fork reader denied historical access. Inject a commit before registration, between registration and recheck, during sleep and at expiry. Drop every wakeup. Require zero skipped commits, zero unauthorized images, zero leaked permits after cancellation, and no busy loop. Test continuation, fork inheritance, merge, deletion and recreation, policy reload, failed final probe, schema refusal and cleanup. Compare staged state with a new pinned export after every restart.
+Carry the [engine schedules](#capturing-the-query-and-resuming-its-feed) and [wake tests](#sharing-a-wakeup) into the server integration suites `data_routes`, `auth_policy` and `openapi`. Test the commit budget on every continuation, including an empty filtered block and a server that ignores the parameter. Require identical complete blocks and terminal progress for immediate and waiting reads of each fixed history. Commit between query capture and response delivery, and again before the first feed read. Require both commits in order. Recreate the branch at the same head and require both the original pair and the old cursor to fail. Test the same cases for a fork reader denied historical access. Inject a commit before registration, between registration and recheck, during sleep and at expiry. Drop every wakeup. Require zero skipped commits, zero unauthorized images, zero leaked permits after cancellation, and no busy loop. Test continuation, fork inheritance, merge, deletion and recreation, policy reload, failed final probe, schema refusal and cleanup. Compare staged state with a new pinned export after every restart.
 
 ## Rollout
 
@@ -338,3 +375,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-28. Add [replay across a writer restart](#evidence-and-tests) to the immediate and waiting read criteria. A commit observed before its writer receives a reply must remain replayable under the same access and retention conditions.
 - 2026-12-29. Check the [resumed replica](#evidence-and-tests) against an independent export. A cursor can reach the correct commit after a reader missed a row.
 - 2026-12-29. Test the [same retention boundary](#resuming-after-cleanup) with a cursor, an explicit commit and a page token. A partial change gives no durable progress.
+- 2026-12-30. Test the [observed branch and commit](#capturing-the-query-and-resuming-its-feed) across reuse and restart. Share only [wakeup hints](#sharing-a-wakeup). Keep each waiter's scoped poll and final check.
