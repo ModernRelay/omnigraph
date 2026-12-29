@@ -12,7 +12,7 @@ use crate::engine::scan::{
     ScanColumns, SearchColumns, add_null_blob_columns, conjoin_fts_queries, hconcat_batches,
     id_in_list_expr, ir_expr_to_df_expr,
 };
-use crate::engine::search::search_filter_query;
+use crate::engine::search::{SearchFilter, search_filter};
 use crate::error::OmniError;
 use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::{Schema, SchemaRef};
@@ -311,8 +311,11 @@ async fn hydrate_nodes(
     let mut filter_expr = id_in_list_expr(ids, catalog.system_columns.id);
     let mut queries = Vec::new();
     for filter in dst_filters {
-        if let Some(query) = search_filter_query(filter, params)? {
-            queries.push(query);
+        if let Some(answer) = search_filter(filter, params)? {
+            match answer {
+                SearchFilter::Index(query) => queries.push(query),
+                SearchFilter::Row(predicate) => filter_expr = filter_expr.and(predicate),
+            }
         } else if let Some(expr) = ir_expr_to_df_expr(filter, params, Some(&node_type.arrow_schema))
         {
             crate::instrumentation::record_pushed_filter_exprs(1);
