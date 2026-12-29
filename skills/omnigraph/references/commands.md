@@ -394,9 +394,9 @@ omnigraph cleanup --target $REPO --keep 5 --older-than 7d --confirm
 
 Deletes table versions that no retained graph commit pins, dropping
 time-travel reachability for anything pruned. **Destructive** — requires
-`--confirm`. At least one of `--keep` and `--older-than` is required; with
-both, a graph commit must be outside both windows. Duration units: `s`, `m`,
-`h`, `d`, `w`.
+`--confirm`, which you pass only after the user agreed to the retention policy.
+At least one of `--keep` and `--older-than` is required; with both, a graph
+commit must be outside both windows. Duration units: `s`, `m`, `h`, `d`, `w`.
 
 `--keep N` retains the newest `N` graph commits of every live branch and every
 table version they pin; it counts graph commits, not Lance versions of a
@@ -721,6 +721,10 @@ caller ID requires explicit `--config`; reusing an existing ID observes the
 existing attempt. The final command is source-free recovery with an explicit
 writer-stop attestation. Only direct-root targets support it. Status and
 force-unlock take a target, never source configuration.
+
+Apply deletes every graph the source no longer declares, without asking. Read
+the plan first and get the user's consent to each deletion; see
+[`cluster.md`](cluster.md#live-server-deployment).
 
 Managed lifecycle uses profiles for create/list and managed targets for
 resource operations:
