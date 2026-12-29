@@ -255,6 +255,8 @@ A disposable transport prototype at `f058f13c` passed the same commit budget thr
 
 **Schema selection (schema:1).** [Two consecutive renames](2026-11-26-graph-writes-through-one-log.md#reading-a-schema-at-the-accepted-position) preserved the public feed even when an exact schema lookup failed. Verify each commit's schema against its original type identity and name through both the catalog and the feed. An empty rename block still advances the cursor.
 
+**Multi-table handoff (E1, read:5).** In the [three-table test](2026-11-26-graph-writes-through-one-log.md#a-visible-append-can-still-get-a-refusal) a load returned a key conflict on an edge that had already committed with its two endpoints. Across both builds, 198 single-entity pages reproduced the corresponding complete blocks after takeover, including edge endpoints and the exact parent. Only the end of the commit gives the consumer a new durable boundary. A maintenance commit can cross that boundary with no entity changes.
+
 ### Resuming after cleanup
 
 **read:5, read:7, reclaim:1.** A consumer can resume **after** the oldest surviving snapshot even if the feed can no longer produce the change **to** that snapshot. The change also needs the preceding state. When commit 287 was the oldest of four retained snapshots, a cursor after 286 reported 287 as the first unreadable change. A cursor after 287 delivered 288.
