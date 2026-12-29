@@ -1,9 +1,9 @@
 # issue: none
 # catalog: log
-# notes: The log's fold past a checkpoint survives a reopen: the sixteenth entry since the fold base lands as a
-# notes: `__manifest` version with a pointer entry over it, the publications after it are deltas on that pointer,
-# notes: and a cold open folds the deltas over the checkpoint version's rows, so the head reads every row
-# notes: after the restart.
+# notes: The log's fold past a checkpoint survives a reopen: the sixteenth entry since the fold base carries the
+# notes: branch's whole row set, its checkpoint follows it as a `__manifest` version, the publications after it are
+# notes: deltas on that entry, and a cold open folds the deltas over it, so the head reads every row after the
+# notes: restart.
 
 --- runner
 timeout_ms: 10000

@@ -59,7 +59,7 @@ use lance_datafusion::exec::{
     collect_execution_metrics,
 };
 use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
+use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::{IndexType, is_system_index};
 use lance_linalg::distance::MetricType;
 use lance_select::mask::{RowAddrTreeMap, RowSetOps};
@@ -4694,7 +4694,7 @@ impl TableStore {
     ) -> Result<Option<Transaction>> {
         let mut new_indices = Vec::new();
         for column in columns {
-            let params = InvertedIndexParams::default();
+            let params = fts_compat::index_params();
             let mut builder_ds = ds.clone();
             let mut segment = builder_ds
                 .create_index_builder(&[column.as_str()], IndexType::Inverted, &params)
@@ -5955,7 +5955,7 @@ impl TableStore {
                     builder.replace(true).execute_uncommitted().await
                 }
                 IndexBuildSpec::FullText { column } => {
-                    let params = InvertedIndexParams::default();
+                    let params = fts_compat::index_params();
                     ds_clone
                         .create_index_builder(&[column.as_str()], IndexType::Inverted, &params)
                         .replace(true)
