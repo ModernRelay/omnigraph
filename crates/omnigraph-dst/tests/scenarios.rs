@@ -3614,13 +3614,14 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
     )
 }
 
-/// A cold read combining two posting-backed text predicates, an indexed ID
-/// list and a scalar refinement. Measure the row evaluation of the scalar
-/// filter while both text indexes contain postings.
-fn boolean_text_filter_cost_rows(replay: &str) -> String {
-    const LABEL: &str = "BooleanTextFilter";
+/// Text predicates, each read on a freshly opened handle: two posting-backed
+/// predicates beside an indexed ID list and a scalar refinement, which is
+/// evaluated from rows while both text indexes contain postings, then `fuzzy`,
+/// which reads the text column and no postings.
+fn text_filter_cost_rows(replay: &str) -> String {
+    const LABELS: [&str; 2] = ["BooleanTextFilter", "FuzzyTextFilter"];
     const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
-    const QUERY: &str = r#"
+    const QUERIES: &str = r#"
 query matching() {
     match {
         $d: Doc { open: true }
@@ -3630,15 +3631,22 @@ query matching() {
     }
     return { $d.slug }
 }
+query misspelled() {
+    match {
+        $d: Doc { open: false }
+        fuzzy($d.summary, "beacom", 1)
+    }
+    return { $d.slug }
+}
 "#;
 
-    struct BooleanTextFilter;
+    struct TextFilter;
 
-    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for BooleanTextFilter {
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for TextFilter {
         type Output = ();
 
         async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
-            omnigraph_dst::cost::set_label("_boolean_text_setup");
+            omnigraph_dst::cost::set_label("_text_filter_setup");
             let writer = session(
                 Omnigraph::init_with_storage(
                     &resources.root,
@@ -3660,31 +3668,37 @@ query matching() {
             writer.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
             writer.ensure_indices_as(None).await.unwrap();
             drop(writer);
-            let reader = session(
-                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            for (label, query, slug) in [
+                (LABELS[0], "matching", "hit"),
+                (LABELS[1], "misspelled", "closed"),
+            ] {
+                omnigraph_dst::cost::set_label("_text_filter_open");
+                let reader = session(
+                    Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                        .await
+                        .unwrap(),
+                );
+                omnigraph_dst::cost::set_label(label);
+                let matches = reader
+                    .query(
+                        omnigraph::db::ReadTarget::branch("main"),
+                        QUERIES,
+                        query,
+                        &Default::default(),
+                    )
                     .await
-                    .unwrap(),
-            );
-            omnigraph_dst::cost::set_label(LABEL);
-            let matches = reader
-                .query(
-                    omnigraph::db::ReadTarget::branch("main"),
-                    QUERY,
-                    "matching",
-                    &Default::default(),
-                )
-                .await
-                .unwrap()
-                .to_rust_json()
-                .unwrap();
-            assert_eq!(matches, serde_json::json!([{"d.slug": "hit"}]));
+                    .unwrap()
+                    .to_rust_json()
+                    .unwrap();
+                assert_eq!(matches, serde_json::json!([{"d.slug": slug}]));
+            }
         }
     }
 
-    labeled_cost_rows(
-        format!("shared-memory://dst-boolean-text-cost-{replay}"),
-        &BooleanTextFilter,
-        LABEL,
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-text-filter-cost-{replay}"),
+        &TextFilter,
+        &LABELS,
     )
 }
 
@@ -5723,7 +5737,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
-    table.push_str(&boolean_text_filter_cost_rows("a"));
+    table.push_str(&text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
     table.push_str(&exists_block_cost_rows("a"));
     table.push_str(&vector_index_recovery_cost_rows("a"));
@@ -5748,7 +5762,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
-    table2.push_str(&boolean_text_filter_cost_rows("b"));
+    table2.push_str(&text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
     table2.push_str(&exists_block_cost_rows("b"));
     table2.push_str(&vector_index_recovery_cost_rows("b"));
