@@ -1250,6 +1250,8 @@ durable_calls! {
     // A delete cascade plans its edge-table reads from the edge table's index
     // coverage (`validate::RemovalEdgeReads`); read-only metadata access.
     ("exec/mutation.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    // The snapshot a Lance search node already holds, for the node's copy.
+    ("engine/live_statistics.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     // Commit-change enumeration: pinned parent/child handles for the ordered
     // merge's typed row comparison. Read-only by construction — the enumerator
     // stages no transaction and publishes nothing.

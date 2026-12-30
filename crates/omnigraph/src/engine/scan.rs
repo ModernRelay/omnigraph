@@ -506,6 +506,23 @@ pub(super) async fn execute_node_scan(
                     Ok(())
                 })
                 .await?;
+            let plan = match &search_mode.bm25 {
+                Some(target) => {
+                    let (plan, rows_checked) = super::live_statistics::score_live_rows(
+                        &read.ds,
+                        &target.property,
+                        &target.text,
+                        plan,
+                    )
+                    .await?;
+                    memory.metric(
+                        "bm25_rows_checked",
+                        usize::try_from(rows_checked).unwrap_or(usize::MAX),
+                    );
+                    plan
+                }
+                None => plan,
+            };
             let (plan, stream) = attempt_memory
                 .stream(plan)
                 .map_err(|error| memory.error(error))?;

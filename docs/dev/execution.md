@@ -1185,6 +1185,27 @@ fusion arms one traversal connects as a lowering defect, an internal error.
 BM25 scans have no candidate cap. The final ordering applies the score,
 secondary keys and every binding's identity before the query limit; a full
 candidate window cannot prove that it contains the leading tied identities.
+For a scalar text property, BM25 counts live texts that yield at least
+one term, including texts without a query term (`engine/live_statistics.rs`).
+When the manifest proves that the index covers every allocated fragment
+and none has lost a row, Lance uses its stored statistics directly.
+Otherwise the scan derives the indexed contribution from each segment's
+document lengths, row ids and term frequencies. Lance adds the contribution
+of uncovered fragments during flat search. A plan that cannot accept the
+corrected statistics fails the query.
+
+For each masked segment the scan chooses the smaller of its live id set
+and the complement among all ids the table has assigned. For the complement
+it builds the assigned range first, then removes the live ids. Lance
+subtracts the selected set from the segment totals. If the scan selected
+the live set, it subtracts that result from the totals to recover the live
+contribution. The runtime metric `bm25_rows_checked` sums the sizes of the
+selected sets, zero on the proven path. Each partition probes the selected
+set. On a cold V2 index, computing the statistics can also read document
+metadata, posting lengths and postings for query terms needed to remove
+stale contributions. Neither bytes read nor peak memory follow from the
+metric alone.
+
 A BM25 scan declares where it applies its eligibility (its pushed filter, a
 gate's eligible set and the members of its search predicates):
 `before_scoring`, Lance's prefilter, only when the property's full-text index

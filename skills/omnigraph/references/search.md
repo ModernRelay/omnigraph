@@ -104,6 +104,10 @@ model, the resolved provider model must match it exactly.
 
 ### BM25 text ranking
 
+Each live text on the ranked property that yields at least one term affects
+the corpus, even when it does not match. A write can change other scores.
+Rebuilding or optimizing an index leaves them unchanged.
+
 ```gq
 query top_titles($q: String) {
     match { $d: Doc }
