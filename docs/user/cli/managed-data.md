@@ -143,13 +143,21 @@ profiles require control verification and invocation-only exchange; do not assum
 universal control-plane independence. Missing or expired access uses only the
 selected provider; auth never falls back or replays an uncertain write.
 
-Managed JSON requests refuse redirects and accept at most 8 MiB of response data,
-with a 30-second deadline and at most 10 seconds to connect. A branch merge
-has a 300-second deadline instead, whether it publishes or is a dry run, and
-whether it is sent as `branch merge` or as a GQ `branch merge` statement,
-because its time grows with what both branches changed.
-A lost write response never triggers an automatic retry. Managed loads
-have the bounds below; Blob and streaming operations keep their own bounds.
+Managed JSON requests refuse redirects and allow at most 10 seconds to connect.
+The default limits are 30 seconds per request and 8 MiB per response.
+The GQ `branch diff` statement uses both defaults. When comparing branches
+with large Blob images, use the `branch diff` CLI command. Like the other
+[change commands](../branching/changes.md#receiving-large-change-images),
+it allows 300 seconds per page request, including the download, and has
+a separate budget for encoded images.
+
+`changes baseline` and `export` stream their output under the 30-second
+request deadline. Branch merges and previews allow 300 seconds through both
+the CLI command and the GQ statement. Managed loads have the bounds below.
+
+`blob put` and `blob clear` use the 30-second default, including upload time.
+The CLI sets no total request deadline for `blob get` or `blob stat`. It never
+retries a lost write response automatically.
 
 Use `commit list --target production --branch main --graph knowledge --json`
 and `commit show COMMIT_ID --target production --graph knowledge --json` to

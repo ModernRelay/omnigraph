@@ -50,10 +50,8 @@ pub use collector::{
     UnpublishedManifest, unattached_release_order,
 };
 #[doc(hidden)]
-pub use export::{EXPORT_CHUNK_MAX_BYTES, ExportCut};
-pub(crate) use export::{
-    LogicalBlobValue, RangedExternalBlobs, logical_row_image, row_blob_values,
-};
+pub use export::{EXPORT_CHUNK_MAX_BYTES, ExportCut, JsonChunks, json_field_range};
+pub(crate) use export::{ImageBlobs, managed_blob_rows_equal, prepare_row_image};
 pub use optimize::{
     ArtifactRefresh, ArtifactSkip, AuthorityCapture, CleanupPolicyOptions, ConfigurationClear,
     DatasetCleanupStats, DatasetOptimizeStats, DeferReason, OptimizeBeforePublish,
@@ -2562,6 +2560,33 @@ impl Omnigraph {
         max_bytes: Option<u64>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::CommitChangesPage> {
+        self.prepare_commit_changes(
+            commit_id,
+            scope,
+            page_token,
+            max_changes,
+            max_bytes,
+            lineage,
+        )
+        .await?
+        .collect()
+        .await
+    }
+
+    /// Select a page from the same coherent pair as
+    /// [`Self::commit_changes_page_under`]. The caller must authorize the
+    /// commit's authored branch before selection. Dropping the prepared
+    /// page releases every deferred reader.
+    pub async fn prepare_commit_changes(
+        &self,
+        commit_id: &str,
+        scope: &crate::changes::ChangeFeedScope,
+        page_token: Option<&str>,
+        max_changes: Option<usize>,
+        max_bytes: Option<u64>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::PreparedCommitChanges> {
+        let mut changes = Vec::new();
         use crate::changes::token;
 
         let max_changes = max_changes.unwrap_or(crate::changes::COMMIT_CHANGES_DEFAULT_CHANGES);
@@ -2627,7 +2652,6 @@ impl Omnigraph {
             .transpose()?;
 
         let mut budget = crate::changes::enumerate::PageBudget::new(max_changes, max_bytes);
-        let mut changes = Vec::new();
         let outcome = crate::changes::enumerate::enumerate_commit_changes(
             &self.table_store,
             &parent.snapshot,
@@ -2669,13 +2693,13 @@ impl Omnigraph {
             }
         };
 
-        Ok(crate::changes::CommitChangesPage {
-            block: crate::changes::GraphChangeBlock {
-                cause: crate::changes::ChangeCause::from(&commit),
-                changes,
-            },
+        crate::changes::PreparedCommitChanges::selected(
+            crate::changes::ChangeCause::from(&commit),
+            changes,
             next_page_token,
-        })
+            &parent.snapshot,
+            &child.snapshot,
+        )
     }
 
     /// One poll of a branch's change feed along first parents. The cursor it returns
@@ -2710,9 +2734,26 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::ChangeFeedPage> {
-        // A page can resolve more commits up to its budget. Protect that
-        // interval only. Neither a cached cut nor a cursor retains history.
-        let _page = self.write_queue.capture_read().await?;
+        self.prepare_change_feed(request, can_read, lineage)
+            .await?
+            .collect()
+            .await
+    }
+
+    /// Select a page under the same checks as [`Self::poll_change_feed_readable_under`].
+    /// The caller must first authorize the requested branch. The read check
+    /// verifies each authored branch before selecting its changes.
+    /// Release the capture gate before delivery and keep only the pins
+    /// still needed for the selected images.
+    pub async fn prepare_change_feed(
+        &self,
+        request: crate::changes::ChangeFeedRequest,
+        can_read: &mut ReadCheck<'_>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::PreparedChangeFeed> {
+        // Hand admission to the first snapshot pair. The cached cut
+        // and cursor never retain a pin of their own.
+        let capture = self.write_queue.capture_read().await?;
         let branch = request
             .branch
             .as_deref()
@@ -2765,6 +2806,7 @@ impl Omnigraph {
             &request,
             can_read,
             lineage,
+            capture,
         )
         .await
     }
@@ -2789,8 +2831,10 @@ impl Omnigraph {
         request: &crate::changes::GraphDiffRequest,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::GraphDiffPage> {
-        let prepared = self.prepare_diff(request, None, lineage).await?;
-        self.run_diff_page(prepared, lineage).await
+        self.prepare_diff_page(request, None, lineage)
+            .await?
+            .collect()
+            .await
     }
 
     /// [`Self::diff_page`] for a caller that may read only some branches.
@@ -2825,18 +2869,33 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::GraphDiffPage> {
-        let prepared = self.prepare_diff(request, Some(can_read), lineage).await?;
-        self.run_diff_page(prepared, lineage).await
+        self.prepare_diff_page(request, Some(can_read), lineage)
+            .await?
+            .collect()
+            .await
     }
 
-    /// Resolve the ends and the position of a diff page. `ChangeLineage::Off` never
-    /// pairs rows, so it skips the lineage reads that decide descent.
-    async fn prepare_diff(
+    /// Select the complete page before delivering its images. Authorization
+    /// follows [Self::diff_page_readable] when a read check is supplied.
+    /// As there, branch reads require the caller to authorize both names.
+    pub async fn prepare_diff_page(
         &self,
         request: &crate::changes::GraphDiffRequest,
         can_read: Option<&mut ReadCheck<'_>>,
         lineage: ChangeLineage,
-    ) -> Result<PreparedDiffPage> {
+    ) -> Result<crate::changes::PreparedDiff> {
+        let prepared = self.resolve_diff_page(request, can_read, lineage).await?;
+        self.select_diff_page(prepared, lineage).await
+    }
+
+    /// Resolve the ends and the position of a diff page. `ChangeLineage::Off` never
+    /// pairs rows, so it skips the lineage reads that decide descent.
+    async fn resolve_diff_page(
+        &self,
+        request: &crate::changes::GraphDiffRequest,
+        can_read: Option<&mut ReadCheck<'_>>,
+        lineage: ChangeLineage,
+    ) -> Result<ResolvedDiffPage> {
         use crate::changes::token;
 
         let max_changes = request
@@ -2891,7 +2950,7 @@ impl Omnigraph {
         };
         endpoints.from_snapshot.protect(&capture);
         endpoints.to_snapshot.protect(&capture);
-        Ok(PreparedDiffPage {
+        Ok(ResolvedDiffPage {
             scope: request.scope.clone(),
             max_changes,
             max_bytes,
@@ -2903,14 +2962,14 @@ impl Omnigraph {
         })
     }
 
-    async fn run_diff_page(
+    async fn select_diff_page(
         &self,
-        prepared: PreparedDiffPage,
+        prepared: ResolvedDiffPage,
         lineage: ChangeLineage,
-    ) -> Result<crate::changes::GraphDiffPage> {
+    ) -> Result<crate::changes::PreparedDiff> {
         use crate::changes::token;
 
-        let PreparedDiffPage {
+        let ResolvedDiffPage {
             scope,
             max_changes,
             max_bytes,
@@ -2977,13 +3036,17 @@ impl Omnigraph {
             }
         };
 
-        Ok(crate::changes::GraphDiffPage {
-            from_commit_id: endpoints.from_commit_id,
-            to_commit_id: endpoints.to_commit_id,
-            base_commit_id: endpoints.base_commit_id,
+        crate::changes::PreparedDiff::selected(
+            crate::changes::DiffRange {
+                from_commit_id: endpoints.from_commit_id,
+                to_commit_id: endpoints.to_commit_id,
+                base_commit_id: endpoints.base_commit_id,
+            },
             changes,
             next_page_token,
-        })
+            &endpoints.from_snapshot,
+            &endpoints.to_snapshot,
+        )
     }
 
     /// The commit a merge of `source` into `target` would compare against, by the rule
@@ -5514,7 +5577,7 @@ impl DiffReadTarget {
     }
 }
 
-struct PreparedDiffPage {
+struct ResolvedDiffPage {
     scope: crate::changes::ChangeFeedScope,
     max_changes: usize,
     max_bytes: u64,

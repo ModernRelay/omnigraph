@@ -923,8 +923,14 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                                             property: "content".into(),
                                             branch: None,
                                         },
-                                        bytes: (command == "put")
-                                            .then(|| bytes::Bytes::from_static(b"\x00\xff\n")),
+                                        payload: (command == "put").then(|| {
+                                            crate::blob_cli::open_put_input(
+                                                None,
+                                                &mut b"\x00\xff\n".as_slice(),
+                                                false,
+                                            )
+                                            .unwrap()
+                                        }),
                                         if_match: None,
                                         precondition: None,
                                         json,
@@ -997,6 +1003,9 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                             _ => b"",
                         }
                     );
+                    if command == "put" {
+                        assert_eq!(requests[0].headers["content-length"], "3");
+                    }
                     server.assert_complete();
                 })
                 .await;
@@ -1274,7 +1283,9 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
     .unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let completion = super::execute(
+    // Boxed: the whole command future, inside the transport scope, outgrows
+    // the default test-thread stack.
+    let completion = Box::pin(super::execute(
         parsed,
         crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
         &mut FailedInput,
@@ -1282,7 +1293,7 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
         &mut stdout,
         false,
         &mut stderr,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(completion.code(), 1);
@@ -1300,6 +1311,158 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
     assert!(server.requests().is_empty());
     server.assert_complete();
 }).await;
+}
+
+/// A remote put streams its captured input under its exact Content-Length.
+/// A non-empty input whose length no longer matches fails the body before its
+/// last byte: the server never holds a complete request, and the command
+/// reports the input failure with no effects. An input proven empty at
+/// capture is a fixed empty body: growth after capture reaches no request.
+#[tokio::test]
+async fn remote_blob_put_streams_exact_length_and_never_completes_a_changed_input() {
+    use crate::blob_cli::open_put_input;
+    use crate::client::GraphClient;
+    use crate::commands::transfer::blob::{BlobOperation, execute_blob};
+    use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
+    use omnigraph_api_types::{BlobWriteQuery, EntityKind};
+
+    let query = BlobWriteQuery {
+        entity: EntityKind::Node,
+        r#type: "Document".into(),
+        id: "manual".into(),
+        property: "content".into(),
+        branch: None,
+    };
+    let receipt = |size: usize| {
+        json!({"selector":{"entity":"node", "type":"Document", "id":"manual", "property":"content"},
+            "branch":"main", "kind":"managed", "size":size, "etag":"\"blob\"", "actor_id":null,
+            "commit":{"graph_commit_id":"written", "graph_branch":"main", "graph_manifest_version":2,
+                "parent_commit_id":"before", "merged_parent_commit_id":null, "actor_id":null,
+                "created_at":1, "published":true, "kind":"published"}})
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // (label, bytes captured, size the file has once the request head is
+    // built, whether the put is refused)
+    let large = 3 * 64 * 1024 + 5;
+    for (label, length, changed, refused) in [
+        ("empty", 0, None, false),
+        ("empty, then grown", 0, Some(large as u64), false),
+        ("chunked", large, None, false),
+        ("shrunk", large, Some(large as u64 - 1), true),
+        ("grown", large, Some(large as u64 + 1), true),
+        ("emptied", large, Some(0), true),
+    ] {
+        let path = temp.path().join(format!("{label}.bin"));
+        let bytes: Vec<u8> = (0..length).map(|index| (index % 253) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let resize = path.clone();
+        let replies = if refused {
+            Vec::new()
+        } else {
+            vec![IntentReply::json(200, receipt(length))]
+        };
+        let server = IntentApiFixture::graph_with_discovery_hook(replies, move || {
+            if let Some(size) = changed {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&resize)
+                    .unwrap()
+                    .set_len(size)
+                    .unwrap();
+            }
+        });
+        // Only a refused put may leave the fixture a short body.
+        let server = if refused {
+            server.tolerating_truncated_bodies()
+        } else {
+            server
+        };
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, "test-token"),
+            )
+            .unwrap();
+            let payload = open_put_input(Some(&path), &mut io::empty(), false).unwrap();
+            let mut stdout = Vec::new();
+            let (result, evidence) =
+                command_outcome::observe(command_outcome::CommandKind::Write, async {
+                    execute_blob(
+                        &client,
+                        BlobOperation::Write {
+                            query: query.clone(),
+                            payload: Some(payload),
+                            if_match: None,
+                            precondition: None,
+                            json: true,
+                        },
+                        &mut stdout,
+                        &mut Vec::new(),
+                    )
+                    .await?;
+                    Ok::<_, color_eyre::Report>(Completion::success())
+                })
+                .await;
+            let requests = server.workflow_requests();
+            match refused {
+                false => {
+                    let _completion = result.unwrap();
+                    let output: Value = serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(output["size"], length, "{label}");
+                    assert_eq!(requests.len(), 1, "{label}");
+                    assert_eq!(requests[0].method, "PUT");
+                    assert_eq!(
+                        requests[0].headers["content-length"],
+                        length.to_string(),
+                        "{label}"
+                    );
+                    assert!(!requests[0].headers.contains_key("transfer-encoding"));
+                    assert_eq!(requests[0].raw_body, bytes, "{label}");
+                }
+                true => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "cannot read --file {}: the input changed size while it was read",
+                            path.display()
+                        ),
+                        "{label}"
+                    );
+                    assert!(requests.is_empty(), "{label}: no complete request");
+                    // The fixture sees the abort once its relay closes.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while server.truncated_requests() == 0 && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(server.truncated_requests(), 1, "{label}");
+                    assert!(server.workflow_requests().is_empty(), "{label}");
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    let completed = finish(
+                        Err(error),
+                        Some(evidence),
+                        None,
+                        Some(MachineErrors::Json),
+                        false,
+                        &mut stdout,
+                        &mut stderr,
+                    )
+                    .unwrap();
+                    assert_eq!(completed.code(), 1, "{label}");
+                    let failure: Value = serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(
+                        failure["disposition"],
+                        json!({"effects":"none", "action":"refresh"}),
+                        "{label}"
+                    );
+                }
+            }
+            server.assert_complete();
+        })
+        .await;
+    }
 }
 
 #[tokio::test]

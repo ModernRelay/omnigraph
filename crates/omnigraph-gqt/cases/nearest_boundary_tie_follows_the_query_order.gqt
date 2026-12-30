@@ -1,0 +1,204 @@
+# issue: none
+# red_on: 6d2d2de0; every query below kept the tied doc stored first, whatever its order said.
+# notes: `x` is at distance 0; `z`, `m` and `a` tie at squared distance 1 and are stored in that order.
+# notes: The last place goes by the query's order: its later keys, then the binding ids in name order.
+# notes: Seven docs tie in the last step, more than the scan's first fetch holds.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    rank: I64
+    left: Vector(2) @index
+    right: Vector(2) @index
+}
+
+node Tag {
+    slug: String @key
+}
+
+edge Tagged: Doc -> Tag {
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"x","rank":0,"left":[0.0,0.0],"right":[0.0,0.0]}}
+{"type":"Doc","data":{"slug":"z","rank":1,"left":[0.0,1.0],"right":[8.0,0.0]}}
+{"type":"Tag","data":{"slug":"t1"}}
+{"type":"Tag","data":{"slug":"t2"}}
+{"type":"Tag","data":{"slug":"t3"}}
+{"edge":"Tagged","from":"x","to":"t3","data":{}}
+{"edge":"Tagged","from":"z","to":"t2","data":{}}
+
+--- mutate
+query add_m() {
+    insert Doc { slug: "m", rank: 3, left: [1.0, 0.0], right: [7.0, 0.0] }
+    insert Tagged { from: "m", to: "t1" }
+}
+
+--- expect affected: nodes=1 edges=1
+
+--- mutate
+query add_a() {
+    insert Doc { slug: "a", rank: 2, left: [-1.0, 0.0], right: [6.0, 0.0] }
+    insert Tagged { from: "a", to: "t3" }
+}
+
+--- expect affected: nodes=1 edges=1
+
+--- mutate
+query add_right_neighbour() {
+    insert Doc { slug: "r", rank: 0, left: [9.0, 9.0], right: [1.0, 0.0] }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- query
+query tie_goes_to_the_smaller_id() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.left, [0.0, 0.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x"}
+{"d.slug":"a"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query tie_goes_by_the_later_key_first() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.left, [0.0, 0.0]), $d.rank desc }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x"}
+{"d.slug":"m"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query tie_goes_by_a_reached_binding() {
+    match { $d: Doc  $d tagged $t }
+    return { $d.slug, $t.slug }
+    order { nearest($d.left, [0.0, 0.0]), $t.slug asc }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x","t.slug":"t3"}
+{"d.slug":"m","t.slug":"t1"}
+
+--- expect shape
+d.slug: String
+t.slug: String
+
+--- query
+query tie_goes_by_binding_ids_in_name_order() {
+    match { $d: Doc  $d tagged $c }
+    return { $d.slug, $c.slug }
+    order { nearest($d.left, [0.0, 0.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x","c.slug":"t3"}
+{"d.slug":"m","c.slug":"t1"}
+
+--- expect shape
+d.slug: String
+c.slug: String
+
+--- query
+query filtered_tie_goes_to_the_smaller_id() {
+    match { $d: Doc  $d.rank >= 1 }
+    return { $d.slug }
+    order { nearest($d.left, [0.0, 0.0]) }
+    limit 1
+}
+
+--- expect ordered
+{"d.slug":"a"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query aggregated_window_keeps_limit_docs() {
+    match { $d: Doc }
+    return { count($d) as docs, max($d.rank) as top }
+    order { nearest($d.left, [0.0, 0.0]) }
+    limit 2
+}
+
+--- expect unordered
+{"docs":2,"top":2}
+
+--- expect shape
+docs: I64
+top: I64
+
+--- query
+query fused_arm_window_ties_go_to_the_smaller_id() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { rrf(nearest($d.left, [0.0, 0.0]), nearest($d.right, [0.0, 0.0])) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x"}
+{"d.slug":"a"}
+
+--- expect shape
+d.slug: String
+
+--- mutate
+query widen_the_tie() {
+    insert Doc { slug: "w", rank: 0, left: [0.0, -1.0], right: [9.0, 0.0] }
+    insert Doc { slug: "v", rank: 5, left: [0.0, 1.0], right: [9.0, 0.0] }
+    insert Doc { slug: "u", rank: 0, left: [1.0, 0.0], right: [9.0, 0.0] }
+    insert Doc { slug: "0", rank: 4, left: [-1.0, 0.0], right: [9.0, 0.0] }
+}
+
+--- expect affected: nodes=4 edges=0
+
+--- query
+query tie_wider_than_the_first_fetch() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.left, [0.0, 0.0]) }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x"}
+{"d.slug":"0"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query wide_tie_goes_by_the_later_key_first() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.left, [0.0, 0.0]), $d.rank desc }
+    limit 2
+}
+
+--- expect ordered
+{"d.slug":"x"}
+{"d.slug":"v"}
+
+--- expect shape
+d.slug: String

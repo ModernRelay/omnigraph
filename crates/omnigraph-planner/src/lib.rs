@@ -7,10 +7,10 @@
 //! until a plan route has integration and differential evidence. The planner
 //! reads no environment and opens no data: every statistic a pass consults comes
 //! through [`PlanSource`], which the engine implements over its pinned
-//! snapshot, and every physical node is executed by an engine operator: the
-//! [`Lower`] trait has one method per [`PhysicalNode`] variant,
-//! [`PhysicalPlan::lower`] walks the plan itself, and the engine's report
-//! names an operator of every node (`docs/dev/execution.md`, "V2 plan
+//! snapshot, and every node of a plan the engine runs is executed by an
+//! engine operator: the [`Lower`] trait has one method per [`PhysicalNode`]
+//! variant, [`PhysicalPlan::lower`] walks the plan itself, and the engine's
+//! report names an operator of every node (`docs/dev/execution.md`, "V2 plan
 //! lowering and operator ownership").
 //!
 //! [`plan_query`] builds executable read plans. [`route`] returns routing
@@ -88,11 +88,11 @@ pub use output::{NodeObjectType, validate_output_schemas};
 pub use passes::{PassId, PassRow, PassStage, pass_rows};
 pub use physical::{
     Assumptions, DatasetPin, Eligibility, EmptyEligible, Estimate, GatePolicy, Hop,
-    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OperatorRow, OrderKey, OverfetchRung,
-    PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink, PipelineSource,
-    PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX, RankArm, RankKind,
-    RankScope, RankedAccess, ScanInput, SideChain, StatisticSource, operator_rows, outer_scan_of,
-    validate_streams,
+    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OVERFETCH_STEP, OperatorRow, OrderKey,
+    OverfetchRung, PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink,
+    PipelineSource, PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX,
+    RankArm, RankKind, RankScope, RankedAccess, ScanInput, SideChain, StatisticSource,
+    operator_rows, outer_scan_of, validate_streams,
 };
 pub use ranking::{PlannedRanking, planned_ranking};
 pub use registry::{Coverage, Entry, Route, Shape};

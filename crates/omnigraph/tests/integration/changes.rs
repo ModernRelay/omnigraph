@@ -1206,6 +1206,29 @@ node Document {
         .await
         .unwrap();
 
+    // Matching keys may produce only an update. A different operation
+    // filter never needs a byte comparison, even at equal lengths.
+    for op in [ChangeOpKind::Insert, ChangeOpKind::Delete] {
+        let probes = MergeWriteProbes::default();
+        let scope = ChangeFeedScope {
+            ops: Some(vec![op]),
+            ..Default::default()
+        };
+        let filtered = with_merge_write_probes(
+            probes.clone(),
+            db.commit_changes_page(&updated.commit.graph_commit_id, &scope, None, None, None),
+        )
+        .await
+        .unwrap();
+        assert!(filtered.block.changes.is_empty());
+        assert!(filtered.next_page_token.is_none());
+        assert_eq!(
+            probes.blob_payload_read_calls(),
+            0,
+            "compared excluded update for {op:?}"
+        );
+    }
+
     let page = db
         .commit_changes_page(
             &updated.commit.graph_commit_id,
@@ -1308,6 +1331,61 @@ async fn change_feed_detects_same_length_blob_only_update() {
     // that row alone, since the page admits one change at a time.
     assert_eq!(probes.blob_managed_batch_read_calls(), 4);
     assert_eq!(probes.blob_payload_read_calls(), 4);
+
+    // Different lengths decide equality before any payload selection. A
+    // page still needs the two values to populate its before/after images.
+    let (cursor, _) = boundary_cursor(&page);
+    let cell = helpers::node_blob_cell("Document", "doc", "payload");
+    db.put_blob_at_as("main", cell.clone(), vec![66, 67].into(), None, None)
+        .await
+        .unwrap();
+    let probes = MergeWriteProbes::default();
+    let page = with_merge_write_probes(
+        probes.clone(),
+        db.poll_change_feed(feed_request(None, ChangeFeedPosition::Cursor(cursor))),
+    )
+    .await
+    .unwrap();
+    let changes = &page.blocks[0].changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].before.as_ref().unwrap().properties["payload"],
+        "base64:Qg=="
+    );
+    assert_eq!(
+        changes[0].after.as_ref().unwrap().properties["payload"],
+        "base64:QkM="
+    );
+    assert_eq!(probes.blob_managed_batch_read_calls(), 2);
+    assert_eq!(probes.blob_payload_read_calls(), 2);
+
+    // Empty is not null. Distinct physical placements of the empty value
+    // are equal without opening either payload, even after replacement.
+    db.put_blob_at_as("main", cell.clone(), Vec::new().into(), None, None)
+        .await
+        .unwrap();
+    let page = db
+        .poll_change_feed(feed_request(
+            None,
+            ChangeFeedPosition::Start(ChangeFeedStart::Now),
+        ))
+        .await
+        .unwrap();
+    let (cursor, _) = boundary_cursor(&page);
+    db.put_blob_at_as("main", cell, Vec::new().into(), None, None)
+        .await
+        .unwrap();
+    let probes = MergeWriteProbes::default();
+    let page = with_merge_write_probes(
+        probes.clone(),
+        db.poll_change_feed(feed_request(None, ChangeFeedPosition::Cursor(cursor))),
+    )
+    .await
+    .unwrap();
+    assert_eq!(page.blocks.len(), 1);
+    assert!(page.blocks[0].changes.is_empty());
+    assert_eq!(probes.blob_managed_batch_read_calls(), 0);
+    assert_eq!(probes.blob_payload_read_calls(), 0);
 }
 
 /// A ranged external Blob descriptor, which only a writer outside OmniGraph
@@ -2197,6 +2275,50 @@ node Document {
         physical_only.block.changes
     );
     assert!(physical_only.next_page_token.is_none());
+
+    // At a full page a relocated value may be equal or a Blob-only edit.
+    // Only the latter permits a continuation. Neither case should build
+    // the second row's images while looking for the next change.
+    for (note, payload, more) in [
+        ("next", "base64:Qg==", false),
+        ("last", "base64:Qw==", true),
+    ] {
+        let rows = [
+            serde_json::json!({"type":"Document","data":{"title":"a","note":note,"payload":"base64:QQ=="}}),
+            serde_json::json!({"type":"Document","data":{"title":"b","note":"two","payload":payload}}),
+        ].map(|row|row.to_string()).join("
+");
+        let receipt = db
+            .load_with_receipt("main", &rows, LoadMode::Replace)
+            .await
+            .unwrap();
+        let id = &receipt.commit.graph_commit_id;
+        let probes = MergeWriteProbes::default();
+        let first = with_merge_write_probes(
+            probes.clone(),
+            db.commit_changes_page(id, &scope, None, Some(1), None),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.block.changes.len(), 1);
+        assert_eq!(first.block.changes[0].id, "a");
+        assert_eq!(first.next_page_token.is_some(), more);
+        // Two images of a, two reads to compare b.
+        assert_eq!(probes.blob_payload_read_calls(), 4);
+        if let Some(token) = first.next_page_token {
+            let last = db
+                .commit_changes_page(id, &scope, Some(&token), Some(1), None)
+                .await
+                .unwrap();
+            assert_eq!(last.block.changes.len(), 1);
+            assert_eq!(last.block.changes[0].id, "b");
+            assert_eq!(
+                last.block.changes[0].after.as_ref().unwrap().properties["payload"],
+                payload
+            );
+            assert!(last.next_page_token.is_none());
+        }
+    }
 }
 
 /// A one-row update whose before-images come from a parent fragment that also
@@ -5256,5 +5378,307 @@ async fn stacked_branch_reads_survive_its_parents_delete_issue_1236() {
             assert_eq!(target, on_gone.graph_commit_id, "the caller's spelling")
         }
         other => panic!("expected ReadTargetNotFound of the commit id, got {other:?}"),
+    }
+}
+
+/// A different physical value needs a byte comparison, then a changed row
+/// needs both images. Only the comparison may stop at the first difference.
+#[tokio::test]
+async fn change_images_compare_large_blobs_through_the_first_differing_range() {
+    use base64::Engine as _;
+    use lance_io::utils::tracking_store::IOTracker;
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, BLOB_DOC_SCHEMA).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"title":"doc"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let width = omnigraph::BLOB_READ_RANGE_MAX_BYTES;
+    let size = 2 * width + 1;
+    let cell = helpers::node_blob_cell("Document", "doc", "payload");
+    let mut original = vec![1; size as usize];
+    db.put_blob_at_as("main", cell.clone(), original.clone().into(), None, None)
+        .await
+        .unwrap();
+    // Two inputs share one range window. Include both sides of the
+    // boundary so a one-byte difference cannot be missed or read ahead.
+    let pair = width / 2;
+    for (at, compared) in [
+        (0, pair),
+        (pair - 1, pair),
+        (pair, 2 * pair),
+        (size - 1, size),
+    ] {
+        let mut changed = original.clone();
+        changed[at as usize] ^= 1;
+        let omnigraph::BlobWriteOutcome::Managed { commit, .. } = db
+            .put_blob_at_as("main", cell.clone(), changed.clone().into(), None, None)
+            .await
+            .unwrap()
+        else {
+            panic!("expected a Blob receipt")
+        };
+        let fresh = helpers::session(Omnigraph::open(uri).await.unwrap());
+        let probes = QueryIoProbes {
+            table_wrapper: Some(Arc::new(IOTracker::default())),
+            ..Default::default()
+        };
+        let stores = probes.table_stores.clone();
+        let page = with_query_io_probes(
+            probes,
+            fresh.commit_changes_page(
+                &commit.graph_commit_id,
+                &Default::default(),
+                None,
+                None,
+                None,
+            ),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.block.changes.len(), 1);
+        let update = &page.block.changes[0];
+        for (image, expected) in [(&update.before, &original), (&update.after, &changed)] {
+            let data = image.as_ref().unwrap().properties["payload"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("base64:")
+                .unwrap();
+            assert!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap()
+                    == *expected
+            );
+        }
+        let ranges = stores
+            .stores()
+            .into_iter()
+            .flat_map(|s| s.io_stats_incremental().requests)
+            .filter(|request| request.path.as_ref().ends_with(".blob"))
+            .filter_map(|request| request.range)
+            .collect::<Vec<_>>();
+        let bytes = ranges.iter().map(|r| r.end - r.start).sum::<u64>();
+        eprintln!("first difference={at} payload bytes read={bytes}");
+        assert!(
+            ranges.iter().all(|r| r.end - r.start <= width),
+            "{ranges:?}"
+        );
+        assert_eq!(bytes, 2 * (size + compared), "{ranges:?}");
+        original = changed;
+    }
+}
+
+/// The byte cutoff is defined by the SDK serialization, including escaped
+/// strings and the padded base64 length. A non-admitted value stays lazy.
+#[tokio::test]
+async fn change_page_packs_the_exact_wire_length_before_reading_the_next_large_value() {
+    use base64::Engine as _;
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(dir.path().to_str().unwrap(), BLOB_DOC_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    use omnigraph::changes::{ChangeFeedPosition, ChangeFeedStart};
+    let lineage = db.settings().change_lineage();
+    let start = db
+        .prepare_change_feed(
+            feed_request(None, ChangeFeedPosition::Start(ChangeFeedStart::Now)),
+            &mut |_| true,
+            lineage,
+        )
+        .await
+        .unwrap()
+        .collect_with_limit(0)
+        .await
+        .unwrap();
+    assert!(start.blocks.is_empty());
+    let (cursor, true) = boundary_cursor(&start) else {
+        panic!("unexpected feed backlog")
+    };
+    let raw = vec![11; 2 * omnigraph::BLOB_READ_RANGE_MAX_BYTES as usize + 2];
+    let encoded = format!(
+        "base64:{}",
+        base64::engine::general_purpose::STANDARD.encode(&raw)
+    );
+    let input = format!(
+        "{}\n{}",
+        serde_json::json!({"type":"Document","data":{"title":"a\"λ\\"}}),
+        serde_json::json!({"type":"Document","data":{"title":"b","payload":encoded}})
+    );
+    let receipt = db
+        .load_with_receipt("main", &input, LoadMode::Append)
+        .await
+        .unwrap();
+    let id = &receipt.commit.graph_commit_id;
+    let scope = ChangeFeedScope::default();
+    let full = db
+        .commit_changes_page(id, &scope, None, None, Some(32 << 20))
+        .await
+        .unwrap();
+    let rows = &full.block.changes;
+    assert_eq!(rows.len(), 2);
+    assert!(rows[1].after.as_ref().unwrap().properties["payload"].as_str() == Some(&encoded));
+    let exact = rows
+        .iter()
+        .map(|r| serde_json::to_vec(r).unwrap().len() as u64)
+        .sum::<u64>();
+    let probes = MergeWriteProbes::default();
+    let short = with_merge_write_probes(
+        probes.clone(),
+        db.commit_changes_page(id, &scope, None, None, Some(exact - 1)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(short.block.changes.len(), 1);
+    assert_eq!(short.block.changes[0].id, rows[0].id);
+    assert_eq!(
+        probes.blob_payload_read_calls(),
+        0,
+        "payload fetched for a row that does not fit"
+    );
+    let token = short.next_page_token.as_deref().unwrap();
+    let next = db
+        .commit_changes_page(id, &scope, Some(token), None, Some(1))
+        .await
+        .unwrap();
+    assert!(next.block.changes == rows[1..]);
+    assert!(next.next_page_token.is_none());
+    let fits = db
+        .commit_changes_page(id, &scope, None, None, Some(exact))
+        .await
+        .unwrap();
+    assert!(fits.block.changes == *rows);
+    assert!(fits.next_page_token.is_none());
+
+    // A packing target admits one large change. Collection is a separate
+    // decision. Refusal must not fetch the image or consume the page token.
+
+    use lance_io::utils::tracking_store::IOTracker;
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::Arc;
+
+    async fn collect<T>(
+        probes: &QueryIoProbes,
+        need: u64,
+        limit: u64,
+        bytes: u64,
+        attempt: impl Future<Output = Result<T, omnigraph::error::OmniError>>,
+    ) -> Option<T> {
+        // Exclude selection, which can legitimately compare existing values.
+        let observed = || {
+            probes
+                .table_stores
+                .stores()
+                .into_iter()
+                .flat_map(|store| store.io_stats_incremental().requests)
+                .filter(|req| req.path.as_ref().ends_with(".blob"))
+                .filter_map(|req| req.range)
+                .map(|r| r.end - r.start)
+                .sum::<u64>()
+        };
+        let _ = observed();
+        let answer = attempt.await;
+        let read = observed();
+        eprintln!("collection need={need} limit={limit} payload={read}");
+        if limit == need {
+            assert_eq!(read, bytes);
+            return Some(answer.unwrap());
+        }
+        assert_eq!(read, 0);
+        let Err(omnigraph::error::OmniError::ResourceLimitExceeded {
+            resource,
+            limit: cap,
+            actual,
+        }) = answer
+        else {
+            panic!("expected a typed collection refusal for {need} bytes")
+        };
+        assert_eq!(resource, "collected_change_bytes");
+        assert_eq!((cap, actual), (limit, need));
+        None
+    }
+    let probes = QueryIoProbes {
+        table_wrapper: Some(Arc::new(IOTracker::default())),
+        ..Default::default()
+    };
+    let bytes = raw.len() as u64;
+    let solo = serde_json::to_vec(&rows[1]).unwrap().len() as u64;
+    for limit in [solo - 1, solo] {
+        let plan = with_query_io_probes(
+            probes.clone(),
+            db.prepare_commit_changes(id, &scope, Some(token), None, Some(1), lineage),
+        )
+        .await
+        .unwrap();
+        if let Some(page) =
+            collect(&probes, solo, limit, bytes, plan.collect_with_limit(limit)).await
+        {
+            assert!(page.block.changes == rows[1..]);
+            assert!(page.next_page_token.is_none());
+        }
+    }
+    let parent = full.block.cause.parent_commit_id.as_deref().unwrap();
+    let mut request = diff_request(between(parent, id), None);
+    request.max_bytes = Some(exact);
+    for limit in [exact - 1, exact] {
+        let plan = with_query_io_probes(
+            probes.clone(),
+            db.prepare_diff_page(&request, None, lineage),
+        )
+        .await
+        .unwrap();
+        if let Some(page) =
+            collect(&probes, exact, limit, bytes, plan.collect_with_limit(limit)).await
+        {
+            assert!(page.changes == *rows);
+            assert!(page.next_page_token.is_none());
+        }
+    }
+    // The second block uses the same payload as its before-image.
+    // Check the whole poll before reading either block.
+    db.clear_blob_at_as(
+        "main",
+        helpers::node_blob_cell("Document", "b", "payload"),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let mut poll = feed_request(None, ChangeFeedPosition::Cursor(cursor));
+    poll.max_bytes = Some(32 << 20);
+    let complete = db.poll_change_feed(poll.clone()).await.unwrap();
+    assert_eq!(complete.blocks.len(), 2);
+    let total = complete
+        .blocks
+        .iter()
+        .flat_map(|b| &b.changes)
+        .map(|r| serde_json::to_vec(r).unwrap().len() as u64)
+        .sum::<u64>();
+    for limit in [total - 1, total] {
+        let plan = with_query_io_probes(
+            probes.clone(),
+            db.prepare_change_feed(poll.clone(), &mut |_| true, lineage),
+        )
+        .await
+        .unwrap();
+        if let Some(page) = collect(
+            &probes,
+            total,
+            limit,
+            2 * bytes,
+            plan.collect_with_limit(limit),
+        )
+        .await
+        {
+            assert!(page.blocks == complete.blocks);
+            assert_eq!(boundary_cursor(&page), boundary_cursor(&complete));
+        }
     }
 }

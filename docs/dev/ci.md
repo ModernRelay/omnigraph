@@ -127,8 +127,8 @@ refused there; schema-and-seed datasets with zero steps are admitted.
 `GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
 time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`, so every direct and DST
 worker tells its process the graph log before it opens a graph: every
-publication of a graph the case creates is one log entry under
-`__log/entries/` below the graph root, committed through the first writer's
+publication of a graph the case creates is one entry of its branch's log, under
+`__log/entries/<branch>/` below the graph root, committed through the first writer's
 loop in place of a `__manifest` version, and every read of the catalog is the
 log reader's, selected at the reader seam by the same setting; the same worker
 installs a forwarding reader on that seam, through which every such read and
@@ -352,7 +352,14 @@ Repository metadata gates also check:
   exactly the workspace members by name and version, no manifest declares a
   `[patch]` table, and neither `.cargo/config.toml` nor the deprecated
   `.cargo/config` declares a source replacement or path override.
-  Build scripts are outside both checks. An exemption that no longer matches
+  Build scripts are outside both checks. `scripts/check-workspace-hack.py`,
+  in the same job, holds `crates/omnigraph-workspace-hack` to the member
+  manifests: every third-party dependency line and feature of a member is in
+  its tables, nothing else is, and the dev-dependency on it is on every member
+  under `crates/` but the two its `NO_EDGE` list names. `Test Workspace` runs
+  it with `--resolve`, which compares Cargo's own resolution of the test
+  selections CI runs, and of each member that carries the dev-dependency,
+  with the workspace's. An exemption that no longer matches
   anything fails the check, so the bump that clears an advisory or drops a
   license's last holder also removes its `deny.toml` row. The job blocks `main`
   through `CI Gate` (see [branch-protection.md](branch-protection.md)). The RustSec
@@ -499,6 +506,14 @@ its cache namespace. Cargo can print `Compiling` on a cache hit:
 use the action's post-step hit/miss counts and build timings to measure
 reuse.
 
+The `Bench Binaries` build job retains those timings. Each of its three
+builds runs under `--timings`, and the job's last step, on a red run too,
+uploads the pages those builds wrote as `bench-build-timings`, kept 14 days:
+one page a build, which names its package in its `Targets` row. A page times
+its own call on the arm64 runner: a unit the restored archive or an earlier
+call left fresh reads `0.0s`. The binary's own unit holds the release
+profile's thin LTO and the link, and no cache serves it.
+
 A cache is derived state, and no job may need one to fit its budget. The
 repository's caches exceed GitHub's cap, so every save evicts the least
 recently used entries: within one `main` run, the jobs that finish first are
@@ -516,7 +531,17 @@ running the seam guard as an engine integration test, whose
 dev-dependencies resolve a second graph, 49 minutes cold against 45; the
 Azurite job ran its owners under six per-crate selections, four of them
 with the Lance stack, 89 minutes on `main`). A job that runs several owners
-names one selection once and passes each owner only its target.
+names one selection once and passes each owner only its target. Since most
+members carry the `omnigraph-workspace-hack` dev-dependency, two test
+selections that carry the workspace flags and each include such a member
+resolve the same third-party graph
+([local builds](local-builds.md#one-feature-set)); a selection that sets
+`RUSTFLAGS` itself does not, and the workspace crates' own features still
+follow the selection. A plain `cargo build` activates no dev-dependency, so
+under the workspace flags a build and a test of one selection resolve
+different third-party features, `tokio`'s among them. `Test omnigraph-server
+--features aws` is the one job that runs such a pair, and it sets `RUSTFLAGS`
+empty for both steps, which leaves the dev-dependency out of both.
 
 Every Rust job in those three workflows installs the `rust-toolchain.toml`
 pin with a bare `rustup toolchain install`; the rustc version is part of
@@ -553,7 +578,7 @@ feature and arm64 benchmark jobs also report on pull requests.
   no object-store code, or one that names no test (the image pull, Azurite
   readiness), is inherited from `main` or from infrastructure: compare with
   the latest `main` run before reading it as the pull request's.
-- **AWS feature** builds and tests `omnigraph-server` with `--features aws`; it also runs on every pull request and blocks `main` through `CI Gate`.
+- **AWS feature** builds and tests `omnigraph-server` with `--features aws` under an empty `RUSTFLAGS`, so without `--cfg tokio_unstable`, as the release archives build that feature; it also runs on every pull request and blocks `main` through `CI Gate`.
 - **Benchmark harness (arm64 Linux)** runs the unit tests of `omnigraph-bench` on the pinned `ubuntu-24.04-arm` runner. The harness captures the identity of the host it runs on from `/proc/cpuinfo`, the cgroup files and the memory total, the benchmark lab's machines are arm64 Linux, and every other test job is x86_64: a host read that differs between the two architectures fails here and nowhere else. It runs on every pull request that changes engine input, as a reporting context, and after merge, on tags, and by manual dispatch; wait for it before clicking Merge when ready on a pull request that touches `crates/omnigraph-bench`. The job prints the runner's CPU identification before the tests, so a red run shows the file the harness read.
 
 Azure remains a qualification preview. Emulator coverage and the completed
@@ -668,6 +693,7 @@ python3 scripts/check-container-binary-contract.py
 python3 scripts/check-azure-admission-boundary.py
 verification/tla/check.sh --list   # after a tla.yml, MIRRORS, model or contract edit: mirrored paths and contract citations (needs no checker)
 python3 scripts/check-dependency-sources.py   # no path copy, [patch] table, or source replacement
+python3 scripts/check-workspace-hack.py       # after a dependency edit in any Cargo.toml: prints the workspace-hack line to add; --resolve asks Cargo
 cargo deny --locked check   # from the repository root, after Cargo.lock is current; allowlist in deny.toml
 typos                       # from the repository root; a subdirectory run scans only that subtree; exemptions in .typos.toml
 actionlint .github/workflows/*.yml
@@ -733,7 +759,7 @@ submission Apple has not finished by the deadline is published signed, with a
 warning that names the submission ID to check. Temporary credentials and the
 signing Keychain are removed on exit.
 
-Every release build sets `RUSTFLAGS` itself (`build-release-archives.yml`, `publish-image.yml`, `omnigraph-package.yml`, `scripts/install-source.sh`, `flake.nix`, the documented source build): empty, except the macOS archive row's `-C code-model=large` and the flake's `--remap-path-prefix` flags. A set `RUSTFLAGS`, empty included, replaces the workspace `.cargo/config.toml` `[build] rustflags`, so shipped binaries never carry `--cfg tokio_unstable`. A plain `cargo build --release` outside these paths still inherits the cfg. The cfg serves the DST suite and the GQT DST runner only.
+Every release build sets `RUSTFLAGS` itself (`build-release-archives.yml`, `publish-image.yml`, `omnigraph-package.yml`, `scripts/install-source.sh`, `flake.nix`, the documented source build): empty, except the macOS archive row's `-C code-model=large` and the flake's `--remap-path-prefix` flags. A set `RUSTFLAGS`, empty included, replaces the workspace `.cargo/config.toml` `[build] rustflags`, so shipped binaries never carry `--cfg tokio_unstable`. A plain `cargo build --release` outside these paths still inherits the cfg. The cfg serves the DST suite and the GQT DST runner, and the member manifests gate their `omnigraph-workspace-hack` dev-dependency on it ([local builds](local-builds.md#one-feature-set)).
 
 ## Changing CI
 

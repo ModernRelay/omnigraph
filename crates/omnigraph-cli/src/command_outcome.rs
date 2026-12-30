@@ -195,9 +195,11 @@ pub(crate) fn dispatched(method: &reqwest::Method) {
     });
 }
 
-/// A verified refusal settled the last write attempt without effects. It
-/// cannot make a later request's failure look like a compound write.
-pub(crate) fn settle_refused_retry() {
+/// The last write attempt is proven to have had no effect: a verified
+/// refusal answered it, or its own body source failed before the body's last
+/// byte was sent, so no server held a complete request. It cannot make a
+/// later request's failure look like a compound write.
+pub(crate) fn settle_ineffective_request() {
     update(|state| {
         debug_assert!(state.last_request_effectful && state.dispatched > 0);
         state.dispatched -= 1;
