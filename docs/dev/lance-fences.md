@@ -247,6 +247,21 @@ certificate generation. See
 [ADR 0043](../adr/0043-full-text-index-compatibility.md) for the decision and
 [the operator procedure](../user/operations/upgrade.md#full-text-index-upgrade).
 
+The audit starts from the analyzer's recorded output.
+`crates/omnigraph-core/fixtures/fts_analyzer_terms.json` gives, for the
+certificate generation, the terms Lance 15's default English analyzer emits
+for each input, in order and with repeats. The index writer, the tokenizer a
+reader rebuilds from an index's stored parameters, and `fuzzy` must each emit
+them for a document and for a query. Lance 15 ends a word at a combining mark,
+so `e\u0301cole` gives `e` and `cole`; Lance's current tokenizer guide keeps
+the mark with its word. A changed term means the generation no longer holds.
+Unchanged examples do not show that it does, and they say nothing about the
+postings or scores Lance builds from the terms.
+
+**Owners:**
+`fts_fuzzy.rs::index_and_fuzzy_analyzers_emit_the_recorded_terms`,
+`fts_compat.rs::analyzer_generation_requires_the_audited_resolved_dependency_set`
+
 ### Pushed filter simplification
 
 Lance 13 prepares every scanner filter with DataFusion 54's `ExprSimplifier`

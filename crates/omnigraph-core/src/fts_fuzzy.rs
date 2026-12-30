@@ -277,4 +277,68 @@ mod tests {
             "{error}"
         );
     }
+
+    /// Every path that analyzes full text emits the terms recorded for the
+    /// analyzer generation in `fixtures/fts_analyzer_terms.json`, in order and
+    /// with repeats: the index writer's documents, the tokenizer a reader
+    /// rebuilds from the parameters an index stores (its queries and the rows
+    /// it does not cover), and both sides of `fuzzy`. A changed term can leave
+    /// every query's rows unchanged here and still miss postings an earlier
+    /// build wrote, so a difference needs the ADR 0043 audit. The examples pin
+    /// the analyzer only, not the postings or scores Lance builds from it.
+    #[test]
+    fn index_and_fuzzy_analyzers_emit_the_recorded_terms() {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Recorded {
+            generation: String,
+            cases: Vec<(String, Vec<String>)>,
+        }
+
+        fn terms(mut stream: impl TokenStream) -> Vec<String> {
+            let mut terms = Vec::new();
+            while let Some(token) = stream.next() {
+                terms.push(token.text.clone());
+            }
+            terms
+        }
+
+        let recorded: Recorded =
+            serde_json::from_str(include_str!("../fixtures/fts_analyzer_terms.json")).unwrap();
+        assert_eq!(recorded.generation, fts_compat::ANALYZER_GENERATION);
+        assert!(!recorded.cases.is_empty());
+
+        let params = fts_compat::index_params();
+        // Lance stores the parameters as JSON beside the postings and builds
+        // a reader's tokenizer from that copy.
+        let stored: lance_index::scalar::InvertedIndexParams =
+            serde_json::from_str(&serde_json::to_string(&params).unwrap()).unwrap();
+        let mut paths = [
+            ("index writer", params.build().unwrap()),
+            ("index reader", stored.build().unwrap()),
+            ("fuzzy", analyzer().unwrap()),
+        ];
+        let mut inputs = std::collections::HashSet::new();
+        let mut differences = Vec::new();
+        for (text, expected) in &recorded.cases {
+            assert!(inputs.insert(text), "{text:?} is recorded twice");
+            for (path, tokenizer) in &mut paths {
+                let sides = [
+                    ("document", terms(tokenizer.token_stream_for_doc(text))),
+                    ("query", terms(tokenizer.token_stream_for_search(text))),
+                ];
+                for (side, actual) in sides {
+                    if actual != *expected {
+                        let row = serde_json::to_string(&(text, &actual)).unwrap();
+                        differences.push(format!("{path} {side}: {row}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "the analyzer no longer emits the recorded terms:\n{}",
+            differences.join("\n")
+        );
+    }
 }
