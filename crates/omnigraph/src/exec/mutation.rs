@@ -12,7 +12,7 @@ use crate::seams::{decide_seam, fail};
 use crate::session::Session;
 use crate::storage_layer::{DeletedIdBudget, PendingScanBudget, SnapshotHandle, WriteBudget};
 use datafusion::prelude::Expr;
-use futures::TryStreamExt;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use lance_select::mask::{RowAddrTreeMap, RowSetOps};
 
 // ─── Mutation helpers ────────────────────────────────────────────────────────
@@ -1353,23 +1353,34 @@ impl Omnigraph {
         // must still be absent from the base, even if a later update replaced
         // every one of their pending rows. Pure inserts already get this
         // batched probe in the storage adapter.
-        for (table, keys) in &staging.strict_keys {
-            if staging.pending[table].mode == PendingMode::Upsert {
+        let strict_futs: Vec<_> = staging
+            .strict_keys
+            .iter()
+            .filter(|(table, _)| staging.pending[table.as_str()].mode == PendingMode::Upsert)
+            .map(|(table, keys)| {
+                let table = table.as_str();
                 let path = &staging.paths[table];
-                let pinned = self
-                    .open_pinned_for_write(&path.full_path, &path.entry)
-                    .await?;
-                if let Some(id) = self
-                    .storage()
-                    .first_existing_id(
-                        &pinned,
-                        &keys.iter().cloned().collect::<Vec<_>>(),
-                        txn.catalog.system_columns,
-                    )
-                    .await?
-                {
-                    return Err(OmniError::key_conflict(table, id));
+                let keys: Vec<String> = keys.iter().cloned().collect();
+                async move {
+                    let pinned = self
+                        .open_pinned_for_write(&path.full_path, &path.entry)
+                        .await?;
+                    let id = self
+                        .storage()
+                        .first_existing_id(&pinned, &keys, txn.catalog.system_columns)
+                        .await?;
+                    Ok::<_, OmniError>((table, id))
                 }
+                .boxed()
+            })
+            .collect::<Vec<_>>();
+        let strict_conflicts: Vec<(&str, Option<String>)> = futures::stream::iter(strict_futs)
+            .buffered(8)
+            .try_collect()
+            .await?;
+        for (table, conflict) in strict_conflicts {
+            if let Some(id) = conflict {
+                return Err(OmniError::key_conflict(table, id));
             }
         }
         let mut tables: Vec<WriteTable> = staging
@@ -2550,28 +2561,58 @@ impl Omnigraph {
             .map(|(name, et)| (name.clone(), et.from_type.clone(), et.to_type.clone()))
             .collect();
 
+        let (src, dst) = (
+            txn.catalog.system_columns.src,
+            txn.catalog.system_columns.dst,
+        );
+        let mut edge_targets = Vec::new();
         for (edge_name, from_type, to_type) in &edge_info {
-            let mut endpoints = Vec::new();
-            if from_type == type_name {
-                endpoints.push(txn.catalog.system_columns.src);
-            }
-            if to_type == type_name {
-                endpoints.push(txn.catalog.system_columns.dst);
-            }
-            if endpoints.is_empty() {
+            let probe_src = from_type == type_name;
+            let probe_dst = to_type == type_name;
+            if !probe_src && !probe_dst {
                 continue;
             }
-            let probed = |column: &str| -> &[String] {
-                if endpoints.contains(&column) {
-                    &deleted_ids
-                } else {
-                    &[]
-                }
-            };
-
             let edge_table_key = format!("edge:{}", edge_name);
-            let edge_ds = open_table_for_mutation(self, staging, &edge_table_key, txn).await?;
+            record_mutation_table_open();
+            let path = staging.register_table(self, txn, &edge_table_key)?.clone();
+            edge_targets.push((edge_table_key, probe_src, probe_dst, path));
+        }
 
+        let deleted_ids_ref = &deleted_ids;
+        let edge_futs: Vec<_> = edge_targets
+            .into_iter()
+            .map(|(edge_table_key, probe_src, probe_dst, path)| {
+                async move {
+                    let edge_ds = self
+                        .open_pinned_for_write(&path.full_path, &path.entry)
+                        .await?;
+                    let src_ids = if probe_src {
+                        deleted_ids_ref.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let dst_ids = if probe_dst {
+                        deleted_ids_ref.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let reads = crate::validate::RemovalEdgeReads::plan(
+                        edge_ds.dataset(),
+                        (src, src_ids),
+                        (dst, dst_ids),
+                    )
+                    .await?;
+                    Ok::<_, OmniError>((edge_table_key, probe_src, probe_dst, edge_ds, reads))
+                }
+                .boxed()
+            })
+            .collect::<Vec<_>>();
+        let planned_edges = futures::stream::iter(edge_futs)
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+
+        for (edge_table_key, probe_src, probe_dst, edge_ds, reads) in planned_edges {
             // `affected_edges` counts the committed edges the cascade removes;
             // the staged delete removes them at end-of-query. Exact under D₂
             // (no staged inserts can add matches mid-query). The removed node
@@ -2586,16 +2627,6 @@ impl Omnigraph {
             // @card after the cascade; `len()` is the affected count.
             let mut matched_ids = Vec::new();
             let mut matched_addrs = RowAddrTreeMap::new();
-            let (src, dst) = (
-                txn.catalog.system_columns.src,
-                txn.catalog.system_columns.dst,
-            );
-            let reads = crate::validate::RemovalEdgeReads::plan(
-                edge_ds.dataset(),
-                (src, probed(src)),
-                (dst, probed(dst)),
-            )
-            .await?;
             let scheduled = recorded_row_addrs(
                 &staging.deleted_row_addrs,
                 &edge_table_key,
@@ -2641,8 +2672,9 @@ impl Omnigraph {
             if matched > 0 {
                 // The staged delete removes exactly the recorded addresses;
                 // the predicate is the transaction's recorded text.
-                let cascade_filter = endpoints
-                    .iter()
+                let cascade_filter = [probe_src.then_some(src), probe_dst.then_some(dst)]
+                    .into_iter()
+                    .flatten()
                     .map(|column| id_in_list_expr(&deleted_ids, column))
                     .reduce(Expr::or)
                     .expect("a cascade has at least one endpoint");

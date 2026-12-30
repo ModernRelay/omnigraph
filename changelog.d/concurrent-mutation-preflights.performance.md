@@ -1,0 +1,1 @@
+- Run strict-insert conflict preflights and delete-cascade edge table opens/plans concurrently across tables while preserving deterministic conflict and budget ordering.
