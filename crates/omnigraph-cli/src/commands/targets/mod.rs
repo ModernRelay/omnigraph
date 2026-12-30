@@ -114,7 +114,9 @@ pub(crate) async fn onboard(
             // Another creator may have published this profile while we waited
             // for its session. Recheck before reading or replacing that session.
             let current = crate::operator::load_operator_config_at(&path(input)?)?;
-            if let Some(schema) = &current.schema { check_available(schema)?; }
+            if let Some(schema) = &current.schema {
+                check_available(schema)?;
+            }
             let receipt = registration.login(choice, stderr).await?;
             let organization = receipt.body["data"]["account_id"]
                 .as_str()
@@ -133,14 +135,7 @@ pub(crate) async fn onboard(
                 .await);
             }
             drop(registration);
-            if !json {
-                writeln!(stdout, "Registered profile {name} for organization {organization} on {route}")?;
-                return Ok(());
-            }
-            crate::output::write_json(
-                &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
-                stdout,
-            )
+            receipt.write_registration(name, &route, json, stdout)
         })
         .await
 }

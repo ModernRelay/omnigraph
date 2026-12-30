@@ -46,9 +46,22 @@ pub(crate) enum AuthRecovery {
     LoginAtExpiry,
 }
 
+/// Only these managed fields accompany a graph error. The command owns its
+/// disposition and only the CLI can supply an authentication action.
+#[derive(Debug, Serialize)]
+pub(crate) struct GraphProblem {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<AuthRecovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewal: Option<Value>,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    managed_details: serde_json::Map<String, Value>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Failure {
-    // Only locally chosen actions may accompany a graph disposition.
     auth_recovery: Option<AuthRecovery>,
     body: Value,
     exit: i32,
@@ -65,12 +78,22 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
-    pub(crate) fn auth_fields(&self) -> Option<(AuthRecovery, Option<Value>, String)> {
-        let recovery = self.auth_recovery?;
+    pub(crate) fn graph_problem(&self) -> Option<(String, GraphProblem)> {
+        let kind = self.body["type"].as_str()?;
+        let detail = self.body["detail"].as_str().unwrap_or(kind);
+        // Keep additional diagnostics nested so they cannot supply command fields.
+        let mut managed_details = self.body.as_object()?.clone();
+        for key in ["type", "title", "detail", "recovery", "disposition"] {
+            managed_details.remove(key);
+        }
         Some((
-            recovery,
-            self.body.get("renewal").cloned(),
-            self.body["detail"].as_str()?.to_owned(),
+            detail.to_owned(),
+            GraphProblem {
+                kind: kind.to_owned(),
+                recovery: self.auth_recovery,
+                renewal: managed_details.remove("renewal"),
+                managed_details,
+            },
         ))
     }
 
@@ -129,20 +152,12 @@ pub(crate) struct Output {
     recovery: Option<Value>,
 }
 
-impl Output {
-    pub(crate) fn render_login(&mut self, label: &str) {
-        if self.json || self.exit != 0 {
-            return;
-        }
-        let data = &self.body["data"];
-        if let (Some(org), Some(deadline)) = (
-            data["account_id"].as_str(),
-            data["refresh_expires_at"].as_str(),
-        ) {
-            let deadline = time::OffsetDateTime::parse(
-                deadline,
-                &time::format_description::well_known::Rfc3339,
-            )
+fn session_details(body: &Value) -> Option<String> {
+    let data = &body["data"];
+    let org = data["account_id"].as_str()?;
+    let deadline = data["refresh_expires_at"].as_str()?;
+    let deadline =
+        time::OffsetDateTime::parse(deadline, &time::format_description::well_known::Rfc3339)
             .map(|value| {
                 let utc = value.to_offset(time::UtcOffset::UTC);
                 format!(
@@ -154,9 +169,18 @@ impl Output {
                 )
             })
             .unwrap_or_else(|_| deadline.to_owned());
-            self.human = Some(format!(
-                "Signed in to {label}\nOrganization  {org}\nSign-in ends  {deadline}\nThe CLI renews access as needed until then.\n"
-            ));
+    Some(format!(
+        "Organization  {org}\nSign-in ends  {deadline}\nThe CLI renews access as needed until then.\n"
+    ))
+}
+
+impl Output {
+    pub(crate) fn render_login(&mut self, label: &str) {
+        if !self.json
+            && self.exit == 0
+            && let Some(details) = session_details(&self.body)
+        {
+            self.human = Some(format!("Signed in to {label}\n{details}"));
         }
     }
 

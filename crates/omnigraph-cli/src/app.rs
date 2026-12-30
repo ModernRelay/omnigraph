@@ -194,7 +194,7 @@ impl Write for StartedOutput<'_> {
 
 /// `evidence` classifies a data command's failure; `observed` only decides
 /// whether another command's refused `--as` assertion exits 4.
-fn finish(
+pub(crate) fn finish(
     result: Result<Completion>,
     evidence: Option<command_outcome::Evidence>,
     observed: Option<command_outcome::Evidence>,

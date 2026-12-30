@@ -493,9 +493,10 @@ Check `recovery.action` on authentication errors. For `wait_for_renewal`,
 keep the saved session and wait until `renewal.retry_at`. For
 `login_at_expiry`, request sign-in at that deadline. For `login`, ask for
 interactive sign-in. A device selection timeout and a deferred exchange can
-both report `refresh_outcome_unknown`. Graph errors can include both
-`recovery` and `disposition` at the top level. Use only the operation's
-`disposition` to decide whether to replay a write. An older CLI refuses a session a newer one saved: log out with the
+both report `refresh_outcome_unknown`. Read managed graph failures from
+top-level `type`, optional `renewal` and optional `recovery`. Treat `error` as
+prose. If `recovery` is absent, the CLI recommends no sign-in action.
+Use only the operation's `disposition` to decide whether to replay a write. An older CLI refuses a session a newer one saved: log out with the
 newer CLI before downgrading.
 Managed target add uses `--profile NAME` or `defaults.profile`.
 Reconcile old journals with the originating CLI before [switching homes](migrations.md#operator-configuration-rewrite).

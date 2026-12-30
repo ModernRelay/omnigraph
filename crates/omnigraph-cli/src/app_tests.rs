@@ -14,10 +14,14 @@ async fn login_uses_the_default_profile_without_starting_onboarding_issue_1115()
     let path = home.path().join("config.yaml");
     let source = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: token, source: {env: UNUSED_TOKEN}}\ndefaults: {profile: work}\n";
     std::fs::write(&path, source).unwrap();
-    for args in [
-        vec!["omnigraph", "login", "--json"],
-        vec!["omnigraph", "login", "--profile", "work", "--json"],
-    ] {
+    for (explicit, json) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut args = vec!["omnigraph", "login"];
+        if explicit {
+            args.extend(["--profile", "work"]);
+        }
+        if json {
+            args.push("--json");
+        }
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let result = super::execute(
@@ -32,16 +36,21 @@ async fn login_uses_the_default_profile_without_starting_onboarding_issue_1115()
         .await
         .unwrap();
         assert_ne!(result.code(), 0);
-        let error: Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(
-            error["type"], "authentication_mode_conflict",
-            "the selected token profile must reach the login provider check: {error}"
-        );
         let report = String::from_utf8(stderr).unwrap();
-        assert!(
-            report.contains("profile work") && report.contains("org_work"),
-            "{report}"
-        );
+        if json {
+            let error: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(error["type"], "authentication_mode_conflict", "{error}");
+            assert!(
+                report.contains("profile work") && report.contains("org_work"),
+                "{report}"
+            );
+        } else {
+            let source = if explicit { "explicit" } else { "default" };
+            assert!(stdout.is_empty());
+            assert!(report.starts_with(&format!("profile work ({source}) on https://control.example.com · organization org_work\n")), "{report}");
+            assert!(report.contains("authentication_mode_conflict"));
+            assert!(!report.contains("config="));
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 }

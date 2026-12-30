@@ -553,7 +553,26 @@ fn parse_cluster(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
 #[test]
 fn sign_in_receipts_keep_machine_fields_and_show_only_the_session_deadline_to_people() {
     let body = json!({"data":{"account_id":"org_test","principal_id":"principal_one","expires_at":"2027-01-01T01:02:03Z","refresh_expires_at":"2027-02-01T01:02:03.123456+01:00"},"meta":{"assurance":"verified_human"}});
+    let receipt = auth::LoginReceipt {
+        body: body.clone(),
+        created_session: true,
+    };
     for json in [false, true] {
+        let mut registered = Vec::new();
+        receipt
+            .write_registration("work", "https://control.example", json, &mut registered)
+            .unwrap();
+        if json {
+            assert_eq!(
+                serde_json::from_slice::<Value>(&registered).unwrap(),
+                json!({"registered":"work","profile":"work","organization_id":"org_test"})
+            );
+        } else {
+            assert_eq!(
+                String::from_utf8(registered).unwrap(),
+                "Registered profile work on https://control.example\nOrganization  org_test\nSign-in ends  2027-02-01 00:02:03 UTC\nThe CLI renews access as needed until then.\n"
+            );
+        }
         let mut output = Output::from_result(Ok(body.clone()), json, 0);
         output.render_login("work");
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());

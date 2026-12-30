@@ -101,10 +101,19 @@ request ID. Check `recovery.action` before deciding how to proceed.
   organization during device login can return `refresh_outcome_unknown`
   with this action and no saved retry.
 
-For graph commands that report a `disposition`, look for `recovery` and
-any `renewal` information alongside it in the JSON error.
-These actions concern authentication only. Check the operation's disposition
-before repeating a write. A secure-store failure is reported
+In a graph command's JSON error, read the managed failure's top-level
+`type` and optional `recovery` and `renewal` fields. The `error` string is
+a human message. Older versions embedded a JSON document in that string.
+Additional diagnostics such as `secure_store` appear under `managed_details` when present.
+An absent `recovery` means the CLI has no sign-in action to recommend.
+Use the command's `disposition` to decide whether to repeat a write.
+
+For commands without a graph disposition, a managed sign-in recovery
+message goes to stderr by default. With `--json`, the failure document
+goes to stdout. A required login exits 2. When reporting a saved
+deferral, the exchange stage exits 2 and verification exits 1. The initial
+failure keeps its own exit status. Both stages can report `wait_for_renewal`, so use
+`recovery.action` to choose the next step. A secure-store failure is reported
 as such, and the saved sign-in keeps the newest tokens the store accepted.
 
 Use an upgraded CLI consistently for a profile. This release reads sessions

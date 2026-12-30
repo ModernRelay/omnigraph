@@ -233,6 +233,14 @@ fn keyring_failure_preserves_refusal_type_and_redacts_backend_payload() {
     assert_eq!(failure.body["secure_store"]["operation"], "read");
     assert_eq!(failure.body["secure_store"]["category"], "invalid_encoding");
     assert!(!failure.body.to_string().contains("synthetic-secret"));
+    let graph = crate::command_outcome::Failure::classify(failure.into(), Default::default());
+    let document = serde_json::to_value(graph).unwrap();
+    assert_eq!(document["type"], "keychain_unavailable");
+    assert_eq!(
+        document["managed_details"]["secure_store"]["category"],
+        "invalid_encoding"
+    );
+    assert!(!document.to_string().contains("synthetic-secret"));
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -880,6 +888,27 @@ fn seconds(value: f64, minimum: u64, maximum: u64) -> Result<u64> {
 pub(crate) struct LoginReceipt {
     pub(crate) body: Value,
     pub(crate) created_session: bool,
+}
+
+impl LoginReceipt {
+    pub(crate) fn write_registration(
+        &self,
+        name: &str,
+        route: &str,
+        json: bool,
+        stdout: &mut dyn Write,
+    ) -> color_eyre::Result<()> {
+        let organization = &self.body["data"]["account_id"];
+        if !json {
+            let details = super::session_details(&self.body).ok_or_else(Failure::protocol)?;
+            write!(stdout, "Registered profile {name} on {route}\n{details}")?;
+            return Ok(());
+        }
+        crate::output::write_json(
+            &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
+            stdout,
+        )
+    }
 }
 
 #[cfg(test)]
