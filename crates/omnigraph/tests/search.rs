@@ -1004,6 +1004,155 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
     );
 }
 
+/// `ann_nprobes = 0` searches every partition. The nearest doc is alone in the
+/// partition whose centroid is farthest from the query, and every other
+/// partition holds docs, so a search that stops at the first partitions that
+/// fill `limit` returns a full page without it. Four docs tie behind it, more
+/// than one row past `limit 2`, so that search widens its fetch once over the
+/// same index and the smallest id takes the place.
+///
+/// Rust test: no `.gqt` fixture trains an IVF index of several partitions.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_without_a_probe_cap_searches_every_partition() {
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+
+    const PARTITIONS: usize = 64;
+    const QUERIES: &str = r#"
+query plain($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 10
+}
+
+query tied($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 2
+}
+
+query fused($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { rrf(nearest($d.embedding, $q), nearest($d.embedding, $q)) }
+    limit 10
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(
+        Omnigraph::init(
+            uri,
+            "node Doc {\n    slug: String @key\n    embedding: Vector(4) @index\n}\n",
+        )
+        .await
+        .unwrap(),
+    );
+    // Every centroid but the last is at distance 1 from the query and its docs
+    // at distance 10 and beyond; the last is at distance 3, its doc at 2.
+    let ring = |partition: usize| {
+        let angle = std::f32::consts::TAU * partition as f32 / (PARTITIONS - 1) as f32;
+        [angle.cos(), angle.sin()]
+    };
+    let mut lines = vec![
+        r#"{"type":"Doc","data":{"slug":"nearest","embedding":[0.0,0.0,0.0,2.0]}}"#.to_string(),
+    ];
+    for slug in ["tie_d", "tie_b", "tie_a", "tie_c"] {
+        lines.push(format!(
+            r#"{{"type":"Doc","data":{{"slug":"{slug}","embedding":[0.0,0.0,0.0,-4.0]}}}}"#
+        ));
+    }
+    let mut centroids = Vec::with_capacity(PARTITIONS * 4);
+    for partition in 0..PARTITIONS - 1 {
+        let [x, y] = ring(partition);
+        centroids.extend([x, y, 0.0, 0.0]);
+        for copy in 0..4 {
+            let radius = 10.0 + copy as f32 + partition as f32 / 100.0;
+            lines.push(format!(
+                r#"{{"type":"Doc","data":{{"slug":"p{partition:02}_{copy}","embedding":[{},{},0.0,0.0]}}}}"#,
+                x * radius,
+                y * radius
+            ));
+        }
+    }
+    centroids.extend([0.0, 0.0, 0.0, 3.0]);
+    db.load_jsonl(&lines.join("\n"), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+    let centroids = arrow_array::FixedSizeListArray::try_new(
+        std::sync::Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Float32,
+            true,
+        )),
+        4,
+        std::sync::Arc::new(arrow_array::Float32Array::from(centroids)),
+        None,
+    )
+    .unwrap();
+    publish_foreign_vector_index(
+        &db,
+        uri,
+        "node:Doc",
+        "embedding",
+        &lance::index::vector::VectorIndexParams::with_ivf_flat_params(
+            lance_linalg::distance::MetricType::L2,
+            lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+                PARTITIONS,
+                std::sync::Arc::new(centroids),
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+
+    for (nprobes, name, scans) in [
+        ("0", "plain", 1),
+        ("0", "fused", 2),
+        ("0", "tied", 2),
+        ("20", "plain", 1),
+    ] {
+        let session = with_setting(&db, "ann_nprobes", nprobes);
+        let probes = QueryIoProbes::default();
+        let result = with_query_io_probes(probes.clone(), async {
+            query_main(
+                &session,
+                QUERIES,
+                name,
+                &vector_param("$q", &[0.0, 0.0, 0.0, 0.0]),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let slugs = result_slugs(&result);
+        let searched = probes.ann_rung_partitions_searched.lock().unwrap().clone();
+        let context = format!("ann_nprobes = {nprobes}, {name}: searched {searched:?}, {slugs:?}");
+        if name == "tied" {
+            assert_eq!(slugs, ["nearest", "tie_a"], "{context}");
+        } else {
+            assert_eq!(slugs.len(), 10, "{context}");
+        }
+        let uncapped = nprobes == "0";
+        assert_eq!(slugs[0] == "nearest", uncapped, "{context}");
+        assert_eq!(result.ranking().unwrap().exhaustive, uncapped, "{context}");
+        let partitions = if uncapped { PARTITIONS as u64 } else { 20 };
+        assert_eq!(searched, vec![partitions; scans], "{context}");
+        assert_eq!(
+            probes
+                .ann_rescans
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{context}"
+        );
+    }
+}
+
 /// Follow-up to #591 (issue #567): the gate's `id IN` list admits fewer rows
 /// than `k`, so the engine answers from ONE flat exact kNN over the admitted
 /// rows (`use_index(false)`) instead of the IVF plan.
@@ -1681,6 +1830,53 @@ async fn issue_567_proven_empty_eligible_set_runs_no_scan_and_no_overfetch() {
         0,
         "no probe budget was recorded: Lance never ran"
     );
+}
+
+/// The flat fallback scores all five candidates. The window keeps four and
+/// an anti-join removes one, so the fifth must remain available for a retry.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_flat_boundary_rescan_still_needs_postfilter_repair() {
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let db = issue_567_partitioned_docs(dir.path().to_str().unwrap(), 32).await;
+    let source = r#"
+query anti($q: Vector(4)) {
+    match {
+        $d: Doc { far: true }
+        not { $d far $t  $t.slug = "n06001" }
+    }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 4
+}
+"#;
+    // The second search ties the two farthest candidates. Reading past that
+    // tie can return a short fetch with more candidates than the window holds.
+    for (point, expected) in [
+        (
+            ISSUE_567_FAR_QUERY,
+            ["n15000", "n04000", "n02000", "n00000"],
+        ),
+        (
+            [7_500.0, 0.0, 0.0, 0.0],
+            ["n04000", "n02000", "n00000", "n15000"],
+        ),
+    ] {
+        let q = vector_param("$q", &point);
+        let probes = QueryIoProbes::default();
+        let result = with_query_io_probes(probes.clone(), async {
+            query_main(&db, source, "anti", &q).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result_slugs(&result), expected);
+        assert!(result.ranking().unwrap().exhaustive);
+        assert_eq!(probes.ann_flat_rescans.load(Relaxed), 1);
+        assert_eq!(probes.ann_overfetches.load(Relaxed), 1);
+    }
 }
 
 /// Follow-up to #591 (issue #567): an aggregate over a traversal-constrained

@@ -239,7 +239,8 @@ pub struct NearestPolicy {
     /// and uncapped once that reaches the ranked partitions.
     pub probe_factor: usize,
     /// Rows the prefilter admitted at `_distance = +inf` (the partition
-    /// search did not reach them) are rescanned flat and exact.
+    /// search did not reach them) are rescanned flat and exact, and so is an
+    /// uncapped scan that did not prove it scored every admitted row.
     pub flat_rescan_on_unreached: bool,
     /// A short capped scan without Lance's partition counters rescans
     /// uncapped (fail closed).
