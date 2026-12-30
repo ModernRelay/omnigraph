@@ -27,7 +27,7 @@ graph startup failure fatal. Otherwise failed graphs remain in the authorized
 inventory as blocked while healthy graphs serve; see [readiness](../deployment.md).
 
 An applied empty cluster creates no default graph and serves an empty inventory.
-`/readyz` reports its applied digest, ledger revision/CAS and zero graph counts.
+`/readyz` reports its `booted_serving_digest`, `state_revision`, `state_cas`, `shutdown_grace_seconds`, and zero graph counts.
 Missing or unapplied state, or a nonempty cluster whose graphs all fail, refuses
 startup. Authentication, policy and data-token root checks still apply.
 
@@ -70,7 +70,7 @@ Every composed route must retain that captured choice. A more specific target
 with another owner or anonymous access blocks the request before discovery;
 the CLI never switches credentials to match the nested route.
 
-Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it. Before each protected request,
+Public `/healthz`, `/readyz` and `/openapi.json` return the header without requiring it; `/readyz` is unauthenticated and exposes `ready`, `status`, `served_graph_count`, `ready_graph_count`, `loading_graph_count`, `blocked_graph_count`, `index_counts`, `booted_serving_digest`, `state_revision`, `state_cas`, and `shutdown_grace_seconds` (use authenticated `GET /graphs` for graph IDs). Before each protected request,
 the CLI sends an uncached, credential-free `HEAD /healthz` with a five-second deadline. Failure prevents dispatch.
 Neither request follows redirects or retries automatically. MCP and OAuth metadata omit this header. Managed control-plane APIs use their own protocol.
 
@@ -217,7 +217,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | Route family | Purpose |
 |---|---|
 | `GET /healthz` | Process health |
-| `GET /readyz` | Replica readiness and booted applied revision |
+| `GET /readyz` | Public readiness, graph/index counts, booted digest/revision/CAS, and `shutdown_grace_seconds` (no auth; `GET /graphs` requires auth) |
 | `GET /openapi.json` | Runtime copy of the OpenAPI document |
 | `GET /graphs` | Graph metadata catalog; requires `graph_list` policy |
 | `GET /graphs/discovery` | Graph IDs and display names only; requires an identity credential |
