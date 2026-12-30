@@ -322,6 +322,8 @@ pub(crate) struct Failure {
     /// The CLI's account of a refused request that carried no credential.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) missing_credential: Option<MissingCredential>,
+    #[serde(flatten)]
+    managed: Option<crate::managed::GraphProblem>,
     #[serde(skip)]
     pub(crate) exit: i32,
 }
@@ -395,7 +397,14 @@ impl Failure {
                     .filter(|_| single)
                     .and_then(|value| value.output.disposition)
             });
-        let output = if let Some(remote) = remote {
+        let mut managed = None;
+        let output = if let Some((detail, problem)) = error
+            .downcast_ref::<crate::managed::Failure>()
+            .and_then(crate::managed::Failure::graph_problem)
+        {
+            managed = Some(problem);
+            ErrorOutput::message(detail)
+        } else if let Some(remote) = remote {
             remote.output.clone()
         } else if let Some(precondition) = precondition {
             precondition.output.clone()
@@ -485,6 +494,7 @@ impl Failure {
             retry_after,
             request_dispatched,
             missing_credential,
+            managed,
             exit,
         }
     }

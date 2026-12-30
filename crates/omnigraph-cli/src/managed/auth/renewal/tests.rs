@@ -330,6 +330,10 @@ async fn verification_retry_after_outside_budget_keeps_the_unverified_rotation()
         assert_eq!(failure.body["type"], "identity_verification_unavailable");
         assert_eq!(failure.body["renewal"]["attempts"], 1);
         assert_eq!(failure.body["renewal"]["status"], 429);
+        assert_eq!(
+            failure.into_document().0["recovery"]["action"],
+            "wait_for_renewal"
+        );
         let retained = load(&store, &api.origin).unwrap().unwrap();
         assert_eq!(retained.refresh_token, "rotated-refresh");
         assert_eq!(retained.refresh_expires_at, original.refresh_expires_at);
@@ -1452,9 +1456,97 @@ fn saved_deferral_accepts_the_deadline_and_rejects_later_times() {
     let mut next = deferral(None, requested, &rfc3339(expires).unwrap()).unwrap();
     assert_eq!(timestamp(&next.not_before).unwrap(), expires);
     check_deferral(&next, expires).unwrap();
+    let offset = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+    let deadline = expires.to_offset(offset).format(&Rfc3339).unwrap();
+    assert_ne!(next.not_before, deadline);
+    let failure = deferred_until(
+        Stage::Exchange.deferred(),
+        Stage::Exchange,
+        &next,
+        &deadline,
+    )
+    .unwrap();
+    assert_eq!(
+        failure.into_document().0["recovery"]["action"],
+        "login_at_expiry"
+    );
     assert!(check_deferral(&next, expires - time::Duration::nanoseconds(1)).is_err());
     next.failures = 0;
     assert!(check_deferral(&next, expires).is_err());
+}
+
+#[test]
+fn managed_failures_keep_their_type_without_inventing_a_recovery_action() {
+    let mut failure = invalid("invalid session time");
+    failure.body["recovery"] = json!({"action":"login"});
+    failure.body["disposition"] = json!({"effects":"unknown","action":"retry"});
+    let graph = crate::command_outcome::Failure::classify(failure.into(), Default::default());
+    let document = serde_json::to_value(graph).unwrap();
+    assert_eq!(document["type"], "credential_invalid");
+    assert_eq!(document["error"], "invalid session time");
+    assert!(document.get("recovery").is_none());
+    assert!(document.get("renewal").is_none());
+    assert_eq!(document["disposition"]["effects"], "none");
+}
+
+#[test]
+fn unclassified_renewal_failures_keep_stage_exit_and_streams() {
+    use crate::invocation::MachineErrors;
+    let next = Deferral {
+        failures: 1,
+        not_before: "2027-01-01T00:00:00Z".into(),
+    };
+    for (stage, kind, exit) in [
+        (Stage::Exchange, "refresh_outcome_unknown", 2),
+        (Stage::Verify, "identity_verification_unavailable", 1),
+    ] {
+        for format in [
+            None,
+            Some(MachineErrors::Json),
+            Some(MachineErrors::Jsonl),
+            Some(MachineErrors::Toon),
+        ] {
+            let failure =
+                deferred_until(stage.deferred(), stage, &next, "2027-01-02T00:00:00Z").unwrap();
+            let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+            let result = crate::app::finish(
+                Err(failure.into()),
+                None,
+                None,
+                format,
+                false,
+                &mut stdout,
+                &mut stderr,
+            )
+            .unwrap();
+            assert_eq!(result.code(), exit);
+            if format.is_none() {
+                assert!(stdout.is_empty());
+                let message = String::from_utf8(stderr).unwrap();
+                assert!(message.starts_with(kind) && message.contains(&next.not_before));
+                continue;
+            }
+            assert!(stderr.is_empty());
+            let text = String::from_utf8(stdout).unwrap();
+            if matches!(format, Some(MachineErrors::Toon)) {
+                assert!(
+                    text.contains(kind)
+                        && text.contains("wait_for_renewal")
+                        && text.contains(&next.not_before),
+                    "{text}"
+                );
+            } else {
+                if matches!(format, Some(MachineErrors::Jsonl)) {
+                    assert_eq!(text.lines().count(), 1);
+                }
+                let body: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["type"], kind);
+                assert_eq!(body["recovery"]["action"], "wait_for_renewal");
+                assert_eq!(body["renewal"]["retry_at"], next.not_before);
+                assert!(body.get("disposition").is_none());
+            }
+        }
+    }
 }
 
 #[test]
@@ -1509,6 +1601,35 @@ async fn a_deferred_exchange_survives_restart_honours_retry_after_and_ends_with_
             json!(deferral.not_before)
         );
         assert_redacted(&failure, &["old-refresh", original.token()]);
+        use crate::command_outcome::{self, CommandKind};
+        for (sent, effects, action) in [(false, "none", "refresh"), (true, "unknown", "reconcile")]
+        {
+            let (error, evidence) = command_outcome::observe(CommandKind::Write, async {
+                if sent {
+                    command_outcome::dispatched(&reqwest::Method::POST);
+                }
+                credential_with(&store, &api.origin, &transport.provider())
+                    .await
+                    .unwrap_err()
+            })
+            .await;
+            let classified = command_outcome::Failure::classify(error.into(), evidence);
+            let document = serde_json::to_value(&classified).unwrap();
+            assert_eq!(document["type"], "refresh_outcome_unknown");
+            assert_eq!(document["recovery"]["action"], "wait_for_renewal");
+            assert_eq!(document["renewal"]["retry_at"], deferral.not_before);
+            assert_eq!(document["disposition"]["effects"], effects);
+            assert_eq!(document["disposition"]["action"], action);
+            assert!(!document["error"].as_str().unwrap().contains("retry_at"));
+        }
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        assert_eq!(failure.emit(false, &mut stdout, &mut stderr).unwrap(), 2);
+        assert!(stdout.is_empty());
+        assert!(
+            String::from_utf8(stderr)
+                .unwrap()
+                .contains(&deferral.not_before)
+        );
         assert_eq!(exchanges(), 1);
         // After the deferral the same refresh token renews the session.
         clock.advance(151);
@@ -1544,11 +1665,10 @@ async fn a_retry_after_past_expiry_never_restarts_the_exchange() {
         let failure = credential_with(&store, origin, &provider)
             .await
             .unwrap_err();
-        assert_eq!(failure.body["type"], "refresh_outcome_unknown");
-        assert_eq!(
-            failure.body["renewal"]["retry_at"],
-            original.refresh_expires_at
-        );
+        let (body, _) = failure.into_document();
+        assert_eq!(body["recovery"]["action"], "login_at_expiry");
+        assert_eq!(body["type"], "refresh_outcome_unknown");
+        assert_eq!(body["renewal"]["retry_at"], original.refresh_expires_at);
     }
     clock.advance(1);
     let failure = credential_with(&store, origin, &provider)

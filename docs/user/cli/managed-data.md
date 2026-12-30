@@ -89,11 +89,31 @@ deferral, a command verifies a saved new access token or retries the exchange
 with the newest saved refresh token, which the provider either accepts or
 refuses. Only a refusal (`login_required`), an elapsed sign-in deadline, or a
 changed verified identity needs `login` again; none of these is covered by the
-older token. The `refresh_outcome_unknown` and
-`identity_verification_unavailable` failures carry a `renewal` member that
-names the `stage` (`exchange` or `verify`), the last HTTP `status`, the
-`attempts` made, the `retry_at` time of a deferral and, for the provider, its
-request ID; it never contains a credential. A secure-store failure is reported
+older token. For a deferred step, `renewal` gives the `stage`
+(`exchange` or `verify`), HTTP `status`, `attempts`, `retry_at` and any provider
+request ID. Check `recovery.action` before deciding how to proceed.
+
+- `wait_for_renewal` means the CLI saved the session. Wait until
+  `renewal.retry_at` before expecting another attempt.
+- `login_at_expiry` means the wait reaches the sign-in deadline. Sign in
+  again at that time.
+- `login` means interactive sign-in is needed. A timeout selecting an
+  organization during device login can return `refresh_outcome_unknown`
+  with this action and no saved retry.
+
+In a graph command's JSON error, read the managed failure's top-level
+`type` and optional `recovery` and `renewal` fields. The `error` string is
+a human message. Older versions embedded a JSON document in that string.
+Additional diagnostics such as `secure_store` appear under `managed_details` when present.
+An absent `recovery` means the CLI has no sign-in action to recommend.
+Use the command's `disposition` to decide whether to repeat a write.
+
+For commands without a graph disposition, a managed sign-in recovery
+message goes to stderr by default. With `--json`, the failure document
+goes to stdout. A required login exits 2. When reporting a saved
+deferral, the exchange stage exits 2 and verification exits 1. The initial
+failure keeps its own exit status. Both stages can report `wait_for_renewal`, so use
+`recovery.action` to choose the next step. A secure-store failure is reported
 as such, and the saved sign-in keeps the newest tokens the store accepted.
 
 Use an upgraded CLI consistently for a profile. This release reads sessions
