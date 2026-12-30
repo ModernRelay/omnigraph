@@ -301,36 +301,33 @@ for this shape, so a red guard blocks the bump.
 
 ### Blob batch reads
 
-Every complete managed Blob read goes through
-`TableStore::managed_blob_payloads`, the one
-`Dataset::read_blobs(column).with_row_ids(..).preserve_order(true)` call, and
-consumes `try_into_stream`, never `execute`. Materializing rewrites
-(`TableStore::rebuild_blob_column`) take one batch's values. Export, fingerprints
-and the change-feed baseline (`BlobRowReader`) open one call per Blob column
-per batch of rows and consume values row by row before rendering or hashing.
-Change-feed images, the change comparator's payload tie-break and entity reads
-open a one-row reader. Callers pass managed row IDs only because `read_blobs`
-would open and read an external object if given its row ID.
+`TableStore::managed_blob_payloads` owns
+`Dataset::read_blobs(column).with_row_ids(..).preserve_order(true)`.
+Materializing rewrites and the small-value selection of `BlobRowReader`
+consume `try_into_stream`. The stream preserves duplicates, order and
+null versus valid empty. The engine checks each length. Only managed row
+IDs enter either selection. Selecting an external row would read its object.
 
-Every call sets `with_io_buffer_size_bytes` to at
-most `BLOB_READ_IO_BUFFER_BYTES` (8 MiB). Lance's default is
-`SchedulerConfig::max_bandwidth`, 32 MiB times the store's I/O parallelism
-(2 GiB at the cloud default of 64). Lance plans the reads in request-order
-batches no larger than that buffer (a larger value alone) and reads a batch
-only when the stream reaches it, so a reader that holds a stream across rows
-keeps one batch per column resident.
+Set `with_io_buffer_size_bytes` to at most `BLOB_READ_IO_BUFFER_BYTES`
+(8 MiB). The Lance default scales with I/O parallelism and a single value
+larger than the buffer still arrives whole. Rewrites keep their separate
+materialization budget. For logical reads, `BlobRowReader` excludes every
+larger value from the whole-value stream. It makes one ordered
+`ManagedFile::select` request per such column per batch. This reuses
+the single-cell facade's `take_blobs` call. Never assume those handles
+keep a graph version alive.
 
-Fingerprints lower the buffer to the column's selected managed bytes if
-smaller. A selection of empty values needs a positive setting of one byte
-and reads no payload. Admission charges the larger of the bounded batch
-and the largest selected cell, plus descriptor and row ID storage. Applying
-the same bound to the Lance scheduler accounts for gaps it may read when
-coalescing nearby physical ranges.
+A consumer uses `BlobFile::read_range` with at most
+`BLOB_READ_RANGE_MAX_BYTES` (4 MiB) and verifies the returned length.
+The export writer waits for the sink before requesting another window.
+An exact comparison holds two half-windows and issues only one range
+request at a time. See the [measurements](../rfcs/2026-12-21-large-managed-blobs.md#comparison-and-delivery-at-scale).
 
-The stream yields one `ReadBlob` per requested ID in order, with duplicates,
-`None` for null and empty bytes for a valid empty value. The engine checks each
-length against the descriptor. Only the single-cell read facade keeps
-`take_blobs`, for bounded ranges of one value.
+Fingerprint admission charges the smaller of each whole-value selection
+and the stream cap, the descriptors, row IDs, lazy handles and one shared
+range window. A selection of empty values needs a positive one-byte
+scheduler budget and reads no payload. The physical budget also bounds
+gaps Lance reads while coalescing nearby ranges.
 
 **Owners:** `lance_surface_guards.rs::compact_files_succeeds_on_blob_columns`
 (Guard 10: every managed placement, small-buffer stream equals `execute`, a
@@ -339,6 +336,9 @@ taken value leaves the next batch unread, external rows are read),
 production `read_blobs` and one `with_io_buffer_size_bytes` call, both in
 `table_store.rs`; the helper's callers in `table_store.rs` and `export.rs`;
 `take_blobs` in `blob.rs` alone; no `read_blob_ranges`),
+`integration/export.rs::export_observes_backpressure_within_one_blob`,
+`integration/changes.rs::change_images_compare_large_blobs_through_the_first_differing_range`,
+`integration/changes.rs::change_page_packs_the_exact_wire_length_before_reading_the_next_large_value`,
 `integration/export.rs::export_reads_each_batch_of_managed_blobs_in_one_read_per_column`,
 `integration/export.rs::fingerprint_charges_small_blob_columns_by_request`
 
@@ -539,6 +539,49 @@ variant or the training rule.
 **Owners:**
 `lance_surface_guards.rs::vector_index_build_without_trainable_vectors_is_unprocessable_lance_13`,
 `staged_tests.rs::index_fold_skips_only_a_vector_column_that_cannot_train`
+
+### Keyed Blob replacement
+
+Lance 15 rejects a Blob assignment in `RewriteColumns`. On a table with
+independent Managed objects, `RewriteRows` reads and copies an omitted
+Blob when replacing its sibling. The engine keeps independent Managed
+objects disabled. The test
+`lance_surface_guards.rs::keyed_blob_update_requires_the_omitted_managed_payload`
+moves the original object out of reach and checks both modes, then restores
+it and counts the files created by a successful rewrite.
+
+Lance can preserve a packed or dedicated sidecar under its original data
+file's stem after that file becomes unreachable. The graph collector
+derives ownership from the stem, so on a manifest for which
+`has_managed_blobs()` is true it also scans the descriptor columns and marks
+each Managed object exactly: an adopted `data/<stem>/<id>.blob` and an
+independent `_blobs/` object. An exact name only protects: while any
+traced manifest names a sidecar exactly, neither its parent's sweep nor the
+orphan rule takes it. An exact name in a swept or dead manifest never
+deletes it, because a retained manifest can read the same bytes through
+the parent data file it names. A sidecar goes as an orphan once its last
+reference, exact or through its parent, is gone. No pass deletes a
+`_blobs/` object. Tracing refuses a nested Blob field, a reference through
+any base other than the location's own, and any other path. Only a
+manifest the run keeps (a root, a kept linear version, a live or
+undecidable staging) has its descriptors scanned. The plan fails if it
+cannot read the descriptors or the location listing does not cover every
+Managed range they name. A packed object can contain several ranges.
+Check the largest end offset across retained versions before applying the
+orphan rule, even for an object that has no parent data file.
+A manifest the run removes (a swept version, a dead staging) is not
+scanned. Its exact names neither delete nor protect, because every object
+a kept manifest reads is protected by that manifest's own trace. Cleanup
+removes manifests before their files. An older interrupted sweep may
+have left a discarded manifest without its files. The next pass can
+still plan its removal. Staged publication still refuses
+Managed manifests. Ordinary tables read nothing more. The cases are the
+`managed_blob_*` tests in `collector.rs`, which run the real `plan_sweep`
+and `plan_orphans` with the adopter retained, swept, dead and live. The
+`managed_blob_sweep_stopped_*` tests, built with `failpoints`, stop the
+real `sweep_table` at `cleanup.sweep_pre_manifest_delete` and
+`cleanup.sweep_pre_dead_manifest_delete` in both retention directions, then
+plan and sweep again and read every value back.
 
 ### Column patch
 
@@ -781,19 +824,42 @@ Every graph-table write is a Lance detached commit
 pass, and it is the table's version for its whole life: nothing replays it
 linearly, no `Restore` is used, a graph table's linear HEAD stays at its `v1`
 create, and the registration's `omnigraph.last_linear_version` records where the
-linear history stopped. Every manifest names its transaction file
-`{read_version}-{uuid}.txn`, which is how the engine matches a pin's
-`transaction_uuid` and follows a chain of detached commits by `read_version`
-links without a second request (the collector, `walk_chain`); the pure-insert
-merge proof follows the same links and also reads each link's transaction file
-to certify it, crossing a `CreateIndex` link as moving no row because Lance
-applies it with every fragment of the version it read. A detached commit never
-triggers Lance auto-cleanup: `auto_cleanup_hook` runs only from
-`commit_transaction`, and every engine commit passes `skip_auto_cleanup: true`.
+linear history stopped.
 
-**Owners:** `lance_surface_guards.rs` (`rfc_0067_*`, including
-`rfc_0067_create_index_keeps_every_fragment_of_its_read_version`),
-`collector.rs` tests
+A successful detached commit preserves its input UUID and `read_version`,
+including when Lance retries a version collision. The writer can therefore
+hold the identity of the final successful transaction with its handle.
+A reopened pin uses `Dataset::read_transaction`. Lance prefers the inline
+record and falls back to the object the manifest names when the record is
+external. Treat that file name as opaque. Even on Lance 15 an idempotent
+linear append can name the file after an attempt while recording another
+UUID. Every held or derived hit checks the physical version and recorded
+UUID against the registration.
+
+Lance can cache a transaction when it fits in the manifest tail. For a
+detached open, `load_detached` can read a larger tail on a small-block store
+to avoid separate transaction reads. It skips the larger read when
+`peek_resident_with_key` finds the transaction. Recheck Lance's
+dataset-scoped `TransactionKey` against `read_transaction` on upgrade.
+Residency only selects the read size. Every pin still needs verification.
+The original store serves subsequent reads. The lower-level
+`load_by_uri` can fall back to the latest manifest, so check the version
+before returning a handle. A fresh open that must observe reclamation or
+branch recreation shares only the store registry and releases its temporary
+metadata budget before returning. Verification still works with an empty
+cache.
+
+Change planning uses the child's record while the pin is open. The
+collector and the pure-insert merge proof follow `read_version` to the
+physical parent. A `CreateIndex` link moves no rows because Lance keeps
+every fragment of its read version. A detached commit never triggers Lance
+auto-cleanup. Only `commit_transaction` runs `auto_cleanup_hook`, and every
+engine commit passes `skip_auto_cleanup: true`.
+
+**Owners:** `lance_surface_guards.rs` (`rfc_0067_*`),
+`omnigraph-core/src/handle_cache.rs`, `collector.rs`,
+`integration/maintenance.rs`, `integration/changes_cost.rs`,
+`integration/merge_fast_forward.rs`
 
 ### Catalog publication
 

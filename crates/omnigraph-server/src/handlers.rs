@@ -1262,8 +1262,9 @@ pub(crate) async fn server_blob_head(
 ///
 /// The cell's old value is never read; the entity's other cells are carried
 /// unchanged. Authorization of `change` on the branch runs before the body is
-/// read. Once admitted the write is owned by the server: a disconnect loses
-/// only the response, never cancels or replays the write.
+/// read. The server reserves the declared length or the full put limit.
+/// An incomplete upload has no effect. Once the body is complete the
+/// server can finish the write even if the client disconnects.
 pub(crate) async fn server_blob_put(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -1293,52 +1294,45 @@ pub(crate) async fn server_blob_put(
             "a Blob put requires Content-Type: application/octet-stream",
         ));
     }
-    let declared = match request.headers().get(CONTENT_LENGTH) {
-        None => None,
-        Some(value) => Some(
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| ApiError::bad_request("invalid Content-Length"))?,
-        ),
-    };
-    let limit = state.blob_put_limit();
-    if let Some(declared) = declared.filter(|declared| *declared > limit) {
-        return Err(blob_put_too_large(limit, declared));
-    }
-
+    let size = request
+        .extensions()
+        .get::<ingress::BlobBodySize>()
+        .ok_or_else(|| ApiError::internal("missing Blob body size"))?;
+    let declared = size.declared()?;
     let deadline = request
         .extensions()
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let bytes = tokio::time::timeout_at(
-        deadline.0,
-        collect_blob_put_body(request.into_body(), declared, limit),
-    )
-    .await
-    .map_err(|_| ingress::body_timeout())??;
-    ingress
-        .shrink(bytes.len() as u64)
-        .map_err(ApiError::from_workload_reject)?;
     let actor_arc = actor
         .map(|actor| Arc::clone(&actor.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
+    // Admit before the first body byte, charging the most the body may
+    // hold: its declared length, else the limit.
     let admission = state
         .workload
-        .try_admit(&actor_arc, bytes.len() as u64)
+        .try_admit(&actor_arc, size.reservation())
         .map_err(ApiError::from_workload_reject)?;
 
     let session = state.session(&handle, None)?;
     let selector = BlobSelectorOutput::from(&query);
     let cell = blob_write_cell(query);
     let actor_id = actor.map(|actor| actor.actor_id.to_string());
+    // The body streams into the engine inside the owned write, read only as
+    // the engine pulls it. A disconnect, a deadline or a length mismatch
+    // while it arrives fails the write before any effect; once the body is
+    // complete, the server owns the write through settlement.
+    let (chunks, transport) = ingress::RawBodyChunks::new(request.into_body(), declared, deadline);
+    let body = omnigraph::BlobBody::from_stream(declared, chunks);
     let output = owned_write(&state, admission, ingress, handle.clone(), async move {
         let outcome = session
-            .put_blob_at_as(&branch, cell, bytes, precondition, actor_id.as_deref())
+            .put_blob_body_at_as(&branch, cell, body, precondition, actor_id.as_deref())
             .await
-            .map_err(ApiError::from_omni)?;
+            .map_err(|error| {
+                transport
+                    .take()
+                    .unwrap_or_else(|| ApiError::from_omni(error))
+            })?;
         Ok(api::blob_write_output(selector, branch, &outcome, actor_id))
     })
     .await?;
@@ -1461,46 +1455,7 @@ fn blob_write_cell(query: BlobWriteQuery) -> omnigraph::BlobCell {
     }
 }
 
-/// The same resource, limit and message the engine reports for an oversized embedded
-/// put.
-fn blob_put_too_large(limit: u64, actual: u64) -> ApiError {
-    ApiError::from_omni(OmniError::resource_limit(
-        omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
-        limit,
-        actual,
-    ))
-}
-
-/// `declared` is already checked against `limit`, so it can size the buffer. The engine
-/// adopts the buffer without a copy.
-async fn collect_blob_put_body(
-    body: Body,
-    declared: Option<u64>,
-    limit: u64,
-) -> std::result::Result<Bytes, ApiError> {
-    let capacity = declared.map_or(Ok(0), usize::try_from).map_err(|_| {
-        ApiError::bad_request("Content-Length does not fit in this platform's memory")
-    })?;
-    let mut data = Vec::with_capacity(capacity);
-    let mut body = body.into_data_stream();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|err| {
-            ApiError::bad_request(format!("failed to read Blob request body: {err}"))
-        })?;
-        let actual = data.len().saturating_add(chunk.len()) as u64;
-        if actual > limit {
-            return Err(blob_put_too_large(limit, actual));
-        }
-        data.extend_from_slice(&chunk);
-    }
-    if declared.is_some_and(|declared| declared != data.len() as u64) {
-        return Err(ApiError::bad_request(
-            "Blob request body length does not match its Content-Length",
-        ));
-    }
-    Ok(Bytes::from(data))
-}
-
+/// A write receipt with its `ETag` header when the cell holds a managed value.
 fn blob_write_response(output: BlobWriteOutput) -> std::result::Result<Response, ApiError> {
     let mut headers = HeaderMap::new();
     if let Some(etag) = output.etag.as_deref() {
@@ -3428,7 +3383,7 @@ fn branch_method_not_allowed(action: Option<BranchAction>) -> Response {
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
-        (status = 409, description = "Another process holds `main` (`writer_fenced`); nothing was written", body = ErrorOutput),
+        (status = 409, description = "Another process holds `main` (`writer_fenced`); with `effects: partial` the delete had ended the branch first, otherwise nothing was written", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
         (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
@@ -3696,11 +3651,10 @@ async fn delete_merged_source_branch(
             target_branch: Some(source.to_string()),
         },
     )
-    .map_err(|mut error| {
+    .map_err(|error| {
         // The engine was not called, so a policy failure leaves no doubt about the
         // branch.
-        error.completion_uncertain = false;
-        error
+        error.applied_nothing()
     })?;
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     handle

@@ -466,6 +466,29 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
         assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     }
 
+    let after_a_publication = Some(CompletionEvidence::PartlyPublished {
+        step_unpublished: false,
+    });
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("feature")
+            .await
+            .expect_err("a fault before the tree is the create's error");
+    }
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_RETIRED_ROW.fire_always();
+        let failed = db
+            .branch_delete("feature")
+            .await
+            .expect_err("a fault after the retired row is the delete's error");
+        assert_eq!(
+            failed.completion_evidence(),
+            after_a_publication,
+            "the retired row of a row with no tree was published: {failed}"
+        );
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
+
     {
         let _fp = catalog::BRANCH_CREATE_POST_TREE.fire_always();
         db.branch_create("feature")
@@ -480,9 +503,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
 
     {
         let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
-        db.branch_delete("feature")
+        let failed = db
+            .branch_delete("feature")
             .await
             .expect_err("a fault after the tombstone is the delete's error");
+        assert_eq!(failed.completion_evidence(), after_a_publication);
     }
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
     let read = helpers::snapshot_branch(&db, "feature").await.unwrap_err();
@@ -493,9 +518,11 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
     db.branch_create("feature").await.unwrap();
     {
         let _fp = catalog::BRANCH_DELETE_POST_RETIRED_ROW.fire_always();
-        db.branch_delete("feature")
+        let failed = db
+            .branch_delete("feature")
             .await
             .expect_err("a fault after the retired row is the delete's error");
+        assert_eq!(failed.completion_evidence(), after_a_publication);
     }
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(
@@ -531,6 +558,44 @@ async fn branch_row_faults_leave_the_rows_as_the_truth() {
         4,
         "the branch holds the commit's rows, not main's head"
     );
+
+    db.mutate(
+        "at-load",
+        MUTATION_QUERIES,
+        "insert_person",
+        &mixed_params(&[("$name", "Frank")], &[("$age", 30)]),
+    )
+    .await
+    .unwrap();
+    let extents = ["blocks", "singletons"].map(|kind| dir.path().join("__history").join(kind));
+    let aside = |extent: &std::path::Path| extent.with_extension("aside");
+    std::fs::create_dir_all(dir.path().join("__history")).unwrap();
+    for extent in &extents {
+        if extent.exists() {
+            std::fs::rename(extent, aside(extent)).unwrap();
+        }
+        std::fs::write(extent, b"").unwrap();
+    }
+    let failed = db
+        .branch_delete("at-load")
+        .await
+        .expect_err("history that cannot be written is the delete's error");
+    assert_eq!(
+        failed.completion_evidence(),
+        Some(CompletionEvidence::PartlyPublished {
+            step_unpublished: true
+        }),
+        "settling the branch's history publishes nothing: {failed}"
+    );
+    for extent in &extents {
+        std::fs::remove_file(extent).unwrap();
+        if aside(extent).exists() {
+            std::fs::rename(aside(extent), extent).unwrap();
+        }
+    }
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "at-load"]);
+    db.branch_delete("at-load").await.unwrap();
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
 }
 
 /// A fork after cleanup has removed the manifest but before it has removed
@@ -2380,24 +2445,52 @@ async fn blob_put_reevaluates_its_precondition_and_recarries_the_row_after_a_com
     );
     drop(rendezvous);
 
-    // An unconditional put parked while another put replaces the preview and
-    // an update replaces the note: its retry carries both.
+    // Park a one-shot body after staging. Both the old preview and the
+    // replacement content need sidecars. Collect just the expired staging
+    // while the committed row changes under the writer.
+    db.put_blob_at_as(
+        "main",
+        readme("preview"),
+        Bytes::from(vec![b'p'; 120 * 1024]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let uri = table_uri(&db, "Document").await;
+    let data = std::path::Path::new(&uri).join("data");
+    let before = helpers::files_under(&data);
+    let payload = Bytes::from([vec![b'a'; 60 * 1024], vec![b'b'; 60 * 1024]].concat());
+    let body = omnigraph::BlobBody::from_stream(
+        None,
+        futures::stream::iter([
+            Ok(payload.slice(..60 * 1024)),
+            Ok(payload.slice(60 * 1024..)),
+        ]),
+    );
     let rendezvous =
         helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
     let writer = {
         let db = Arc::clone(&db);
         tokio::spawn(async move {
-            db.put_blob_at_as(
-                "main",
-                readme("content"),
-                Bytes::from_static(b"fresh"),
-                None,
-                None,
-            )
-            .await
+            db.put_blob_body_at_as("main", readme("content"), body, None, None)
+                .await
         })
     };
     rendezvous.wait_until_reached().await;
+    let staged = &helpers::files_under(&data) - &before;
+    let sidecars: Vec<_> = staged
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+        .collect();
+    for path in &sidecars {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
     db.put_blob_at_as(
         "main",
         readme("preview"),
@@ -2408,14 +2501,26 @@ async fn blob_put_reevaluates_its_precondition_and_recarries_the_row_after_a_com
     .await
     .unwrap();
     set_readme_note(&db, "n2").await;
+    let cleanup = db.cleanup_as(keep_one_at_any_age(), None).await;
+    let collected = !sidecars.is_empty() && sidecars.iter().all(|path| !path.exists());
+    let competing_commits = main_commit_count(&db).await;
     rendezvous.release();
-    let BlobWriteOutcome::Managed { etag, .. } = writer.await.unwrap().unwrap() else {
+    let outcome = writer.await.unwrap();
+    assert!(!rendezvous.timed_out());
+    assert!(cleanup.unwrap().iter().all(|row| row.error.is_none()));
+    assert!(
+        collected,
+        "cleanup must remove the first attempt's sidecars"
+    );
+    let BlobWriteOutcome::Managed { etag, .. } = outcome.unwrap() else {
         panic!("a put stores a managed value");
     };
+    let db = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    assert_eq!(main_commit_count(&db).await, competing_commits + 1);
     assert_eq!(etag, blob_etag(&db, "main", readme("content")).await);
     assert_eq!(
         read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("content")).await,
-        b"fresh"
+        payload.as_ref()
     );
     assert_eq!(
         read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("preview")).await,
@@ -8537,56 +8642,89 @@ async fn overwrite_during_read(db: &Session, park: &helpers::failpoint::Rendezvo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn cleanup_keeps_an_expired_proposal_through_the_last_blob_range_issue_958() {
+    use base64::Engine as _;
     let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
-    let documents = table_uri(&db, "Document").await;
-    let proposal = db
+    // Keep both storage layouts under the same read pin. The last range
+    // follows cleanup even when it comes from a separate payload file.
+    for prefix in [0, 40 * 1024] {
+        let mut payload = b"abc".repeat(prefix);
+        payload.extend_from_slice(b"Old");
+        let value = format!(
+            "base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(&payload)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+        let documents = table_uri(&db, "Document").await;
+        let data = std::path::Path::new(&documents).join("data");
+        let before = helpers::files_under(&data);
+        let proposal = db
         .mutate_with_receipt(
             "main",
             r#"query propose($c: Blob) as commit { insert Document { title: "draft", content: $c } }"#,
             "propose",
-            &params(&[("$c", "base64:T2xk")]),
+            &params(&[("$c", &value)]),
         )
         .await
         .unwrap()
         .commit
         .unwrap();
-    let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
-    let pin = db
-        .snapshot_of(target.clone())
-        .await
-        .unwrap()
-        .open_dataset("node:Document")
-        .await
-        .unwrap()
-        .published_dataset_version();
-    let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
-    let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
-    let captured = target.clone();
-    let read = tokio::spawn(async move {
-        reader
-            .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+        let added = &helpers::files_under(&data) - &before;
+        let sidecars: Vec<_> = added
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+            .collect();
+        assert_eq!(sidecars.len(), usize::from(prefix != 0));
+        let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
+        let pin = db
+            .snapshot_of(target.clone())
             .await
-    });
-    overwrite_during_read(&db, &park).await;
+            .unwrap()
+            .open_dataset("node:Document")
+            .await
+            .unwrap()
+            .published_dataset_version();
+        let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
+        let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
+        let captured = target.clone();
+        let read = tokio::spawn(async move {
+            reader
+                .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+                .await
+        });
+        overwrite_during_read(&db, &park).await;
 
-    // Drop the resolved snapshot and the graph handle. The managed reader
-    // alone must keep the proposal's files until its caller is done.
-    let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
-        panic!("expected managed Blob content");
-    };
-    let expired = db.snapshot_of(target).await.unwrap_err();
-    assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
-    collect_unretained_versions(&db).await;
-    assert_eq!(
-        reader.read_range(0..reader.len()).await.unwrap().as_ref(),
-        b"Old"
-    );
-    assert!(detached_versions(&documents).await.contains(&pin));
-    drop(reader);
-    collect_unretained_versions(&db).await;
-    assert!(!detached_versions(&documents).await.contains(&pin));
+        // Drop the resolved snapshot and the graph handle. The managed reader
+        // alone must keep the proposal's files until its caller is done.
+        let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
+            panic!("expected managed Blob content");
+        };
+        let expired = db.snapshot_of(target).await.unwrap_err();
+        assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
+        assert_eq!(reader.len(), payload.len() as u64);
+        let tail = reader.len() - 3;
+        if tail > 0 {
+            assert_eq!(
+                reader.read_range(0..tail).await.unwrap().as_ref(),
+                &payload[..payload.len() - 3]
+            );
+        }
+        collect_unretained_versions(&db).await;
+        assert!(sidecars.iter().all(|p| p.exists()));
+        assert_eq!(
+            reader
+                .read_range(tail..reader.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"Old"
+        );
+        assert!(detached_versions(&documents).await.contains(&pin));
+        drop(reader);
+        collect_unretained_versions(&db).await;
+        assert!(!detached_versions(&documents).await.contains(&pin));
+        assert!(sidecars.iter().all(|p| !p.exists()));
+    }
 }
 
 // contract: E1, read+reclaim
@@ -12207,15 +12345,7 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     assert!(!hold.timed_out(), "the hold was released, not timed out");
     let error =
         outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
-    assert!(
-        format!("{error:?}").contains("StagedObjectExpired"),
-        "the refusal is the typed staged-object conflict: {error:?}"
-    );
-    assert_eq!(
-        error.completion_evidence(),
-        Some(CompletionEvidence::Unpublished),
-        "the refusal says nothing was published: {error:?}"
-    );
+    assert_staged_object_expired(error, &staged[0], false);
 
     let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
     assert_eq!(
@@ -12233,6 +12363,135 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
         rows_before,
         "the head's pin still opens and reads every file it names"
     );
+}
+
+fn assert_staged_object_expired(error: OmniError, path: &std::path::Path, present: bool) {
+    use omnigraph::error::ManifestConflictDetails;
+
+    let (cause, evidence) = error.into_completion_evidence();
+    assert_eq!(evidence, Some(CompletionEvidence::Unpublished));
+    let OmniError::Manifest(ref conflict) = cause else {
+        panic!("expected a staged object conflict, got {cause:?}");
+    };
+    assert_eq!(conflict.kind, ManifestErrorKind::Conflict);
+    let Some(ManifestConflictDetails::StagedObjectExpired(expiry)) = &conflict.details else {
+        panic!("expected staged object expiry, got {conflict:?}");
+    };
+    assert!(path.ends_with(&expiry.object), "{path:?} vs {expiry:?}");
+    assert_eq!(expiry.written_at.is_some(), present);
+}
+
+/// Cleanup can collect both the data file and the sidecar whose descriptors
+/// it holds. A truncated sidecar must cover the second packed range too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
+    let _scenario = FailScenario::setup();
+    enum State {
+        Expired,
+        Collected,
+        CollectedWithParent,
+        Truncated,
+    }
+    for state in [
+        State::Expired,
+        State::Collected,
+        State::CollectedWithParent,
+        State::Truncated,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+        let uri = table_uri(&db, "Document").await;
+        let data = std::path::Path::new(&uri).join("data");
+        let before = helpers::files_under(&data);
+        let head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        let pin = pinned_version(&db, "main", "node:Document").await;
+        let (guard, hold) = catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE.hold();
+        let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+        let write = tokio::spawn(async move {
+            let row = BLOB_WRITE_SEED.replace("SGVsbG8=", &"YWJj".repeat(40 * 1024));
+            let other = row.replace("readme", "other");
+            writer
+                .load_jsonl(&format!("{row}\n{other}"), LoadMode::Overwrite)
+                .await
+        });
+        let reached = hold.clone();
+        tokio::task::spawn_blocking(move || reached.wait_until_reached())
+            .await
+            .unwrap();
+        let staged = &helpers::files_under(&data) - &before;
+        let sidecars: Vec<_> = staged
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+            .collect();
+        assert_eq!(sidecars.len(), 1);
+        let path = sidecars[0];
+        let parent = staged
+            .iter()
+            .find(|p| p.extension().is_some_and(|ext| ext == "lance"))
+            .unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        if matches!(state, State::Truncated) {
+            let size = file.metadata().unwrap().len();
+            assert!(size >= 2 * 120 * 1024);
+            file.set_len(size - 1).unwrap();
+        } else {
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+            if matches!(state, State::CollectedWithParent) {
+                std::fs::File::options()
+                    .write(true)
+                    .open(parent)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+            let report = db.cleanup_plan(keep_one()).await.unwrap();
+            let plan = main_plan(&report, "node:Document");
+            let relative = path.strip_prefix(&uri).unwrap().to_str().unwrap();
+            assert!(plan.orphan_paths.contains(relative));
+            if matches!(state, State::Collected | State::CollectedWithParent) {
+                db.cleanup_as(keep_one(), None).await.unwrap();
+                assert!(!path.exists());
+                assert_eq!(parent.exists(), matches!(state, State::Collected));
+            } else {
+                assert!(!std::fs::read(path).unwrap().is_empty());
+            }
+        }
+        drop(file);
+        hold.release();
+        let result = write.await.unwrap();
+        drop(guard);
+        assert!(!hold.timed_out());
+        let error = result.expect_err("invalid sidecar must prevent publication");
+        match state {
+            State::Truncated => {
+                assert_eq!(
+                    error.completion_evidence(),
+                    Some(CompletionEvidence::Unpublished)
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("staged Blob range exceeds sidecar size"),
+                    "{error:?}"
+                );
+            }
+            State::CollectedWithParent => assert_staged_object_expired(error, parent, false),
+            State::Collected => assert_staged_object_expired(error, path, false),
+            State::Expired => assert_staged_object_expired(error, path, true),
+        }
+        let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "main").await.unwrap(),
+            head
+        );
+        assert_eq!(pinned_version(&reader, "main", "node:Document").await, pin);
+        assert_eq!(
+            read_managed_blob_bytes(&reader, ReadTarget::branch("main"), readme("content")).await,
+            b"Hello"
+        );
+    }
 }
 
 /// The report-only plan writes nothing to the graph's storage, so read access
@@ -15554,7 +15813,7 @@ async fn a_not_ready_historical_fork_retains_its_selected_merge_base_issue_1589(
 /// until the holder's delete finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() {
+async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete_issue_1774() {
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap().to_string();
@@ -15575,6 +15834,13 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
         .await
         .unwrap()
         .expect_err("the retired row asserts main's epoch");
+    assert_eq!(
+        refused.completion_evidence(),
+        Some(CompletionEvidence::PartlyPublished {
+            step_unpublished: false
+        }),
+        "the tombstone was published: {refused}"
+    );
     let (_, _, current) = writer_fenced(refused);
     assert_eq!(current, 1, "the claim that landed under the delete");
     assert_eq!(db.branch_list().await.unwrap(), vec!["main", "feature"]);
@@ -15600,10 +15866,53 @@ async fn branch_row_retired_row_is_fenced_by_a_claim_of_main_under_the_delete() 
     );
     assert!(tree_exists(&dir, &native));
 
+    drop(parked);
+    {
+        let _fp = catalog::BRANCH_DELETE_POST_TOMBSTONE.fire_always();
+        let again = db
+            .branch_delete("feature")
+            .await
+            .expect_err("a fault after the tombstone is the delete's error");
+        assert_eq!(
+            again.completion_evidence(),
+            None,
+            "the tombstone that stands is the first delete's: {again}"
+        );
+    }
     db.branch_delete("feature").await.unwrap();
     assert_eq!(db.branch_list().await.unwrap(), vec!["main"]);
     assert_eq!(manifest_cleanup(&db).await, (1, 1));
     assert!(!tree_exists(&dir, &native));
+
+    {
+        let _fp = catalog::BRANCH_CREATE_POST_ROW.fire_always();
+        db.branch_create("treeless")
+            .await
+            .expect_err("a fault before the tree leaves a row with no tree");
+    }
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_PRE_TOMBSTONE);
+    let deleter = Arc::clone(&db);
+    let delete = tokio::spawn(async move { deleter.branch_delete("treeless").await });
+    parked.wait_until_reached().await;
+    second_process(&uri, "branch_claim", "main=3")
+        .await
+        .unwrap();
+    parked.release();
+
+    let refused = delete
+        .await
+        .unwrap()
+        .expect_err("the retired row asserts main's epoch");
+    assert!(
+        !matches!(
+            refused.completion_evidence(),
+            Some(CompletionEvidence::PartlyPublished { .. })
+        ),
+        "a row with no tree has no tombstone: {:?}, {refused}",
+        refused.completion_evidence()
+    );
+    assert_eq!(writer_fenced(refused).2, 3);
+    assert_eq!(db.branch_list().await.unwrap(), vec!["main", "treeless"]);
 }
 
 /// A grandchild's live row keeps its deleted parent's and grandparent's trees
