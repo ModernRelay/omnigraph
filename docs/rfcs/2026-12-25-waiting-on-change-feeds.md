@@ -116,6 +116,8 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 
 An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect the accepted page through its final batch. The next page can encounter reclamation. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
 
+**Retained changes.** Keep the evidence needed to verify both endpoints of [each retained interval](#historical-branch-checks-after-a-flush). After opening the tables, verify each named endpoint against the captured branch lifetime. An unexpected failure to verify a retained endpoint must stop the poll without advancing progress. It proves neither release nor catch-up.
+
 **Cost of a poll (E5).** `max_commits` bounds the forward walk for delivery. Budget [capturing the cut](#what-an-empty-poll-reads) separately, including branch resolution, history reads and the first-parent index. Count this work on the first check and each recheck against the same deadline. Reuse a cut only after establishing that its complete accepted incarnation still applies. When a branch advances, reuse first-parent links only within the same graph and branch lifetime after proving how the new cut joins them. Check retention again before delivery. Budget retained state across waiters. Charge key selection, decoded images, retained batches and speculative reads to the active poll. [Combine lookups](#recovering-the-previous-image) only within the authorized range, commit limit and remaining work and memory budgets. Prefetch never advances a continuation. On exhaustion refuse the operation. An unfinished search proves neither absence nor catch-up.
 
 ### Wait admission and cancellation
@@ -304,6 +306,20 @@ A projection that depends on ranking still needs its own invalidation rule. In t
 
 The fixtures used a separate conditional object, an unchanged schema and no actor. The carried rows were inserts. The update and deletes used the ordinary table path. Test the carried representation with other operations, schema changes, Blobs and concurrent release.
 
+### Historical branch checks after a flush
+
+**E1, read:5 and reclaim:1.** In the [handoff experiment](2026-11-26-graph-writes-through-one-log.md#materialization-and-retirement), a fresh process could open the fork's final catalog and export all its rows. Yet replacing the original group at position 5 with a receipt made all 62 saved page requests fail on the fork when only the last materialization took a complete snapshot. Main answered all 62.
+
+The [change enumerator](../../crates/omnigraph/src/changes/enumerate.rs) reopens each live named endpoint at its captured manifest version after opening the tables. It checks that version's head. A final snapshot at 15 could serve the export, while versions 7, 9, 11 and 13 still needed position 5. Even the last change required its parent at 13. A complete snapshot at 7 preserved all those checks. A snapshot during the intervening claims preserved only the later ones.
+
+Submit each saved request independently, including mid-block tokens. Across the 16 copies that opened, 398 pages matched exactly and 98 failed at that named-branch check. Omitting the group entirely in a separate control gave the same results. Only the receipt kept the position occupied. The experiments deliberately removed needed inputs. The resulting errors identify inputs that must survive retirement.
+
+**Move just the snapshot.** Keep the five claims and five materializations fixed. Take one complete catalog snapshot at commit 1, 2, 3, 4 or 5. The same 62 fork requests matched **62, 40, 26, 20 and 0** times respectively. Main matched all 62 in every placement. For example, a request after commit 4 needs both 4 and 5. A base at 4 serves that request. A base at 5 leaves the check on 4 dependent on the retired group. Start from the oldest required endpoint, including the parent of the first change to deliver.
+
+**The branch being polled can differ from the branch being checked.** Fork main or the named writer after all five commits have pins. Leave one child at its inherited head and add one commit to another. Save new requests on each child with limits of one commit and one change. Compare the same inputs after replacing the parent's group. Use both history limits and the first, last and intervening snapshot schedules above.
+
+All 24 children reopened and exported the same rows. Children of main matched all 78 pages. On children of the named writer, all 24 requests for inherited pages failed with a complete snapshot only at the last commit. The two pages for the children's own later writes still matched. A snapshot during the extra claims preserved 14 of 26 pages. The first materialization preserved all 26. Follow each endpoint to its own branch lifetime, including across an inherited head.
+
 ### Recovering the previous image
 
 **E1, E7 and read:5.** Can the feed derive a change from a keyed replacement or deletion without storing the old row twice? Use the [mutation stager](../../crates/omnigraph/src/exec/mutation.rs) on main and a fork with 1 and 32 KiB history budgets. Insert a person and an edge in separate commits, change the person's email, upsert an existing person twice with the same value, delete the first person, reinsert that key and link it to another team. Finally delete a missing key.
@@ -490,3 +506,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-30. Compare [backlog delivery](#what-an-empty-poll-reads) on a static branch and one advancing before every poll. Require fresh evidence before reusing earlier work.
 - 2026-12-30. Require [page continuity through a flush](#reading-across-a-flush). Separate [reuse of first-parent links](#what-an-empty-poll-reads) from the proof that the records are still readable.
 - 2026-12-30. Check [the previous image](#recovering-the-previous-image) against the effective parent at every coverage boundary. Require an accepted head before reporting catch-up and recheck retention after reopening.
+- 2026-12-30. Include [historical branch checks](#historical-branch-checks-after-a-flush) in the dependencies of a retained change.
