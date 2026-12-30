@@ -1,13 +1,14 @@
 # issue: none
 # traversal: auto
 # notes: The join_order pass starts the match chain at the binding, bounded
-# notes: below its table, whose greedy order reads the fewest estimated rows
-# notes: in all, and reverses the traversals the query wrote toward it: the
+# notes: below its table, whose greedy order costs the fewest estimated rows
+# notes: in all (the pairs each hop emits and the rows its destination keeps
+# notes: of them), and reverses the traversals the query wrote toward it: the
 # notes: chain declared comment-first here gets the plan of the same chain
 # notes: declared place-first, a key-bound binding wins over a smaller
 # notes: unbounded table, and of two bindings bound to one row of two the one
-# notes: whose hops fan out less wins (the star step: Place reads 6 rows in
-# notes: all, Tagclass 9). Two bindings whose orders read equally many rows
+# notes: whose hops fan out less wins (the star step: Place costs 12 rows in
+# notes: all, Tagclass 20). Two bindings whose orders cost equally many rows
 # notes: tie, and the chain starts at the one the written chain reaches first,
 # notes: whichever is declared first (the tie step: $a, by `$a knows $b`). The
 # notes: written order stands when its root and every hop already match the

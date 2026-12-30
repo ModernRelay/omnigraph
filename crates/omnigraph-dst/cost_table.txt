@@ -289,3 +289,5 @@ WriteAfterBranchCreate       l.put        calls=6
 SecondWriteAfterBranchCreate l.get        calls=23
 SecondWriteAfterBranchCreate l.list       calls=2
 SecondWriteAfterBranchCreate l.put        calls=6
+JoinOrderChainCold           l.get        calls=24
+JoinOrderChainWarm           l.get        calls=6

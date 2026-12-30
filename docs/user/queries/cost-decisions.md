@@ -104,12 +104,14 @@ $var]: rows <n> <kind>` and `expand $src <Edge> $dst: rows <n> <kind>`.
 
 The planner also decides where a `match` chain starts and in which order it
 takes its traversals, the `join_order` pass. The chain starts at the binding,
-bounded by its `scan` estimate below its table's row count, whose order reads
-the fewest estimated rows in all: its own rows plus the frontier after each
-traversal. From there the pass takes, step by step, the traversal with the
-smallest frontier: the rows before it times the `fanout` rule's edges per
-source, once per hop of a range, stopped at the destination's own `scan`
-estimate. A traversal the query wrote toward the start runs reversed and emits
+bounded by its `scan` estimate below its table's row count, whose order costs
+the fewest estimated rows in all: its own rows and, for each traversal, the
+pairs the traversal emits and the rows its destination keeps of them. The
+pairs are the `fanout` rule's estimate from the rows before the traversal, and
+the rows kept are the `dependent_fraction` rule's share of those pairs under
+the destination's own `scan` estimate. From there the pass takes, step by
+step, the traversal that keeps the fewest rows. A traversal the query wrote
+toward the start runs reversed and emits
 the same endpoint pairs, so the result is the same bag of rows. The rows leave
 in another sequence: a `limit` with no `order` keeps the first of them, so it
 can keep other rows than before, and a query that needs particular rows gives

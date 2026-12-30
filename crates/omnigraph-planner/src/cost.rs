@@ -567,6 +567,19 @@ pub fn expand_rows(input_rows: u64, fanout: u64, hops: u32, ceiling: u64) -> u64
     rows
 }
 
+/// The pairs an `Expand` over an edge type with `stats` emits at most from
+/// `input_rows`: the larger of the destination type's rows and the edges its
+/// sources hold, those edges once per repeat of the source type in the input,
+/// and never more than every destination per input row (`estimate_rows`).
+pub fn expand_ceiling(input_rows: u64, stats: &ExpandStatistics, direction: Direction) -> u64 {
+    let edge_ends = stats.edge_count.saturating_mul(keyed_endpoints(direction));
+    let rows_per_source = input_rows.div_ceil(stats.src_node_count.max(1)).max(1);
+    stats
+        .dst_node_count
+        .max(edge_ends.saturating_mul(rows_per_source))
+        .min(input_rows.saturating_mul(stats.dst_node_count))
+}
+
 /// The hops an `Expand` runs for the cost model: its `max_hops`, or its
 /// `min_hops` (at least one) when unbounded. A cross-type expand never asks
 /// for more than one: the type checker and the engine's plan validation both
@@ -1082,17 +1095,9 @@ impl<'a> Estimator<'a> {
                 let (input_rows, _) = input_of(self, *input)?;
                 let member = edges.named()?;
                 let stats = source.expand_statistics(&member.edge_type, member.direction)?;
-                let sources = stats.src_node_count.max(1);
-                let edge_ends = stats
-                    .edge_count
-                    .saturating_mul(keyed_endpoints(member.direction));
                 let fanout = hop_fanout(&stats, member.direction);
                 let hops = executed_hops(*min_hops, *max_hops);
-                let rows_per_source = input_rows.div_ceil(sources).max(1);
-                let ceiling = stats
-                    .dst_node_count
-                    .max(edge_ends.saturating_mul(rows_per_source))
-                    .min(input_rows.saturating_mul(stats.dst_node_count));
+                let ceiling = expand_ceiling(input_rows, &stats, member.direction);
                 let rows = expand_rows(input_rows, fanout, hops, ceiling);
                 (
                     rows,

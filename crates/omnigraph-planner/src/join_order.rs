@@ -2,7 +2,9 @@
 //! order: the first-declared binding is the root scan and every other
 //! binding is an `Expand` away from it. This pass starts the chain at the
 //! binding, bounded by the row estimate below its table, whose greedy order
-//! reads the fewest estimated rows in all, and reaches the others by the
+//! costs the fewest estimated rows in all (the pairs every hop emits and the
+//! rows the destination's own bound keeps of them, the estimator's two steps
+//! for a hop), and reaches the others by the
 //! pattern's edges in that order, each edge reversed where the query wrote
 //! it toward the start; a reversed traversal emits the same endpoint pairs. A chain
 //! with no bounded binding keeps its written order: the rows of an unbounded
@@ -19,7 +21,9 @@ use std::collections::HashSet;
 use arrow_schema::SchemaRef;
 use omnigraph_compiler::ir::{IRExpr, is_fresh_variable};
 
-use crate::cost::{executed_hops, expand_rows, hop_fanout, scan_row_estimate};
+use crate::cost::{
+    dependent_scan_rows, executed_hops, expand_ceiling, expand_rows, hop_fanout, scan_row_estimate,
+};
 use crate::error::PlanError;
 use crate::key_set::PatternEdge;
 use crate::logical::{LogicalId, LogicalNode, LogicalPlan, Predicate, ScanSpec};
@@ -273,20 +277,21 @@ impl Chain {
         (0..rows.len())
             .filter(|&index| rows[index] < tables[index])
             .filter_map(|root| {
-                let (steps, work) = self.greedy(root, &rows, source)?;
+                let (steps, work) = self.greedy(root, &rows, &tables, source)?;
                 Some((work, root, steps))
             })
             .min_by_key(|(work, root, _)| (*work, *root))
             .map(|(_, root, steps)| Order { root, steps })
     }
 
-    /// The hops from `root`, each the unused edge whose far end the frontier
-    /// reaches with the fewest rows (ties keep the chain's order; an edge that
-    /// closes a cycle waits for both ends), and the rows read in all.
+    /// The hops from `root`, each the unused edge that keeps the fewest rows (a
+    /// tie keeps the chain's order; a cycle's closing edge waits for both ends),
+    /// and the cost: the root's rows and every hop's emitted pairs and kept rows.
     fn greedy(
         &self,
         root: usize,
         rows: &[u64],
+        tables: &[u64],
         source: &dyn PlanSource,
     ) -> Option<(Vec<(usize, bool)>, u64)> {
         let mut reached: HashSet<&str> = HashSet::from([self.vertices[root].binding.as_str()]);
@@ -295,7 +300,7 @@ impl Chain {
         let mut used = vec![false; self.edges.len()];
         let mut steps = Vec::with_capacity(self.edges.len());
         while steps.len() < self.edges.len() {
-            let mut best: Option<(u64, usize, bool)> = None;
+            let mut best: Option<(u64, u64, usize, bool)> = None;
             for (index, edge) in self.edges.iter().enumerate() {
                 if used[index]
                     || self.closes[index]
@@ -312,19 +317,20 @@ impl Chain {
                     (false, true) => true,
                     _ => continue,
                 };
-                let to = if reversed { &edge.src } else { &edge.dst };
-                let after = rows_after(edge, reversed, frontier, rows[self.vertex(to)?], source);
-                if best.is_none_or(|(rows, _, _)| after < rows) {
-                    best = Some((after, index, reversed));
+                let to = self.vertex(if reversed { &edge.src } else { &edge.dst })?;
+                let (pairs, kept) =
+                    hop_rows(edge, reversed, frontier, rows[to], tables[to], source);
+                if best.is_none_or(|(rows, ..)| kept < rows) {
+                    best = Some((kept, pairs, index, reversed));
                 }
             }
-            let (after, index, reversed) = best?;
+            let (kept, pairs, index, reversed) = best?;
             used[index] = true;
             let edge = &self.edges[index];
             reached.insert(if reversed { &edge.src } else { &edge.dst });
             reached.extend(edge.edge_binding.as_deref());
-            frontier = after;
-            work = work.saturating_add(after);
+            frontier = kept;
+            work = work.saturating_add(pairs).saturating_add(kept);
             steps.push((index, reversed));
         }
         Some((steps, work))
@@ -425,30 +431,33 @@ impl Chain {
     }
 }
 
-/// The rows the frontier reaches over `edge` in the orientation taken, the
-/// destination scan bounded at `to_rows`; a selection without statistics
-/// (an alternation, a wildcard) carries the frontier through unchanged.
-fn rows_after(
+/// The pairs `edge` emits from `frontier` in the orientation taken and the
+/// rows the destination's scan (`bound` rows of `table`) keeps of them; a
+/// selection without statistics emits the frontier unchanged.
+fn hop_rows(
     edge: &PatternEdge,
     reversed: bool,
     frontier: u64,
-    to_rows: u64,
+    bound: u64,
+    table: u64,
     source: &dyn PlanSource,
-) -> u64 {
+) -> (u64, u64) {
     let selection = if reversed {
         edge.edges.reversed()
     } else {
         edge.edges.clone()
     };
     let hops = executed_hops(edge.min_hops, edge.max_hops);
-    let fanout = selection.named().and_then(|member| {
-        let stats = source.expand_statistics(&member.edge_type, member.direction)?;
-        Some(hop_fanout(&stats, member.direction))
-    });
-    match fanout {
-        Some(fanout) => expand_rows(frontier, fanout, hops, to_rows),
-        None => frontier.min(to_rows),
-    }
+    let pairs = selection
+        .named()
+        .and_then(|member| {
+            let stats = source.expand_statistics(&member.edge_type, member.direction)?;
+            let fanout = hop_fanout(&stats, member.direction);
+            let ceiling = expand_ceiling(frontier, &stats, member.direction);
+            Some(expand_rows(frontier, fanout, hops, ceiling))
+        })
+        .unwrap_or(frontier);
+    (pairs, dependent_scan_rows(pairs, bound, table))
 }
 
 /// The binding a conjunct reads beside `edge`'s far end, when the lowering
