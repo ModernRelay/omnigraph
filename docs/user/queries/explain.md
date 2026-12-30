@@ -120,7 +120,7 @@ unranked table scan of the block's binding with no full-text filter (every
 key the block's pattern reaches names a row that scan keeps), over a table
 whose id index covers all of it (`index build` or `optimize` builds it; a
 load alone does not), `null` on every other block. Which side ran is in the [`profile`](#profile) rows.
-These downstream
+The `passes` list names `join_order` when the planner [reordered a `match` chain](cost-decisions.md#join-order). These downstream
 row keys follow the arm's score and fused node ID; selected edges use
 `$e.@type` before `$e.@id`. Fusion still scores the ranked node by its ID and
 appends the fused score as `<binding>._rrf`. A

@@ -4,6 +4,8 @@
 # notes: Scalar and multiple search predicates conjoin before graph rows return.
 # notes: Duplicate paths, multihop endpoints and limits retain surviving rows.
 # notes: This case makes no BM25 ranking or score-equivalence assertion.
+# notes: The scalar predicate is an inequality: it gives the planner no bound
+# notes: on Doc, so the chain starts at Source and Doc stays the destination.
 
 --- runner
 timeout_ms: 10000
@@ -93,7 +95,7 @@ query scalar_and_two_destination_searches() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
         match_text($d.summary, "beacon")
     }
@@ -114,7 +116,7 @@ query two_searches_on_one_property() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
         match_text($d.body, "zeta")
     }
@@ -135,7 +137,7 @@ query multihop_endpoint_membership() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         $d hops $e
         search($e.body, "endpoint")
     }
@@ -157,7 +159,7 @@ query limit_counts_surviving_paths() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
         match_text($d.summary, "beacon")
     }

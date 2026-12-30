@@ -729,7 +729,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G11` | `branch:3` | A branch listing shows head, origin and times, not owner, task or changed entities | No design yet |
 | `G12` | `read:9` | Types and properties carry descriptions, and nothing searches them | No design yet |
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | No design yet |
-| `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
+| `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows the plan emits: physical order, which `optimize` can change, from the binding the planner starts a `match` chain at, which the row estimates decide. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 | `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
 

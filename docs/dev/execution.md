@@ -394,6 +394,40 @@ seams. The camel-case regression and its two-parser boundary are recorded in
 Column projection is the second pushdown dimension, the
 `projection_pushdown` pass described below.
 
+Join order is a planner decision too, the `join_order` pass, the first
+rewrite after `resolve` on a query plan (`join_order.rs`). The top-level
+chain of one `match` component (`TableScan`, `Expand`, dependent `TableScan`,
+`Filter`) is started at one of the bindings whose scan `scan_row_estimate`
+bounds below its table's row count, counting the conjuncts that read that
+binding alone (a chain with no such binding keeps its written order: the
+rows of an unbounded table are cheaper scanned in sequence at the root than
+reached one by one through an `Expand`). For each candidate root the other
+bindings are reached by the pattern's edges in greedy order of the
+estimated frontier after each hop. A hop is priced by the estimator's own
+two steps: the pairs the `Expand` emits (`expand_rows` under
+`expand_ceiling`, a bag of endpoint pairs, so a many-to-one hop keeps its
+input's rows) and the rows the destination's scan keeps of them
+(`dependent_scan_rows` with that scan's bound); the frontier is the rows
+kept. The root whose order costs the fewest rows in all (its own rows and,
+per hop, the pairs emitted and the rows kept) wins; an edge the query
+wrote toward the start is reversed (`EdgeSelection::reversed`: the reversed
+traversal emits the same endpoint pairs, and acceptance matches a written
+traversal in either orientation). The rebuilt chain emits the same bag of
+rows in another sequence, so a `Limit` with no `Sort` under it can keep other
+rows (`docs/dev/contract.md`, gap `G14`). A tie keeps what the chain `resolve`
+folded does first: the root is, among the bindings whose order costs the
+fewest rows, the one that chain reaches first (its own root, the
+first-declared binding, when that is one of them), and a step takes, among
+the edges with the smallest frontier, the one that chain runs first. A cycle's closing traversal, the one
+`resolve` wrote into a temp binding with an identity filter, waits until the
+binding it closes on is reached, and which traversal closes a cycle is still
+the written order's choice. Only a chain whose root and every hop match the
+written order is left as it is. The pass leaves alone a ranked plan (the ranking starts the
+traversal), a plan with an alternation or wildcard traversal
+(`has_edge_selections`: the traversal-work budget admits the orientation
+the query wrote), a correlated block's inner tree and the expansions above
+a `Join { kind: Cross }`.
+
 Before a query runs, `accept_query`
 (`engine/plan_source.rs`) hands the compiled `QueryIR` to the planner as
 `Operation::Query`: `resolve_query` folds the `IROp` pipeline into a logical
@@ -402,7 +436,8 @@ tree over an `OuterReference` leaf standing for the enclosing rows, a leading
 search function as `Nearest`, `TextSearch` or `RankFuse`, then `Projection`
 or `Aggregate`, with a `Projection` above `Aggregate` for Boolean expressions
 over aggregates, followed by `Sort` and `Limit`); the logical passes rewrite it
-(`predicate_pushdown` above, `aggregate_pushdown`, `projection_pushdown`); the
+(`join_order` and `predicate_pushdown` above, `aggregate_pushdown`,
+`projection_pushdown`); the
 planner lowers it into a `PhysicalPlan` without consulting the registry. The
 lowering is one-to-one except for ranking: a logical `Nearest` or
 `TextSearch` becomes the `ranked` access path of its binding's physical

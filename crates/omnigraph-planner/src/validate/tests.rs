@@ -629,6 +629,26 @@ fn edited_hop_bounds_fail_traversal_identity() {
     assert_eq!(check, "traversal identity", "{detail}");
 }
 
+#[test]
+fn swapped_endpoints_over_the_written_selection_fail_traversal_identity() {
+    let fixture = Fixture::new(
+        "query q() { match { $d: Doc $d cites $e } return { $d.slug, $e.slug } }",
+        &[],
+    );
+    let plan = fixture.plan();
+    fixture
+        .accept(plan.clone())
+        .expect("the planned traversal is accepted");
+    let mut plan = plan;
+    for id in node_ids(&plan, |node| matches!(node, PhysicalNode::Expand { .. })) {
+        if let Some(PhysicalNode::Expand { src, dst, .. }) = plan.node_mut(id) {
+            std::mem::swap(src, dst);
+        }
+    }
+    let (check, detail) = fixture.refused(plan);
+    assert_eq!(check, "traversal identity", "{detail}");
+}
+
 /// The first key of the final sort, removed.
 fn drop_first_sort_key(plan: &mut PhysicalPlan) {
     for id in node_ids(plan, |node| matches!(node, PhysicalNode::Sort { .. })) {
