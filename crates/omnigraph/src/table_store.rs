@@ -1264,25 +1264,30 @@ impl StagedCommitMetadata {
     }
 }
 
+/// Whether `native` has no ref left on `root`. Read from the ref object, so a
+/// transient or permission failure surfaces as itself.
+pub(crate) async fn named_fork_is_absent_on_root(root: &Dataset, native: &str) -> Result<bool> {
+    match crate::branch_control::get_branch_contents(root, native).await {
+        Ok(_) => Ok(false),
+        Err(lance::Error::RefNotFound { .. }) => Ok(true),
+        Err(error) => Err(OmniError::storage(error)),
+    }
+}
+
 /// A detached commit runs no conflict pass and moves no HEAD.
 async fn commit_detached(
     ds: Arc<Dataset>,
     transaction: Transaction,
-    affected_rows: Option<RowAddrTreeMap>,
 ) -> Result<(Dataset, StagedTransactionIdentity)> {
     // A successful detached commit never rebases. Even after a version
     // collision Lance either records this transaction or returns an error.
     // Keep its identity for this handle. A reopen verifies the actual record.
     let identity = StagedTransactionIdentity::from(&transaction);
-    let mut builder = crate::lance_commit::commit_builder(ds)
-        .with_skip_auto_cleanup(true)
-        .with_detached(true);
-    if let Some(affected_rows) = affected_rows {
-        builder = builder.with_affected_rows(affected_rows);
-    }
     // A detached commit is unreachable until a manifest names it, so its
     // failure is definite for the graph whatever its storage cause.
-    builder
+    crate::lance_commit::commit_builder(ds)
+        .with_skip_auto_cleanup(true)
+        .with_detached(true)
         .execute(transaction)
         .await
         .map(|dataset| (dataset, identity))
@@ -2423,15 +2428,14 @@ impl TableStore {
     }
 
     /// Whether the named fork behind `entry` has no ref left on its table. Read from
-    /// the ref listing, so a transient or permission failure surfaces as itself.
+    /// the ref object, so a transient or permission failure surfaces as itself.
     pub(crate) async fn named_fork_is_absent(&self, entry: &DatasetEntry) -> Result<bool> {
         let Some(native) = entry.native_dataset_branch.as_deref() else {
             return Ok(false);
         };
         let uri = self.dataset_uri(&entry.dataset_path);
         let root = self.open_dataset_head(&uri, None).await?;
-        let refs = crate::branch_control::list_branch_contents(&root).await?;
-        Ok(!refs.contains_key(native))
+        named_fork_is_absent_on_root(&root, native).await
     }
 
     pub async fn open_dataset_head(
@@ -4647,8 +4651,7 @@ impl TableStore {
         .await?;
         let base = ds.clone();
         let effect = staged.transaction.clone();
-        let (mut dataset, mut identity) =
-            commit_detached(ds, staged.transaction, staged.commit_metadata.affected_rows).await?;
+        let (mut dataset, mut identity) = commit_detached(ds, staged.transaction).await?;
         let mut committed = vec![effect];
         if let Some(mut declaration) = self
             .stage_full_text_declarations(&dataset, &undeclared)
@@ -4656,7 +4659,7 @@ impl TableStore {
         {
             witness.stamp(&mut declaration);
             committed.push(declaration.clone());
-            (dataset, identity) = commit_detached(Arc::new(dataset), declaration, None).await?;
+            (dataset, identity) = commit_detached(Arc::new(dataset), declaration).await?;
         }
         verify_committed_objects(&base, &dataset, &committed).await?;
         Ok((dataset, identity))
@@ -4679,7 +4682,7 @@ impl TableStore {
         witness.stamp(&mut declaration);
         let base = ds.clone();
         let committed = declaration.clone();
-        let (dataset, identity) = commit_detached(ds, declaration, None).await?;
+        let (dataset, identity) = commit_detached(ds, declaration).await?;
         verify_committed_objects(&base, &dataset, &[committed]).await?;
         Ok(Some((dataset, identity)))
     }

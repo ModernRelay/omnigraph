@@ -1,0 +1,1 @@
+- Single-ref branch absence checks now issue one GET instead of listing every ref, and storage retry docs reflect captured S3 and Azure defaults.
