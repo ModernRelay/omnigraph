@@ -228,7 +228,11 @@ For the [change enumerator](../../crates/omnigraph/src/changes/enumerate.rs), se
 
 **Capacity admission.** Compute the encoded cost of the complete proposal across all tables, including catalog changes, causes and row payloads. Budget the work of finding and decoding previous images separately. Check arithmetic before reserving memory. A proposal exceeding any per-table bound, singleton entry bound or empty branch or process allowance takes the detached path as a whole. If even the detached record and required metadata cannot fit, refuse it as oversized. A flush cannot fix an intrinsically oversized request.
 
-Reserve branch and process bytes and commit counts atomically, including earlier tentative records. Release the reservation on refusal or loss. When the branch would overflow, schedule its nonempty prefix for flush. For process pressure select nonempty owned branches by descending reclaimable bytes or commit count in the exhausted dimension, including idle branches. Recompute after each completion. Never schedule a flush of an empty branch to relieve another branch. If all capacity is pinned, already reserved or unavailable, return bounded backpressure. Count reader-held generations against resident memory until actual release. No waiting for space while holding the publication gate. A retry rechecks both limits.
+Reserve branch and process bytes and commit counts atomically, including earlier tentative records. Release the reservation on refusal or loss. A retry rechecks both limits. Never wait for space while holding the publication gate.
+
+Before scheduling a flush solely to admit a request, [check whether it could fit](#when-a-flush-cannot-admit-the-write). For each exhausted limit, use the reservation and ownership counts to find a lower bound on the charges that must survive every eligible flush. Include reservations that a flush cannot release. For resident memory, count each allocation held by any reader once through its last reference. If the lower bound plus the additional charge exceeds the limit, return bounded backpressure now. Equality passes this check. Only a successful reservation admits the work.
+
+For branch pressure, flush a nonempty prefix of that branch. For process pressure choose nonempty owned branches by descending reclaimable bytes or commit count in the exhausted dimension, including idle branches. Recompute after each completion. Never schedule a flush of an empty branch to relieve another branch. If no eligible work can help, return bounded backpressure. Recovery and scheduled maintenance keep their own reasons to flush.
 
 One durable entry can group several branches. In memory, give payloads that must be reclaimable independently their own backing allocations, both on admission and on replay. Reuse a buffer directly only when its ownership meets that rule. Otherwise decode or copy into independent storage. This spends copy bandwidth where needed. Sharing across branches would require coordinating a set of flushes, possibly including an unavailable owner, to free even one allocation.
 
@@ -1504,6 +1508,25 @@ For round robin over `b` branches a flush before distance `a` allows at most `ce
 
 In all six timed runs key lookup, ten nearest keys and the match set for one term agreed with the expected visible rows. All 2,502 detached pins reopened with the expected stable row ids. For the 1,476 interior pins, scoring that term on a masked file matched the physically shortened file on the same parent, including score bits. Each index still had 417 unindexed rows summed over the final branch pins. Early reader completion is a fixture choice. A real reader keeps its inputs until it finishes. The allocation limit excludes Lance caches, decoded working space and process overhead.
 
+#### When a flush cannot admit the write
+
+**E5, maintain:3.** Let each reader finish on its own schedule. In the 64-branch skewed run, readers still held 119,600 of 131,072 bytes when write 91 needed another 17,056. Flushing six branches released 6,080 bytes. The request was still 5,584 bytes short. Checking the reader charge first gave the same refusal without writing a file.
+
+Repeat the 417 inserts with the same indexed Lance base and row sizes as above. Submit one insert per tick. Open a reader on insert 1 and every eight inserts thereafter. Each reader stays open for 64 ticks. After refusal, retry the same insert at the next reader completion. The reader clock advances independently of successful writes. The first policy flushes until the request fits or no flush can release space. The second checks what readers must retain before doing that work. Both flush the branch with the most reclaimable bytes, breaking ties by oldest pending insert. The figures are **flush first / check first**. Ticks are simulated. Count one new Lance data file per flush, excluding masks, log entries and metadata.
+
+| IPC allowance | Branches and distribution | Data files on refused attempts | Total data files | Ticks waiting for readers |
+|---|---|---:|---:|---:|
+| 128 KiB | 64 even | 0 / 0 | 197 / 197 | 0 / 0 |
+| 128 KiB | 64 skewed | 48 / 0 | 121 / 123 | 209 / 117 |
+| 128 KiB | 8 skewed | 21 / 0 | 65 / 42 | 130 / 184 |
+| 64 KiB | 64 even | 24 / 0 | 313 / 311 | 22 / 22 |
+| 64 KiB | 64 skewed | 81 / 0 | 134 / 138 | 374 / 167 |
+| 64 KiB | 8 skewed | 64 / 0 | 108 / 70 | 444 / 436 |
+
+Across the twelve runs all 5,004 detached versions reopened with the expected stable row ids. All 636 readers saw their original key, nearest ten and text matches. A flush on a refused attempt can help a later request. Checking first avoided 238 files on refused attempts but reduced the combined file count by only 57. In one case it increased waiting. Use the check to bound work on admission. Choose any earlier background flush on its own evidence.
+
+In a separate boundary check, one, two or eight readers held the same 672-byte allocation. The incoming row needed 2,720 bytes on one branch and 2,736 in the two-branch run. At the respective sums of 3,392 and 3,408 bytes, and one byte above, a flush made room with every reader still active. One byte below either sum, the request had to wait for the last reader. All 18 cases on one and two branches preserved the three accepted cuts. These fixtures count distinct IPC inputs. The engine must also budget decoding, concurrent reservations, scratch and recovery.
+
 ### Ranked reads after index maintenance
 
 **E7, maintain.changes, G3.** An entity replica and the live graph can agree on every row and still return different first results. Check scores and limited queries as well as the export. These local tests at `ee414fedd` extend the [carried insert test](#targeted-prototypes) to deleted and replaced documents.
@@ -1597,7 +1620,7 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 21. **Commit numbers after a revert.** Withdrawn on 2026-12-22. The decision of 2026-12-20 removed the revert this entry was about: a move to or from the log format is a rebuild into a fresh root, which carries no history and so no commit number over (Compatibility and reversibility). The number is not reused.
 22. **The process's carried limit and another branch's rows** Addressed in the draft on 2026-12-26. Select nonempty owners in the exhausted dimension. Keep retained payloads independently reclaimable across branches. Test replay with pinned readers, an unavailable sibling and a request on an empty branch.
 23. **`log repair` on a local directory** Addressed in the draft on 2026-12-26. A delayed local repair overwrote the tombstone in the adapter trial. Require atomic conditional replacement or exclusive offline access. Verify refusal without that guarantee in the actual command.
-24. **Fragments when the carried limit starts the flushes** Keep maintenance explicit and test the complete operator request. The [one-hour sibling trial](#flush-age-and-reader-pressure) measured the cost of earlier flushes on detached pins. Repeat it with actual carried data, reader-held generations, query mix and skew from [the workload](../dev/workload.md). Require either exact reads within declared limits or a typed refusal. Report any deferred table and test progress once the whole plan fits. Maintain:3 permits growth between runs.
+24. **Fragments when the carried limit starts the flushes** Keep maintenance explicit and test the complete operator request. The [one-hour sibling trial](#flush-age-and-reader-pressure) measured the cost of earlier flushes on detached pins. [Fixed reader lifetimes](#when-a-flush-cannot-admit-the-write) exposed work that could never admit the waiting write. Combine the two schedules in the engine with actual carried records, shared reservations, the full query mix and skew from [the workload](../dev/workload.md). Require either exact reads within declared limits or a typed refusal. Report any deferred table and test progress once the whole plan fits. Maintain:3 permits growth between runs.
 25. **The requests of a lost create** Addressed in the draft on 2026-12-26 for a static suffix and measured retry shapes. Charge discovery, winner read-back, changed-table validation, checkpoint and hint work separately. Test moving winners and metadata pressure in the proposed publisher. See Request accounting.
 
 26. **A unique value or a cardinality across appends of different keys** Addressed in the draft on 2026-12-26 for the restricted insert path. Check each complete tentative prefix against all constraints. Test both orders, minimum and maximum counts, rollback, error attribution and losing retries. Keep same-target merges serial until separately verified.
@@ -1708,3 +1731,4 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 - 2026-12-30. Bind [the complete cause](#preserving-commit-identity-across-a-flush) to each accepted commit. Compare physical addressing and the cost of [changing owners between writes](#cold-reads-through-the-branch-log).
 - 2026-12-30. Require [one effective head](#one-accepted-head-before-materialization) across reads, writes, claims and recovery. Preserve the path to uncovered records through later snapshots.
 - 2026-12-30. Separate [row coverage, catalog reconstruction and historical endpoint checks](#materialization-and-retirement) in the retirement decision.
+- 2026-12-30. Check [what the last reader still holds](#when-a-flush-cannot-admit-the-write) before scheduling a flush for admission. Keep independent recovery and maintenance work eligible.
