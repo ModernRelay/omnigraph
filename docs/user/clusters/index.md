@@ -94,7 +94,12 @@ local files alone never changes serving behavior. See
 
 For fresh S3 clusters, `omnigraph_cluster::bootstrap_serving` installs only management policy.
 It rejects `no_new_graph_permissions`. [Freeze grants](../operations/policy-changes.md#block-unwanted-changes) after deploying them.
-After the initializer stops, supply its exact receipt at first boot.
+
+If a timeout or dropped connection interrupts an S3 listing while the
+initializer checks that the root is fresh, it repeats the read once.
+If the check still fails, initialization stops and keeps any lock it acquired.
+
+After initialization succeeds and the initializer stops, supply its exact receipt at first boot.
 
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
