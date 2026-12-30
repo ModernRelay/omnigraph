@@ -253,9 +253,8 @@ pub(super) struct NearestScanReport {
     pub(super) k: usize,
     /// The probe cap the scan ran under; `None` is uncapped.
     pub(super) maximum_nprobes: Option<usize>,
-    /// The scan holds every row Lance could return for this query: it ran
-    /// as the flat exact kNN (every admitted row scored), or it returned
-    /// every row the gate's `id IN` list admits (`rows >= known_matches`).
+    /// Every admitted candidate is in the window, including any ties kept for
+    /// the final sort. A wider scan cannot replace rows lost to a later filter.
     pub(super) exhausted: bool,
     /// Live rows in the ranked type (`count_rows`, deletions excluded): the
     /// `k` of the overfetch loop's exact pass.

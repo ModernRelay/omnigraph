@@ -1832,6 +1832,53 @@ async fn issue_567_proven_empty_eligible_set_runs_no_scan_and_no_overfetch() {
     );
 }
 
+/// The flat fallback scores all five candidates. The window keeps four and
+/// an anti-join removes one, so the fifth must remain available for a retry.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_flat_boundary_rescan_still_needs_postfilter_repair() {
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let db = issue_567_partitioned_docs(dir.path().to_str().unwrap(), 32).await;
+    let source = r#"
+query anti($q: Vector(4)) {
+    match {
+        $d: Doc { far: true }
+        not { $d far $t  $t.slug = "n06001" }
+    }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 4
+}
+"#;
+    // The second search ties the two farthest candidates. Reading past that
+    // tie can return a short fetch with more candidates than the window holds.
+    for (point, expected) in [
+        (
+            ISSUE_567_FAR_QUERY,
+            ["n15000", "n04000", "n02000", "n00000"],
+        ),
+        (
+            [7_500.0, 0.0, 0.0, 0.0],
+            ["n04000", "n02000", "n00000", "n15000"],
+        ),
+    ] {
+        let q = vector_param("$q", &point);
+        let probes = QueryIoProbes::default();
+        let result = with_query_io_probes(probes.clone(), async {
+            query_main(&db, source, "anti", &q).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result_slugs(&result), expected);
+        assert!(result.ranking().unwrap().exhaustive);
+        assert_eq!(probes.ann_flat_rescans.load(Relaxed), 1);
+        assert_eq!(probes.ann_overfetches.load(Relaxed), 1);
+    }
+}
+
 /// Follow-up to #591 (issue #567): an aggregate over a traversal-constrained
 /// nearest. The window (`k = limit`) is part of the answer, so the overfetch
 /// loop is skipped whatever the plan.

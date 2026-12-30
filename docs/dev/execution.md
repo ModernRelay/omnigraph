@@ -1214,7 +1214,11 @@ scan reruns with the fetch times 4, up to the type's live rows. The scan then
 cuts the tie by id where the id is the next sort key, or where a fusion or an
 aggregate takes the window whole (`BoundaryTies::CutById`), and otherwise
 returns every tied row for the `Sort` above to choose from
-(`BoundaryTies::Keep`). Acceptance refuses a policy whose
+(`BoundaryTies::Keep`). A count of rows strictly closer than the farthest
+fetched distance decides whether to widen. The attempt reserves the row
+ordering against the query pool and releases it between attempts. Even a flat
+scan can leave rows outside the window. A short flat fetch proves exhaustion
+only if the window retained every fetched row. Acceptance refuses a policy whose
 ladder cannot terminate or that drops either fallback. Above the scan,
 `execute` runs the overfetch ladder the plan declares
 (`RankedAccess.overfetch`): a full scan whose result is short of `limit`

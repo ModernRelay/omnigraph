@@ -559,13 +559,6 @@ pub(super) async fn execute_node_scan(
         if let Some((Some(searched), Some(ranked))) = summary {
             crate::instrumentation::record_ann_partition_counters(searched, ranked);
         }
-        scan_report.nearest_scan = Some(NearestScanReport {
-            rows: window_rows,
-            k: *k,
-            maximum_nprobes: probe_budget,
-            exhausted: !use_index || known_matches.is_some_and(|matches| window_rows >= matches),
-            dataset_rows: type_rows,
-        });
         scan_report.probes.push(ProbeAttempt {
             maximum_nprobes: probe_budget,
             flat: !use_index,
@@ -694,9 +687,16 @@ pub(super) async fn execute_node_scan(
             .concat(&schema, &batches)
             .map_err(|error| memory.error(error))?
     };
+    let fetched_rows = scan_result.num_rows();
     let scan_result = match nearest_target.as_ref() {
         Some((_, _, k, ties)) => {
-            match nearest_window(&scan_result, *k, *ties, catalog.system_columns.id)? {
+            match nearest_window(
+                &scan_result,
+                *k,
+                *ties,
+                catalog.system_columns.id,
+                &attempt_memory,
+            )? {
                 // Lance returns the rows nearest first, so without ties the
                 // window is a prefix and needs no copy.
                 Some(window) if window.values().iter().copied().eq(0..window.len() as u32) => {
@@ -710,6 +710,21 @@ pub(super) async fn execute_node_scan(
         }
         None => scan_result,
     };
+    if let (Some((_, _, k, _)), Some(type_rows)) = (nearest_target.as_ref(), dataset_rows) {
+        // An exact scan can still withhold rows at the window boundary.
+        // A short flat fetch proves exhaustion only if the window kept it all.
+        let kept = scan_result.num_rows();
+        let exhausted = known_matches.is_some_and(|matches| kept >= matches)
+            || kept as u64 >= type_rows
+            || (!use_index && fetched_rows < fetch && kept == fetched_rows);
+        scan_report.nearest_scan = Some(NearestScanReport {
+            rows: kept.min(*k),
+            k: *k,
+            maximum_nprobes: probe_budget,
+            exhausted,
+            dataset_rows: type_rows,
+        });
+    }
     if has_blobs {
         memory
             .grow(
@@ -748,13 +763,27 @@ fn wider_fetch_for_a_boundary_tie(
     if k == 0 || fetch <= k || rows < fetch {
         return Ok(None);
     }
-    let mut kept = Vec::with_capacity(rows);
+    // The farthest distance ties the k-th exactly when fewer than k
+    // rows are strictly nearer. Count that tie across batches in one pass.
+    let mut farthest = None;
+    let mut tied = 0;
+    let mut seen = 0;
     for batch in batches {
-        kept.extend_from_slice(distances(batch)?.values());
-    }
-    kept.sort_unstable_by(f32::total_cmp);
-    if kept[rows - 1].total_cmp(&kept[k - 1]).is_gt() {
-        return Ok(None);
+        for &distance in distances(batch)?.values().iter() {
+            match farthest.map(|d| distance.total_cmp(&d)) {
+                None | Some(std::cmp::Ordering::Greater) => {
+                    farthest = Some(distance);
+                    tied = 1;
+                }
+                Some(std::cmp::Ordering::Equal) => tied += 1,
+                Some(std::cmp::Ordering::Less) => {}
+            }
+        }
+        seen += batch.num_rows();
+        // Later rows can only increase the number strictly below the maximum.
+        if seen - tied >= k {
+            return Ok(None);
+        }
     }
     let wider = fetch
         .saturating_mul(omnigraph_planner::OVERFETCH_STEP)
@@ -770,6 +799,7 @@ fn nearest_window(
     k: usize,
     ties: BoundaryTies,
     id_column: &str,
+    memory: &WorkMemory,
 ) -> Result<Option<UInt32Array>> {
     if k == 0 || batch.num_rows() <= k {
         return Ok(None);
@@ -778,6 +808,15 @@ fn nearest_window(
     let ids = batch.column_by_name(id_column).ok_or_else(|| {
         OmniError::manifest_internal(format!("a nearest scan returned no '{id_column}' column"))
     })?;
+    // Arrow may build an index for every input row even with a limit.
+    // Keep its charge through the take, including when the result is a slice.
+    memory
+        .entries::<u32>(batch.num_rows())
+        .map_err(|error| memory.error(error))?;
+    let limit = match ties {
+        BoundaryTies::CutById => Some(k),
+        BoundaryTies::Keep => None,
+    };
     let order = arrow_ord::sort::lexsort_to_indices(
         &[
             arrow_ord::sort::SortColumn {
@@ -789,7 +828,7 @@ fn nearest_window(
                 options: None,
             },
         ],
-        None,
+        limit,
     )
     .map_err(OmniError::arrow_internal)?;
     let at = |place: usize| distances.value(order.value(place) as usize);
@@ -2020,5 +2059,96 @@ mod null_split_tests {
                 .is_none()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::{
+        BoundaryTies, OmniError, WorkMemory, nearest_window, wider_fetch_for_a_boundary_tie,
+    };
+    use crate::engine::context::QueryContext;
+    use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray};
+    use std::sync::Arc;
+
+    // GQT cannot isolate the window's scratch from the already admitted input.
+    #[test]
+    fn nearest_window_charges_its_order_and_releases_it_between_attempts() {
+        const N: usize = 4096;
+        let k = N / 2;
+        let batch = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![1.0; N])) as ArrayRef,
+            ),
+            (
+                "id",
+                Arc::new(StringArray::from_iter_values(
+                    (0..N).rev().map(|id| format!("{id:04}")),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let query = QueryContext::new(1 << 20).unwrap();
+        let ctx = query.task_ctx();
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        let held = WorkMemory::new(Arc::clone(&ctx), "input").unwrap();
+        held.hold(&batch).unwrap();
+        let input = pool.reserved();
+        assert!(input > 0);
+        let limited = held.child("other work").unwrap();
+        limited
+            .grow(query.memory_limit() as usize - input - 1024)
+            .unwrap();
+        for ties in [BoundaryTies::Keep, BoundaryTies::CutById] {
+            let attempt = held.child("window").unwrap();
+            let error = nearest_window(&batch, k, ties, "id", &attempt).unwrap_err();
+            assert!(
+                matches!(error, OmniError::ResourceLimitExceeded { resource, .. } if resource == "query_memory_bytes"),
+                "a tied window must refuse an ordering that does not fit"
+            );
+            drop(attempt);
+        }
+        drop(limited);
+        assert_eq!(pool.reserved(), input);
+        for (ties, len) in [(BoundaryTies::Keep, N), (BoundaryTies::CutById, k)] {
+            let attempt = held.child("window").unwrap();
+            let order = nearest_window(&batch, k, ties, "id", &attempt)
+                .unwrap()
+                .unwrap();
+            assert_eq!(order.len(), len);
+            assert_eq!(order.value(0), (N - 1) as u32);
+            assert!(pool.reserved() >= input + order.len() * size_of::<u32>());
+            drop(order);
+            drop(attempt);
+            assert_eq!(pool.reserved(), input);
+        }
+        drop(held);
+        // The buffer registry belongs to the query and outlives any one attempt.
+        drop(ctx);
+        drop(query);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn nearest_boundary_counts_ties_across_unordered_batches() {
+        let batch = |values| {
+            RecordBatch::try_from_iter([(
+                "_distance",
+                Arc::new(Float32Array::from(values)) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        let batches = [
+            batch(vec![3.0f32, 1.0]),
+            batch(vec![]),
+            batch(vec![3.0, 2.0]),
+        ];
+        let widen =
+            |k, fetch, cap| wider_fetch_for_a_boundary_tie(&batches, k, fetch, cap).unwrap();
+        assert_eq!(widen(3, 4, 10), Some(10));
+        assert_eq!(widen(2, 4, 10), None);
+        assert_eq!(widen(3, 5, 10), None);
+        assert_eq!(widen(3, 4, 4), None);
     }
 }
