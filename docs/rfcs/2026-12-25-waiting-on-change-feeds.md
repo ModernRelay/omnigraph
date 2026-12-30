@@ -191,7 +191,7 @@ A connector-specific endpoint would hide staging for one client but would duplic
 
 ## Invariants
 
-Preserve [one graph publication and coherent reads](../dev/invariants.md). Every poll derives its answer from accepted history. A compacted head, checkpoint or claim alone produces no event. A Lance shard tail, dataset delta or table version cannot establish graph ancestry or the actor's access to an authored commit. Require the same behavior on the current manifest and the proposed [graph log](2026-11-26-graph-writes-through-one-log.md). No persistent queue, subscription registry or consumer lease is required.
+Preserve [one graph publication and coherent reads](../dev/invariants.md). Every poll derives its answer from accepted history. For the same retained cut, scope, permissions, position and budgets, moving the flush boundary must leave [every page](#reading-across-a-flush) unchanged. Compare the complete cause, ordered images, block boundaries and continuation, including an empty filtered block. A page token issued before a flush must finish the same cut afterward. A boundary cursor may observe subsequent commits. A compacted head, checkpoint or claim alone produces no event. A Lance shard tail, dataset delta or table version cannot establish graph ancestry or the actor's access to an authored commit. Require the same behavior on the current manifest and the proposed [graph log](2026-11-26-graph-writes-through-one-log.md). No persistent queue, subscription registry or consumer lease is required.
 
 ## Compatibility and reversibility
 
@@ -292,6 +292,18 @@ With four changes and two commits per page the first page held all of A and the 
 
 A projection that depends on ranking still needs its own invalidation rule. In the [rebuild test](2026-11-26-graph-writes-through-one-log.md#ranked-reads-after-index-maintenance), ten limited queries changed winners while the feed correctly reported zero entity changes.
 
+### Reading across a flush
+
+**E1, E7 and read:5.** Use the [five-commit group](2026-11-26-graph-writes-through-one-log.md#preserving-commit-identity-across-a-flush) with four different sequences of history limits on main and a fork. Read the staged inserts directly from the test entry before any table write. Use the base pins for schema and type identities. Feed the ordered inserts through the [image and budget logic](../../crates/omnigraph/src/changes/enumerate.rs) and the [poll loop](../../crates/omnigraph/src/changes/feed.rs). Compare each page including causes, cursor or page token and catch-up state. Resume from the exact continuation issued before materialization.
+
+- For each group make eight reads to completion. Limit commits, changes and bytes independently, include a one-byte target, and select nodes, edges or deletes only. Each group takes 31 pages across these reads. Three pages split the last two-change commit. Empty filtered commits still advance the cursor.
+- The first fixture generated the direct reader from the poll code. All 248 reference pages matched both the serial publisher and a full restore. Repeat with one poll loop selecting the source per commit. Read again in a fresh process after each of the five commits has been materialized, then compare a separate serial run. All 1,488 page comparisons and 1,104 resumes matched, including 144 mid-block resumes.
+- Bind the group to the graph, genesis, normalized branch, lifetime witness and base. Recreating the fork at the same base changed only the witness in all four controls. Matching the parent alone would admit the wrong group.
+
+**When the head moves.** Put two nodes with 385-byte keys sharing the first 384 bytes and an edge in the last commit. Insert the nodes in reverse key order. Four groups produced 140 reference pages. All 840 comparisons and 648 resumes matched across the same coverage states and serial control. After materialization, update another node, delete the first long key with its edge and reinsert that key with new data. From a fresh process resume both page tokens issued inside the original block. All eight resumes finished exactly its remaining changes and returned the old boundary with `caught_up = false`. The cursor then delivered all three later commits, including the original before-images for both deletions. Reading from the preceding boundary produced the same last block and subsequent commits.
+
+The fixtures used a separate conditional object, an unchanged schema and no actor. The carried rows were inserts. The update and deletes used the ordinary table path. Test the carried representation with other operations, schema changes, Blobs and concurrent release.
+
 ### What an empty poll reads
 
 **E1, E5, read:5.** At `ee414fedd` measure [cut construction](../../crates/omnigraph/src/db/graph_coordinator.rs), the [lineage read](../../crates/omnigraph-catalog/src/commit_graph.rs) and [delivery](../../crates/omnigraph/src/changes/feed.rs) separately. On the [cold branch fixture](2026-11-26-graph-writes-through-one-log.md#cold-reads-through-the-branch-log) limit each poll to one commit. From a handle opened on main, request a named branch. Use a fresh process per position and repeat each poll on the same handle. Compare the exact terminal cursor, block id, parent and row when present.
@@ -321,6 +333,22 @@ On a 512-link branch, compare B of one and seven, 14 distances from zero to 511 
 **When the writer advances between polls.** Start on the same 512-link history. Add one commit before each of 32 polls on 12 warm readers. Compare the three methods starting at the head with a limit of one, then 255 behind with limits of one, eight and 64. All 384 pages matched the writer's blocks, cursor and catch-up state. Even the bound handle rebuilt its index at every new cut, visiting 16,912 links per reader. The suffix walked 32 at the head. At a lag of 255 and a limit of one, the suffix visited 8,192 links and fetched 11,968 settled rows counting repeats. The bound handle loaded only 376. With the limit at 64 the suffix walked 677 links and caught up on the fifth page.
 
 **Reusing work after a single append.** Give each reader a bounded interval from the requested boundary to the head it just verified. Admit a new link only when the lifetime matches and the new head names the old head as its first parent. Remove already delivered records and rebuild on a miss. Repeat with 20 readers. All 640 pages agreed. At 255 behind and a limit of one, a capacity of 255 never held the 256 outstanding records at poll time. A capacity of 256 reduced visits from 8,192 to 287 and rows loaded for the walk from 11,936 to 373. Discarding the interval every eight polls took 1,052 visits. All three still read 18,176,192 log bytes and 6,777,540 history bytes including delivery. These capacities count records only. The fixture had one consumer per process and no concurrent release.
+
+**Keep the next records instead of the whole backlog.** Save a contiguous prefix immediately after the consumer's boundary and a separate witness for the verified head. On a single direct append in the same lifetime, discard the consumed prefix. If the retained interval falls short of the head, require enough consecutive records for the page plus the lookahead that proves more remain. Otherwise walk again. A known head cannot fill a missing interval.
+
+Repeat the moving-head test with 28 readers and 32 polls each. All 896 pages matched. At a lag of 255, the number of links visited depended on the page size and on how many records remained useful after each poll.
+
+| Commit limit | 2 retained | 9 | 64 | 255 | 256 |
+|---|---:|---:|---:|---:|---:|
+| 1 | 8,192 | 1,052 | 287 | 287 | 287 |
+| 8 | 4,720 | 4,720 | 817 | 325 | 287 |
+| 64 | 677 | 677 | 677 | 353 | 287 |
+
+Each column also needs the head witness. Clearing the 64-record prefix every eight polls raised the first row to 1,052 visits. Every capacity in the first row still read 18,173,376 log bytes and 6,836,676 history bytes. This measures repeated traversal, with no claim about latency or a production cache size.
+
+**Does the proof survive a second writer?** After the warm reader advanced twice, change the branch from another process and compare with a fresh full reader. All 16 results matched at capacities eight and 64. A single append reused the prefix even after a writer claim. A three-commit jump required reconstruction. Deleting and recreating the fork invalidated the old cursor in all four trials, even at the same head. A newly issued cursor for the replacement worked. Both cleanup calls were refused by the experimental log collector. A cached link proves ancestry only. Recheck the availability of the required history on each poll.
+
+**After physical cleanup.** Repeat on the supported manifest chain. Get genesis from the full lineage and measure only the answers here. Warm the reader through the second change, then have another process leave the branch still, append once or three times, or replace all rows. Keep only the latest table version in the four cleanup cases. At both capacities, the six controls without cleanup returned the expected third change. All eight reads after cleanup returned `ChangeFeedGap` with the unchanged cursor and the third change as the first unreadable commit. Four of those eight reused the recorded links. The cold reader agreed in every case.
 
 Use the head for proven recent positions. Reuse a complete index while its cut still applies and it fits the memory budget. A reader following a moving head needs a separate proof for any interval it reuses. Charge retained bytes, validation, eviction and repeated work across pages. Keep the cursor independent of this choice.
 
@@ -425,3 +453,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-30. Check the [saved proposal](#recovering-a-proposal-after-the-target-moves) after target advancement and name reuse. Bind delivery progress to the destination lifetime even on a successful retry.
 - 2026-12-30. Separate the cost of [building the cut](#what-an-empty-poll-reads) from the commit budget. Measure equivalent positions, repeated polls and branch binding.
 - 2026-12-30. Compare [backlog delivery](#what-an-empty-poll-reads) on a static branch and one advancing before every poll. Require fresh evidence before reusing earlier work.
+- 2026-12-30. Require [page continuity through a flush](#reading-across-a-flush). Separate [reuse of first-parent links](#what-an-empty-poll-reads) from the proof that the records are still readable.
