@@ -160,6 +160,41 @@ The CLI exposes `blob get` and `blob stat` for embedded and remote graphs. `get`
 
 `blob put` and `blob clear` (`crates/omnigraph-cli`) parse `--if-match` and check the put size before dispatch. The [CLI input rules](../user/blobs.md) describe which sources are captured and which are streamed. That bound is the put limit's fixed cap (`BLOB_WRITE_MAX_BYTES`), which a served caller can rely on without seeing the server's `write_max_bytes`; a direct-target put is then bounded by the process `write_max_bytes` in the engine, itself capped by the same constant for puts. The embedded arm calls the engine writes and renders a precondition failure through `engine_error_output`, the body a server answers; the served arm sends the raw `If-Match` value and the bytes once, with no retry. A served 412 whose only detail is `blob_precondition_failure` is a verified request precondition, so a single-request command exits 4, as for a graph-commit precondition; the embedded arm exits 4 too, because the engine's refusal precedes any effect.
 
+### Change images
+
+Keep `read:5`, `read:6`, `read:7` and `read:12` for Sync. A page can
+contain two complete images of a managed value. Select once on the
+accepted cut with `prepare_commit_changes`, `prepare_diff_page` or
+`prepare_change_feed`. Selection compares equal-length values exactly
+when their physical identities differ. A block holds the read protection
+needed by its remaining images. Polling reacquires capture for the
+next pair of pins before releasing its prior snapshot.
+
+Use `write_to` with a `ChangeBlockSink` for bounded delivery. Only a
+successful writer receives the next position. The collecting APIs
+still allocate complete results. The optional `collect_with_limit` checks
+the sum of the original packing charges for all blocks before fetching
+deferred images. A solo change can exceed its packing target and still
+face the collection limit. The JSON writers in `change_json.rs`
+preserve field order, including the distinct query and HTTP diff
+representations. A deferred response shares the export transport's
+process reservation. If the wait times out, `ExportTransport::reserve`
+returns `too_many_requests` before headers. The same request can
+succeed when another stream releases its reservation. After headers,
+a producer error interrupts the body.
+Disconnect drops the writer. A held chunk owns its credit until drop.
+
+The CLI's `output/change_page.rs` reads small pages in memory.
+For a page above the response threshold, check the page before printing.
+Open the temporary file only after the first nonempty encoded suffix
+passes the spool budget check. The threshold
+applies to the whole page. Several small fields can cross it together.
+Seeking to restore an ordinary field flushes the buffered writes. The receiver checks `ChangePageLimits::max_spool_bytes` across
+both images. Only the row limit travels with the request. The disk
+budget defaults to `DEFAULT_SPOOL_BYTES` and is independent of
+`MANAGED_JSON_BYTES`. A valid large ordinary value can still exceed
+the latter. General query and MCP results retain their own limits.
+
 ## Maintenance and export
 
 Export emits managed values as base64 and whole-object external values as URI descriptors; a ranged external descriptor is refused, because a bare URI reloads as the whole object; change-feed images, the change-feed baseline and entity reads describe it as `{uri, offset, length}`. The streaming writer retains the ordinary fields of a row, one bounded stream buffer per populated small-value column and one large input range plus encoding scratch. The `export_jsonl` convenience method collects the complete output.
@@ -169,6 +204,7 @@ Export emits managed values as base64 and whole-object external values as URI de
 
 ## Test owners
 
+- Shared response capacity and replay from the same cursor: `crates/omnigraph-server/tests/multi_graph.rs::served_export_process_queue_budget_refuses_then_releases`.
 - Engine logical reads and ingestion: `crates/omnigraph/tests/integration/end_to_end.rs`, `integration/branching.rs`, and in-source Blob/table-store tests.
 - Engine cell writes: `integration/end_to_end.rs::blob_put_and_clear_replace_one_cell_by_exact_id` (node and edge, preconditions, the receipt), `writes.rs` (`blob_put_*` and `blob_write_*`: the inclusive bound, carried siblings, a denied carried reference), `policy_engine_chassis.rs`, the `BlobPut` and `BlobClear` writers of `detached_commit_matrix.rs`, and `failpoints.rs` (a competing write re-evaluates the precondition and re-carries the row, a schema or branch change refuses the retry, a lost acknowledgement publishes once, a write after publication leaves the receipt unchanged).
 - `integration/export.rs` covers ordered selection, mixed small and large fields, null siblings, base64 boundaries and a rejected first chunk. `integration/changes.rs` covers exact comparison, range reads, complete images and the serialized byte boundary. `forbidden_apis.rs::lance_batched_blob_read_call_counts_are_pinned` guards the two selections.

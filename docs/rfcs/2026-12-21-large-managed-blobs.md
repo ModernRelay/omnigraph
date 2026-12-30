@@ -2407,6 +2407,15 @@ reservation. A timeout checked only inside the producer cannot wake an
 unpolled body. Measure idle connection handling at the serving boundary
 before treating this as a service-wide bound.
 
+The wait can expire because of other readers. That is a retryable
+admission refusal. In `served_export_process_queue_budget_refuses_then_releases`,
+hold eight export responses open. A 49,152-byte Blob fits in one base64
+chunk and its change page succeeds. At 49,153 bytes the page needs a
+reservation. Expect HTTP 429 with `Retry-After`, no effects and a retry
+action for that page, a baseline and an export. Release one held body
+and repeat the poll with its original cursor. Verify the full image
+and the next cursor. A genuine request size violation still gets 413.
+
 On `f04ccf054` run the `small_` and `large_` pairs of `change_delivery`,
 `feed_delivery` and `diff_delivery` individually in the engine test
 binary. Each rejects a chunk, retries at the same position and verifies

@@ -21,9 +21,8 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) enum RequestDeadline {
     /// Thirty seconds: reads, mutations and control writes.
     Standard,
-    /// Three hundred seconds: work whose time grows with the data it moves
-    /// or compares rather than with the request, which is a load, and a
-    /// merge or its preview by either route.
+    /// Three hundred seconds for loads, change pages and merges (including
+    /// previews). Their time grows with the data transferred or compared.
     Data,
 }
 

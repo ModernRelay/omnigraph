@@ -8896,6 +8896,90 @@ async fn load_aba_markers(db: &Session) -> String {
     last.expect("two markers were loaded")
 }
 
+/// Table opening and byte comparison can take much longer than
+/// resolving a pair of snapshots. A sweep must protect this pair while
+/// making progress on the rest of the graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn change_feed_releases_capture_before_opening_blob_images() {
+    use omnigraph::changes::{
+        ChangeFeedContinuation, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedStart,
+    };
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let control = helpers::session(
+        Omnigraph::init(
+            uri,
+            r#"
+node Document {
+    title: String @key
+    payload: Blob?
+}
+"#,
+        )
+        .await
+        .unwrap(),
+    );
+    let row = |value: &str| {
+        format!(r#"{{"type":"Document","data":{{"title":"doc","payload":"base64:{value}"}}}}"#)
+    };
+    control
+        .load("main", &row("QQ=="), LoadMode::Replace)
+        .await
+        .unwrap();
+    let update = control
+        .load_with_receipt("main", &row("Qg=="), LoadMode::Replace)
+        .await
+        .unwrap()
+        .commit;
+    let reader = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let request = ChangeFeedRequest {
+        branch: None,
+        position: ChangeFeedPosition::Start(ChangeFeedStart::AfterCommit(
+            update.parent_commit_id.unwrap(),
+        )),
+        scope: Default::default(),
+        max_changes: None,
+        max_bytes: None,
+        max_commits: None,
+    };
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::CHANGE_FEED_PRE_TABLE_OPEN);
+    let poll = tokio::spawn(async move { reader.poll_change_feed(request).await });
+    rendezvous.wait_until_reached().await;
+    let swept = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        control
+            .load("main", &row("Qw=="), LoadMode::Replace)
+            .await?;
+        control.cleanup_as(keep_one_at_any_age(), None).await
+    })
+    .await;
+    rendezvous.release();
+    let result = poll.await.unwrap();
+    swept.expect("feed selection blocked cleanup").unwrap();
+    let page = result.unwrap();
+    assert!(matches!(
+        page.continuation,
+        ChangeFeedContinuation::AtBlockBoundary {
+            caught_up: true,
+            ..
+        }
+    ));
+    assert_eq!(page.blocks.len(), 1);
+    assert_eq!(page.blocks[0].cause.graph_commit_id, update.graph_commit_id);
+    let changes = &page.blocks[0].changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].before.as_ref().unwrap().properties["payload"],
+        "base64:QQ=="
+    );
+    assert_eq!(
+        changes[0].after.as_ref().unwrap().properties["payload"],
+        "base64:Qg=="
+    );
+}
+
 /// The feed re-proves each commit's manifest head (`commit_snapshot`), but then
 /// opens the per-table datasets SEPARATELY by (branch path, numeric version). A
 /// branch delete/recreate AFTER the head proof but before the table open would

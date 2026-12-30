@@ -143,13 +143,75 @@ struct PendingImage {
     blobs: ImageBlobs,
 }
 
-struct PendingChange {
+pub(crate) struct PendingChange {
     change: GraphEntityChange,
+    // The exact charge used for packing. This includes both placeholders
+    // and their padded base64 suffixes, even for a solo oversized change.
+    pub(super) encoded_bytes: u64,
     before: ImageBlobs,
     after: ImageBlobs,
 }
 
+/// One entity change borrowed from a protected block. The image
+/// properties are available only through the complete JSON writer.
+pub struct ChangeView<'a> {
+    pub kind: ChangeEntityKind,
+    pub entity_type: &'a GraphTypeRef,
+    pub id: &'a str,
+    pub op: ChangeOpKind,
+    pub before: Option<ImageView<'a>>,
+    pub after: Option<ImageView<'a>>,
+}
+
+/// A block keeps its source versions alive while this view is borrowed.
+pub struct ImageView<'a> {
+    pub endpoints: Option<&'a EntityEndpoints>,
+    properties: &'a serde_json::Map<String, serde_json::Value>,
+    blobs: &'a ImageBlobs,
+}
+
+impl ImageView<'_> {
+    /// Emit a complete JSON object in bounded chunks. On error discard
+    /// the unfinished output and retry from the last complete page.
+    pub async fn write_properties<F, Fut>(
+        &self,
+        emit: &mut crate::db::JsonChunks<'_, F>,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        self.blobs.write_properties(self.properties, emit).await
+    }
+}
+
 impl PendingChange {
+    pub(super) fn view(&self) -> ChangeView<'_> {
+        fn image<'a>(image: &'a EntityImage, blobs: &'a ImageBlobs) -> ImageView<'a> {
+            ImageView {
+                endpoints: image.endpoints.as_ref(),
+                properties: &image.properties,
+                blobs,
+            }
+        }
+        ChangeView {
+            kind: self.change.kind,
+            entity_type: &self.change.entity_type,
+            id: &self.change.id,
+            op: self.change.op,
+            before: self
+                .change
+                .before
+                .as_ref()
+                .map(|side| image(side, &self.before)),
+            after: self
+                .change
+                .after
+                .as_ref()
+                .map(|side| image(side, &self.after)),
+        }
+    }
+
     fn new(
         kind: ChangeEntityKind,
         entity_type: GraphTypeRef,
@@ -157,41 +219,44 @@ impl PendingChange {
         op: ChangeOpKind,
         before: Option<PendingImage>,
         after: Option<PendingImage>,
-    ) -> Self {
+    ) -> Result<Self> {
         let split = |value: Option<PendingImage>| match value {
             Some(pending) => (Some(pending.image), pending.blobs),
             None => (None, ImageBlobs::default()),
         };
         let (before, old) = split(before);
         let (after, new) = split(after);
-        Self {
-            change: GraphEntityChange {
-                kind,
-                entity_type,
-                id,
-                op,
-                before,
-                after,
-            },
+        let change = GraphEntityChange {
+            kind,
+            entity_type,
+            id,
+            op,
+            before,
+            after,
+        };
+        let mut count = EncodedSize::default();
+        serde_json::to_writer(&mut count, &change)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+        let before_bytes = old.encoded_bytes()?;
+        let after_bytes = new.encoded_bytes()?;
+        let encoded_bytes = count
+            .0
+            .checked_add(before_bytes)
+            .and_then(|n| n.checked_add(after_bytes))
+            .ok_or_else(|| OmniError::manifest_internal("change image size exceeds u64"))?;
+        Ok(Self {
+            change,
+            encoded_bytes,
             before: old,
             after: new,
-        }
+        })
     }
 
-    fn encoded_bytes(&self) -> Result<u64> {
-        let mut count = EncodedSize::default();
-        serde_json::to_writer(&mut count, &self.change)
-            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
-        let before = self.before.encoded_bytes()?;
-        let after = self.after.encoded_bytes()?;
-        count
-            .0
-            .checked_add(before)
-            .and_then(|n| n.checked_add(after))
-            .ok_or_else(|| OmniError::manifest_internal("change image size exceeds u64"))
+    pub(crate) fn deferred_sides(&self) -> (bool, bool) {
+        (!self.before.is_empty(), !self.after.is_empty())
     }
 
-    async fn materialize(mut self) -> Result<GraphEntityChange> {
+    pub(super) async fn materialize(mut self) -> Result<GraphEntityChange> {
         if let Some(image) = &mut self.change.before {
             self.before.finish(&mut image.properties).await?;
         }
@@ -585,7 +650,7 @@ pub(crate) async fn enumerate_commit_changes(
     scope: &ChangeFeedScope,
     resume: Option<&ContinuationKey>,
     budget: &mut PageBudget,
-    out: &mut Vec<GraphEntityChange>,
+    out: &mut Vec<PendingChange>,
 ) -> Result<CommitEnumeration> {
     let plans = plan_intervals(
         store,
@@ -712,8 +777,8 @@ pub(crate) async fn enumerate_commit_changes(
                     (after.id, Some(before_image), Some(after_image))
                 }
             };
-            let pending = PendingChange::new(plan.kind, type_ref.clone(), id, op, before, after);
-            let encoded_bytes = pending.encoded_bytes()?;
+            let pending = PendingChange::new(plan.kind, type_ref.clone(), id, op, before, after)?;
+            let encoded_bytes = pending.encoded_bytes;
 
             // Forward progress: the byte budget is a packing target, never a
             // wall. A change that exceeds the remaining bytes ends the page at
@@ -734,7 +799,8 @@ pub(crate) async fn enumerate_commit_changes(
                     },
                 });
             }
-            let change = pending.materialize().await?;
+            let position = super::token::IdPositionV1::for_id(&pending.change.id);
+            out.push(pending);
             budget.remaining_rows -= 1;
             // Saturating: a solo over-budget change drives remaining_bytes to 0,
             // so the next change (if any) ends the page here rather than
@@ -743,13 +809,12 @@ pub(crate) async fn enumerate_commit_changes(
             budget.record_emitted();
             last_emitted = Some(ContinuationKey {
                 type_id: plan.opaque_id.clone(),
-                position: super::token::IdPositionV1::for_id(&change.id),
+                position,
                 operation_rank: op.rank(),
                 change_index: next_change_index,
             });
             emitted_this_call = true;
             next_change_index = next_change_index.saturating_add(1);
-            out.push(change);
         }
     }
 

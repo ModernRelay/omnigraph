@@ -98,8 +98,10 @@ header. Never fall back to the unconditional route after a refusal.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
-  retry. The CLI marks this case with exit `75` and a `disposition` whose
+- A `429 Too Many Requests` can mean the server is busy streaming exports,
+  baselines or change pages. Honor `Retry-After` and retry a refused read
+  from the same position. A write refused at admission did not start.
+  The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - A managed NDJSON `load` automatically retries a native HTTP `408`
   `request_timeout` up to twice when the server confirms `effects: none`,

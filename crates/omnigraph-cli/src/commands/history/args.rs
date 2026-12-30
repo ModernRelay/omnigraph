@@ -18,10 +18,8 @@ pub(crate) struct DiffArgs {
     /// Read target the diff ends at
     #[arg(long)]
     pub(crate) to: String,
-    /// Changes per page, at most 8192: 8192 when the CLI follows every
-    /// page, 1000 for one `--page-token` fetch
-    #[arg(long)]
-    pub(crate) limit: Option<usize>,
+    #[command(flatten)]
+    pub(crate) limits: crate::client::ChangePageLimits,
     /// Fetch exactly one page starting at this opaque token
     /// (auto-paginates when omitted)
     #[arg(long)]
@@ -106,10 +104,8 @@ pub(crate) enum BranchCommand {
         /// Branch the source is compared against (default main)
         #[arg(long)]
         into: Option<String>,
-        /// Changes per page, at most 8192: 8192 when the CLI follows every
-        /// page, 1000 for one `--page-token` fetch
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        limits: crate::client::ChangePageLimits,
         /// Fetch exactly one page starting at this opaque token
         /// (auto-paginates when omitted)
         #[arg(long)]
@@ -186,10 +182,8 @@ pub(crate) enum CommitCommand {
     /// List the entity changes one commit made relative to its first parent
     Changes {
         commit_id: String,
-        /// Changes per page, at most 8192: 8192 when the CLI follows every
-        /// page, 1000 for one `--page-token` fetch
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        limits: crate::client::ChangePageLimits,
         /// Fetch exactly one page starting at this opaque token
         /// (auto-paginates when omitted)
         #[arg(long)]
@@ -258,10 +252,8 @@ pub(crate) enum ChangesCommand {
         /// Start mode: now | beginning | after:<commit_id> (default now)
         #[arg(long, conflicts_with = "cursor")]
         start: Option<String>,
-        /// Changes per page, at most 8192 (default 8192; the CLI follows
-        /// every page)
-        #[arg(long)]
-        limit: Option<usize>,
+        #[command(flatten)]
+        limits: crate::client::ChangePageLimits,
         /// Filter by entity kind (repeatable): node | edge
         #[arg(long = "kind", value_enum)]
         kinds: Vec<ChangeKindArg>,

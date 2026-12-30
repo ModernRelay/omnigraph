@@ -1477,10 +1477,8 @@ impl ApiError {
         )
     }
 
-    /// HTTP 429 Too Many Requests — actor exceeded their per-actor
-    /// admission cap (count or byte budget). Clients should respect the
-    /// `Retry-After` header. Mapped from `RejectReason::InFlightCountExceeded`
-    /// and `RejectReason::ByteBudgetExceeded`.
+    /// HTTP 429 Too Many Requests. The actor or server is at capacity.
+    /// Clients should respect the `Retry-After` header.
     pub fn too_many_requests(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TooManyRequests, message)
     }

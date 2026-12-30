@@ -9407,6 +9407,228 @@ async fn get_json(app: &axum::Router, uri: String) -> (StatusCode, Value) {
     .await
 }
 
+/// Consume leased frames like an HTTP client. Collecting Bytes handles
+/// until EOF would keep every frame credit and prevent forward progress.
+async fn change_bytes(app: &axum::Router, uri: String) -> Vec<u8> {
+    let request = Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    change_response_bytes(app, request).await
+}
+
+async fn change_response_bytes(app: &axum::Router, request: Request<Body>) -> Vec<u8> {
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let mut stream = response.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.try_next().await.unwrap() {
+        assert!(!chunk.is_empty() && chunk.len() <= omnigraph::db::EXPORT_CHUNK_MAX_BYTES);
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes
+}
+
+/// Compare the exact HTTP representation with the collecting DTOs. Neither
+/// page boundaries nor empty blocks may depend on the chunk writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_changes_and_change_feed_stream_the_collecting_dtos() {
+    use omnigraph::changes::{ChangeFeedPosition, ChangeFeedRequest, ChangeFeedScope};
+    use omnigraph::db::EXPORT_CHUNK_MAX_BYTES;
+    use omnigraph_server::api;
+
+    let rows = |size, payload: Option<&str>| {
+        let key = "base64:\"[]\nλ";
+        [
+            json!({"type":"Document","data":{"title":key,"content":repeated_zero_blob_input(size)}}),
+            json!({"type":"Document","data":{"title":"peer"}}),
+            json!({"edge":"Attachment","id":"attachment-1","from":key,"to":"peer","data":{"payload":payload}}),
+        ].map(|v|v.to_string()).join("\n")
+    };
+    let n = 4 * 1024 * 1024;
+    let (temp, app) = app_for_blob_http_data(&rows(n + 1, None)).await;
+    let (status, branch) = json_response(
+        &app,
+        json_post("/mutate", &json!({"query":"branch create frozen"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{branch}");
+    let origin = main_head_commit_id(&app).await;
+    let (status, start) = get_json(&app, g("/changes?start=now")).await;
+    assert_eq!(status, StatusCode::OK);
+    let commit = load_commit(&app, &rows(n + 3, Some("base64:"))).await;
+    let db = Omnigraph::open(graph_path(temp.path()).to_str().unwrap())
+        .await
+        .unwrap();
+    let scope = ChangeFeedScope::default();
+    let lineage = SessionSettings::default().change_lineage();
+
+    // Refusing the very first chunk must stop the writer. Reselect the
+    // same page with its original request before trying again.
+    let mut calls = 0;
+    let failure = api::write_commit_changes(
+        db.prepare_commit_changes(&commit, &scope, None, Some(1), None, lineage)
+            .await
+            .unwrap(),
+        |chunk| {
+            calls += 1;
+            assert_eq!(chunk.len(), EXPORT_CHUNK_MAX_BYTES);
+            std::future::ready(Err(omnigraph::error::OmniError::Io(std::io::Error::other(
+                "cancel",
+            ))))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(failure, omnigraph::error::OmniError::Io(_)));
+    assert_eq!(calls, 1);
+
+    let mut token = None;
+    let mut position = ChangeFeedPosition::Cursor(start["cursor"].as_str().unwrap().to_owned());
+    for first in [true, false] {
+        let mut bytes = Vec::new();
+        let mut emit = |chunk: Vec<u8>| {
+            assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+            bytes.extend_from_slice(&chunk);
+            std::future::ready(Ok(()))
+        };
+        let page = db
+            .commit_changes_page(&commit, &scope, token.as_deref(), Some(1), None)
+            .await
+            .unwrap();
+        let expected = api::commit_changes_output(&page);
+        assert_eq!(expected.changes.len(), 1);
+        assert_eq!(expected.next_page_token.is_some(), first);
+        api::write_commit_changes(
+            db.prepare_commit_changes(&commit, &scope, token.as_deref(), Some(1), None, lineage)
+                .await
+                .unwrap(),
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.len() > 8 * 1024 * 1024, first);
+        assert!(bytes == serde_json::to_vec(&expected).unwrap());
+        let suffix = token
+            .as_ref()
+            .map(|t| format!("&page_token={t}"))
+            .unwrap_or_default();
+        assert!(
+            bytes
+                == change_bytes(
+                    &app,
+                    g(&format!("/commits/{commit}/changes?limit=1{suffix}"))
+                )
+                .await
+        );
+        token = expected.next_page_token;
+
+        let request = ChangeFeedRequest {
+            branch: Some("main".into()),
+            position: position.clone(),
+            scope: scope.clone(),
+            max_changes: Some(1),
+            max_bytes: None,
+            max_commits: None,
+        };
+        let expected =
+            api::change_feed_output(&db.poll_change_feed(request.clone()).await.unwrap());
+        assert_eq!(expected.next_page_token.is_some(), first);
+        assert_eq!(expected.cursor.is_some(), !first);
+        let selected = db
+            .prepare_change_feed(request, &mut |_| true, lineage)
+            .await
+            .unwrap();
+        bytes.clear();
+        api::write_change_feed(selected, |chunk| {
+            assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+            bytes.extend_from_slice(&chunk);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert!(bytes == serde_json::to_vec(&expected).unwrap());
+        let start = match &position {
+            ChangeFeedPosition::Cursor(t) => format!("cursor={t}"),
+            ChangeFeedPosition::PageToken(t) => format!("page_token={t}"),
+            _ => unreachable!(),
+        };
+        assert!(bytes == change_bytes(&app, g(&format!("/changes?limit=1&{start}"))).await);
+        if let Some(next) = expected.next_page_token {
+            position = ChangeFeedPosition::PageToken(next);
+        }
+    }
+    use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
+    for (route, statement, sides) in [
+        (
+            format!("/diff?from={origin}&to=main"),
+            format!(r#"branch diff "{origin}" to main"#),
+            GraphDiffSides::Between {
+                from: origin.clone(),
+                to: "main".into(),
+            },
+        ),
+        (
+            "/branches/diff?source=main&target=frozen".to_owned(),
+            "branch diff main into frozen".to_owned(),
+            GraphDiffSides::Branch {
+                source: "main".into(),
+                target: "frozen".into(),
+            },
+        ),
+    ] {
+        let mut request = GraphDiffRequest {
+            sides,
+            scope: scope.clone(),
+            max_changes: Some(1),
+            page_token: None,
+            max_bytes: None,
+        };
+        for first in [true, false] {
+            let diff = db.diff_page(&request).await.unwrap();
+            let expected = api::diff_output(&diff);
+            assert_eq!(expected.to_commit_id, commit);
+            assert_eq!(expected.from_commit_id, origin);
+            assert_eq!(expected.changes.len(), 1);
+            assert_eq!(expected.next_page_token.is_some(), first);
+            let expected_bytes = serde_json::to_vec(&expected).unwrap();
+            assert_eq!(expected_bytes.len() > 8 * 1024 * 1024, first);
+            let plan = db.prepare_diff_page(&request, None, lineage).await.unwrap();
+            assert_eq!(plan.has_deferred_images(), first);
+            let mut wire = Vec::new();
+            api::write_diff(plan, |chunk| {
+                assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+                wire.extend_from_slice(&chunk);
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+            assert!(wire == expected_bytes);
+            let suffix = request
+                .page_token
+                .as_ref()
+                .map(|t| format!("&page_token={t}"))
+                .unwrap_or_default();
+            assert!(
+                change_bytes(&app, g(&format!("{route}&limit=1{suffix}"))).await == expected_bytes
+            );
+            let after = request
+                .page_token
+                .as_ref()
+                .map(|t| format!(r#" after page "{t}""#))
+                .unwrap_or_default();
+            let query = format!("{statement}{after} limit 1");
+            let http =
+                change_response_bytes(&app, json_post("/query", &json!({"query":query}))).await;
+            let rows = api::branch_diff_read_output(&diff).unwrap();
+            assert!(http == serde_json::to_vec(&rows).unwrap(), "{query}");
+            request.page_token = expected.next_page_token;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn commit_changes_pages_are_ordered_with_cause_once() {
     let (_temp, app) = app_for_loaded_graph().await;
@@ -9622,8 +9844,15 @@ async fn commit_changes_limit_bounds_and_token_rejections() {
 
     let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=0"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
+    let (status, body) =
+        get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["code"], "payload_too_large");
+    assert_eq!(body["disposition"]["action"], "fix");
+    assert_eq!(
+        body["resource_limit"],
+        json!({"resource":"commit_changes_page_changes","limit":8192,"actual":8193})
+    );
 
     let (status, rejected) = get_json(
         &app,
@@ -9827,8 +10056,7 @@ node Document {
     // Abandoning delivery does not advance a checkpoint. Replaying its exact
     // token returns the complete wide change again, then continuation visits
     // every authored change exactly once in the completed checkpoint walk.
-    let (status, resumed) = get_json(&app, wide_uri).await;
-    assert_eq!(status, StatusCode::OK);
+    let resumed: Value = serde_json::from_slice(&change_bytes(&app, wide_uri).await).unwrap();
     assert_eq!(resumed["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["blocks"][0]["changes"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["blocks"][0]["cause"]["graph_commit_id"], commit_id);

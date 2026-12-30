@@ -155,7 +155,7 @@ pub(crate) async fn run_branch(
         BranchCommand::Diff {
             source,
             into,
-            limit,
+            limits,
             page_token,
             kinds,
             types,
@@ -173,7 +173,7 @@ pub(crate) async fn run_branch(
             run_diff(
                 &client,
                 sides,
-                Pagination::from_args(page_token, limit),
+                Pagination::from_args(page_token, limits),
                 ChangeFilter::from_args(kinds, types, ops),
                 json,
                 stdout,
