@@ -158,6 +158,8 @@ The same rule covers schema commits and catalog control records. A claim, regist
 
 The next position belongs to the selected log. One create gives the same publication guarantee in either layout. With separate sequences, record a fork or merge's exact source commit and protect its pins through acceptance. A catalog operation spanning lifetimes also needs a [consistent inventory](#cleanup-authority). The partitioned trial leaves this coordination open.
 
+**Merges.** Bind the exact source and target once. Keep the same first parent, merged parent and first-parent change block whether publishing directly or [by proposal id](#merge-publication-during-a-handoff). Resolve retained lineage from those inputs. Use the registry to shorten ancestry walks. Only accepted entries establish publication. Charge the cost of preparing it and of any later walk that has to fetch missing records.
+
 ### The log is the catalog
 
 The following layout describes the shared candidate. A publication is one entry of the graph's log, written by the ***leader***, the one writer of the process that holds the log gate for a round (§Group commit at the log), through the entry writer, the one route to `__log/`. The entry's create at the next position is the commit point for all its records. Every publication is an entry, and every record in it is one of the structure block's five kinds: a commit (including merge and schema apply), a snapshot, a checkpoint, a claim, a control fact (a branch create, a retirement, the drop of a retired branch, cleanup preparation or completion, a directory checkpoint, a no-op receipt or `optimize`'s configuration). No publication writes a `__manifest` catalog version: the schema contract rides the record of the schema change and every snapshot record after it, and the table registry's rows ride the records, so there is no version between two puts that no record names, and no reader opens the ***chain***, the branch's numbered `__manifest` versions, for a head.
@@ -172,7 +174,7 @@ Derive changes from accepted records, including controls, in position order. A r
 
 Bound the work of resolving a map as well as its encoded size. In particular, charge each base opened, each row decoded and each retained allocation to the reader or inventory that uses it. The [10,000-branch test](#ten-thousand-named-branches) fit every header in 4 KiB and still decoded millions of rows. A cache can reduce repeated work. Correct recovery must fit or refuse even with a cold cache.
 
-**Directory checkpoint.** Capture the map's exact base and a complete entry cut C. Fold the changes through C into a detached version, including deletions. Verify the staged objects and exact contents against the captured state. Install the pin and cut by an ordinary control fact conditional on the same predecessor base and cut. Carry forward every change with a record position after C in the actual winning prefix, including a second change to a folded key. Never clear the whole map on installation. If the base changed, replan. Until installation the previous representation alone serves reads. Retain any old pin still in use.
+**Directory checkpoint.** Capture the map's exact base and a complete entry cut C. Fold the changes through C into a detached version, including deletions. Verify the staged objects and exact contents against the captured state. Install the pin and cut by an ordinary control fact conditional on the same predecessor base and cut. Carry forward every change with a record position after C in the actual winning prefix, including a second change to a folded key. Never clear the whole map on installation. Matching content heads do not establish that a map is unchanged. [Folding a receipt can grow the header](#a-receipt-checkpoint-at-an-unchanged-head) once the pin and later changes are included. If the base changed or the complete result exceeds the limit, replan. Until installation the previous representation alone serves reads. Retain any old pin still in use.
 
 **Recovery at saturation.** Admit a successor state only if recovery from it still fits. Check the encoded size of the resulting state plus the largest required next control transition. Include a new owner's claim, the updated descriptor, the directory checkpoint and any mandatory materialization references, accounting for what each transition replaces. Count a required combination together. Repeat the check on the output of every control, including another takeover. A byte allowance that fits only the user entry can leave the next owner unable to claim the log.
 
@@ -987,6 +989,43 @@ Trace those two calls through [load](../../crates/omnigraph/src/loader/mod.rs) a
 
 **Which reads need a sealed segment?** In a disposable graph make one detached body unavailable, open a new process, then restore the body and repeat. Of 18 cases at the first two spills, four bodies were merely staged. In the other 14, export, the feed, a historical read and listing commits still worked. Resolving the merge base and opening the complete registry both failed until restoration. Trace every referenced segment from the retained history, even if a cursor can resume without it. The branch publisher refuses cleanup in this build. This is a dependency test.
 
+#### Merge publication during a handoff
+
+**E1, E2, E4, E5, merge:1, merge:6, read:5.** A losing merge can leave records in the target's [lineage registry](../../crates/omnigraph-catalog/src/commit_graph.rs). Registry membership alone cannot prove publication.
+
+Merge one insert, one update and one delete into main or a named branch at `ee414fedd`. Test a fast-forward, a three-way merge and two histories with 140 source updates and either 0 or 63 prior target registry rows. Set `history_release_bytes` to 1,024. Transfer ownership before publication, between the manifest and the entry on overflow, or after the entry. Reopen, append, retry each saved id and reopen again. Check both parents, change images, exports and merge bases in both directions.
+
+| Branch log publication | Schedules | Visible | Uncertain replies | Absent merges that grew the registry |
+|---|---:|---:|---:|---:|
+| Direct | 20 | 12 | 8 | 4 |
+| Saved proposal | 18 | 10 | 4 | 2 |
+| Proposal with full pinned lineage | 20 | 12 | 8 | 4 |
+| Detached history, direct and full proposal | 40 | 16 | 0 | 0 |
+
+In the first three rows, ten uncertain merges were visible. The other ten added 7 to 73 registry records after the claim. Those records survived the next append. Every checked export, feed and merge base agreed. All 22 visible proposals returned the original id and parents after the append. The 16 absent proposals were refused. Different registry sizes trigger overflow at different points.
+
+**Stage before linking.** In the last row, overflow went to a detached Lance version. Only the entry selects its pin. Transfer ownership before staging, after staging or after creating the entry. All 24 losers were fenced, including eight that finished staging after the claim. Retrying by id recovered all eight accepted proposals and refused all twelve absent ones. The prototype covers one table, one transfer and segments of at most 256 registry rows. Reclaiming abandoned stages remains open.
+
+**When to pay for ancestry.** [Direct merge](../../crates/omnigraph/src/db/graph_coordinator.rs) imports missing runs from the full source registry. [Publishing by id](../../crates/omnigraph-catalog/src/unpublished.rs) uses held source rows that can omit earlier runs. The full proposal variant resolves both pinned inputs before import.
+
+Fork a witness at source update 17 and change an unrelated key. Merge the source into a divergent main. Find its merge base with the witness in a fresh process before and after deleting the source and after reusing its name. Across both catalogs, three input sizes and three publication paths, all 54 queries chose update 17. All 216 sampled historical ids resolved.
+
+| Source updates | Target registry rows, direct / saved / full | Calls for missing ancestors, direct / saved / full |
+|---:|---:|---:|
+| 32 | 18 / 18 / 18 | 0 / 0 / 0 |
+| 140 | 72 / 7 / 72 | 0 / 55 / 0 |
+| 270 | 137 / 7 / 137 | 0 / 120 / 0 |
+
+At 270 updates the [I/O harness](../../crates/omnigraph/tests/helpers/cost.rs) measured these branch log costs on files. Publication includes staging. The separate publisher runs in a fresh process. Counts exclude opening the database. Query costs are for the first cold lookup before deletion.
+
+| Path | Catalog reads, same / separate publisher | Catalog writes | Later catalog reads | Later bytes, same publisher |
+|---|---:|---:|---:|---:|
+| Direct | 50 / — | 18 | 15 | 52,024 |
+| Saved | 96 / 120 | 19 | 130 | 684,898 |
+| Full | 96 / 125 | 24 | 15 | 52,024 |
+
+On the chain, full lookup cost one extra write and reduced later reads from 135 to 20. Some consumers never ask for ancestry. Require exact, bounded resolution on both paths. Charge deferred work to the later walk. Measure repeated merges and retained bytes before requiring eager import.
+
 #### Warm reads after a handoff
 
 **E1, read:2, branch:4.** A process that remembers its last successful write cannot tell whether another process has since claimed or retired the branch. A [warm query](../../crates/omnigraph/src/db/graph_coordinator.rs) can take a shortcut through `held_writer_version`. Compare it with the [feed and baseline](../../crates/omnigraph/src/db/omnigraph.rs) and a fresh process.
@@ -1109,6 +1148,20 @@ The local prototype checked the original position around evaluation and created 
 All 36 cases with a receipt recovered the original counts, commit id, parent, version and timestamp. Each feed still had two commits, the mutation and the peer write. The 12 omission controls exited after creation without a receipt. Repeating the same request then produced six failed preconditions, three key conflicts and three additional upsert commits. Even an upsert that converges on the intended row can publish twice.
 
 The trials use one fixed request per isolated graph. A fresh reader searches the retained entries as an oracle. They exercise the conditional create and readback. They leave the versioned wire binding, current authorization, bounded receipt lookup, grouping, migration and cleanup open.
+
+#### A receipt checkpoint at an unchanged head
+
+**E2, E4, E5, write:7, G7.** Start with a GQ update that matches no row. Stage a detached Lance checkpoint after the first receipt, then accept another 7 or 63 such updates with distinct ids and ages. Transfer ownership. The graph still has the same content head. Its last receipt position has moved. Install the checkpoint and exit before returning. Have a peer claim and insert the missing person at age 7. Reopen in another process and retry the last request. Check every earlier answer, the export and the feed. Repeat on main and a named branch.
+
+| Installation rule | Runs | Original answers recovered | Extra updates |
+|---|---:|---:|---:|
+| Install the staged pin and carry later receipts | 4 | 144 of 144 | 0 |
+| Rebuild through the current position when the result exceeds the byte limit | 4 | 144 of 144 | 0 |
+| Install the staged pin and clear all pending receipts | 4 | 4 of 144 | 4 |
+
+**A checkpoint can increase the header size.** On main, 64 receipts took 7,375 bytes. Replacing only the first with a pin required 7,470 bytes including the remaining 63. Rebuilding through the current cut required 240 bytes. These are encoded answer headers, excluding the detached data. The 64 full control entries themselves totalled 894,784 bytes before the fold. Budget the resulting representation. If it cannot fit, retain the previous one and retry at a later cut within the recovery budget.
+
+The prototype extended the branch log at `ee414fedd`. It checked a fixed input shape, a single header limit and one pinned Arrow batch. Its local predecessor check rejected a second installation against an already replaced base. Original entries remained on disk. The answer check read only the selected header and pin. It did not exercise a combined claim and checkpoint, a production receipt index, general request binding or physical reclamation.
 
 ### What the next cleanup needs
 
@@ -1313,9 +1366,9 @@ The following decisions still require end-to-end evidence.
 - **Scope of ordering.** Compare [one shared sequence and one per lifetime](#separating-publication-from-partitioning) under the same grouping, restart and cleanup tests. Demand a measured gain on concurrent branches at the target latency before accepting graph-wide serialization.
 
 - **Catalog recovery.** Choose a bounded representation for snapshots and overflowing history. Prove that staging, restart and cleanup preserve [one publication point](#from-preparation-to-publication) for every reader and writer. The linked prototype passed [two spills through table cleanup](#restart-and-table-cleanup-2026-12-29). The [combined trial](#linked-history-through-a-second-cleanup) kept both closing entries through interrupted cleanup and body retirement. Bound the inventory, history walk and recovery work together before choosing the layout.
-- **Takeover.** Extend the [handoff tests](#a-visible-append-can-still-get-a-refusal) beyond inserts, upserts, three-table loads, [pure renames](#reading-a-schema-at-the-accepted-position) and optimization on main. Include mixed mutations and merges. Require the same outcome after an ambiguous reply, internal retry and restart. Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
+- **Takeover.** Extend the [handoff tests](#a-visible-append-can-still-get-a-refusal) beyond inserts, upserts, three-table loads, [pure renames](#reading-a-schema-at-the-accepted-position) and optimization on main. Extend the [mixed merge trials](#merge-publication-during-a-handoff) to multiple tables, concurrent retirement during takeover, overlapping merges and concurrent maintenance. Include multi-statement mutations. Require the same outcome after an ambiguous reply, internal retry and restart. Demonstrate the post-transfer bound with the real publisher under sustained load, including every maintenance path and a delayed old create. Measure ownership latency on representative stores and include recovery records. Determine who can take over a held named branch under the [fence proposal](2026-11-09-writer-epoch-fence.md#unresolved-questions). A never-yielding valid owner still prevents a guaranteed transfer. The earlier starvation simulation remains relevant to independent contenders.
 - **Idle branches.** Extend the [10,000-branch cleanup](#ten-thousand-named-branches) to a full map of branch lifetimes, churn and 64 active writers. Verify that the idle uncovered head survives physical collection, stale installations lose, takeover can recover at capacity and short inventories refuse safely. Measure recovery work, including verified decisions, and bound full enumeration or provide explicit resumable progress.
-- **Request identity.** Extend the [single-request controls](#recovering-the-first-mutation-answer) to the versioned input and answer for the first identified operation. Test current permission checks across schema and policy changes. Leave creation and other write kinds unsupported until they have their own replay proof. Test byte saturation, prolonged no-op traffic, two owners, lost responses, retirement, cleanup and migration to a fresh root. Quantify durable growth, index maintenance and privacy costs. Keep G7 open.
+- **Request identity.** Extend the [single-request controls](#recovering-the-first-mutation-answer) to the versioned input and answer for the first identified operation. Test current permission checks across schema and policy changes. Leave creation and other write kinds unsupported until they have their own replay proof. Repeat the [receipt checkpoint](#a-receipt-checkpoint-at-an-unchanged-head) at the full entry limit, with a simultaneous claim, prolonged no-op traffic, lost responses, retirement, cleanup and migration to a fresh root. Quantify durable growth, index maintenance and privacy costs. Keep G7 open.
 
 One was asked and closed: the position does not share `generation`'s field, since `generation`, the greatest generation among a commit's parents plus one, measures lineage depth and a sequence number across the graph cannot share it (the catalog owns P and k).
 
@@ -1452,3 +1505,4 @@ Review numbers remain stable. The December 22 review withdrew 21. Twenty-six que
 - 2026-12-29. Compare [grouping within a branch and across branches](#when-branches-benefit-from-grouping). Keep zero linger as the starting point. Measure the entire catalog and [work to recover it](#ten-thousand-named-branches) separately from entry size.
 - 2026-12-30. Check the [owner's view](#warm-reads-after-a-handoff) against a fresh process. Require [ranked reads](#ranked-reads-after-index-maintenance) to preserve the visible corpus through masking and index rebuilds. Keep G3 open.
 - 2026-12-30. [Recover the first answer](#recovering-the-first-mutation-answer) even when the original request made no change. G7 remains open.
+- 2026-12-30. Compare [direct and proposed merges](#merge-publication-during-a-handoff) across writer transfers. Check [receipt checkpoints](#a-receipt-checkpoint-at-an-unchanged-head) against accepted positions even when the content head stays fixed.
