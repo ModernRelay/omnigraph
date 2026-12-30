@@ -20,6 +20,11 @@ pub struct IntentApiFixture {
     graph: bool,
     session: Option<std::sync::Arc<std::sync::Mutex<Value>>>,
     forwarded_responses: std::sync::Arc<std::sync::Mutex<Vec<IntentReply>>>,
+    /// `None` until a test opts in with [`Self::tolerating_truncated_bodies`]:
+    /// a body that ends before its Content-Length then fails the fixture.
+    /// Once opted in, such requests are counted, neither recorded nor
+    /// answered, since no server can act on one.
+    truncated: std::sync::Arc<std::sync::Mutex<Option<usize>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -296,6 +301,8 @@ impl IntentApiFixture {
         };
         let requests = Arc::new(Mutex::new(Vec::new()));
         let received = requests.clone();
+        let truncated = Arc::new(Mutex::new(None::<usize>));
+        let truncated_bodies = truncated.clone();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopped = stop.clone();
         let session = session.map(|s| Arc::new(Mutex::new(s)));
@@ -355,7 +362,13 @@ impl IntentApiFixture {
                 // request stays within the JSON bound.
                 assert!(length <= 33 * 1024 * 1024, "fixture request body bound");
                 let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
+                if let Err(error) = reader.read_exact(&mut body) {
+                    match truncated_bodies.lock().unwrap().as_mut() {
+                        Some(count) => *count += 1,
+                        None => panic!("fixture request body ended early: {error}"),
+                    }
+                    continue;
+                }
                 let raw = headers.get("content-type").is_some_and(|value| {
                     value == "application/x-ndjson" || value == "application/octet-stream"
                 });
@@ -638,7 +651,24 @@ impl IntentApiFixture {
             graph,
             session,
             forwarded_responses,
+            truncated,
         }
+    }
+
+    /// Count, rather than fail on, request bodies that end before their
+    /// Content-Length. Call before the first request.
+    pub fn tolerating_truncated_bodies(self) -> Self {
+        self.truncated.lock().unwrap().get_or_insert(0);
+        self
+    }
+
+    /// Requests whose body ended before its declared Content-Length, once
+    /// [`Self::tolerating_truncated_bodies`] opted in.
+    pub fn truncated_requests(&self) -> usize {
+        self.truncated
+            .lock()
+            .unwrap()
+            .expect("truncated bodies are counted only once tolerated")
     }
 
     pub fn requests(&self) -> Vec<IntentRequest> {

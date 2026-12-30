@@ -5,9 +5,8 @@
 //! pinned endpoints. Logical operation is defined only by the two
 //! graph-visible states: absent/present classifies inserts and deletes, and a
 //! typed structural image comparison classifies updates while suppressing
-//! physical no-ops. Blob columns compare payload-free by physical descriptor
-//! identity, with an exact payload byte-compare only on a descriptor tie, so
-//! compaction cannot surface phantom updates.
+//! physical no-ops. Blob descriptors can decide equality directly. Different
+//! placements of an equal positive length require an exact byte comparison.
 //!
 //! Emission order within a block is frozen as
 //! `(entity kind: nodes first, opaque type identity, id, operation rank)`;
@@ -27,8 +26,8 @@ use super::token::{cursor_rejected, opaque_type_id};
 use super::{changed_table_intervals, parse_table_key};
 use crate::db::Snapshot;
 use crate::db::commit_graph::GraphCommit;
-use crate::db::logical_row_image;
 use crate::db::manifest::system_columns_at_image;
+use crate::db::{ImageBlobs, prepare_row_image};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
 use crate::table_store::TableStore;
@@ -121,20 +120,98 @@ pub(crate) enum CommitEnumeration {
     Exhausted { required_bytes: u64 },
 }
 
-/// Materialize the exact logical image for one row entering the page: the
-/// commit-era flat row image with the logical `id` hoisted out and, for
-/// edges, `src`/`dst` hoisted into public `{from, to}` endpoints. This is the
-/// only place Blob payloads are read for emitted changes. Each managed Blob
-/// column takes one batched read of this row alone: the page admits one change
-/// at a time against its byte budget, so reading the next rows' payloads ahead
-/// could fetch values a closed page discards.
+/// The SDK's Serialize implementation owns the byte budget. Count the
+/// ordinary fields with that exact encoder, then add the known lengths of
+/// the base64 suffixes. Neither operation allocates a serialized change.
+#[derive(Default)]
+struct EncodedSize(u64);
+impl std::io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| std::io::Error::other("change image size exceeds u64"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PendingImage {
+    image: EntityImage,
+    blobs: ImageBlobs,
+}
+
+struct PendingChange {
+    change: GraphEntityChange,
+    before: ImageBlobs,
+    after: ImageBlobs,
+}
+
+impl PendingChange {
+    fn new(
+        kind: ChangeEntityKind,
+        entity_type: GraphTypeRef,
+        id: String,
+        op: ChangeOpKind,
+        before: Option<PendingImage>,
+        after: Option<PendingImage>,
+    ) -> Self {
+        let split = |value: Option<PendingImage>| match value {
+            Some(pending) => (Some(pending.image), pending.blobs),
+            None => (None, ImageBlobs::default()),
+        };
+        let (before, old) = split(before);
+        let (after, new) = split(after);
+        Self {
+            change: GraphEntityChange {
+                kind,
+                entity_type,
+                id,
+                op,
+                before,
+                after,
+            },
+            before: old,
+            after: new,
+        }
+    }
+
+    fn encoded_bytes(&self) -> Result<u64> {
+        let mut count = EncodedSize::default();
+        serde_json::to_writer(&mut count, &self.change)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+        let before = self.before.encoded_bytes()?;
+        let after = self.after.encoded_bytes()?;
+        count
+            .0
+            .checked_add(before)
+            .and_then(|n| n.checked_add(after))
+            .ok_or_else(|| OmniError::manifest_internal("change image size exceeds u64"))
+    }
+
+    async fn materialize(mut self) -> Result<GraphEntityChange> {
+        if let Some(image) = &mut self.change.before {
+            self.before.finish(&mut image.properties).await?;
+        }
+        if let Some(image) = &mut self.change.after {
+            self.after.finish(&mut image.properties).await?;
+        }
+        Ok(self.change)
+    }
+}
+
+/// Hoist the endpoint roles from this commit's schema. Keep large
+/// managed values lazy until the page admits the complete change.
 async fn emitted_image(
     dataset: &Dataset,
     raw: &RawRow,
     kind: ChangeEntityKind,
-) -> Result<EntityImage> {
+) -> Result<PendingImage> {
     crate::instrumentation::record_change_image_materialized();
-    let mut properties = logical_row_image(dataset, &raw.slice, 0, SYSTEM_COLUMNS_V3.id).await?;
+    let (mut properties, blobs) =
+        prepare_row_image(dataset, &raw.slice, 0, SYSTEM_COLUMNS_V3.id).await?;
     properties.remove(SYSTEM_COLUMNS_V3.id);
     let endpoints = if kind == ChangeEntityKind::Edge {
         let from = properties
@@ -149,9 +226,12 @@ async fn emitted_image(
     } else {
         None
     };
-    Ok(EntityImage {
-        properties,
-        endpoints,
+    Ok(PendingImage {
+        image: EntityImage {
+            properties,
+            endpoints,
+        },
+        blobs,
     })
 }
 
@@ -162,6 +242,23 @@ pub(crate) enum Emit {
 }
 
 impl Emit {
+    /// Two rows with a common id can only emit an update. Apply the
+    /// operation filter before a comparison that may read both Blobs.
+    pub(crate) async fn matches(
+        &self,
+        scope: &ChangeFeedScope,
+        parent: &Dataset,
+        child: &Dataset,
+    ) -> Result<bool> {
+        if !scope.wants_op(self.op()) {
+            return Ok(false);
+        }
+        match self {
+            Self::Update { before, after } => Ok(!rows_equal(parent, before, child, after).await?),
+            Self::Insert(_) | Self::Delete(_) => Ok(true),
+        }
+    }
+
     pub(crate) fn op(&self) -> ChangeOpKind {
         match self {
             Self::Insert(_) => ChangeOpKind::Insert,
@@ -172,8 +269,8 @@ impl Emit {
 }
 
 /// The next in-scope logical change in the ordered id merge, or `None` when
-/// both sides are exhausted. Equal rows and out-of-scope operations are
-/// consumed without image or payload work.
+/// both sides are exhausted. Excluded operations need no image or
+/// payload work. An in-scope update can require a byte comparison.
 pub(crate) async fn next_emit(
     from: &mut OrderedRows,
     to: &mut OrderedRows,
@@ -195,16 +292,13 @@ pub(crate) async fn next_emit(
             (Some(_), Some(_)) => {
                 let left = from.pop().await?.expect("peeked row present");
                 let right = to.pop().await?.expect("peeked row present");
-                if rows_equal(from.dataset(), &left, to.dataset(), &right).await? {
-                    continue;
-                }
                 Emit::Update {
                     before: left,
                     after: right,
                 }
             }
         };
-        if !scope.wants_op(emit.op()) {
+        if !emit.matches(scope, from.dataset(), to.dataset()).await? {
             continue;
         }
         return Ok(Some(emit));
@@ -588,10 +682,9 @@ pub(crate) async fn enumerate_commit_changes(
         }
 
         while let Some(emit) = source.next().await? {
-            // The source yields one look-ahead change so we can distinguish a
-            // complete block from a truncated one. If the page's row budget (or
-            // an already-used byte budget) is exhausted, that sentinel must not
-            // materialize JSON or Blob payloads merely to prove continuation.
+            // A token promises another logical change. Finding one can
+            // require comparing relocated Blobs of the same length. Once
+            // the budget runs out, never build that change's output images.
             if budget.remaining_rows == 0 || (budget.remaining_bytes == 0 && budget.has_emitted()) {
                 return Ok(match last_emitted {
                     Some(key) if emitted_this_call => CommitEnumeration::Truncated(key),
@@ -619,20 +712,8 @@ pub(crate) async fn enumerate_commit_changes(
                     (after.id, Some(before_image), Some(after_image))
                 }
             };
-            let change = GraphEntityChange {
-                kind: plan.kind,
-                entity_type: type_ref.clone(),
-                id,
-                op,
-                before,
-                after,
-            };
-            let encoded_bytes = u64::try_from(
-                serde_json::to_vec(&change)
-                    .map_err(|error| OmniError::manifest_internal(error.to_string()))?
-                    .len(),
-            )
-            .map_err(|_| OmniError::manifest_internal("change image size exceeds u64"))?;
+            let pending = PendingChange::new(plan.kind, type_ref.clone(), id, op, before, after);
+            let encoded_bytes = pending.encoded_bytes()?;
 
             // Forward progress: the byte budget is a packing target, never a
             // wall. A change that exceeds the remaining bytes ends the page at
@@ -653,6 +734,7 @@ pub(crate) async fn enumerate_commit_changes(
                     },
                 });
             }
+            let change = pending.materialize().await?;
             budget.remaining_rows -= 1;
             // Saturating: a solo over-budget change drives remaining_bytes to 0,
             // so the next change (if any) ends the page here rather than

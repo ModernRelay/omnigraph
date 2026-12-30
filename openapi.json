@@ -555,7 +555,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -618,7 +618,7 @@
             }
           },
           "413": {
-            "description": "; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -1223,7 +1223,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -1286,7 +1286,7 @@
             }
           },
           "413": {
-            "description": "; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -2700,7 +2700,7 @@
           "blobs"
         ],
         "summary": "Replace one Blob value of an existing node or edge with the request body.",
-        "description": "The cell's old value is never read; the entity's other cells are carried\nunchanged. Authorization of `change` on the branch runs before the body is\nread. Once admitted the write is owned by the server: a disconnect loses\nonly the response, never cancels or replays the write.",
+        "description": "The cell's old value is never read; the entity's other cells are carried\nunchanged. Authorization of `change` on the branch runs before the body is\nread. The server reserves the declared length or the full put limit.\nAn incomplete upload has no effect. Once the body is complete the\nserver can finish the write even if the client disconnects.",
         "operationId": "blobPut",
         "parameters": [
           {
@@ -2950,7 +2950,7 @@
             }
           },
           "408": {
-            "description": "The request body did not arrive before the body deadline; request_timeout when the request body deadline passes before operation admission",
+            "description": "The request body did not arrive before the body deadline; request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -3019,7 +3019,7 @@
             }
           },
           "413": {
-            "description": "The body exceeds the server's Blob put limit (the process `write_max_bytes`, at most 32 MiB), or the value with the entity's carried Blob payloads exceeds it; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "The body exceeds the server's Blob put limit (the process `write_max_bytes`, at most 32 MiB), or the value with the entity's carried Blob payloads exceeds it; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -4474,7 +4474,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -4558,7 +4558,7 @@
             }
           },
           "413": {
-            "description": "payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -5272,7 +5272,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -5356,7 +5356,7 @@
             }
           },
           "413": {
-            "description": "Merge entity, byte, or recovery-chain ceiling exceeded before effects; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Merge entity, byte, or recovery-chain ceiling exceeded before effects; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -6726,7 +6726,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -6768,7 +6768,7 @@
             }
           },
           "413": {
-            "description": "Baseline cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Baseline cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9074,7 +9074,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9137,7 +9137,7 @@
             }
           },
           "413": {
-            "description": "Export cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Export cut or transport capacity exhausted; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9743,7 +9743,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -9806,7 +9806,7 @@
             }
           },
           "413": {
-            "description": "Load input or external Blob admission exceeds a bounded per-operation entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Load input or external Blob admission exceeds a bounded per-operation entity or byte ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10120,7 +10120,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10183,7 +10183,7 @@
             }
           },
           "413": {
-            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10544,7 +10544,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10607,7 +10607,7 @@
             }
           },
           "413": {
-            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -10989,7 +10989,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11052,7 +11052,7 @@
             }
           },
           "413": {
-            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Request, load, or external Blob admission exceeds a bounded ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11387,7 +11387,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11471,7 +11471,7 @@
             }
           },
           "413": {
-            "description": "Keyed write exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Keyed write exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11794,7 +11794,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -11857,7 +11857,7 @@
             }
           },
           "413": {
-            "description": "Keyed write exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Keyed write exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -12191,7 +12191,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -12254,7 +12254,7 @@
             }
           },
           "413": {
-            "description": "payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13484,7 +13484,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13547,7 +13547,7 @@
             }
           },
           "413": {
-            "description": "Stored keyed mutation exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Stored keyed mutation exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13900,7 +13900,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -13963,7 +13963,7 @@
             }
           },
           "413": {
-            "description": "Stored keyed mutation exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "Stored keyed mutation exceeds the per-commit entity or byte ceiling; payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -14298,7 +14298,7 @@
             }
           },
           "408": {
-            "description": "request_timeout when the request body deadline passes before operation admission",
+            "description": "request_timeout when the request body deadline passes",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {
@@ -14382,7 +14382,7 @@
             }
           },
           "413": {
-            "description": "payload_too_large when the request body exceeds its route limit before operation admission",
+            "description": "payload_too_large when the request body exceeds its route limit",
             "headers": {
               "Omnigraph-Http-Api": {
                 "schema": {

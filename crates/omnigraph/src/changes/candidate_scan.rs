@@ -25,7 +25,7 @@ use lance_table::format::Fragment;
 
 use super::enumerate::{Emit, next_emit};
 use super::model::{ChangeFeedScope, ChangeOpKind};
-use super::row_compare::{OrderedRows, ScanTargets, rows_equal};
+use super::row_compare::{OrderedRows, ScanTargets};
 use super::row_identity::{row_id_filter, row_identity_plan, verify_emit_agreement};
 use crate::db::DatasetEntry;
 use crate::error::Result;
@@ -435,24 +435,15 @@ impl CandidateUpserts {
 
             let emit = match before {
                 None => Emit::Insert(candidate),
-                Some(before) => {
-                    if rows_equal(
-                        &self.parent_dataset,
-                        &before,
-                        self.candidates.dataset(),
-                        &candidate,
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    Emit::Update {
-                        before,
-                        after: candidate,
-                    }
-                }
+                Some(before) => Emit::Update {
+                    before,
+                    after: candidate,
+                },
             };
-            if self.scope.wants_op(emit.op()) {
+            if emit
+                .matches(&self.scope, self.parent_dataset(), self.child_dataset())
+                .await?
+            {
                 return Ok(Some(emit));
             }
         }
