@@ -1220,6 +1220,27 @@ fusion arms one traversal connects as a lowering defect, an internal error.
 BM25 scans have no candidate cap. The final ordering applies the score,
 secondary keys and every binding's identity before the query limit; a full
 candidate window cannot prove that it contains the leading tied identities.
+For a scalar text property, BM25 counts live texts that yield at least
+one term, including texts without a query term (`engine/live_statistics.rs`).
+When the manifest proves that the index covers every allocated fragment
+and none has lost a row, Lance uses its stored statistics directly.
+Otherwise the scan derives the indexed contribution from each segment's
+document lengths, row ids and term frequencies. Lance adds the contribution
+of uncovered fragments during flat search. A plan that cannot accept the
+corrected statistics fails the query.
+
+For each masked segment the scan chooses the smaller of its live id set
+and the complement among all ids the table has assigned. For the complement
+it builds the assigned range first, then removes the live ids. Lance
+subtracts the selected set from the segment totals. If the scan selected
+the live set, it subtracts that result from the totals to recover the live
+contribution. The runtime metric `bm25_rows_checked` sums the sizes of the
+selected sets, zero on the proven path. Each partition probes the selected
+set. On a cold V2 index, computing the statistics can also read document
+metadata, posting lengths and postings for query terms needed to remove
+stale contributions. Neither bytes read nor peak memory follow from the
+metric alone.
+
 A BM25 scan declares where it applies its eligibility (its pushed filter, a
 gate's eligible set and the members of its search predicates):
 `before_scoring`, Lance's prefilter, only when the property's full-text index
@@ -1229,18 +1250,31 @@ Lance scores uncovered fragments flat from statistics over the rows its
 prefilter admits, so filtering before scoring there would change scores.
 
 A `nearest` scan carries a probe cap per index delta (the `ann_nprobes`
-session setting, `request` scope, default 20, `0` is no cap; the process
+session setting, `request` scope, default 20, `0` searches every partition; the process
 default is `OMNIGRAPH_ANN_NPROBES`) and the adaptive policy the plan declares
 (`RankedAccess.policy`, `NearestPolicy`). `execute_node_scan` runs a probe
 ladder within it: a capped scan short of `k` with partitions unread reruns at
 the cap times `probe_factor` (4), repeatedly (20, 80, 320), and uncapped once
-the next cap would cover the ranked partitions. The stop rules
+the next cap would cover the ranked partitions. An uncapped scan searches
+every partition, and one that does not prove it scored every admitted row
+reruns once flat, a full window included. The stop rules
 (`ladder_step`) end the ladder on every other cause of a short scan, read
 from Lance's execution summary (`partitions_searched` / `partitions_ranked`)
 and from the `_distance = +inf` marker Lance emits when a prefilter admits
 fewer rows than `k`, which triggers one flat exact rescan; a missing summary
 fails closed into one uncapped rescan; a scan whose eligible set fits within
-`k` scores flat from its first attempt. Acceptance refuses a policy whose
+`k` scores flat from its first attempt. Lance decides a tie at the last
+fetched distance by storage order, so an attempt fetches one row past the
+window; while the farthest fetched row still ties the window's last place, the
+scan reruns with the fetch times 4, up to the type's live rows. The scan then
+cuts the tie by id where the id is the next sort key, or where a fusion or an
+aggregate takes the window whole (`BoundaryTies::CutById`), and otherwise
+returns every tied row for the `Sort` above to choose from
+(`BoundaryTies::Keep`). A count of rows strictly closer than the farthest
+fetched distance decides whether to widen. The attempt reserves the row
+ordering against the query pool and releases it between attempts. Even a flat
+scan can leave rows outside the window. A short flat fetch proves exhaustion
+only if the window retained every fetched row. Acceptance refuses a policy whose
 ladder cannot terminate or that drops either fallback. Above the scan,
 `execute` runs the overfetch ladder the plan declares
 (`RankedAccess.overfetch`): a full scan whose result is short of `limit`

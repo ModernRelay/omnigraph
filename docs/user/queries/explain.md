@@ -87,10 +87,10 @@ switch the plan does not declare; which side ran is in the
 binding a leading `nearest()` or `bm25()` ranks carries `ranked`: an object
 with `kind` (`nearest` or `bm25`), `property`, `query` (the argument as the
 query wrote it, a parameter name such as `$q` or a literal, never its bound
-value), `fetch` (the candidates the index is asked for: the query's limit
-for `nearest`, `null` for `bm25`, which is uncapped), `nprobes` on a
-`nearest` scan (the `ann_nprobes` setting when the plan was built, the IVF
-partitions probed per index delta; `null` is no cap) and `scope` (`order`
+value), `fetch` (the candidates kept: for `nearest` the query's limit, past
+which its scan reads to settle a tie; `null` for `bm25`), `nprobes` on a `nearest`
+scan (the `ann_nprobes` setting when the plan was built, the IVF
+partitions probed per index delta; `null` searches every partition) and `scope` (`order`
 for the query's own order, `primary` or `secondary` for an arm of `rrf()`).
 A `nearest` scan's `policy` declares what the run may do when an attempt
 leaves it short: `probe_factor` (each rescan multiplies the probe cap),

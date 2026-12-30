@@ -89,11 +89,11 @@ pub use output::{NodeObjectType, validate_output_schemas};
 pub use passes::{PassId, PassRow, PassStage, pass_rows};
 pub use physical::{
     Assumptions, DatasetPin, Eligibility, EmptyEligible, Estimate, GatePolicy, Hop,
-    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OperatorRow, OrderKey, OverfetchRung,
-    PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink, PipelineSource,
-    PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX, RankArm, RankKind,
-    RankScope, RankedAccess, ScanInput, SideChain, StatisticSource, operator_rows, outer_scan_of,
-    validate_streams,
+    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OVERFETCH_STEP, OperatorRow, OrderKey,
+    OverfetchRung, PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink,
+    PipelineSource, PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX,
+    RankArm, RankKind, RankScope, RankedAccess, ScanInput, SideChain, StatisticSource,
+    operator_rows, outer_scan_of, validate_streams,
 };
 pub use ranking::{PlannedRanking, planned_ranking};
 pub use registry::{Coverage, Entry, Route, Shape};

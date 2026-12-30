@@ -421,6 +421,7 @@ async fn submit(api: &Api, intent: Submission<'_>, stderr: &mut dyn Write) -> Re
         }
         return Err(Failure {
             body: response.body,
+            auth_recovery: None,
             response_status: Some(response.status),
             exit: if response.status.is_client_error() {
                 2

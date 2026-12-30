@@ -3616,10 +3616,17 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
 
 /// Text predicates, each read on a freshly opened handle: two posting-backed
 /// predicates beside an indexed ID list and a scalar refinement, which is
-/// evaluated from rows while both text indexes contain postings, then `fuzzy`,
-/// which reads the text column and no postings.
+/// evaluated from rows while both text indexes contain postings; `fuzzy`,
+/// which reads the text column and no postings; then one `bm25` ranking while
+/// the manifest proves every indexed row live, and again after a delete, when
+/// the index's own row ids and lengths correct the statistics.
 fn text_filter_cost_rows(replay: &str) -> String {
-    const LABELS: [&str; 2] = ["BooleanTextFilter", "FuzzyTextFilter"];
+    const LABELS: [&str; 4] = [
+        "BooleanTextFilter",
+        "FuzzyTextFilter",
+        "RankedTextIntact",
+        "RankedTextAfterDelete",
+    ];
     const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
     const QUERIES: &str = r#"
 query matching() {
@@ -3638,6 +3645,12 @@ query misspelled() {
     }
     return { $d.slug }
 }
+query ranked() {
+    match { $d: Doc { open: false } }
+    return { $d.slug }
+    order { bm25($d.body, "needle") }
+}
+query remove() { delete Doc where slug = "outside" }
 "#;
 
     struct TextFilter;
@@ -3671,8 +3684,21 @@ query misspelled() {
             for (label, query, slug) in [
                 (LABELS[0], "matching", "hit"),
                 (LABELS[1], "misspelled", "closed"),
+                (LABELS[2], "ranked", "closed"),
+                (LABELS[3], "ranked", "closed"),
             ] {
                 omnigraph_dst::cost::set_label("_text_filter_open");
+                if label == LABELS[3] {
+                    let writer = session(
+                        Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                            .await
+                            .unwrap(),
+                    );
+                    writer
+                        .mutate("main", QUERIES, "remove", &Default::default())
+                        .await
+                        .unwrap();
+                }
                 let reader = session(
                     Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
                         .await

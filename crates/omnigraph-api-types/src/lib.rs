@@ -26,6 +26,9 @@ use utoipa::{IntoParams, ToSchema};
 /// re-exported so a wire consumer needs no second dependency for it.
 pub use omnigraph_compiler::settings;
 
+mod change_json;
+pub use change_json::{write_branch_diff, write_change_feed, write_commit_changes, write_diff};
+
 pub mod operations;
 
 /// The single request/response discriminator for the HTTP contract.
@@ -241,7 +244,7 @@ pub struct SettingsRequest {
     #[schema(schema_with = change_lineage_schema)]
     pub change_lineage: Option<ChangeLineage>,
     /// `ann_nprobes`: the partition cap per index delta of a `nearest` scan, `0`
-    /// is no cap. An `i64`, the settings model's integer: a value above its
+    /// searches every partition. An `i64`, the settings model's integer: a value above its
     /// range fails to decode, a negative one is refused by the settings
     /// validation with its own spelling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3659,31 +3662,56 @@ pub fn change_cause_output(cause: &omnigraph::changes::ChangeCause) -> ChangeCau
     }
 }
 
-fn change_image_output(image: &omnigraph::changes::EntityImage) -> ChangeImageOutput {
+fn image_fields(
+    properties: Value,
+    endpoints: Option<&omnigraph::changes::EntityEndpoints>,
+) -> ChangeImageOutput {
     ChangeImageOutput {
-        properties: Value::Object(image.properties.clone()),
-        endpoints: image
-            .endpoints
-            .as_ref()
-            .map(|endpoints| ChangeEndpointsOutput {
-                from: endpoints.from.clone(),
-                to: endpoints.to.clone(),
-            }),
+        properties,
+        endpoints: endpoints.map(|endpoints| ChangeEndpointsOutput {
+            from: endpoints.from.clone(),
+            to: endpoints.to.clone(),
+        }),
+    }
+}
+
+fn change_image_output(image: &omnigraph::changes::EntityImage) -> ChangeImageOutput {
+    image_fields(
+        Value::Object(image.properties.clone()),
+        image.endpoints.as_ref(),
+    )
+}
+
+fn change_fields(
+    kind: omnigraph::changes::ChangeEntityKind,
+    entity_type: &omnigraph::changes::GraphTypeRef,
+    id: &str,
+    op: omnigraph::changes::ChangeOpKind,
+    before: Option<ChangeImageOutput>,
+    after: Option<ChangeImageOutput>,
+) -> EntityChangeOutput {
+    EntityChangeOutput {
+        kind: kind.into(),
+        r#type: ChangeTypeOutput {
+            id: entity_type.id.clone(),
+            name: entity_type.name.clone(),
+        },
+        id: id.to_owned(),
+        op: op.into(),
+        before,
+        after,
     }
 }
 
 pub fn entity_change_output(change: &omnigraph::changes::GraphEntityChange) -> EntityChangeOutput {
-    EntityChangeOutput {
-        kind: change.kind.into(),
-        r#type: ChangeTypeOutput {
-            id: change.entity_type.id.clone(),
-            name: change.entity_type.name.clone(),
-        },
-        id: change.id.clone(),
-        op: change.op.into(),
-        before: change.before.as_ref().map(change_image_output),
-        after: change.after.as_ref().map(change_image_output),
-    }
+    change_fields(
+        change.kind,
+        &change.entity_type,
+        &change.id,
+        change.op,
+        change.before.as_ref().map(change_image_output),
+        change.after.as_ref().map(change_image_output),
+    )
 }
 
 pub fn change_block_output(block: &omnigraph::changes::GraphChangeBlock) -> ChangeBlockOutput {
@@ -3758,7 +3786,17 @@ pub fn merge_base_output(
 }
 
 pub fn change_feed_output(page: &omnigraph::changes::ChangeFeedPage) -> ChangeFeedOutput {
-    let (next_page_token, cursor, caught_up) = match &page.continuation {
+    feed_fields(
+        page.blocks.iter().map(change_block_output).collect(),
+        &page.continuation,
+    )
+}
+
+fn feed_fields(
+    blocks: Vec<ChangeBlockOutput>,
+    continuation: &omnigraph::changes::ChangeFeedContinuation,
+) -> ChangeFeedOutput {
+    let (next_page_token, cursor, caught_up) = match continuation {
         omnigraph::changes::ChangeFeedContinuation::MidBlock { page_token } => {
             (Some(page_token.clone()), None, None)
         }
@@ -3767,7 +3805,7 @@ pub fn change_feed_output(page: &omnigraph::changes::ChangeFeedPage) -> ChangeFe
         }
     };
     ChangeFeedOutput {
-        blocks: page.blocks.iter().map(change_block_output).collect(),
+        blocks,
         next_page_token,
         cursor,
         caught_up,
@@ -3909,21 +3947,39 @@ pub fn branch_diff_read_output(
     let rows = page
         .changes
         .iter()
-        .map(|change| {
-            let mut row = serde_json::to_value(entity_change_output(change))?;
-            row["type"] = serde_json::Value::String(change.entity_type.name.clone());
-            Ok(row)
-        })
-        .collect::<Result<Vec<_>, serde_json::Error>>()?;
+        .map(|change| branch_diff_row(entity_change_output(change)))
+        .collect::<Result<_, _>>()?;
+    branch_diff_rows(
+        rows,
+        &page.from_commit_id,
+        &page.to_commit_id,
+        page.base_commit_id.as_deref(),
+        page.next_page_token.clone(),
+    )
+}
+
+fn branch_diff_row(change: EntityChangeOutput) -> Result<Value, serde_json::Error> {
+    let mut row = serde_json::to_value(&change)?;
+    row["type"] = Value::String(change.r#type.name);
+    Ok(row)
+}
+
+fn branch_diff_rows(
+    rows: Vec<Value>,
+    from: &str,
+    to: &str,
+    base: Option<&str>,
+    next_page_token: Option<String>,
+) -> Result<ReadOutput, serde_json::Error> {
     branch_read_rows_output(
         "branch diff",
         &["kind", "type", "id", "op", "before", "after"],
         rows,
         Some(ReadPageOutput {
-            from_commit_id: Some(page.from_commit_id.clone()),
-            to_commit_id: Some(page.to_commit_id.clone()),
-            base_commit_id: page.base_commit_id.clone(),
-            next_page_token: page.next_page_token.clone(),
+            from_commit_id: Some(from.to_owned()),
+            to_commit_id: Some(to.to_owned()),
+            base_commit_id: base.map(str::to_owned),
+            next_page_token,
         }),
     )
 }

@@ -415,6 +415,7 @@ pub(super) async fn execute_node_scan(
             target.property.clone(),
             Float32Array::from(target.vector.clone()),
             target.k,
+            target.ties,
         )
     });
     let has_blobs = read.columns.has_blobs;
@@ -442,7 +443,7 @@ pub(super) async fn execute_node_scan(
     };
     let mut use_index = match (nearest_target.as_ref(), known_matches, policy) {
         (Some(_), _, _) if search_mode.nearest_exact => false,
-        (Some((_, _, k)), Some(matches), Some(policy)) => {
+        (Some((_, _, k, _)), Some(matches), Some(policy)) => {
             !(policy.flat_when_eligible_within_fetch && matches <= *k)
         }
         _ => true,
@@ -454,7 +455,7 @@ pub(super) async fn execute_node_scan(
     // answers from the flat exact kNN instead (issue #1297). The details
     // are read only when the scan would otherwise use the index.
     if use_index && !scan_proven_empty {
-        if let Some((property, _, _)) = nearest_target.as_ref() {
+        if let Some((property, ..)) = nearest_target.as_ref() {
             if !super::plan_source::indexes::vector_indexes_rank_exactly_by_l2(&read.ds, property)
                 .await?
             {
@@ -467,6 +468,19 @@ pub(super) async fn execute_node_scan(
             }
         }
     }
+    // Lance's top-k keeps whichever rows it meets first at the last distance,
+    // so the storage order would decide a tie at the window's last place. One
+    // row past the window shows whether such a tie can exist.
+    let mut fetch: usize = nearest_target.as_ref().map_or(0, |(_, _, k, _)| {
+        let window_holds_every_row = *k == 0
+            || known_matches.is_some_and(|matches| matches <= *k)
+            || dataset_rows.is_some_and(|rows| rows <= *k as u64);
+        if window_holds_every_row {
+            *k
+        } else {
+            k.saturating_add(1)
+        }
+    });
     scan_report.probes.clear();
     scan_report.ann_metrics.clear();
     scan_report.exact = false;
@@ -487,14 +501,11 @@ pub(super) async fn execute_node_scan(
         let batches: Vec<RecordBatch> = Box::pin(async {
             let plan = read
                 .plan(None, |scanner| {
-                    if let Some((prop, query_arr, k)) = nearest_target.as_ref() {
+                    if let Some((prop, query_arr, ..)) = nearest_target.as_ref() {
                         scanner
-                            .nearest(prop, query_arr, *k)
+                            .nearest(prop, query_arr, fetch, probe_budget)
                             .map_err(|error| OmniError::storage_context("nearest", error))?;
                         scanner.use_index(use_index);
-                        if let Some(maximum) = probe_budget {
-                            scanner.maximum_nprobes(maximum);
-                        }
                         crate::instrumentation::record_ann_probe_budget(probe_budget);
                         scanner.scan_stats_callback(Arc::new(move |summary| {
                             *stats_sink
@@ -506,6 +517,23 @@ pub(super) async fn execute_node_scan(
                     Ok(())
                 })
                 .await?;
+            let plan = match &search_mode.bm25 {
+                Some(target) => {
+                    let (plan, rows_checked) = super::live_statistics::score_live_rows(
+                        &read.ds,
+                        &target.property,
+                        &target.text,
+                        plan,
+                    )
+                    .await?;
+                    memory.metric(
+                        "bm25_rows_checked",
+                        usize::try_from(rows_checked).unwrap_or(usize::MAX),
+                    );
+                    plan
+                }
+                None => plan,
+            };
             let (plan, stream) = attempt_memory
                 .stream(plan)
                 .map_err(|error| memory.error(error))?;
@@ -522,11 +550,12 @@ pub(super) async fn execute_node_scan(
         })
         .await?;
 
-        let (Some((_, _, k)), Some(type_rows)) = (nearest_target.as_ref(), dataset_rows) else {
+        let (Some((_, _, k, _)), Some(type_rows)) = (nearest_target.as_ref(), dataset_rows) else {
             break (batches, attempt_memory);
         };
         let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
-        crate::instrumentation::record_ann_scan_rows(rows as u64);
+        let window_rows = rows.min(*k);
+        crate::instrumentation::record_ann_scan_rows(window_rows as u64);
         let summary: Option<(Option<u64>, Option<u64>)> = scan_stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -547,60 +576,50 @@ pub(super) async fn execute_node_scan(
         if let Some((Some(searched), Some(ranked))) = summary {
             crate::instrumentation::record_ann_partition_counters(searched, ranked);
         }
-        scan_report.nearest_scan = Some(NearestScanReport {
-            rows,
-            k: *k,
-            maximum_nprobes: probe_budget,
-            exhausted: !use_index || known_matches.is_some_and(|matches| rows >= matches),
-            dataset_rows: type_rows,
-        });
         scan_report.probes.push(ProbeAttempt {
             maximum_nprobes: probe_budget,
             flat: !use_index,
-            rows,
+            rows: window_rows,
         });
         let unreached = batches_hold_infinite_distance(&batches);
-        // The scan uses a vector index only when it is IVF_FLAT by L2 (any
-        // other runs flat, above), which scores every row of a partition it
-        // searches exactly, so an attempt that searched every partition
-        // ranked exactly; Lance reports neither partition counter when no
-        // index covers the column and it scores every row flat. A row the
-        // prefilter admitted and the search did not reach comes back at
-        // `+inf`, out of its place.
-        let every_partition = match summary {
-            Some((None, None)) => true,
-            Some((Some(searched), Some(ranked))) => searched >= ranked,
-            _ => false,
-        };
         scan_report.exact = !use_index
-            || (!unreached
-                && (every_partition
-                    || known_matches.is_some_and(|matches| rows >= matches)
-                    || rows as u64 >= type_rows));
-        if !use_index {
-            break (batches, attempt_memory);
-        }
-        let Some(policy) = policy else {
-            break (batches, attempt_memory);
+            || (!unreached && scored_every_row(rows, known_matches, dataset_rows, summary));
+        let step = match policy {
+            Some(policy) if use_index => ladder_step(
+                policy,
+                rows,
+                *k,
+                known_matches,
+                dataset_rows,
+                unreached,
+                summary,
+                probe_budget,
+                last_rung,
+            ),
+            _ => LadderStep::Stop,
         };
-        match ladder_step(
-            policy,
-            rows,
-            *k,
-            known_matches,
-            dataset_rows,
-            unreached,
-            summary,
-            probe_budget,
-            last_rung,
-        ) {
-            LadderStep::Stop => break (batches, attempt_memory),
+        match step {
+            LadderStep::Stop => {
+                match wider_fetch_for_a_boundary_tie(&batches, *k, fetch, type_rows)? {
+                    Some(wider) => {
+                        tracing::debug!(
+                            variable,
+                            k = *k,
+                            fetch,
+                            wider,
+                            "rows past the nearest window tie its last place; rescanning with a wider fetch"
+                        );
+                        fetch = wider;
+                    }
+                    None => break (batches, attempt_memory),
+                }
+            }
             LadderStep::FlatRescan => {
                 tracing::debug!(
                     variable,
                     k = *k,
                     rows,
-                    "nearest scan holds prefilter-admitted rows at +inf distance; rescanning as the flat exact kNN"
+                    "nearest scan did not reach every admitted row; rescanning as the flat exact kNN"
                 );
                 crate::instrumentation::record_ann_rescan();
                 crate::instrumentation::record_ann_flat_rescan();
@@ -685,6 +704,44 @@ pub(super) async fn execute_node_scan(
             .concat(&schema, &batches)
             .map_err(|error| memory.error(error))?
     };
+    let fetched_rows = scan_result.num_rows();
+    let scan_result = match nearest_target.as_ref() {
+        Some((_, _, k, ties)) => {
+            match nearest_window(
+                &scan_result,
+                *k,
+                *ties,
+                catalog.system_columns.id,
+                &attempt_memory,
+            )? {
+                // Lance returns the rows nearest first, so without ties the
+                // window is a prefix and needs no copy.
+                Some(window) if window.values().iter().copied().eq(0..window.len() as u32) => {
+                    scan_result.slice(0, window.len())
+                }
+                Some(window) => attempt_memory
+                    .take(&scan_result, &window)
+                    .map_err(|error| memory.error(error))?,
+                None => scan_result,
+            }
+        }
+        None => scan_result,
+    };
+    if let (Some((_, _, k, _)), Some(type_rows)) = (nearest_target.as_ref(), dataset_rows) {
+        // An exact scan can still withhold rows at the window boundary.
+        // A short flat fetch proves exhaustion only if the window kept it all.
+        let kept = scan_result.num_rows();
+        let exhausted = known_matches.is_some_and(|matches| kept >= matches)
+            || kept as u64 >= type_rows
+            || (!use_index && fetched_rows < fetch && kept == fetched_rows);
+        scan_report.nearest_scan = Some(NearestScanReport {
+            rows: kept.min(*k),
+            k: *k,
+            maximum_nprobes: probe_budget,
+            exhausted,
+            dataset_rows: type_rows,
+        });
+    }
     if has_blobs {
         memory
             .grow(
@@ -699,6 +756,106 @@ pub(super) async fn execute_node_scan(
         return Ok(result);
     }
     Ok(scan_result)
+}
+
+fn distances(batch: &RecordBatch) -> Result<&Float32Array> {
+    batch
+        .column_by_name("_distance")
+        .and_then(|column| column.as_any().downcast_ref::<Float32Array>())
+        .ok_or_else(|| OmniError::manifest_internal("a nearest scan returned no distance column"))
+}
+
+/// The fetch that lets a nearest scan see past a tie at its window's last
+/// place, `None` when the attempt already did: Lance filled the fetch, so it
+/// left rows out, and the farthest row it kept is no farther than the `k`-th.
+/// Each step multiplies the fetch and the type's live rows end it, so the
+/// extra scans are logarithmic in the number of tied rows.
+fn wider_fetch_for_a_boundary_tie(
+    batches: &[RecordBatch],
+    k: usize,
+    fetch: usize,
+    type_rows: u64,
+) -> Result<Option<usize>> {
+    let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+    if k == 0 || fetch <= k || rows < fetch {
+        return Ok(None);
+    }
+    // The farthest distance ties the k-th exactly when fewer than k
+    // rows are strictly nearer. Count that tie across batches in one pass.
+    let mut farthest = None;
+    let mut tied = 0;
+    let mut seen = 0;
+    for batch in batches {
+        for &distance in distances(batch)?.values().iter() {
+            match farthest.map(|d| distance.total_cmp(&d)) {
+                None | Some(std::cmp::Ordering::Greater) => {
+                    farthest = Some(distance);
+                    tied = 1;
+                }
+                Some(std::cmp::Ordering::Equal) => tied += 1,
+                Some(std::cmp::Ordering::Less) => {}
+            }
+        }
+        seen += batch.num_rows();
+        // Later rows can only increase the number strictly below the maximum.
+        if seen - tied >= k {
+            return Ok(None);
+        }
+    }
+    let wider = fetch
+        .saturating_mul(omnigraph_planner::OVERFETCH_STEP)
+        .min(usize::try_from(type_rows).unwrap_or(usize::MAX));
+    Ok((wider > fetch).then_some(wider))
+}
+
+/// The window of `k` rows in a nearest scan's result, nearest first and ids
+/// ascending within a distance, with the rows tied at its last place cut or
+/// kept as `ties` says. `None` when the result holds no more than the window.
+fn nearest_window(
+    batch: &RecordBatch,
+    k: usize,
+    ties: BoundaryTies,
+    id_column: &str,
+    memory: &WorkMemory,
+) -> Result<Option<UInt32Array>> {
+    if k == 0 || batch.num_rows() <= k {
+        return Ok(None);
+    }
+    let distances = distances(batch)?;
+    let ids = batch.column_by_name(id_column).ok_or_else(|| {
+        OmniError::manifest_internal(format!("a nearest scan returned no '{id_column}' column"))
+    })?;
+    // Arrow may build an index for every input row even with a limit.
+    // Keep its charge through the take, including when the result is a slice.
+    memory
+        .entries::<u32>(batch.num_rows())
+        .map_err(|error| memory.error(error))?;
+    let limit = match ties {
+        BoundaryTies::CutById => Some(k),
+        BoundaryTies::Keep => None,
+    };
+    let order = arrow_ord::sort::lexsort_to_indices(
+        &[
+            arrow_ord::sort::SortColumn {
+                values: Arc::new(distances.clone()),
+                options: None,
+            },
+            arrow_ord::sort::SortColumn {
+                values: Arc::clone(ids),
+                options: None,
+            },
+        ],
+        limit,
+    )
+    .map_err(OmniError::arrow_internal)?;
+    let at = |place: usize| distances.value(order.value(place) as usize);
+    let window = match ties {
+        BoundaryTies::CutById => k,
+        BoundaryTies::Keep => (k..order.len())
+            .find(|place| at(*place).total_cmp(&at(k - 1)).is_ne())
+            .unwrap_or(order.len()),
+    };
+    Ok(Some(order.slice(0, window)))
 }
 
 fn search_filter_is_ranking(
@@ -1919,5 +2076,96 @@ mod null_split_tests {
                 .is_none()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod nearest_tests {
+    use super::{
+        BoundaryTies, OmniError, WorkMemory, nearest_window, wider_fetch_for_a_boundary_tie,
+    };
+    use crate::engine::context::QueryContext;
+    use arrow_array::{ArrayRef, Float32Array, RecordBatch, StringArray};
+    use std::sync::Arc;
+
+    // GQT cannot isolate the window's scratch from the already admitted input.
+    #[test]
+    fn nearest_window_charges_its_order_and_releases_it_between_attempts() {
+        const N: usize = 4096;
+        let k = N / 2;
+        let batch = RecordBatch::try_from_iter([
+            (
+                "_distance",
+                Arc::new(Float32Array::from(vec![1.0; N])) as ArrayRef,
+            ),
+            (
+                "id",
+                Arc::new(StringArray::from_iter_values(
+                    (0..N).rev().map(|id| format!("{id:04}")),
+                )) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let query = QueryContext::new(1 << 20).unwrap();
+        let ctx = query.task_ctx();
+        let pool = Arc::clone(&ctx.runtime_env().memory_pool);
+        let held = WorkMemory::new(Arc::clone(&ctx), "input").unwrap();
+        held.hold(&batch).unwrap();
+        let input = pool.reserved();
+        assert!(input > 0);
+        let limited = held.child("other work").unwrap();
+        limited
+            .grow(query.memory_limit() as usize - input - 1024)
+            .unwrap();
+        for ties in [BoundaryTies::Keep, BoundaryTies::CutById] {
+            let attempt = held.child("window").unwrap();
+            let error = nearest_window(&batch, k, ties, "id", &attempt).unwrap_err();
+            assert!(
+                matches!(error, OmniError::ResourceLimitExceeded { resource, .. } if resource == "query_memory_bytes"),
+                "a tied window must refuse an ordering that does not fit"
+            );
+            drop(attempt);
+        }
+        drop(limited);
+        assert_eq!(pool.reserved(), input);
+        for (ties, len) in [(BoundaryTies::Keep, N), (BoundaryTies::CutById, k)] {
+            let attempt = held.child("window").unwrap();
+            let order = nearest_window(&batch, k, ties, "id", &attempt)
+                .unwrap()
+                .unwrap();
+            assert_eq!(order.len(), len);
+            assert_eq!(order.value(0), (N - 1) as u32);
+            assert!(pool.reserved() >= input + order.len() * size_of::<u32>());
+            drop(order);
+            drop(attempt);
+            assert_eq!(pool.reserved(), input);
+        }
+        drop(held);
+        // The buffer registry belongs to the query and outlives any one attempt.
+        drop(ctx);
+        drop(query);
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[test]
+    fn nearest_boundary_counts_ties_across_unordered_batches() {
+        let batch = |values| {
+            RecordBatch::try_from_iter([(
+                "_distance",
+                Arc::new(Float32Array::from(values)) as ArrayRef,
+            )])
+            .unwrap()
+        };
+        let batches = [
+            batch(vec![3.0f32, 1.0]),
+            batch(vec![]),
+            batch(vec![3.0, 2.0]),
+        ];
+        let widen =
+            |k, fetch, cap| wider_fetch_for_a_boundary_tie(&batches, k, fetch, cap).unwrap();
+        assert_eq!(widen(3, 4, 10), Some(10));
+        assert_eq!(widen(2, 4, 10), None);
+        assert_eq!(widen(3, 5, 10), None);
+        assert_eq!(widen(3, 4, 4), None);
     }
 }

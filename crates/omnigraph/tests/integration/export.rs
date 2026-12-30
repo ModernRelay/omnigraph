@@ -334,6 +334,98 @@ async fn export_jsonl_round_trips_branch_snapshot() {
     }
 }
 
+/// The transport can refuse the first chunk. Its backpressure must reach
+/// the payload reader before a single large value has been materialized.
+#[tokio::test]
+async fn export_observes_backpressure_within_one_blob() {
+    use base64::Engine as _;
+    use lance_io::utils::tracking_store::IOTracker;
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri,
+        "node Document {\n    title: String @key\n    content: Blob?\n    caption: String?\n    thumb: Blob?\n}"
+    ).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"title":"one","caption":"λ\"\\\n","thumb":"base64:QQ=="}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let size = 2 * omnigraph::BLOB_READ_RANGE_MAX_BYTES + 3;
+    let body = bytes::Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    db.put_blob_at_as(
+        "main",
+        helpers::node_blob_cell("Document", "one", "content"),
+        body.clone(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    drop(db);
+    let db = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let probes = QueryIoProbes {
+        table_wrapper: Some(Arc::new(IOTracker::default())),
+        ..Default::default()
+    };
+    let stores = probes.table_stores.clone();
+    let mut calls = 0;
+    with_query_io_probes(probes, async {
+        let cut = db.capture_served_export_cut("main", &[]).await.unwrap();
+        let (_cut, result) = cut
+            .write_chunks(|chunk| {
+                calls += 1;
+                assert_eq!(chunk.len(), omnigraph::db::EXPORT_CHUNK_MAX_BYTES);
+                std::future::ready(Err(OmniError::manifest("sink closed")))
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("sink closed"));
+    })
+    .await;
+    assert_eq!(calls, 1);
+    let mut read = 0;
+    let mut ranges = Vec::new();
+    for store in stores.stores() {
+        let stats = store.io_stats_incremental();
+        read += stats.read_bytes;
+        ranges.extend(
+            stats
+                .requests
+                .into_iter()
+                .filter(|r| r.path.as_ref().ends_with(".blob"))
+                .filter_map(|r| r.range),
+        );
+    }
+    eprintln!("rejected first chunk, size={size} read={read} ranges={ranges:?}");
+    assert!(
+        read > 0 && read < size,
+        "read {read} bytes before first chunk of a {size}-byte value, ranges {ranges:?}"
+    );
+    assert!(
+        !ranges.is_empty()
+            && ranges
+                .iter()
+                .all(|r| r.end - r.start <= omnigraph::BLOB_READ_RANGE_MAX_BYTES),
+        "{ranges:?}"
+    );
+    let export = db.export_jsonl("main", &[]).await.unwrap();
+    let row: serde_json::Value = serde_json::from_str(&export).unwrap();
+    assert_eq!(row["data"]["caption"], "λ\"\\\n");
+    assert_eq!(row["data"]["thumb"], "base64:QQ==");
+    let encoded = row["data"]["content"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("base64:")
+        .unwrap();
+    assert_eq!(encoded.len(), (size as usize).div_ceil(3) * 4);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert!(body.as_ref() == bytes);
+}
+
 #[tokio::test]
 async fn served_export_chunks_are_bounded_and_match_direct_export() {
     const WIDE_SCHEMA: &str = r#"
@@ -1452,7 +1544,7 @@ async fn fingerprint_charges_small_blob_columns_by_request() {
     assert_eq!(updated, full);
 }
 
-/// Export reads the managed Blob cells of a batch through one batched read per
+/// Export selects ordinary managed cells of a batch with one batched read per
 /// Blob column, not one read per row, and hands each row its own payload. The
 /// rows load in reverse id order, so an id-ordered chunk requests descending
 /// stable row ids. `thumb` holds a managed cell on `d000` only: one read for
@@ -1577,6 +1669,60 @@ async fn export_reads_each_batch_of_managed_blobs_in_one_read_per_column() {
         probes.ordered_cursor_hydration_calls() + 1
     );
     assert_eq!(probes.blob_payload_read_calls(), ROWS + 1);
+
+    // Two equal lengths with different contents exercise row order. The
+    // second row carries two lazy fields. Other cells stay null or small.
+    let large = [
+        (0, "content", 0x14, 1),
+        (2, "content", 0x9f, 1),
+        (2, "thumb", 0x8a, 2),
+    ];
+    let size = 2 * omnigraph::BLOB_READ_RANGE_MAX_BYTES as usize;
+    for (row, name, byte, tail) in large {
+        let key = format!("d{row:03}");
+        db.put_blob_at_as(
+            "main",
+            helpers::node_blob_cell("Document", &key, name),
+            vec![byte; size + tail].into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let probes = MergeWriteProbes::default();
+    let result = with_merge_write_probes(probes.clone(), db.export_jsonl("main", &[]))
+        .await
+        .unwrap();
+    assert_eq!(result.lines().count() as u64, ROWS);
+    for (row, line) in (0..ROWS).zip(result.lines()) {
+        let record = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        assert_eq!(record["id"], format!("d{row:03}"));
+        let fields = &record["data"];
+        for (name, ordinary) in [
+            ("content", serde_json::Value::String(content(row))),
+            ("thumb", thumb(row)),
+        ] {
+            if let Some((_, _, byte, tail)) = large
+                .iter()
+                .find(|(id, column, _, _)| *id == row && *column == name)
+            {
+                let value = fields[name]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("base64:")
+                    .unwrap();
+                let payload = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .unwrap();
+                assert_eq!(payload.len(), size + tail);
+                assert!(payload.iter().all(|v| v == byte));
+            } else {
+                assert!(fields[name] == ordinary, "row {row}, column {name}");
+            }
+        }
+    }
+    assert_eq!(probes.blob_payload_read_calls(), ROWS + 2);
 }
 
 /// Export orders each table by id. Sorting complete rows failed with
