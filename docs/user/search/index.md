@@ -10,7 +10,7 @@ for nearest-neighbor ordering.
 |---|---|
 | `nearest($d.embedding, $q)` | Rank vectors by L2 distance. `$q` may be a vector or text that the configured embedding provider converts to a vector. |
 | `search($d.body, $q)` | Full-text token search. |
-| `fuzzy($d.body, $q [, max_edits])` | Full-text search with edit-distance tolerance. |
+| `fuzzy($d.body, $q [, max_edits])` | Full-text search that tolerates typing errors: up to `max_edits` edits per term. |
 | `match_text($d.body, $q)` | Match a full-text query in a `match` block. |
 | `bm25($d.body, $q)` | BM25 relevance score. |
 | `rrf(rank_a, rank_b [, k])` | Fuse two rankings with Reciprocal Rank Fusion. The default `k` is 60. |
@@ -125,6 +125,20 @@ enum, compare its values with `=` instead. The check reads only the schema.
 a standalone call or compare the call to literal `true` with `=`. Other
 comparisons, including `= false`, `!= true`, a Boolean parameter, and a
 call on the right side, are refused at type checking (`T38`).
+
+`fuzzy` keeps an entity when one term of its text is within `max_edits` of one
+term of the query. The index's analyzer gives both lists of terms, so letter
+case costs no edit, and the edits are counted on the stem: `"Introductio"` is
+two edits from `introduct`, the stem of `"Introduction"`. One edit inserts,
+deletes or substitutes one character, so two swapped letters are two edits. A
+larger `max_edits` never drops a match, and every matching entity is returned,
+whether or not the index covers it. An edit count close to a term's length
+matches almost any term, so keep it at 1 or 2.
+
+A `fuzzy` call does not search the index. It reads the property's text of every
+entity that the other filters keep, so add a filter on a large type. A query
+with more than 256 distinct terms is refused (HTTP `413`, `resource_limit`
+naming `fuzzy_query_terms`).
 
 Separate `not` blocks may reuse a local variable name for different node
 types. Each full-text call uses the index on the type and property bound

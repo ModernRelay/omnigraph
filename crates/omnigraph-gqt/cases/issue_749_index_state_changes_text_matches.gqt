@@ -1,0 +1,323 @@
+# issue: 749
+# notes: The rows a text predicate matches do not depend on what the full-text index covers. The seed
+# notes: is indexed. Every later write lands beside the index: appended rows, a rewritten title, a
+# notes: patched property that is not indexed, a deleted row and a compaction. After each, `fuzzy`,
+# notes: `search` and `match_text` match the rows whose current title holds the word.
+# red_on: 6d2d2de0; after the insert `fuzzy` for "beto" misses `beta-late`, and for "running" it misses `run-indexed`.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    title: String? @index
+    n: I64
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"beta-indexed","title":"beta release","n":1}}
+{"type":"Doc","data":{"slug":"run-indexed","title":"running fast","n":2}}
+{"type":"Doc","data":{"slug":"other","title":"gamma notes","n":3}}
+
+--- query
+query fuzzy_beta_indexed() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-indexed"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_indexed() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_indexed() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-indexed"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_indexed() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_indexed() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- mutate
+query add() {
+    insert Doc { slug: "beta-late", title: "Beta build, late", n: 4 }
+    insert Doc { slug: "run-late", title: "Running late", n: 5 }
+    insert Doc { slug: "untitled", n: 6 }
+}
+--- expect ok
+
+--- query
+query fuzzy_beta_appended() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-indexed"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_appended() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_appended() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-indexed"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_appended() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_appended() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- mutate
+query retitle() {
+    update Doc set { title: "gamma release" } where slug = "beta-indexed"
+    update Doc set { title: "beta runs" } where slug = "other"
+}
+--- expect ok
+
+--- query
+query fuzzy_beta_updated() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_updated() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_updated() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_updated() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_updated() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- mutate
+query renumber() { update Doc set { n: 20 } where slug = "run-indexed" }
+--- expect ok
+
+--- query
+query fuzzy_beta_patched() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_patched() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_patched() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_patched() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-indexed"}
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_patched() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- mutate
+query drop() { delete Doc where slug = "run-indexed" }
+--- expect ok
+
+--- query
+query fuzzy_beta_deleted() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_deleted() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_deleted() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_deleted() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_deleted() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- optimize
+
+--- query
+query fuzzy_beta_optimized() { match { $d: Doc fuzzy($d.title, "beto", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query fuzzy_running_optimized() { match { $d: Doc fuzzy($d.title, "running", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query search_optimized() { match { $d: Doc search($d.title, "Beta") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"other"}
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query match_text_optimized() { match { $d: Doc match_text($d.title, "runs") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"run-late"}
+{"d.slug":"other"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query both_optimized() { match { $d: Doc search($d.title, "beta") match_text($d.title, "late") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"beta-late"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query ranked() {
+    match { $d: Doc fuzzy($d.title, "beto", 1) }
+    return { $d.slug }
+    order { bm25($d.title, "late") }
+}
+--- expect ordered
+{"d.slug":"beta-late"}
+--- expect shape
+d.slug: String
