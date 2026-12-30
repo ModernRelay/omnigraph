@@ -18,7 +18,7 @@
 //! The rows no segment covers stay with Lance, whose flat search adds them to
 //! the statistics it is given and shares the sum with the indexed search.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
@@ -107,12 +107,8 @@ impl LiveStatistics {
                     ))
                 })?;
             let terms = terms.get_or_insert_with(|| {
-                let mut distinct = Vec::new();
-                for token in &collect_query_tokens(text, &mut index.tokenizer()) {
-                    if !distinct.iter().any(|term| term == token) {
-                        distinct.push(token.to_string());
-                    }
-                }
+                let tokens = collect_query_tokens(text, &mut index.tokenizer());
+                let distinct = distinct_terms(&tokens);
                 holding = vec![0usize; distinct.len()];
                 distinct
             });
@@ -213,14 +209,23 @@ impl LiveStatistics {
     }
 }
 
+/// Keep the order used by the frequency vector. A linear search for each
+/// term makes long queries with mostly distinct terms quadratic.
+fn distinct_terms<'a>(tokens: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    tokens
+        .into_iter()
+        .filter(|token| seen.insert(token.as_str()))
+        .cloned()
+        .collect()
+}
+
 /// `(tokens, documents, documents holding each term)`.
 type Counts = (u64, usize, Vec<usize>);
 
-/// What `index` holds for the rows in `live` (every row when `None`), and the
-/// row ids looked up. Lance subtracts the documents of a set of rows, so either
-/// the other rows are subtracted, or the live ones and the difference is what
-/// remains: whichever set is smaller, so that the work never exceeds the rows
-/// the segment covers, however many rows the table has lost.
+/// Count the live contribution and the ids probed. Lance subtracts a
+/// supplied set from the whole segment. Use the smaller set and request
+/// separate totals only when subtracting live ids yields the stale counts.
 async fn segment_statistics(
     ds: &Dataset,
     index: &InvertedIndex,
@@ -233,9 +238,8 @@ async fn segment_statistics(
             .await
             .map_err(|error| OmniError::storage_context("full-text statistics", error))
     };
-    let stored = without(None).await?;
-    let Some(live) = live.filter(|_| stored.1 > 0) else {
-        return Ok((stored, 0));
+    let Some(live) = live else {
+        return Ok((without(None).await?, 0));
     };
     let live_rows = live.len().ok_or_else(|| {
         OmniError::manifest_internal("live rows of a full-text index are not enumerable")
@@ -254,6 +258,7 @@ async fn segment_statistics(
         let checked = others.len().unwrap_or(0);
         return Ok((without(Some(&others)).await?, checked));
     }
+    let stored = without(None).await?;
     let lost = without(Some(live)).await?;
     Ok((
         (
@@ -268,4 +273,16 @@ async fn segment_statistics(
         ),
         live_rows,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::distinct_terms;
+
+    #[test]
+    fn distinct_terms_keep_the_first_appearance_of_each() {
+        let tokens = ["b", "a", "b", "c", "a", "d", "c"].map(String::from);
+        assert_eq!(distinct_terms(&tokens), ["b", "a", "c", "d"]);
+        assert!(distinct_terms(&[]).is_empty());
+    }
 }

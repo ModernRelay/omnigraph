@@ -3,7 +3,7 @@
 # notes: longest text, so while the index counted it after its delete, every other score stayed at the
 # notes: value computed over five rows, through `optimize` too. The scores after the delete are those a
 # notes: full-text index built over the four remaining rows gives. The reinserted `d` lands beside the
-# notes: index and brings the first scores back.
+# notes: index and brings the first scores back. A text made of stop words adds no document.
 # red_on: 4e3eade6; after the delete `b` keeps the score 0.8285012.
 
 --- runner
@@ -70,6 +70,23 @@ score: F32
 
 --- mutate
 query add() { insert Doc { slug: "d", text: "databases store many long rows of graph data for people" } }
+--- expect affected: nodes=1 edges=0
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.8285012}
+{"d.slug":"e","score":0.8285012}
+{"d.slug":"c","score":0.7499082}
+{"d.slug":"d","score":0.668052}
+{"d.slug":"a","score":0.55313927}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- mutate
+query stops() { insert Doc { slug: "f", text: "the of" } }
 --- expect affected: nodes=1 edges=0
 
 --- query

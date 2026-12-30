@@ -3223,6 +3223,15 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
     db.ensure_indices_as(None).await.unwrap();
 
     async fn answers(db: &Session, branch: &str) -> Vec<(String, arrow_array::RecordBatch)> {
+        // Terms repeat once analyzed ("Alphas" and "alpha" are one stem), and a
+        // query may name thousands of words no document holds.
+        let many = format!(
+            "Alphas alpha BETA beta delta {} running Running",
+            (0..2_000)
+                .map(|at| format!("absent{at}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
         let mut out = Vec::new();
         for name in ["plain", "compared", "searched", "fuzzed", "scoped", "fused"] {
             for text in [
@@ -3230,6 +3239,7 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
                 "delta beta",
                 "zeta alpha beta delta running epsilon gamma",
                 "beta beta alpha the unknown",
+                many.as_str(),
             ] {
                 let result = query_branch(
                     db,
@@ -3239,10 +3249,10 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
                     &params(&[("$q", text)]),
                 )
                 .await
-                .unwrap_or_else(|error| panic!("{name} {text:?} on {branch}: {error}"));
+                .unwrap_or_else(|error| panic!("{name} {text:.40} on {branch}: {error}"));
                 let rows = result.concat_batches().unwrap();
-                assert!(rows.num_rows() > 0, "{name} {text:?} on {branch}");
-                out.push((format!("{name} {text:?}"), rows));
+                assert!(rows.num_rows() > 0, "{name} {branch}: {text:.40}");
+                out.push((format!("{name} {text:.40}"), rows));
             }
         }
         out

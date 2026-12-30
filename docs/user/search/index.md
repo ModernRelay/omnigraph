@@ -25,13 +25,15 @@ must also be non-null; vector elements must convert to finite F32 values.
 Filters in the `match` block are applied before ranking, so `limit 10` means the
 top ten matches that satisfy the graph and property filters.
 
-A `bm25()` ordering reads every match before applying the final limit. A score
-depends on every live entity of the type that has text: how many there are,
-how long their texts are, and how many hold each word. A write can therefore
-change the scores and order of other matches. A deleted or replaced text no
-longer counts, and building, rebuilding or optimizing an index changes no
-score. Equal scores are ordered by
-entity identity even beyond the first search candidates. When a traversal
+A `bm25()` ordering reads every match before applying the final limit. Each
+live text that yields at least one term on the ranked property contributes to
+the corpus, even if it has no query terms. A null, empty text or text made
+up entirely of stop words contributes nothing. Scores depend on the size of
+the corpus, the lengths of its texts and how many contain each query term.
+A write can change the scores and order of other matches. A deleted or
+replaced text no longer counts. Rebuilding or optimizing an index leaves
+scores unchanged. Entity identity breaks any remaining ties, even beyond
+the first search candidates. When a traversal
 constrains the ranked variable, the scan first takes the entities that can
 satisfy the traversal's first hop: those with a neighbor over its edge, and
 when the traversal is a single hop whose destination carries a property
