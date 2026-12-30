@@ -80,6 +80,7 @@ pub async fn finalize_scan_access(
             PassId::KeyToId => !narrowed.is_empty(),
             PassId::ScanAccess => !scans.is_empty(),
             PassId::Resolve
+            | PassId::JoinOrder
             | PassId::PredicatePushdown
             | PassId::AggregatePushdown
             | PassId::ProjectionPushdown

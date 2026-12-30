@@ -1,7 +1,9 @@
 # issue: none
 # notes: The hash-join fixture with unreachable destinations (136 docs against a frontier
 # notes: of 8, above 16 rows per frontier row) must use id_lookup and preserve search
-# notes: membership and pair multiplicity.
+# notes: membership and pair multiplicity. The destination is filtered by an inequality
+# notes: and a negated list membership: neither gives the planner a bound on Doc, so the
+# notes: chain starts at Source as written.
 
 --- runner
 timeout_ms: 10000
@@ -177,7 +179,7 @@ query open_needles() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
     }
     return { $s.slug, $d.slug }
@@ -203,13 +205,13 @@ query member_needles($states: [String]) {
     match {
         $s: Source
         $s links $d
-        $d.state in $states
+        not ($d.state in $states)
         search($d.body, "needle")
     }
     return { $s.slug, $d.slug }
 }
 --- params
-{"states":["open"]}
+{"states":["closed"]}
 --- expect unordered
 {"s.slug":"s1","d.slug":"a"}
 {"s.slug":"s2","d.slug":"a"}
@@ -258,7 +260,7 @@ query open_needle_beacons() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
         match_text($d.summary, "beacon")
     }

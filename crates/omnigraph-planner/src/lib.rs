@@ -30,6 +30,7 @@ pub mod decision;
 pub mod error;
 pub mod explain;
 pub mod gate;
+mod join_order;
 mod key_set;
 pub mod logical;
 pub mod lower;

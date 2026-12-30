@@ -4,6 +4,7 @@
 # notes: The system String identity, I32 and Date have scalar indexes; word has none.
 # notes: Mutations leave uncovered tail rows and changed covered rows, then restart reopens them.
 # notes: Rows and planner placement are asserted; this does not assert a Lance ScalarIndexQuery.
+# notes: The second Root holds nothing: with it the key equality bounds `$r` below its table, so the traversal steps start at `$r` as written.
 
 --- runner
 timeout_ms: 10000
@@ -32,6 +33,7 @@ edge Holds: Root -> Item
 
 --- seed
 {"type":"Root","data":{"rid":"root"}}
+{"type":"Root","data":{"rid":"spare"}}
 {"type":"Item","data":{"slug":"a","code":1,"day":"2024-01-01","word":"alpha"}}
 {"type":"Item","data":{"slug":"b","code":2,"day":"2024-02-02","word":"beta"}}
 {"type":"Item","data":{"slug":"c","code":3,"day":"2024-03-03","word":"gamma"}}

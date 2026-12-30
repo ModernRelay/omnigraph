@@ -12,7 +12,7 @@ use omnigraph_compiler::types::Direction;
 use serde::{Deserialize, Serialize, Serializer};
 
 use crate::logical::{LogicalId, LogicalNode, LogicalPlan, ScanSpec};
-use crate::source::PlanSource;
+use crate::source::{ExpandStatistics, PlanSource};
 
 /// The two Expand execution paths the cost model dispatches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -542,6 +542,31 @@ pub fn outer_read_margin(keys: u64, table_rows: u64) -> OuterReadMargin {
     }
 }
 
+/// The rows one input row reaches in one hop over an edge type with `stats`:
+/// its edges per source, an undirected hop counting every edge at both of
+/// its ends, at least one.
+pub fn hop_fanout(stats: &ExpandStatistics, direction: Direction) -> u64 {
+    stats
+        .edge_count
+        .saturating_mul(keyed_endpoints(direction))
+        .div_ceil(stats.src_node_count.max(1))
+        .max(1)
+}
+
+/// The rows `hops` hops of `fanout` reach from `input_rows`, every hop
+/// saturating at `ceiling`, so a hub can exceed the estimate.
+pub fn expand_rows(input_rows: u64, fanout: u64, hops: u32, ceiling: u64) -> u64 {
+    let mut rows = input_rows;
+    for _ in 0..hops.max(1) {
+        let next = rows.saturating_mul(fanout).min(ceiling);
+        if next == rows {
+            break;
+        }
+        rows = next;
+    }
+    rows
+}
+
 /// The hops an `Expand` runs for the cost model: its `max_hops`, or its
 /// `min_hops` (at least one) when unbounded. A cross-type expand never asks
 /// for more than one: the type checker and the engine's plan validation both
@@ -1061,21 +1086,14 @@ impl<'a> Estimator<'a> {
                 let edge_ends = stats
                     .edge_count
                     .saturating_mul(keyed_endpoints(member.direction));
-                let fanout = edge_ends.div_ceil(sources).max(1);
+                let fanout = hop_fanout(&stats, member.direction);
                 let hops = executed_hops(*min_hops, *max_hops);
                 let rows_per_source = input_rows.div_ceil(sources).max(1);
                 let ceiling = stats
                     .dst_node_count
                     .max(edge_ends.saturating_mul(rows_per_source))
                     .min(input_rows.saturating_mul(stats.dst_node_count));
-                let mut rows = input_rows;
-                for _ in 0..hops.max(1) {
-                    let next = rows.saturating_mul(fanout).min(ceiling);
-                    if next == rows {
-                        break;
-                    }
-                    rows = next;
-                }
+                let rows = expand_rows(input_rows, fanout, hops, ceiling);
                 (
                     rows,
                     EstimateRule::Fanout {

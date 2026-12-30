@@ -1,0 +1,320 @@
+# issue: none
+# traversal: auto
+# notes: The join_order pass starts the match chain at the binding, bounded
+# notes: below its table, whose greedy order reads the fewest estimated rows
+# notes: in all, and reverses the traversals the query wrote toward it: the
+# notes: chain declared comment-first here gets the plan of the same chain
+# notes: declared place-first, a key-bound binding wins over a smaller
+# notes: unbounded table, and of two bindings bound to one row of two the one
+# notes: whose hops fan out less wins (the star step: Place reads 6 rows in
+# notes: all, Tagclass 9). Two bindings whose orders read equally many rows
+# notes: tie, and the chain starts at the one the written chain reaches first,
+# notes: whichever is declared first (the tie step: $a, by `$a knows $b`). The
+# notes: written order stands when its root and every hop already match the
+# notes: pass's choice, and when no binding is bound below its table (an
+# notes: unbounded table is cheaper scanned at the root than reached row by row
+# notes: through a traversal). The null test on $c never bounds a scan; it pins
+# notes: that a conjunct reading the former root is placed again above the
+# notes: rebuilt chain (3 rows, not 4). A cycle closes through the compiler's
+# notes: temp binding after both ends are bound, also where the closing
+# notes: traversal has the smallest fanout at the root (the three-edge step:
+# notes: its estimate, 4 rows, is the frontier that reached $l; it would read 1
+# notes: at the root and 2 after the first hop); a hop range reverses with its
+# notes: bounds.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Place {
+    name: String @key
+}
+node Person {
+    name: String @key
+}
+node Comment {
+    slug: String @key
+    content: String?
+}
+node Tagclass {
+    name: String @key
+}
+node Tag {
+    name: String @key
+}
+edge LocatedIn: Person -> Place
+edge CreatedBy: Comment -> Person
+edge Knows: Person -> Person
+edge HasType: Tag -> Tagclass
+edge Interest: Person -> Tag
+edge Visited: Person -> Place
+
+--- seed
+{"type":"Tagclass","data":{"name":"royalty"}}
+{"type":"Tagclass","data":{"name":"plain"}}
+{"type":"Tag","data":{"name":"t1"}}
+{"type":"Tag","data":{"name":"t2"}}
+{"type":"Tag","data":{"name":"t3"}}
+{"type":"Tag","data":{"name":"t4"}}
+{"type":"Tag","data":{"name":"t5"}}
+{"type":"Tag","data":{"name":"t6"}}
+{"type":"Tag","data":{"name":"t7"}}
+{"type":"Tag","data":{"name":"t8"}}
+{"type":"Place","data":{"name":"Berlin"}}
+{"type":"Place","data":{"name":"Paris"}}
+{"type":"Person","data":{"name":"ada"}}
+{"type":"Person","data":{"name":"bob"}}
+{"type":"Person","data":{"name":"cyd"}}
+{"type":"Comment","data":{"slug":"c1","content":"first"}}
+{"type":"Comment","data":{"slug":"c2"}}
+{"type":"Comment","data":{"slug":"c3","content":"third"}}
+{"type":"Comment","data":{"slug":"c4","content":"fourth"}}
+{"type":"Comment","data":{"slug":"c5","content":"fifth"}}
+{"type":"Comment","data":{"slug":"c6"}}
+{"edge":"LocatedIn","from":"ada","to":"Berlin"}
+{"edge":"LocatedIn","from":"bob","to":"Berlin"}
+{"edge":"LocatedIn","from":"cyd","to":"Paris"}
+{"edge":"CreatedBy","from":"c1","to":"ada"}
+{"edge":"CreatedBy","from":"c2","to":"ada"}
+{"edge":"CreatedBy","from":"c3","to":"bob"}
+{"edge":"CreatedBy","from":"c4","to":"bob"}
+{"edge":"CreatedBy","from":"c5","to":"cyd"}
+{"edge":"CreatedBy","from":"c6","to":"cyd"}
+{"edge":"Knows","from":"ada","to":"bob"}
+{"edge":"Knows","from":"bob","to":"ada"}
+{"edge":"Knows","from":"bob","to":"cyd"}
+{"edge":"Knows","from":"cyd","to":"ada"}
+{"edge":"HasType","from":"t1","to":"royalty"}
+{"edge":"HasType","from":"t2","to":"royalty"}
+{"edge":"HasType","from":"t3","to":"royalty"}
+{"edge":"HasType","from":"t4","to":"royalty"}
+{"edge":"HasType","from":"t5","to":"royalty"}
+{"edge":"HasType","from":"t6","to":"royalty"}
+{"edge":"HasType","from":"t7","to":"royalty"}
+{"edge":"HasType","from":"t8","to":"royalty"}
+{"edge":"Interest","from":"ada","to":"t1"}
+{"edge":"Interest","from":"bob","to":"t2"}
+{"edge":"Interest","from":"cyd","to":"t3"}
+{"edge":"Visited","from":"ada","to":"Berlin"}
+{"edge":"Visited","from":"ada","to":"Paris"}
+{"edge":"Visited","from":"bob","to":"Berlin"}
+{"edge":"Visited","from":"bob","to":"Paris"}
+
+--- query
+set engine = v2;
+query the_root_whose_hops_fan_out_less_wins() {
+    match {
+        $t: Tag
+        $tc: Tagclass { name: "royalty" }
+        $p: Person
+        $l: Place { name: "Berlin" }
+        $t hasType $tc
+        $p interest $t
+        $p locatedIn $l
+    }
+    return { count($p) as people }
+}
+--- expect unordered
+{"people":2}
+--- expect shape
+people: I64
+--- expect plan
+expand $l $p: selection named [LocatedIn in]
+expand $p $t: selection named [Interest out]
+expand $t $tc: selection named [HasType out]
+pass join_order
+
+--- query
+set engine = v2;
+query comments_declared_first() {
+    match {
+        $c: Comment
+        $p: Person
+        $l: Place { name: "Berlin" }
+        $c createdBy $p
+        $p locatedIn $l
+        $c.content is not null
+    }
+    return { count($c) as comments }
+}
+--- expect unordered
+{"comments":3}
+--- expect shape
+comments: I64
+--- expect plan
+expand $l $p: selection named [LocatedIn in]
+expand $p $c: selection named [CreatedBy in]
+pass join_order
+
+--- query
+set engine = v2;
+query place_declared_first() {
+    match {
+        $l: Place { name: "Berlin" }
+        $p: Person
+        $c: Comment
+        $p locatedIn $l
+        $c createdBy $p
+        $c.content is not null
+    }
+    return { count($c) as comments }
+}
+--- expect unordered
+{"comments":3}
+--- expect shape
+comments: I64
+--- expect plan
+expand $l $p: selection named [LocatedIn in]
+expand $p $c: selection named [CreatedBy in]
+not pass join_order
+
+--- query
+set engine = v2;
+query bound_beats_the_smaller_table() {
+    match {
+        $c: Comment
+        $p: Person { name: "ada" }
+        $l: Place
+        $c createdBy $p
+        $p locatedIn $l
+        $c.content is not null
+    }
+    return { count($c) as comments }
+}
+--- expect unordered
+{"comments":1}
+--- expect shape
+comments: I64
+--- expect plan
+expand $p $l: selection named [LocatedIn out]
+expand $p $c: selection named [CreatedBy in]
+pass join_order
+
+--- query
+set engine = v2;
+query unbounded_chain_keeps_the_written_order() {
+    match {
+        $c: Comment
+        $p: Person
+        $l: Place
+        $c createdBy $p
+        $p locatedIn $l
+    }
+    return { count($c) as comments }
+}
+--- expect unordered
+{"comments":6}
+--- expect shape
+comments: I64
+--- expect plan
+expand $c $p: selection named [CreatedBy out]
+expand $p $l: selection named [LocatedIn out]
+not pass join_order
+
+--- query
+set engine = v2;
+query key_bound_first_binding_keeps_the_written_order() {
+    match {
+        $c: Comment { slug: "c3" }
+        $p: Person
+        $l: Place
+        $c createdBy $p
+        $p locatedIn $l
+    }
+    return { $l.name }
+}
+--- expect unordered
+{"l.name":"Berlin"}
+--- expect shape
+l.name: String
+--- expect plan
+expand $c $p: selection named [CreatedBy out]
+expand $p $l: selection named [LocatedIn out]
+not pass join_order
+
+--- query
+set engine = v2;
+query cycle_closes_after_both_ends_are_bound() {
+    match {
+        $a: Person
+        $b: Person { name: "bob" }
+        $a knows $b
+        $b knows $a
+    }
+    return { $a.name }
+}
+--- expect unordered
+{"a.name":"ada"}
+--- expect shape
+a.name: String
+--- expect plan
+expand $b $a: selection named [Knows in]
+pass join_order
+
+--- query
+set engine = v2;
+query three_edge_cycle_closes_last() {
+    match {
+        $q: Person
+        $l: Place
+        $p: Person { name: "ada" }
+        $q visited $l
+        $p knows $q
+        $p locatedIn $l
+    }
+    return { $q.name, $l.name }
+}
+--- expect unordered
+{"q.name":"bob","l.name":"Berlin"}
+--- expect shape
+q.name: String
+l.name: String
+--- expect plan
+expand $p $q: selection named [Knows out]
+expand $q $l: selection named [Visited out]
+expand $p $__temp_l_1: selection named [LocatedIn out]
+expand $p LocatedIn $__temp_l_1: rows 4 estimate
+pass join_order
+
+--- query
+set engine = v2;
+query tie_starts_where_the_written_chain_arrives_first() {
+    match {
+        $b: Person
+        $c: Person { name: "cyd" }
+        $a: Person { name: "ada" }
+        $a knows $b
+        $b knows $c
+    }
+    return { $b.name }
+}
+--- expect unordered
+{"b.name":"bob"}
+--- expect shape
+b.name: String
+--- expect plan
+expand $a $b: selection named [Knows out]
+expand $b $c: selection named [Knows out]
+pass join_order
+
+--- query
+set engine = v2;
+query hop_range_reverses_from_the_bounded_end() {
+    match {
+        $a: Person
+        $b: Person { name: "bob" }
+        $a knows{1,2} $b
+    }
+    return { $a.name }
+}
+--- expect unordered
+{"a.name":"ada"}
+{"a.name":"cyd"}
+--- expect shape
+a.name: String
+--- expect plan
+expand $b $a: selection named [Knows in]
+pass join_order
