@@ -257,7 +257,7 @@ async fn send_load(
         if delay >= deadline.saturating_duration_since(now) {
             return result;
         }
-        crate::command_outcome::settle_refused_retry();
+        crate::command_outcome::settle_ineffective_request();
         sleep_until(now + delay).await;
     }
 }
@@ -3207,14 +3207,14 @@ impl GraphClient {
         }
     }
 
-    /// `blob put` (with `bytes`) or `blob clear` (without): one Blob cell
+    /// `blob put` (with `payload`) or `blob clear` (without): one Blob cell
     /// write, sent once. The embedded arm calls the engine with the parsed
     /// precondition; the served arm sends `if_match` as the `If-Match` header
     /// the server parses the same way. Both answer the same receipt.
     pub(crate) async fn blob_write(
         &self,
         query: &BlobWriteQuery,
-        bytes: Option<bytes::Bytes>,
+        payload: Option<crate::blob_cli::PutInput>,
         if_match: Option<&str>,
         precondition: Option<omnigraph::BlobPrecondition>,
         stderr: &mut dyn Write,
@@ -3227,6 +3227,10 @@ impl GraphClient {
                 binding,
                 base,
             } => {
+                // The engine takes one buffer; read it before the graph opens.
+                let bytes = payload
+                    .map(crate::blob_cli::PutInput::into_bytes)
+                    .transpose()?;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
                 crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
@@ -3270,19 +3274,38 @@ impl GraphClient {
                 ..
             } => {
                 let url = blob_write_url(base_url, query)?;
-                let request = match bytes {
-                    Some(bytes) => http
-                        .request(Method::PUT, url)?
-                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                        .body(bytes),
-                    None => http.request(Method::DELETE, url)?,
+                // A put streams its captured input under its exact length;
+                // nothing holds the whole value in memory.
+                let (request, body_failure) = match payload {
+                    Some(payload) => {
+                        let length = payload.len();
+                        let (body, failure) = payload.into_body();
+                        let request = http
+                            .request(Method::PUT, url)?
+                            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                            .header(reqwest::header::CONTENT_LENGTH, length)
+                            .body(body);
+                        (request, Some(failure))
+                    }
+                    None => (http.request(Method::DELETE, url)?, None),
                 };
                 let request = apply_bearer_token(request, token.as_deref());
                 let request = match if_match {
                     Some(tags) => request.header(reqwest::header::IF_MATCH, tags),
                     None => request,
                 };
-                let response = http.send(request).await?;
+                let response = match http.send(request).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // The body failed before its last byte, so the server
+                        // never held a complete request and published nothing.
+                        if let Some(cause) = body_failure.as_ref().and_then(|f| f.take()) {
+                            crate::command_outcome::settle_ineffective_request();
+                            return Err(cause);
+                        }
+                        return Err(error);
+                    }
+                };
                 remote_response_json_bounded(response, token.as_deref(), *response_limit)
                     .await
                     .map_err(verified_blob_precondition)

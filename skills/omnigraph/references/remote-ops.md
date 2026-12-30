@@ -124,13 +124,16 @@ header. Never fall back to the unconditional route after a refusal.
   into an upsert.
 - `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
   write that stalled between staging and publishing for about seven days, or
-  whose staged file the store no longer holds, was refused before it published.
+  whose staged file (including a Blob sidecar) the store no longer holds,
+  was refused before it published.
   Send the same request again; it stages fresh files.
 - `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
   admission?, current_admission?}`): the branch's writer epoch refused the
   writing process, because another process claimed the branch or the serving
   one holds no claim there. Nothing was written and the same request to the
-  same process is refused again. A cluster server claims each graph's `main`
+  same process is refused again. The one exception is a `branch delete`
+  refused with `effects: partial`: it already ended the branch, which lists as
+  `deleted (retirement pending)`. A cluster server claims each graph's `main`
   before it serves writes. `current_admission` means a later cluster
   admission took over: the answering server has closed write admission on
   every graph, so send new work to the current server and look up earlier

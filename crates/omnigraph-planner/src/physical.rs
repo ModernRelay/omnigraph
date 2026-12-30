@@ -420,9 +420,9 @@ impl AccessPath {
 /// set. A `not` block keeps the complement and a count or aggregate block
 /// whose comparison is not an existence test (`count {…} > 0`, `>= 1` and
 /// `!= 0` are `exists` blocks) needs every match, so neither declares the
-/// fallback. A scan whose filter holds a full-text conjunct (`search`,
-/// `fuzzy`, `match_text`) declares a score column the id read does not yield,
-/// so it is not this scan either.
+/// fallback. A scan whose filter holds a `search` or `match_text` conjunct
+/// declares a score column the id read does not yield, so it is not this scan
+/// either.
 pub fn outer_scan_of<'p>(
     plan: &'p PhysicalPlan,
     input: NodeId,
@@ -443,7 +443,7 @@ pub fn outer_scan_of<'p>(
         predicate.gq_filters().iter().any(|filter| {
             matches!(
                 filter.comparison_parts().map(|(left, _, _)| left),
-                Some(IRExpr::Search { .. } | IRExpr::Fuzzy { .. } | IRExpr::MatchText { .. })
+                Some(IRExpr::Search { .. } | IRExpr::MatchText { .. })
             )
         })
     });

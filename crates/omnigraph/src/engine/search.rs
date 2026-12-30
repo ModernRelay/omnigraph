@@ -845,20 +845,28 @@ pub(crate) fn is_positive_search_filter(filter: &IRExpr) -> bool {
     )
 }
 
-/// The full-text query of a scan's search conjunct; `None` for every other
-/// conjunct. A search call in any other comparison, or one whose property or
-/// query text does not resolve, is refused by the root and dependent scans alike.
-pub(crate) fn search_filter_query(
-    filter: &IRExpr,
-    params: &ParamMap,
-) -> Result<Option<lance_index::scalar::FullTextSearchQuery>> {
+/// What answers a scan's search conjunct.
+#[derive(Debug)]
+pub(crate) enum SearchFilter {
+    /// `search` and `match_text`: Lance's full-text search, over the index and
+    /// the rows it does not cover.
+    Index(lance_index::scalar::FullTextSearchQuery),
+    /// `fuzzy`: a predicate on the row's own value
+    /// ([`omnigraph_core::fts_fuzzy`]).
+    Row(datafusion::prelude::Expr),
+}
+
+/// The answer to a scan's search conjunct; `None` for every other conjunct. A
+/// search call in any other comparison, or one whose property or query text
+/// does not resolve, is refused by the root and dependent scans alike.
+pub(crate) fn search_filter(filter: &IRExpr, params: &ParamMap) -> Result<Option<SearchFilter>> {
     let Some(call) = search_call(filter) else {
         return Ok(None);
     };
     if is_positive_search_filter(filter)
-        && let Some(query) = build_fts_query(call, params)?
+        && let Some(answer) = build_search_filter(call, params)?
     {
-        return Ok(Some(query));
+        return Ok(Some(answer));
     }
     Err(OmniError::manifest(format!(
         "unsupported search filter `{filter}`: a scan answers search(), fuzzy() and \
@@ -1508,12 +1516,11 @@ mod ann_probe_budget_tests {
 
 #[cfg(test)]
 mod typed_search_value_tests {
-    use super::{NearestQuery, resolve_nearest_query, resolve_rrf_k, search_filter_query};
+    use super::{NearestQuery, SearchFilter, resolve_nearest_query, resolve_rrf_k, search_filter};
     use crate::engine::scan::{
-        build_fts_query, resolve_to_int, resolve_to_string, scan_output_schema,
+        build_search_filter, resolve_to_int, resolve_to_string, scan_output_schema,
     };
     use crate::engine::search::SearchMode;
-    use lance_index::scalar::inverted::query::FtsQuery;
     use omnigraph_compiler::catalog::build_catalog;
     use omnigraph_compiler::ir::{IRExpr, ParamMap};
     use omnigraph_compiler::query::ast::{CompOp, Literal};
@@ -1560,11 +1567,14 @@ mod typed_search_value_tests {
         for (max_edits, expected) in [(Some(widened_integer(1)), 1), (None, 2)] {
             let call = fuzzy(max_edits);
             call.check_types().unwrap();
-            let FtsQuery::Match(query) = build_fts_query(&call, &params).unwrap().unwrap().query
+            let Some(SearchFilter::Row(predicate)) = build_search_filter(&call, &params).unwrap()
             else {
-                panic!("expected fuzzy match query");
+                panic!("expected a fuzzy row predicate");
             };
-            assert_eq!(query.fuzziness, Some(expected));
+            assert_eq!(
+                predicate,
+                omnigraph_core::fts_fuzzy::predicate("text", "needle", expected).unwrap()
+            );
         }
     }
 
@@ -1608,7 +1618,7 @@ mod typed_search_value_tests {
                 CompOp::Eq,
                 IRExpr::Literal(Literal::Bool(true), scalar(ScalarType::Bool, false)),
             );
-            assert!(search_filter_query(&filter, &params).is_err());
+            assert!(search_filter(&filter, &params).is_err());
             assert!(
                 scan_output_schema(
                     "Doc",
@@ -1625,7 +1635,7 @@ mod typed_search_value_tests {
         let zero = IRExpr::Literal(Literal::Integer(0), scalar(ScalarType::I64, false));
         assert!(resolve_rrf_k(Some(&zero), &params).is_err());
         assert!(
-            build_fts_query(&fuzzy(Some(zero)), &params)
+            build_search_filter(&fuzzy(Some(zero)), &params)
                 .unwrap()
                 .is_some()
         );

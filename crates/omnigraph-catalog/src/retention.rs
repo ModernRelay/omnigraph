@@ -170,7 +170,12 @@ impl MergeInputGuard {
 
     pub async fn pin(&mut self, snapshot: &ReleaseSnapshot) -> Result<()> {
         let name = merge_input_name(&self.owner, crate::dst_ids::new_ulid())?;
-        let pinned = match self.reader.locate(OnBranch::Any, snapshot.version).await? {
+        let native = match snapshot.physical_version() {
+            Ref::Version(native, _) => native,
+            Ref::VersionNumber(_) | Ref::Tag(_) => None,
+        };
+        let on = OnBranch::native(native.as_deref());
+        let pinned = match self.reader.locate(on, snapshot.version).await? {
             Some(positioned) => Ref::Version(
                 positioned.dataset.manifest().branch.clone(),
                 Some(positioned.dataset.version().version),
@@ -447,8 +452,15 @@ impl ManifestCoordinator {
         };
         let origin = ReleaseSnapshot::from_commit(commit)?;
         let reader = &crate::reader_seam::reader(root_uri, &main.session());
+        let native = match origin.physical_version() {
+            Ref::Version(native, _) => native,
+            Ref::VersionNumber(_) | Ref::Tag(_) => None,
+        };
         let positioned = reader
-            .locate(OnBranch::Any, commit.graph_manifest_version)
+            .locate(
+                OnBranch::native(native.as_deref()),
+                commit.graph_manifest_version,
+            )
             .await
             .map_err(|error| match error {
                 OmniError::HistoricalVersionReclaimed { .. } => missing(),

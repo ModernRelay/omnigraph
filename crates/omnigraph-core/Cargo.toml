@@ -29,6 +29,7 @@ stop-words = { workspace = true }
 unicode-normalization = { workspace = true }
 lance-namespace = { workspace = true }
 lance-table = { workspace = true }
+lance-table-runtime = { workspace = true }
 arrow-schema = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

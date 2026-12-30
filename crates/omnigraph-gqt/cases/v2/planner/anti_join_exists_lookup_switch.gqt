@@ -6,7 +6,8 @@
 # notes: fetched by id and the table is never read (`ran id_lookup`); more, and the scan runs and
 # notes: is kept by the key set (`ran sequential`). Both sides apply the scan's pushed filter and
 # notes: return the rows the correlated form returns. A `count { … } > 0` block is an `exists` block and
-# notes: takes the switch; a `not` block declares no fallback. The fallback needs a BTREE over
+# notes: takes the switch; a `not` block declares no fallback. `fuzzy` is a predicate on the row, so
+# notes: the id read applies it; `search` declares a score column, so it keeps the scan. The fallback needs a BTREE over
 # notes: every fragment of the table's id column, which the load does not build, since an id read
 # notes: with no index is a scan of its own. The first step runs before `--- optimize` and the last
 # notes: after an insert past it: each pins the rows of a block that declares none (a plan line with
@@ -23,7 +24,7 @@ environments:
 --- schema
 node Person {
     slug: String @key
-    team: String
+    team: String @index
 }
 node Post {
     slug: String @key
@@ -271,6 +272,54 @@ query blue_common_authors($tag: String) {
 p.slug: String
 --- expect plan
 anti join $p: key_set ran sequential
+
+--- query
+set engine = v2;
+query fuzzy_blue_pair_author($tag: String) {
+    match {
+        $p: Person
+        fuzzy($p.team, "blu", 1)
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "pair"}
+--- expect unordered
+{"p.slug":"p02"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set ran id_lookup
+
+--- query
+set engine = v2;
+query searched_blue_pair_author($tag: String) {
+    match {
+        $p: Person
+        search($p.team, "blue")
+        exists {
+            $post: Post
+            $t: Tag { slug: $tag }
+            $post tagged $t
+            $p authored $post
+        }
+    }
+    return { $p.slug }
+}
+--- params
+{"tag": "pair"}
+--- expect unordered
+{"p.slug":"p02"}
+--- expect shape
+p.slug: String
+--- expect plan
+anti join $p: key_set
 
 --- query
 set engine = v2;

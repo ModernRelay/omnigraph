@@ -334,8 +334,8 @@ other block (check `block fallback`): a `not` block keeps the complement, a
 count or aggregate block whose comparison is not an existence test needs every
 match (`count {…} > 0`, `>= 1` and `!= 0` are `exists` blocks, as the
 compiler reads them), and an outer that is not that scan has columns one id
-read does not yield; a scan whose filter holds a full-text conjunct is not that
-scan, since it declares a score column. The planner declares the fallback only
+read does not yield; a scan whose filter holds a `search` or `match_text`
+conjunct is not that scan, since it declares a score column. The planner declares the fallback only
 when a BTREE covers every fragment of the table's id column in the plan's
 pinned index facts (`btree_covers_column`, the test `expand_mode` makes of an
 edge's endpoint column): without one Lance answers `id IN (keys)` by a scan of
@@ -373,11 +373,19 @@ filter on two bindings, one the scanner cannot lower, or one on an outer
 binding inside a negation stays an in-memory `Filter` node where the query
 wrote it. A scan with a
 SQL-string filter inspects its planned filter for full-text demand (a
-`contains_tokens` call); full-text index coverage
+`contains_tokens` call or the `fuzzy` predicate); full-text index coverage
 (`FullTextIndexRebuildRequired`) is checked only when a full-text query or a
-`contains_tokens` demand is present. A scan with no full-text query, no
-SQL-string filter and no `contains_tokens` call in its typed filters skips
-both.
+full-text demand in a filter is present. A scan with no full-text query, no
+SQL-string filter and no such call in its typed filters skips both.
+
+A scan answers its search conjuncts in two ways (`SearchFilter`). `search` and
+`match_text` are one Lance full-text query. `fuzzy` is a predicate on the
+row's own value (`omnigraph_core::fts_fuzzy`), joined to the scalar filter: it
+analyzes the query and the value with the parameters every full-text index is
+built with (`fts_compat::index_params`) and compares terms by bounded edit
+distance. It adds no score column and never reads postings, so its matches do
+not depend on index coverage, and beside a `bm25` order it only decides
+eligibility.
 
 String-built SQL is retained only at explicitly documented compatibility
 seams. The camel-case regression and its two-parser boundary are recorded in

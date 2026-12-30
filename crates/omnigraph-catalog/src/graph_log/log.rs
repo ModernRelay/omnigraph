@@ -1,20 +1,25 @@
-//! The log store: the entries of one graph under one prefix, as the RFC
-//! "Graph writes through one log: WAL, group commit, memtable" lays them out.
-//! One object per publication under `<prefix>/entries/<P>`, `P` the zero-padded
-//! position, created only if absent, so the create is the one put-if-absent
-//! that arbitrates and the position is the commit's name; a hint
-//! `<prefix>/hint.json` written after every [`HINT_EVERY`]th entry, outside the
-//! entries' prefix so a listing never returns it, where a cold reader starts
-//! its one listing; the branch map in every entry, exact by the create's
-//! order, so the newest entry names every branch's head. A branch's entry
-//! carries its whole row set every [`SNAPSHOT_EVERY`] entries and the rows its
-//! publication changed between, folded by a reader. The log writes this store
-//! under `__log/` below the graph root, the prefix its callers pass. What one
-//! writer knows of one log (its
-//! counter, the newest entry it saw, the tails it holds, its decoded entries)
-//! is kept per control session, root and prefix, so every publisher and
-//! reader of one session on one graph shares it and a lost create sends the
-//! writer back to the store.
+//! The log store: the entries of one branch of one graph under one prefix. The
+//! entry is the one the RFC "Graph writes through one log: WAL, group commit,
+//! memtable" proposes; the layout departs from that draft, which keeps one log
+//! a graph with a map of every branch in each entry: here a branch has a log
+//! of its own. One object per publication under `<prefix>/entries/<branch>/<P>`,
+//! `<branch>` the branch's native ref name (`main` for main) and `P` the
+//! zero-padded position, created only if absent, so the create is the one
+//! put-if-absent that arbitrates and the position is the commit's name on that
+//! branch; a hint `<prefix>/hint/<branch>.json` written after every
+//! [`HINT_EVERY`]th entry, outside the entries' prefix so a listing never
+//! returns it, where a cold reader starts its one listing. A branch counts its
+//! own positions: its first lies above its fork point's, and a position at or
+//! below the fork point is its source's. An entry carries its whole row set
+//! every [`SNAPSHOT_EVERY`] entries and the rows its publication changed
+//! between, folded by a reader. The log writes this store under `__log/` below
+//! the graph root, the prefix its callers pass. What one writer knows of one
+//! branch's log (its counter, the newest entry it saw, the tail it holds, its
+//! decoded entries) is kept per control session, root, prefix and branch, so
+//! every publisher and reader of one session on one branch shares it and a
+//! lost create sends the writer back to the store. The process that deletes a
+//! branch drops what it holds of that log; a branch another process deleted
+//! keeps its states in this one until it ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Cursor;
@@ -39,17 +44,16 @@ pub(crate) const SNAPSHOT_EVERY: u64 = 16;
 /// entries back to its snapshot and reads each from the store once.
 const ENTRY_CACHE: usize = 64;
 const ENTRIES_DIR: &str = "entries";
-const HINT_NAME: &str = "hint.json";
+const HINT_DIR: &str = "hint";
 /// The writer whose entry's position is a multiple of this writes the hint
 /// after it, so a cold reader lists one page however long the log.
-const HINT_EVERY: u64 = 32;
+pub(crate) const HINT_EVERY: u64 = 32;
 
 const POSITION_KEY: &str = "omnigraph.log.position";
 const BASE_VERSION_KEY: &str = "omnigraph.log.base_version";
 const NATIVE_BRANCH_KEY: &str = "omnigraph.log.native_branch";
 const HEAD_KEY: &str = "omnigraph.log.head";
 const PREVIOUS_KEY: &str = "omnigraph.log.previous";
-const BRANCHES_KEY: &str = "omnigraph.log.branches";
 const SNAPSHOT_KEY: &str = "omnigraph.log.snapshot";
 const SINCE_KEY: &str = "omnigraph.log.since";
 const COVERED_KEY: &str = "omnigraph.log.covered";
@@ -60,12 +64,13 @@ const REMOVED_KEY: &str = "omnigraph.log.removed";
 /// entry's own branch, or the source's for a branch's first entry.
 const BASE_BRANCH_KEY: &str = "omnigraph.log.base_branch";
 /// Present on a pointer entry: its rows are the `__manifest` version it stands
-/// on, the checkpoint the chain's path wrote, and its batch is empty.
-const CHECKPOINT_KEY: &str = "omnigraph.log.checkpoint";
+/// on, and its batch is empty. The stored name stays as first written, so a
+/// pointer an earlier build created is still read as one.
+const POINTER_KEY: &str = "omnigraph.log.checkpoint";
 /// The writer epoch of the branch the entry's rows carry.
 const EPOCH_KEY: &str = "omnigraph.log.epoch";
 /// Present on the entry of a branch's tombstone: the branch is deleted, its
-/// entries kept for the reads at its commits.
+/// entries kept for the reads a live branch still reaches.
 const ENDED_KEY: &str = "omnigraph.log.ended";
 
 /// The hint: a position the log holds, at most [`HINT_EVERY`] behind the
@@ -75,16 +80,19 @@ struct Hint {
     position: u64,
 }
 
-/// The key of a branch in the map: its native ref name, `main` for main.
+/// The directory of main's entries, which no native ref name equals.
+const MAIN_LOG: &str = "main";
+
+/// The name of a branch's log: its native ref name, [`MAIN_LOG`] for main.
 pub(crate) fn branch_key(native_branch: Option<&str>) -> String {
-    native_branch.unwrap_or("main").to_string()
+    native_branch.unwrap_or(MAIN_LOG).to_string()
 }
 
 /// One entry: the rows of one branch after one publication, over its
 /// `__manifest` version `base_version`; a snapshot carries the whole row set,
 /// a delta the changed rows and removed ids over the entry `snapshot` names,
-/// and a pointer no rows at all: its rows are the version it stands on, the
-/// checkpoint the chain's path wrote in today's format.
+/// and a pointer no rows at all: its rows are the version it stands on, which
+/// the chain's path wrote with them.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
     pub(crate) position: u64,
@@ -102,8 +110,6 @@ pub(crate) struct Entry {
     pub(crate) head_commit_id: String,
     /// The branch's previous entry, `0` for its first.
     pub(crate) previous: u64,
-    /// Every branch's newest entry once this one is written, this one included.
-    pub(crate) branches: BTreeMap<String, u64>,
     /// The branch's newest snapshot entry at this one, this one's position
     /// when it is the snapshot.
     pub(crate) snapshot: u64,
@@ -129,13 +135,13 @@ impl Entry {
     pub(crate) fn rows(&self) -> Result<ManifestRows> {
         if !self.folded {
             return Err(OmniError::manifest_internal(format!(
-                "log entry {} is {} read raw; its rows need its {}",
+                "log entry {} is {} read raw; its rows need {}",
                 self.position,
                 if self.pointer { "a pointer" } else { "a delta" },
                 if self.pointer {
-                    "checkpoint version"
+                    "the version it stands on"
                 } else {
-                    "snapshot"
+                    "its snapshot"
                 }
             )));
         }
@@ -163,7 +169,7 @@ impl Entry {
             self.base_branch.clone().unwrap_or_default(),
         );
         if self.pointer {
-            metadata.insert(CHECKPOINT_KEY.to_string(), "1".to_string());
+            metadata.insert(POINTER_KEY.to_string(), "1".to_string());
         }
         if self.ended {
             metadata.insert(ENDED_KEY.to_string(), "1".to_string());
@@ -175,11 +181,6 @@ impl Entry {
         );
         metadata.insert(HEAD_KEY.to_string(), self.head_commit_id.clone());
         metadata.insert(PREVIOUS_KEY.to_string(), self.previous.to_string());
-        metadata.insert(
-            BRANCHES_KEY.to_string(),
-            serde_json::to_string(&self.branches)
-                .map_err(|e| OmniError::manifest_internal(format!("log entry branches: {e}")))?,
-        );
         metadata.insert(SNAPSHOT_KEY.to_string(), self.snapshot.to_string());
         metadata.insert(SINCE_KEY.to_string(), self.since.to_string());
         metadata.insert(COVERED_KEY.to_string(), self.covered.to_string());
@@ -224,13 +225,6 @@ impl Entry {
         };
         let position = number(POSITION_KEY)?;
         let snapshot = number(SNAPSHOT_KEY)?;
-        let branches: BTreeMap<String, u64> = serde_json::from_str(
-            metadata
-                .get(BRANCHES_KEY)
-                .map(String::as_str)
-                .unwrap_or("{}"),
-        )
-        .map_err(|e| OmniError::manifest_internal(format!("log entry branches: {e}")))?;
         let removed: Vec<String> = serde_json::from_str(
             metadata
                 .get(REMOVED_KEY)
@@ -246,7 +240,7 @@ impl Entry {
         let native_branch = Some(text(NATIVE_BRANCH_KEY)?)
             .filter(|value| !value.is_empty())
             .cloned();
-        let pointer = metadata.contains_key(CHECKPOINT_KEY);
+        let pointer = metadata.contains_key(POINTER_KEY);
         let entry = Self {
             position,
             base_version: number(BASE_VERSION_KEY)?,
@@ -263,7 +257,6 @@ impl Entry {
             native_branch,
             head_commit_id: text(HEAD_KEY)?.clone(),
             previous: number(PREVIOUS_KEY)?,
-            branches,
             snapshot,
             since: number(SINCE_KEY)?,
             covered: number(COVERED_KEY)?,
@@ -331,11 +324,17 @@ pub(crate) fn delta_of(
         .enumerate()
         .map(|(row, id)| (id.as_str(), row))
         .collect();
+    let same_row = |held: usize, row: usize| {
+        base.columns()
+            .iter()
+            .zip(next.columns())
+            .all(|(held_column, column)| held_column.slice(held, 1) == column.slice(row, 1))
+    };
     let mut upserts = Vec::new();
     for (row, id) in next_ids.iter().enumerate() {
         let same = base_rows
             .get(id.as_str())
-            .is_some_and(|held| base.slice(*held, 1) == next.slice(row, 1));
+            .is_some_and(|held| same_row(*held, row));
         if !same {
             upserts.push(row as u32);
         }
@@ -378,7 +377,7 @@ pub(crate) fn fold_delta(
 
 /// What a writer holds of one branch's newest entry: the rows it folds to,
 /// the version they stand on, and the counts the next entry's shape is
-/// decided by; dropped the moment the map shows the branch at another position.
+/// decided by; dropped the moment the log's newest position is another.
 #[derive(Debug, Clone)]
 pub(crate) struct LogTail {
     pub(crate) position: u64,
@@ -393,26 +392,25 @@ pub(crate) struct LogTail {
     pub(crate) epoch: u64,
 }
 
-/// What one writer knows of one log: its next position, the newest position
-/// it has seen with that entry's branch map and the entry itself, the tails
-/// it holds, and the entries it read; a lost create sends it back to the store.
+/// What one writer knows of one branch's log: its next position, the newest
+/// position it has seen and that entry itself, the tail it holds, and the
+/// entries it read; a lost create sends it back to the store.
 #[derive(Debug, Default)]
 struct LogState {
     next_position: Option<u64>,
     newest_seen: Option<u64>,
     /// The log's first position, from any entry this writer read or wrote.
     origin: Option<u64>,
-    branches: BTreeMap<String, u64>,
     /// The newest entry itself, when this writer read or wrote it.
     newest_entry: Option<Entry>,
-    /// Per branch key, the tail a publisher of this session holds; pruned
-    /// whenever the map shows the branch elsewhere.
-    tails: BTreeMap<String, LogTail>,
+    /// The tail a publisher of this session holds, dropped once the newest
+    /// position seen is another.
+    tail: Option<LogTail>,
     /// Entries read raw, by position, the newest [`ENTRY_CACHE`] of them.
     entries: BTreeMap<u64, Entry>,
-    /// The branch keys whose anchor may hold a `__manifest` version this
+    /// Whether the branch's anchor may hold a `__manifest` version this
     /// writer wrote with no entry over it yet.
-    owed: BTreeSet<String>,
+    owed: bool,
     /// The owning session; a dropped session's address is reused, so a
     /// state whose session is gone is started over.
     session: Option<Weak<lance::session::Session>>,
@@ -438,13 +436,53 @@ fn state_key(root_uri: &str, session: &Arc<lance::session::Session>, prefix: &[&
     )
 }
 
-/// One graph's log store for one session, opened at its first use and shared
-/// by the reader and the commit points selected with it.
+/// A state key without its session: the log it is a state of, the gate's key.
+fn log_of(key: &str) -> &str {
+    key.split_once(':').map_or(key, |(_, log)| log)
+}
+
+/// Drop what this process holds of the log `key` is a state of: every
+/// session's state of it, and its gate unless a record holds or awaits it.
+fn release_log(key: &str) {
+    let log = log_of(key);
+    states()
+        .lock()
+        .expect("log states lock poisoned")
+        .retain(|held, _| log_of(held) != log);
+    let mut gates = gates().lock().expect("log gates lock poisoned");
+    if gates
+        .get(log)
+        .is_some_and(|gate| Arc::strong_count(gate) == 1)
+    {
+        gates.remove(log);
+    }
+}
+
+/// The states this process holds of the log of `branch` at `root_uri`, and the
+/// bytes of the batches in them, a buffer two batches share counted twice.
+#[cfg(test)]
+pub(crate) fn states_held(root_uri: &str, branch: &str) -> (usize, usize) {
+    let log = format!("{}:{branch}", root_uri.trim_end_matches('/'));
+    let states = states().lock().expect("log states lock poisoned");
+    let held = states.iter().filter(|(key, _)| key.ends_with(&log));
+    held.fold((0, 0), |(count, bytes), (_, state)| {
+        let entries = state.entries.values().chain(state.newest_entry.iter());
+        let tail = state.tail.iter().map(|tail| &tail.batch);
+        let batches = entries.map(|entry| &entry.batch).chain(tail);
+        let held: usize = batches.map(RecordBatch::get_array_memory_size).sum();
+        (count + 1, bytes + held)
+    })
+}
+
+/// One graph's log stores for one session, one per branch: each branch's
+/// entries are a sequence of their own, opened at its first use and shared by
+/// the reader and the commit points selected with it.
 pub(crate) struct SharedLogStore {
     root_uri: String,
     session: Arc<lance::session::Session>,
     prefix: &'static [&'static str],
-    opened: tokio::sync::OnceCell<Arc<LogStore>>,
+    first: tokio::sync::OnceCell<Arc<LogStore>>,
+    opened: Mutex<BTreeMap<String, Arc<LogStore>>>,
 }
 
 impl SharedLogStore {
@@ -457,45 +495,78 @@ impl SharedLogStore {
             root_uri: root_uri.trim_end_matches('/').to_string(),
             session: Arc::clone(session),
             prefix,
-            opened: tokio::sync::OnceCell::new(),
+            first: tokio::sync::OnceCell::new(),
+            opened: Mutex::new(BTreeMap::new()),
         }
     }
 
-    /// The store when a caller has opened it.
-    pub(crate) fn get(&self) -> Option<&Arc<LogStore>> {
-        self.opened.get()
+    /// The branch's store when a caller has opened it.
+    pub(crate) fn opened(&self, native_branch: Option<&str>) -> Option<Arc<LogStore>> {
+        self.opened
+            .lock()
+            .expect("log stores lock poisoned")
+            .get(&branch_key(native_branch))
+            .cloned()
     }
 
-    /// The store, opened by the first caller.
-    pub(crate) async fn get_or_open(&self) -> Result<&Arc<LogStore>> {
-        self.opened
+    /// The branch's store, opened by the first caller.
+    pub(crate) async fn of(&self, native_branch: Option<&str>) -> Result<Arc<LogStore>> {
+        let key = branch_key(native_branch);
+        if let Some(store) = self.opened(native_branch) {
+            return Ok(store);
+        }
+        let first = self
+            .first
             .get_or_try_init(|| async {
-                LogStore::open(&self.root_uri, &self.session, self.prefix)
+                LogStore::open(&self.root_uri, &self.session, self.prefix, &key)
                     .await
                     .map(Arc::new)
             })
-            .await
+            .await?;
+        let store = match first.branch == key {
+            true => Arc::clone(first),
+            false => Arc::new(first.of_branch(&key)),
+        };
+        let mut opened = self.opened.lock().expect("log stores lock poisoned");
+        Ok(Arc::clone(opened.entry(key).or_insert(store)))
+    }
+
+    /// Drop what this process holds of the log of the branch `native`, which
+    /// it deleted: its store here, every session's state of it and its gate.
+    pub(crate) fn release(&self, native: &str) {
+        self.opened
+            .lock()
+            .expect("log stores lock poisoned")
+            .remove(native);
+        let stem = state_key(&self.root_uri, &self.session, self.prefix);
+        release_log(&format!("{stem}:{native}"));
     }
 }
 
-/// The log of one graph under one prefix: its object store, its paths and
-/// the key of the state its session's writers share.
+/// The log of one branch of one graph under one prefix: its object store, its
+/// paths and the key of the state its session's writers share.
 #[derive(Debug)]
 pub(crate) struct LogStore {
     key: String,
+    /// The state key of the graph's logs, which a branch's key extends.
+    stem: String,
     root_uri: String,
     session: Weak<lance::session::Session>,
     store: Arc<dyn ObjectStore>,
     prefix: Path,
+    /// The branch whose entries this store holds, as [`branch_key`] names it.
+    branch: String,
 }
 
 impl LogStore {
-    /// The store of the graph at `root_uri` under `prefix`, the parts below
-    /// the graph root, through `session`'s store params for its `__manifest`.
+    /// The store of `branch` of the graph at `root_uri` under `prefix`, the
+    /// parts below the graph root, through `session`'s store params for its
+    /// `__manifest`.
     pub(crate) async fn open(
         root_uri: &str,
         session: &Arc<lance::session::Session>,
         prefix: &[&str],
+        branch: &str,
     ) -> Result<Self> {
         let root_uri = root_uri.trim_end_matches('/');
         let uri = manifest_uri(root_uri);
@@ -518,17 +589,37 @@ impl LogStore {
                 .map(String::as_str)
                 .chain(prefix.iter().copied()),
         );
+        let stem = state_key(root_uri, session, prefix);
         Ok(Self {
-            key: state_key(root_uri, session, prefix),
+            key: format!("{stem}:{branch}"),
+            stem,
             root_uri: root_uri.to_string(),
             session: Arc::downgrade(session),
             store: Arc::clone(&store.inner),
             prefix: prefix_path,
+            branch: branch.to_string(),
         })
     }
 
+    /// The store of another branch of the same graph, over the same object
+    /// store: no request.
+    fn of_branch(&self, branch: &str) -> Self {
+        Self {
+            key: format!("{}:{branch}", self.stem),
+            stem: self.stem.clone(),
+            root_uri: self.root_uri.clone(),
+            session: self.session.clone(),
+            store: Arc::clone(&self.store),
+            prefix: self.prefix.clone(),
+            branch: branch.to_string(),
+        }
+    }
+
     fn entries_path(&self) -> Path {
-        self.prefix.clone().join(ENTRIES_DIR)
+        self.prefix
+            .clone()
+            .join(ENTRIES_DIR)
+            .join(self.branch.as_str())
     }
 
     fn entry_path(&self, position: u64) -> Path {
@@ -536,11 +627,34 @@ impl LogStore {
     }
 
     fn hint_path(&self) -> Path {
-        self.prefix.clone().join(HINT_NAME)
+        self.prefix
+            .clone()
+            .join(HINT_DIR)
+            .join(format!("{}.json", self.branch))
     }
 
     fn position_of(&self, path: &Path) -> Option<u64> {
         path.parts().next_back()?.as_ref().parse().ok()
+    }
+
+    /// The native ref of the branch whose log this is, `None` for main's.
+    pub(crate) fn native(&self) -> Option<&str> {
+        (self.branch != MAIN_LOG).then_some(self.branch.as_str())
+    }
+
+    /// Whether numbered objects sit directly under the entries' prefix, the
+    /// layout of one log a graph, which this store does not read: one listing.
+    pub(crate) async fn holds_entries_of_no_branch(&self) -> Result<bool> {
+        let entries = self.prefix.clone().join(ENTRIES_DIR);
+        let listed = self
+            .store
+            .list_with_delimiter(Some(&entries))
+            .await
+            .map_err(|e| OmniError::manifest_internal(format!("log list: {e}")))?;
+        Ok(listed
+            .objects
+            .iter()
+            .any(|meta| self.position_of(&meta.location).is_some()))
     }
 
     fn with_state<T>(&self, f: impl FnOnce(&mut LogState) -> T) -> T {
@@ -564,11 +678,7 @@ impl LogStore {
     pub(crate) async fn gate(&self) -> tokio::sync::OwnedMutexGuard<()> {
         let gate = {
             let mut gates = gates().lock().expect("log gates lock poisoned");
-            Arc::clone(
-                gates
-                    .entry(format!("{}:{}", self.prefix, self.root_uri))
-                    .or_default(),
-            )
+            Arc::clone(gates.entry(log_of(&self.key).to_string()).or_default())
         };
         gate.lock_owned().await
     }
@@ -669,8 +779,8 @@ impl LogStore {
     }
 
     /// `entry` folded: itself when it is a snapshot; else its base's rows, a
-    /// snapshot's own or the checkpoint version a pointer stands on, with
-    /// every delta of the branch up to it applied, oldest first.
+    /// snapshot's own or the version a pointer stands on, with every delta of
+    /// the branch up to it applied, oldest first.
     async fn fold(&self, entry: Entry) -> Result<Entry> {
         if entry.folded {
             return Ok(entry);
@@ -698,7 +808,7 @@ impl LogStore {
         }
         let base = deltas.pop().expect("the walk ended at a snapshot");
         let mut batch = match base.pointer {
-            true => self.checkpoint_batch(&base).await?,
+            true => self.pointed_batch(&base).await?,
             false => base.batch.clone(),
         };
         for delta in deltas.iter().rev() {
@@ -712,9 +822,9 @@ impl LogStore {
     }
 
     /// The rows a pointer entry stands for: the storage batch of the
-    /// `__manifest` version at its `base_version` on its `base_branch`, the
-    /// checkpoint the chain's path wrote, read through this log's session.
-    async fn checkpoint_batch(&self, pointer: &Entry) -> Result<RecordBatch> {
+    /// `__manifest` version at its `base_version` on its `base_branch`, which
+    /// the chain's path wrote with them, read through this log's session.
+    async fn pointed_batch(&self, pointer: &Entry) -> Result<RecordBatch> {
         let session = self.session.upgrade().ok_or_else(|| {
             OmniError::manifest_internal(format!(
                 "log entry {} is read after its session ended",
@@ -767,9 +877,7 @@ impl LogStore {
             if state.newest_seen.is_none_or(|seen| seen <= entry.position) {
                 state.newest_seen = Some(entry.position);
                 state.next_position = Some(entry.position + 1);
-                state.branches = entry.branches.clone();
                 state.newest_entry = Some(entry.clone());
-                prune_tails(state);
             }
         });
     }
@@ -780,59 +888,39 @@ impl LogStore {
         self.with_state(|state| state.origin)
     }
 
-    /// The tail a publisher of this session holds for the branch, while the
-    /// map still shows the branch at its position.
-    pub(crate) fn held_tail(&self, native_branch: Option<&str>) -> Option<LogTail> {
-        let key = branch_key(native_branch);
+    /// The tail a publisher of this session holds, while its position is the
+    /// newest this writer has seen: a branch another writer moved is loaded
+    /// again from the store.
+    pub(crate) fn held_tail(&self) -> Option<LogTail> {
         self.with_state(|state| {
-            prune_tails(state);
-            state.tails.get(&key).cloned()
+            let moved = |tail: &LogTail| Some(tail.position) != state.newest_seen;
+            if state.tail.as_ref().is_some_and(moved) {
+                state.tail = None;
+            }
+            state.tail.clone()
         })
     }
 
-    /// Hold `tail` for the branch, or drop what was held.
-    pub(crate) fn set_tail(&self, native_branch: Option<&str>, tail: Option<LogTail>) {
-        let key = branch_key(native_branch);
-        self.with_state(|state| match tail {
-            Some(tail) => {
-                state.branches.insert(key.clone(), tail.position);
-                state.tails.insert(key, tail);
-            }
-            None => {
-                state.tails.remove(&key);
-            }
-        });
+    /// Hold `tail`, or drop what was held.
+    pub(crate) fn set_tail(&self, tail: Option<LogTail>) {
+        self.with_state(|state| state.tail = tail);
     }
 
     /// Note that the branch's anchor may hold a `__manifest` version of this
     /// writer's with no entry over it: a record that writes its version before
     /// its entry failed at or past that write.
-    pub(crate) fn owe(&self, native_branch: Option<&str>) {
-        let key = branch_key(native_branch);
-        self.with_state(|state| state.owed.insert(key));
+    pub(crate) fn owe(&self) {
+        self.with_state(|state| state.owed = true);
     }
 
     /// Whether this writer may owe the branch an entry, with no request.
-    pub(crate) fn owes(&self, native_branch: Option<&str>) -> bool {
-        let key = branch_key(native_branch);
-        self.with_state(|state| state.owed.contains(&key))
-    }
-
-    /// The branches this writer may owe an entry, `None` for main.
-    pub(crate) fn owed(&self) -> Vec<Option<String>> {
-        self.with_state(|state| {
-            state
-                .owed
-                .iter()
-                .map(|key| (key != "main").then(|| key.clone()))
-                .collect()
-        })
+    pub(crate) fn owes(&self) -> bool {
+        self.with_state(|state| state.owed)
     }
 
     /// The branch was loaded from the store, so its entries are complete.
-    pub(crate) fn clear_owed(&self, native_branch: Option<&str>) {
-        let key = branch_key(native_branch);
-        self.with_state(|state| state.owed.remove(&key));
+    pub(crate) fn clear_owed(&self) {
+        self.with_state(|state| state.owed = false);
     }
 
     /// The entry at `position` when it is the newest this writer holds.
@@ -846,35 +934,29 @@ impl LogStore {
     }
 
     /// The branch's newest position as this writer knows it, with no request.
-    pub(crate) fn known_tail(&self, native_branch: Option<&str>) -> Option<u64> {
-        let key = branch_key(native_branch);
-        self.with_state(|state| state.branches.get(&key).copied())
-    }
-
-    /// The newest position this writer has seen, with no request.
-    pub(crate) fn known_newest(&self) -> Option<u64> {
+    pub(crate) fn known_tail(&self) -> Option<u64> {
         self.with_state(|state| state.newest_seen)
     }
 
     /// The branch's newest position, asked of the store: one listing, and
     /// the newest entry's get only when the store holds a position this
-    /// writer has not seen; `None` on a log that holds nothing of the branch.
-    pub(crate) async fn probe_tail(&self, native_branch: Option<&str>) -> Result<Option<u64>> {
+    /// writer has not seen; `None` on a log that holds no entry.
+    pub(crate) async fn probe_tail(&self) -> Result<Option<u64>> {
         let newest = self.newest_position().await?;
-        match (newest, self.known_newest()) {
+        match (newest, self.known_tail()) {
             (None, _) => return Ok(None),
             (Some(newest), Some(seen)) if newest == seen => {}
             (Some(_), _) => {
                 self.newest_entry().await?;
             }
         }
-        Ok(self.known_tail(native_branch))
+        Ok(self.known_tail())
     }
 
     /// The branch's newest entry, asked of the store: [`Self::probe_tail`]
     /// then its get, none when it is the newest entry this writer holds.
-    pub(crate) async fn tail_entry(&self, native_branch: Option<&str>) -> Result<Option<Entry>> {
-        let Some(position) = self.probe_tail(native_branch).await? else {
+    pub(crate) async fn tail_entry(&self) -> Result<Option<Entry>> {
+        let Some(position) = self.probe_tail().await? else {
             return Ok(None);
         };
         self.entry_at(position).await
@@ -911,6 +993,14 @@ impl LogStore {
         Ok(self.with_state(|state| state.next_position.unwrap_or(1).max(floor)))
     }
 
+    /// Start the log of a branch this writer is about to create: its first
+    /// position is taken from the floor alone, with no request to the store.
+    pub(crate) fn start_empty(&self) {
+        self.with_state(|state| {
+            state.next_position.get_or_insert(1);
+        });
+    }
+
     /// Forget this writer's counter after a position was taken by another
     /// writer, so the next allocation reads the store again; what it has
     /// seen stays, as the offset of that listing.
@@ -920,35 +1010,17 @@ impl LogStore {
         });
     }
 
-    /// The branch map the entry at `position` on `native_branch` carries:
-    /// this writer's map with that branch set to it.
-    pub(crate) fn branches_after(
-        &self,
-        native_branch: Option<&str>,
-        position: u64,
-    ) -> BTreeMap<String, u64> {
-        let key = branch_key(native_branch);
-        self.with_state(|state| {
-            let mut branches = state.branches.clone();
-            branches.insert(key, position);
-            branches
-        })
-    }
-
-    /// Record `entry` as written: it is the newest, its map is the truth, and
-    /// it is cached.
+    /// Record `entry` as written: it is the newest, and it is cached.
     pub(crate) fn note_appended(&self, entry: &Entry) {
         self.with_state(|state| {
             state.origin = Some(entry.origin);
             state.newest_seen = Some(entry.position);
             state.next_position = Some(entry.position + 1);
-            state.branches = entry.branches.clone();
             state.newest_entry = Some(entry.clone());
             state.entries.insert(entry.position, entry.clone());
             while state.entries.len() > ENTRY_CACHE {
                 state.entries.pop_first();
             }
-            prune_tails(state);
         });
     }
 }
@@ -967,22 +1039,21 @@ pub(crate) fn rows_over_landed(entry_rows: ManifestRows, scanned: ManifestRows) 
     }
 }
 
-/// The newest number of the log folded into a `__manifest` version's rows: the
-/// version is a checkpoint, written by the chain's path with the key the
-/// commit point asked for, and the pointer entry over it names it.
+/// The newest number of the log folded into a `__manifest` version's rows. Two
+/// kinds of version are written with it: one a publication wrote before its
+/// entry, which holds a commit past that number, and a checkpoint, with none.
 pub(crate) fn drained_through(dataset: &lance::Dataset) -> Option<u64> {
-    dataset
-        .schema()
-        .metadata
-        .get(crate::migrations::DRAINED_THROUGH_KEY)
-        .and_then(|value| value.parse::<u64>().ok())
+    position_under(dataset, crate::migrations::DRAINED_THROUGH_KEY)
 }
 
-/// Drop every held tail the map no longer places at its position: a branch
-/// another writer moved is loaded again from the store.
-fn prune_tails(state: &mut LogState) {
-    let branches = state.branches.clone();
-    state
-        .tails
-        .retain(|key, tail| branches.get(key).copied() == Some(tail.position));
+/// The position of the entry a checkpoint copies, read from the key it is
+/// written with. It means that on a version above an entry's base, which is
+/// where both callers ask.
+pub(crate) fn checkpoint_of(dataset: &lance::Dataset) -> Option<u64> {
+    position_under(dataset, crate::migrations::CHECKPOINT_OF_KEY)
+}
+
+fn position_under(dataset: &lance::Dataset, key: &str) -> Option<u64> {
+    let value = dataset.schema().metadata.get(key)?;
+    value.parse::<u64>().ok()
 }

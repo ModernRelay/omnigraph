@@ -346,6 +346,13 @@ impl Snapshot {
         self.inner.open_lance_dataset(type_key).await
     }
 
+    pub(crate) async fn open_pin(
+        &self,
+        type_key: &str,
+    ) -> Result<omnigraph_core::metadata::PinnedDataset> {
+        self.inner.open_pin(type_key).await
+    }
+
     pub(crate) async fn derived_from_table<T, F, Fut>(
         &self,
         type_key: &str,

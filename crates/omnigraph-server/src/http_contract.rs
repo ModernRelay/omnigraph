@@ -219,11 +219,11 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
                     ),
                     (
                         "408",
-                        "request_timeout when the request body deadline passes before operation admission",
+                        "request_timeout when the request body deadline passes",
                     ),
                     (
                         "413",
-                        "payload_too_large when the request body exceeds its route limit before operation admission",
+                        "payload_too_large when the request body exceeds its route limit",
                     ),
                 ] {
                     if matches!(status, "408" | "413") && operation.request_body.is_none() {

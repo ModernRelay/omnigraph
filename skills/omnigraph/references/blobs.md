@@ -37,10 +37,15 @@ omnigraph blob clear node Document manual content --target prod --graph knowledg
 Each write is one graph commit and needs `change` on its `--branch` (default
 `main`). Neither inserts a row (a missing entity is `404`), and clearing a cell
 that is already null publishes nothing (`commit: null`). Put input is at most
-32 MiB and must fit `write_max_bytes`. `--if-match` takes entity tags or `*`
+32 MiB and must fit `write_max_bytes`. The CLI sends the length. HTTP clients
+that omit `Content-Length` need enough free capacity for the full PUT limit.
+Stdin is copied to a temporary file first. A `--file` is not snapshotted: one whose length stops matching before
+its final byte is refused with nothing written, but keep it unchanged while the
+command runs. `--if-match` takes entity tags or `*`
 (any non-null value); a failed precondition exits 4 (HTTP `412
-precondition_failed` with the current ETag). Each write is sent once: after an
-unknown outcome, `blob stat` the cell before writing again.
+precondition_failed` with the current ETag). Each write is sent once. A body timeout with
+`effects: none` permits a retry. After an unknown outcome, check `blob stat`
+and the commit history before writing again.
 
 Blob payloads count toward write limits. `export` writes Blob cells in the same
 `base64:`/URI spelling, so exported lines reload as-is. The exception is a
@@ -138,14 +143,21 @@ in `Location`; it does not fetch, sign, authorize, or proxy the object.
 body (at most the server's `write_max_bytes`, never above 32 MiB) and `DELETE`
 clears the cell. Both take `branch` (default `main`), refuse `snapshot`, honor
 `If-Match`, and answer a receipt whose `commit` is `null` only for a clear of a
-null cell. An admitted write finishes even if the client disconnects.
+null cell. An incomplete upload has no effect. After a complete upload,
+the write can finish even if the client disconnects.
+
+Streaming export and the change-feed baseline deliver large managed Blobs
+in chunks. Their JSON still contains the complete `base64:` value. A
+change page can carry both large images of a single update even when
+the page has a small byte target.
 
 ## Lifecycle
 
 A managed reader keeps its captured bytes through cleanup in the same
 process. Stop readers in other processes before cleanup. Branch deletion and
 schema drops alone defer reclamation to `cleanup`. Blob-aware compaction is
-supported.
+supported. A missing or truncated object named by a retained Managed
+reference stops cleanup. Restore the complete object before retrying.
 
 Historical identity fails closed: if a rename, drop/re-add, or branch lifetime
 does not prove that a historical property is the same logical Blob property,
