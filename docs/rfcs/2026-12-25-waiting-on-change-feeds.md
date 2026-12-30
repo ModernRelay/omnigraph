@@ -15,7 +15,7 @@ blocked_on:
   - "Demonstrate bounded admission and cancellation under concurrent waits, including policy reload and writer takeover"
   - "Prove cursor, pagination and refusal parity with immediate polling across the same captured heads"
   - "Verify branch identity and commit capture from the same query cut under inherited heads, concurrent recreation, cleanup and policy changes"
-  - "Measure head checks, open handles and memory per waiter on local and remote stores"
+  - "Bound cold history reads and cut construction as well as head checks, open handles and memory per waiter on local and remote stores"
   - "Verify deployment and graph continuity on every strict read and retry, including a served copy and a verified move"
 ---
 
@@ -115,6 +115,8 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 5. On a retention gap or schema boundary stop at the last complete commit. For a retention gap, name the [first change that cannot be derived](#resuming-after-cleanup), even when its own snapshot survives. Echo a durable cursor only if the request supplied one. Validate a fresh mapping before atomically replacing the projection from a baseline. Surface policy denials and a changed branch lifetime to the operator. Never silently substitute a new branch of the same name.
 
 An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect the accepted page through its final batch. The next page can encounter reclamation. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
+
+**Cost of a poll (E5).** `max_commits` bounds the forward walk for delivery. Budget [capturing the cut](#what-an-empty-poll-reads) separately, including branch resolution, history reads and the first-parent index. Count this work on the first check and each recheck against the same deadline. Reuse a cut only after establishing that its complete accepted incarnation still applies. Budget retained state across waiters. On exhaustion refuse the operation. An unfinished search proves neither absence nor catch-up.
 
 ### Wait admission and cancellation
 
@@ -290,6 +292,34 @@ With four changes and two commits per page the first page held all of A and the 
 
 A projection that depends on ranking still needs its own invalidation rule. In the [rebuild test](2026-11-26-graph-writes-through-one-log.md#ranked-reads-after-index-maintenance), ten limited queries changed winners while the feed correctly reported zero entity changes.
 
+### What an empty poll reads
+
+**E1, E5, read:5.** At `ee414fedd` measure [cut construction](../../crates/omnigraph/src/db/graph_coordinator.rs), the [lineage read](../../crates/omnigraph-catalog/src/commit_graph.rs) and [delivery](../../crates/omnigraph/src/changes/feed.rs) separately. On the [cold branch fixture](2026-11-26-graph-writes-through-one-log.md#cold-reads-through-the-branch-log) limit each poll to one commit. From a handle opened on main, request a named branch. Use a fresh process per position and repeat each poll on the same handle. Compare the exact terminal cursor, block id, parent and row when present.
+
+At depths 8, 64 and 512, resuming one commit behind by id and by cursor had identical results and counters. Starting at `Now` and resuming a caught-up cursor also matched. With the handle bound to main, both empty calls built a forward index of every first-parent link. At depth 512 the first request paid the following costs **before returning zero blocks**.
+
+| Catalog | Active branches | Links indexed | Settled commits loaded | History reads | History bytes |
+|---|---:|---:|---:|---:|---:|
+| Chain | 1 | 512 | 376 | 4 | 217,794 |
+| Branch log | 1 | 512 | 375 | 4 | 215,682 |
+| Branch log | 8 | 512 | 2,986 | 11 | 1,676,126 |
+
+These are local history counters, separate from opening the graph, reading the catalog and deriving a diff. When a parent was missing from the buffer and cache, `lineage()` read the settled projection across the graph. The second poll loaded no settled rows but rebuilt all 512 links for a sibling. Binding the handle with `sync_branch` first let the existing cache reuse the cut after a freshness check. In both one-branch catalogs the second empty poll built zero links. Binding also has a cost and did not remove the first history read.
+
+**Selecting only first parents.** Build the same index with the catalog's existing `first_parent_page` reader. With eight active branches the first poll at depth 512 fetched 375 settled rows in four history operations (214,786 bytes). This avoided most sibling history. It still indexed 512 links. Repeating the call returned 375 rows from the selected extents again, this time with no additional history body bytes. Seven feed checks passed before and after the substitution, including merge ancestry, pinned continuation, sparse delivery and cursor scope.
+
+**What the head proves.** An accepted head already names its first parent. Test that fact on the same static file graphs, reading the graph's retained genesis from the main log to verify the feed scope. Keep the branch witness from the captured coordinator. At depth 512 the head and one-behind paths needed zero and one link respectively and no settled history. Two behind, the original fallback still loaded 2,986 rows on eight active branches. All 36 first requests and their repeats matched the writer's cursor and the expected content and catch-up state. This assumes one uninterrupted graph lineage. A deployment must prove origin from its accepted graph lifetime, including after relocation and cleanup.
+
+**Work across internal pages.** Walk 2,048 links. With 64 commits per history call the selected extents returned 12,712 lineage rows in total, counting repeats, against 1,871 in one pass. Both read 1,071,634 history bytes. On a second graph, keep just the last lookup's rows until the next miss. At the same page size, retaining them across calls reduced the count from 12,718 to 1,872. Both variants made eight history reads for 1,051,346 bytes. The scratch map held at most 374 rows in each. This bound excludes the full forward index and decoding buffers. The same effect appeared at depths 512, 1,023 and 1,024. A page size controls neither total work nor peak bytes.
+
+**Keeping a suffix.** For a forward page of at most B commits, follow first parents backwards from the observed head to the requested boundary. Retain only the oldest B children after that boundary and one more to detect a backlog. On a continuation first locate the pinned cut, ignoring newer commits for delivery. Keep its link to the newer history for validation. Preserve the scope and lifetime checks. Never install a partial index as a complete cut.
+
+On a 512-link branch, compare B of one and seven, 14 distances from zero to 511 by both id and cursor, both start modes and two continuations. All 66 successes matched the complete reader's blocks, cursor or page token and catch-up state. At 511 behind with B of one the reader retained two commits and still visited 511. A five-change commit split 2/2/1. After three newer commits the final fragment returned a durable cursor with `caught_up: false`. Fourteen runs with a visit limit one short returned a resource error before any table read. The limit charges visits only. History calls, bytes and elapsed time still need separate bounds.
+
+**Draining a backlog.** Run all pages through one read-only handle on a static 512-link history. With 511 changes outstanding and one commit per page, rebuilding the sibling index visited 261,632 links. The suffix retained two commits but visited 130,816 links in all, summing the remaining distance at each call. Binding once and reusing the complete index visited 512. All three still needed 8,702 log gets for 198,389,616 bytes. For the bound handle, increasing the page to 64 reduced total history bytes from 77,558,585 to 1,460,601, including delivery. Across 27 drains, all 1,974 pages matched the complete reader.
+
+Use the head for proven recent positions. For catch-up, prefer reuse of a verified first-parent index within the memory budget. Recheck freshness on each call. Bound both construction and total repeated work before selecting a representation for deep or moving histories. Keep the cursor independent of this choice.
+
 ### Sharing a wakeup
 
 **E1, E5, read:5.** Test a shared wakeup against a periodic poll per waiter. For the shared hint compare two observations of the same unfiltered `now` cursor. The control compares only the head commit. On any signal each waiter polls its own cursor and scope. All waiters still probe after registration and at expiry if idle.
@@ -368,7 +398,7 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 ## Unresolved questions
 
 - Can the managed issuer and the direct operator enforce one active assignment through copy, rollback, concurrent routing and relocation? Test each transport using an old credential and an unbound cursor as controls.
-- Which wait limits and end-to-end deadline preserve immediate read capacity and prompt drains under measured fan-out, missed notifications and slow storage?
+- Which limits on cut construction, waiting and the end-to-end deadline preserve immediate read capacity and prompt drains under fan-out, deep history, cold starts, missed notifications and slow storage?
 - Which deterministic single-image GQ expressions can share the compiler and evaluation path across baseline and feed at bounded cost? Test schema boundaries, edge closure and paging before adding a served selector.
 
 ## Decision log
@@ -389,3 +419,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-29. Test the [same retention boundary](#resuming-after-cleanup) with a cursor, an explicit commit and a page token. A partial change gives no durable progress.
 - 2026-12-30. Test the [observed branch and commit](#capturing-the-query-and-resuming-its-feed) across reuse and restart. Share only [wakeup hints](#sharing-a-wakeup). Keep each waiter's scoped poll and final check.
 - 2026-12-30. Check the [saved proposal](#recovering-a-proposal-after-the-target-moves) after target advancement and name reuse. Bind delivery progress to the destination lifetime even on a successful retry.
+- 2026-12-30. Separate the cost of [building the cut](#what-an-empty-poll-reads) from the commit budget. Measure equivalent positions, repeated polls and branch binding.
