@@ -1027,14 +1027,8 @@ async fn try_proven_pure_insert_history(
     else {
         return Ok(None);
     };
-    let Some((fragments, proven_inserted_rows)) = proven_chain_fragments(
-        &source,
-        &base,
-        [base_pin, base_entry.published_dataset_version],
-        id_field_id,
-        &expected_schema_preorder_ids,
-    )
-    .await
+    let Some((fragments, proven_inserted_rows)) =
+        proven_chain_fragments(&source, &base, id_field_id, &expected_schema_preorder_ids).await
     else {
         return Ok(None);
     };
@@ -1069,38 +1063,50 @@ fn pin_version(entry: &crate::db::DatasetEntry) -> u64 {
 }
 
 fn opened_at_pin(dataset: &Dataset, entry: &crate::db::DatasetEntry) -> bool {
-    let opened = dataset.version().version;
-    opened == entry.published_dataset_version || opened == pin_version(entry)
+    dataset.version_id() == pin_version(entry)
 }
 
-/// Walk the source's commits by `read_version` down to either base pin. Each must be a
-/// certified fenced insert or an index-only commit, which moves no row. Returns the
-/// fragments the base lacks and the number of rows they hold.
+/// Walk the recorded parents to the physical base. A logical publication
+/// counter can coincide with an unrelated linear version. Only the base
+/// itself can terminate the proof, and only detached links can extend it.
 async fn proven_chain_fragments(
     source: &Dataset,
     base: &Dataset,
-    base_pins: [u64; 2],
     id_field_id: i32,
     expected_schema_preorder_ids: &[u32],
 ) -> Option<(Vec<lance_table::format::Fragment>, u64)> {
     let mut dataset = source.clone();
     let mut proven_rows = 0_u64;
     for _ in 0..PURE_INSERT_HISTORY_MAX_VERSIONS {
-        let identity = crate::table_store::StagedTransactionIdentity::recorded_by(&dataset)?;
         crate::instrumentation::record_proven_insert_history_read();
         let transaction = dataset.read_transaction().await.ok()??;
-        let rows = if is_index_only_commit(&transaction, identity.read_version) {
+        if transaction.uuid.is_empty() {
+            return None;
+        }
+        let parent = if transaction.read_version == base.version_id() {
+            None
+        } else if crate::staging::is_detached_version(transaction.read_version) {
+            Some(
+                omnigraph_core::branch_base::checkout(&dataset, transaction.read_version)
+                    .await
+                    .ok()?,
+            )
+        } else {
+            return None;
+        };
+        let expected = parent.as_ref().unwrap_or(base).version_id();
+        let rows = if is_index_only_commit(&transaction, expected) {
             0
         } else {
             certified_insert_absence_rows(
                 &transaction,
-                identity.read_version,
+                expected,
                 id_field_id,
                 expected_schema_preorder_ids,
             )?
         };
         proven_rows = proven_rows.checked_add(rows)?;
-        if base_pins.contains(&transaction.read_version) {
+        let Some(parent) = parent else {
             let base_ids: std::collections::HashSet<u64> = base
                 .manifest
                 .fragments
@@ -1118,10 +1124,8 @@ async fn proven_chain_fragments(
                 rows.checked_add(fragment.physical_rows? as u64)
             })?;
             return (fragment_rows == proven_rows).then_some((fragments, proven_rows));
-        }
-        dataset = omnigraph_core::branch_base::checkout(&dataset, transaction.read_version)
-            .await
-            .ok()?;
+        };
+        dataset = parent;
     }
     None
 }

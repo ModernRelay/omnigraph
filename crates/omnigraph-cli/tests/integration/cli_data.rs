@@ -1096,6 +1096,57 @@ fn blob_put_and_clear_write_receipts_and_refuse_bad_input_before_scope() {
         assert!(server.requests().is_empty());
         server.assert_complete();
     }
+
+    // A served put spools stdin to a bounded temporary file first: input over
+    // the limit is refused before the server is contacted, and an empty input
+    // is sent as an empty body under its exact Content-Length.
+    let served_put = |server: &crate::support::managed_http::IntentApiFixture, stdin: Vec<u8>| {
+        cli()
+            .args([
+                "blob", "put", "node", "Document", "readme", "content", "--target",
+            ])
+            .fixture_target(&server.origin)
+            .args(["--graph", "knowledge", "--json"])
+            .write_stdin(stdin)
+            .output()
+            .unwrap()
+    };
+    let server = crate::support::managed_http::IntentApiFixture::graph(vec![]);
+    let output = served_put(&server, vec![1; 32 * 1024 * 1024 + 1]);
+    assert!(!output.status.success());
+    let refused = parse_stdout_json(&output);
+    assert_eq!(
+        refused["resource_limit"],
+        json!({
+            "resource": "Blob write payload bytes",
+            "limit": 32 * 1024 * 1024,
+            "actual": 32 * 1024 * 1024 + 1,
+        })
+    );
+    assert_eq!(refused["disposition"]["effects"], "none");
+    assert!(server.requests().is_empty());
+    server.assert_complete();
+
+    let receipt = json!({
+        "selector": {"entity": "node", "type": "Document", "id": "readme", "property": "content"},
+        "branch": "main", "kind": "managed", "size": 0, "etag": "\"empty\"", "actor_id": null,
+        "commit": {"graph_commit_id": "written", "graph_branch": "main",
+            "graph_manifest_version": 2, "parent_commit_id": "before",
+            "merged_parent_commit_id": null, "actor_id": null, "created_at": 1,
+            "published": true, "kind": "published"}
+    });
+    let server = crate::support::managed_http::IntentApiFixture::graph(vec![
+        crate::support::managed_http::IntentReply::json(200, receipt),
+    ]);
+    let output = served_put(&server, Vec::new());
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(parse_stdout_json(&output)["size"], 0);
+    let requests = server.workflow_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(requests[0].headers["content-length"], "0");
+    assert!(requests[0].raw_body.is_empty());
+    server.assert_complete();
 }
 
 #[test]

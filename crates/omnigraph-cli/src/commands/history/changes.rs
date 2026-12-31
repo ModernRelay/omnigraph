@@ -72,7 +72,7 @@ pub(crate) async fn run_changes(
             branch,
             cursor,
             start,
-            limit,
+            limits,
             kinds,
             types,
             ops,
@@ -85,7 +85,7 @@ pub(crate) async fn run_changes(
                     .await?;
             let filter = ChangeFilter::from_args(kinds, types, ops);
             let filter = filter.as_args();
-            let pagination = Pagination::from_args(None, limit);
+            let pagination = Pagination::from_args(None, limits);
             if json {
                 let mut output = ChangeFeedJsonStream::new(io::BufWriter::new(&mut *stdout));
                 let mut next_page_token: Option<String> = None;
@@ -96,15 +96,16 @@ pub(crate) async fn run_changes(
                             cursor.as_deref(),
                             start.as_deref(),
                             next_page_token.as_deref(),
-                            pagination.limit(),
+                            pagination.limits,
                             &filter,
                             &settings,
                         )
                         .await?;
-                    next_page_token = page.next_page_token.clone();
+                    next_page_token = page.next_page_token();
                     output.write_page(&page)?;
                     if next_page_token.is_none() {
-                        let _ = output.finish(page.cursor.as_deref(), page.caught_up)?;
+                        let (cursor, caught_up) = page.checkpoint();
+                        let _ = output.finish(cursor, caught_up)?;
                         break;
                     }
                 }
@@ -118,15 +119,16 @@ pub(crate) async fn run_changes(
                             cursor.as_deref(),
                             start.as_deref(),
                             next_page_token.as_deref(),
-                            pagination.limit(),
+                            pagination.limits,
                             &filter,
                             &settings,
                         )
                         .await?;
-                    next_page_token = page.next_page_token.clone();
+                    next_page_token = page.next_page_token();
                     output.write_page(&page)?;
                     if next_page_token.is_none() {
-                        let _ = output.finish(page.cursor.as_deref(), page.caught_up)?;
+                        let (cursor, caught_up) = page.checkpoint();
+                        let _ = output.finish(cursor, caught_up)?;
                         break;
                     }
                 }

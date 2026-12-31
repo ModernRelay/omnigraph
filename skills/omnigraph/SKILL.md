@@ -269,9 +269,8 @@ More: `references/changes.md`, `references/data.md`.
 ## Search
 
 - Full text: `search($d.body, $q)` or `match_text($d.body, $q)` in `match`; the
-  property needs `@index` (or a one-property `@key`). `fuzzy(…)` exists but
-  matches nothing under the default tokenizer today, so do not use it to
-  tolerate typos.
+  property needs `@index` (or a one-property `@key`). `fuzzy($d.body, $q, 1)`
+  tolerates typos; it reads every candidate row's text, so scope it.
 - Ranking goes in `order`: `bm25($d.body, $q)`, `nearest($d.embedding, $v)`
   or `rrf(…)`. `nearest` and `rrf` need `limit N`.
 - `@embed` does not fill vectors; `omnigraph embed` generates them offline.

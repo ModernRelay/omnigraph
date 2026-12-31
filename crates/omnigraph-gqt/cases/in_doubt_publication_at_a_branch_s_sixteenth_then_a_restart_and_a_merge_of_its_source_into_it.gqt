@@ -1,0 +1,89 @@
+# issue: none
+# notes: side's sixteenth publication, whose entry carries the branch's whole row set, loses its acknowledgement and
+# notes: its read-back and answers in doubt, and the process restarts. The insert is in side's log: the first
+# notes: statement merges main, written beside it, into side, and the merge lands over the insert. A second restart
+# notes: keeps every row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- mutate
+branch create side
+--- expect ok
+
+--- loop $i 1 16
+--- mutate branch: side
+query bump($n: I32) { update Person set { age: $n } where name = "alice" }
+--- params
+{"n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- mutate
+query on_main() { insert Person { name: "m", age: 200 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: side
+query in_doubt() { insert Person { name: "d", age: 100 } }
+--- expect error: outcome is in doubt
+
+--- restart
+
+--- mutate
+branch merge main into side
+--- expect outcome: merged
+
+--- query branch: side
+query side_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 15}
+{"p.name": "d", "p.age": 100}
+{"p.name": "m", "p.age": 200}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- restart
+
+--- query branch: side
+query cold_side_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 15}
+{"p.name": "d", "p.age": 100}
+{"p.name": "m", "p.age": 200}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- query
+query cold_main_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "m", "p.age": 200}
+--- expect shape
+p.name: String
+p.age: I32

@@ -10,7 +10,7 @@ for nearest-neighbor ordering.
 |---|---|
 | `nearest($d.embedding, $q)` | Rank vectors by L2 distance. `$q` may be a vector or text that the configured embedding provider converts to a vector. |
 | `search($d.body, $q)` | Full-text token search. |
-| `fuzzy($d.body, $q [, max_edits])` | Full-text search with edit-distance tolerance. |
+| `fuzzy($d.body, $q [, max_edits])` | Full-text search that tolerates typing errors: up to `max_edits` edits per term. |
 | `match_text($d.body, $q)` | Match a full-text query in a `match` block. |
 | `bm25($d.body, $q)` | BM25 relevance score. |
 | `rrf(rank_a, rank_b [, k])` | Fuse two rankings with Reciprocal Rank Fusion. The default `k` is 60. |
@@ -25,10 +25,15 @@ must also be non-null; vector elements must convert to finite F32 values.
 Filters in the `match` block are applied before ranking, so `limit 10` means the
 top ten matches that satisfy the graph and property filters.
 
-A `bm25()` ordering reads every match before applying the final limit. Scores
-include statistics from indexed and newly appended rows, so an append can
-change the scores and order of earlier matches. Equal scores are ordered by
-entity identity even beyond the first search candidates. When a traversal
+A `bm25()` ordering reads every match before applying the final limit. Each
+live text that yields at least one term on the ranked property contributes to
+the corpus, even if it has no query terms. A null, empty text or text made
+up entirely of stop words contributes nothing. Scores depend on the size of
+the corpus, the lengths of its texts and how many contain each query term.
+A write can change the scores and order of other matches. A deleted or
+replaced text no longer counts. Rebuilding or optimizing an index leaves
+scores unchanged. Entity identity breaks any remaining ties, even beyond
+the first search candidates. When a traversal
 constrains the ranked variable, the scan first takes the entities that can
 satisfy the traversal's first hop: those with a neighbor over its edge, and
 when the traversal is a single hop whose destination carries a property
@@ -82,6 +87,19 @@ prevents Lance's centroid-distance heuristic from expanding a small search
 across the entire index; larger values can improve recall at the cost of
 latency and object-store I/O.
 
+To rank every candidate exactly, set `ann_nprobes` to `0`: the scan then
+searches every partition, or scores every row without the index, and the read
+reports `exhaustive: true`. Under a positive cap the scan can stop with
+partitions unread once it has `limit` candidates.
+
+When several entities tie at the distance of the last place, the query's order
+decides which of them `limit` keeps: the keys written after `nearest(...)`,
+then the entity ids, never the order the rows were stored in. Inside `rrf(...)`
+and under an aggregate the smaller ids take the last places of the `nearest`
+window. A capped scan chooses among the entities it searched. The scan reads
+every entity of that tie, so a tie of very many (thousands of equal vectors) can
+exceed `query_memory_bytes` and is then refused.
+
 A capped scan that returns fewer candidates than requested with partitions
 left unread is rerun with the cap raised four-fold, then without a cap, until
 the candidates are found or the index is exhausted. A scan that ended short
@@ -99,12 +117,12 @@ property filter included, when few entities
 can (the same gate `rrf()` and `bm25()` use), and ranks only those. A `nearest()` arm
 inside `rrf()` is a top-k window: the arm's scan widens its own cap, but a
 traversal that drops the arm's rows shortens the fused answer. As with every
-IVF search, a full candidate count does not make the ANN ranking exact; the
-cap remains a recall/latency tradeoff.
+IVF search, a full candidate count under a cap does not make the ANN ranking
+exact; the cap remains a recall/latency tradeoff.
 
 | Setting or variable | Meaning |
 |---|---|
-| `ann_nprobes` ([session setting](../queries/index.md#session-settings), `request` scope; process default `OMNIGRAPH_ANN_NPROBES`) | Partition cap per index delta of a `nearest` scan; default 20, `0` removes the cap, an invalid value refuses startup |
+| `ann_nprobes` ([session setting](../queries/index.md#session-settings), `request` scope; process default `OMNIGRAPH_ANN_NPROBES`) | Partition cap per index delta of a `nearest` scan; default 20, `0` searches every partition, an invalid value refuses startup |
 | `OMNIGRAPH_RRF_GATE_RATIO` | Fraction of the ranked type below which a traversal-constrained `nearest` or `rrf()` prefilters its scan; default 0.10, `0` turns the gate off, an invalid value is the default |
 | `OMNIGRAPH_RRF_GATE_MAX_IDS` | Largest eligible set the gate pushes into the scan; default 100000, `0` turns the gate off, an invalid value is the default |
 | `rrf_plan` ([session setting](../queries/index.md#session-settings), `process` scope; process default `OMNIGRAPH_RRF_PLAN`) | `auto` (default), `force_prefilter`, or `force_postfilter`, for diagnosis. On a traversal-constrained `nearest`, `force_postfilter` can leave `limit` unfilled and `force_prefilter` ranks the eligible entities regardless of the size threshold |
@@ -125,6 +143,20 @@ enum, compare its values with `=` instead. The check reads only the schema.
 a standalone call or compare the call to literal `true` with `=`. Other
 comparisons, including `= false`, `!= true`, a Boolean parameter, and a
 call on the right side, are refused at type checking (`T38`).
+
+`fuzzy` keeps an entity when one term of its text is within `max_edits` of one
+term of the query. The index's analyzer gives both lists of terms, so letter
+case costs no edit, and the edits are counted on the stem: `"Introductio"` is
+two edits from `introduct`, the stem of `"Introduction"`. One edit inserts,
+deletes or substitutes one character, so two swapped letters are two edits. A
+larger `max_edits` never drops a match, and every matching entity is returned,
+whether or not the index covers it. An edit count close to a term's length
+matches almost any term, so keep it at 1 or 2.
+
+A `fuzzy` call does not search the index. It reads the property's text of every
+entity that the other filters keep, so add a filter on a large type. A query
+with more than 256 distinct terms is refused (HTTP `413`, `resource_limit`
+naming `fuzzy_query_terms`).
 
 Separate `not` blocks may reuse a local variable name for different node
 types. Each full-text call uses the index on the type and property bound
@@ -232,7 +264,7 @@ match, so it is always exhaustive. A `nearest` search is exhaustive when it
 searched every partition of the vector index, scored every row without one,
 or returned every row it admitted. It is `false` when the `ann_nprobes` cap
 left partitions unsearched, so a nearer row may exist; raising the cap
-searches more. An `rrf(...)` is exhaustive when its `nearest` arm is.
+searches more, and `ann_nprobes = 0` searches everything. An `rrf(...)` is exhaustive when its `nearest` arm is.
 
 `score_columns` lists the returned columns that hold the ranking's own
 score, in return order. Two columns that return one score both appear; a

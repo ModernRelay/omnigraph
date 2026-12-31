@@ -344,11 +344,9 @@ impl Requirements {
         Ok(())
     }
 
-    /// Every written binding is read with its type: a node binding by a scan
-    /// (or a pushed-down count) of its node type, an edge binding by the
-    /// traversal that names it over its edge types; every traversal the query
-    /// writes runs once with its endpoints, edge selection, endpoint types,
-    /// hop bounds and edge binding, and no other traversal runs.
+    /// Every written binding is read with its type (a node by a scan or a
+    /// pushed-down count, an edge by the traversal naming it); every written
+    /// traversal runs once, in either orientation, and no other traversal runs.
     fn check_bindings(&self, plan: &PhysicalPlan, nodes: &[NodeId]) -> Result<(), ValidationError> {
         for (name, bound) in &self.bindings {
             let found = nodes.iter().any(|id| match (plan.node(*id), bound) {
@@ -407,11 +405,17 @@ impl Requirements {
                 continue;
             };
             let position = required.iter().position(|traversal| {
-                traversal.src == *src
+                let written = traversal.src == *src
                     && traversal.dst == *dst
                     && traversal.edges == *edges
                     && traversal.src_type == *src_type
-                    && traversal.dst_type == *dst_type
+                    && traversal.dst_type == *dst_type;
+                let reversed = traversal.src == *dst
+                    && traversal.dst == *src
+                    && traversal.edges.reversed() == *edges
+                    && traversal.src_type == *dst_type
+                    && traversal.dst_type == *src_type;
+                (written || reversed)
                     && traversal.min_hops == *min_hops
                     && traversal.max_hops == *max_hops
                     && traversal.edge_binding == *edge_binding

@@ -42,6 +42,7 @@ macro_rules! passes {
 
 passes! {
     Resolve => "resolve", Rewrite;
+    JoinOrder => "join_order", Rewrite;
     PredicatePushdown => "predicate_pushdown", Rewrite;
     AggregatePushdown => "aggregate_pushdown", Rewrite;
     ProjectionPushdown => "projection_pushdown", Rewrite;

@@ -1,4 +1,5 @@
 pub(crate) mod candidate_scan;
+mod delivery;
 pub(crate) mod enumerate;
 pub(crate) mod feed;
 pub(crate) mod fingerprint;
@@ -7,6 +8,11 @@ pub(crate) mod row_compare;
 pub(crate) mod row_identity;
 pub(crate) mod token;
 
+pub use delivery::{
+    ChangeBlockSink, DiffRange, PreparedBlock, PreparedChangeFeed, PreparedChanges,
+    PreparedCommitChanges, PreparedDiff,
+};
+pub use enumerate::{ChangeView, ImageView};
 pub use model::{
     BranchReadAnswer, CHANGE_FEED_DEFAULT_COMMITS_PER_POLL, CHANGE_FEED_MAX_COMMITS_PER_POLL,
     COMMIT_CHANGES_DEFAULT_BYTES, COMMIT_CHANGES_DEFAULT_CHANGES, COMMIT_CHANGES_MAX_BYTES,

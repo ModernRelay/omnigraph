@@ -3,7 +3,7 @@
 # notes: A branch forked from main while main's tail stands past its newest checkpoint reads the same rows cold as
 # notes: warm: the fork's first entry stands on the source's fold, not on the source's checkpoint version alone, so
 # notes: a reopen folds the fork over every publication of main up to the fork, and the fork's own writes over
-# notes: that. `branch delete` ends the branch in the log's map, and a branch created again under the name starts
+# notes: that. `branch delete` ends the branch's log with its tombstone, and a branch created again under the name starts
 # notes: from main's rows, without the deleted lifetime's own write.
 
 --- runner

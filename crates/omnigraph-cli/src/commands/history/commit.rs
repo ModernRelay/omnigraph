@@ -107,7 +107,7 @@ pub(crate) async fn run_commit(
         }
         CommitCommand::Changes {
             commit_id,
-            limit,
+            limits,
             page_token,
             kinds,
             types,
@@ -121,14 +121,20 @@ pub(crate) async fn run_commit(
                     .await?;
             let filter = ChangeFilter::from_args(kinds, types, ops);
             let filter = filter.as_args();
-            let pagination = Pagination::from_args(page_token, limit);
-            if let Pagination::One { token, limit } = &pagination {
+            let pagination = Pagination::from_args(page_token, limits);
+            if let Some(token) = &pagination.token {
                 // An explicit token is the raw one-page escape hatch.
                 let page = client
-                    .commit_changes_page(&commit_id, Some(token), *limit, &filter, &settings)
+                    .commit_changes_page(
+                        &commit_id,
+                        Some(token),
+                        pagination.limits,
+                        &filter,
+                        &settings,
+                    )
                     .await?;
                 if json {
-                    write_json(&page, stdout)?;
+                    crate::output::write_change_page_json(&page, stdout)?;
                 } else {
                     write_commit_changes_human(&page, stdout)?;
                 }
@@ -140,12 +146,12 @@ pub(crate) async fn run_commit(
                         .commit_changes_page(
                             &commit_id,
                             next_page_token.as_deref(),
-                            pagination.limit(),
+                            pagination.limits,
                             &filter,
                             &settings,
                         )
                         .await?;
-                    next_page_token = page.next_page_token.clone();
+                    next_page_token = page.next_page_token();
                     output.write_page(&page)?;
                     if next_page_token.is_none() {
                         break;
@@ -160,12 +166,12 @@ pub(crate) async fn run_commit(
                         .commit_changes_page(
                             &commit_id,
                             next_page_token.as_deref(),
-                            pagination.limit(),
+                            pagination.limits,
                             &filter,
                             &settings,
                         )
                         .await?;
-                    next_page_token = page.next_page_token.clone();
+                    next_page_token = page.next_page_token();
                     output.write_page(&page)?;
                     if next_page_token.is_none() {
                         break;

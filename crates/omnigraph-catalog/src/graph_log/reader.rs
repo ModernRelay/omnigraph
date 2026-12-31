@@ -1,13 +1,13 @@
 //! The graph log's reader: the second implementation of the reader seam's
 //! trait, selected for the graphs of a process told the log. The dataset a read hands
 //! it is the branch's anchor, the `__manifest` dataset whose version stands
-//! still under the log; the number a read asks for is a position, and the rows
-//! are the entry at that position folded over its snapshot, with a chain
-//! version that landed above the entry's base (a branch row, a cold fragment,
-//! a schema contract, whose entry was lost) folded in as the publisher folds it.
-//! One log store state per control session and graph root, shared with the
-//! commit point of the same session, so a read in the branch's owner costs no
-//! request while the owner holds the tail.
+//! still under the log; the number a read asks for is a position of the
+//! branch's log, and the rows are the entry at that position folded over its
+//! snapshot, with a chain version that landed above the entry's base (a branch
+//! row, a cold fragment, a schema contract, whose entry was lost) folded in as
+//! the publisher folds it. One log store state per control session, graph root
+//! and branch, shared with the commit point of the same session, so a read in
+//! the branch's owner costs no request while the owner holds the tail.
 
 use std::sync::Arc;
 
@@ -17,13 +17,17 @@ use lance::Dataset;
 use lance::dataset::refs::BranchIdentifier;
 use lance_table::format::Fragment;
 
-use super::log::{LogStore, SharedLogStore, drained_through, rows_over_landed};
+use super::log::{LogStore, SharedLogStore, checkpoint_of, drained_through, rows_over_landed};
 use super::publisher::GraphLogCommit;
 use crate::error::{OmniError, Result};
 use crate::reader_seam::{ManifestRowsReader, OnBranch, Resolved};
 use crate::state::{
     self, ChainReader, LineageRegistry, ManifestRows, SchemaContractHead, SchemaContractRow,
 };
+
+/// How many sources up a branch's line a number is looked for: a longer line
+/// is a log that names itself as a source.
+const FORK_LINE: usize = 4096;
 
 /// The reader of one graph's log for one session.
 pub(crate) struct LogReader {
@@ -48,90 +52,141 @@ impl LogReader {
     }
 
     /// The entry at the position `number` with the anchor opened at the
-    /// version it stands on; a `branch` the caller named is the entry's own.
+    /// version it stands on. A number below the first entry of `branch` is its
+    /// source's, as a version at or below a fork point is on the chain, and is
+    /// looked up in the source's log, and so on up the branch's line.
     pub(crate) async fn resolve(&self, branch: OnBranch<'_>, number: u64) -> Result<Resolved> {
-        let store = self.store().await?;
-        let Some(entry) = store.entry_at(number).await? else {
+        let mut store = self.store_of(branch).await?;
+        for _ in 0..FORK_LINE {
+            if let Some(entry) = store.entry_at(number).await? {
+                let dataset = crate::layout::open_manifest_dataset_native_at_with_session(
+                    &self.root_uri,
+                    entry.native_branch.as_deref(),
+                    entry.base_version,
+                    &self.session,
+                )
+                .await?;
+                return Ok(Resolved {
+                    dataset,
+                    at: number,
+                });
+            }
             if store.origin().is_none() {
                 store.newest_entry().await?;
             }
-            return match (store.origin(), store.known_newest()) {
+            let first = match (store.origin(), store.known_tail()) {
                 (Some(origin), Some(newest)) if number >= origin && number <= newest => {
-                    Err(OmniError::HistoricalVersionReclaimed {
+                    return Err(OmniError::HistoricalVersionReclaimed {
                         published_dataset_version: number,
-                    })
+                    });
+                }
+                (Some(origin), _) if number < origin => store.entry_at(origin).await?,
+                _ => None,
+            };
+            match first {
+                Some(first) if first.base_branch != first.native_branch => {
+                    store = self.store.of(first.base_branch.as_deref()).await?;
                 }
                 _ => {
-                    let dataset = crate::layout::open_manifest_dataset_at_with_session(
-                        &self.root_uri,
-                        branch.name(),
-                        number,
-                        &self.session,
-                    )
-                    .await?;
-                    Ok(Resolved {
+                    let (root, session) = (&self.root_uri, &self.session);
+                    let dataset = match branch {
+                        OnBranch::Native(native) => {
+                            crate::layout::open_manifest_dataset_native_at_with_session(
+                                root,
+                                Some(native),
+                                number,
+                                session,
+                            )
+                            .await?
+                        }
+                        OnBranch::Main | OnBranch::Named(_) => {
+                            crate::layout::open_manifest_dataset_at_with_session(
+                                root,
+                                branch.name(),
+                                number,
+                                session,
+                            )
+                            .await?
+                        }
+                    };
+                    return Ok(Resolved {
                         dataset,
                         at: number,
-                    })
+                    });
                 }
-            };
-        };
-        let native_logical = entry
-            .native_branch
-            .as_deref()
-            .map(crate::branch_names::logical_branch_name);
-        if branch != OnBranch::Any && branch.name() != native_logical {
-            return Err(OmniError::manifest_read_set_changed(
-                "log_position_branch",
-                Some(branch.name().unwrap_or("main").to_string()),
-                Some(native_logical.unwrap_or("main").to_string()),
-            ));
+            }
         }
-        let dataset = crate::layout::open_manifest_dataset_native_at_with_session(
-            &self.root_uri,
-            entry.native_branch.as_deref(),
-            entry.base_version,
-            &self.session,
-        )
-        .await?;
-        Ok(Resolved {
-            dataset,
-            at: number,
-        })
+        Err(OmniError::manifest_internal(format!(
+            "the graph log at '{}' names more than {FORK_LINE} sources above one branch",
+            self.root_uri
+        )))
     }
 
-    async fn store(&self) -> Result<&Arc<LogStore>> {
-        self.store.get_or_open().await
+    /// The log of `branch`: a logical name is the live branch the
+    /// registrations name.
+    async fn store_of(&self, branch: OnBranch<'_>) -> Result<Arc<LogStore>> {
+        match branch {
+            OnBranch::Main => self.store.of(None).await,
+            OnBranch::Native(native) => self.store.of(Some(native)).await,
+            OnBranch::Named(logical) => {
+                let dataset = crate::layout::open_manifest_dataset_with_session(
+                    &self.root_uri,
+                    Some(logical),
+                    &self.session,
+                )
+                .await?;
+                self.store.of(dataset.manifest().branch.as_deref()).await
+            }
+        }
     }
 
-    /// The rows at the position `at` over `dataset`, the branch's anchor, with
-    /// the contract's text when `with_contract`; an anchor version above the
-    /// entry's base that folds the log through `at` is the head itself.
+    /// The refusal of a read at `at`, a position the branch's log does not
+    /// hold; for a log with no entry at all it names the layout of one log a
+    /// graph when the root holds that.
+    async fn no_entry(&self, store: &LogStore, at: u64) -> OmniError {
+        let root = &self.root_uri;
+        let missing = format!("the graph log at '{root}' holds no entry at position {at}");
+        let of_no_branch = match store.origin() {
+            Some(_) => Ok(false),
+            None => store.holds_entries_of_no_branch().await,
+        };
+        match of_no_branch {
+            Ok(false) => OmniError::manifest_internal(missing),
+            Ok(true) => OmniError::manifest_internal(format!(
+                "{missing}: its entries lie directly under `__log/entries/`, the layout of one \
+                 log a graph, and this build reads a branch's log under `__log/entries/<branch>/`"
+            )),
+            Err(unlisted) => unlisted,
+        }
+    }
+
+    /// The rows at the position `at` over `dataset`, the branch's anchor. An
+    /// entry's rows carry the contract's text always; a version above the entry's
+    /// base, a checkpoint apart, is scanned with it only when `with_contract`.
     async fn rows_at(
         &self,
         dataset: &Dataset,
         at: u64,
         with_contract: bool,
     ) -> Result<ManifestRows> {
-        let store = self.store().await?;
+        let store = self.store.of(dataset.manifest().branch.as_deref()).await?;
         let Some(entry) = store.entry_at(at).await? else {
             if store.origin().is_none() {
                 store.newest_entry().await?;
             }
-            return match (store.origin(), store.known_newest()) {
+            return match (store.origin(), store.known_tail()) {
                 (Some(origin), Some(newest)) if at >= origin && at <= newest => {
                     Err(OmniError::HistoricalVersionReclaimed {
                         published_dataset_version: at,
                     })
                 }
                 (Some(origin), _) if at < origin => chain_rows(dataset, at, with_contract).await,
-                _ => Err(OmniError::manifest_internal(format!(
-                    "the graph log at '{}' holds no entry at position {at}",
-                    self.root_uri
-                ))),
+                _ => Err(self.no_entry(&store, at).await),
             };
         };
-        let mut rows = match dataset.version().version > entry.base_version {
+        let landed_above =
+            dataset.version().version > entry.base_version && checkpoint_of(dataset).is_none();
+        let mut rows = match landed_above {
             true => {
                 let scanned = chain_rows(dataset, dataset.version().version, with_contract).await?;
                 match drained_through(dataset) == Some(at) {
@@ -164,8 +219,7 @@ pub(crate) async fn newest_incarnation(
     active_branch: Option<&str>,
     main: Option<&Dataset>,
 ) -> Result<crate::ManifestIncarnation> {
-    let native = dataset.manifest().branch.clone();
-    let Some(position) = store.probe_tail(native.as_deref()).await? else {
+    let Some(position) = store.probe_tail().await? else {
         return crate::probe_dataset_latest_incarnation(dataset, active_branch, main).await;
     };
     let branch_identifier = match (active_branch, main) {
@@ -268,7 +322,8 @@ impl ManifestRowsReader for LogReader {
             native.as_deref(),
         )
         .await?;
-        newest_incarnation(self.store().await?, dataset, active_branch, main).await
+        let store = self.store.of(native.as_deref()).await?;
+        newest_incarnation(&store, dataset, active_branch, main).await
     }
 
     async fn opened_at(&self, dataset: &Dataset) -> Result<u64> {
@@ -276,10 +331,18 @@ impl ManifestRowsReader for LogReader {
             return ChainReader.opened_at(dataset).await;
         }
         let native = dataset.manifest().branch.clone();
+        GraphLogCommit::settle_owed(
+            &self.root_uri,
+            &self.session,
+            &self.store,
+            native.as_deref(),
+        )
+        .await?;
         Ok(self
-            .store()
+            .store
+            .of(native.as_deref())
             .await?
-            .probe_tail(native.as_deref())
+            .probe_tail()
             .await?
             .unwrap_or(dataset.version().version))
     }

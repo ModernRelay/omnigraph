@@ -394,9 +394,9 @@ impl UniverseScenario<Resources> for JobWhileBusy {
     }
 }
 
-/// Twenty Lance jobs each submitted from a task of the universe's own blocking
-/// pool, as a query operator's body submits one; counts how many had ended by
-/// the time the task that awaited the blocking task was polled again.
+/// Twenty 2 ms Lance jobs, each from a task of the universe's own blocking pool
+/// as an operator's body submits one. A task waits for its handle's first poll.
+/// Counts the jobs ended at the next poll: a job no hook waited for still runs.
 #[derive(Clone, Copy, Debug)]
 struct JobsFromBlockingPool;
 
@@ -407,8 +407,19 @@ impl UniverseScenario<Resources> for JobsFromBlockingPool {
         resources.value.set(resources.value.get() + 1);
         let mut ended = 0;
         for _ in 0..20 {
-            let job = tokio::task::spawn_blocking(|| {
-                lance_core::utils::tokio::spawn_cpu(|| Ok::<(), std::convert::Infallible>(()))
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let mut blocking = tokio::task::spawn_blocking(move || {
+                let _ = gate.recv();
+                lance_core::utils::tokio::spawn_cpu(|| {
+                    std::thread::sleep(Duration::from_millis(2));
+                    Ok::<(), std::convert::Infallible>(())
+                })
+            });
+            let mut release = Some(release);
+            let job = std::future::poll_fn(|cx| {
+                let polled = std::pin::Pin::new(&mut blocking).poll(cx);
+                drop(release.take());
+                polled
             })
             .await
             .expect("the blocking task ran");

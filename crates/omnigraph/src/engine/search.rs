@@ -47,6 +47,17 @@ pub(super) struct NearestTarget {
     pub(super) property: String,
     pub(super) vector: Vec<f32>,
     pub(super) k: usize,
+    pub(super) ties: BoundaryTies,
+}
+
+/// What a `nearest` scan returns when rows tie at the `k`-th distance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BoundaryTies {
+    /// Exactly `k` rows, the tie going to the smaller ids.
+    CutById,
+    /// Every row at the `k`-th distance: the consumer has other keys to
+    /// choose by.
+    Keep,
 }
 
 /// `bm25($v.property, q)` as one scan runs it: the bound query text.
@@ -228,22 +239,22 @@ pub(crate) struct ProbeAttempt {
     pub(crate) maximum_nprobes: Option<usize>,
     /// The attempt scored every admitted row (`use_index(false)`).
     pub(crate) flat: bool,
-    /// Rows the attempt returned.
+    /// Rows of the window the attempt filled.
     pub(crate) rows: usize,
 }
 
 /// One nearest scan as `execute_node_scan`'s ladder left it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct NearestScanReport {
-    /// Rows the scan returned.
+    /// Rows of the window the scan filled, at most `k`: rows kept beyond it
+    /// for a tie at its last place are not counted.
     pub(super) rows: usize,
-    /// Candidates the scan asked for.
+    /// The window's size.
     pub(super) k: usize,
     /// The probe cap the scan ran under; `None` is uncapped.
     pub(super) maximum_nprobes: Option<usize>,
-    /// The scan holds every row Lance could return for this query: it ran
-    /// as the flat exact kNN (every admitted row scored), or it returned
-    /// every row the gate's `id IN` list admits (`rows >= known_matches`).
+    /// Every admitted candidate is in the window, including any ties kept for
+    /// the final sort. A wider scan cannot replace rows lost to a later filter.
     pub(super) exhausted: bool,
     /// Live rows in the ranked type (`count_rows`, deletions excluded): the
     /// `k` of the overfetch loop's exact pass.
@@ -833,20 +844,28 @@ pub(crate) fn is_positive_search_filter(filter: &IRExpr) -> bool {
     )
 }
 
-/// The full-text query of a scan's search conjunct; `None` for every other
-/// conjunct. A search call in any other comparison, or one whose property or
-/// query text does not resolve, is refused by the root and dependent scans alike.
-pub(crate) fn search_filter_query(
-    filter: &IRExpr,
-    params: &ParamMap,
-) -> Result<Option<lance_index::scalar::FullTextSearchQuery>> {
+/// What answers a scan's search conjunct.
+#[derive(Debug)]
+pub(crate) enum SearchFilter {
+    /// `search` and `match_text`: Lance's full-text search, over the index and
+    /// the rows it does not cover.
+    Index(lance_index::scalar::FullTextSearchQuery),
+    /// `fuzzy`: a predicate on the row's own value
+    /// ([`omnigraph_core::fts_fuzzy`]).
+    Row(datafusion::prelude::Expr),
+}
+
+/// The answer to a scan's search conjunct; `None` for every other conjunct. A
+/// search call in any other comparison, or one whose property or query text
+/// does not resolve, is refused by the root and dependent scans alike.
+pub(crate) fn search_filter(filter: &IRExpr, params: &ParamMap) -> Result<Option<SearchFilter>> {
     let Some(call) = search_call(filter) else {
         return Ok(None);
     };
     if is_positive_search_filter(filter)
-        && let Some(query) = build_fts_query(call, params)?
+        && let Some(answer) = build_search_filter(call, params)?
     {
-        return Ok(Some(query));
+        return Ok(Some(answer));
     }
     Err(OmniError::manifest(format!(
         "unsupported search filter `{filter}`: a scan answers search(), fuzzy() and \
@@ -919,11 +938,12 @@ pub(super) fn next_probe_budget(
 pub(super) enum LadderStep {
     /// The batches are final.
     Stop,
-    /// The IVF scan holds prefilter-admitted rows at `_distance = +inf`:
-    /// every matching row is here but out of `nearest` order. Rescan once as
-    /// the flat exact kNN over the admitted rows, uncapped.
+    /// Rescan once as the flat exact kNN over the admitted rows: the IVF scan
+    /// holds prefilter-admitted rows at `_distance = +inf`, out of `nearest`
+    /// order, or it ran without a cap and did not prove that it scored every
+    /// admitted row.
     FlatRescan,
-    /// Rescan with no cap: the ladder's last rung (`summary_missing:
+    /// Rescan with no cap: the ladder's last probe rung (`summary_missing:
     /// false`), or the fail-closed rescan of a capped short scan whose
     /// execution summary lacks the partition counters (`true`).
     RescanUncapped { summary_missing: bool },
@@ -951,7 +971,12 @@ pub(super) fn ladder_step(
         return LadderStep::FlatRescan;
     }
     let Some(maximum) = maximum else {
-        return LadderStep::Stop;
+        let covered = scored_every_row(rows, known_matches, dataset_rows, summary);
+        return if covered || !policy.flat_rescan_on_unreached {
+            LadderStep::Stop
+        } else {
+            LadderStep::FlatRescan
+        };
     };
     if rows >= k {
         return LadderStep::Stop;
@@ -991,6 +1016,28 @@ pub(super) fn ladder_step(
             summary_missing: false,
         },
     }
+}
+
+/// Whether an index scan that left no row at `+inf` scored every row it
+/// admitted. The scan uses a vector index only when it is IVF_FLAT by L2,
+/// which scores every row of a partition it searches exactly, so searching
+/// every ranked partition is enough; Lance reports neither partition counter
+/// when no index covers the column and it scores every row flat. `rows` is
+/// what Lance returned, not the window cut from it.
+pub(super) fn scored_every_row(
+    rows: usize,
+    known_matches: Option<usize>,
+    dataset_rows: Option<u64>,
+    summary: Option<(Option<u64>, Option<u64>)>,
+) -> bool {
+    let every_partition = match summary {
+        Some((None, None)) => true,
+        Some((Some(searched), Some(ranked))) => searched >= ranked,
+        Some((Some(_), None)) | Some((None, Some(_))) | None => false,
+    };
+    every_partition
+        || known_matches.is_some_and(|matches| rows >= matches)
+        || dataset_rows.is_some_and(|count| rows as u64 >= count)
 }
 
 /// Whether any row of a nearest scan carries `_distance = +inf`: Lance's
@@ -1227,11 +1274,43 @@ mod ann_probe_budget_tests {
 
     /// Rust test: a short IVF scan needs a trained index; no `.gqt` fixture has one.
     #[test]
-    fn ladder_stops_without_a_cap() {
-        assert_eq!(
-            ladder_step(POLICY, 3, 10, None, None, false, IVF_SHORT, None, None),
-            LadderStep::Stop
-        );
+    fn an_uncapped_scan_stops_only_when_it_scored_every_row() {
+        let step = |rows, known_matches, dataset_rows, summary| {
+            ladder_step(
+                POLICY,
+                rows,
+                10,
+                known_matches,
+                dataset_rows,
+                false,
+                summary,
+                None,
+                None,
+            )
+        };
+        for rows in [3, 10] {
+            for unproven in [
+                IVF_SHORT,
+                Some((Some(1), None)),
+                Some((None, Some(8))),
+                None,
+            ] {
+                assert_eq!(
+                    step(rows, None, Some(1_000), unproven),
+                    LadderStep::FlatRescan,
+                    "{rows} rows, summary {unproven:?}"
+                );
+            }
+            for proven in [Some((Some(8), Some(8))), Some((None, None))] {
+                assert_eq!(
+                    step(rows, None, Some(1_000), proven),
+                    LadderStep::Stop,
+                    "{rows} rows, summary {proven:?}"
+                );
+            }
+            assert_eq!(step(rows, Some(rows), None, None), LadderStep::Stop);
+            assert_eq!(step(rows, None, Some(rows as u64), None), LadderStep::Stop);
+        }
     }
 
     /// Rust test: a probe-capped scan needs a trained IVF index; no `.gqt` fixture has one.
@@ -1436,12 +1515,11 @@ mod ann_probe_budget_tests {
 
 #[cfg(test)]
 mod typed_search_value_tests {
-    use super::{NearestQuery, resolve_nearest_query, resolve_rrf_k, search_filter_query};
+    use super::{NearestQuery, SearchFilter, resolve_nearest_query, resolve_rrf_k, search_filter};
     use crate::engine::scan::{
-        build_fts_query, resolve_to_int, resolve_to_string, scan_output_schema,
+        build_search_filter, resolve_to_int, resolve_to_string, scan_output_schema,
     };
     use crate::engine::search::SearchMode;
-    use lance_index::scalar::inverted::query::FtsQuery;
     use omnigraph_compiler::catalog::build_catalog;
     use omnigraph_compiler::ir::{IRExpr, ParamMap};
     use omnigraph_compiler::query::ast::{CompOp, Literal};
@@ -1488,11 +1566,14 @@ mod typed_search_value_tests {
         for (max_edits, expected) in [(Some(widened_integer(1)), 1), (None, 2)] {
             let call = fuzzy(max_edits);
             call.check_types().unwrap();
-            let FtsQuery::Match(query) = build_fts_query(&call, &params).unwrap().unwrap().query
+            let Some(SearchFilter::Row(predicate)) = build_search_filter(&call, &params).unwrap()
             else {
-                panic!("expected fuzzy match query");
+                panic!("expected a fuzzy row predicate");
             };
-            assert_eq!(query.fuzziness, Some(expected));
+            assert_eq!(
+                predicate,
+                omnigraph_core::fts_fuzzy::predicate("text", "needle", expected).unwrap()
+            );
         }
     }
 
@@ -1536,7 +1617,7 @@ mod typed_search_value_tests {
                 CompOp::Eq,
                 IRExpr::Literal(Literal::Bool(true), scalar(ScalarType::Bool, false)),
             );
-            assert!(search_filter_query(&filter, &params).is_err());
+            assert!(search_filter(&filter, &params).is_err());
             assert!(
                 scan_output_schema(
                     "Doc",
@@ -1553,7 +1634,7 @@ mod typed_search_value_tests {
         let zero = IRExpr::Literal(Literal::Integer(0), scalar(ScalarType::I64, false));
         assert!(resolve_rrf_k(Some(&zero), &params).is_err());
         assert!(
-            build_fts_query(&fuzzy(Some(zero)), &params)
+            build_search_filter(&fuzzy(Some(zero)), &params)
                 .unwrap()
                 .is_some()
         );

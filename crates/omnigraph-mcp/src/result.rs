@@ -68,6 +68,27 @@ impl Encoded {
         })
     }
 
+    /// Consume a host's streamed JSON under the same cap as [Self::new].
+    /// Release each leased frame before polling for the next. The first
+    /// over-budget frame ends delivery without requesting more data.
+    pub async fn from_json_body(mut body: axum::body::Body) -> Result<Self, axum::Error> {
+        use axum::body::HttpBody;
+        use std::io::Write;
+        let mut bytes = LimitedBytes(Vec::new());
+        while let Some(frame) =
+            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
+        {
+            if let Some(data) = frame?.data_ref()
+                && bytes.write_all(data).is_err()
+            {
+                return Ok(Self(Err(Unencoded::OverCap)));
+            }
+        }
+        Ok(Self(
+            serde_json::from_slice(&bytes.0).map_err(|_| Unencoded::Invalid),
+        ))
+    }
+
     /// The encoded value, or the refusal for a value that has none: `over`
     /// for one past the cap, which the caller picks by the size rule.
     pub(crate) fn value(self, over: ProtocolError) -> Result<Value, ProtocolError> {

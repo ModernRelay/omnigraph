@@ -79,7 +79,9 @@ ascending distance and `bm25` by descending relevance; secondary keys follow
 the score, then entity IDs break ties. This order also holds through traversals.
 A `bm25` ordering reads every text match before the final sort, so equal-score
 rows at a `limit` cutoff are chosen by the secondary keys and then entity ID,
-not by scan order.
+not by scan order. Entities tied at the last `nearest` distance are chosen the
+same way; a `nearest` window inside `rrf` or under an aggregate keeps the
+smaller IDs.
 
 Omit a direction on a search key: a relevance ranking orders most relevant
 first, so `asc` on a `bm25(...)` or `rrf(...)` key is refused at type checking
@@ -103,6 +105,10 @@ provider embeds it at query time. When `@embed(..., model=...)` records a
 model, the resolved provider model must match it exactly.
 
 ### BM25 text ranking
+
+Each live text on the ranked property that yields at least one term affects
+the corpus, even when it does not match. A write can change other scores.
+Rebuilding or optimizing an index leaves them unchanged.
 
 ```gq
 query top_titles($q: String) {
@@ -164,7 +170,8 @@ line, `POST /query`, stored-query calls):
 
 `order` is `ascending` for a `nearest` distance and `descending` for a `bm25`
 or fused score. `exhaustive: false` means the `ann_nprobes` cap left
-partitions unsearched, so a nearer row may exist (raise `ann_nprobes`); `bm25`
+partitions unsearched, so a nearer row may exist (raise `ann_nprobes`, or set
+it to `0` to search every partition); `bm25`
 is always exhaustive, and `rrf` is when every `nearest` arm is. `score_columns`
 lists the returned columns that hold the ranking's own score. A read whose
 order is no search has no `ranking`.
@@ -189,10 +196,13 @@ stems, so `"deep"` matches `"Deep Learning"`. `search`, `fuzzy` and
 `= false`, `not search(...)` and `or` are refused (`T38`). Negate with a
 block: `not { search($d.title, $q) }`.
 
-`fuzzy` matches nothing under the default tokenizer today: a misspelled term
-such as `"pubic"` for `"public"` returns no rows, and only the exact token
-matches (the GQT case `text_search_fuzzy_and_match_text_filters` pins this).
-Use `search` or `match_text` until that changes.
+`fuzzy` keeps a row when one term of its text is within `max_edits` (default 2)
+of one query term, so `"pubic"` finds `"public"`. Both sides go through the
+index's analyzer: case costs no edit, and edits are counted on the stem
+(`"Introduction"` is stored as `introduct`). Two swapped letters are two edits.
+Use 1 or 2; a count near a term's length matches almost anything. `fuzzy` reads
+the text of every row the other filters keep instead of searching the index, so
+scope it on a large type. At most 256 distinct query terms.
 
 ## The Key Pattern: Scope First, Rank Second
 
@@ -236,8 +246,9 @@ index written another way (another metric, quantized vectors, HNSW) is
 skipped and every row is ranked flat.
 
 An indexed `nearest` scan reads a bounded number of partitions per index delta
-(`OMNIGRAPH_ANN_NPROBES`, default 20; `0` removes the cap) and widens only to
-fill the limit, so a filled limit does not make the ANN ranking exact. A scoped
+(`OMNIGRAPH_ANN_NPROBES`, default 20) and widens only to fill the limit, so a
+filled limit does not make the ANN ranking exact. `0` searches every partition,
+which does. A scoped
 `nearest` whose survivors are always fewer than `limit` pays an exact
 whole-type pass on every execution. `OMNIGRAPH_RRF_GATE_RATIO` and
 `OMNIGRAPH_RRF_GATE_MAX_IDS` tune the prefilter that a selective traversal

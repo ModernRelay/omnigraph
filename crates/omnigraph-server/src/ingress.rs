@@ -4,11 +4,12 @@
 
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequestParts, MatchedPath, Path, Request};
-use axum::http::Method;
 use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, header::CONTENT_LENGTH};
 use axum::middleware::Next;
 use axum::response::Response;
 use futures::Stream;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
@@ -31,7 +32,7 @@ pub(crate) type McpGraphRequest = Arc<OnceLock<GraphRequest>>;
 pub(crate) fn body_timeout() -> ApiError {
     ApiError::new(
         crate::api::ErrorCode::RequestTimeout,
-        "request body deadline exceeded before operation admission",
+        "request body deadline exceeded",
     )
 }
 
@@ -99,6 +100,52 @@ async fn classify(parts: &mut Parts, route: &str) -> Result<AdmissionClass, ApiE
     )
 }
 
+/// Classify once, before any body bytes arrive. Even an invalid request
+/// takes a request slot. Only a body the handler may poll needs bytes.
+/// Defer the error until after the branch and media type checks.
+#[derive(Clone, Copy)]
+pub(crate) enum BlobBodySize {
+    Exact(u64),
+    Unknown { limit: u64 },
+    Invalid,
+    TooLarge { limit: u64, actual: u64 },
+}
+
+impl BlobBodySize {
+    fn from_headers(headers: &HeaderMap, limit: u64) -> Self {
+        let Some(length) = headers.get(CONTENT_LENGTH) else {
+            return Self::Unknown { limit };
+        };
+        match length.to_str().ok().and_then(|s| s.parse::<u64>().ok()) {
+            Some(actual) if actual > limit => Self::TooLarge { limit, actual },
+            Some(length) => Self::Exact(length),
+            None => Self::Invalid,
+        }
+    }
+
+    pub(crate) fn reservation(self) -> u64 {
+        match self {
+            Self::Exact(bytes) | Self::Unknown { limit: bytes } => bytes,
+            Self::Invalid | Self::TooLarge { .. } => 0,
+        }
+    }
+
+    pub(crate) fn declared(self) -> Result<Option<u64>, ApiError> {
+        match self {
+            Self::Exact(bytes) => Ok(Some(bytes)),
+            Self::Unknown { .. } => Ok(None),
+            Self::Invalid => Err(ApiError::bad_request("invalid Content-Length")),
+            Self::TooLarge { limit, actual } => Err(ApiError::from_omni(
+                omnigraph::error::OmniError::resource_limit(
+                    omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
+                    limit,
+                    actual,
+                ),
+            )),
+        }
+    }
+}
+
 pub(crate) async fn admit(
     state: &AppState,
     request: Request,
@@ -151,8 +198,10 @@ pub(crate) async fn admit(
     let limit = if !receives_body {
         0
     } else if blob_put {
-        usize::try_from(state.blob_put_limit())
-            .map_err(|_| ApiError::internal("Blob put limit exceeds usize"))?
+        let size = BlobBodySize::from_headers(&parts.headers, state.blob_put_limit());
+        parts.extensions.insert(size);
+        usize::try_from(size.reservation())
+            .map_err(|_| ApiError::internal("Blob reservation exceeds usize"))?
     } else if matches!(route, "/cluster/deployments" | "/cluster/plan") {
         crate::deployment::REQUEST_BYTES
     } else if route == "/mcp" {
@@ -304,6 +353,127 @@ struct ObservedBytes {
 impl AsRef<[u8]> for ObservedBytes {
     fn as_ref(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// The first transport failure of a raw body handed to the engine, kept in
+/// its HTTP form. The engine sees only an I/O error and refuses before any
+/// effect; the handler answers with the failure recorded here.
+#[derive(Clone, Default)]
+pub(crate) struct RawBodyFailure(Arc<std::sync::Mutex<Option<ApiError>>>);
+
+impl RawBodyFailure {
+    fn record(&self, error: ApiError) -> std::io::Error {
+        let message = error.message.to_string();
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A failed input can never finish a Blob write. The operation
+        // already owns the request, so carry this evidence across settlement.
+        slot.get_or_insert_with(|| error.applied_nothing());
+        std::io::Error::other(message)
+    }
+
+    /// The recorded failure, if the body failed in transport.
+    pub(crate) fn take(&self) -> Option<ApiError> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// A raw request body as the engine's chunk stream, read only when the
+/// engine polls it. It holds no buffer of its own: each chunk passes through
+/// as the transport delivered it, so a consumer that stops polling stops
+/// reading the connection. It applies what HTTP owns and the engine does
+/// not: the body deadline, the exact `Content-Length`, and transport errors,
+/// each recorded in [`RawBodyFailure`]. The engine applies the byte limit.
+/// The ingress reservation is not shrunk here: what the write retains is
+/// the engine's to know, so the reservation stays at the declared length,
+/// or the limit when none was declared, until the write settles.
+pub(crate) struct RawBodyChunks {
+    stream: Option<axum::body::BodyDataStream>,
+    deadline: Pin<Box<tokio::time::Sleep>>,
+    declared: Option<u64>,
+    received: u64,
+    failure: RawBodyFailure,
+}
+
+impl RawBodyChunks {
+    pub(crate) fn new(
+        body: Body,
+        declared: Option<u64>,
+        deadline: BodyDeadline,
+    ) -> (Self, RawBodyFailure) {
+        let failure = RawBodyFailure::default();
+        (
+            Self {
+                stream: Some(body.into_data_stream()),
+                deadline: Box::pin(tokio::time::sleep_until(deadline.0)),
+                declared,
+                received: 0,
+                failure: failure.clone(),
+            },
+            failure,
+        )
+    }
+
+    fn fail(&mut self, error: ApiError) -> Poll<Option<std::io::Result<Bytes>>> {
+        // Drop the transport at once: an aborted body reads nothing more.
+        self.stream = None;
+        Poll::Ready(Some(Err(self.failure.record(error))))
+    }
+}
+
+fn length_mismatch() -> ApiError {
+    ApiError::bad_request("Blob request body length does not match its Content-Length")
+}
+
+impl Stream for RawBodyChunks {
+    type Item = std::io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // A ready source may never return Pending, even after the deadline.
+        let deadline = self.deadline.deadline();
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
+        if Instant::now() >= deadline {
+            return self.fail(body_timeout());
+        }
+        match Pin::new(stream).poll_next(cx) {
+            Poll::Ready(Some(Ok(chunk))) => {
+                let Some(received) = self.received.checked_add(chunk.len() as u64) else {
+                    return self.fail(length_mismatch());
+                };
+                if self.declared.is_some_and(|declared| received > declared) {
+                    return self.fail(length_mismatch());
+                }
+                self.received = received;
+                Poll::Ready(Some(Ok(chunk)))
+            }
+            Poll::Ready(Some(Err(error))) => self.fail(ApiError::bad_request(format!(
+                "failed to read Blob request body: {error}"
+            ))),
+            Poll::Ready(None) => {
+                if self
+                    .declared
+                    .is_some_and(|declared| declared != self.received)
+                {
+                    return self.fail(length_mismatch());
+                }
+                self.stream = None;
+                Poll::Ready(None)
+            }
+            Poll::Pending => {
+                if self.deadline.as_mut().poll(cx).is_ready() {
+                    return self.fail(body_timeout());
+                }
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -677,5 +847,118 @@ mod tests {
         assert_eq!(state.workload.snapshot().ingress_bytes, 8);
         drop(retained);
         assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
+    }
+
+    /// The raw body path holds no buffer: a synthetic 10 GiB body flows
+    /// through the transport adapter and the engine's bounded stream into a
+    /// slow sink (a 256 KiB pipe whose reader pauses), and the source is
+    /// never read ahead of what the engine has accepted. The bytes in flight
+    /// stay within one chunk plus the pipe and the sink's read buffer,
+    /// independent of the total.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn raw_body_streams_ten_gib_into_a_slow_sink_with_bounded_lag() {
+        use std::sync::atomic::AtomicU64;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const CHUNK: u64 = 1 << 20;
+        const PIPE: usize = 256 << 10;
+        const TOTAL: u64 = 10 << 30;
+
+        let produced = Arc::new(AtomicU64::new(0));
+        let consumed = Arc::new(AtomicU64::new(0));
+        let chunk = Bytes::from(vec![0x5a_u8; CHUNK as usize]);
+        let expected = chunk.clone();
+        let source_produced = Arc::clone(&produced);
+        let source = futures::stream::unfold(0_u64, move |sent| {
+            let chunk = chunk.clone();
+            let produced = Arc::clone(&source_produced);
+            async move {
+                (sent < TOTAL).then(|| {
+                    produced.fetch_add(CHUNK, Ordering::SeqCst);
+                    (Ok::<Bytes, std::io::Error>(chunk), sent + CHUNK)
+                })
+            }
+        });
+        let deadline = BodyDeadline(Instant::now() + Duration::from_secs(3600));
+        let (chunks, failure) =
+            RawBodyChunks::new(Body::from_stream(source), Some(TOTAL), deadline);
+        let mut body = omnigraph::BlobBody::from_stream(Some(TOTAL), chunks)
+            .bounded(TOTAL)
+            .unwrap();
+
+        let (mut writer, mut reader) = tokio::io::duplex(PIPE);
+        let sink_consumed = Arc::clone(&consumed);
+        let sink = tokio::spawn(async move {
+            let mut buffer = vec![0_u8; PIPE];
+            let (mut total, mut reads) = (0_u64, 0_u64);
+            loop {
+                let read = reader.read(&mut buffer).await.unwrap();
+                if read == 0 {
+                    return total;
+                }
+                assert!(
+                    buffer[..read] == expected[..read],
+                    "unexpected bytes in read starting at offset {total}"
+                );
+                total += read as u64;
+                sink_consumed.store(total, Ordering::SeqCst);
+                reads += 1;
+                if reads % 64 == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            }
+        });
+        let mut max_lag = 0_u64;
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.unwrap();
+            assert_eq!(
+                produced.load(Ordering::SeqCst),
+                body.received(),
+                "the source is read only as the engine accepts bytes"
+            );
+            max_lag =
+                max_lag.max(produced.load(Ordering::SeqCst) - consumed.load(Ordering::SeqCst));
+            writer.write_all(&chunk).await.unwrap();
+        }
+        drop(writer);
+        assert_eq!(sink.await.unwrap(), TOTAL);
+        assert_eq!(body.received(), TOTAL);
+        assert!(failure.take().is_none());
+        // One chunk held by the engine stream, the pipe, and the sink's own
+        // read buffer, which it has taken from the pipe but not yet counted.
+        assert!(
+            max_lag <= CHUNK + 2 * PIPE as u64,
+            "in flight {max_lag} bytes exceeds one chunk plus the pipe and the sink buffer"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_body_deadline_applies_even_when_the_next_chunk_is_ready() {
+        let (mut chunks, failure) =
+            RawBodyChunks::new(Body::from("late"), None, BodyDeadline(Instant::now()));
+        assert!(chunks.next().await.unwrap().is_err());
+        assert_eq!(
+            failure.take().unwrap().status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(chunks.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn raw_body_deadline_aborts_a_stalled_body_with_a_recorded_408() {
+        let stalled = futures::StreamExt::chain(
+            futures::stream::once(async { Ok::<Bytes, std::io::Error>(Bytes::from_static(b"x")) }),
+            futures::stream::pending(),
+        );
+        let deadline = BodyDeadline(Instant::now() + Duration::from_millis(50));
+        let (mut chunks, failure) = RawBodyChunks::new(Body::from_stream(stalled), None, deadline);
+        assert_eq!(&chunks.next().await.unwrap().unwrap()[..], b"x");
+        let error = chunks.next().await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
+        assert!(chunks.next().await.is_none(), "an aborted body ends");
+        assert_eq!(
+            failure.take().unwrap().status(),
+            StatusCode::REQUEST_TIMEOUT
+        );
+        assert!(failure.take().is_none(), "the failure is answered once");
     }
 }

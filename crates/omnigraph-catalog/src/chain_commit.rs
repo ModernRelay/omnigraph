@@ -59,7 +59,9 @@ impl CommitPoint for ChainCommit {
                 entries,
             } => {
                 let landed = self.write_row(intent, dataset, rows, entries).await?;
-                rows.branch_rows = Arc::new(crate::BranchRows::decode(landed.manifest())?);
+                let decoded = crate::BranchRows::decode(landed.manifest())
+                    .map_err(|err| err.with_completion_evidence(CompletionEvidence::Uncertain))?;
+                rows.branch_rows = Arc::new(decoded);
                 let version = landed.version().version;
                 Ok(Committed::at(landed, version))
             }
@@ -89,6 +91,8 @@ impl CommitPoint for ChainCommit {
     }
 
     fn forget(&self) {}
+
+    fn released(&self, _native: &str) {}
 
     fn for_main(&self, chain: Arc<ChainCommit>) -> Arc<dyn CommitPoint> {
         chain

@@ -49,5 +49,9 @@ tempfile = { workspace = true }
 lance-namespace-impls = { workspace = true }
 object_store = { workspace = true }
 
+# One dependency feature set for every test build: ../omnigraph-workspace-hack/Cargo.toml.
+[target.'cfg(tokio_unstable)'.dev-dependencies]
+omnigraph-workspace-hack = { path = "../omnigraph-workspace-hack" }
+
 [lints]
 workspace = true
