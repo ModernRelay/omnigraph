@@ -867,24 +867,29 @@ pub struct ChangeOutput {
     /// The declared mutation's name, or a branch statement's two keywords
     /// (`branch create`, `branch delete`, `branch merge`).
     pub query_name: String,
-    /// Nodes the mutation's statements wrote, matched or removed: each node
-    /// an `insert`, `upsert` or `replace` wrote, each node an `update` matched
-    /// (one that already held the assigned values included) and each node a
-    /// `delete` removed. The count never says whether a value changed or a
-    /// commit was made; `commit` does. Not reported for a branch statement,
-    /// which moves refs, not nodes or edges: `0` whenever `outcome` is present.
+    /// Nodes the mutation's statements wrote, matched or removed. An `update`
+    /// counts every node it matched, including one that already held the
+    /// assigned values. The count is not evidence of a changed value or of a
+    /// commit. Not reported for a branch statement, which moves refs, not
+    /// nodes or edges: `0` whenever `outcome` is present.
     pub affected_nodes: usize,
-    /// Edges the mutation's statements wrote or removed, the edges of a
-    /// deleted node included, under the `affected_nodes` rule.
+    /// Edges the mutation's statements wrote or removed, including the edges
+    /// of a deleted node, under the `affected_nodes` rule.
     pub affected_edges: usize,
     pub actor_id: Option<String>,
-    /// This write's own publication, including for a fast-forward merge, and
-    /// the one field that says whether a publication happened.
-    /// Always present on the wire; `null` when the write made no graph
-    /// content commit: a mutation that matches nothing or whose updates
-    /// assign no Blob and only values their nodes already hold, whatever
-    /// `affected_nodes` counts, and branch creation, deletion, or an
-    /// already-up-to-date merge.
+    /// This write's own graph content commit, including for a fast-forward
+    /// merge, or `null` when it made none. Always present on the wire.
+    /// `kind` says where the commit is: `published` is on `branch`,
+    /// `unpublished` (a write `as commit`) and `unattached` (a write
+    /// `as unattached branch`) are on no branch.
+    ///
+    /// The field answers one question: was a content commit made. It is
+    /// `null`, for example, for a mutation that only updates nodes to the
+    /// values they already hold and assigns no Blob, for a branch creation
+    /// and for a `commit drop`. A commit does not mean that a value changed:
+    /// an `upsert` of the values a node already holds makes one. A `null`
+    /// does not mean that nothing happened: read `branch_created` and
+    /// `outcome`.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     pub commit: Option<CommitOutput>,
@@ -899,7 +904,9 @@ pub struct ChangeOutput {
     #[schema(value_type = Option<String>)]
     pub base_branch: Option<Option<String>>,
     /// Whether this mutation created `branch` from `base_branch` before it
-    /// wrote. On a mutation's answer always, on a statement's answer never.
+    /// wrote. It does not depend on `commit`: a mutation that creates the
+    /// branch and then makes no commit answers `true` beside `commit: null`.
+    /// On a mutation's answer always, on a statement's answer never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch_created: Option<bool>,
     /// Present only when the request was a branch statement.

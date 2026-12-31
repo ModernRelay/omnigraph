@@ -1191,9 +1191,11 @@ pub(crate) fn write_blob_stat_human(output: &BlobStatOutput, writer: &mut dyn Wr
 }
 
 /// A branch statement's `ChangeOutput` prints the line its `branch` verb
-/// prints. A mutation's prints its two facts apart: the affected counts, which
-/// are the rows its statements matched or wrote whether or not a value changed,
-/// and the commit, which alone says whether anything was published.
+/// prints. A mutation's prints each fact of its receipt on its own line: the
+/// branch it created, the counts of the nodes and edges its statements matched
+/// or wrote, and the content commit it made, with its kind when that commit is
+/// off the branch. No line is derived from another. A count can be positive
+/// beside `commit: none`, and so can a created branch.
 pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) -> Result<()> {
     match &output.outcome {
         Some(BranchOutcomeOutput::Created {
@@ -1234,7 +1236,7 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
             }
             writeln!(
                 writer,
-                "{} on {}: {} nodes, {} edges affected",
+                "{} on {}: affected nodes={}, edges={}",
                 output.query_name, output.branch, output.affected_nodes, output.affected_edges
             )?;
             match &output.commit {
@@ -1248,7 +1250,7 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
                         CommitKind::Unattached => " (unattached)",
                     }
                 )?,
-                None => writeln!(writer, "commit: none (nothing was published)")?,
+                None => writeln!(writer, "commit: none")?,
             }
         }
     }
@@ -2977,27 +2979,43 @@ mod tests {
             indexes_not_current: None,
             index_check_error: None,
         };
-        // An update whose rows already hold the assigned values: it matched a
-        // row and published nothing.
+        // The count is the nodes an update matched. A matched node can
+        // already hold the assigned values, so no commit follows from it.
         assert_human_format(
-            "set_age on work: 1 nodes, 0 edges affected\n\
-             commit: none (nothing was published)\n",
+            "set_age on work: affected nodes=1, edges=0\ncommit: none\n",
             |writer| super::write_change_human(&output, writer),
         );
         output.affected_nodes = 0;
         assert_human_format(
-            "set_age on work: 0 nodes, 0 edges affected\n\
-             commit: none (nothing was published)\n",
+            "set_age on work: affected nodes=0, edges=0\ncommit: none\n",
             |writer| super::write_change_human(&output, writer),
         );
 
-        // The counts are the rows matched, so they say nothing about the
-        // publication: two rows matched and one of them changed.
+        // A mutation that names a base creates its branch first. The branch
+        // line does not depend on a commit.
+        output.affected_nodes = 1;
+        output.base_branch = Some(Some("main".to_string()));
+        output.branch_created = Some(true);
+        assert_human_format(
+            "branch work created from main\n\
+             set_age on work: affected nodes=1, edges=0\n\
+             commit: none\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+        output.commit = Some(commit(omnigraph_api_types::CommitKind::Published));
+        assert_human_format(
+            "branch work created from main\n\
+             set_age on work: affected nodes=1, edges=0\n\
+             commit: c1\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+
+        // A commit is on the branch only when its kind is `published`.
         output.affected_nodes = 2;
         output.affected_edges = 3;
         output.actor_id = Some("actor".to_string());
-        output.base_branch = Some(Some("main".to_string()));
-        output.branch_created = Some(true);
+        output.base_branch = Some(None);
+        output.branch_created = Some(false);
         for (kind, line) in [
             (omnigraph_api_types::CommitKind::Published, "commit: c1"),
             (
@@ -3012,8 +3030,7 @@ mod tests {
             output.commit = Some(commit(kind));
             assert_human_format(
                 &format!(
-                    "branch work created from main\n\
-                     set_age on work: 2 nodes, 3 edges affected\n\
+                    "set_age on work: affected nodes=2, edges=3\n\
                      {line}\n\
                      actor_id: actor\n"
                 ),

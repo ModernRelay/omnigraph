@@ -185,9 +185,13 @@ With `--json`, an effectful `mutate` or `load` returns the exact published
 `commit`; a no-op mutation returns `commit: null`. An `update` that assigns only
 values its rows already hold is a no-op and still counts them as affected; an
 `upsert`, a `replace`, a load or an `update` that assigns a Blob publishes a
-commit even if nothing changed. So read `commit`, never the counts, to tell
-whether a mutation published. Without `--json` the CLI prints the counts and a
-`commit:` line: an id, or `commit: none (nothing was published)`. For compare-and-swap writes,
+commit even if nothing changed. So keep four facts apart. The counts are
+matches. `commit` is the content commit the mutation made, or `null`. Its `kind`
+says whether the commit is on the branch: `as commit` and `as unattached branch`
+make one that is not. `branch_created` says whether `--from` created the branch,
+which can happen beside `commit: null`. Without `--json` the CLI prints
+`<query> on <branch>: affected nodes=N, edges=M`, then `commit: none` or the
+commit id. For compare-and-swap writes,
 feeds, and diff inspection, see [`changes.md`](changes.md).
 
 These are data-mutation receipts. A GQ branch statement through `mutate` instead
