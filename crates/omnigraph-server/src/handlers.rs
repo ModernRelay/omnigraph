@@ -2164,10 +2164,14 @@ fn engine_error_with_cause(error: OmniError) -> (ApiError, Option<RedactedCause>
 /// Apply a GQ mutation to a branch (canonical mutation endpoint).
 ///
 /// Writes to the named `branch` (defaults to `main`). Mutations are atomic
-/// per call and produce a new commit. Returns counts of nodes and edges
-/// affected. **Destructive**: on success the branch is updated; rejected
-/// mutations may still acquire locks briefly. Returns 409 when the prepared
-/// write authority changes before effects.
+/// per call and publish at most one commit. A mutation that matches nothing,
+/// or whose updates assign no Blob and only values their nodes already hold,
+/// publishes nothing and answers `commit: null`. Returns the counts of nodes
+/// and edges its statements wrote, matched or removed, the nodes such an
+/// update matched included, so only `commit` says whether anything was
+/// published. **Destructive**: a published mutation updates the branch;
+/// rejected mutations may still acquire locks briefly. Returns 409 when the
+/// prepared write authority changes before effects.
 ///
 /// Conditional callers use `POST /mutate/if-graph-commit`, which requires and
 /// validates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.

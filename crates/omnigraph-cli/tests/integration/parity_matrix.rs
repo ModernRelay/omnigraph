@@ -1809,6 +1809,115 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     assert_eq!(parse_stdout_json(&local)["disposition"]["effects"], "none");
 }
 
+/// A mutation's receipt on both arms, as JSON and as the human lines. The
+/// counts are the rows its statements matched or wrote, whether or not a value
+/// changed, and `commit` alone says whether anything was published. The rows
+/// an update leaves unchanged are decided in
+/// `issue_1430_unchanged_update_publishes_no_commit.gqt`.
+// contract: E4, write.changes
+#[test]
+fn parity_mutation_receipts_state_counts_and_publication_apart_issue_1430() {
+    const SET_NOTE: &str = "query q($title: String, $other: String, $note: String) { update Document set { note: $note } where title = $title or title = $other }";
+    const SET_CONTENT: &str = "query q($title: String, $c: Blob) { update Document set { content: $c } where title = $title }";
+    let p = blob_write_parity();
+
+    // Each row runs twice, for `--json` and for the human lines, so a row that
+    // changes a value names a fresh one per run.
+    for (case, source, json_params, human_params, matched, publishes) in [
+        (
+            "no row matches",
+            SET_NOTE,
+            r#"{"title":"nobody","other":"nobody","note":"x"}"#,
+            r#"{"title":"nobody","other":"nobody","note":"x"}"#,
+            0,
+            false,
+        ),
+        (
+            "the matched row already holds the value",
+            SET_NOTE,
+            r#"{"title":"readme","other":"readme","note":"managed"}"#,
+            r#"{"title":"readme","other":"readme","note":"managed"}"#,
+            1,
+            false,
+        ),
+        (
+            "the matched row changes",
+            SET_NOTE,
+            r#"{"title":"peer","other":"peer","note":"first"}"#,
+            r#"{"title":"peer","other":"peer","note":"second"}"#,
+            1,
+            true,
+        ),
+        (
+            "one of two matched rows changes",
+            SET_NOTE,
+            r#"{"title":"null","other":"peer","note":"null"}"#,
+            r#"{"title":"empty","other":"peer","note":"valid empty"}"#,
+            2,
+            true,
+        ),
+        (
+            "a Blob is assigned the bytes it holds",
+            SET_CONTENT,
+            r#"{"title":"readme","c":"base64:AAECAwT/"}"#,
+            r#"{"title":"readme","c":"base64:AAECAwT/"}"#,
+            1,
+            true,
+        ),
+    ] {
+        let (local, remote) = p.run(&["mutate", "-e", source, "--params", json_params, "--json"]);
+        if publishes {
+            assert_write_parity(case, &local, &remote);
+        } else {
+            assert_parity(case, &local, &remote);
+        }
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            let receipt = parse_stdout_json(output);
+            assert_eq!(receipt["affected_nodes"], matched, "{case}: {arm}");
+            assert_eq!(receipt["affected_edges"], 0, "{case}: {arm}");
+            assert_eq!(
+                receipt["commit"]["kind"],
+                if publishes {
+                    serde_json::json!("published")
+                } else {
+                    serde_json::Value::Null
+                },
+                "{case}: {arm}: {receipt}"
+            );
+        }
+
+        let (local, remote) = p.run(&["mutate", "-e", source, "--params", human_params]);
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            assert!(output.status.success(), "{case}: {arm}: {output:?}");
+            let stdout = stdout_string(output);
+            let lines = stdout.lines().collect::<Vec<_>>();
+            let [counts, commit, actor] = lines[..] else {
+                panic!("{case}: {arm}: expected three lines, got {stdout:?}");
+            };
+            assert_eq!(
+                counts,
+                format!("q on main: {matched} nodes, 0 edges affected"),
+                "{case}: {arm}"
+            );
+            assert_eq!(actor, format!("actor_id: {PARITY_ACTOR}"), "{case}: {arm}");
+            if publishes {
+                let id = commit
+                    .strip_prefix("commit: ")
+                    .unwrap_or_else(|| panic!("{case}: {arm}: {stdout:?}"));
+                assert!(
+                    !id.is_empty() && !id.contains(' ') && id != "none",
+                    "{case}: {arm}: a published commit prints its bare id: {stdout:?}"
+                );
+            } else {
+                assert_eq!(
+                    commit, "commit: none (nothing was published)",
+                    "{case}: {arm}"
+                );
+            }
+        }
+    }
+}
+
 // ---- error parity: exit codes must match for shared failure cases ----
 
 #[test]

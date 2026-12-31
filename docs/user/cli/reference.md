@@ -202,7 +202,7 @@ returns `ranking` on that document, and in the `--format jsonl` metadata line to
 For `mutate --json` and `load --json`, a published `commit` includes `graph_commit_id`,
 `graph_manifest_version`, `created_at` in Unix microseconds and optional `graph_branch`,
 parent and merged-parent ids and `actor_id`. No-op mutations, checks and loads that reject
-every record return `"commit": null`. The [load report](../mutations/load-check-and-report.md#the-load-report)
+every record return `"commit": null`; [atomicity](../mutations/index.md#atomicity) says what a mutation's counts mean and what `mutate` prints without `--json`. The [load report](../mutations/load-check-and-report.md#the-load-report)
 includes `actor_id` and `base_branch` (`null` without `--from`) on all targets.
 
 `--json`, read `--format json`, and read `--format toon` preserve structured errors on stdout. `--format toon` encodes the same error document as `--format json`. Data-write and read failures

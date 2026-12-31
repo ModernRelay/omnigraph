@@ -6135,28 +6135,40 @@ async fn mutate_endpoint_runs_inline_mutation() {
     assert_eq!(body["branch"], "main");
     assert_receipt_commit_matches_get(&app, &body).await;
 
-    let (status, no_op) = json_response(
-        &app,
-        Request::builder()
-            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
-            .uri(g("/mutate"))
-            .method(Method::POST)
-            .header("content-type", "application/json")
-            .body(Body::from(
-                json!({
-                    "query": MUTATION_QUERIES,
-                    "name": "set_age",
-                    "params": { "name": "Missing", "age": 99 },
-                    "branch": "main",
-                })
-                .to_string(),
-            ))
-            .unwrap(),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(no_op["affected_nodes"], 0);
-    assert!(no_op["commit"].is_null());
+    // The counts are the rows the update matched, and `commit` alone says
+    // whether it published: Mutie already is 30.
+    for (name, age, matched, publishes) in [
+        ("Missing", 99, 0, false),
+        ("Mutie", 30, 1, false),
+        ("Mutie", 31, 1, true),
+    ] {
+        let (status, receipt) = json_response(
+            &app,
+            Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/mutate"))
+                .method(Method::POST)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({
+                        "query": MUTATION_QUERIES,
+                        "name": "set_age",
+                        "params": { "name": name, "age": age },
+                        "branch": "main",
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name} {age}: {receipt}");
+        assert_eq!(receipt["affected_nodes"], matched, "{name} {age}");
+        if publishes {
+            assert_receipt_commit_matches_get(&app, &receipt).await;
+        } else {
+            assert!(receipt["commit"].is_null(), "{name} {age}: {receipt}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

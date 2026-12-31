@@ -867,15 +867,24 @@ pub struct ChangeOutput {
     /// The declared mutation's name, or a branch statement's two keywords
     /// (`branch create`, `branch delete`, `branch merge`).
     pub query_name: String,
-    /// Nodes the mutation touched. Not reported for a branch statement,
+    /// Nodes the mutation's statements wrote, matched or removed: each node
+    /// an `insert`, `upsert` or `replace` wrote, each node an `update` matched
+    /// (one that already held the assigned values included) and each node a
+    /// `delete` removed. The count never says whether a value changed or a
+    /// commit was made; `commit` does. Not reported for a branch statement,
     /// which moves refs, not nodes or edges: `0` whenever `outcome` is present.
     pub affected_nodes: usize,
-    /// Edges the mutation touched, under the `affected_nodes` rule.
+    /// Edges the mutation's statements wrote or removed, the edges of a
+    /// deleted node included, under the `affected_nodes` rule.
     pub affected_edges: usize,
     pub actor_id: Option<String>,
-    /// This write's own publication, including for a fast-forward merge.
-    /// Always present on the wire; `null` for branch creation, deletion, or
-    /// an already-up-to-date merge, which publish no graph content commit.
+    /// This write's own publication, including for a fast-forward merge, and
+    /// the one field that says whether a publication happened.
+    /// Always present on the wire; `null` when the write made no graph
+    /// content commit: a mutation that matches nothing or whose updates
+    /// assign no Blob and only values their nodes already hold, whatever
+    /// `affected_nodes` counts, and branch creation, deletion, or an
+    /// already-up-to-date merge.
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     pub commit: Option<CommitOutput>,
