@@ -120,9 +120,9 @@ range, and rounds the total once to `F64` before comparison. For example,
 `9007199254740993` rounds to `9007199254740992` and does not satisfy
 `sum(...) { ... } > 9007199254740992`.
 
-As in `return`, `avg` converts each non-null input to `F64` before summing
-and dividing by the count. For those same two values, the average is `0`,
-because the first value rounds before accumulation. `min` and `max` retain
+As in `return`, integer `avg` divides that exact total by the count of non-null
+values and rounds the quotient once to `F64`: those same two values average
+`0.5`. Floating-point `avg` sums in `F64` before dividing. `min` and `max` retain
 the column's declared type, including the full `U64` range; comparing a `U64`
 extremum with an `I64` parameter preserves both integer ranges. Row count and
 column `count` use `I64` and refuse a count beyond its range; column `count`
@@ -201,11 +201,11 @@ Return expressions include variables, properties, literals, `now()`, and the
 aggregates `count`, `sum`, `avg`, `min`, and `max`. Each gives one column named by
 its alias or expression (`$p.name` gives `p.name`); duplicates are refused (`T25`).
 
-Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`; `avg`
-uses a floating-point accumulator. `min` and `max` accept numeric, `String`,
-`Bool`, `Date`, or `DateTime` columns and keep their type (false before true,
-dates chronologically). With no matches, an aggregate-only return gives one row
-(`count` 0, the rest null); a return that also projects a group value gives no rows.
+Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`; integer `avg` divides that
+total by the count and rounds once, in any row order. Float `sum` and `avg` accumulate in `F64`.
+`min` and `max` accept numeric, `String`, `Bool`, `Date`, or `DateTime` columns and keep their
+type (false before true, dates chronologically). With no matches, an aggregate-only return gives
+one row (`count` 0, the rest null); a return that also projects a group value gives no rows.
 
 A bare node returns one object with `@id` and every property except `Blob` and
 `Vector`: `$p` produces column `p`; project a property for one field. `count($p)`

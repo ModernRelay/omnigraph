@@ -202,10 +202,10 @@ type $bound: F64
 no cast $bound
 
 --- query
-query integer_avg_uses_float_accumulation() {
+query integer_avg_divides_an_exact_total() {
     match {
         $g: Group { name: "cancel" }
-        avg($c.signed) { $c inGroup $g } = 0
+        avg($c.signed) { $c inGroup $g } = 0.5
     }
     return { $g.name as group_name }
 }
@@ -214,9 +214,9 @@ query integer_avg_uses_float_accumulation() {
 --- expect shape
 group_name: String
 --- expect plan
-block aggregate avg($c.signed): avg(I64?) float64 round_to_nearest -> F64?
+block aggregate avg($c.signed): avg(I64?) exact_integer round_to_nearest -> F64?
 type avg($c.signed): F64?
-cast 0: I64 -> F64
+no cast 0.5
 
 --- query
 query empty_sum_stays_null() {

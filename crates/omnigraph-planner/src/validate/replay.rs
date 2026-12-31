@@ -39,8 +39,13 @@ pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
 /// The compiler and operator semantics a plan was built under. A plan
 /// records its expressions, not their meaning: a change to what a recorded
 /// plan evaluates to on the same snapshot bumps it, so an old plan is refused
-/// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
+/// as replan-required instead of replaying to other rows. The number covers
+/// every envelope, not only the ones holding the changed expression. Version
+/// 7: an integer `avg` divides its exact total; a version 4 plan summed it
+/// in `F64` and records that accumulator, which acceptance would otherwise
+/// report as invalid evidence. Versions 5 and 6 are skipped: other builds
+/// wrote envelopes under them, and a number never takes a second meaning.
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V7;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -313,6 +318,11 @@ mod tests {
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.
             ("semantics_version", 3),
+            // A v4 integer mean summed in `F64`.
+            ("semantics_version", 4),
+            // Numbers other builds wrote under; this reader issues neither.
+            ("semantics_version", 5),
+            ("semantics_version", 6),
         ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
             value[field] = serde_json::json!(unsupported);
