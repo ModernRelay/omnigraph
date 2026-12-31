@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-30
+updated: 2026-12-31
 discussion: null
 supersedes: []
 superseded_by: []
@@ -25,7 +25,7 @@ blocked_on:
 
 A consumer installs state once and then reads what changed. Propose `changes baseline` and `changes read`. Both produce a durable cursor at completion. Waiting changes when a read returns. It creates no subscription and requires no new recovery procedure. A connector can already install a baseline and continue by cursor over [today's polling interface](../user/branching/changes.md). The guarded query handoff and server wait need transport changes.
 
-Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:2, read:5–7, read:12, write:2–3 and write:5–7. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. This draft proposes semantics for conditions over changed entities. The served language and durable write identity (G7) remain open. No storage format or shipped behavior changes in this draft.
+Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:2, read:5–7, read:11–12, write:2–3 and write:5–7. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. This draft proposes semantics for conditions over changed entities. The served language and durable write identity (G7) remain open. Keep G14 open for limited queries. No storage format or shipped behavior changes in this draft.
 
 ## Motivation
 
@@ -56,6 +56,8 @@ A branch name can be reused and several branches can share a commit. A branch-he
 1. Capture both fields with the query result. Install the complete projection and pair together. Refuse a handoff if either is unavailable. The proposed SDK takes the pair as a single value when following a query. Bind the intended feed filters to the local checkpoint before the first read. [Resuming the same prefix](#capturing-the-query-and-resuming-its-feed) can yield different page boundaries after another commit.
 2. Read after the commit with the branch id as a precondition. Authorize the requested branch, then compare its lifetime and verify first-parent membership on the same captured cut. A newer head is expected. A different lifetime is a refusal even if it inherited the commit. On a wake revalidate the same lifetime. Never retry by dropping the precondition. Only `after` accepts this additional field. A cursor or page token already binds the lifetime and scope.
 3. On terminal success replace the initial pair with the scoped cursor in the same transaction as the effects. Until then retry with the original pair and filters. On a restart a missing half of the pair is an invalid checkpoint. Never silently start at now. An arbitrary query may require recomputation on change. The pair alone does not prove a mapping from entity changes to result rows.
+
+For a reproducible subset, give `limit` a total order with a stable tie-breaker. [Changing the plan](#when-the-first-row-changes-without-a-commit) can change an unordered result even at the same commit. If the saved subset depends on the previous plan, rebuild it before resuming. An empty poll cannot detect that change.
 
 This uses the same branch identity needed by conditional writes and retry admission in the [graph log proposal](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior). A feed checks continuity and allows the head to advance. A fresh conditional write requires equality. An exact retry asks for the first answer within the original lifetime, even if the head has moved. None grants authority. Keep the feed's [existing lifetime check](../../crates/omnigraph/src/db/graph_coordinator.rs) behind the interface. Its opaque representation and the token format remain implementation details.
 
@@ -153,7 +155,7 @@ Keep the set of managed types with the projection, including types with zero row
 
 Before reporting delivery, settle earlier writes that can still reach the destination. This applies even when the new projection already matches. A target head condition excludes an older request only after that head has changed. A skipped write or successful no-op can leave the old condition true. On handoff drain the old publisher and its outstanding writes, or recover the exact pending operation under a protocol that rules out a later effect. If neither is possible, keep downstream completion uncertain. The stage can continue to record source progress within its own limits.
 
-For a shared destination, require an explicit identity mapping, endpoint and constraint validation, and one publication per upstream transaction when transaction fidelity is requested. For [complete mapped rows](#loading-the-after-images) use `replace`. For keyed patches use `upsert`. It keeps omitted properties on a match, so send explicit null to clear a nullable property. Neither mode removes absent keys. Account for deletes separately. Refuse unsupported mixes and oversized transactions before writing. A lost reply to an unguarded mutation requires reconciliation. Use the observed `graph_commit_id` with `--if-commit` when a write depends on an unchanged head. Defer a new apply route until an atomic mixed-write contract and retry semantics exist.
+For a shared destination, require an explicit identity mapping, endpoint and constraint validation, and one publication per upstream transaction when transaction fidelity is requested. For [complete mapped rows](#loading-the-after-images) use `replace`. For keyed patches use `upsert`. It keeps omitted properties on a match, so send explicit null to clear a nullable property. Neither mode removes absent keys. Account for deletes separately. Refuse unsupported mixes and oversized transactions before writing. A lost reply to an unguarded mutation requires reconciliation. Use `--if-commit` to check the observed `graph_commit_id`. A [recreated branch](2026-11-26-graph-writes-through-one-log.md#when-a-name-selects-a-different-branch) can have the same head. If the write must reach the branch that supplied the read, require that lifetime in the same comparison. Until the destination supports it, exclude recreation throughout the operation or refuse the transfer. Defer a new apply route until an atomic mixed-write contract and retry semantics exist.
 
 The [first identified operation under review](2026-11-26-graph-writes-through-one-log.md#user-and-operational-behavior) covers an inline mutation on an existing branch. An HTTP experiment with the current `/mutate` handler returned a successful no-op. After an intervening insert, resending the same body with the same `Idempotency-Key` published a change. In the [WAL trial](2026-11-26-graph-writes-through-one-log.md#recovering-the-first-mutation-answer), recording the no-op with its original head preserved the answer through takeover. Omitting the receipt after a committed upsert let the same request publish a second time. A receiver can converge on the same rows while adding an extra commit. Keep the source cursor in the destination journal. Never infer replay support from a successful HTTP status or apply it to a load by analogy.
 
@@ -275,11 +277,17 @@ A disposable transport prototype at `f058f13c` passed the same commit budget thr
 
 **Schema selection (schema:1).** [Two consecutive renames](2026-11-26-graph-writes-through-one-log.md#reading-a-schema-at-the-accepted-position) preserved the public feed even when an exact schema lookup failed. Verify each commit's schema against its original type identity and name through both the catalog and the feed. An empty rename block still advances the cursor.
 
+In the [concurrent schema trial](2026-11-26-graph-writes-through-one-log.md#when-the-schema-changes-first), the peer's first poll saw an empty commit after a pure type rename or the addition of a unique constraint. Adding an optional field returned `ChangeSchemaBoundary` with the exact schema commit and type in all 72 such schedules. A consumer cannot infer feed compatibility from a preserved type id. Stop at the last delivered cursor and establish a compatible baseline.
+
 **Multi-table handoff (E1, read:5).** In the [three-table test](2026-11-26-graph-writes-through-one-log.md#a-visible-append-can-still-get-a-refusal) a load returned a key conflict on an edge that had already committed with its two endpoints. Across both builds, 198 single-entity pages reproduced the corresponding complete blocks after takeover, including edge endpoints and the exact parent. Only the end of the commit gives the consumer a new durable boundary. A maintenance commit can cross that boundary with no entity changes.
 
 ### Capturing the query and resuming its feed
 
 **E1, read:2, read:5, branch:4.** A query reads a branch at commit H. A peer deletes the branch and recreates it from H. Reading after H alone can follow the replacement, even if the caller looks up the branch id immediately before polling. The caller needs the lifetime that produced the query rows.
+
+**Writing after that read (write:3).** On [`f57abf60e`](https://github.com/ModernRelay/omnigraph/commit/f57abf60e7e3af1f8fa965ce3851fe6b8a9239a0), take the [feed witness](../../crates/omnigraph/src/db/graph_coordinator.rs) and effective H from one held catalog. Before the first mutation attempt, recreate the branch at H. Try a conditional insert and update with both catalogs. H alone let all four writes reach the replacement. Adding a lifetime looked up just before writing did the same. Comparing the original witness and H against the mutation's own capture refused all four. The old cursor was refused throughout.
+
+In the other 60 cases all three comparisons agreed on whether to write. A claim, sibling creation and an idle branch preserved the condition. A moved head refused the mutation with or without replacement. The prototype passed the witness locally within one graph. [Binding the first attempt](2026-11-26-graph-writes-through-one-log.md#when-a-name-selects-a-different-branch) protects a retry. Only the original read can supply evidence for the interval before that attempt.
 
 **Capture.** At `ee414fedd` use the [durable freshness check](2026-11-26-graph-writes-through-one-log.md#warm-reads-after-a-handoff) and take the existing branch witness from the coordinator that selected the query's pins. Check that witness against the poller's cut before resolving `after`. Carry the pair locally in the test. This adds no wire format.
 
@@ -297,6 +305,12 @@ Run both publishers, three handle states, inherited and locally written heads, a
 With four changes and two commits per page the first page held all of A and the first change of B. When C arrived, the page token finished B alone and returned `caught_up: false`. Reading from that cursor returned C. Starting over from the original pair or cursor allowed the retry to combine the end of B with the first two changes of C. The guarantee is the same complete commit prefix. Page boundaries can change.
 
 A ranked projection needs its own invalidation rule. Adding a document can change the scores of existing documents. A rebuild alone must preserve it. The [earlier rebuild test](2026-11-26-graph-writes-through-one-log.md#ranked-reads-after-index-maintenance) predates the live-row correction in [PR 1834](https://github.com/ModernRelay/omnigraph/pull/1834).
+
+#### When the first row changes without a commit
+
+**E7, read:5, read:11, G14.** Adapt the [three-node match](../../crates/omnigraph-gqt/cases/v2/planner/join_order_starts_at_the_bounded_binding.gqt) from comments through their authors to Berlin. Request comment slugs. Reverse the input order independently for comments, people and the two edge types. For each of 16 layouts on each catalog, save a cursor, reopen the exact commit twice on [`f57abf60e`](https://github.com/ModernRelay/omnigraph/commit/f57abf60e7e3af1f8fa965ce3851fe6b8a9239a0), then open the same files with [`aa017ec28`](https://github.com/ModernRelay/omnigraph/commit/aa017ec28194c63413a16ead006d9394a52d08d1) after [PR 1851](https://github.com/ModernRelay/omnigraph/pull/1851). Make no writes.
+
+The plan switched from starting at the comments to starting at the place. On each of 32 graphs, both full results contained the same four slugs. With `limit 1` alone, the first slug changed in 12 of 16 layouts on each catalog. One changed from `c4` to `c1`. Declaring the place first kept the plan's starting point and the first row stable in all 32 controls. Ordering by the unique slug before limiting always returned `c1`. Every poll returned zero blocks and the original cursor.
 
 ### A reader stops during delivery
 
@@ -545,3 +559,5 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-30. Separate [feed progress](#read-protocol) from resolving a lost write reply. Keep the cursor independent of writer recovery.
 - 2026-12-30. Require [complete delivery](#a-reader-stops-during-delivery) before using a continuation. Check replay after the last image and output failure after the closing brace.
 - 2026-12-30. Test [complete rows and keyed patches](#loading-the-after-images) with an explicit null, a missing property, a delete and a replay. A repeated load can publish an empty change block.
+- 2026-12-30. Check the [observed branch lifetime](#capturing-the-query-and-resuming-its-feed) for a destination write. A replacement can refuse an old cursor while accepting a write conditioned on the original commit.
+- 2026-12-31. Require a total order for a reproducible [limited projection](#when-the-first-row-changes-without-a-commit). A different plan can select a different first row while the cursor stays put.
