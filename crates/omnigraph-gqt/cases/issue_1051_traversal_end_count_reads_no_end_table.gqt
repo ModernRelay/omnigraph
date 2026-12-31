@@ -1,0 +1,112 @@
+# issue: 1051
+# red_on: 2026-12-31, main aa017ec2: step 2 made 18 table_data.get, 14 of them on Artifact's data files; step 4 made 5, one on Tag's
+# notes: A count over one hop reads data files of the start node and the edge table (two requests
+# notes: each here) and none of the end's table. Artifact holds 2000 rows in four fragments, Tag six
+# notes: rows in one: the count stays within the same four requests whichever it ends on. Each
+# notes: counted step follows a restart, so it reads cold; planning still opens the end table's
+# notes: manifest once on a cold handle (table_meta), which this case does not bound. The last
+# notes: step reads a property of the end, so its plan keeps the scan.
+# notes: Rows and plans: cases/v2/planner/issue_1051_traversal_end_read_for_its_identity.gqt.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    slug: String @key
+}
+node Artifact {
+    slug: String @key
+    title: String
+}
+node Tag {
+    slug: String @key
+}
+edge Mentions: Artifact -> Person
+edge Tagged: Person -> Tag
+
+--- seed generate: v1 seed: 7
+tables:
+  - kind: node
+    name: Person
+    rows: 4
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: p, width: 1}
+  - kind: node
+    name: Artifact
+    rows: 2000
+    commits: 4
+    columns:
+      slug: {kind: key, prefix: a, width: 4}
+      title: {kind: repeat, text: t, count: 64}
+  - kind: node
+    name: Tag
+    rows: 6
+    commits: 1
+    columns:
+      slug: {kind: key, prefix: t, width: 1}
+  - kind: edge
+    name: Mentions
+    rows: 40
+    commits: 1
+    from: {kind: endpoint, prefix: a, width: 4, population: 40, distribution: {kind: ordinal}}
+    to: {kind: literal, value: p0}
+    columns: {}
+  - kind: edge
+    name: Tagged
+    rows: 6
+    commits: 1
+    from: {kind: literal, value: p0}
+    to: {kind: endpoint, prefix: t, width: 1, population: 6, distribution: {kind: ordinal}}
+    columns: {}
+
+--- restart
+
+--- query
+query inbound_into_the_large_table() {
+    match { $n: Person { slug: "p0" } $m mentions $n }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":40}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+--- expect requests
+table_data.get <= 4
+
+--- restart
+
+--- query
+query outbound_into_the_small_table() {
+    match { $n: Person { slug: "p0" } $n tagged $t }
+    return { count($t) as n }
+}
+--- expect unordered
+{"n":6}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+--- expect requests
+table_data.get <= 4
+
+--- restart
+
+--- query
+query a_property_of_the_end_reads_its_table() {
+    match { $n: Person { slug: "p0" } $m mentions $n }
+    return { count($m.title) as n }
+}
+--- expect unordered
+{"n":40}
+--- expect shape
+n: I64
+--- expect plan
+scan Artifact as $m: columns [__id, slug, title]

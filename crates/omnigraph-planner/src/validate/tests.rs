@@ -15,7 +15,7 @@ use super::*;
 use crate::fixture_bounds::BOUNDS;
 use crate::logical::{ColumnRef, IDENTITY_MEMBER};
 use crate::operation::TableRef;
-use crate::physical::{PhysicalNode, PhysicalPlan};
+use crate::physical::{PhysicalNode, PhysicalPlan, ScanInput};
 use crate::source::{MemorySource, NodeTypeSpec};
 
 #[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
@@ -725,6 +725,64 @@ fn a_scan_of_another_binding_fails_binding_identity() {
     }
     let (check, _) = fixture.refused(plan);
     assert_eq!(check, "binding identity");
+}
+
+/// A traversal's end the query reads only for its identity has no scan: the
+/// `Expand` that ends on it binds it, and one ending on another type does not.
+#[test]
+fn an_end_read_for_its_identity_is_bound_by_its_traversal() {
+    let fixture = Fixture::new(
+        "query q() { match { $d: Doc $d cites $e } return { $d.slug, count($e) as n } }",
+        &[],
+    );
+    let plan = fixture.plan();
+    assert!(
+        node_ids(&plan, |node| {
+            matches!(node, PhysicalNode::Scan { spec, .. } if spec.binding.as_deref() == Some("e"))
+        })
+        .is_empty(),
+        "the end has no scan"
+    );
+    fixture
+        .accept(plan.clone())
+        .expect("the traversal binds its end");
+    let mut plan = plan;
+    for id in node_ids(&plan, |node| matches!(node, PhysicalNode::Expand { .. })) {
+        if let Some(PhysicalNode::Expand { dst_type, .. }) = plan.node_mut(id) {
+            *dst_type = "Other".to_string();
+        }
+    }
+    let (check, detail) = fixture.refused(plan);
+    assert_eq!(check, "binding identity", "{detail}");
+}
+
+/// A plan edited to drop the scan of an end the query reads a property of is
+/// refused: the traversal binds an end only for its identity.
+#[test]
+fn a_dropped_scan_of_a_read_end_is_refused() {
+    let fixture = Fixture::new(
+        "query q() { match { $d: Doc $d cites $e } return { $d.slug, $e.title } }",
+        &[],
+    );
+    let mut plan = fixture.plan();
+    let scans = node_ids(&plan, |node| {
+        matches!(node, PhysicalNode::Scan { source: ScanInput::Dependent { .. }, spec, .. }
+            if spec.binding.as_deref() == Some("e"))
+    });
+    let [scan] = scans[..] else {
+        panic!("the fixture reads `$e` by one dependent scan: {scans:?}");
+    };
+    let Some(PhysicalNode::Scan {
+        source: ScanInput::Dependent { input },
+        ..
+    }) = plan.node(scan)
+    else {
+        unreachable!()
+    };
+    let expand = *input;
+    plan.splice_out(scan, expand);
+    let (check, detail) = fixture.refused(plan);
+    assert_eq!(check, "binding identity", "{detail}");
 }
 
 #[test]
