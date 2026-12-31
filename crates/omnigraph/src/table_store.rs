@@ -59,7 +59,7 @@ use lance_datafusion::exec::{
     collect_execution_metrics,
 };
 use lance_file::{version::LanceFileVersion, writer::FileWriterOptions};
-use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams};
+use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::{IndexType, is_system_index};
 use lance_linalg::distance::MetricType;
 use lance_select::mask::{RowAddrTreeMap, RowSetOps};
@@ -77,7 +77,7 @@ use crate::dataset_index::{
     has_btree_index_on, has_fts_index_on, has_fts_postings_on, has_vector_index_on,
     is_full_text_index, validate_full_text_demand, validate_full_text_scan,
 };
-use crate::db::manifest::{TableVersionMetadata, open_dataset_entry};
+use crate::db::manifest::{TableVersionMetadata, open_dataset_entry, open_fresh_dataset_entry};
 use crate::db::{DatasetEntry, Snapshot};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, skip};
@@ -396,20 +396,29 @@ impl ScanTuning<'_> {
     /// Ranks by squared L2, the metric `nearest` promises. Without an explicit metric,
     /// Lance ranks by the metric of whatever vector index covers the column. With one,
     /// it searches an index of another metric flat (`Scanner::create_plan`).
+    ///
+    /// `probe_cap` bounds the partitions searched per index delta; `None` searches every
+    /// one. Leaving Lance's maximum unset would not: it still stops after an adaptive
+    /// first set of partitions once they fill `limit`. Full effort makes every partition
+    /// part of that first set.
     pub(crate) fn nearest(
         &mut self,
         column: &str,
         query: &dyn Array,
         limit: usize,
+        probe_cap: Option<usize>,
     ) -> std::result::Result<&mut Self, lance::Error> {
         self.scanner.nearest(column, query, limit)?;
         self.scanner.distance_metric(MetricType::L2);
+        match probe_cap {
+            Some(maximum) => {
+                self.scanner.maximum_nprobes(maximum);
+            }
+            None => {
+                self.scanner.search_effort(1.0)?;
+            }
+        }
         Ok(self)
-    }
-
-    pub(crate) fn maximum_nprobes(&mut self, n: usize) -> &mut Self {
-        self.scanner.maximum_nprobes(n);
-        self
     }
 
     /// `false` makes `nearest` a flat exact kNN over the rows the filter admits. No
@@ -1269,7 +1278,11 @@ async fn commit_detached(
     ds: Arc<Dataset>,
     transaction: Transaction,
     affected_rows: Option<RowAddrTreeMap>,
-) -> Result<Dataset> {
+) -> Result<(Dataset, StagedTransactionIdentity)> {
+    // A successful detached commit never rebases. Even after a version
+    // collision Lance either records this transaction or returns an error.
+    // Keep its identity for this handle. A reopen verifies the actual record.
+    let identity = StagedTransactionIdentity::from(&transaction);
     let mut builder = crate::lance_commit::commit_builder(ds)
         .with_skip_auto_cleanup(true)
         .with_detached(true);
@@ -1281,6 +1294,7 @@ async fn commit_detached(
     builder
         .execute(transaction)
         .await
+        .map(|dataset| (dataset, identity))
         .map_err(|error| OmniError::storage(error).unpublished())
 }
 
@@ -2361,7 +2375,12 @@ impl TableStore {
     }
 
     pub async fn open_at_entry(&self, entry: &DatasetEntry) -> Result<Dataset> {
-        open_dataset_entry(entry, &self.root_uri, Some(&self.session)).await
+        Ok(
+            open_dataset_entry(entry, &self.root_uri, Some(&self.session))
+                .await?
+                .into_pin()
+                .into_dataset(),
+        )
     }
 
     /// Open a table for the change feed.
@@ -2371,13 +2390,15 @@ impl TableStore {
     /// named branch opens past the warm handle cache, which could hide that, and the
     /// opened manifest's e_tag must match the entry's. Main cannot be recreated and
     /// uses the warm path.
-    pub async fn open_at_entry_verified(&self, entry: &DatasetEntry) -> Result<Dataset> {
+    pub async fn open_at_entry_verified(
+        &self,
+        entry: &DatasetEntry,
+    ) -> Result<omnigraph_core::metadata::OpenedPin> {
         if entry.native_dataset_branch.is_none() {
-            return self.open_at_entry(entry).await;
+            return open_dataset_entry(entry, &self.root_uri, Some(&self.session)).await;
         }
-        let fresh = crate::lance_access::statement_session(self.session.store_registry(), 0, 0);
-        let dataset = match open_dataset_entry(entry, &self.root_uri, Some(&fresh)).await {
-            Ok(dataset) => dataset,
+        let opened = match open_fresh_dataset_entry(entry, &self.root_uri, &self.session).await {
+            Ok(opened) => opened,
             Err(error @ OmniError::HistoricalVersionReclaimed { .. }) => {
                 // Cleanup can reclaim a pinned version of a live fork, which is a
                 // retention gap. A fork whose ref is gone was reclaimed with its
@@ -2399,7 +2420,7 @@ impl TableStore {
         // after the open (`reprove_named_branch_heads` in `plan_intervals`), which
         // depends on no store.
         let etag_witness_unavailable = skip(&CHANGE_FEED_ETAG_WITNESS);
-        if !etag_witness_unavailable && !entry.version_metadata.witnesses(&dataset) {
+        if !etag_witness_unavailable && !entry.version_metadata.witnesses(opened.pin()) {
             return Err(OmniError::manifest(format!(
                 "change feed table '{}' has no persisted native-branch incarnation \
                  witness at the reopened dataset; the branch was deleted and \
@@ -2407,7 +2428,7 @@ impl TableStore {
                 entry.type_key,
             )));
         }
-        Ok(dataset)
+        Ok(opened)
     }
 
     /// Whether the named fork behind `entry` has no ref left on its table. Read from
@@ -4635,7 +4656,7 @@ impl TableStore {
         .await?;
         let base = ds.clone();
         let effect = staged.transaction.clone();
-        let mut dataset =
+        let (mut dataset, mut identity) =
             commit_detached(ds, staged.transaction, staged.commit_metadata.affected_rows).await?;
         let mut committed = vec![effect];
         if let Some(mut declaration) = self
@@ -4644,10 +4665,9 @@ impl TableStore {
         {
             witness.stamp(&mut declaration);
             committed.push(declaration.clone());
-            dataset = commit_detached(Arc::new(dataset), declaration, None).await?;
+            (dataset, identity) = commit_detached(Arc::new(dataset), declaration, None).await?;
         }
         verify_committed_objects(&base, &dataset, &committed).await?;
-        let identity = self.transaction_identity(&dataset)?;
         Ok((dataset, identity))
     }
 
@@ -4668,9 +4688,8 @@ impl TableStore {
         witness.stamp(&mut declaration);
         let base = ds.clone();
         let committed = declaration.clone();
-        let dataset = commit_detached(ds, declaration, None).await?;
+        let (dataset, identity) = commit_detached(ds, declaration, None).await?;
         verify_committed_objects(&base, &dataset, &[committed]).await?;
-        let identity = self.transaction_identity(&dataset)?;
         Ok(Some((dataset, identity)))
     }
 
@@ -4684,7 +4703,7 @@ impl TableStore {
     ) -> Result<Option<Transaction>> {
         let mut new_indices = Vec::new();
         for column in columns {
-            let params = InvertedIndexParams::default();
+            let params = fts_compat::index_params();
             let mut builder_ds = ds.clone();
             let mut segment = builder_ds
                 .create_index_builder(&[column.as_str()], IndexType::Inverted, &params)
@@ -4711,17 +4730,6 @@ impl TableStore {
             )
             .build()
         }))
-    }
-
-    /// The identity of the transaction a version records, read from the manifest alone.
-    pub fn transaction_identity(&self, ds: &Dataset) -> Result<StagedTransactionIdentity> {
-        StagedTransactionIdentity::recorded_by(ds).ok_or_else(|| {
-            OmniError::manifest_internal(format!(
-                "version {} of {} records no transaction file",
-                ds.version().version,
-                ds.uri()
-            ))
-        })
     }
 
     /// Commit a staged dataset creation, which Lance models as an `Overwrite` at read
@@ -5956,7 +5964,7 @@ impl TableStore {
                     builder.replace(true).execute_uncommitted().await
                 }
                 IndexBuildSpec::FullText { column } => {
-                    let params = InvertedIndexParams::default();
+                    let params = fts_compat::index_params();
                     ds_clone
                         .create_index_builder(&[column.as_str()], IndexType::Inverted, &params)
                         .replace(true)

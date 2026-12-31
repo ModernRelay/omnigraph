@@ -1,9 +1,9 @@
 # issue: none
 # notes: A free-running block with one writer on main beside three on another branch. Main's write is the sixteenth
-# notes: entry since its fold base, so under the graph log it writes a `__manifest` version before its entry while the
-# notes: other branch's entries are created beside it. Every writer is acknowledged, and main's commit keeps the number
-# notes: its rows name: a branch created at it merges back over a later write of main, which reads that commit by its
-# notes: number as the merge base. A restart keeps every row.
+# notes: entry since its fold base, so under the graph log its entry carries main's whole row set and its checkpoint is
+# notes: written after it, while the other branch's entries are created beside it. Every writer is acknowledged, and
+# notes: main's commit keeps the number its rows name: a branch created at it merges back over a later write of main,
+# notes: which reads that commit by its number as the merge base. A restart keeps every row.
 
 --- runner
 timeout_ms: 10000

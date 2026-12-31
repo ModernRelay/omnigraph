@@ -38,8 +38,31 @@ const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 type Result<T> = std::result::Result<T, Failure>;
 
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(crate) enum AuthRecovery {
+    Login,
+    WaitForRenewal,
+    LoginAtExpiry,
+}
+
+/// Only these managed fields accompany a graph error. The command owns its
+/// disposition and only the CLI can supply an authentication action.
+#[derive(Debug, Serialize)]
+pub(crate) struct GraphProblem {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recovery: Option<AuthRecovery>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    renewal: Option<Value>,
+    #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
+    managed_details: serde_json::Map<String, Value>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Failure {
+    auth_recovery: Option<AuthRecovery>,
     body: Value,
     exit: i32,
     /// Trusted transport evidence, kept separate from an endpoint's error body.
@@ -55,6 +78,36 @@ impl std::fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl Failure {
+    pub(crate) fn graph_problem(&self) -> Option<(String, GraphProblem)> {
+        let kind = self.body["type"].as_str()?;
+        let detail = self.body["detail"].as_str().unwrap_or(kind);
+        // Keep additional diagnostics nested so they cannot supply command fields.
+        let mut managed_details = self.body.as_object()?.clone();
+        for key in ["type", "title", "detail", "recovery", "disposition"] {
+            managed_details.remove(key);
+        }
+        Some((
+            detail.to_owned(),
+            GraphProblem {
+                kind: kind.to_owned(),
+                recovery: self.auth_recovery,
+                renewal: managed_details.remove("renewal"),
+                managed_details,
+            },
+        ))
+    }
+
+    pub(crate) fn has_auth_recovery(&self) -> bool {
+        self.auth_recovery.is_some()
+    }
+
+    pub(crate) fn into_document(mut self) -> (Value, i32) {
+        if let Some(recovery) = self.auth_recovery {
+            self.body["recovery"] = json!(recovery);
+        }
+        (self.body, self.exit)
+    }
+
     pub(crate) fn emit(
         self,
         json: bool,
@@ -68,6 +121,7 @@ impl Failure {
         Self {
             body: json!({"type":kind,"title":kind.replace('_', " "),"detail":detail}),
             exit,
+            auth_recovery: None,
             response_status: None,
         }
     }
@@ -98,7 +152,50 @@ pub(crate) struct Output {
     recovery: Option<Value>,
 }
 
+fn session_details(body: &Value) -> Option<String> {
+    let data = &body["data"];
+    let org = data["account_id"].as_str()?;
+    let deadline = data["refresh_expires_at"].as_str()?;
+    let deadline =
+        time::OffsetDateTime::parse(deadline, &time::format_description::well_known::Rfc3339)
+            .map(|value| {
+                let utc = value.to_offset(time::UtcOffset::UTC);
+                format!(
+                    "{} {:02}:{:02}:{:02} UTC",
+                    utc.date(),
+                    utc.hour(),
+                    utc.minute(),
+                    utc.second()
+                )
+            })
+            .unwrap_or_else(|_| deadline.to_owned());
+    Some(format!(
+        "Organization  {org}\nSign-in ends  {deadline}\nThe CLI renews access as needed until then.\n"
+    ))
+}
+
 impl Output {
+    pub(crate) fn render_login(&mut self, label: &str) {
+        if !self.json
+            && self.exit == 0
+            && let Some(details) = session_details(&self.body)
+        {
+            self.human = Some(format!("Signed in to {label}\n{details}"));
+        }
+    }
+
+    pub(crate) fn render_logout(&mut self, label: &str) {
+        if self.json || self.exit != 0 {
+            return;
+        }
+        let remote = if self.body["data"]["provider_revocation_confirmed"] == true {
+            "Remote revocation confirmed."
+        } else {
+            "Remote revocation unconfirmed."
+        };
+        self.human = Some(format!("Signed out of {label} locally. {remote}\n"));
+    }
+
     fn from_result(result: Result<Value>, json: bool, exit: i32) -> Self {
         match result {
             Ok(body) => Self {
@@ -108,13 +205,16 @@ impl Output {
                 human: None,
                 recovery: None,
             },
-            Err(err) => Self {
-                body: err.body,
-                exit: err.exit,
-                json,
-                human: None,
-                recovery: None,
-            },
+            Err(err) => {
+                let (body, exit) = err.into_document();
+                Self {
+                    exit,
+                    body,
+                    json,
+                    human: None,
+                    recovery: None,
+                }
+            }
         }
     }
 
@@ -404,7 +504,7 @@ impl Binding {
 }
 
 pub(crate) fn clear_profile_data() -> color_eyre::Result<()> {
-    auth::clear_data().map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+    auth::clear_data().map_err(color_eyre::Report::from)
 }
 
 pub(crate) fn credential_status(binding: &Binding) -> Value {
@@ -414,7 +514,7 @@ pub(crate) fn credential_status(binding: &Binding) -> Value {
 pub(crate) async fn credential_lock() -> color_eyre::Result<auth::LockGuard> {
     auth::cache_lock("static-credential-edit")
         .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+        .map_err(color_eyre::Report::from)
 }
 
 pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<String> {
@@ -433,12 +533,11 @@ pub(crate) async fn export_credential(binding: &Binding) -> color_eyre::Result<S
         binding.organization_id.as_deref(),
         binding.control_auth,
     )
-    .await
-    .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))?;
+    .await?;
     selected
         .credential(&binding.api)
         .await
-        .map_err(|failure| color_eyre::eyre::eyre!("{}", failure.body))
+        .map_err(color_eyre::Report::from)
 }
 
 fn attested_endpoint(row: &Value) -> Result<Option<String>> {
@@ -459,15 +558,11 @@ pub(crate) async fn register_target(
     binding: &Binding,
     profile: &str,
     cluster: &str,
-) -> color_eyre::Result<crate::operator_schema::Target> {
-    let result = async {
-        cluster_identifier(cluster)?;
-        let api = binding.client().await?;
-        let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
-        target_from_listing(binding, profile, cluster, &body)
-    }
-    .await;
-    result.map_err(|failure: Failure| color_eyre::eyre::eyre!("{}", failure.body))
+) -> Result<crate::operator_schema::Target> {
+    cluster_identifier(cluster)?;
+    let api = binding.client().await?;
+    let body = api.request(Method::GET, "/v1/clusters", None, None).await?;
+    target_from_listing(binding, profile, cluster, &body)
 }
 
 fn target_from_listing(
@@ -655,6 +750,7 @@ impl Response {
         } else {
             Err(Failure {
                 body: self.body,
+                auth_recovery: None,
                 response_status: Some(self.status),
                 exit: if self.status.is_client_error() { 2 } else { 1 },
             })

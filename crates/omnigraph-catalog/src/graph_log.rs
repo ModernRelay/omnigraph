@@ -3,10 +3,11 @@
 //! beside the first catalog writer under the RFC "Infrastructure for
 //! specialized storage formats: the catalog writer". A graph of a process told
 //! the log ([`crate::catalog_format`]) commits every publication as one entry
-//! under `__log/entries/` below the graph root, through the first writer's own
-//! loop: [`publisher::GraphLogCommit`] is the commit point the loop hands the
-//! publication to where it would write the next `__manifest` version, so the
-//! anchor's version stands still and the branch's number is a position. The
+//! of its branch's log, under `__log/entries/<branch>/` below the graph root,
+//! through the first writer's own loop: [`publisher::GraphLogCommit`] is the
+//! commit point the loop hands the publication to where it would write the
+//! next `__manifest` version, so the anchor's version stands still and the
+//! branch's number is a position. The
 //! reads of such a graph are [`reader::LogReader`]'s, selected at the reader
 //! seam by the same configuration. The graph is born under the log and stays
 //! there: its `__manifest` carries the one catalog stamp, and nothing in the
@@ -20,8 +21,8 @@
 //! absent (the one put-if-absent that arbitrates the position), carrying the
 //! branch's rows as the storage batch of the publication (the whole set every
 //! `SNAPSHOT_EVERY` entries of the branch, the changed rows and removed ids
-//! between), the anchor version those rows stand on, the head commit and the
-//! position of every branch's newest entry as the writer knew it. A chain
+//! between), the anchor version those rows stand on and the head commit; it
+//! names no other branch, each branch counting its own positions. A chain
 //! version written beside the log (a branch row on main, a cold fragment) is
 //! folded over the entry by the reader. A candidate's detached version stays a
 //! detached version of the anchor.

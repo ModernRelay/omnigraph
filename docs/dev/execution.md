@@ -334,8 +334,8 @@ other block (check `block fallback`): a `not` block keeps the complement, a
 count or aggregate block whose comparison is not an existence test needs every
 match (`count {…} > 0`, `>= 1` and `!= 0` are `exists` blocks, as the
 compiler reads them), and an outer that is not that scan has columns one id
-read does not yield; a scan whose filter holds a full-text conjunct is not that
-scan, since it declares a score column. The planner declares the fallback only
+read does not yield; a scan whose filter holds a `search` or `match_text`
+conjunct is not that scan, since it declares a score column. The planner declares the fallback only
 when a BTREE covers every fragment of the table's id column in the plan's
 pinned index facts (`btree_covers_column`, the test `expand_mode` makes of an
 edge's endpoint column): without one Lance answers `id IN (keys)` by a scan of
@@ -373,11 +373,19 @@ filter on two bindings, one the scanner cannot lower, or one on an outer
 binding inside a negation stays an in-memory `Filter` node where the query
 wrote it. A scan with a
 SQL-string filter inspects its planned filter for full-text demand (a
-`contains_tokens` call); full-text index coverage
+`contains_tokens` call or the `fuzzy` predicate); full-text index coverage
 (`FullTextIndexRebuildRequired`) is checked only when a full-text query or a
-`contains_tokens` demand is present. A scan with no full-text query, no
-SQL-string filter and no `contains_tokens` call in its typed filters skips
-both.
+full-text demand in a filter is present. A scan with no full-text query, no
+SQL-string filter and no such call in its typed filters skips both.
+
+A scan answers its search conjuncts in two ways (`SearchFilter`). `search` and
+`match_text` are one Lance full-text query. `fuzzy` is a predicate on the
+row's own value (`omnigraph_core::fts_fuzzy`), joined to the scalar filter: it
+analyzes the query and the value with the parameters every full-text index is
+built with (`fts_compat::index_params`) and compares terms by bounded edit
+distance. It adds no score column and never reads postings, so its matches do
+not depend on index coverage, and beside a `bm25` order it only decides
+eligibility.
 
 String-built SQL is retained only at explicitly documented compatibility
 seams. The camel-case regression and its two-parser boundary are recorded in
@@ -385,6 +393,40 @@ seams. The camel-case regression and its two-parser boundary are recorded in
 
 Column projection is the second pushdown dimension, the
 `projection_pushdown` pass described below.
+
+Join order is a planner decision too, the `join_order` pass, the first
+rewrite after `resolve` on a query plan (`join_order.rs`). The top-level
+chain of one `match` component (`TableScan`, `Expand`, dependent `TableScan`,
+`Filter`) is started at one of the bindings whose scan `scan_row_estimate`
+bounds below its table's row count, counting the conjuncts that read that
+binding alone (a chain with no such binding keeps its written order: the
+rows of an unbounded table are cheaper scanned in sequence at the root than
+reached one by one through an `Expand`). For each candidate root the other
+bindings are reached by the pattern's edges in greedy order of the
+estimated frontier after each hop. A hop is priced by the estimator's own
+two steps: the pairs the `Expand` emits (`expand_rows` under
+`expand_ceiling`, a bag of endpoint pairs, so a many-to-one hop keeps its
+input's rows) and the rows the destination's scan keeps of them
+(`dependent_scan_rows` with that scan's bound); the frontier is the rows
+kept. The root whose order costs the fewest rows in all (its own rows and,
+per hop, the pairs emitted and the rows kept) wins; an edge the query
+wrote toward the start is reversed (`EdgeSelection::reversed`: the reversed
+traversal emits the same endpoint pairs, and acceptance matches a written
+traversal in either orientation). The rebuilt chain emits the same bag of
+rows in another sequence, so a `Limit` with no `Sort` under it can keep other
+rows (`docs/dev/contract.md`, gap `G14`). A tie keeps what the chain `resolve`
+folded does first: the root is, among the bindings whose order costs the
+fewest rows, the one that chain reaches first (its own root, the
+first-declared binding, when that is one of them), and a step takes, among
+the edges with the smallest frontier, the one that chain runs first. A cycle's closing traversal, the one
+`resolve` wrote into a temp binding with an identity filter, waits until the
+binding it closes on is reached, and which traversal closes a cycle is still
+the written order's choice. Only a chain whose root and every hop match the
+written order is left as it is. The pass leaves alone a ranked plan (the ranking starts the
+traversal), a plan with an alternation or wildcard traversal
+(`has_edge_selections`: the traversal-work budget admits the orientation
+the query wrote), a correlated block's inner tree and the expansions above
+a `Join { kind: Cross }`.
 
 Before a query runs, `accept_query`
 (`engine/plan_source.rs`) hands the compiled `QueryIR` to the planner as
@@ -394,7 +436,8 @@ tree over an `OuterReference` leaf standing for the enclosing rows, a leading
 search function as `Nearest`, `TextSearch` or `RankFuse`, then `Projection`
 or `Aggregate`, with a `Projection` above `Aggregate` for Boolean expressions
 over aggregates, followed by `Sort` and `Limit`); the logical passes rewrite it
-(`predicate_pushdown` above, `aggregate_pushdown`, `projection_pushdown`); the
+(`join_order` and `predicate_pushdown` above, `aggregate_pushdown`,
+`projection_pushdown`); the
 planner lowers it into a `PhysicalPlan` without consulting the registry. The
 lowering is one-to-one except for ranking: a logical `Nearest` or
 `TextSearch` becomes the `ranked` access path of its binding's physical
@@ -593,8 +636,8 @@ producer/stream bridge, not a parallel graph-partition scheduler.
 Whether an operator holds its input is one planner fact,
 `PhysicalNode::shape()` (`PipelineShape::Streaming` or `Breaker`), and the
 inputs a node drains whole before its streamed input runs are
-`PhysicalNode::collected_sides()`; explain's `pipelines`, the push executor
-and the engine read both. The engine's lowering checks the fact at `built`,
+`PhysicalNode::collected_sides()`; explain's `pipelines` reads both. The
+engine's lowering checks the fact at `built`,
 where every node meets its operator: a node whose operator's emission
 (`EmissionType::Final` for a `Breaker`, `Incremental` for `Streaming`)
 disagrees with its cut is refused, so the cut explain's `pipelines` prints
@@ -927,9 +970,9 @@ including across concurrent partitions. They are not additive query latency.
 
 The read engine's implementation is `Walk` in `engine/lower.rs`, with
 `Op = Arc<dyn ExecutionPlan>`. `sort_merge_join`, `hydrate_by_address`,
-`row_compare`, `classify_three_way` and `page` return an error, since those
-variants belong to the push pipeline, and so does `delta_source`, the
-executor's staged delta; each refusal is an explicit method.
+`row_compare`, `classify_three_way` and `page` return an error, since no
+engine operator executes those change-feed and merge variants, and so does
+`delta_source`, the executor's staged delta; each refusal is an explicit method.
 Every other node method builds exactly one operator and records it against the
 node's id; `finish` builds nothing. The lowered tree therefore has the plan's
 shape node for node: an operator's children are its node's inputs' operators,
@@ -1177,6 +1220,27 @@ fusion arms one traversal connects as a lowering defect, an internal error.
 BM25 scans have no candidate cap. The final ordering applies the score,
 secondary keys and every binding's identity before the query limit; a full
 candidate window cannot prove that it contains the leading tied identities.
+For a scalar text property, BM25 counts live texts that yield at least
+one term, including texts without a query term (`engine/live_statistics.rs`).
+When the manifest proves that the index covers every allocated fragment
+and none has lost a row, Lance uses its stored statistics directly.
+Otherwise the scan derives the indexed contribution from each segment's
+document lengths, row ids and term frequencies. Lance adds the contribution
+of uncovered fragments during flat search. A plan that cannot accept the
+corrected statistics fails the query.
+
+For each masked segment the scan chooses the smaller of its live id set
+and the complement among all ids the table has assigned. For the complement
+it builds the assigned range first, then removes the live ids. Lance
+subtracts the selected set from the segment totals. If the scan selected
+the live set, it subtracts that result from the totals to recover the live
+contribution. The runtime metric `bm25_rows_checked` sums the sizes of the
+selected sets, zero on the proven path. Each partition probes the selected
+set. On a cold V2 index, computing the statistics can also read document
+metadata, posting lengths and postings for query terms needed to remove
+stale contributions. Neither bytes read nor peak memory follow from the
+metric alone.
+
 A BM25 scan declares where it applies its eligibility (its pushed filter, a
 gate's eligible set and the members of its search predicates):
 `before_scoring`, Lance's prefilter, only when the property's full-text index
@@ -1186,18 +1250,31 @@ Lance scores uncovered fragments flat from statistics over the rows its
 prefilter admits, so filtering before scoring there would change scores.
 
 A `nearest` scan carries a probe cap per index delta (the `ann_nprobes`
-session setting, `request` scope, default 20, `0` is no cap; the process
+session setting, `request` scope, default 20, `0` searches every partition; the process
 default is `OMNIGRAPH_ANN_NPROBES`) and the adaptive policy the plan declares
 (`RankedAccess.policy`, `NearestPolicy`). `execute_node_scan` runs a probe
 ladder within it: a capped scan short of `k` with partitions unread reruns at
 the cap times `probe_factor` (4), repeatedly (20, 80, 320), and uncapped once
-the next cap would cover the ranked partitions. The stop rules
+the next cap would cover the ranked partitions. An uncapped scan searches
+every partition, and one that does not prove it scored every admitted row
+reruns once flat, a full window included. The stop rules
 (`ladder_step`) end the ladder on every other cause of a short scan, read
 from Lance's execution summary (`partitions_searched` / `partitions_ranked`)
 and from the `_distance = +inf` marker Lance emits when a prefilter admits
 fewer rows than `k`, which triggers one flat exact rescan; a missing summary
 fails closed into one uncapped rescan; a scan whose eligible set fits within
-`k` scores flat from its first attempt. Acceptance refuses a policy whose
+`k` scores flat from its first attempt. Lance decides a tie at the last
+fetched distance by storage order, so an attempt fetches one row past the
+window; while the farthest fetched row still ties the window's last place, the
+scan reruns with the fetch times 4, up to the type's live rows. The scan then
+cuts the tie by id where the id is the next sort key, or where a fusion or an
+aggregate takes the window whole (`BoundaryTies::CutById`), and otherwise
+returns every tied row for the `Sort` above to choose from
+(`BoundaryTies::Keep`). A count of rows strictly closer than the farthest
+fetched distance decides whether to widen. The attempt reserves the row
+ordering against the query pool and releases it between attempts. Even a flat
+scan can leave rows outside the window. A short flat fetch proves exhaustion
+only if the window retained every fetched row. Acceptance refuses a policy whose
 ladder cannot terminate or that drops either fallback. Above the scan,
 `execute` runs the overfetch ladder the plan declares
 (`RankedAccess.overfetch`): a full scan whose result is short of `limit`

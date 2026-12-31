@@ -1273,13 +1273,14 @@ fn a_case_of_the_other_catalog_builds_no_base() {
 
 /// Forty commits cross the log's snapshot and hint intervals, so the reads of
 /// the saved root start from both.
+/// Rust test: a case cannot hand the runner a `--store` root.
 #[test]
 fn a_saved_log_born_store_runs_on_the_direct_engine_under_the_log() {
     let dir = tempfile::tempdir().unwrap();
     let uri = saved_root(Some("graph_log"), dir.path(), "graph", 40);
     let root = Path::new(uri.strip_prefix("file://").unwrap());
     assert!(root.join("__log/entries").is_dir());
-    assert!(root.join("__log/hint.json").is_file());
+    assert!(root.join("__log/hint/main.json").is_file());
     let case = write_case(dir.path(), "direct.gqt", &store_only_case(DIRECT, 40));
     let output = run_under(Some("graph_log"), &case, dir.path(), &["--store", &uri]);
     assert_passed(&output);
@@ -1347,6 +1348,36 @@ fn a_store_of_the_other_catalog_is_refused_before_workers() {
         &["--store", "s3://bucket/untouched"],
     );
     assert_refused(&output, "invalid_case", "covers a file:// directory alone");
+}
+
+/// A root with a numbered entry directly under `__log/entries/`, the layout of
+/// one log a graph: born on the log to the runner, refused by that layout's name
+/// where the log's reader opens it. Rust test: no build writes such a root.
+#[test]
+fn a_store_of_one_log_a_graph_is_refused_by_that_layout_s_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = saved_root(None, dir.path(), "earlier", 2);
+    let entries = Path::new(uri.strip_prefix("file://").unwrap()).join("__log/entries");
+    std::fs::create_dir_all(&entries).unwrap();
+    std::fs::write(entries.join(format!("{:020}", 2)), b"an entry").unwrap();
+    let case = write_case(dir.path(), "reading.gqt", &store_only_case(DIRECT, 2));
+    let output = run_under(None, &case, dir.path(), &["--store", &uri]);
+    assert_refused(
+        &output,
+        "invalid_case",
+        "was born on the graph log; run it under OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log",
+    );
+    let output = run_under(Some("graph_log"), &case, dir.path(), &["--store", &uri]);
+    let printed = format!(
+        "{}{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+        report(&output).1
+    );
+    assert!(
+        !output.status.success() && printed.contains("the layout of one log a graph"),
+        "{printed}"
+    );
 }
 
 #[test]
