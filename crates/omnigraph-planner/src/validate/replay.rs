@@ -33,8 +33,15 @@ use crate::bound::BoundPlan;
 pub const REPLAY_VERSION: u32 = omnigraph_formats::engine::replay::V2;
 
 /// The catalogue of checks and rewrite rules acceptance applies. A rule id
-/// keeps its meaning within one version.
-pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
+/// keeps its meaning within one version, and so does a check: a change to
+/// which plans acceptance takes for one query bumps it, so a reader of
+/// another version asks for the query again instead of calling a plan it
+/// cannot judge invalid, or taking one under checks it was not accepted by.
+/// Version 5: a traversal end the query reads only for its identity has no
+/// scan (`projection_pushdown`), and the traversal is that binding's read
+/// (`check_bindings`); under version 2 every traversal end had its scan and
+/// only a scan read a node binding.
+pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V5;
 
 /// The compiler and operator semantics a plan was built under. A plan
 /// records its expressions, not their meaning: a change to what a recorded

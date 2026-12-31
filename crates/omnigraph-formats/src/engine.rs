@@ -26,7 +26,8 @@ formats! {
         V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     rules("plan.rules", "omnigraph-planner", Nested("plan.replay"), Json("rules_version"), Immutable) {
-        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        // 3 and 4 are taken: builds outside this tree wrote them for other rule catalogues.
+        V5 = 5 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     semantics("plan.semantics", "omnigraph-planner", Nested("plan.replay"), Json("semantics_version"), Immutable) {
         V4 = 4 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];

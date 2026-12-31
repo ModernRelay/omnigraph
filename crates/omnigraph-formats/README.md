@@ -43,7 +43,7 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `graph.traversal_index` | `omnigraph-engine` | Graph `__graph_index/csr-current.bin` | `OGCSRIDX` then u32 | Derived | 3 |
 | `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 12 |
 | `plan.replay` | `omnigraph-planner` | Artifact `replay envelope` | JSON `replay_version` | Immutable | 2 |
-| `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 2 |
+| `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 5 |
 | `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 4 |
 
 ## Operations
@@ -152,7 +152,7 @@ A dash means the operation does no such I/O.
 | `plan.bound` | save | — | 12 |
 | `plan.replay` | replay | 2 | — |
 | `plan.replay` | save | — | 2 |
-| `plan.rules` | replay | 2 | — |
-| `plan.rules` | save | — | 2 |
+| `plan.rules` | replay | 5 | — |
+| `plan.rules` | save | — | 5 |
 | `plan.semantics` | replay | 4 | — |
 | `plan.semantics` | save | — | 4 |

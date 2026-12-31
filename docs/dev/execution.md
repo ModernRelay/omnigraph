@@ -216,7 +216,13 @@ version must be regenerated before replay. The replay envelope around a plan
 carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
 when a field of the envelope changes meaning, a field of the plan it nests
 under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
-version asks for the query again.
+version asks for the query again. The envelope also records `RULES_VERSION`,
+the catalogue of checks and rewrite rules its plan was accepted under. It
+moves when a rewrite or a check changes which plans acceptance takes for one
+query, with no change to the envelope's fields: a reader of another version
+then asks for the query again before it decodes the plan, instead of calling
+a plan it cannot judge invalid evidence. `SEMANTICS_VERSION` moves when one
+recorded plan would evaluate to other rows.
 
 ### Expand path selection
 
@@ -575,6 +581,14 @@ check reads the `Expand` directly (`bulk_row_count`); and no `access_path`
 decision is made or recorded for the binding, so a pin naming it is not
 taken. Nothing here answers a projected count from the CSR degree: the
 `Expand` still reads the edge rows.
+
+The rewrite and the changed check are rules version 5 (`RULES_VERSION`). A
+version 2 reader takes only a scan as a node binding's read, so it would call
+a plan without the scan invalid evidence; a version 5 reader would take a
+version 2 plan under checks it was not accepted by. Each therefore refuses
+the other's envelope as replan-required. The envelope's fields, the bound
+plan's shape and what a given plan evaluates to are unchanged, so
+`REPLAY_VERSION`, `BOUND_PLAN_VERSION` and `SEMANTICS_VERSION` stay.
 
 A traversal's destination that keeps its scan is reached one of two ways, chosen when the
 planner lowers a `TableScan` with an input (pass `access_path`). `id_lookup`

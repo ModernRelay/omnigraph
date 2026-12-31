@@ -266,7 +266,7 @@ the engine builds its stream through, the one the planner's cut names, so the
 printed pipelines are the executed ones. Saved physical
 plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
 versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
-(`Executed::replay_envelope`) carries `replay_version: 2`; another version is refused, and running the query again yields a new one.
+(`Executed::replay_envelope`) carries `replay_version: 2` and `rules_version: 5` (the checks its plan was accepted under); another version of either is refused, and running the query again yields a new one.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 
