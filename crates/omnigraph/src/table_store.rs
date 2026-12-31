@@ -80,7 +80,7 @@ use crate::dataset_index::{
 use crate::db::manifest::{TableVersionMetadata, open_dataset_entry};
 use crate::db::{DatasetEntry, Snapshot};
 use crate::error::{OmniError, Result};
-use crate::seams::{decide_seam, skip};
+use crate::seams::{decide_seam, fail, skip};
 use crate::storage_layer::{
     BLOB_READ_IO_BUFFER_BYTES, IndexBuildSpec, KEYED_WRITE_MAX_BYTES, KEYED_WRITE_MAX_ROWS,
     KeyedWriteSemantics, PendingScanBudget, ProvenInsertChunk,
@@ -2148,6 +2148,13 @@ decide_seam! {
     pub static CHANGE_FEED_ETAG_WITNESS = ("change_feed.etag_witness", Unreachable, [Skip]);
 }
 
+decide_seam! {
+    /// After the detached commit that removes a table's superseded rows, before
+    /// the rows that replace them are committed on it. No manifest names that
+    /// commit, so a failure here leaves the graph unchanged.
+    pub static MUTATION_POST_REMOVAL_PRE_REPLACEMENT = ("mutation.post_removal_pre_replacement", Mutation, [Fail]);
+}
+
 impl TableStore {
     pub(crate) fn session(&self) -> Arc<lance::session::Session> {
         self.session.clone()
@@ -3755,6 +3762,34 @@ impl TableStore {
         ds: Dataset,
         type_key: &str,
         batch: RecordBatch,
+        semantics: KeyedWriteSemantics,
+        system_columns: SystemColumns,
+        write_budget: WriteBudget,
+    ) -> Result<StagedWrite> {
+        self.stage_keyed_write_beside_removal(
+            ds,
+            type_key,
+            batch,
+            &[],
+            semantics,
+            system_columns,
+            write_budget,
+        )
+        .await
+    }
+
+    /// [`Self::stage_keyed_write`] for a table whose write also removes the committed
+    /// rows `removed_ids` names, staged on the same `ds` and committed before this
+    /// write (`commit_staged_detached_after_removal`). A strict insert of one of those
+    /// ids meets no row there, so only the other ids are probed against `ds`. An upsert
+    /// of one rewrites the row the removal also deletes, which the two commits carry
+    /// without conflict: Lance merges their deletion vectors.
+    pub async fn stage_keyed_write_beside_removal(
+        &self,
+        ds: Dataset,
+        type_key: &str,
+        batch: RecordBatch,
+        removed_ids: &[String],
         mut semantics: KeyedWriteSemantics,
         system_columns: SystemColumns,
         write_budget: WriteBudget,
@@ -3787,7 +3822,13 @@ impl TableStore {
         let source_ids =
             validate_keyed_write_batch_ids(&batch, system_columns, type_key, "stage_keyed_write")?;
         if semantics == KeyedWriteSemantics::StrictInsert {
-            Self::preflight_strict_insert_ids(&ds, type_key, &source_ids, system_columns).await?;
+            let removed: HashSet<&str> = removed_ids.iter().map(String::as_str).collect();
+            let probed: Vec<String> = source_ids
+                .iter()
+                .filter(|id| !removed.contains(id.as_str()))
+                .cloned()
+                .collect();
+            Self::preflight_strict_insert_ids(&ds, type_key, &probed, system_columns).await?;
             return self
                 .stage_absence_proven_strict_insert(
                     ds,
@@ -4649,6 +4690,77 @@ impl TableStore {
         verify_committed_objects(&base, &dataset, &committed).await?;
         let identity = self.transaction_identity(&dataset)?;
         Ok((dataset, identity))
+    }
+
+    /// Commit, detached, a table's removal of committed rows and then the staged rows
+    /// that replace them, as two versions of `ds` that a manifest names by the second.
+    /// Both were staged on `ds`: the replacement is carried over the removal with
+    /// Lance's conflict resolver, so the staging needs no commit of its own before
+    /// the writer's gates, and the objects of both are verified together against `ds`
+    /// (`verify_committed_objects`), the removal's deletion files included.
+    ///
+    /// The inner `Err` is Lance's message when its conflict rules refuse to carry the
+    /// replacement over the removal, for example an update of a row in a fragment the
+    /// removal also touched without recording the rows it changed. The removal's version
+    /// stays as unpublished staging.
+    pub async fn commit_staged_detached_after_removal(
+        &self,
+        ds: Arc<Dataset>,
+        mut removal: StagedWrite,
+        staged: StagedWrite,
+        witness: &StagingWitness,
+        declared_full_text: &[String],
+    ) -> Result<std::result::Result<(Dataset, StagedTransactionIdentity), String>> {
+        witness.stamp(&mut removal.transaction);
+        let undeclared = full_text_columns_without_segment(
+            &ds,
+            Some(&staged.transaction.operation),
+            declared_full_text,
+        )
+        .await?;
+        let base = ds.clone();
+        let removal_effect = removal.transaction.clone();
+        let removed = commit_detached(
+            ds,
+            removal.transaction,
+            removal.commit_metadata.affected_rows,
+        )
+        .await?;
+        fail(&MUTATION_POST_REMOVAL_PRE_REPLACEMENT)?;
+        let landed = removed
+            .read_transaction()
+            .await
+            .map_err(OmniError::storage)?
+            .ok_or_else(|| {
+                OmniError::manifest_internal("a removal committed without a readable transaction")
+            })?;
+        let chain = RowPreservingChain {
+            links: vec![(removed.version().version, landed)],
+        };
+        let mut staged = match rebase_staged_write(&base, staged, &removed, &chain).await? {
+            Ok(staged) => staged,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        witness.stamp(&mut staged.transaction);
+        let replacement_effect = staged.transaction.clone();
+        let mut dataset = commit_detached(
+            Arc::new(removed),
+            staged.transaction,
+            staged.commit_metadata.affected_rows,
+        )
+        .await?;
+        let mut committed = vec![removal_effect, replacement_effect];
+        if let Some(mut declaration) = self
+            .stage_full_text_declarations(&dataset, &undeclared)
+            .await?
+        {
+            witness.stamp(&mut declaration);
+            committed.push(declaration.clone());
+            dataset = commit_detached(Arc::new(dataset), declaration, None).await?;
+        }
+        verify_committed_objects(&base, &dataset, &committed).await?;
+        let identity = self.transaction_identity(&dataset)?;
+        Ok(Ok((dataset, identity)))
     }
 
     /// Commit, detached, an untrained full-text segment for every column of `columns`

@@ -562,11 +562,13 @@ Full rules: [queries](../user/queries/index.md),
 11. `write:11` A `relink` moves one end of an edge to another node in one
    commit, so an edge its type requires is never missing (`E3`). It names the
    edge by the end that stays, the rest of its `@key` and, if given, the node
-   it leaves; more than one match is refused and none moves nothing. The
-   edge keeps its properties; one that holds an external Blob is refused,
-   since moving it would replace the reference with a copy. Without an `@key` it keeps its id; with one,
-   the endpoints are its identity, so the move is the delete of one edge and
-   the insert of another. Same door as `write:9`.
+   it leaves; more than one match is refused and none moves nothing, though a
+   node it names that does not exist is refused whether or not an edge
+   matched. The edge keeps its properties; one that holds an external Blob is
+   refused, since moving it would replace the reference with a copy. Without
+   an `@key` it keeps its id; with one, the endpoints are its identity, so the
+   move is the delete of one edge and the insert of another. Same door as
+   `write:9`.
 
 Full rules: [writes](writes.md), [mutations](../user/mutations/index.md).
 

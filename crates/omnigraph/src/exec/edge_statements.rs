@@ -210,35 +210,49 @@ impl EdgeSelection<'_> {
     /// edge that is already gone. Only a selection with no match asks: an edge
     /// that is there has both its nodes.
     async fn require_nodes(&self, db: &Omnigraph, staging: &MutationStaging) -> Result<()> {
+        for (end, id) in [(EdgeEnd::From, &self.src), (EdgeEnd::To, &self.dst)] {
+            if let Some(id) = id {
+                self.require_node(db, staging, end, id).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a node id that names no node of the type `end` of the edge joins.
+    async fn require_node(
+        &self,
+        db: &Omnigraph,
+        staging: &MutationStaging,
+        end: EdgeEnd,
+        id: &str,
+    ) -> Result<()> {
         let txn = self.edge.txn;
         let system = txn.catalog.system_columns;
-        for (label, id, type_name) in [
-            (system.src, &self.src, &self.edge.edge_type.from_type),
-            (system.dst, &self.dst, &self.edge.edge_type.to_type),
-        ] {
-            let Some(id) = id else { continue };
-            let node_table = format!("node:{type_name}");
-            if pending_row(staging.pending_batches(&node_table), system.id, id)?.is_some() {
-                continue;
-            }
-            let entry = txn.base.dataset(&node_table).ok_or_else(|| {
-                OmniError::manifest(crate::error::missing_graph_type_at_snapshot(&node_table))
-            })?;
-            let path = format!("{}/{}", db.uri(), entry.dataset_path);
-            let nodes = db.open_pinned_for_write(&path, entry).await?;
-            if db
-                .storage()
-                .first_existing_id(&nodes, std::slice::from_ref(id), system)
-                .await?
-                .is_none()
-            {
-                return Err(crate::validate::missing_endpoint(
-                    &self.edge.table_key,
-                    label,
-                    id,
-                    type_name,
-                ));
-            }
+        let (label, type_name) = match end {
+            EdgeEnd::From => (system.src, &self.edge.edge_type.from_type),
+            EdgeEnd::To => (system.dst, &self.edge.edge_type.to_type),
+        };
+        let node_table = format!("node:{type_name}");
+        if pending_row(staging.pending_batches(&node_table), system.id, id)?.is_some() {
+            return Ok(());
+        }
+        let entry = txn.base.dataset(&node_table).ok_or_else(|| {
+            OmniError::manifest(crate::error::missing_graph_type_at_snapshot(&node_table))
+        })?;
+        let path = format!("{}/{}", db.uri(), entry.dataset_path);
+        let nodes = db.open_pinned_for_write(&path, entry).await?;
+        if db
+            .storage()
+            .first_existing_id(&nodes, &[id.to_string()], system)
+            .await?
+            .is_none()
+        {
+            return Err(crate::validate::missing_endpoint(
+                &self.edge.table_key,
+                label,
+                id,
+                type_name,
+            ));
         }
         Ok(())
     }
@@ -362,7 +376,10 @@ impl Omnigraph {
         let system = txn.catalog.system_columns;
         let ds = open_table_for_mutation(self, staging, table_key, txn).await?;
         let Some(edge) = selection.find(self, "relink", &ds, staging).await? else {
+            // The edge that is not there may be refused for its nodes: the
+            // moved end must name one too, as it does for the edge that is.
             selection.require_nodes(self, staging).await?;
+            selection.require_node(self, staging, end, &now).await?;
             return Ok(edges(0, 0));
         };
         let (moved, was) = match end {
@@ -421,14 +438,7 @@ impl Omnigraph {
                     &mut addrs,
                 )
                 .await?;
-                staging.supersede(
-                    table_key,
-                    ds.version(),
-                    filter,
-                    ids,
-                    addrs,
-                    txn.authority.staging_witness()?,
-                )?;
+                staging.supersede(table_key, ds.version(), filter, ids, addrs)?;
                 columns[schema
                     .index_of(system.id)
                     .map_err(OmniError::arrow_internal)?] = Arc::new(StringArray::from(vec![id]));

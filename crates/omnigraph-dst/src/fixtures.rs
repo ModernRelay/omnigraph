@@ -139,6 +139,76 @@ pub fn schema_with_extras(count: usize) -> String {
     TEST_SCHEMA.replacen("    ver: I64?\n", &format!("    ver: I64?\n{extras}"), 1)
 }
 
+/// The keyed edge of a `Scenario::keyed_edges` universe. The model reads only Person
+/// and Knows, so the table is invisible to the oracles and a crash window in its
+/// writes is judged by the graph it leaves.
+pub const KEYED_EDGE: &str = "\nedge Mentors: Person -> Person { @key(@src, @dst) }\n";
+
+/// The schema a universe accepts after `count` schema applies: [`schema_with_extras`],
+/// and the keyed edge when `keyed_edges`.
+pub fn schema_for(count: usize, keyed_edges: bool) -> String {
+    let mut schema = schema_with_extras(count);
+    if keyed_edges {
+        schema.push_str(KEYED_EDGE);
+    }
+    schema
+}
+
+/// Move `from`'s mentor `was` to `now` on `branch`: a `link` of the keyed edge, and
+/// then a `relink` that gives it the key of its new end, which commits the removal of
+/// the old row and then the new row (`write:11`). Two mutations, since a keyed edge
+/// the mutation itself writes cannot be relinked.
+pub async fn relink_mentor(
+    db: &Session,
+    branch: &str,
+    from: &str,
+    was: &str,
+    now: &str,
+) -> Result<()> {
+    use omnigraph_compiler::query::ast::{
+        EdgeEnd, Expr, LinkMutation, Mutation, MutationAssignment, NodeRef, QueryDecl,
+        RelinkMutation,
+    };
+    let person = |name: &str| {
+        NodeRef::Key(vec![MutationAssignment {
+            property: "name".to_string(),
+            value: Expr::Literal(Literal::String(name.to_string())),
+        }])
+    };
+    let template = omnigraph_compiler::query::parser::parse_query(
+        "query m() { delete Person where name = \"\" }",
+    )
+    .expect("the template mutation parses");
+    let run = |step: Mutation| {
+        let decl = QueryDecl {
+            mutations: vec![step.into()],
+            ..template.single_decl().clone()
+        };
+        async move {
+            db.mutate_declaration_as_with_receipt(Some(branch), &decl, &ParamMap::new(), None, None)
+                .await
+                .map(|_| ())
+        }
+    };
+    run(Mutation::Link(LinkMutation {
+        type_name: "Mentors".to_string(),
+        from: person(from),
+        to: person(was),
+        key: Vec::new(),
+        on_create: Vec::new(),
+    }))
+    .await?;
+    run(Mutation::Relink(RelinkMutation {
+        type_name: "Mentors".to_string(),
+        end: EdgeEnd::To,
+        anchor: person(from),
+        was: Some(person(was)),
+        now: person(now),
+        key: Vec::new(),
+    }))
+    .await
+}
+
 /// JSONL payload of Person rows for mid-life load ops. Names
 /// come from clean alphabets (no JSON escaping needed).
 pub fn person_jsonl(people: &[(String, i64, i64)]) -> String {

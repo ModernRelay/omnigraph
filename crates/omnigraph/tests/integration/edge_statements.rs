@@ -611,6 +611,91 @@ async fn relinking_a_required_keyed_edge_replaces_it_in_one_commit() {
     );
 }
 
+// contract: write:11, E1
+#[tokio::test]
+async fn a_keyed_relink_on_a_branch_the_handle_is_not_bound_to_replaces_the_edge_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = graph(&dir).await;
+    db.branch_create_from(ReadTarget::branch("main"), "side")
+        .await
+        .unwrap();
+    let main = rows(&db, "main", "backups").await;
+
+    // The removal and its replacement commit under the write's own captured
+    // authority, the branch's, and not the schema view the handle is bound to.
+    let receipt = run_on(
+        &db,
+        "side",
+        vec![relink("Backup", "billing", Some("ann"), "bob")],
+    )
+    .await
+    .unwrap();
+    assert_eq!(receipt.result.affected_edges, 1);
+    assert_eq!(
+        rows(&db, "side", "backups").await,
+        [
+            ["billing", "bob", "first", "[\"billing\",\"bob\"]"],
+            ["ledger", "bob", "second", "[\"ledger\",\"bob\"]"],
+        ]
+    );
+    assert_eq!(rows(&db, "main", "backups").await, main);
+
+    // A second write on the branch reads the first one's version, and a fresh
+    // handle sees the same.
+    run_on(&db, "side", vec![relink("Backup", "billing", None, "cy")])
+        .await
+        .unwrap();
+    let reopened = session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    assert_eq!(
+        rows(&reopened, "side", "backups").await,
+        [
+            ["billing", "cy", "first", "[\"billing\",\"cy\"]"],
+            ["ledger", "bob", "second", "[\"ledger\",\"bob\"]"],
+        ]
+    );
+    assert_eq!(rows(&reopened, "main", "backups").await, main);
+}
+
+// contract: write:11
+#[tokio::test]
+async fn a_relink_that_finds_no_edge_still_needs_the_node_it_moves_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = graph(&dir).await;
+    let before = commits(&db).await;
+    // No `DependsOn` edge exists, so each relink matches nothing; the moved end
+    // is refused as it is when an edge matches.
+    for statement in [
+        relink("DependsOn", "billing", None, "nobody"),
+        relink("DependsOn", "billing", Some("ledger"), "nobody"),
+    ] {
+        let error = run(&db, vec![statement]).await.unwrap_err().to_string();
+        assert_eq!(
+            error,
+            "edge type 'DependsOn': __dst 'nobody' not found in Service"
+        );
+    }
+    assert_eq!(commits(&db).await, before);
+
+    // A node that exists leaves a relink with nothing to move and no commit.
+    let receipt = run(&db, vec![relink("DependsOn", "billing", None, "ledger")])
+        .await
+        .unwrap();
+    assert_eq!(
+        (receipt.commit.is_some(), receipt.result.affected_edges),
+        (false, 0)
+    );
+    assert_eq!(commits(&db).await, before);
+
+    // A node the mutation itself creates is one that exists.
+    let mut statements = gq("insert Service { slug: \"fresh\" }");
+    statements.push(link("OwnedBy", "fresh", "ann", Vec::new()));
+    statements.push(link("Backup", "fresh", "ann", Vec::new()));
+    statements.push(relink("DependsOn", "billing", None, "fresh"));
+    let receipt = run(&db, statements).await.unwrap();
+    assert_eq!(receipt.result.affected_edges, 2);
+    assert_eq!(rows(&db, "main", "dependencies").await.len(), 0);
+}
+
 // contract: write:11
 #[tokio::test]
 async fn keyed_edges_can_trade_places_but_not_collide() {

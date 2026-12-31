@@ -26,7 +26,7 @@ use crate::fixtures::{
     MUTATION_QUERIES, TEST_DATA, TEST_SCHEMA, fixture_knows, knows_pairs, knows_pairs_bound_target,
     knows_pairs_on, knows_pairs_target, knows_pairs_target_mode, knows_rows_bound_target,
     mixed_params, mutate_on, person_jsonl, person_rows, person_rows_on, person_rows_target,
-    physical_view_on, query_main, schema_with_extras,
+    physical_view_on, query_main, relink_mentor, schema_for, schema_with_extras,
 };
 use crate::memory::{MemoryEnvironment, MemoryStorage};
 use crate::rand::SplitMix64;
@@ -584,6 +584,12 @@ pub struct Scenario {
     /// universe, so each universe with this face needs a root no earlier one in the
     /// process claimed on.
     pub writer_claims: bool,
+    /// Give the schema the keyed edge `Mentors` (`fixtures::KEYED_EDGE`), which the
+    /// model does not read, so that `Milestone::RelinkMentor` can cross
+    /// `mutation.post_removal_pre_replacement`. Off by default, since another table
+    /// changes the storage cost of every op. Refused together with `schema_ops`, whose
+    /// applies would drop the edge.
+    pub keyed_edges: bool,
     /// Liveness mode: judge the aftermath of every failed op on the same live handle,
     /// as a real client would, and never reopen (`UniverseReport::reopens` stays zero).
     /// Refused together with every crash knob, since a dead process has no handle to
@@ -650,6 +656,8 @@ enum Milestone {
     DeleteFixtureOnBranch,
     EnsureIndicesMain,
     CleanupMain,
+    /// A keyed edge moved to another person on main (`Scenario::keyed_edges`).
+    RelinkMentor,
 }
 
 const MILESTONE_BRANCH: &str = "mstone";
@@ -679,6 +687,11 @@ fn milestone_steps(window: &str) -> Vec<Milestone> {
         // The window is crossed even when that phase has no update.
         "branch_merge.rewrite_after_insert_pre_update" | "branch_merge.post_table_effect" => {
             return vec![EnsureBranch, DataOnBranch, MutateMain, MergeBranch];
+        }
+        // The keyed edge's old row is removed and the new one committed on it, which only
+        // a relink of such an edge does. `MutateMain` first gives main the persons.
+        "mutation.post_removal_pre_replacement" => {
+            return vec![MutateMain, RelinkMentor];
         }
         "cleanup.table_gc" | "cleanup.pre_gates" => {
             return vec![MutateMain, DeleteFixtureOnMain, CleanupMain];
@@ -763,10 +776,6 @@ pub const REACH_EXPECTED_DARK: &[(&str, &str)] = &[
     (
         "branch_merge.adopt_between_insert_chunks",
         "a merge adopts a delta only from a forked source table (adopt_advances_head)",
-    ),
-    (
-        "mutation.post_removal_pre_replacement",
-        "only a relink of a keyed edge crosses it, and no workload op builds that declaration",
     ),
 ];
 
@@ -865,6 +874,22 @@ fn milestone_op(
                     name: format!("mm{}", *next_ver),
                     age: 40,
                     ver: *next_ver,
+                },
+            }
+        }
+        Milestone::RelinkMentor => {
+            let mut people = world.main.persons.keys();
+            let (Some(from), Some(was), Some(now)) = (people.next(), people.next(), people.next())
+            else {
+                *progress += 1;
+                return None;
+            };
+            WorldOp::Data {
+                branch: "main".to_string(),
+                op: Op::RelinkMentor {
+                    from: from.clone(),
+                    was: was.clone(),
+                    now: now.clone(),
                 },
             }
         }
@@ -1323,6 +1348,14 @@ enum Op {
         name: String,
         age: i64,
     },
+    /// `fixtures::relink_mentor`. Reaches the removal of a keyed edge's old identity,
+    /// and is drawn only by a milestone, under `Scenario::keyed_edges`. The model does
+    /// not read the edge, so the op changes none of its state.
+    RelinkMentor {
+        from: String,
+        was: String,
+        now: String,
+    },
     /// Maintenance must never change logical state.
     Optimize,
     Cleanup,
@@ -1454,6 +1487,7 @@ async fn exec_op(db: &Session, branch: &str, op: &Op) -> OmniResult<()> {
         )
         .await
         .map(|_| ()),
+        Op::RelinkMentor { from, was, now } => relink_mentor(db, branch, from, was, now).await,
         Op::Optimize => optimize_to_completion(db).await,
         Op::Cleanup => {
             let stats = Box::pin(db.cleanup_as(
@@ -1550,7 +1584,12 @@ fn apply_to_model(model: &mut Model, op: &Op, rows: &mut EdgeRowId) {
             }
         }
         Op::SchemaAddProperty { count } => model.schema_extras = *count,
-        Op::Optimize | Op::Cleanup | Op::EnsureIndices | Op::Refresh | Op::SyncBranch => {}
+        Op::RelinkMentor { .. }
+        | Op::Optimize
+        | Op::Cleanup
+        | Op::EnsureIndices
+        | Op::Refresh
+        | Op::SyncBranch => {}
     }
 }
 
@@ -1746,6 +1785,7 @@ fn is_mutation_op(op: &Op) -> bool {
             | Op::AddFriend { .. }
             | Op::RemoveFriendshipsFrom { .. }
             | Op::InsertLegacy { .. }
+            | Op::RelinkMentor { .. }
     )
 }
 
@@ -1768,6 +1808,15 @@ fn window_matches(window: &str, wop: &WorldOp) -> bool {
     }
     if window == "load.post_branch_create_pre_stage" {
         return matches!(wop, WorldOp::LoadFork { .. });
+    }
+    if window == "mutation.post_removal_pre_replacement" {
+        return matches!(
+            wop,
+            WorldOp::Data {
+                op: Op::RelinkMentor { .. },
+                ..
+            }
+        );
     }
     let family = window.split('.').next().unwrap_or(window);
     match family {
@@ -1840,6 +1889,11 @@ pub fn window_needs_schema_ops(window: &str) -> bool {
         window.split('.').next().unwrap_or(window),
         "schema_apply" | "schema_reload"
     ) || setup_crash_for(window).is_some_and(|(setup, _)| window_needs_schema_ops(setup))
+}
+
+/// Whether only the `Scenario::keyed_edges` universe reaches this window.
+pub fn window_needs_keyed_edges(window: &str) -> bool {
+    window == "mutation.post_removal_pre_replacement"
 }
 
 /// Whether any op of the workload belongs to this window's family. The hunt skips the
@@ -3256,10 +3310,15 @@ async fn assert_world_matches(db: &Session, world: &WorldModel, where_: &str) {
 
 /// Record main's head commit with the model's current state, when the head has moved.
 /// Which ops make commits does not matter: whatever advanced the head gets an entry.
-async fn capture_history(db: &Omnigraph, main: &Model, history: &mut Vec<(String, Model)>) {
+async fn capture_history(
+    db: &Omnigraph,
+    main: &Model,
+    keyed_edges: bool,
+    history: &mut Vec<(String, Model)>,
+) {
     assert_eq!(
         db.schema_source().as_str(),
-        schema_with_extras(main.schema_extras),
+        schema_for(main.schema_extras, keyed_edges),
         "history capture must use the schema accepted by the workload model"
     );
     let head = Box::pin(db.resolve_snapshot("main"))
@@ -5183,6 +5242,10 @@ pub fn run_universe_caught(root: &str, sc: &Scenario) -> std::thread::Result<Uni
                 || sc.recovery_crash.is_some())),
         "writer_claims runs without faults and crashes: a failed claim changes no rendered state, so no failure path can arbitrate it"
     );
+    assert!(
+        !(sc.keyed_edges && sc.schema_ops),
+        "keyed_edges and schema_ops are refused together: an apply of the extras schema would drop the keyed edge"
+    );
     println!(
         "dst universe [root={root} seed={} ops={} crash={:?} setup_crash={:?} crash_on_match={:?} faults={} kill={:?}]",
         sc.seed,
@@ -5251,7 +5314,7 @@ impl UniverseScenario<RustResources> for Scenario {
             Arc::new(
                 Omnigraph::init_with_storage(
                     root,
-                    TEST_SCHEMA,
+                    &schema_for(0, sc.keyed_edges),
                     storage.clone(),
                     InitOptions::default(),
                 )
@@ -5281,7 +5344,13 @@ impl UniverseScenario<RustResources> for Scenario {
         let mut history: Vec<(String, Model)> = Vec::new();
         let mut fork_bases: BTreeMap<String, (String, Model)> = BTreeMap::new();
         let mut history_verified_from: usize = 0;
-        Box::pin(capture_history(&db, &world.main, &mut history)).await;
+        Box::pin(capture_history(
+            &db,
+            &world.main,
+            sc.keyed_edges,
+            &mut history,
+        ))
+        .await;
 
         // The session oracle's bystander (see `check_sessions`).
         let bystander = Session::from_defaults(
@@ -5353,7 +5422,13 @@ impl UniverseScenario<RustResources> for Scenario {
                     f.suspend();
                 }
                 crate::cost::set_label("_history");
-                Box::pin(capture_history(&db, &world.main, &mut history)).await;
+                Box::pin(capture_history(
+                    &db,
+                    &world.main,
+                    sc.keyed_edges,
+                    &mut history,
+                ))
+                .await;
                 if let Some(f) = &failing {
                     f.resume();
                 }
@@ -6159,7 +6234,13 @@ impl UniverseScenario<RustResources> for Scenario {
             panic!("ensure_indices in-universe: {err:?}");
         }
         // The last op's commit, and the one `ensure_indices` may have made.
-        Box::pin(capture_history(&db, &world.main, &mut history)).await;
+        Box::pin(capture_history(
+            &db,
+            &world.main,
+            sc.keyed_edges,
+            &mut history,
+        ))
+        .await;
 
         // Injected lost deletes and misdirected writes can leave objects under
         // `__recovery/` without any op failing. Record them before the final reopen;
@@ -6836,10 +6917,10 @@ mod history_schema_tests {
                 world.add_edge_row("main", pair);
             }
             let mut history = Vec::new();
-            capture_history(&db, &world.main, &mut history).await;
+            capture_history(&db, &world.main, false, &mut history).await;
             db.apply_schema(&schema_with_extras(1)).await.unwrap();
             world.main.schema_extras = 1;
-            capture_history(&db, &world.main, &mut history).await;
+            capture_history(&db, &world.main, false, &mut history).await;
             assert_eq!(
                 history.len(),
                 2,
@@ -6876,7 +6957,7 @@ mod history_schema_tests {
             .await
             .unwrap();
             world.main.persons.insert("after-schema".into(), (61, 7));
-            capture_history(&db, &world.main, &mut history).await;
+            capture_history(&db, &world.main, false, &mut history).await;
             assert_history_matches(&db, &history, "same-schema write after rejection").await;
             assert_eq!(schema_apply_outcome(1, 2, &schema_with_extras(3)), None);
         }

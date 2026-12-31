@@ -1577,9 +1577,10 @@ async fn a_match_that_lands_during_the_write_is_counted() {
     assert_eq!(version_main(&db).await.unwrap(), head);
 }
 
-/// A keyed relink commits the removal of the old identity before it stages
-/// the new one. A failure between the two leaves the graph as it was, on the
-/// writer's handle and on a fresh one, and the next relink applies.
+/// A keyed relink commits the removal of the old identity and then the new
+/// one, both under the writer's gates. A failure between the two leaves the
+/// graph as it was, on the writer's handle and on a fresh one, and the next
+/// relink applies.
 // contract: E2, write:11
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -1622,8 +1623,8 @@ async fn a_failure_between_a_keyed_relinks_two_commits_changes_nothing() {
     assert_eq!(edge_pairs(&db, "OwnedBy").await, expected);
 }
 
-/// A write whose table commit sits on its own earlier commit cannot be
-/// carried over an optimize that compacted the table: it prepares again.
+/// A keyed relink's removal deletes from a fragment that an optimize replaced,
+/// so Lance refuses to carry it over the compaction: the write prepares again.
 // contract: write:11
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
@@ -1664,13 +1665,14 @@ async fn a_keyed_relink_overtaken_by_optimize_prepares_again() {
     assert_eq!(pairs[0], ("billing".to_string(), "bob".to_string()));
 }
 
-/// The commit beneath a keyed relink names a head that has moved, so `cleanup`
-/// may delete it. A write overtaken by maintenance of another table alone
-/// prepares again too, and never publishes on what was deleted.
+/// Nothing of a keyed relink is committed before its gates, so a head moved by
+/// maintenance of another table, and the `cleanup` that follows, leave it
+/// nothing to prepare again: it is carried over that publication and commits on
+/// files that remain.
 // contract: write:11, reclaim:1
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_keyed_relink_overtaken_beside_a_cleanup_publishes_no_deleted_file() {
+async fn a_keyed_relink_beside_maintenance_of_another_table_is_carried_not_prepared_again() {
     use helpers::statements::{relink, run};
     let _scenario = FailScenario::setup();
     let dir = tempfile::tempdir().unwrap();
@@ -1707,7 +1709,96 @@ async fn a_keyed_relink_overtaken_beside_a_cleanup_publishes_no_deleted_file() {
     let pairs = edge_pairs(&fresh, "OwnedBy").await;
     assert_eq!(pairs.len(), 5);
     assert_eq!(pairs[0], ("billing".to_string(), "bob".to_string()));
-    assert_eq!(probes.mutation_reprepares.load(Ordering::Relaxed), 1);
+    assert_eq!(probes.mutation_reprepares.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        probes
+            .writes_carried_over_row_preserving
+            .load(Ordering::Relaxed),
+        1
+    );
+}
+
+/// A keyed relink's removal stages its deletion file before the gates and
+/// commits it under them, so the file a `cleanup` collected meanwhile as an
+/// orphan is refused with the rest of the added objects, and nothing publishes.
+// contract: write:11, reclaim:1
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_keyed_relink_whose_deletion_file_cleanup_collected_is_refused() {
+    use helpers::statements::{relink, run};
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = seed_link_race_graph(&dir).await;
+    let edge_path = db
+        .snapshot_of(ReadTarget::branch("main"))
+        .await
+        .unwrap()
+        .dataset("edge:OwnedBy")
+        .unwrap()
+        .dataset_path
+        .clone();
+    let deletions = std::path::Path::new(uri)
+        .join(edge_path.trim_start_matches('/'))
+        .join("_deletions");
+    let files = || {
+        std::fs::read_dir(&deletions)
+            .map(|entries| {
+                entries
+                    .map(|entry| entry.unwrap().path())
+                    .collect::<std::collections::BTreeSet<_>>()
+            })
+            .unwrap_or_default()
+    };
+    let before_files = files();
+    let before = (
+        branch_head_commit_id(dir.path(), "main").await.unwrap(),
+        edge_pairs(&db, "OwnedBy").await,
+    );
+
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
+    let parked = {
+        let db = Arc::clone(&db);
+        tokio::spawn(async move { run(&db, vec![relink("OwnedBy", "billing", None, "bob")]).await })
+    };
+    rendezvous.wait_until_reached().await;
+    let staged: Vec<_> = (&files() - &before_files).into_iter().collect();
+    assert_eq!(staged.len(), 1, "the parked write staged its deletion file");
+    let eight_days_ago =
+        std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&staged[0])
+        .unwrap()
+        .set_modified(eight_days_ago)
+        .unwrap();
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(
+        !staged[0].exists(),
+        "cleanup collects the unnamed, store-dated-old deletion file as an orphan"
+    );
+
+    rendezvous.release();
+    let error = parked
+        .await
+        .unwrap()
+        .expect_err("a write whose deletion file cleanup collected must refuse, not publish");
+    assert!(!rendezvous.timed_out());
+    assert!(
+        format!("{error:?}").contains("StagedObjectExpired"),
+        "the refusal is the typed staged-object conflict: {error:?}"
+    );
+    let fresh = helpers::session(Omnigraph::open(uri).await.unwrap());
+    for db in [&*db, &fresh] {
+        assert_eq!(
+            before,
+            (
+                branch_head_commit_id(dir.path(), "main").await.unwrap(),
+                edge_pairs(db, "OwnedBy").await
+            )
+        );
+    }
 }
 
 /// Run `optimize` while a write is parked after staging, and prove it

@@ -763,6 +763,20 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         write_budget: WriteBudget,
     ) -> Result<StagedHandle>;
 
+    /// [`Self::stage_keyed_write`] for a table whose write also removes the
+    /// committed rows `removed_ids` names, staged on the same snapshot
+    /// (`TableStore::stage_keyed_write_beside_removal`).
+    async fn stage_keyed_write_beside_removal(
+        &self,
+        snapshot: SnapshotHandle,
+        table_key: &str,
+        batch: RecordBatch,
+        removed_ids: &[String],
+        semantics: KeyedWriteSemantics,
+        system_columns: SystemColumns,
+        write_budget: WriteBudget,
+    ) -> Result<StagedHandle>;
+
     /// Stage a provenance-proven strict insert without re-running Lance's
     /// target merge join or exact target-membership preflight. The caller's
     /// complete durable absence proof and final target-incarnation/baseline
@@ -833,6 +847,28 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         SnapshotHandle,
         crate::table_store::StagedTransactionIdentity,
     )>;
+
+    /// Commit, detached, a table's removal of committed rows and then the
+    /// staged rows that replace them, both staged on `snapshot`
+    /// (`TableStore::commit_staged_detached_after_removal`). The inner `Err`
+    /// is Lance's message when it refuses to carry the replacement over the
+    /// removal.
+    async fn commit_staged_detached_after_removal(
+        &self,
+        snapshot: SnapshotHandle,
+        removal: StagedHandle,
+        staged: StagedHandle,
+        witness: &crate::table_store::StagingWitness,
+        declared_full_text: &[String],
+    ) -> Result<
+        std::result::Result<
+            (
+                SnapshotHandle,
+                crate::table_store::StagedTransactionIdentity,
+            ),
+            String,
+        >,
+    >;
 
     /// Commit, detached under `witness`, an untrained full-text segment for
     /// every column of `columns` the version holds no segment for
@@ -1353,6 +1389,31 @@ impl TableStorage for TableStore {
         .map(StagedHandle::new)
     }
 
+    async fn stage_keyed_write_beside_removal(
+        &self,
+        snapshot: SnapshotHandle,
+        table_key: &str,
+        batch: RecordBatch,
+        removed_ids: &[String],
+        semantics: KeyedWriteSemantics,
+        system_columns: SystemColumns,
+        write_budget: WriteBudget,
+    ) -> Result<StagedHandle> {
+        let ds = Arc::try_unwrap(snapshot.into_arc()).unwrap_or_else(|arc| (*arc).clone());
+        TableStore::stage_keyed_write_beside_removal(
+            self,
+            ds,
+            table_key,
+            batch,
+            removed_ids,
+            semantics,
+            system_columns,
+            write_budget,
+        )
+        .await
+        .map(StagedHandle::new)
+    }
+
     async fn stage_proven_strict_insert(
         &self,
         snapshot: SnapshotHandle,
@@ -1449,6 +1510,34 @@ impl TableStorage for TableStore {
         snapshot: &SnapshotHandle,
     ) -> Result<crate::table_store::StagedTransactionIdentity> {
         TableStore::transaction_identity(self, snapshot.dataset())
+    }
+
+    async fn commit_staged_detached_after_removal(
+        &self,
+        snapshot: SnapshotHandle,
+        removal: StagedHandle,
+        staged: StagedHandle,
+        witness: &crate::table_store::StagingWitness,
+        declared_full_text: &[String],
+    ) -> Result<
+        std::result::Result<
+            (
+                SnapshotHandle,
+                crate::table_store::StagedTransactionIdentity,
+            ),
+            String,
+        >,
+    > {
+        Ok(TableStore::commit_staged_detached_after_removal(
+            self,
+            snapshot.into_arc(),
+            removal.into_staged(),
+            staged.into_staged(),
+            witness,
+            declared_full_text,
+        )
+        .await?
+        .map(|(dataset, identity)| (SnapshotHandle::new(dataset), identity)))
     }
 
     async fn commit_full_text_declarations(

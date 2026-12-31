@@ -148,9 +148,6 @@ pub(crate) struct MutationStaging {
     /// union is exactly the rows the combined predicate selects.
     pub(crate) deleted_row_addrs: HashMap<String, (u64, lance_select::mask::RowAddrTreeMap)>,
     pub(crate) deleted_id_budget: DeletedIdBudget,
-    /// The authority a table's removal commits under when its pending rows
-    /// commit on top of it; set by [`Self::supersede`].
-    removal_witness: Option<crate::table_store::StagingWitness>,
     /// The Lance writers one table's overwrite runs at once; `Default` leaves
     /// 0 and the store treats 0 as one writer, [`Self::with_overwrite_writers`]
     /// widens it.
@@ -579,9 +576,10 @@ impl MutationStaging {
     }
 
     /// Remove committed rows of `table_key` whose replacements are pending
-    /// under other ids: a row whose key changed. The table commits the removal
-    /// first and its pending rows on that version, and the manifest names the
-    /// second, so no reader sees one without the other.
+    /// under other ids: a row whose key changed. Both are staged on the pin.
+    /// The table commits the removal first and its pending rows on that
+    /// version, and the manifest names the second, so no reader sees one
+    /// without the other.
     pub(crate) fn supersede(
         &mut self,
         table_key: &str,
@@ -589,12 +587,10 @@ impl MutationStaging {
         predicate: Expr,
         ids: Vec<String>,
         addrs: lance_select::mask::RowAddrTreeMap,
-        witness: crate::table_store::StagingWitness,
     ) -> Result<()> {
         self.record_delete(table_key, predicate);
         self.record_deleted_ids(table_key, ids);
         self.record_deleted_row_addrs(table_key, version, addrs)?;
-        self.removal_witness = Some(witness);
         Ok(())
     }
 
@@ -697,7 +693,6 @@ impl MutationStaging {
             mut deleted_ids,
             mut deleted_row_addrs,
             deleted_id_budget: _,
-            removal_witness,
             overwrite_writers,
         } = self;
 
@@ -814,7 +809,6 @@ impl MutationStaging {
             }
         }
         let concurrency = concurrency.min(stage_inputs.len()).max(1);
-        let removal_witness = removal_witness.as_ref();
         let stage_inputs: Vec<_> = stage_inputs
             .into_iter()
             .map(|(table_key, table, path)| {
@@ -838,29 +832,25 @@ impl MutationStaging {
                     if stage_idx > 0 {
                         fail(&LOAD_BETWEEN_TABLE_STAGES)?;
                     }
-                    let base = match removal {
-                        None => TableBase::Pin,
-                        Some(removal) => {
-                            Box::pin(commit_removal(
-                                db,
-                                &table_key,
-                                &path,
-                                removal,
-                                removal_witness,
-                            ))
-                            .await?
-                        }
+                    let removed_ids = removal
+                        .as_ref()
+                        .map(|removal| removal.ids.clone())
+                        .unwrap_or_default();
+                    let removal = match removal {
+                        None => None,
+                        Some(removal) => Some(stage_removal(db, &table_key, &path, removal).await?),
                     };
-                    stage_pending_table(
+                    let entry = stage_pending_table(
                         db,
                         table_key,
                         table,
                         path,
-                        base,
+                        &removed_ids,
                         write_budget,
                         overwrite_writers,
                     )
-                    .await
+                    .await?;
+                    Ok(entry.map(|entry| StagedTableEntry { removal, ..entry }))
                 },
             ))
             .buffered(concurrency)
@@ -987,7 +977,7 @@ impl MutationStaging {
             table_key: table_key.to_string(),
             path,
             dataset: ds,
-            reads_pin: true,
+            removal: None,
             staged_write: Some(staged),
         }];
         let expected_versions = expected_table_versions(&paths);
@@ -1142,51 +1132,24 @@ struct TableRemoval {
     row_addrs: Option<(u64, lance_select::mask::RowAddrTreeMap)>,
 }
 
-/// The version a table's staged write reads.
-enum TableBase {
-    /// The version the manifest pins.
-    Pin,
-    /// A detached commit of this attempt on the pin.
-    Own(SnapshotHandle),
-}
-
-decide_seam! {
-    /// After the detached commit that removes a table's superseded rows,
-    /// before the rows that replace them are staged on it. No manifest names
-    /// that commit, so a failure here leaves the graph unchanged.
-    pub static MUTATION_POST_REMOVAL_PRE_REPLACEMENT = ("mutation.post_removal_pre_replacement", Mutation, [Fail]);
-}
-
-async fn commit_removal(
+/// Stage, on the table's pin and beside the rows that replace them, the removal
+/// of the committed rows a query supersedes. Nothing commits here:
+/// `StagedMutation::commit_all` commits the removal and then the replacement
+/// under the writer gates.
+async fn stage_removal(
     db: &crate::db::Omnigraph,
     table_key: &str,
     path: &StagedTablePath,
     removal: TableRemoval,
-    witness: Option<&crate::table_store::StagingWitness>,
-) -> Result<TableBase> {
-    let witness = witness.ok_or_else(|| {
-        OmniError::manifest_internal(format!(
-            "table '{table_key}' has pending rows beside a removal that names no authority"
-        ))
-    })?;
-    let entry = stage_delete_table(db, table_key.to_string(), removal, path.clone())
+) -> Result<StagedHandle> {
+    stage_delete_table(db, table_key.to_string(), removal, path.clone())
         .await?
+        .and_then(|entry| entry.staged_write)
         .ok_or_else(|| {
             OmniError::manifest_internal(format!(
                 "the superseded rows of '{table_key}' are absent from its pinned version"
             ))
-        })?;
-    let staged = entry.staged_write.ok_or_else(|| {
-        OmniError::manifest_internal(format!("the removal on '{table_key}' staged nothing"))
-    })?;
-    let declared =
-        crate::db::omnigraph::table_ops::declared_full_text_columns(&db.catalog(), table_key);
-    let (removed, _) = db
-        .storage()
-        .commit_staged_detached(entry.dataset, staged, witness, &declared)
-        .await?;
-    fail(&MUTATION_POST_REMOVAL_PRE_REPLACEMENT)?;
-    Ok(TableBase::Own(removed))
+        })
 }
 
 async fn stage_pending_table(
@@ -1194,18 +1157,13 @@ async fn stage_pending_table(
     table_key: String,
     table: PreparedPendingTable,
     path: StagedTablePath,
-    base: TableBase,
+    removed_ids: &[String],
     write_budget: WriteBudget,
     overwrite_writers: usize,
 ) -> Result<Option<StagedTableEntry>> {
-    let (ds, reads_pin) = match base {
-        TableBase::Pin => (
-            db.open_pinned_for_write(&path.full_path, &path.entry)
-                .await?,
-            true,
-        ),
-        TableBase::Own(ds) => (ds, false),
-    };
+    let ds = db
+        .open_pinned_for_write(&path.full_path, &path.entry)
+        .await?;
 
     // Bracket the actual storage future, not preparation or publication. The
     // task-local probe is unset in production; tests use its rendezvous to
@@ -1217,10 +1175,11 @@ async fn stage_pending_table(
     let staged = match table {
         PreparedPendingTable::Keyed { semantics, batch } => {
             db.storage()
-                .stage_keyed_write(
+                .stage_keyed_write_beside_removal(
                     ds.clone(),
                     &table_key,
                     batch,
+                    removed_ids,
                     semantics,
                     db.catalog().system_columns,
                     write_budget,
@@ -1237,7 +1196,7 @@ async fn stage_pending_table(
         table_key,
         path,
         dataset: ds,
-        reads_pin,
+        removal: None,
         staged_write: Some(staged),
     }))
 }
@@ -1298,7 +1257,7 @@ async fn stage_delete_table(
                 table_key,
                 path,
                 dataset: ds,
-                reads_pin: true,
+                removal: None,
                 staged_write: Some(staged),
             }))
         }
@@ -1342,9 +1301,9 @@ struct StagedTableEntry {
     table_key: String,
     path: StagedTablePath,
     dataset: SnapshotHandle,
-    /// Whether `dataset` is the table's pinned version, and not a commit of
-    /// this attempt on it.
-    reads_pin: bool,
+    /// The removal of committed rows the table's `staged_write` replaces, staged
+    /// on the same pin. It commits first, and `staged_write` on its version.
+    removal: Option<StagedHandle>,
     staged_write: Option<StagedHandle>,
 }
 
@@ -1472,19 +1431,6 @@ impl StagedMutation {
                 (txn.base.clone(), Some(txn), tables)
             }
         };
-        // A carry moves writes from the pin they read. One on a commit of its own
-        // attempt reads no pin, and that commit names the old head, by which
-        // `cleanup` may have deleted it: it is prepared again whichever table
-        // the publications in between moved.
-        if carried_txn.is_some()
-            && let Some(entry) = staged.iter().find(|entry| !entry.reads_pin)
-        {
-            return Err(OmniError::manifest_read_set_changed(
-                format!("staged_removal:{}", entry.table_key),
-                None,
-                None,
-            ));
-        }
         let txn = carried_txn.as_deref().unwrap_or(txn);
         let pins = txn
             .unattached_base
@@ -1516,12 +1462,34 @@ impl StagedMutation {
             let Some(staged_write) = entry.staged_write.take() else {
                 return Err(refused);
             };
+            // A removal and its replacement read the same pin, so each is
+            // carried over the chain on its own.
+            let removal = match entry.removal.take() {
+                None => None,
+                Some(removal) => match db
+                    .storage()
+                    .rebase_staged_write(&entry.dataset, removal, &table.current, &table.chain)
+                    .await?
+                {
+                    Ok(rebased) => Some(rebased),
+                    Err(reason) => {
+                        tracing::debug!(
+                            table = %entry.table_key,
+                            %reason,
+                            "Lance's conflict rules refuse to carry the staged removal over the \
+                             table's row-preserving commits"
+                        );
+                        return Err(refused);
+                    }
+                },
+            };
             match db
                 .storage()
                 .rebase_staged_write(&entry.dataset, staged_write, &table.current, &table.chain)
                 .await?
             {
                 Ok(rebased) => {
+                    entry.removal = removal;
                     entry.staged_write = Some(rebased);
                     entry.dataset = table.current;
                     entry.path.entry = table.entry;
@@ -1584,7 +1552,7 @@ impl StagedMutation {
                 table_key,
                 path,
                 dataset,
-                reads_pin: _,
+                removal,
                 staged_write,
             } = entry;
             let staged_write = staged_write.ok_or_else(|| {
@@ -1597,10 +1565,39 @@ impl StagedMutation {
                 &txn.catalog,
                 &table_key,
             );
-            let (detached, identity) = db
-                .storage()
-                .commit_staged_detached(dataset, staged_write, witness, &declared_full_text)
-                .await?;
+            let (detached, identity) = match removal {
+                None => {
+                    db.storage()
+                        .commit_staged_detached(dataset, staged_write, witness, &declared_full_text)
+                        .await?
+                }
+                Some(removal) => match db
+                    .storage()
+                    .commit_staged_detached_after_removal(
+                        dataset,
+                        removal,
+                        staged_write,
+                        witness,
+                        &declared_full_text,
+                    )
+                    .await?
+                {
+                    Ok(committed) => committed,
+                    Err(reason) => {
+                        tracing::debug!(
+                            %table_key,
+                            %reason,
+                            "Lance's conflict rules refuse to carry the replacement rows over \
+                             the removal of the rows they supersede"
+                        );
+                        return Err(OmniError::manifest_read_set_changed(
+                            format!("staged_removal:{table_key}"),
+                            None,
+                            None,
+                        ));
+                    }
+                },
+            };
             let state = db.storage().table_state(&path.full_path, &detached).await?;
             let target = path.entry.published_dataset_version + 1;
             let version_metadata = state

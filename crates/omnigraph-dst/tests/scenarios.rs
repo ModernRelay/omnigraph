@@ -283,6 +283,10 @@ fn hunt_window_scenario(seed: u64, window: &'static str, skip: usize) -> Scenari
         // Widen only where required, preserving branch-verb frequency elsewhere.
         wide: omnigraph_dst::harness::window_needs_wide(window),
         schema_ops: omnigraph_dst::harness::window_needs_schema_ops(window),
+        keyed_edges: omnigraph_dst::harness::window_needs_keyed_edges(window),
+        // The hunt's op stream draws no relink of a keyed edge, so a window only that
+        // relink crosses takes its milestone.
+        reach_target: omnigraph_dst::harness::window_needs_keyed_edges(window).then_some(window),
         ..Default::default()
     }
 }
@@ -300,6 +304,7 @@ fn fleet_window_scenario(seed: u64, window: &'static str) -> Scenario {
         reach_target: Some(window),
         wide: omnigraph_dst::harness::window_needs_wide(window),
         schema_ops: omnigraph_dst::harness::window_needs_schema_ops(window),
+        keyed_edges: omnigraph_dst::harness::window_needs_keyed_edges(window),
         ..Default::default()
     }
 }
@@ -2241,6 +2246,7 @@ fn dst_predict_triage() {
                 reach_target: Some(window),
                 wide: omnigraph_dst::harness::window_needs_wide(window),
                 schema_ops: omnigraph_dst::harness::window_needs_schema_ops(window),
+                keyed_edges: omnigraph_dst::harness::window_needs_keyed_edges(window),
                 ..Default::default()
             };
             let root = format!("shared-memory://dst-law8-{idx}-{base}");
@@ -2258,6 +2264,30 @@ fn dst_predict_triage() {
     }
     omnigraph_dst::harness::debug_knobs::PREDICT_LOG
         .store(false, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A relink of a keyed edge crashes between its two commits, under the window's own
+/// milestone (`Scenario::keyed_edges`): the removal of the old row is committed and
+/// the row that replaces it is not. No manifest names the removal, so every oracle
+/// that follows the recovery, and the replay of the universe, sees the graph as it
+/// was.
+// contract: E2, write:11
+#[cfg(feature = "failpoints")]
+#[test]
+#[serial]
+fn dst_a_crash_between_a_keyed_relinks_two_commits_changes_nothing() {
+    let _scenario = omnigraph::seams::FailScenario::setup();
+    let window = "mutation.post_removal_pre_replacement";
+    let sc = fleet_window_scenario(31_000, window);
+    assert!(sc.keyed_edges && sc.reach_target == Some(window));
+    let a = run_universe("shared-memory://dst-keyed-relink-crash-a", &sc);
+    assert!(
+        window_hit(&a, window),
+        "the relink milestone crashes the window: {:?}",
+        a.reconcile_verdicts
+    );
+    let b = run_universe("shared-memory://dst-keyed-relink-crash-b", &sc);
+    assert_eq!(a.end_state, b.end_state, "the universe replays");
 }
 
 /// MILESTONE RE-MERGE pin (nightly 2026-09-01, seed 218120): the milestone
@@ -6632,6 +6662,7 @@ fn dst_window_reach_probe() {
                 reach_target: Some(window),
                 wide: omnigraph_dst::harness::window_needs_wide(window),
                 schema_ops: omnigraph_dst::harness::window_needs_schema_ops(window),
+                keyed_edges: omnigraph_dst::harness::window_needs_keyed_edges(window),
                 ..Default::default()
             };
             let root = format!("shared-memory://dst-reach-{idx}-{attempt}");
