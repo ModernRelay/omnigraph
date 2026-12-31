@@ -1,9 +1,9 @@
 # issue: none
 # red_on: f57abf60; both queries failed with `unsupported expression in filter`.
-# notes: A traversal's dependent scan reads its destinations by id, at most 256 ids per slice, with
-# notes: `fuzzy` among its pushed filters. 513 edges from `root` and one from `extra` reach 8738 docs,
-# notes: few enough against the table for `id_lookup`; the matches sit on both sides of the slice
-# notes: boundaries (255/256/257, 510-513), and `d0256`, reached from both sources, comes back twice.
+# notes: A traversal's dependent scan, pinned to `id_lookup`, reads its destinations by id, at most 256
+# notes: ids per slice, with `fuzzy` among its pushed filters. 513 edges from `root` and one from
+# notes: `extra` reach 8738 docs; the matches sit on both sides of the slice boundaries (255/256/257,
+# notes: 510-513), and `d0256`, reached from both sources, comes back twice.
 # notes: Beside a scalar and an exact full-text conjunct, the closed `d0010` and the `d0002` whose
 # notes: summary is not `beacon` drop out. `d0513` matches but has no edge.
 
@@ -94,6 +94,9 @@ query destinations($q: String) {
 }
 --- params
 {"q":"ALPHE"}
+--- pin
+access_path $d: id_lookup
+
 --- expect unordered
 {"d.slug":"d0000"}
 {"d.slug":"d0002"}
@@ -126,6 +129,9 @@ query destinations_beside_other_conjuncts($q: String) {
 }
 --- params
 {"q":"ALPHE"}
+--- pin
+access_path $d: id_lookup
+
 --- expect unordered
 {"d.slug":"d0000"}
 {"d.slug":"d0255"}
