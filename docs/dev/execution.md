@@ -386,11 +386,11 @@ analyzes the query and the value with the parameters every full-text index is
 built with (`fts_compat::index_params`) and compares terms by bounded edit
 distance. It adds no score column and never reads postings, so its matches do
 not depend on index coverage, and beside a `bm25` order it only decides
-eligibility. Lowering answers each scan's search conjuncts once, before any row
-reaches it (`ScanFilters::resolve`, one per `ScanSpec` per run): a query its
-predicate refuses, such as one with more than 256 distinct `fuzzy` terms, is
+eligibility. Lowering answers each scan's search conjuncts once per scan node
+per run (`ScanFilters::resolve`), before any row reaches the scan. A call its
+predicate refuses, such as a `fuzzy` call with more than 256 distinct terms, is
 refused whichever access path reads the scan and whether or not a row reaches
-it, and the table read, each id slice of a dependent scan or a hash join's
+it. The table read, each id slice of a dependent scan or a hash join's
 fallback, an anti join's kept rows and every probe rung reuse the answers.
 
 String-built SQL is retained only at explicitly documented compatibility

@@ -154,10 +154,11 @@ whether or not the index covers it. An edit count close to a term's length
 matches almost any term, so keep it at 1 or 2.
 
 A `fuzzy` call does not search the index. It reads the property's text of every
-entity that the other filters keep, so add a filter on a large type; on the far
-end of a traversal it reads only the entities the traversal reaches. A query
-with more than 256 distinct terms is refused (HTTP `413`, `resource_limit`
-naming `fuzzy_query_terms`), even when no entity reaches the call.
+entity that the other filters keep, so add a filter on a large type. It can
+stand on either end of a traversal, and it keeps the same entities whichever
+end the engine reads first. Each `fuzzy` call holds at most 256 distinct terms.
+A call with more is refused (HTTP `413`, `resource_limit` naming
+`fuzzy_query_terms`), even when no entity reaches it.
 
 Separate `not` blocks may reuse a local variable name for different node
 types. Each full-text call uses the index on the type and property bound

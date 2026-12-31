@@ -1,11 +1,13 @@
 # issue: none
 # red_on: f57abf60; both queries failed with `unsupported expression in filter`.
-# notes: A traversal's dependent scan, pinned to `id_lookup`, reads its destinations by id, at most 256
-# notes: ids per slice, with `fuzzy` among its pushed filters. 513 edges from `root` and one from
-# notes: `extra` reach 8738 docs; the matches sit on both sides of the slice boundaries (255/256/257,
-# notes: 510-513), and `d0256`, reached from both sources, comes back twice.
-# notes: Beside a scalar and an exact full-text conjunct, the closed `d0010` and the `d0002` whose
-# notes: summary is not `beacon` drop out. `d0513` matches but has no edge.
+# notes: A traversal's dependent scan reads its destinations by id, at most 256 candidate rows per
+# notes: slice, with `fuzzy` among its pushed filters. The seed loads 8738 docs in three commits and
+# notes: 514 edges, 513 from `root` to `d0000`-`d0512` and one from `extra` to `d0256`, so 513 docs
+# notes: are reached, few enough against the table that the cost rule picks `id_lookup`. The matches
+# notes: sit on both sides of the slice boundaries (255/256/257, 510-513), and `d0256`, reached from
+# notes: both sources, comes back twice. Beside a scalar and an exact full-text conjunct, the closed
+# notes: `d0010` and the `d0002` whose summary is not `beacon` drop out; `state` is non-null and only
+# notes: `open` or `closed`, so `!= "closed"` keeps the open docs. `d0513` matches but has no edge.
 
 --- runner
 timeout_ms: 10000
@@ -94,9 +96,6 @@ query destinations($q: String) {
 }
 --- params
 {"q":"ALPHE"}
---- pin
-access_path $d: id_lookup
-
 --- expect unordered
 {"d.slug":"d0000"}
 {"d.slug":"d0002"}
@@ -121,7 +120,7 @@ query destinations_beside_other_conjuncts($q: String) {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         fuzzy($d.body, $q, 1)
         match_text($d.summary, "beacon")
     }
@@ -129,9 +128,6 @@ query destinations_beside_other_conjuncts($q: String) {
 }
 --- params
 {"q":"ALPHE"}
---- pin
-access_path $d: id_lookup
-
 --- expect unordered
 {"d.slug":"d0000"}
 {"d.slug":"d0255"}

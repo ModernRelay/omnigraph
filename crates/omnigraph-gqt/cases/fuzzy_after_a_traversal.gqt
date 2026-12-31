@@ -3,10 +3,10 @@
 # notes: `fuzzy` on the far end of an edge is pushed to the destination's scan and keeps the rows
 # notes: whose own text matches, as `search` and `match_text` do: a destination reached from two
 # notes: sources twice, a null text never, beside scalar and exact full-text conjuncts, under a `not`
-# notes: block, with one parameter on both ends, and beside a `bm25` order. Each traversal from a
-# notes: keyed or unfiltered source runs on both access paths of its destination, a hash join and an
-# notes: id lookup; one constrained at both ends may be planned from either. A query that reads the
-# notes: other end is not the destination's own predicate and stays refused.
+# notes: block, with one parameter on both ends, and beside a `bm25` order. Every query in the loop
+# notes: runs on both access paths of its destination, a hash join and an id lookup. `state` is
+# notes: non-null and only `open` or `closed`, so `!= "closed"` keeps the open docs. A query that
+# notes: reads the other end is not the destination's own predicate and stays refused.
 
 --- runner
 timeout_ms: 10000
@@ -118,6 +118,31 @@ access_path $d: ${path}
 d.slug: String
 
 --- query
+query beside_scalar_and_exact_conjuncts($q: String) {
+    match {
+        $s: Source { slug: "p" }
+        $s links $d
+        $d.state != "closed"
+        fuzzy($d.body, $q, 1)
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+--- params
+{"q":"alphe"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+scan Doc as $d: filter reads [d.body, d.state, d.summary]
+
+--- query
 query no_destination($q: String) {
     match { $s: Source { slug: "q" } $s links $d fuzzy($d.body, $q, 1) }
     return { $d.slug }
@@ -149,6 +174,23 @@ access_path $d: ${path}
 s.slug: String
 
 --- query
+query one_parameter_on_both_ends($q: String) {
+    match { $s: Source fuzzy($s.name, $q, 1) $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+}
+--- params
+{"q":"alphe"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+
+--- expect shape
+d.slug: String
+
+--- query
 query exact_membership($q: String) {
     match { $s: Source { slug: "p" } $s links $d search($d.body, $q) }
     return { $d.slug }
@@ -166,42 +208,6 @@ access_path $d: ${path}
 d.slug: String
 
 --- endloop
-
---- query
-query beside_scalar_and_exact_conjuncts($q: String) {
-    match {
-        $s: Source { slug: "p" }
-        $s links $d
-        $d: Doc { state: "open" }
-        fuzzy($d.body, $q, 1)
-        match_text($d.summary, "beacon")
-    }
-    return { $d.slug }
-}
---- params
-{"q":"alphe"}
---- expect unordered
-{"d.slug":"d0"}
-
---- expect shape
-d.slug: String
-
---- expect plan
-scan Doc as $d: filter reads [d.body, d.state, d.summary]
-
---- query
-query one_parameter_on_both_ends($q: String) {
-    match { $s: Source fuzzy($s.name, $q, 1) $s links $d fuzzy($d.body, $q, 1) }
-    return { $d.slug }
-}
---- params
-{"q":"alphe"}
---- expect unordered
-{"d.slug":"d0"}
-{"d.slug":"d1"}
-
---- expect shape
-d.slug: String
 
 --- query
 query beside_a_bm25_order($q: String) {

@@ -863,16 +863,17 @@ pub(crate) struct ScanFilters {
     /// As the plan pushed them, search conjuncts included: what the opened
     /// table is checked against and the scalar filter is lowered from.
     expressions: Vec<IRExpr>,
-    /// Each search conjunct of `expressions`, in order, beside its answer.
-    searches: Vec<(IRExpr, SearchFilter)>,
+    /// The answer of each search conjunct, by its ordinal in `expressions`,
+    /// in order. Only `resolve` builds it, beside the expressions it reads.
+    searches: Vec<(usize, SearchFilter)>,
 }
 
 impl ScanFilters {
     pub(crate) fn resolve(expressions: Vec<IRExpr>, params: &ParamMap) -> Result<Self> {
         let mut searches = Vec::new();
-        for expression in &expressions {
+        for (ordinal, expression) in expressions.iter().enumerate() {
             if let Some(answer) = search_filter(expression, params)? {
-                searches.push((expression.clone(), answer));
+                searches.push((ordinal, answer));
             }
         }
         Ok(Self {
@@ -888,7 +889,7 @@ impl ScanFilters {
     pub(crate) fn searches(&self) -> impl Iterator<Item = (&IRExpr, &SearchFilter)> {
         self.searches
             .iter()
-            .map(|(expression, answer)| (expression, answer))
+            .map(|(ordinal, answer)| (&self.expressions[*ordinal], answer))
     }
 }
 
