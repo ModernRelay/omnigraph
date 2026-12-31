@@ -48,7 +48,8 @@ A choice no cost rule made has no record: a decision a test harness pinned
 `pin.<pass>.<bindings>`, the mode of every traversal as `traversal`), a
 traversal mode a work budget admitted, one chosen without edge statistics; an
 access path whose input or table has no row estimate (the scan keeps
-`id_lookup`); a block with no `key_set` form, with no estimate for one of its
+`id_lookup`), or whose destination the query reads only for its identity
+(it has [no scan](explain.md)); a block with no `key_set` form, with no estimate for one of its
 trees, or nested in a `correlated` block, whose rules are asked without its
 outer rows ([row estimates](#row-estimates)). The records cover a query's four
 cost rules. The cost rules of a branch diff, a merge and a load record nothing.

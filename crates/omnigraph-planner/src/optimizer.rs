@@ -2251,7 +2251,11 @@ fn projection_pushdown(
             demands.entry(binding).or_default().identity = true;
         }
     }
+    let elided = elide_endpoint_scans(plan, &demands);
     for (id, binding, node_type) in scans {
+        if elided.contains(&id) {
+            continue;
+        }
         let demand = demands.get(&binding);
         let whole_object = demand.map_or_else(
             || {
@@ -2294,6 +2298,59 @@ fn projection_pushdown(
         }
     }
     Ok(true)
+}
+
+/// Drop a dependent scan that only names a traversal's end: its binding is
+/// the `Expand`'s destination, nothing reads the whole entity or a column of
+/// it other than its id, and no filter, fragment scope or access path narrows
+/// it. The `Expand` already carries the destination's id column; every edge's
+/// end exists at the snapshot it is read from (contract `E3`, `write:6`,
+/// `merge:3`) under an id its table holds once, and is of the destination's
+/// type (an edge type keeps both end types for its whole life: no schema
+/// apply changes them), so the scan would return exactly one row for each
+/// input row and add no column anything reads. A fixed rule over the plan's
+/// own demand: it reads no statistic.
+fn elide_endpoint_scans(
+    plan: &mut LogicalPlan,
+    demands: &HashMap<String, Demand>,
+) -> HashSet<LogicalId> {
+    let candidates: Vec<(LogicalId, LogicalId)> = plan
+        .live()
+        .filter_map(|(id, node)| {
+            let LogicalNode::TableScan {
+                input: Some(input),
+                spec,
+            } = node
+            else {
+                return None;
+            };
+            let binding = spec.binding.as_ref()?;
+            let Some(LogicalNode::Expand { dst, dst_type, .. }) = plan.node(*input) else {
+                return None;
+            };
+            let unread = demands.get(binding).is_none_or(|demand| {
+                !demand.entity
+                    && demand
+                        .properties
+                        .iter()
+                        .all(|property| property == spec.columns.id)
+            });
+            (dst == binding
+                && spec.table.node_type_name() == Some(dst_type.as_str())
+                && unread
+                && spec.filter.is_none()
+                && spec.runtime_filter.is_none()
+                && spec.fragments.is_none()
+                && spec.access.is_none())
+            .then_some((id, *input))
+        })
+        .collect();
+    let mut elided = HashSet::new();
+    for (scan, expand) in candidates {
+        plan.splice_out(scan, expand);
+        elided.insert(scan);
+    }
+    elided
 }
 
 /// What one binding's scan must read, gathered from every node of the tree.

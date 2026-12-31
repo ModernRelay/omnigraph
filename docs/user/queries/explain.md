@@ -74,8 +74,8 @@ It records `edges` as an object with `kind` (`named`, `alternation`, or `wildcar
 and `members`, an array of `{ "edge_type": "Knows", "direction": "out" }`
 objects. Directions are `out`, `in`, or `both`; names are canonical schema names.
 `src_type` and `dst_type` are the endpoint types. `versions` maps every member name to its pinned dataset version or `null`
-when absent. Budgeted selections have no CSR alternative. A traversal's destination is reached one of two ways. A
-physical `Scan` row with `id_restriction` `input` reads the destination once
+when absent. Budgeted selections have no CSR alternative. A traversal's destination that the query reads only for its identity (`count($m)`, `$m.@id`, a further hop from it) has no row of its own:
+the traversal carries its id and no row of its table is read. Otherwise it is reached one of two ways. A physical `Scan` row with `id_restriction` `input` reads the destination once
 per slice of at most 256 traversal rows and carries `access` `id_lookup`. A
 physical `HashJoin` row reads the destination table once (its second input,
 a table `Scan` of it) and joins the traversal (its first input) to it; it
