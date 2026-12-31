@@ -17,9 +17,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::case::ResetMode;
 use crate::dataset_identity::DatasetLogicalV1;
 use crate::gqt_case::{DatasetBuildPlan, DatasetRecipe};
-use crate::legacy::case::ResetMode;
 use crate::reset::{
     MetadataDigest, PhysicalDigest, TraversalLimits, freeze_clonefile_template,
     freeze_plain_copy_template,
@@ -194,7 +194,7 @@ async fn execute_fixture_request(request: FixtureRequestV1) -> FixtureResultV1 {
                 frozen.metadata_digest().clone(),
             )
         }
-        ResetMode::None | ResetMode::S3Versioning | ResetMode::Rebuild => {
+        ResetMode::None | ResetMode::S3Versioning => {
             return failure(
                 "unsupported_runner_axis",
                 "local fixture worker cannot freeze an S3 reset template",
@@ -853,11 +853,56 @@ pub(crate) async fn build_dataset(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::gqt_supervisor::test_support::run_fifo_operation_with_deadline;
 
     #[test]
     fn a_process_group_of_unreaped_members_is_not_gone_until_the_reap() {
         crate::gqt_supervisor::process_group_tests::assert_unreaped_process_group_is_not_gone(
             wait_for_process_group_gone,
         );
+    }
+
+    #[test]
+    fn fixture_protocol_reader_rejects_fifo_without_blocking() {
+        let directory = tempfile::tempdir().unwrap();
+        let fifo = directory.path().join("request.fifo");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600)).unwrap();
+
+        let error = run_fifo_operation_with_deadline(&fifo, |path| {
+            read_bounded_json::<serde_json::Value>(&path)
+        })
+        .unwrap_err();
+
+        assert!(error.contains("not a regular file"), "{error}");
+    }
+
+    #[test]
+    fn fixture_protocol_reader_rejects_symlink() {
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("request.json");
+        let link = directory.path().join("request-link.json");
+        std::fs::write(&target, br#"{"ok":true}"#).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let error = read_bounded_json::<serde_json::Value>(&link).unwrap_err();
+
+        assert!(error.contains("could not open"), "{error}");
+    }
+
+    #[test]
+    fn fixture_protocol_reader_rejects_character_device() {
+        use std::os::unix::fs::FileTypeExt;
+
+        let null = Path::new("/dev/null");
+        assert!(
+            std::fs::symlink_metadata(null)
+                .unwrap()
+                .file_type()
+                .is_char_device()
+        );
+
+        let error = read_bounded_json::<serde_json::Value>(null).unwrap_err();
+
+        assert!(error.contains("not a regular file"), "{error}");
     }
 }

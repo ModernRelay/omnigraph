@@ -1,0 +1,64 @@
+# issue: none
+# notes: a branch create whose row publication loses its acknowledgement and its read-back answers in doubt; the row landed, so the same handle deletes the branch at once, creates it again, and the new branch reads main's rows after a restart
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+{"type":"Person","data":{"name":"bob","age":40}}
+
+--- mutate
+query add_carol() { insert Person { name: "carol", age: 50 } }
+--- expect affected: nodes=1 edges=0
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch create x from main
+
+--- expect error: in doubt
+
+--- mutate
+branch delete x
+
+--- expect ok
+
+--- mutate
+branch create x from main
+
+--- expect ok
+
+--- restart
+
+--- query branch: x
+query people() { match { $p: Person } return { $p.name, $p.age } }
+
+--- expect unordered
+{"p.age":30,"p.name":"alice"}
+{"p.age":40,"p.name":"bob"}
+{"p.age":50,"p.name":"carol"}
+
+--- expect shape
+p.name: String
+p.age: I32

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use crate::catalog::schema_ir::{SYSTEM_COLUMNS_META, SystemFieldRole};
-use crate::catalog::{Catalog, EdgeType, EmbedSource};
+use crate::catalog::{Catalog, EdgeType, EmbedSource, NodeType};
 use crate::error::{CompilerError, Result};
 use crate::traversal::{EDGE_TYPE_META, EdgeMember, EdgeSelection, common_edge_property};
 use crate::types::{
@@ -423,10 +423,8 @@ impl TypedExpr {
         }
     }
 
-    /// The alias an unaliased meta-field projection needs: the executor keys
-    /// a projection by its physical column, which is vintage-specific, so the
-    /// logical `var.@id` rides as the alias and result columns read as the
-    /// query wrote them.
+    /// The executor keys projections by physical column. Preserve the
+    /// logical name, such as `var.@id`, as the result alias.
     pub(crate) fn meta_field_result_key(&self) -> Option<String> {
         match self {
             Self::PropAccess {
@@ -1096,6 +1094,63 @@ fn bind_order_key(
     ))
 }
 
+#[derive(Clone, Copy)]
+enum ResolvedMutationTarget<'a> {
+    Node(&'a NodeType),
+    Edge(&'a EdgeType),
+}
+
+impl ResolvedMutationTarget<'_> {
+    fn target(self, type_name: &str) -> MutationTarget {
+        match self {
+            Self::Node(_) => MutationTarget::Node {
+                type_name: type_name.to_string(),
+            },
+            Self::Edge(_) => MutationTarget::Edge {
+                type_name: type_name.to_string(),
+            },
+        }
+    }
+}
+
+/// The one type a mutation target names. A qualified name resolves in its
+/// namespace only; a bare name resolves in the namespace that declares it,
+/// and is refused when both do.
+fn resolve_mutation_target<'a>(
+    catalog: &'a Catalog,
+    kind: Option<MutationKind>,
+    type_name: &str,
+) -> Result<ResolvedMutationTarget<'a>> {
+    let node = catalog.node_types.get(type_name);
+    let edge = catalog.edge_types.get(type_name);
+    match (kind, node, edge) {
+        (Some(MutationKind::Node), Some(node), _) | (None, Some(node), None) => {
+            Ok(ResolvedMutationTarget::Node(node))
+        }
+        (Some(MutationKind::Edge), _, Some(edge)) | (None, None, Some(edge)) => {
+            Ok(ResolvedMutationTarget::Edge(edge))
+        }
+        (Some(MutationKind::Node), None, _) => Err(CompilerError::typed(
+            T1,
+            format!("unknown node type `{type_name}`"),
+        )),
+        (Some(MutationKind::Edge), _, None) => Err(CompilerError::typed(
+            T4,
+            format!("unknown edge type `{type_name}`"),
+        )),
+        (None, Some(_), Some(_)) => Err(CompilerError::typed(
+            T62,
+            format!(
+                "type `{type_name}` is both a node type and an edge type; write `node:{type_name}` or `edge:{type_name}`"
+            ),
+        )),
+        (None, None, None) => Err(CompilerError::typed(
+            T10,
+            format!("unknown node/edge type `{type_name}`"),
+        )),
+    }
+}
+
 fn typecheck_mutation(
     catalog: &Catalog,
     mutation: &Mutation,
@@ -1108,6 +1163,7 @@ fn typecheck_mutation(
     })?;
     match mutation {
         Mutation::Insert(insert) => {
+            let target = resolve_mutation_target(catalog, insert.kind, &insert.type_name)?;
             if insert.assignments.is_empty() {
                 return Err(CompilerError::typed(
                     T10,
@@ -1120,130 +1176,123 @@ fn typecheck_mutation(
 
             let assigned = assignment_names(&insert.assignments)?;
 
-            if let Some(node_type) = catalog.node_types.get(&insert.type_name) {
-                let mut assignments = Vec::with_capacity(insert.assignments.len());
-                for assignment in &insert.assignments {
-                    let prop_type =
-                        node_type
-                            .properties
-                            .get(&assignment.property)
-                            .ok_or_else(|| {
-                                CompilerError::typed(
-                                    T11,
-                                    format!(
-                                        "type `{}` has no property `{}`{}",
-                                        insert.type_name,
-                                        assignment.property,
-                                        identity_assignment_hint(&assignment.property)
-                                    ),
-                                )
-                            })?;
-                    assignments.push(typecheck_assignment(
-                        catalog,
-                        assignment,
-                        param_types,
-                        prop_type,
-                        &insert.type_name,
-                    )?);
-                }
-
-                check_insert_properties(
-                    insert,
-                    &assigned,
-                    node_type.key.as_deref(),
-                    &node_type.properties,
-                    Some(&node_type.embed_sources),
-                )?;
-                return Ok(CheckedMutationOp::Insert {
-                    mode: insert.mode,
-                    target: MutationTarget::Node {
-                        type_name: insert.type_name.clone(),
-                    },
-                    assignments,
-                });
-            }
-
-            if let Some(edge_type) = catalog.edge_types.get(&insert.type_name) {
-                let mut assignments = Vec::with_capacity(insert.assignments.len());
-
-                for assignment in &insert.assignments {
-                    let prop_type = match assignment.property.as_str() {
-                        "from" | "to" => meta_field_type(),
-                        _ => edge_type
-                            .properties
-                            .get(&assignment.property)
-                            .ok_or_else(|| {
-                                CompilerError::typed(
-                                    T11,
-                                    format!(
-                                        "type `{}` has no property `{}`{}",
-                                        insert.type_name,
-                                        assignment.property,
-                                        identity_assignment_hint(&assignment.property)
-                                    ),
-                                )
-                            })?
-                            .clone(),
-                    };
-                    assignments.push(typecheck_assignment(
-                        catalog,
-                        assignment,
-                        param_types,
-                        &prop_type,
-                        &insert.type_name,
-                    )?);
-                }
-
-                for endpoint in ["from", "to"] {
-                    if !assigned.contains(endpoint) {
-                        return Err(CompilerError::typed(
-                            T12,
-                            format!(
-                                "{} for `{}` must provide required endpoint `{endpoint}`",
-                                insert.mode.as_str(),
-                                insert.type_name
-                            ),
-                        ));
+            match target {
+                ResolvedMutationTarget::Node(node_type) => {
+                    let mut assignments = Vec::with_capacity(insert.assignments.len());
+                    for assignment in &insert.assignments {
+                        let prop_type =
+                            node_type
+                                .properties
+                                .get(&assignment.property)
+                                .ok_or_else(|| {
+                                    CompilerError::typed(
+                                        T11,
+                                        format!(
+                                            "type `{}` has no property `{}`{}",
+                                            insert.type_name,
+                                            assignment.property,
+                                            identity_assignment_hint(&assignment.property)
+                                        ),
+                                    )
+                                })?;
+                        assignments.push(typecheck_assignment(
+                            catalog,
+                            assignment,
+                            param_types,
+                            prop_type,
+                            &insert.type_name,
+                        )?);
                     }
+
+                    check_insert_properties(
+                        insert,
+                        &assigned,
+                        node_type.key.as_deref(),
+                        &node_type.properties,
+                        Some(&node_type.embed_sources),
+                    )?;
+                    Ok(CheckedMutationOp::Insert {
+                        mode: insert.mode,
+                        target: MutationTarget::Node {
+                            type_name: insert.type_name.clone(),
+                        },
+                        assignments,
+                    })
                 }
+                ResolvedMutationTarget::Edge(edge_type) => {
+                    let mut assignments = Vec::with_capacity(insert.assignments.len());
 
-                check_insert_properties(
-                    insert,
-                    &assigned,
-                    edge_type.key.as_deref(),
-                    &edge_type.properties,
-                    None,
-                )?;
-                return Ok(CheckedMutationOp::Insert {
-                    mode: insert.mode,
-                    target: MutationTarget::Edge {
-                        type_name: insert.type_name.clone(),
-                    },
-                    assignments,
-                });
+                    for assignment in &insert.assignments {
+                        let prop_type = match assignment.property.as_str() {
+                            "from" | "to" => meta_field_type(),
+                            _ => edge_type
+                                .properties
+                                .get(&assignment.property)
+                                .ok_or_else(|| {
+                                    CompilerError::typed(
+                                        T11,
+                                        format!(
+                                            "type `{}` has no property `{}`{}",
+                                            insert.type_name,
+                                            assignment.property,
+                                            identity_assignment_hint(&assignment.property)
+                                        ),
+                                    )
+                                })?
+                                .clone(),
+                        };
+                        assignments.push(typecheck_assignment(
+                            catalog,
+                            assignment,
+                            param_types,
+                            &prop_type,
+                            &insert.type_name,
+                        )?);
+                    }
+
+                    for endpoint in ["from", "to"] {
+                        if !assigned.contains(endpoint) {
+                            return Err(CompilerError::typed(
+                                T12,
+                                format!(
+                                    "{} for `{}` must provide required endpoint `{endpoint}`",
+                                    insert.mode.as_str(),
+                                    insert.type_name
+                                ),
+                            ));
+                        }
+                    }
+
+                    check_insert_properties(
+                        insert,
+                        &assigned,
+                        edge_type.key.as_deref(),
+                        &edge_type.properties,
+                        None,
+                    )?;
+                    Ok(CheckedMutationOp::Insert {
+                        mode: insert.mode,
+                        target: MutationTarget::Edge {
+                            type_name: insert.type_name.clone(),
+                        },
+                        assignments,
+                    })
+                }
             }
-
-            Err(CompilerError::typed(
-                T10,
-                format!("unknown node/edge type `{}`", insert.type_name),
-            ))
         }
         Mutation::Update(update) => {
-            let node_type = if let Some(node_type) = catalog.node_types.get(&update.type_name) {
-                node_type
-            } else if catalog.edge_types.contains_key(&update.type_name) {
-                return Err(CompilerError::typed(
-                    T16,
-                    format!(
-                        "update mutation for edge type `{}` is not supported",
-                        update.type_name
-                    ),
-                ));
-            } else {
-                return Err(CompilerError::typed(
-                    T10,
-                    format!("unknown node/edge type `{}`", update.type_name),
-                ));
+            let node_type = match resolve_mutation_target(catalog, update.kind, &update.type_name)?
+            {
+                ResolvedMutationTarget::Node(node_type) => node_type,
+                ResolvedMutationTarget::Edge(_) => {
+                    return Err(CompilerError::typed(
+                        T16,
+                        format!(
+                            "update mutation for edge type `{}` is not supported",
+                            update.type_name
+                        ),
+                    ));
+                }
             };
 
             if update.assignments.is_empty() {
@@ -1292,20 +1341,8 @@ fn typecheck_mutation(
             })
         }
         Mutation::Delete(delete) => {
-            let target = if catalog.node_types.contains_key(&delete.type_name) {
-                MutationTarget::Node {
-                    type_name: delete.type_name.clone(),
-                }
-            } else if catalog.edge_types.contains_key(&delete.type_name) {
-                MutationTarget::Edge {
-                    type_name: delete.type_name.clone(),
-                }
-            } else {
-                return Err(CompilerError::typed(
-                    T10,
-                    format!("unknown node/edge type `{}`", delete.type_name),
-                ));
-            };
+            let target = resolve_mutation_target(catalog, delete.kind, &delete.type_name)?
+                .target(&delete.type_name);
             let predicate =
                 typecheck_mutation_where(catalog, &target, &delete.predicate, param_types)?;
             Ok(CheckedMutationOp::Delete { target, predicate })

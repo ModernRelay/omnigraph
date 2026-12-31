@@ -1,9 +1,9 @@
 //! Physical registration, binding, and disposable staging of frozen fixtures.
 //!
-//! This deliberately does not open an OmniGraph graph, download from object
-//! storage, validate logical Data/State, prepare a workload, or make a fixture
-//! executable by CaseV1. Physical identity is audit/reset evidence; RFC 0039
-//! keeps it out of benchmark point identity.
+//! Registration verifies the bytes of a local tree. The dataset worker
+//! opens a disposable copy and validates its logical contents. Physical
+//! identity provides evidence for audit and reset. ADR 0039 keeps it out
+//! of benchmark point identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};

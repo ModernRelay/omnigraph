@@ -1,5 +1,7 @@
 //! Managed human credentials never share the legacy named-server token file.
-use super::{Api, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic};
+use super::{
+    Api, AuthRecovery, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -231,6 +233,14 @@ fn keyring_failure_preserves_refusal_type_and_redacts_backend_payload() {
     assert_eq!(failure.body["secure_store"]["operation"], "read");
     assert_eq!(failure.body["secure_store"]["category"], "invalid_encoding");
     assert!(!failure.body.to_string().contains("synthetic-secret"));
+    let graph = crate::command_outcome::Failure::classify(failure.into(), Default::default());
+    let document = serde_json::to_value(graph).unwrap();
+    assert_eq!(document["type"], "keychain_unavailable");
+    assert_eq!(
+        document["managed_details"]["secure_store"]["category"],
+        "invalid_encoding"
+    );
+    assert!(!document.to_string().contains("synthetic-secret"));
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -330,10 +340,12 @@ fn validate_token(token: &str) -> Result<()> {
 }
 
 fn login_required() -> Failure {
-    Failure::refused(
+    let mut failure = Failure::refused(
         "login_required",
-        "sign in with login --profile NAME before continuing",
-    )
+        "sign in with omnigraph login --profile NAME before continuing",
+    );
+    failure.auth_recovery = Some(AuthRecovery::Login);
+    failure
 }
 
 fn automation(origin: &str, token: Option<String>, api: Option<String>) -> Result<Option<String>> {
@@ -635,21 +647,26 @@ async fn select_human_with(
 ) -> Result<Selection> {
     let saved = renewal::load_selected(store, origin, organization)?.ok_or_else(login_required)?;
     let provider = provider::Provider::new(&saved.config)?;
-    let saved = renewal::credential_loaded(store, saved, &provider).await?;
-    let (verified, _, _) = renewal::verify(
-        origin,
-        &saved.config,
-        saved.access_token(),
-        None,
-        renewal::Source::Saved,
-    )
-    .await?;
-    if verified != saved.identity {
-        return Err(Failure::refused(
-            "session_identity_mismatch",
-            "the verified sign-in identity changed",
-        ));
-    }
+    select_human_loaded(store, saved, &provider).await
+}
+
+#[cfg(test)]
+async fn select_human_with_provider(
+    store: &dyn Store,
+    origin: &str,
+    organization: Option<&str>,
+    provider: &provider::Provider,
+) -> Result<Selection> {
+    let saved = renewal::load_selected(store, origin, organization)?.ok_or_else(login_required)?;
+    select_human_loaded(store, saved, provider).await
+}
+
+async fn select_human_loaded(
+    store: &dyn Store,
+    saved: renewal::Session,
+    provider: &provider::Provider,
+) -> Result<Selection> {
+    let (saved, _) = renewal::verified(store, saved, provider).await?;
     Ok(Selection {
         account_id: saved.identity.account_id.clone(),
         principal_id: saved.identity.principal_id.clone(),
@@ -873,6 +890,27 @@ pub(crate) struct LoginReceipt {
     pub(crate) created_session: bool,
 }
 
+impl LoginReceipt {
+    pub(crate) fn write_registration(
+        &self,
+        name: &str,
+        route: &str,
+        json: bool,
+        stdout: &mut dyn Write,
+    ) -> color_eyre::Result<()> {
+        let organization = &self.body["data"]["account_id"];
+        if !json {
+            let details = super::session_details(&self.body).ok_or_else(Failure::protocol)?;
+            write!(stdout, "Registered profile {name} on {route}\n{details}")?;
+            return Ok(());
+        }
+        crate::output::write_json(
+            &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
+            stdout,
+        )
+    }
+}
+
 #[cfg(test)]
 async fn login_with(
     store: &dyn Store,
@@ -913,52 +951,20 @@ async fn login_validated(
             .into_iter()
             .find(|saved| Some(saved.identity.account_id.as_str()) == organization)
         && saved.config == config
-        && saved.state == renewal::RefreshState::Ready
-        && renewal::timestamp(&saved.refresh_expires_at)? > OffsetDateTime::now_utc()
     {
-        match renewal::credential_loaded(store, saved.clone(), provider).await {
-            Ok(current) => {
-                let verified = renewal::verify(
-                    origin,
-                    &config,
-                    current.access_token(),
-                    None,
-                    renewal::Source::Saved,
-                )
-                .await;
-                match verified {
-                    Ok((identity, expiry, mut body)) => {
-                        if identity != saved.identity {
-                            return Err(Failure::refused(
-                                "session_identity_mismatch",
-                                "the stored sign-in identity changed",
-                            ));
-                        }
-                        body["data"]["expires_at"] = json!(if renewal::timestamp(&expiry)?
-                            > renewal::timestamp(&saved.refresh_expires_at)?
-                        {
-                            &saved.refresh_expires_at
-                        } else {
-                            &expiry
-                        });
-                        body["data"]["refresh_expires_at"] = json!(saved.refresh_expires_at);
-                        return Ok(LoginReceipt {
-                            body,
-                            created_session: false,
-                        });
-                    }
-                    Err(error)
-                        if matches!(
-                            error.body["type"].as_str(),
-                            Some("login_required" | "unauthenticated")
-                        ) => {}
-                    Err(error) => return Err(error),
-                }
+        // A saved session needs no new provider sign-in while it renews or
+        // verifies; one the provider refused, or that could not renew, does.
+        match renewal::verified(store, saved, provider).await {
+            Ok((_, body)) => {
+                return Ok(LoginReceipt {
+                    body,
+                    created_session: false,
+                });
             }
             Err(error)
                 if matches!(
                     error.body["type"].as_str(),
-                    Some("login_required" | "refresh_outcome_unknown")
+                    Some("login_required" | "unauthenticated" | "refresh_outcome_unknown")
                 ) => {}
             Err(error) => return Err(error),
         }
@@ -987,9 +993,17 @@ async fn login_validated(
     let lifetime = seconds(device.expires_in, 1, 600)?;
     let mut interval = seconds(device.interval.unwrap_or(5.0), 5, 600)?;
     let deadline = started + Duration::from_secs(lifetime);
+    let instruction = if device.verification_uri_complete.is_some() {
+        "If prompted, enter code"
+    } else {
+        "Enter code"
+    };
     write_diagnostic(
         stderr,
-        format_args!("Open {uri}\nEnter code: {}\n", device.user_code),
+        format_args!(
+            "Open {uri}\n{instruction} {}\nWaiting for approval...\n",
+            device.user_code
+        ),
     )?;
     loop {
         let next = Instant::now() + Duration::from_secs(interval);
@@ -1244,7 +1258,7 @@ async fn finish_device(
         let tokens =
             renewal::select_device_organization(&config, provider, tokens, initial, organization)
                 .await?;
-        renewal::accept(origin, config, tokens, None).await
+        renewal::accept(origin, config, tokens).await
     })
     .await
     .map_err(|_| renewal::unknown())??;

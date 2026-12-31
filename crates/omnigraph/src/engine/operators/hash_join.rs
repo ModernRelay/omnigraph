@@ -16,7 +16,7 @@ use arrow_schema::SchemaRef;
 use datafusion::common::{DataFusionError, Result as DfResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::{
-    Count, ExecutionPlanMetricsSet, Gauge, MetricBuilder, MetricsSet,
+    Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet,
 };
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -30,7 +30,7 @@ use super::key_groups::KeyGroups;
 use super::memory::WorkMemory;
 use super::scan::Lookup;
 use super::shape::{BatchSender, CollectedSide, Flow, Streamed, Streaming, work};
-use super::{ScanExec, Switch, external};
+use super::{Choices, RunChoice, ScanExec, Switch, SwitchSite, external};
 use crate::db::Snapshot;
 use crate::engine::scan::hconcat_batches;
 use crate::engine::search::NeededColumns;
@@ -65,6 +65,7 @@ pub(crate) struct HashJoinExec {
     build: Arc<dyn ExecutionPlan>,
     fallback: Option<AccessPath>,
     lookup: Arc<LookupSpec>,
+    choices: Choices,
     shape: Streaming,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -75,6 +76,7 @@ impl HashJoinExec {
         build: Arc<dyn ExecutionPlan>,
         fallback: Option<AccessPath>,
         lookup: LookupSpec,
+        choices: Choices,
     ) -> Result<Self> {
         if fallback == Some(AccessPath::HashJoin) {
             return Err(OmniError::manifest_internal(
@@ -99,6 +101,7 @@ impl HashJoinExec {
             build,
             fallback,
             lookup: Arc::new(lookup),
+            choices,
             shape: Streaming::new(schema),
             metrics: ExecutionPlanMetricsSet::new(),
         })
@@ -215,8 +218,14 @@ impl ExecutionPlan for HashJoinExec {
         let build = children.pop().expect("build child");
         let probe = children.pop().expect("probe child");
         Ok(Arc::new(
-            Self::try_new(probe, build, self.fallback, LookupSpec::clone(&self.lookup))
-                .map_err(external)?,
+            Self::try_new(
+                probe,
+                build,
+                self.fallback,
+                LookupSpec::clone(&self.lookup),
+                self.choices.clone(),
+            )
+            .map_err(external)?,
         ))
     }
 
@@ -234,7 +243,7 @@ impl ExecutionPlan for HashJoinExec {
             lookup: Arc::clone(&self.lookup),
             declared: self.schema(),
             fallback: self.fallback,
-            switch: Switch::gauge(&self.metrics),
+            site: self.choices.on(&self.metrics),
             fallbacks: MetricBuilder::new(&self.metrics).counter("hash_build_fallbacks", 0),
             side: Side::Pending,
         };
@@ -252,7 +261,7 @@ struct Probe {
     lookup: Arc<LookupSpec>,
     declared: SchemaRef,
     fallback: Option<AccessPath>,
-    switch: Gauge,
+    site: SwitchSite,
     fallbacks: Count,
     side: Side,
 }
@@ -275,7 +284,7 @@ impl Probe {
         let id_column = self.lookup.id_column();
         self.side = match build_side(&self.build, &id_column, memory).await {
             Ok(built) => {
-                Switch::HashJoin.record(&self.switch);
+                self.site.took(Switch::HashJoin);
                 if built.batch.num_rows() == 0 {
                     Side::Empty
                 } else {
@@ -284,7 +293,14 @@ impl Probe {
             }
             Err(error) if self.fallback.is_some() && OmniError::is_query_memory_failure(&error) => {
                 self.fallbacks.add(1);
-                Switch::IdLookup.record(&self.switch);
+                self.site.took(Switch::IdLookup);
+                if let OmniError::ResourceLimitExceeded { limit, actual, .. } = memory.error(error)
+                {
+                    self.site.chose(RunChoice::BuildRefused {
+                        refused_bytes: actual,
+                        limit_bytes: limit,
+                    });
+                }
                 Side::Lookup(Lookup {
                     spec: Arc::clone(&self.lookup),
                     declared: Arc::clone(&self.declared),

@@ -1,4 +1,5 @@
 # issue: none
+# catalog: chain
 --- runner
 timeout_ms: 10000
 environments:

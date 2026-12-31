@@ -69,18 +69,19 @@ query passes_in_order() {
 
 --- expect ordered
 {"p.position":0,"p.name":"resolve"}
-{"p.position":1,"p.name":"predicate_pushdown"}
-{"p.position":2,"p.name":"aggregate_pushdown"}
-{"p.position":3,"p.name":"projection_pushdown"}
-{"p.position":4,"p.name":"fragment_scope"}
-{"p.position":5,"p.name":"address_short_circuit"}
-{"p.position":6,"p.name":"late_materialization"}
-{"p.position":7,"p.name":"join_algorithm"}
-{"p.position":8,"p.name":"expand_mode"}
-{"p.position":9,"p.name":"access_path"}
-{"p.position":10,"p.name":"anti_join_strategy"}
-{"p.position":11,"p.name":"key_to_id"}
-{"p.position":12,"p.name":"scan_access"}
+{"p.position":1,"p.name":"join_order"}
+{"p.position":2,"p.name":"predicate_pushdown"}
+{"p.position":3,"p.name":"aggregate_pushdown"}
+{"p.position":4,"p.name":"projection_pushdown"}
+{"p.position":5,"p.name":"fragment_scope"}
+{"p.position":6,"p.name":"address_short_circuit"}
+{"p.position":7,"p.name":"late_materialization"}
+{"p.position":8,"p.name":"join_algorithm"}
+{"p.position":9,"p.name":"expand_mode"}
+{"p.position":10,"p.name":"access_path"}
+{"p.position":11,"p.name":"anti_join_strategy"}
+{"p.position":12,"p.name":"key_to_id"}
+{"p.position":13,"p.name":"scan_access"}
 
 --- expect shape
 p.position: I64

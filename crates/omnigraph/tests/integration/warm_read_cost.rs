@@ -832,7 +832,7 @@ async fn assert_bound_branch_control_cost(db: &Session, writer: &mut Session) {
         ),
         (2, 2),
         "main moved under this handle, so the delete reloads it once, for the handle's view, \
-         and its publisher adopts that read as its acknowledged image (RFC \"Branch existence \
+         and its publisher adopts that read as its acknowledged image (ADR \"Branch existence \
          in the catalog\" §Readers), then the branch publisher opens and reads the tree"
     );
     assert_eq!(
@@ -847,7 +847,7 @@ async fn assert_bound_branch_control_cost(db: &Session, writer: &mut Session) {
             stale_create_io.manifest_scan_count
         ),
         (0, 0),
-        "the delete before it installed main at its latest version (RFC \"Branch existence in \
+        "the delete before it installed main at its latest version (ADR \"Branch existence in \
          the catalog\" §Readers), so the source is current and nothing is captured; the query \
          below proves the fork carries the external row"
     );
@@ -875,7 +875,7 @@ async fn assert_non_bound_branch_control_cost(db: &Session, writer: &mut Session
         (2, 2),
         "branch create-from opens its branch source once, and the main publisher built over \
          the main that open resolved through loads main's hot fragment once, for the row's \
-         epoch and contract checks (RFC \"Branch existence in the catalog\" §Readers)"
+         epoch and contract checks (ADR \"Branch existence in the catalog\" §Readers)"
     );
 
     let (created_from, warm_from_io) =
@@ -1681,7 +1681,7 @@ async fn repeat_warm_read_reuses_table_handles() {
         let db = init_and_load(&dir).await;
         // Deep history: the win must hold regardless of commit count.
         commit_many(&db, 10).await;
-        // A writer holds the version it landed (RFC 0067), so the cold read
+        // A writer holds the version it landed (ADR 0067), so the cold read
         // is measured on a fresh handle.
         let db = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
 

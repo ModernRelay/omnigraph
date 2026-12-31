@@ -1,4 +1,4 @@
-//! What is left of open-time recovery after RFC 0067.
+//! What is left of open-time recovery after ADR 0067.
 //!
 //! No writer arms a recovery sidecar: table effects are detached commits
 //! published as pins, and a staged schema contract names the graph commit that
@@ -89,7 +89,7 @@ async fn legacy_sidecar_refuses_a_read_write_open_and_not_a_read_only_one() {
 /// `ensure_indices` must only touch tables that actually need new index
 /// work. Steady state: when nothing needs indexing, the pass is a pure
 /// no-op — it publishes no graph commit, republishes no table pin, and
-/// (RFC 0067) leaves no `__recovery/` residue. The sibling test
+/// (ADR 0067) leaves no `__recovery/` residue. The sibling test
 /// `recovery_ensure_indices_handles_empty_tables` covers the empty-table
 /// case, where the `if row_count > 0 { build_indices(...) }` guard means
 /// empty tables produce zero commits.
@@ -128,24 +128,8 @@ async fn recovery_ensure_indices_steady_state_no_sidecar() {
     );
 }
 
-/// Empty tables (zero rows) bypass `build_indices_on_dataset` because
-/// `ensure_indices_for_branch` has `if row_count > 0 { build_indices(...) }`.
-/// The `needs_index_work_*` helpers must match this — pinning an empty
-/// table means recovery classifies it as `NoMovement` (no commits ever
-/// ran) and rolls back any sibling table's legitimate index work.
-///
-/// Integration verification: after a real init + ensure_indices on a
-/// graph where every table is empty, the recovery sweep must complete
-/// cleanly (no leftover sidecar) AND the next ensure_indices must also
-/// leave no sidecar — proving the empty-table-scoping behavior lets
-/// steady-state runs incur zero sidecar I/O. The
-/// `count_rows == 0 → return false` short-circuit in `needs_index_work_*`
-/// is what makes this work.
-///
-/// A stronger assertion that captured the sidecar after arming but before the
-/// first index effect could inspect the persisted pin set directly. That needs
-/// a dedicated pre-effect EnsureIndices rendezvous; the current failpoint is
-/// after its effects, so this remains an end-to-end behavioral assertion.
+/// Empty tables need no index work. Reopening and running maintenance
+/// again must leave the pins, manifest and recovery directory unchanged.
 #[tokio::test]
 async fn recovery_ensure_indices_handles_empty_tables() {
     let dir = tempfile::tempdir().unwrap();

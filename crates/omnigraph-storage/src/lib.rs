@@ -1036,6 +1036,12 @@ impl CanonicalAzureRoot {
 
 #[async_trait]
 pub trait StorageAdapter: Debug + Send + Sync {
+    /// The provider selection captured for this adapter. A wrapper must
+    /// forward it so a Lance session uses the same destination and credentials.
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        None
+    }
+
     /// The scope that accounts for this adapter's mutations, if it has one.
     fn io_scope(&self) -> Option<StorageIoScope> {
         None
@@ -1193,9 +1199,9 @@ impl StorageHandle {
 
 /// The one storage implementation, over [`object_store::ObjectStore`]. What differs
 /// between backends is confined to [`UriCodec`] and `supports_conditional_update`.
-#[derive(Debug)]
 pub struct ObjectStorageAdapter {
     store: Arc<DynObjectStore>,
+    binding: Option<Box<CapturedStorageBinding>>,
     scope: Option<StorageIoScope>,
     codec: UriCodec,
     /// Whether the backend implements `PutMode::Update`. Only the local filesystem does
@@ -1209,6 +1215,18 @@ pub struct ObjectStorageAdapter {
     /// Set when `store` reads through a frozen directory. Nothing may then reach the
     /// directory tree except through `store`.
     read_through: Option<ReadThroughMount>,
+}
+
+impl Debug for ObjectStorageAdapter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Provider clients can include credential details in Debug output.
+        f.debug_struct("ObjectStorageAdapter")
+            .field("codec", &self.codec)
+            .field("binding", &self.binding)
+            .field("scoped", &self.scope.is_some())
+            .field("read_through", &self.read_through.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1258,6 +1276,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
@@ -1300,6 +1319,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         match (scope, retrying) {
@@ -1480,6 +1500,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
@@ -1500,6 +1521,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
@@ -1602,6 +1624,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: Some(mount.clone()),
         };
         Ok(match (scope, retrying) {
@@ -1648,6 +1671,7 @@ impl ObjectStorageAdapter {
             omit_read_etag: false,
             #[cfg(test)]
             omit_write_etag: false,
+            binding: None,
             read_through: Some(mount),
         })
     }
@@ -2154,6 +2178,10 @@ fn is_hard_link_capability_refusal(error: &std::io::Error) -> bool {
 
 #[async_trait]
 impl StorageAdapter for ObjectStorageAdapter {
+    fn binding(&self) -> Option<CapturedStorageBinding> {
+        self.binding.as_deref().cloned()
+    }
+
     fn io_scope(&self) -> Option<StorageIoScope> {
         self.scope.clone()
     }
@@ -2779,36 +2807,29 @@ pub fn storage_for_uri(uri: &str) -> Result<Arc<dyn StorageAdapter>> {
 }
 
 pub fn storage_handle_for_uri(uri: &str) -> Result<StorageHandle> {
-    match storage_kind_for_uri(uri)? {
-        StorageKind::Local => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::local()),
-            kind: StorageKind::Local,
-        }),
-        StorageKind::S3 => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::s3_from_root_uri(uri)?),
-            kind: StorageKind::S3,
-        }),
-        StorageKind::Azure => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::azure_from_root_uri(uri)?),
-            kind: StorageKind::Azure,
-        }),
-        StorageKind::Gcs => Ok(StorageHandle {
-            adapter: Arc::new(ObjectStorageAdapter::gcs_from_root_uri(uri)?),
-            kind: StorageKind::Gcs,
-        }),
-    }
+    storage_handle_for_uri_with_scope(uri, None)
 }
 
 pub fn storage_handle_for_uri_scoped(uri: &str, scope: StorageIoScope) -> Result<StorageHandle> {
+    storage_handle_for_uri_with_scope(uri, Some(scope))
+}
+
+fn storage_handle_for_uri_with_scope(
+    uri: &str,
+    scope: Option<StorageIoScope>,
+) -> Result<StorageHandle> {
     let kind = storage_kind_for_uri(uri)?;
     let adapter = match kind {
-        StorageKind::Local => ObjectStorageAdapter::local_scoped(scope),
-        StorageKind::S3 => ObjectStorageAdapter::s3_from_root_uri_scoped(uri, scope)?,
-        StorageKind::Azure => ObjectStorageAdapter::azure_from_root_scoped(
+        StorageKind::Local => match scope {
+            None => ObjectStorageAdapter::local(),
+            Some(scope) => ObjectStorageAdapter::local_scoped(scope),
+        },
+        StorageKind::S3 => ObjectStorageAdapter::s3_from_root_uri_with_scope(uri, scope)?,
+        StorageKind::Azure => ObjectStorageAdapter::azure_from_root_with_scope(
             &CanonicalAzureRoot::from_env(uri)?,
             scope,
         )?,
-        StorageKind::Gcs => ObjectStorageAdapter::gcs_from_root_uri_scoped(uri, scope)?,
+        StorageKind::Gcs => ObjectStorageAdapter::gcs_from_root_uri_with_scope(uri, scope)?,
     };
     Ok(StorageHandle {
         adapter: Arc::new(adapter),
@@ -4981,6 +5002,7 @@ mod tests {
                 supports_conditional_update: true,
                 omit_read_etag: false,
                 omit_write_etag: false,
+                binding: None,
                 read_through: None,
             },
             probe,
@@ -5553,6 +5575,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         assert_bounded_list_prefix_and_uri_contract(
@@ -5789,6 +5812,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         match scope {
@@ -5815,6 +5839,7 @@ mod tests {
                 supports_conditional_update: false,
                 omit_read_etag: false,
                 omit_write_etag: false,
+                binding: None,
                 read_through: None,
             }
             .with_scope(scope.clone());
@@ -5859,6 +5884,7 @@ mod tests {
                     supports_conditional_update: false,
                     omit_read_etag: false,
                     omit_write_etag: false,
+                    binding: None,
                     read_through: None,
                 },
                 _ => scripted_adapter(&store, UriCodec::Memory, None),
@@ -6514,6 +6540,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         }
     }
@@ -7502,6 +7529,7 @@ mod tests {
             supports_conditional_update: true,
             omit_read_etag: false,
             omit_write_etag: false,
+            binding: None,
             read_through: None,
         };
         assert!(

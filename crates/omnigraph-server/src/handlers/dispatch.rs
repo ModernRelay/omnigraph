@@ -10,7 +10,7 @@ use omnigraph_compiler::query::ast::{
     BranchCreateFrom, BranchDiffSides, BranchRead, BranchStmt, BranchWrite, CommitWrite,
     EXPLAIN_STATEMENT_NAME, LoadStmt, SettingStmt, show_statement_name,
 };
-use omnigraph_compiler::settings::{SettingId, SettingRow};
+use omnigraph_compiler::settings::SettingId;
 
 /// The HTTP entry a GQ source arrived through. A statement is served only at
 /// its own door: `Query` serves `branch list`, the branch control reads
@@ -23,39 +23,24 @@ pub(crate) enum Door {
     Mutate,
 }
 
-/// What [`run_query`] answered: a declared query's rows, the branch names
-/// of a `branch list` statement sorted in byte order, the answer of a branch
-/// control read, or the setting rows of a `show` statement in definition
-/// order.
+/// Keep ordinary answers typed for stored reads and the bounded MCP
+/// encoder. A diff with deferred images owns its HTTP body and read pins.
 pub(crate) enum ReadDispatch {
-    Rows {
-        query_name: String,
-        target: ReadTarget,
-        result: omnigraph_compiler::result::QueryResult,
-        graph_commit_id: Option<String>,
-    },
-    BranchList(Vec<String>),
-    BranchRead(ReadOutput),
-    Show(Vec<SettingRow>),
+    Rows(ReadOutput),
+    Page(Response),
 }
-
 impl ReadDispatch {
-    /// Render any answer as the `ReadOutput` every read route serves.
-    pub(crate) fn into_read_output(self) -> std::result::Result<ReadOutput, ApiError> {
+    pub(super) fn rows(
+        rendered: std::result::Result<ReadOutput, impl std::fmt::Display>,
+    ) -> std::result::Result<Self, ApiError> {
+        rendered.map(Self::Rows).map_err(render_error)
+    }
+}
+impl IntoResponse for ReadDispatch {
+    fn into_response(self) -> Response {
         match self {
-            ReadDispatch::Rows {
-                query_name,
-                target,
-                result,
-                graph_commit_id,
-            } => {
-                api::read_output(query_name, &target, result, graph_commit_id).map_err(render_error)
-            }
-            ReadDispatch::BranchList(branches) => {
-                api::branch_list_read_output(&branches).map_err(render_error)
-            }
-            ReadDispatch::BranchRead(output) => Ok(output),
-            ReadDispatch::Show(rows) => api::show_read_output(&rows).map_err(render_error),
+            Self::Rows(rows) => Json(rows).into_response(),
+            Self::Page(page) => page,
         }
     }
 }
@@ -195,6 +180,8 @@ pub(super) async fn run_load_statement(
             affected_edges: receipt.result.edges_loaded.values().sum(),
             actor_id,
             commit: Some(api::commit_output(&receipt.commit)),
+            base_branch: None,
+            branch_created: None,
             outcome: None,
             executed,
             indexes_not_current,
@@ -239,11 +226,12 @@ pub(super) fn refuse_wrong_door(
 /// `GET /branches/diff`, `GET /branches/merge-base` and the dry run of
 /// `POST /branches/merge`.
 pub(super) async fn branch_read_body(
+    state: &AppState,
     handle: &GraphRequest,
     session: &Session,
     actor: Option<&AuthenticatedActor>,
     read: BranchRead,
-) -> std::result::Result<ReadOutput, ApiError> {
+) -> std::result::Result<ReadDispatch, ApiError> {
     match read {
         BranchRead::Diff { sides, page } => {
             let scope = omnigraph::changes::ChangeFeedScope::default();
@@ -276,12 +264,24 @@ pub(super) async fn branch_read_body(
                     .await?
                 }
             };
-            api::branch_diff_read_output(&diff).map_err(render_error)
+            if !diff.has_deferred_images() {
+                let diff = diff.collect().await.map_err(change_route_error)?;
+                return ReadDispatch::rows(api::branch_diff_read_output(&diff));
+            }
+            stream_changes(state, "branch_diff", move |tx| async move {
+                api::write_branch_diff(diff, move |chunk| {
+                    let sender = tx.clone();
+                    async move { sender.send_chunk(chunk).await }
+                })
+                .await
+            })
+            .await
+            .map(ReadDispatch::Page)
         }
         BranchRead::MergeBase { source, into } => {
             let (source, target, base) =
                 merge_base_body(handle, actor, &source, into.as_deref()).await?;
-            api::branch_merge_base_read_output(&source, &target, &base).map_err(render_error)
+            ReadDispatch::rows(api::branch_merge_base_read_output(&source, &target, &base))
         }
         BranchRead::MergeDryRun { source, into } => {
             let target = into.unwrap_or_else(|| "main".to_string());
@@ -292,8 +292,11 @@ pub(super) async fn branch_read_body(
                 .branch_merge_dry_run(&source, &target)
                 .await
                 .map_err(ApiError::from_omni)?;
-            api::branch_merge_dry_run_read_output(&source, &target, result.outcome.into())
-                .map_err(render_error)
+            ReadDispatch::rows(api::branch_merge_dry_run_read_output(
+                &source,
+                &target,
+                result.outcome.into(),
+            ))
         }
     }
 }
@@ -316,15 +319,19 @@ pub(super) fn explain_at_write_door() -> ApiError {
 }
 
 /// A branch statement names every branch it acts on, so a request target, a
-/// query name or parameters, or an expected head beside one is refused: two
-/// sources for one fact are never reconciled.
+/// base branch, a query name or parameters, or an expected head beside one is
+/// refused: two sources for one fact are never reconciled.
 pub(super) fn refuse_statement_envelope(
     has_target: bool,
+    has_base: bool,
     has_name_or_params: bool,
     has_expected_head: bool,
 ) -> std::result::Result<(), ApiError> {
     if has_target {
         return Err(ApiError::bad_request(refusals::REQUEST_TARGET));
+    }
+    if has_base {
+        return Err(ApiError::bad_request(refusals::REQUEST_BASE));
     }
     if has_name_or_params {
         return Err(ApiError::bad_request(refusals::NAME_OR_PARAMS));
@@ -406,6 +413,8 @@ pub(super) async fn run_branch_statement(
         affected_edges: 0,
         actor_id,
         commit,
+        base_branch: None,
+        branch_created: None,
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,
@@ -438,6 +447,8 @@ pub(super) async fn run_commit_statement(
         affected_edges: 0,
         actor_id,
         commit,
+        base_branch: None,
+        branch_created: None,
         outcome: Some(outcome),
         executed: None,
         indexes_not_current: None,

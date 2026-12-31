@@ -152,8 +152,8 @@ pub(super) async fn entity_at_target(
     type_key: &str,
     id: &str,
 ) -> Result<Option<serde_json::Value>> {
-    let resolved = db.resolved_target(target).await?;
-    entity_from_snapshot(db, &resolved.snapshot, type_key, id).await
+    let snapshot = db.snapshot_of(target).await?;
+    entity_from_snapshot(db, &snapshot, type_key, id).await
 }
 
 pub(super) async fn entity_at(
@@ -163,8 +163,6 @@ pub(super) async fn entity_at(
     graph_manifest_version: u64,
 ) -> Result<Option<serde_json::Value>> {
     let snap = db
-        .coordinator
-        .load_full()
         .snapshot_at_graph_manifest_version(graph_manifest_version)
         .await?;
     entity_from_snapshot(db, &snap, type_key, id).await
@@ -390,7 +388,9 @@ async fn entity_from_snapshot(
         .map_err(crate::table_store::TableStore::ordered_scan_error)?
     {
         if batch.num_rows() > 0 {
-            let mut image = logical_row_image(ds.dataset(), &batch, 0, system_columns.id).await?;
+            let (mut image, files) =
+                prepare_row_image(ds.dataset(), &batch, 0, system_columns.id).await?;
+            files.finish(&mut image).await?;
             for (physical, logical) in [(system_columns.id, SYSTEM_COLUMNS_META.id)]
                 .into_iter()
                 .chain(
@@ -439,10 +439,7 @@ where
     Emit: FnMut(Vec<u8>) -> EmitFuture,
     EmitFuture: Future<Output = Result<()>>,
 {
-    let mut chunks = ExportChunks {
-        emit,
-        pending: Vec::new(),
-    };
+    let mut chunks = JsonChunks::new(emit);
     for table_key in selected_tables {
         export_table(
             db,
@@ -499,7 +496,7 @@ async fn export_table<Emit, EmitFuture>(
     table_key: &str,
     row_order: ExportRowOrder,
     ranged: RangedExternalBlobs,
-    emit: &mut ExportChunks<'_, Emit>,
+    emit: &mut JsonChunks<'_, Emit>,
 ) -> Result<()>
 where
     Emit: FnMut(Vec<u8>) -> EmitFuture,
@@ -612,12 +609,8 @@ where
     Ok(())
 }
 
-/// Emit one scanned batch. A table with Blob properties reads each Blob
-/// column's managed cells through one batched read ([`BlobRowReader`]) and
-/// emits row by row, so one row's Blob values are materialized before
-/// observing transport backpressure; one Blob value and one row's encoded JSON
-/// remain indivisible scratch allocations. The batch must carry `_rowid` when
-/// the table has Blob properties.
+/// A batch with Blob properties must carry stable row IDs. Batch small
+/// payloads by column and stream larger ones through the same output sink.
 async fn emit_export_batch<Emit, EmitFuture>(
     source_ds: &Dataset,
     catalog: &Catalog,
@@ -625,7 +618,7 @@ async fn emit_export_batch<Emit, EmitFuture>(
     batch: &RecordBatch,
     blob_properties: &std::collections::HashSet<String>,
     ranged: RangedExternalBlobs,
-    emit: &mut ExportChunks<'_, Emit>,
+    emit: &mut JsonChunks<'_, Emit>,
 ) -> Result<()>
 where
     Emit: FnMut(Vec<u8>) -> EmitFuture,
@@ -643,6 +636,9 @@ where
                 table_key
             ))
         })?;
+    if row_ids.null_count() != 0 {
+        return Err(OmniError::blob_integrity("null export row id"));
+    }
     let mut blobs =
         BlobRowReader::open(source_ds, batch, row_ids.values(), blob_properties, ranged).await?;
     for row_index in 0..batch.num_rows() {
@@ -660,7 +656,7 @@ where
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum LogicalBlobValue {
+enum LogicalBlobValue {
     /// Managed bytes as `base64:…`, or an external reference to a whole
     /// object as its URI: the load format's own spelling.
     Text(String),
@@ -672,7 +668,7 @@ pub(crate) enum LogicalBlobValue {
 
 /// What a Blob value reader does with a ranged external descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RangedExternalBlobs {
+pub(super) enum RangedExternalBlobs {
     /// Fail: the output is reloadable, and a bare URI reloads as the whole
     /// object, which would widen the cell.
     Refuse,
@@ -722,12 +718,141 @@ fn describe_ranged_blob_cells(
     Ok(())
 }
 
+type BlobValues = HashMap<String, Vec<Option<LogicalBlobValue>>>;
+
+#[derive(Default)]
+struct BlobRow {
+    values: BlobValues,
+    files: ImageBlobs,
+}
+
+// Every nonterminal read must end on a complete base64 triple. Splitting
+// the result again at the transport boundary therefore never adds padding.
+const RAW_CHUNK: usize = EXPORT_CHUNK_MAX_BYTES / 4 * 3;
+const RAW_WINDOW: u64 = crate::BLOB_READ_RANGE_MAX_BYTES / 3 * 3;
+const _: () = assert!(RAW_WINDOW > 0 && RAW_CHUNK > 0);
+
+/// A whole-value Lance stream can return one value larger than its
+/// physical buffer. Keep that value out of the stream entirely.
+pub(super) fn needs_ranges(length: u64, buffer: u64) -> bool {
+    length > buffer
+}
+
+/// The image already contains the JSON string prefix for each of these
+/// properties. Only the unescaped base64 suffixes still need payload I/O.
+#[derive(Default)]
+pub(crate) struct ImageBlobs(HashMap<String, crate::blob::ManagedFile>);
+
+/// Locate a field borrowed from a serialized frame. The pinned Rust
+/// toolchain predates str::substr_range. Never match by field content.
+#[doc(hidden)]
+pub fn json_field_range(
+    json: &str,
+    field: &serde_json::value::RawValue,
+) -> Option<std::ops::Range<usize>> {
+    let field = field.get();
+    let start = field.as_ptr().addr().checked_sub(json.as_ptr().addr())?;
+    let range = start..start.checked_add(field.len())?;
+    std::ptr::eq(json.get(range.clone())?, field).then_some(range)
+}
+
+type JsonFields<'a> = HashMap<String, &'a serde_json::value::RawValue>;
+type Insertion<'a> = (usize, &'a crate::blob::ManagedFile);
+
+impl ImageBlobs {
+    /// Locate the closing quote of each specific field in the encoder's
+    /// own output. Borrowing RawValue gives an exact range even when an
+    /// unrelated user field contains the same string or a field name.
+    fn locate<'a>(
+        &'a self,
+        json: &str,
+        fields: &JsonFields<'_>,
+        insertions: &mut Vec<Insertion<'a>>,
+    ) -> Result<()> {
+        for (name, file) in &self.0 {
+            let field = fields.get(name);
+            let end = field
+                .filter(|value| value.get() == r#""base64:""#)
+                .and_then(|value| json_field_range(json, value))
+                .ok_or_else(|| OmniError::blob_integrity("managed field missing from encoded row"))?
+                .end;
+            insertions.push((end - 1, file));
+        }
+        Ok(())
+    }
+}
+
+impl ImageBlobs {
+    pub(crate) async fn write_properties<F, Fut>(
+        &self,
+        properties: &serde_json::Map<String, serde_json::Value>,
+        encoder: &mut JsonChunks<'_, F>,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut,
+        Fut: Future<Output = Result<()>>,
+    {
+        let json = serde_json::to_string(properties)
+            .map_err(|e| OmniError::manifest_internal(e.to_string()))?;
+        encoder.fields(&json, self).await
+    }
+
+    fn suffix_bytes(length: u64) -> Result<u64> {
+        length
+            .div_ceil(3)
+            .checked_mul(4)
+            .ok_or_else(|| OmniError::blob_integrity("base64 image size exceeds u64"))
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub(crate) fn encoded_bytes(&self) -> Result<u64> {
+        self.0.values().try_fold(0_u64, |total, file| {
+            total
+                .checked_add(Self::suffix_bytes(file.len())?)
+                .ok_or_else(|| OmniError::blob_integrity("base64 image size exceeds u64"))
+        })
+    }
+
+    /// Append directly to the owned image. Passing the text back through
+    /// Arrow would introduce another copy and a signed 32-bit UTF-8 offset.
+    pub(crate) async fn finish(
+        self,
+        properties: &mut serde_json::Map<String, serde_json::Value>,
+    ) -> Result<()> {
+        use base64::Engine as _;
+        for (name, file) in self.0 {
+            let Some(serde_json::Value::String(value)) = properties.get_mut(&name) else {
+                return Err(OmniError::blob_integrity(
+                    "missing managed Blob in row image",
+                ));
+            };
+            // The page admitted the exact encoded suffix. Reserve it once,
+            // before reading, so growing the string never doubles that budget.
+            let suffix = usize::try_from(Self::suffix_bytes(file.len())?)
+                .map_err(|_| OmniError::blob_integrity("base64 image exceeds address space"))?;
+            value
+                .try_reserve_exact(suffix)
+                .map_err(std::io::Error::other)?;
+            let mut pieces = std::pin::pin!(file.chunks(RAW_WINDOW));
+            while let Some(piece) = pieces.try_next().await? {
+                base64::engine::general_purpose::STANDARD.encode_string(piece, value);
+            }
+            crate::instrumentation::record_blob_payload_read();
+        }
+        Ok(())
+    }
+}
+
 /// Logical cell before transport encoding. A managed payload is verified
 /// against its descriptor; external references never enter the payload reader.
 pub(super) enum BlobCell {
     Null,
     External(crate::blob::ExternalBlobRef),
     Managed(bytes::Bytes),
+    Ranges(crate::blob::ManagedFile),
 }
 
 /// One Blob column of a [`BlobRowReader`]: its classified cells in row order
@@ -735,6 +860,8 @@ pub(super) enum BlobCell {
 pub(super) struct BlobColumnRows<'a> {
     name: &'a str,
     cells: std::vec::IntoIter<crate::blob::BlobDescriptor>,
+    files: std::vec::IntoIter<crate::blob::ManagedFile>,
+    buffer: u64,
     payloads: crate::table_store::ManagedBlobPayloads<'a>,
 }
 
@@ -749,6 +876,16 @@ impl BlobColumnRows<'_> {
         })?;
         Ok(match cell {
             BlobDescriptor::Null => BlobCell::Null,
+            BlobDescriptor::Managed { length } if needs_ranges(length, self.buffer) => {
+                let file = self
+                    .files
+                    .next()
+                    .ok_or_else(|| OmniError::blob_integrity("missing managed Blob file"))?;
+                if file.len() != length {
+                    return Err(OmniError::blob_integrity("managed file lost row alignment"));
+                }
+                BlobCell::Ranges(file)
+            }
             BlobDescriptor::Managed { length } => {
                 BlobCell::Managed(self.payloads.next(length).await?)
             }
@@ -765,17 +902,10 @@ impl BlobColumnRows<'_> {
     }
 }
 
-/// The Blob values of one batch, produced row by row. Every cell of every
-/// column is classified from its descriptor before any payload read: an
-/// external reference is never opened, and a ranged one is refused or
-/// described here. A column holding a managed cell then reads all of the
-/// batch's managed payloads through one batched read
-/// ([`TableStore::managed_blob_payloads`]), consumed as rows are taken, so one
-/// row's values plus each column read's bounded I/O buffer are resident,
-/// however many rows the batch holds.
-///
-/// [`TableStore::managed_blob_payloads`]: crate::table_store::TableStore::managed_blob_payloads
-pub(crate) struct BlobRowReader<'a> {
+/// Classify every cell before opening any payload. Exclude external values
+/// from both Lance selections. A whole-value stream can exceed its budget
+/// for one row, so select lazy handles for those values in a single batch.
+pub(super) struct BlobRowReader<'a> {
     columns: Vec<BlobColumnRows<'a>>,
 }
 
@@ -817,15 +947,33 @@ impl<'a> BlobRowReader<'a> {
                         "expected blob descriptions for export column '{name}'"
                     ))
                 })?;
-            let (cells, managed_row_ids) =
-                classify_blob_cells(name, descriptions, row_ids, ranged)?;
+            let cells = classify_blob_cells(name, descriptions, row_ids, ranged)?;
             let buffer = buffer_for(&cells)?;
-            classified.push((name, cells, managed_row_ids, buffer));
+            let mut managed_row_ids = Vec::new();
+            let mut large = Vec::new();
+            for (&id, cell) in row_ids.iter().zip(&cells) {
+                if let crate::blob::BlobDescriptor::Managed { length } = cell {
+                    if needs_ranges(*length, buffer) {
+                        large.push((id, *length));
+                    } else {
+                        managed_row_ids.push(id);
+                    }
+                }
+            }
+            classified.push((name, cells, managed_row_ids, large, buffer));
         }
         let mut columns = Vec::with_capacity(classified.len());
-        for (name, cells, managed_row_ids, buffer) in classified {
+        for (name, cells, managed_row_ids, large, buffer) in classified {
+            let files = if large.is_empty() {
+                Vec::new()
+            } else {
+                crate::instrumentation::record_blob_managed_batch_read();
+                crate::blob::ManagedFile::select(&Arc::new(source_ds.clone()), name, &large).await?
+            };
             columns.push(BlobColumnRows {
                 name,
+                buffer,
+                files: files.into_iter(),
                 cells: cells.into_iter(),
                 payloads: crate::table_store::TableStore::managed_blob_payloads(
                     source_ds,
@@ -843,11 +991,9 @@ impl<'a> BlobRowReader<'a> {
         self.columns.iter_mut().map(|column| (column.name, column))
     }
 
-    /// The next row's Blob values by property, each a one-row column.
-    pub(crate) async fn next_row(
-        &mut self,
-    ) -> Result<HashMap<String, Vec<Option<LogicalBlobValue>>>> {
-        let mut values = HashMap::with_capacity(self.columns.len());
+    /// Keep large values lazy until the sink asks for their field.
+    async fn next_row(&mut self) -> Result<BlobRow> {
+        let mut row = BlobRow::default();
         for column in &mut self.columns {
             let value = match column.next_cell().await? {
                 BlobCell::Null => None,
@@ -855,43 +1001,96 @@ impl<'a> BlobRowReader<'a> {
                     Some(LogicalBlobValue::Text(reference.uri))
                 }
                 BlobCell::External(reference) => Some(LogicalBlobValue::RangedExternal(reference)),
+                BlobCell::Ranges(file) => {
+                    row.files.0.insert(column.name.to_owned(), file);
+                    Some(LogicalBlobValue::Text("base64:".into()))
+                }
                 BlobCell::Managed(bytes) => Some(LogicalBlobValue::Text(format!(
                     "base64:{}",
                     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes)
                 ))),
             };
-            values.insert(column.name.to_string(), vec![value]);
+            row.values.insert(column.name.to_string(), vec![value]);
         }
-        Ok(values)
+        Ok(row)
     }
 
     /// Refuse a read that returned more payloads than the batch's managed
     /// cells.
     pub(crate) async fn finish(self) -> Result<()> {
         for column in self.columns {
+            if column.files.len() != 0 || column.cells.len() != 0 {
+                return Err(OmniError::blob_integrity("unconsumed Blob descriptors"));
+            }
             column.payloads.finish().await?;
         }
         Ok(())
     }
 }
 
-/// The Blob values of the one-row batch `row`, whose stable row id is
-/// `row_id`, by property.
-pub(crate) async fn row_blob_values(
-    source_ds: &Dataset,
+/// The change and merge comparison and the materialized row image read the
+/// very same stable row, even when two versions map its id to different files.
+async fn one_blob_row<'a>(
+    dataset: &Dataset,
     row: &RecordBatch,
-    row_id: u64,
+    properties: &'a std::collections::HashSet<String>,
+) -> Result<BlobRowReader<'a>> {
+    let id = row
+        .column_by_name("_rowid")
+        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+        .filter(|column| column.len() == 1 && column.is_valid(0))
+        .ok_or_else(|| OmniError::blob_integrity("expected one stable row id for a Blob image"))?;
+    // A single-row reader has no other rows to coalesce with this one.
+    // Defer a value that cannot fit in one output chunk. A page may
+    // already be full by the time this candidate's length is known.
+    BlobRowReader::open_with_buffers(
+        dataset,
+        row,
+        &[id.value(0)],
+        properties,
+        RangedExternalBlobs::Describe,
+        |_| Ok(RAW_CHUNK as u64),
+    )
+    .await
+}
+
+/// Compare values only after descriptor equality has proved inconclusive.
+/// No JSON representation participates. At most one range from each side
+/// of one large pair is live, including when both rows carry several Blobs.
+pub(crate) async fn managed_blob_rows_equal(
+    from: &Dataset,
+    left: &RecordBatch,
+    to: &Dataset,
+    right: &RecordBatch,
     properties: &std::collections::HashSet<String>,
-    ranged: RangedExternalBlobs,
-) -> Result<HashMap<String, Vec<Option<LogicalBlobValue>>>> {
-    let mut reader = BlobRowReader::open(source_ds, row, &[row_id], properties, ranged).await?;
-    let values = reader.next_row().await?;
-    reader.finish().await?;
-    Ok(values)
+) -> Result<bool> {
+    let mut before = one_blob_row(from, left, properties).await?;
+    let mut after = one_blob_row(to, right, properties).await?;
+    // Both readers walk the same property set in name order.
+    for (a, b) in before.columns.iter_mut().zip(&mut after.columns) {
+        let equal = match (a.next_cell().await?, b.next_cell().await?) {
+            (BlobCell::Managed(a), BlobCell::Managed(b)) => a == b,
+            (BlobCell::Ranges(a), BlobCell::Ranges(b)) => a.equal_bytes(&b).await?,
+            // The two readers use the same cutoff, so lengths differ.
+            (BlobCell::Managed(_), BlobCell::Ranges(_))
+            | (BlobCell::Ranges(_), BlobCell::Managed(_)) => false,
+            _ => {
+                return Err(OmniError::blob_integrity(
+                    "expected managed Blob cells on both sides of a comparison",
+                ));
+            }
+        };
+        if !equal {
+            return Ok(false);
+        }
+    }
+    before.finish().await?;
+    after.finish().await?;
+    Ok(true)
 }
 
 /// Convert one descriptor-scanned row into the same logical value shape used
-/// by export, materializing at most that row's Blob values. A ranged external
+/// by export, retaining large values as lazy handles. A ranged external
 /// descriptor, which export refuses, is described exactly as the object
 /// `{"uri", "offset", "length"}` without contacting the object.
 ///
@@ -900,12 +1099,12 @@ pub(crate) async fn row_blob_values(
 /// commits stay readable after rename/add/drop. Only the exact reserved Lance
 /// virtual columns are excluded — a legal user property whose name merely
 /// starts with `_row` is preserved.
-pub(crate) async fn logical_row_image(
+pub(crate) async fn prepare_row_image(
     source_ds: &Dataset,
     batch: &RecordBatch,
     row: usize,
     id_col: &str,
-) -> Result<serde_json::Map<String, serde_json::Value>> {
+) -> Result<(serde_json::Map<String, serde_json::Value>, ImageBlobs)> {
     let row_batch = batch.slice(row, 1);
     let blob_properties = row_batch
         .schema()
@@ -921,24 +1120,15 @@ pub(crate) async fn logical_row_image(
             }
         })
         .collect::<Result<std::collections::HashSet<_>>>()?;
+    let mut files = ImageBlobs::default();
     let blob_values = if blob_properties.is_empty() {
         None
     } else {
-        let row_id = row_batch
-            .column_by_name("_rowid")
-            .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| OmniError::manifest_internal("change row is missing _rowid"))?
-            .value(0);
-        Some(
-            row_blob_values(
-                source_ds,
-                &row_batch,
-                row_id,
-                &blob_properties,
-                RangedExternalBlobs::Describe,
-            )
-            .await?,
-        )
+        let mut reader = one_blob_row(source_ds, &row_batch, &blob_properties).await?;
+        let values = reader.next_row().await?;
+        reader.finish().await?;
+        files = values.files;
+        Some(values.values)
     };
     let fields = row_batch
         .schema()
@@ -959,7 +1149,7 @@ pub(crate) async fn logical_row_image(
         image.entry(name).or_insert(serde_json::Value::Null);
     }
     describe_ranged_blob_cells(&mut image, blob_values.as_ref(), 0)?;
-    Ok(image)
+    Ok((image, files))
 }
 
 /// One rendered row's `data` object, with its ranged external Blob cells
@@ -986,18 +1176,19 @@ fn export_row_data<'a>(
 
 /// Emits one JSON line per row. The logical envelope keys the identity as `id`
 /// beside `type` on every vintage, so `data` skips the leading system column and
-/// carries user properties only (RFC 0040).
+/// carries user properties only (ADR 0040).
 async fn emit_export_rows_from_batch<Emit, EmitFuture>(
     catalog: &Catalog,
     table_key: &str,
     batch: &RecordBatch,
-    blob_values: Option<&HashMap<String, Vec<Option<LogicalBlobValue>>>>,
-    emit: &mut ExportChunks<'_, Emit>,
+    blobs: Option<&BlobRow>,
+    emit: &mut JsonChunks<'_, Emit>,
 ) -> Result<()>
 where
     Emit: FnMut(Vec<u8>) -> EmitFuture,
     EmitFuture: Future<Output = Result<()>>,
 {
+    let blob_values = blobs.map(|row| &row.values);
     let ids = named_string_column(batch, catalog.system_columns.id)?;
     if let Some(type_name) = table_key.strip_prefix("node:") {
         let node_type = catalog
@@ -1029,9 +1220,7 @@ where
                 line.extend_from_slice(&prefix);
                 json_string_into(&mut line, ids.value(row))?;
                 line.extend_from_slice(b",\"data\":");
-                line.extend_from_slice(&data);
-                line.extend_from_slice(b"}\n");
-                emit.line(line).await?;
+                emit.row(line, &data, blobs).await?;
             }
         }
         return Ok(());
@@ -1071,9 +1260,7 @@ where
                 line.extend_from_slice(b",\"to\":");
                 json_string_into(&mut line, destinations.value(row))?;
                 line.extend_from_slice(b",\"data\":");
-                line.extend_from_slice(&data);
-                line.extend_from_slice(b"}\n");
-                emit.line(line).await?;
+                emit.row(line, &data, blobs).await?;
             }
         }
         return Ok(());
@@ -1094,18 +1281,108 @@ fn json_string_into(out: &mut Vec<u8>, value: &str) -> Result<()> {
 /// One pending transport allocation, shared by consecutive JSON lines and
 /// tables. A full chunk moves into the callback before another buffer is
 /// allocated, so an awaited send never retains a second pending chunk here.
-struct ExportChunks<'a, Emit> {
+/// Flush at the end of a successful document. Discard on error.
+#[must_use]
+pub struct JsonChunks<'a, Emit> {
     emit: &'a mut Emit,
     pending: Vec<u8>,
 }
 
-impl<Emit> ExportChunks<'_, Emit> {
-    async fn line<EmitFuture>(&mut self, line: Vec<u8>) -> Result<()>
+impl<'a, Emit> JsonChunks<'a, Emit> {
+    /// Bound pending output to one chunk and await its consumer before
+    /// accepting the next chunk.
+    pub fn new(emit: &'a mut Emit) -> Self {
+        Self {
+            emit,
+            pending: Vec::new(),
+        }
+    }
+
+    async fn row<EmitFuture>(
+        &mut self,
+        mut prefix: Vec<u8>,
+        data: &[u8],
+        blobs: Option<&BlobRow>,
+    ) -> Result<()>
     where
         Emit: FnMut(Vec<u8>) -> EmitFuture,
         EmitFuture: Future<Output = Result<()>>,
     {
-        let mut remaining = line.as_slice();
+        let Some(blobs) = blobs.filter(|row| !row.files.0.is_empty()) else {
+            prefix.extend_from_slice(data);
+            prefix.extend_from_slice(b"}\n");
+            return self.bytes(&prefix).await;
+        };
+        let json =
+            std::str::from_utf8(data).map_err(|e| OmniError::manifest_internal(e.to_string()))?;
+        self.bytes(&prefix).await?;
+        self.fields(json, &blobs.files).await?;
+        self.bytes(b"}\n").await
+    }
+
+    async fn fields<EmitFuture>(&mut self, json: &str, files: &ImageBlobs) -> Result<()>
+    where
+        Emit: FnMut(Vec<u8>) -> EmitFuture,
+        EmitFuture: Future<Output = Result<()>>,
+    {
+        if files.is_empty() {
+            return self.bytes(json.as_bytes()).await;
+        }
+        let fields: JsonFields<'_> =
+            serde_json::from_str(json).map_err(|e| OmniError::manifest_internal(e.to_string()))?;
+        let mut slots = Vec::new();
+        files.locate(json, &fields, &mut slots)?;
+        self.with_payloads(json, slots).await
+    }
+
+    async fn with_payloads<EmitFuture>(
+        &mut self,
+        json: &str,
+        mut slots: Vec<Insertion<'_>>,
+    ) -> Result<()>
+    where
+        Emit: FnMut(Vec<u8>) -> EmitFuture,
+        EmitFuture: Future<Output = Result<()>>,
+    {
+        slots.sort_unstable_by_key(|(at, _)| *at);
+        let mut start = 0;
+        for (at, file) in slots {
+            if at <= start {
+                return Err(OmniError::blob_integrity("overlapping managed fields"));
+            }
+            self.bytes(&json.as_bytes()[start..at]).await?;
+            self.payload(file).await?;
+            start = at;
+        }
+        self.bytes(&json.as_bytes()[start..]).await
+    }
+
+    async fn payload<EmitFuture>(&mut self, file: &crate::blob::ManagedFile) -> Result<()>
+    where
+        Emit: FnMut(Vec<u8>) -> EmitFuture,
+        EmitFuture: Future<Output = Result<()>>,
+    {
+        use base64::Engine as _;
+        let mut encoded = String::with_capacity(EXPORT_CHUNK_MAX_BYTES);
+        let mut parts = std::pin::pin!(file.chunks(RAW_WINDOW));
+        while let Some(part) = parts.try_next().await? {
+            for chunk in part.chunks(RAW_CHUNK) {
+                encoded.clear();
+                base64::engine::general_purpose::STANDARD.encode_string(chunk, &mut encoded);
+                self.bytes(encoded.as_bytes()).await?;
+            }
+        }
+        crate::instrumentation::record_blob_payload_read();
+        Ok(())
+    }
+
+    /// Append already encoded bytes, flushing each complete chunk.
+    pub async fn bytes<EmitFuture>(&mut self, line: &[u8]) -> Result<()>
+    where
+        Emit: FnMut(Vec<u8>) -> EmitFuture,
+        EmitFuture: Future<Output = Result<()>>,
+    {
+        let mut remaining = line;
         while !remaining.is_empty() {
             if self.pending.capacity() == 0 {
                 self.pending = Vec::with_capacity(EXPORT_CHUNK_MAX_BYTES);
@@ -1122,7 +1399,8 @@ impl<Emit> ExportChunks<'_, Emit> {
         Ok(())
     }
 
-    async fn flush<EmitFuture>(&mut self) -> Result<()>
+    /// Await delivery of any remaining bytes.
+    pub async fn flush<EmitFuture>(&mut self) -> Result<()>
     where
         Emit: FnMut(Vec<u8>) -> EmitFuture,
         EmitFuture: Future<Output = Result<()>>,
@@ -1222,40 +1500,39 @@ fn json_rows(lines: &[u8]) -> impl Iterator<Item = &[u8]> {
         .filter(|line| !line.is_empty())
 }
 
-/// Classify one column's cells from their descriptors, with no payload I/O:
-/// the cells in row order, and the stable row ids of its managed cells in the
-/// same order.
+/// Classify before opening either Lance selection. Each descriptor has
+/// exactly one corresponding row id in the same pinned batch.
 fn classify_blob_cells(
     column_name: &str,
     descriptions: &StructArray,
     row_ids: &[u64],
     ranged: RangedExternalBlobs,
-) -> Result<(Vec<crate::blob::BlobDescriptor>, Vec<u64>)> {
+) -> Result<Vec<crate::blob::BlobDescriptor>> {
+    if row_ids.len() != descriptions.len() {
+        return Err(OmniError::blob_integrity(
+            "Blob descriptors lost row alignment",
+        ));
+    }
     let decoder = crate::blob::BlobDescriptorDecoder::try_new(descriptions)?;
     let mut cells = Vec::with_capacity(row_ids.len());
-    let mut managed_row_ids = Vec::new();
-
-    for (row, row_id) in row_ids.iter().enumerate() {
+    for row in 0..row_ids.len() {
         let cell = decoder.classify(row)?;
-        match &cell {
-            crate::blob::BlobDescriptor::Managed { .. } => managed_row_ids.push(*row_id),
-            crate::blob::BlobDescriptor::External { offset, length, .. }
-                if ranged == RangedExternalBlobs::Refuse && (*offset != 0 || length.is_some()) =>
-            {
-                let refused = crate::blob::RangedExternalBlob {
-                    offset: *offset,
-                    length: *length,
-                };
-                return Err(OmniError::manifest(format!(
-                    "export cannot represent {refused} in '{column_name}': export writes an external Blob as a bare URI, which reloads as the whole object"
-                )));
-            }
-            _ => {}
+        if let crate::blob::BlobDescriptor::External { offset, length, .. } = &cell
+            && ranged == RangedExternalBlobs::Refuse
+            && (*offset != 0 || length.is_some())
+        {
+            let refused = crate::blob::RangedExternalBlob {
+                offset: *offset,
+                length: *length,
+            };
+            return Err(OmniError::manifest(format!(
+                "export cannot represent {refused} in '{column_name}': export writes an external Blob as a bare URI, which reloads as the whole object"
+            )));
         }
         cells.push(cell);
     }
 
-    Ok((cells, managed_row_ids))
+    Ok(cells)
 }
 
 pub(super) fn named_string_column<'a>(

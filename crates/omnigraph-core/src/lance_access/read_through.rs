@@ -116,7 +116,8 @@ impl WrappingObjectStore for Mounted {
 mod tests {
     use super::*;
     use crate::storage::{
-        ListDirBounds, StorageAdapter, storage_read_through, storage_read_through_scoped,
+        ListDirBounds, StorageAdapter, StorageResult, storage_read_through,
+        storage_read_through_scoped,
     };
     use object_store::ObjectStoreExt;
 
@@ -146,49 +147,45 @@ mod tests {
         fn io_scope(&self) -> Option<StorageIoScope> {
             self.0.io_scope()
         }
-        async fn read_text(&self, uri: &str) -> crate::error::Result<String> {
+        async fn read_text(&self, uri: &str) -> StorageResult<String> {
             self.0.read_text(uri).await
         }
-        async fn read_text_if_exists(&self, uri: &str) -> crate::error::Result<Option<String>> {
+        async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
             self.0.read_text_if_exists(uri).await
         }
         async fn read_text_if_exists_bounded(
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> crate::error::Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.0.read_text_if_exists_bounded(uri, max_bytes).await
         }
         async fn read_bytes_if_exists_bounded(
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> crate::error::Result<Option<Vec<u8>>> {
+        ) -> StorageResult<Option<Vec<u8>>> {
             self.0.read_bytes_if_exists_bounded(uri, max_bytes).await
         }
-        async fn write_text(&self, uri: &str, contents: &str) -> crate::error::Result<()> {
+        async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
             self.0.write_text(uri, contents).await
         }
-        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> crate::error::Result<()> {
+        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
             self.0.write_bytes(uri, contents).await
         }
-        async fn write_text_if_absent(
-            &self,
-            uri: &str,
-            contents: &str,
-        ) -> crate::error::Result<bool> {
+        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
             self.0.write_text_if_absent(uri, contents).await
         }
-        async fn exists(&self, uri: &str) -> crate::error::Result<bool> {
+        async fn exists(&self, uri: &str) -> StorageResult<bool> {
             self.0.exists(uri).await
         }
-        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> crate::error::Result<()> {
+        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
             self.0.rename_text(from_uri, to_uri).await
         }
-        async fn delete(&self, uri: &str) -> crate::error::Result<()> {
+        async fn delete(&self, uri: &str) -> StorageResult<()> {
             self.0.delete(uri).await
         }
-        async fn list_dir(&self, dir_uri: &str) -> crate::error::Result<Vec<String>> {
+        async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
             self.0.list_dir(dir_uri).await
         }
         async fn list_dir_bounded(
@@ -196,25 +193,35 @@ mod tests {
             dir_uri: &str,
             matching_suffix: &str,
             bounds: ListDirBounds,
-        ) -> crate::error::Result<Vec<String>> {
+        ) -> StorageResult<Vec<String>> {
             self.0
                 .list_dir_bounded(dir_uri, matching_suffix, bounds)
                 .await
         }
-        async fn read_text_versioned(&self, uri: &str) -> crate::error::Result<(String, String)> {
+        async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
             self.0.read_text_versioned(uri).await
         }
+        async fn read_text_versioned_if_exists_bounded(
+            &self,
+            uri: &str,
+            max_bytes: u64,
+        ) -> StorageResult<Option<(String, String)>> {
+            self.0
+                .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                .await
+        }
+
         async fn write_text_if_match(
             &self,
             uri: &str,
             contents: &str,
             expected_version: &str,
-        ) -> crate::error::Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.0
                 .write_text_if_match(uri, contents, expected_version)
                 .await
         }
-        async fn delete_prefix(&self, prefix_uri: &str) -> crate::error::Result<()> {
+        async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
             self.0.delete_prefix(prefix_uri).await
         }
     }

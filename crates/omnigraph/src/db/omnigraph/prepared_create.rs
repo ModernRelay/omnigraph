@@ -119,8 +119,7 @@ impl PreparedGraphCreate {
             .validate_for(omnigraph_compiler::SYSTEM_COLUMNS_V3)?;
         let domain = SchemaIdentityDomain::parse(&self.contract.schema_identity_domain)
             .map_err(|error| OmniError::manifest_conflict(error.to_string()))?;
-        let schema_ir =
-            initial_schema_ir(&self.source, omnigraph_compiler::SYSTEM_COLUMNS_V3, domain)?;
+        let schema_ir = initial_schema_ir(&self.source, domain)?;
         let contract = render_schema_contract(&schema_ir, &self.source)?;
         if contract_digest(&contract) != self.contract {
             return Err(OmniError::manifest_conflict(
@@ -176,7 +175,6 @@ impl Omnigraph {
         }
         let schema_ir = initial_schema_ir(
             source,
-            omnigraph_compiler::SYSTEM_COLUMNS_V3,
             SchemaIdentityDomain::from_ulid(crate::dst_ids::new_ulid()),
         )?;
         let row = render_schema_contract(&schema_ir, source)?;
@@ -475,6 +473,7 @@ async fn birth_versions(uri: &str, storage: &dyn StorageAdapter) -> Result<Vec<S
             },
         )
         .await
+        .map_err(Into::into)
 }
 
 fn contract_digest(row: &SchemaContractRow) -> SchemaContractDigest {
@@ -486,12 +485,8 @@ fn contract_digest(row: &SchemaContractRow) -> SchemaContractDigest {
     }
 }
 
-pub(super) fn initial_schema_ir(
-    source: &str,
-    system_columns: SystemColumns,
-    domain: SchemaIdentityDomain,
-) -> Result<SchemaIR> {
-    let shape = read_schema_shape_for_vintage(source, system_columns)?;
+pub(super) fn initial_schema_ir(source: &str, domain: SchemaIdentityDomain) -> Result<SchemaIR> {
+    let shape = read_schema_shape_from_source(source)?;
     let resolution = initialize_schema_ir(domain, &shape)
         .map_err(|error| OmniError::manifest(error.to_string()))?;
     for diagnostic in &resolution.diagnostics {

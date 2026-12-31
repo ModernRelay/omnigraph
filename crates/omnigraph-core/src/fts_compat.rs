@@ -1,4 +1,4 @@
-//! Artifact-scoped full-text analyzer compatibility (RFC 0043).
+//! Artifact-scoped full-text analyzer compatibility (ADR 0043).
 //!
 //! Lance's immutable index UUID and file inventory are the storage identity;
 //! neither the table's writer version nor the posting format proves which
@@ -9,6 +9,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use lance::{Dataset, index::scalar::IndexDetails};
 use lance_core::cache::CacheKey;
+use lance_index::scalar::InvertedIndexParams;
 use lance_table::format::{IndexFile, IndexMetadata};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,12 @@ pub const CERTIFICATE_FILE: &str = "omnigraph_fts_compat.json";
 // Lance 15 uses a new English stop-word list. A certificate from the previous
 // generation cannot establish that postings contain terms the new analyzer keeps.
 pub const ANALYZER_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
+/// The parameters, and so the analyzer, of every full-text index this release
+/// builds. A segment certified for [`ANALYZER_GENERATION`] was built with them.
+pub fn index_params() -> InvertedIndexParams {
+    InvertedIndexParams::default()
+}
+
 const FORMAT_VERSION: u32 = omnigraph_formats::catalog::fts_compat::V1;
 pub const MAX_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4096;
@@ -224,9 +231,11 @@ pub fn certificate_path(dataset: &Dataset, index: &IndexMetadata) -> Result<Path
     let indices_dir = match index.base_id {
         None => dataset.indices_dir(),
         Some(base_id) => {
-            let base = dataset.manifest.base_paths.get(&base_id).ok_or_else(|| {
-                rebuild_required(index, "index references an unknown storage base")
-            })?;
+            let base = crate::branch_base::bases(dataset)
+                .get(&base_id)
+                .ok_or_else(|| {
+                    rebuild_required(index, "index references an unknown storage base")
+                })?;
             let path = base
                 .extract_path(dataset.session().store_registry())
                 .map_err(OmniError::storage)?;
@@ -350,7 +359,7 @@ mod tests {
     #[test]
     fn analyzer_generation_requires_the_audited_resolved_dependency_set() {
         // An audited, behavior-compatible dependency change may keep this
-        // generation. Updating this association requires the RFC 0043 audit;
+        // generation. Updating this association requires the ADR 0043 audit;
         // neither a manifest edit nor a lockfile refresh grants that approval.
         const AUDITED_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
         const AUDITED_VERSIONS: &[(&str, &str)] = &[

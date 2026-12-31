@@ -1,4 +1,4 @@
-//! The SDK-only comparison in the logical graph fingerprints RFC. GQT has
+//! The SDK-only comparison in the logical graph fingerprints ADR. GQT has
 //! neither a fingerprint step nor a way to hold two independent roots.
 use std::collections::BTreeSet;
 use std::fmt::Write as _;

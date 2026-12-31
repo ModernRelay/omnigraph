@@ -27,7 +27,6 @@ use super::csv_source::slice_of;
 use super::external;
 use super::load_budget::ShareClass;
 use super::memory::WorkMemory;
-use crate::db::MutationOpKind;
 use crate::engine::LoadWrite;
 use crate::error::OmniError;
 use crate::exec::staging::MutationStaging;
@@ -104,29 +103,11 @@ impl DataSink for LanceFragmentSink {
         let baseline = BaselineMetrics::new(&self.metrics, 0);
         let db = &self.write.db;
         let txn = &self.write.txn;
-        let branch = txn.branch.as_deref();
         let mut staging = MutationStaging::new(self.write.write_budget)
             .with_overwrite_writers(self.write.writers);
-        let opened = db
-            .open_for_mutation_on_branch(
-                branch,
-                &self.table,
-                MutationOpKind::SchemaRewrite,
-                Some(txn),
-            )
-            .await
-            .map_err(external)?;
         staging
-            .ensure_path(
-                &self.table,
-                opened.identity,
-                opened.full_path,
-                opened.table_branch,
-                opened.pinned_native_ref,
-                opened.entry,
-                opened.expected_version,
-                MutationOpKind::SchemaRewrite,
-            )
+            .open_table(db, txn, &self.table)
+            .await
             .map_err(external)?;
         let input_failure: Arc<Mutex<Option<DataFusionError>>> = Arc::new(Mutex::new(None));
         let chunker = Chunker::new(

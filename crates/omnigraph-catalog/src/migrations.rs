@@ -14,6 +14,23 @@ pub const INTERNAL_MANIFEST_SCHEMA_VERSION: u32 = manifest::V20;
 pub const MIN_SUPPORTED_INTERNAL_SCHEMA_VERSION: u32 = INTERNAL_MANIFEST_SCHEMA_VERSION;
 pub const INTERNAL_SCHEMA_VERSION_KEY: &str = catalog::STAMP_KEY;
 
+/// Schema-metadata key of a `__manifest` version that folds the log of a
+/// second catalog implementation: the newest number of that implementation
+/// folded into the version's rows. Written by a publication the
+/// implementation's commit point sends through the chain's path with the key
+/// and by its checkpoint, and dropped by every later write of a version. A
+/// harness build alone has such an implementation.
+#[cfg(any(test, feature = "dst"))]
+pub(crate) const DRAINED_THROUGH_KEY: &str = "omnigraph:catalog_drained_through";
+
+/// Schema-metadata key a second catalog implementation's checkpoint alone is
+/// written with: the position of the entry whose rows the version copies.
+/// Every later write of a version drops it. A branch created at a checkpoint
+/// copies the version with the key, where it names a position of the source's
+/// log and is not read.
+#[cfg(any(test, feature = "dst"))]
+pub(crate) const CHECKPOINT_OF_KEY: &str = "omnigraph:catalog_checkpoint_of";
+
 /// The schema-metadata entry for `stamp`. It goes into the schema of the write itself,
 /// so the stamp lands in the same Lance commit as the version it describes.
 pub(crate) fn stamp_entry(stamp: u32) -> (String, String) {
@@ -220,7 +237,14 @@ mod tests {
 
     #[test]
     fn unsupported_guard_accepts_only_the_current_stamp() {
-        assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_LEGACY).is_err());
+        assert!(
+            stamp_for_system_columns(omnigraph_compiler::SystemColumns {
+                id: "id",
+                src: "src",
+                dst: "dst",
+            })
+            .is_err()
+        );
         assert!(stamp_for_system_columns(omnigraph_compiler::SYSTEM_COLUMNS_META).is_err());
         assert_eq!(stamp_for_system_columns(SYSTEM_COLUMNS_V3).unwrap(), 20);
         for (stamp, release) in [

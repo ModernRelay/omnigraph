@@ -30,13 +30,17 @@ pub struct ReleaseSnapshot {
 }
 
 impl ReleaseSnapshot {
-    /// Canonical content at an already pinned native version, including a
-    /// fork that still carries its parent's head or a control-only successor.
-    pub async fn from_dataset(dataset: &Dataset) -> Result<Self> {
+    /// Canonical content at an already pinned native version of the graph at
+    /// `root_uri`, including a fork that still carries its parent's head or a
+    /// control-only successor.
+    pub async fn from_dataset(root_uri: &str, dataset: &Dataset) -> Result<Self> {
         Self::from_lineage(
-            &crate::state::read_manifest_rows_projected(dataset)
-                .await?
-                .head,
+            &{
+                let reader = crate::reader_seam::reader(root_uri, &dataset.session());
+                let at = reader.opened_at(dataset).await?;
+                reader.rows_projected(dataset, at).await?
+            }
+            .head,
         )
     }
     pub fn from_lineage(row: &GraphLineageRow) -> Result<Self> {
@@ -416,8 +420,7 @@ impl ReleaseHead {
         let (cut, rows) = if main.version().version == reference.version {
             (main, current_rows)
         } else {
-            historical = main
-                .checkout_version(reference.version)
+            historical = crate::branch_base::checkout(main, reference.version)
                 .await
                 .map_err(OmniError::storage)?;
             cut_rows = BranchRows::decode(historical.manifest())?;

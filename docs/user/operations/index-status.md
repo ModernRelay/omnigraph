@@ -11,6 +11,10 @@ one read of each type's published state. `index status` and `index build` take
 their list of declared indexes from the same enumeration, so what a build
 builds on a freshly loaded graph is what the status calls `missing`.
 
+A new branch report reads the current branch head, even if another handle
+has advanced it and run cleanup. The report uses the schema and table versions
+from that same snapshot. A load receipt still reports the load's own commit.
+
 ## The states
 
 | State | Meaning | Cost to a read | Remedy |

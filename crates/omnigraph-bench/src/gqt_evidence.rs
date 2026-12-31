@@ -238,10 +238,7 @@ impl RepetitionInputV2 {
                 Ok(())
             }
             (Self::Served { input }, Target::Server)
-                if !crate::gqt_case::started_server(
-                    Target::Server,
-                    case.plan.definition.protocol.reset,
-                ) =>
+                if case.plan.definition.protocol.reset == ResetMode::None =>
             {
                 input.validate(case)
             }

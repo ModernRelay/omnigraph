@@ -1,6 +1,5 @@
 # issue: none
-# notes: inventory sweep, input class `engine`: the same query on the v2 plan runner
-# notes: and on the reference engine returns the same rows.
+# notes: Explicit `engine = v2` selects the indexed one-hop plan and returns the matching pairs in name order.
 
 --- runner
 timeout_ms: 10000
@@ -43,4 +42,3 @@ p.name: String
 q.name: String
 --- expect plan
 expand $p Knows $q: mode indexed_scan ran indexed_scan
---- expect same as v1

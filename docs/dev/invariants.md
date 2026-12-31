@@ -27,8 +27,9 @@ five more changes like this one?**
    visible table pointer, accepted schema contract and graph-lineage update.
    A write to an existing registered table never moves its linear HEAD: its effects are detached commits the `__manifest`
    pin `(published_dataset_version, staged_version, transaction_uuid)`
-   names, every pin is a detached version that opens, and the pin is the
-   table's version for its whole life. A graph table's linear HEAD stays at
+   names. Opening a pin verifies its physical version and recorded transaction
+   UUID, including on a cache hit. The pin identifies the same version for
+   its whole life. A graph table's linear HEAD stays at
    its creation version, recorded per registration as
    `omnigraph.last_linear_version`; the collector reads it to list foreign
    versions. Added-type
@@ -54,9 +55,9 @@ five more changes like this one?**
    collector reclaims such a version only when the publication authority
    its transaction properties record is provably gone; age does not prove
    abandonment. The two explicitly requested exceptions are the publishable
-   proposal (`as commit`, [RFC](../rfcs/2026-10-10-unpublished-graph-commits.md))
+   proposal (`as commit`, [ADR](../adr/2026-10-10-unpublished-graph-commits.md))
    and the nonpublishable snapshot (`as unattached branch`,
-   [RFC](../rfcs/2026-10-11-unattached-graph-branches.md)): each writes a
+   [ADR](../adr/2026-10-11-unattached-graph-branches.md)): each writes a
    detached `__manifest` version reachable by its graph commit id through a
    reserved tag, `unpublished_<id>` for the proposal and
    `unattached_<root>_<C>` for the snapshot, which acknowledges durable
@@ -68,12 +69,15 @@ five more changes like this one?**
    remains. There is no side record to classify. The collector holds two properties
    on every run: safety, that every pin of every retained `__manifest`
    version on every live branch still opens and every path its manifest
-   lists still exists after the run; and progress, that a table version no
-   retained `__manifest` version names is gone after a run that retains
-   nothing else, except unpublished staging whose recorded publication
+   lists still exists after the run. Cleanup also protects the available pins
+   of reads admitted in this process through the last use of the captured view.
+   For progress, a table version no retained snapshot or active reader needs
+   is gone after a run that retains nothing else, except unpublished staging whose recorded publication
    authority is still current at the run's cut, which a write in flight may
-   yet publish. A staged file that no manifest names yet is the one effect
-   reclaimed by age: once the store dates it more than the unverified-object
+   yet publish. Cleanup removes all selected manifests of one location before
+   any of their files. Files left without a manifest by a stopped sweep follow
+   the same age rule as uncommitted files. Both become eligible when the store
+   dates them more than the unverified-object
    age before the store time the run read ahead of listing the table's
    manifests. Age alone still never makes a publishable effect unreachable: a
    write proves, after its detached commit lands and before it publishes,
@@ -109,6 +113,9 @@ five more changes like this one?**
    Numeric comparison conversions are explicit Cast nodes; execution and scan
    pushdown never select a domain from values. The internal exact integer
    carrier cannot appear in a declared property, parameter or public result.
+   A mutation target resolves to one node or edge type from what the
+   statement says, or the statement is refused: the compiler never completes
+   the kind of a name both namespaces contain by preference.
    Mutation statements retain the compiler-selected node or edge target;
    execution does not choose again when both namespaces contain the same name.
    Binding validates every declared parameter, including unused declarations;

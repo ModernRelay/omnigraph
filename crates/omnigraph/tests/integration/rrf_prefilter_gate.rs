@@ -844,7 +844,7 @@ async fn natural_gate_prefilters_selective_fixture() {
 /// Acceptance: the #574 review's seven-chunk decoy-flood scenario (the
 /// aaltshuler P1 — four edge-less decoys out-score every eligible chunk in
 /// the alpha arm; fusing COMPLETE rankings makes x the winner, and any arm
-/// starvation silently flips it to n) must hold under BOTH v1 plans. The
+/// starvation silently flips it to n) must hold under both RRF plans. The
 /// prefiltered alpha arm ranks only {x, y, n} — the decoys never enter —
 /// and x must still win.
 #[tokio::test]

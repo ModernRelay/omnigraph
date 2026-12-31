@@ -4,16 +4,16 @@ use std::sync::Arc;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use omnigraph::Session;
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::Omnigraph;
 use omnigraph::error::OmniError;
 use omnigraph::storage::StorageAdapter;
-use omnigraph_compiler::{ParamMap, QueryResult};
+use omnigraph_compiler::QueryResult;
 use serde_json::Value;
 
 use crate::concurrent::{ConcurrentStep, Pass, permutation};
 use crate::runner_config::SeamDirective;
 use crate::served::ServerTarget;
-use crate::{Case, Item, QueryStep, Step, StepFail};
+use crate::{Case, Item, Step, StepFail};
 
 /// The most workers one label of a block declares on a host with a scripted
 /// clock (the plain host, the DST runner); a measuring host sets its own.
@@ -47,9 +47,8 @@ pub fn admit_workers_within(
     Ok(())
 }
 
-/// The admission of a host without the DST runner's gate and without the
-/// reference engine: no seam, no scripted block, no `same as v1` expect, and
-/// no block over the worker bound `bound` gives it on `host`.
+/// A host without the DST runner's gate accepts no seam or scripted block.
+/// Each block must fit the worker bound `bound` gives it on `host`.
 pub fn admit_ungated_case(
     case: &Case,
     host: &str,
@@ -61,28 +60,11 @@ pub fn admit_ungated_case(
                 .into(),
         );
     }
-    admit_workers_within(case, host, bound)?;
-    if case.items.iter().any(|item| {
-        let steps = match item {
-            Item::Step(step) => std::slice::from_ref(step),
-            Item::Loop { steps, .. } => steps,
-        };
-        steps
-            .iter()
-            .any(|step| matches!(step, Step::Query(query) if query.same_as_v1))
-    }) {
-        return Err(
-            "unsupported_environment: this executor cannot compare the reference engine".into(),
-        );
-    }
-    Ok(())
+    admit_workers_within(case, host, bound)
 }
 
-/// The half of a run that changes what a step does: the store a restart
-/// reopens, the seam armed around a step, how a concurrent block runs, the
-/// reference engine a `same as v1` expect compares against, and whether the
-/// case is admitted at all. One per run; what only watches a step is an
-/// [`Observer`].
+/// The host admits the case, reopens its store, arms seams around a step
+/// and runs concurrent blocks. An [`Observer`] watches the run.
 pub trait ExecutionHost: Sync {
     type StepGuard: Send;
 
@@ -92,11 +74,6 @@ pub trait ExecutionHost: Sync {
 
     fn arm_seams(&self, seams: &[SeamDirective], step: &Step) -> Result<Self::StepGuard, String>;
     fn finish_seams(&self, guard: Self::StepGuard) -> Result<(), String>;
-    /// Whether the run is under the DST runner, whose replay evidence a second,
-    /// unrecorded query would perturb: the `same as v1` comparison is skipped.
-    fn active(&self) -> bool {
-        false
-    }
 
     /// Reopens the current store; hosts may replace generation-scoped storage decorators here.
     fn reopen<'a>(
@@ -110,19 +87,6 @@ pub trait ExecutionHost: Sync {
                 None => Omnigraph::open(uri).await,
             }
         }
-        .boxed()
-    }
-
-    fn reference_query<'a>(
-        &'a self,
-        _session: &'a Session,
-        _step: &'a QueryStep,
-        _target: ReadTarget,
-        _params: &'a ParamMap,
-    ) -> BoxFuture<'a, Result<QueryResult, String>> {
-        futures::future::ready(Err(
-            "unsupported_environment: reference comparison requires the GQT runner".into(),
-        ))
         .boxed()
     }
 

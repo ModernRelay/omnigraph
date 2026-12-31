@@ -27,7 +27,8 @@ An RFC is a later design step, not a separate intake form. Wait for maintainer
 agreement before writing one. Maintainers apply `needs-rfc` to the existing issue,
 which then tracks the RFC and implementation. Do not open a second issue for it.
 Implementation requires the RFC's explicit `status: accepted`; merging a draft
-does not accept it. See the [RFC process](docs/rfcs/README.md).
+does not accept it. See the [RFC process](docs/rfcs/README.md). A decided RFC
+becomes an [architecture decision record](docs/adr/README.md).
 
 ### Bug reports
 

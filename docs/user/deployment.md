@@ -5,7 +5,7 @@ storage, or Azure Blob Storage. The server always boots from one cluster root
 and exposes its ready applied graphs under `/graphs/{graph_id}/…`; use
 `--require-all-graphs` when any blocked graph must fail startup.
 
-Servers require HTTP contract 0.15, graph storage v20, schema IR v5 and
+Servers require HTTP contract 1, graph storage v20, schema IR v5 and
 cluster ledger v5. Incompatible clusters require a [fresh root](operations/upgrade.md#cluster-cutover).
 Start with [Operating a cluster](clusters/index.md) to
 create and apply a deployment bundle.
@@ -145,8 +145,8 @@ warn and use the default; zero capacity refuses the corresponding lane.
 The default ingress allowances total 320 MiB across the independent lanes;
 configure both byte limits when setting an instance's input budget.
 Body timeouts above 86400 seconds also warn and use the 30-second default.
-Ingress reserves the route's maximum before reading, then reduces the reservation
-to the actual body size. Body collection limits remain 1 MiB for ordinary JSON
+Blob PUT reserves `Content-Length` or the full limit if absent. Other routes reserve
+their maximum and release unused bytes after collection. Limits are 1 MiB for ordinary JSON
 requests, 32 MiB for bulk load and 64 KiB for MCP. Cluster deployment POSTs
 allow 16 MiB plus 1 KiB for the request envelope; the captured bundle itself is
 limited to 16 MiB. MCP uses the read-body lane after authentication. Only registered
@@ -164,19 +164,19 @@ consume only a read observer; slow reads cannot exhaust write-body or write-resp
 capacity. Status routes bypass
 ordinary admission so they remain callable during saturation.
 
-Export and change-baseline responses reserve 256 KiB each from a fixed 2 MiB
-process allowance, permitting eight simultaneous reservations. Each response
-allows three outstanding 64 KiB chunks plus one pending producer chunk; at most
-two chunks wait in its queue. Yielded chunks, including retained clones and
-slices, keep their reservation until released. A new response waits at most
-250 ms for process capacity before HTTP 413. Once admitted, a producer waits
-for chunk capacity or disconnect without a per-chunk deadline; ordinary queue
-backpressure has no additional deadline. An interrupted baseline supplies no
-usable terminal cursor. Consumers must release each received server buffer to
-continue; an in-process consumer retaining every buffer can exhaust its lane.
-An HTTP client may still collect its received response: those client buffers are
-separate from the server's transport buffers. These limits cover transport
-payload buffers, not engine row/Arrow encoding, native work or total process RSS.
+Exports, change baselines and change pages with deferred Blob reads share
+eight 256 KiB reservations per process (2 MiB). Other pages need no reservation.
+After 250 ms without a slot the server returns HTTP 429. Honor `Retry-After`
+and retry the same request. Each stream allows three outstanding 64 KiB chunks
+and one pending producer chunk. At most two chunks wait in the queue.
+Clones and slices keep their chunk charged until released. Producers wait for
+capacity or disconnect without a per-chunk deadline. An in-process consumer
+must release server buffers to make progress. HTTP clients can collect their
+own buffers independently. An interrupted baseline has no usable terminal
+cursor. The allowance covers only payload buffers. Engine encoding, native
+work and total process memory have separate costs.
+A separate local slot per graph covers exports, baselines and fingerprints.
+If that slot is busy, export and baseline requests get 413 for `stream_export_slots`.
 
 The engine separately limits retained keyed batches, keyed parse estimates
 and removed-ID collections across each operation's tables; see
@@ -200,8 +200,8 @@ docker run --rm -p 8080:8080 \
   docker.io/modernrelay/omnigraph-server:<tag>
 ```
 
-Mount the whole cluster at its original absolute path inside the container.
-Named branches read inherited data there, and outstanding deployments reconcile there.
+Mount the whole cluster. At a path other than its original one, follow
+[move or restore a cluster](operations/move-a-root.md).
 
 ```bash
 docker run --rm -p 8080:8080 \
@@ -338,7 +338,7 @@ Policy bundles come from the applied cluster. See
 
 ## Upgrade and backup
 
-Back up the whole cluster root, not selected physical files. Before a release:
+Back up the [whole cluster root](operations/move-a-root.md) with writers stopped, not selected physical files. Before a release:
 
 1. read the release notes;
 2. quiesce writers;

@@ -204,13 +204,6 @@ async fn list_branch_ref_paths(
     Ok(refs)
 }
 
-/// Enumerate physical native lifetimes, including retired graph manifests.
-pub async fn list_all_branch_contents(
-    dataset: &Dataset,
-) -> Result<HashMap<String, BranchContents>> {
-    list_branch_contents(dataset).await
-}
-
 /// Whether two receipts record the exact same Lance branch history and metadata.
 pub fn same_branch_contents(left: &BranchContents, right: &BranchContents) -> bool {
     left.identifier == right.identifier
@@ -296,44 +289,6 @@ pub async fn unlink_branch_ref(dataset: &Dataset, branch: &str) -> Result<()> {
             Err(read_error) => Err(OmniError::storage(read_error)),
         },
     }
-}
-
-/// Pinned Lance treats an already-absent target tree as success. OmniGraph
-/// still normalizes `RefNotFound` / `NotFound` around the whole call because
-/// Lance's branch-contents existence check and delete are separate operations,
-/// so a concurrent cleanup can win between them. The live path-descendant
-/// precheck remains ours because Lance deliberately retains an ancestor tree
-/// while a child branch shares that physical path.
-pub async fn force_delete_branch_idempotent(dataset: &mut Dataset, branch: &str) -> Result<()> {
-    let branches = list_branch_contents(dataset).await?;
-    if let Some(child) = path_descendant(&branches, branch) {
-        return Err(OmniError::manifest_conflict(format!(
-            "cannot reclaim branch '{branch}' while live branch '{child}' shares its physical \
-             Lance path; delete the child branch first"
-        )));
-    }
-    force_delete_branch_tree_unchecked(dataset, branch).await
-}
-
-async fn force_delete_branch_tree_unchecked(dataset: &mut Dataset, branch: &str) -> Result<()> {
-    match dataset.force_delete_branch(branch).await {
-        Ok(()) | Err(lance::Error::RefNotFound { .. }) | Err(lance::Error::NotFound { .. }) => {
-            Ok(())
-        }
-        Err(error) => Err(OmniError::storage(error)),
-    }
-}
-
-pub fn path_descendant<'a>(
-    branches: &'a HashMap<String, BranchContents>,
-    branch: &str,
-) -> Option<&'a str> {
-    let prefix = format!("{branch}/");
-    branches
-        .keys()
-        .map(String::as_str)
-        .filter(|candidate| candidate.starts_with(&prefix))
-        .min()
 }
 
 #[cfg(test)]
@@ -841,37 +796,5 @@ mod tests {
         let error = get_branch_contents(&dataset, "feature").await.unwrap_err();
         assert!(matches!(error, lance::Error::RefConflict { .. }), "{error}");
         assert!(list_branch_contents(&dataset).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn force_reclaim_reports_lexically_first_live_physical_path_child() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut dataset = test_dataset(&dir).await;
-        let version = dataset.version().version;
-        dataset
-            .create_branch("feature/zeta", version, None)
-            .await
-            .unwrap();
-        dataset
-            .create_branch("feature/alpha", version, None)
-            .await
-            .unwrap();
-        dataset
-            .create_branch("feature", version, None)
-            .await
-            .unwrap();
-
-        let error = force_delete_branch_idempotent(&mut dataset, "feature")
-            .await
-            .expect_err("ancestor reclaim must not report success while a path-child is live");
-        assert!(error.to_string().contains("feature/alpha"));
-        assert!(
-            dataset
-                .list_branches()
-                .await
-                .unwrap()
-                .contains_key("feature"),
-            "preflight refusal must preserve ancestor authority"
-        );
     }
 }

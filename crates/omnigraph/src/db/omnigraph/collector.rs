@@ -1,5 +1,5 @@
-//! The tracing collector of the detached-only tables RFC (§Garbage
-//! collection). `plan_collection` computes what a run deletes and deletes
+//! The tracing collector of the detached-only tables ADR.
+//! `plan_collection` computes what a run deletes and deletes
 //! nothing; `sweep_table` performs one location's plan. `cleanup` runs both
 //! under its gates on the detached-only path and copies the counts onto its
 //! rows; `Omnigraph::cleanup_plan` runs the plan alone for tests and the DST
@@ -7,9 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+use crate::staging::required_transaction;
 use futures::StreamExt;
+use lance::dataset::transaction::Transaction;
 use lance::index::DatasetIndexExt;
-use lance_table::io::commit::ManifestNamingScheme;
+use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use omnigraph_core::branch_base::recorded_bases;
 
 use crate::db::commit_graph::{CommitGraph, GraphCommit, Lineage, MergeBaseResolver};
 use crate::db::manifest::cleanup_release::{CleanupRelease, ReleaseRoots, ReleaseSnapshot};
@@ -21,7 +25,7 @@ use crate::seams::{decide_seam, fail};
 use crate::storage_layer::SnapshotHandle;
 use crate::table_store::{DeletedIdsRecord, StagingWitness, deleted_ids_record};
 
-use super::promotion::{open_at, table_location};
+use super::promotion::{open_at, open_latest, table_location};
 
 decide_seam! {
     /// Inside the collector's read of one live branch's `__manifest`, after
@@ -71,7 +75,7 @@ pub const UNVERIFIED_THRESHOLD_DAYS: i64 = 7;
 
 /// Where a run records the store's clock: a fixed name under `main`'s
 /// `__manifest` location, outside every table location and branch tree, so
-/// no orphan rule, fork reconciliation or tree age reads it.
+/// neither the orphan scan nor graph branch reclamation reads it.
 const STORE_CLOCK_OBJECT: &str = "_omnigraph/collector_clock";
 
 /// Write [`STORE_CLOCK_OBJECT`] under `home` on `store` and return the time
@@ -175,19 +179,22 @@ enum StagedObject {
         object_store::path::Path,
         Option<Vec<String>>,
     ),
-    /// The Blob sidecars of a new data file: whatever its directory holds.
-    Sidecars(
-        std::sync::Arc<lance::io::ObjectStore>,
-        object_store::path::Path,
-    ),
+    /// The descriptor columns owned by one new data file.
+    Sidecars {
+        store: std::sync::Arc<lance::io::ObjectStore>,
+        data: object_store::path::Path,
+        stem: String,
+        fragment_index: usize,
+        columns: Vec<String>,
+    },
 }
 
 impl StagedObject {
     fn store(&self) -> &lance::io::ObjectStore {
         match self {
-            Self::File(store, _) | Self::IndexDirectory(store, _, _) | Self::Sidecars(store, _) => {
-                store
-            }
+            Self::File(store, _)
+            | Self::IndexDirectory(store, _, _)
+            | Self::Sidecars { store, .. } => store,
         }
     }
 }
@@ -199,10 +206,9 @@ impl StagedObject {
 /// must date it at most [`UNVERIFIED_THRESHOLD_DAYS`] before the manifest of
 /// `committed`; see the threshold for why that closes the window between the
 /// staging and the publication. Costs one HEAD for the manifest and for each
-/// new file, and one listing for each new index segment and, on a table with
-/// Blob columns, each new data file's sidecar directory, all at once. Reads
-/// nothing else: what is new comes from the two manifests and the
-/// transactions in memory.
+/// new file and a listing per new index segment. For each new file with
+/// Blob columns, scan only its descriptors and list its sidecar directory
+/// when any are referenced. A listing alone cannot detect a missing file.
 pub(crate) async fn verify_staged_objects(
     base: &lance::Dataset,
     committed: &lance::Dataset,
@@ -210,6 +216,7 @@ pub(crate) async fn verify_staged_objects(
 ) -> Result<()> {
     use lance::dataset::transaction::Operation;
 
+    refuse_managed_blobs(committed.manifest())?;
     let mut objects = Vec::new();
     let mut base_files = HashSet::new();
     let mut base_deletions = HashSet::new();
@@ -230,11 +237,18 @@ pub(crate) async fn verify_staged_objects(
             );
         }
     }
-    let has_blob_columns = committed
+    if crate::blob::nested_blob_field(committed.schema()).is_some() {
+        return Err(OmniError::blob_integrity(
+            "cannot verify nested Blob sidecars",
+        ));
+    }
+    let blob_fields: Vec<_> = committed
         .schema()
-        .fields_pre_order()
-        .any(|field| field.is_blob());
-    for fragment in committed.manifest().fragments.iter() {
+        .fields
+        .iter()
+        .filter(|f| f.is_blob())
+        .collect();
+    for (fragment_index, fragment) in committed.manifest().fragments.iter().enumerate() {
         for file in fragment.referenced_lance_files() {
             if base_files.contains(&(file.base_id, file.path.clone())) {
                 continue;
@@ -243,11 +257,29 @@ pub(crate) async fn verify_staged_objects(
                 .resolve_data_file_location(file)
                 .await
                 .map_err(OmniError::storage)?;
-            if has_blob_columns && let Some(stem) = file.path.strip_suffix(".lance") {
-                let directory = probe_directory(committed, file.base_id, "data")?.join(stem);
-                objects.push(StagedObject::Sidecars(store.clone(), directory));
+            let columns: Vec<_> = blob_fields
+                .iter()
+                .filter(|field| file.fields.contains(&field.id))
+                .map(|field| field.name.clone())
+                .collect();
+            // The scan reads this file. Its own HEAD must decide expiry
+            // before a failed scan can report a missing input as a read error.
+            objects.push(StagedObject::File(store.clone(), path));
+            if !columns.is_empty() {
+                let stem = file
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .and_then(|name| name.strip_suffix(".lance"))
+                    .ok_or_else(|| OmniError::blob_integrity("missing Blob data file stem"))?;
+                objects.push(StagedObject::Sidecars {
+                    store,
+                    data: probe_directory(committed, file.base_id, "data")?,
+                    stem: stem.to_owned(),
+                    fragment_index,
+                    columns,
+                });
             }
-            objects.push(StagedObject::File(store, path));
         }
         if let Some(deletion) = fragment
             .deletion_file
@@ -353,7 +385,7 @@ pub(crate) async fn verify_staged_objects(
             .map_err(|error| OmniError::storage(lance::Error::from(error)))
     };
     // Each object's store time, `None` for one the store no longer holds.
-    let dated = futures::stream::iter(objects.into_iter().map(|object| async move {
+    let probe = |object| async move {
         let head = |store: std::sync::Arc<lance::io::ObjectStore>,
                     path: object_store::path::Path| async move {
             match object_store::ObjectStoreExt::head(store.inner.as_ref(), &path).await {
@@ -384,18 +416,43 @@ pub(crate) async fn verify_staged_objects(
                 }
                 Ok(dated)
             }
-            StagedObject::Sidecars(store, directory) => Ok(list_dated(&store, &directory)
-                .await?
-                .into_iter()
-                .map(|(path, time)| (path, Some(time)))
-                .collect()),
+            StagedObject::Sidecars {
+                store,
+                data,
+                stem,
+                fragment_index,
+                columns,
+            } => {
+                let names: Vec<_> = columns.iter().map(String::as_str).collect();
+                verify_sidecars(
+                    committed,
+                    &committed.manifest().fragments[fragment_index],
+                    &names,
+                    &store,
+                    data,
+                    &stem,
+                )
+                .await
+            }
         }
-    }))
-    .buffer_unordered(concurrency);
-    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<Result<_>>>());
-    let named_at = named_at?.last_modified;
+    };
+    // Retain dependency order without letting a slow probe hold up the
+    // next request when another slot in the I/O budget becomes free.
+    let dated = futures::stream::iter(objects.into_iter().enumerate())
+        .map(|(index, object)| async move { (index, probe(object).await) })
+        .buffer_unordered(concurrency);
+    let (named_at, dated) = futures::join!(named_at, dated.collect::<Vec<_>>());
+    check_staged_dates(named_at?.last_modified, dated)
+}
+
+type StagedDates = Vec<(String, Option<chrono::DateTime<chrono::Utc>>)>;
+
+fn check_staged_dates(
+    named_at: chrono::DateTime<chrono::Utc>,
+    dated: Vec<(usize, Result<StagedDates>)>,
+) -> Result<()> {
     let threshold = chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS);
-    for result in dated {
+    let check = |result: Result<StagedDates>| {
         for (object, written_at) in result? {
             let expired = match written_at {
                 None => true,
@@ -409,6 +466,109 @@ pub(crate) async fn verify_staged_objects(
                 ));
             }
         }
+        Ok(())
+    };
+    dated
+        .into_iter()
+        .filter_map(|(index, result)| check(result).err().map(|error| (index, error)))
+        .min_by_key(|(index, _)| *index)
+        .map_or(Ok(()), |(_, error)| Err(error))
+}
+
+/// Packed values can share a sidecar. Check the furthest required end once
+/// per object and never read its payload. A missing listing entry has the
+/// same publication consequence as a failed existence check for a data file.
+async fn verify_sidecars(
+    committed: &lance::Dataset,
+    fragment: &lance_table::format::Fragment,
+    columns: &[&str],
+    store: &lance::io::ObjectStore,
+    data: object_store::path::Path,
+    stem: &str,
+) -> Result<StagedDates> {
+    use futures::TryStreamExt;
+    let mut stream = crate::table_store::TableStore::scan_stream_with(
+        committed,
+        Some(columns),
+        None,
+        None,
+        false,
+        |scan| {
+            scan.with_fragments(vec![fragment.clone()])
+                .batch_readahead(1);
+            Ok(())
+        },
+    )
+    .await?;
+    let mut required = HashMap::new();
+    while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+        for column in batch.columns() {
+            let descriptions = column
+                .as_any()
+                .downcast_ref::<arrow_array::StructArray>()
+                .ok_or_else(|| OmniError::blob_integrity("expected Blob descriptors"))?;
+            let decoder = crate::blob::BlobDescriptorDecoder::try_new(descriptions)?;
+            for row in 0..batch.num_rows() {
+                if let Some((id, end)) = decoder.sidecar_range_end(row)? {
+                    let path = lance_core::utils::blob::blob_path(&data, stem, id);
+                    let limit = required.entry(path).or_insert(0u64);
+                    *limit = (*limit).max(end);
+                }
+            }
+        }
+    }
+    if required.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Only the oldest timestamp can decide freshness. A missing object
+    // takes precedence over any timestamp.
+    let directory = data.join(stem);
+    let mut entries = store.read_dir_all(&directory, None);
+    let mut oldest: Option<object_store::ObjectMeta> = None;
+    while let Some(entry) = entries.next().await {
+        let meta = match entry {
+            Ok(meta) => meta,
+            Err(lance::Error::NotFound { .. }) => break,
+            Err(error) => return Err(OmniError::storage(error)),
+        };
+        if let Some(end) = required.remove(&meta.location) {
+            if meta.size < end {
+                return Err(OmniError::blob_integrity(
+                    "staged Blob range exceeds sidecar size",
+                ));
+            }
+            if oldest
+                .as_ref()
+                .is_none_or(|old| meta.last_modified < old.last_modified)
+            {
+                oldest = Some(meta);
+            }
+            if required.is_empty() {
+                break;
+            }
+        }
+    }
+    if let Some(missing) = required.into_keys().next() {
+        return Ok(vec![(missing.to_string(), None)]);
+    }
+    Ok(oldest
+        .into_iter()
+        .map(|meta| (meta.location.to_string(), Some(meta.last_modified)))
+        .collect())
+}
+
+/// A sidecar is owned by the data file whose stem names its directory, and
+/// both the collector and publication verification rely on that. Lance lets a
+/// Managed Blob table adopt a sidecar in place from a new data file, so the
+/// sidecar outlives its parent. Collection traces such a manifest
+/// ([`managed_object_paths`]); publication refuses it until it proves
+/// ownership and handoff. The flag is in the manifest already read, so this
+/// costs no I/O.
+fn refuse_managed_blobs(manifest: &lance_table::format::Manifest) -> Result<()> {
+    if manifest.has_managed_blobs() {
+        return Err(OmniError::blob_integrity(
+            "cannot trace Managed Blob sidecars to their data files",
+        ));
     }
     Ok(())
 }
@@ -431,8 +591,7 @@ async fn list_dated(
 }
 
 decide_seam! {
-    /// Before the first manifest of a table's sweep is deleted (recorded, on
-    /// the report-only path).
+    /// Before the first delete in a table's sweep.
     pub static CLEANUP_SWEEP_PRE_MANIFEST_DELETE = ("cleanup.sweep_pre_manifest_delete", Unreachable, [Fail]);
 }
 
@@ -442,14 +601,12 @@ decide_seam! {
 }
 
 decide_seam! {
-    /// Before the files a table's sweep frees are deleted (recorded, on the
-    /// report-only path).
+    /// After the last manifest deletion and before any file deletion.
     pub static CLEANUP_SWEEP_PRE_FILE_DELETE = ("cleanup.sweep_pre_file_delete", Unreachable, [Fail]);
 }
 
 decide_seam! {
-    /// After the files only a table's dead stagings reference are deleted and
-    /// before the first of their manifests is.
+    /// After the published manifests and before the first dead staging.
     pub static CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE = ("cleanup.sweep_pre_dead_manifest_delete", Unreachable, [Fail]);
 }
 
@@ -466,8 +623,8 @@ pub struct CollectorCost {
     pub manifest_time_reads: u64,
     /// HEAD reads that prove the captured branch snapshots coexisted.
     pub manifest_rechecks: u64,
-    /// Listings: per table location its `_versions/` once, then its objects
-    /// once for the orphan rule.
+    /// Two listings per table location for versions and orphans. Each physical
+    /// table also lists native trees once and tags at capture and revalidation.
     pub listings: u64,
     /// Table manifests opened: each chain link once, for its predecessor and
     /// its paths together, then each root, frozen linear version, unpublished
@@ -483,6 +640,9 @@ pub struct CollectorCost {
     /// Store clock readings, a write and a HEAD each: one per run, before any
     /// table's manifests are listed.
     pub clock_reads: u64,
+    /// Descriptor scans: one per fragment storing a Blob column, of each
+    /// marked or examined manifest that declares Managed Blobs; none otherwise.
+    pub blob_descriptor_scans: u64,
 }
 
 /// The `__manifest` versions of one live branch the run's `--keep` and
@@ -503,6 +663,39 @@ pub enum StagingVerdict {
     Dead(String),
     /// The snapshot cannot decide it; retained.
     Undecidable(String),
+}
+
+impl StagingVerdict {
+    /// What the run does with the staging: a dead one is removed, every
+    /// other verdict keeps it.
+    fn fate(&self) -> Fate {
+        match self {
+            StagingVerdict::Dead(_) => Fate::Removed,
+            StagingVerdict::Live | StagingVerdict::Undecidable(_) => Fate::Kept,
+        }
+    }
+}
+
+/// What a run does with a manifest it reads, which decides what reading it
+/// must prove.
+///
+/// A kept manifest (a root, a kept linear version, a live or undecidable
+/// staging) can be read after the run, so every object it names is traced
+/// and protected, and a descriptor its files no longer show refuses the
+/// plan: that is a missing live file.
+///
+/// A removed manifest (a swept version, a dead staging) is read by nobody
+/// after the run, so the objects its Managed descriptors name exactly are
+/// no authority in either direction: never to delete
+/// ([`deletes_by_reference`]), and never to protect, because each object a
+/// kept manifest reads is already protected through that kept manifest's
+/// own trace, by its exact name or through the parent data file it names.
+/// Its descriptors are therefore not read. Even a manifest stranded
+/// without its data files by an older collector can be removed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    Kept,
+    Removed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,8 +725,8 @@ pub struct TableCollectionPlan {
     pub published_set: BTreeSet<u64>,
     /// Members of the published set a retained `__manifest` version pins.
     pub roots: BTreeSet<u64>,
-    /// Linear versions a retained `__manifest` version pins, and the linear
-    /// twins of staged pins whose proven copy the RFC 0067 reaper reclaimed.
+    /// Linear registrations a retained `__manifest` version pins, native
+    /// table tags, and the permanent last linear version.
     pub linear_roots: BTreeSet<u64>,
     /// Paths under the location every root references, relative to it.
     pub marked_paths: BTreeSet<String>,
@@ -558,12 +751,15 @@ pub struct TableCollectionPlan {
     pub orphan_bytes: u64,
     /// Physical object-store prefixes borrowed by retained native snapshots.
     pub(crate) borrowed_origins: BTreeSet<String>,
-    pub(crate) object_base: String,
+    /// Keep Lance's normalized path. Rebuilding it from a string escapes keys again.
+    pub(crate) object_base: object_store::path::Path,
+    /// Furthest byte required per retained Managed object. The orphan
+    /// listing consumes this map once for the entire table location.
+    pending_blob_ends: BTreeMap<String, u64>,
     /// The sizes the location's listing gave for the paths the run deletes,
     /// an orphan `_indices/<uuid>` directory as the sum of its files.
     listed_sizes: BTreeMap<String, u64>,
-    /// Linear versions above the last linear version (above the newest pin
-    /// any registration names while none is recorded).
+    /// Linear versions above the last registered linear version.
     pub foreign_versions: Vec<u64>,
     /// A root the listing does not show, or a trace that did not finish.
     pub errors: Vec<String>,
@@ -601,7 +797,7 @@ pub struct CollectorReport {
     /// destructive cleanup after planning. Inspection never mutates storage.
     pub(crate) expired_merge_input_tags: Vec<String>,
     /// Proposal tags whose unpublished commit can no longer be published
-    /// (RFC "Unpublished graph commits"), released beside the merge-input
+    /// (ADR "Unpublished graph commits"), released beside the merge-input
     /// tags by destructive cleanup.
     pub(crate) expired_unpublished_tags: Vec<String>,
     /// Candidate tags of expired unattached snapshots, released by
@@ -610,12 +806,9 @@ pub struct CollectorReport {
     /// Candidate tags of live or undecidable snapshots and the ancestors
     /// they retain: their complete result pins are roots.
     pub retained_unattached_tags: Vec<UnattachedTagRecord>,
-    /// Owners visible in the same graph cut as every physical root.
-    pub(crate) live_branch_incarnations: HashSet<String>,
     /// Retired graph trees still supplying an exact root or imported lineage.
     pub(crate) protected_manifest_branches: HashSet<String>,
-    /// Native trees outside graph registrations may still have tags or an age floor.
-    /// Their file dependencies do not themselves keep an unrooted tree alive.
+    /// Native table branches and the file origins their manifests borrow.
     pub(crate) auxiliary_file_origins: BTreeSet<String>,
 }
 
@@ -703,10 +896,11 @@ pub struct SweepStats {
     pub unpublished_removed: u64,
 }
 
-/// Perform one location's plan into `stats`: the freed files, then the
-/// published manifests oldest first, then the dead stagings' files and
-/// manifests, then the orphans. A plan that did not finish is refused; an
-/// error leaves `stats` at what was deleted before it.
+/// Delete every swept manifest before any of their files. Multiple versions
+/// may share a file, so interleaving the deletes could leave a visible
+/// version pointing at missing data. Delete chain links before their tips
+/// so a retry can discover the remaining links. Unreferenced files left by
+/// an interruption are subject to the usual orphan age on the next pass.
 pub(crate) async fn sweep_table(
     db: &Omnigraph,
     plan: &TableCollectionPlan,
@@ -735,9 +929,6 @@ pub(crate) async fn sweep_table(
         .map_err(OmniError::storage)?;
     let naming = dataset.manifest_location().naming_scheme;
     let base = location_base(dataset);
-    fail(&CLEANUP_SWEEP_PRE_FILE_DELETE)?;
-    stats.bytes_removed +=
-        delete_paths(&store, &base, &plan.sweep_paths, &plan.listed_sizes).await?;
     fail(&CLEANUP_SWEEP_PRE_MANIFEST_DELETE)?;
     for (index, version) in plan.would_remove().iter().enumerate() {
         if index > 0 {
@@ -750,8 +941,6 @@ pub(crate) async fn sweep_table(
     }
     let dead = plan.dead_stagings();
     if !dead.is_empty() {
-        stats.bytes_removed +=
-            delete_paths(&store, &base, &plan.dead_paths, &plan.listed_sizes).await?;
         fail(&CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE)?;
     }
     for version in dead {
@@ -761,8 +950,10 @@ pub(crate) async fn sweep_table(
         stats.manifests_removed += 1;
         stats.unpublished_removed += 1;
     }
-    stats.bytes_removed +=
-        delete_paths(&store, &base, &plan.orphan_paths, &plan.listed_sizes).await?;
+    fail(&CLEANUP_SWEEP_PRE_FILE_DELETE)?;
+    for paths in [&plan.sweep_paths, &plan.dead_paths, &plan.orphan_paths] {
+        stats.bytes_removed += delete_paths(&store, &base, paths, &plan.listed_sizes).await?;
+    }
     Ok(())
 }
 
@@ -777,10 +968,8 @@ fn location_base(dataset: &lance::Dataset) -> object_store::path::Path {
 /// Delete the location-relative `paths` (never an inherited `base:` file),
 /// an `_indices/<uuid>` entry as a directory; returns the bytes freed, a
 /// file at the size the plan's listing gave (`sizes`), with a file an
-/// earlier pass already removed counting nothing. A pass
-/// that stops between these files and their manifest plans the manifest
-/// again, so an absent index directory is already deleted, not an error
-/// (the local store reports one as `NotFound`; object stores list it empty).
+/// earlier pass already removed counting nothing. The local store reports
+/// an absent index directory as `NotFound`; object stores list it empty.
 async fn delete_paths(
     store: &lance::io::ObjectStore,
     base: &object_store::path::Path,
@@ -792,10 +981,7 @@ async fn delete_paths(
         if path.starts_with("base:") {
             continue;
         }
-        let full: object_store::path::Path = base
-            .parts()
-            .chain(object_store::path::Path::from(path.as_str()).parts())
-            .collect();
+        let full = probe_join(base, path);
         if path.starts_with("_indices/") {
             match store.remove_dir_all(full).await {
                 Ok(()) | Err(lance::Error::NotFound { .. }) => {}
@@ -818,9 +1004,8 @@ async fn delete_paths(
 
 /// Delete `files` through one delete stream of the table's store, which S3
 /// sends as `DeleteObjects` requests of up to 1,000 keys and other stores
-/// delete concurrently, in no order: these files belong only to manifests
-/// the sweep removes after them, so any subset a stopped pass leaves is
-/// planned again. Returns the bytes of the files the store reported removed,
+/// delete concurrently. No visible manifest still needs any of these files.
+/// Returns the bytes of the files the store reported removed,
 /// at each file's `(path, size)`. An absent file counts nothing only on a
 /// store that reports it absent: S3 `DeleteObjects` and the read-through
 /// store report it removed, so its listed size counts.
@@ -972,9 +1157,11 @@ fn probe_directory(
             base.clone().join(directory)
         });
     };
-    let base = dataset.manifest().base_paths.get(&base_id).ok_or_else(|| {
-        OmniError::manifest(format!("retained root has unknown base path {base_id}"))
-    })?;
+    let base = recorded_bases(dataset.manifest())
+        .get(&base_id)
+        .ok_or_else(|| {
+            OmniError::manifest(format!("retained root has unknown base path {base_id}"))
+        })?;
     if directory.is_empty() && !base.is_dataset_root {
         return Err(OmniError::manifest(format!(
             "deletion base {base_id} is not a dataset root"
@@ -1087,15 +1274,15 @@ pub(crate) async fn capture_dataset_paths(
                 .join("_transactions")
                 .join(transaction.as_str()),
         );
-        if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?
-            .as_ref()
-            .and_then(deleted_ids_record)
-        {
-            snapshot.insert(location, local, probe_join(&base, &relative));
-        }
+    }
+    if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
+        .read_transaction()
+        .await
+        .map_err(OmniError::storage)?
+        .as_ref()
+        .and_then(deleted_ids_record)
+    {
+        snapshot.insert(location, local, probe_join(&base, &relative));
     }
     for index in dataset
         .load_indices()
@@ -1398,41 +1585,69 @@ fn retained_by_position(
     })
 }
 
-/// Per table location, the staged pins as `(staged version, linear twin)`
-/// and the linear pins, over every retained `__manifest` version.
-type PinRoots = HashMap<String, (BTreeSet<(u64, u64)>, BTreeSet<u64>)>;
+/// Physical versions named by graph registrations at one table location.
+#[derive(Default)]
+struct TablePins {
+    detached: BTreeMap<u64, String>,
+    linear: BTreeSet<u64>,
+}
 
-/// Per table location, its `(type key, full path, native table branch)`.
-type TableLocations = BTreeMap<String, (String, String, Option<String>)>;
+impl TablePins {
+    fn record(&mut self, entry: &DatasetEntry) -> Result<()> {
+        let metadata = &entry.version_metadata;
+        let version = metadata.pinned_version(entry.published_dataset_version)?;
+        if let Some(uuid) = metadata.transaction_uuid() {
+            let recorded = self
+                .detached
+                .entry(version)
+                .or_insert_with(|| uuid.to_owned());
+            if recorded != uuid {
+                return Err(OmniError::manifest_internal(format!(
+                    "conflicting transactions for detached version {version} of {}",
+                    entry.dataset_path
+                )));
+            }
+        } else {
+            self.linear.insert(version);
+        }
+        Ok(())
+    }
 
-/// Record the pins of one retained `__manifest` version: a staged pin as
-/// `(staged version, linear twin)`, a linear pin as its version.
+    fn check_transaction(&self, version: u64, uuid: &str) -> Result<()> {
+        if self
+            .detached
+            .get(&version)
+            .is_some_and(|expected| expected != uuid)
+        {
+            return Err(OmniError::manifest_internal(format!(
+                "detached version {version} does not match its registered transaction"
+            )));
+        }
+        Ok(())
+    }
+}
+
+type PinRoots = HashMap<String, TablePins>;
+
+/// Per table location, its `(type key, full path)`.
+type TableLocations = BTreeMap<String, (String, String)>;
+
+/// Record every physical pin of one retained `__manifest` version.
 fn record_roots(
     db: &Omnigraph,
     snapshot: &CatalogSnapshot,
     roots: &mut PinRoots,
     tables: &mut TableLocations,
-) {
+) -> Result<()> {
     for entry in snapshot.datasets() {
         let full_path = format!("{}/{}", db.root_uri(), entry.dataset_path);
         let location = table_location(&full_path, entry.native_dataset_branch.as_deref());
-        tables.entry(location.clone()).or_insert_with(|| {
-            (
-                entry.type_key.clone(),
-                full_path.clone(),
-                entry.native_dataset_branch.clone(),
-            )
-        });
-        let slot = roots.entry(location).or_default();
-        match entry.version_metadata.staged_version() {
-            Some(staged) => {
-                slot.0.insert((staged, entry.published_dataset_version));
-            }
-            None => {
-                slot.1.insert(entry.published_dataset_version);
-            }
-        }
+        tables
+            .entry(location.clone())
+            .or_insert_with(|| (entry.type_key.clone(), full_path.clone()));
+        roots.entry(location).or_default().record(entry)?;
     }
+    Ok(())
 }
 
 /// The ids of the recorded chain ancestors of `id`, nearest first: the walk
@@ -1634,30 +1849,10 @@ async fn open_inventory_branch(db: &Omnigraph, branch: Option<&str>) -> Result<C
     })
 }
 
-/// A not-ready branch has no tree to inspect yet. Its row identifies the
-/// exact parent snapshot even if that parent has since been retired.
-async fn fork_point_snapshot(
-    db: &Omnigraph,
-    main: &CollectorBranch,
-    logical: &str,
-) -> Result<crate::db::manifest::retention::PinnedGraphManifest> {
-    let rows = crate::db::manifest::BranchRows::decode(main.dataset().manifest())?;
-    let row = rows.by_logical(logical).ok_or_else(|| {
-        OmniError::manifest_conflict(format!("collector lost the fork point of '{logical}'"))
-    })?;
-    let dataset = crate::db::manifest::retention::open_exact_manifest_version(
-        main.dataset(),
-        (!row.parent_is_main()).then_some(row.parent.as_str()),
-        row.parent_version,
-    )
-    .await?;
-    crate::db::manifest::retention::PinnedGraphManifest::from_dataset(db.root_uri(), dataset).await
-}
-
 /// Plan one run over `branches` (every live graph branch), deleting nothing
 /// and writing nothing: `clock` dates unreferenced objects, and only a sweep
 /// hands in one that reads the store ([`OrphanClock`]). A not-ready row names no tree, so its branch contributes its fork point
-/// alone (RFC "Branch existence in the catalog" §The collector).
+/// alone (ADR "Branch existence in the catalog" §The collector).
 pub(crate) async fn plan_collection(
     db: &Omnigraph,
     keep_versions: Option<u32>,
@@ -1699,7 +1894,7 @@ pub(crate) async fn plan_collection(
             Some(logical) => match open_inventory_branch(db, Some(logical.as_str())).await {
                 Ok(opened) => opened,
                 Err(OmniError::BranchNotReady { .. }) => {
-                    let fork_point = fork_point_snapshot(db, &registry, logical).await?;
+                    let fork_point = registry.fork_point_snapshot(db.root_uri(), logical).await?;
                     if let Some(release) = &mut report.release {
                         let graph = fork_point.commit_graph(db.root_uri(), &db.history).await?;
                         let coordinate = ReleaseSnapshot::from_commit(graph.head())?;
@@ -1717,8 +1912,8 @@ pub(crate) async fn plan_collection(
                     report.cost.manifest_snapshots += 1;
                     report
                         .protected_manifest_branches
-                        .extend(fork_point.dataset.manifest().branch.iter().cloned());
-                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables);
+                        .extend(fork_point.native_branch().map(str::to_owned));
+                    record_roots(db, &fork_point.snapshot, &mut roots, &mut tables)?;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -1728,13 +1923,6 @@ pub(crate) async fn plan_collection(
         report
             .protected_manifest_branches
             .extend(opened.dataset().manifest().branch.iter().cloned());
-        if let Some(native) = opened.dataset().manifest().branch.as_deref()
-            && let Some(incarnation) = crate::branch_names::split_native_branch_name(native).1
-        {
-            report
-                .live_branch_incarnations
-                .insert(incarnation.to_string());
-        }
         let head_version = opened.head_version();
         let graph = opened.commit_graph(&db.history).await?;
         let (retained, would_prune) = match &mut report.release {
@@ -1765,13 +1953,9 @@ pub(crate) async fn plan_collection(
         for entry in entries {
             let full_path = format!("{}/{}", db.root_uri(), entry.dataset_path);
             let location = table_location(&full_path, entry.native_dataset_branch.as_deref());
-            tables.entry(location.clone()).or_insert_with(|| {
-                (
-                    entry.type_key.clone(),
-                    full_path.clone(),
-                    entry.native_dataset_branch.clone(),
-                )
-            });
+            tables
+                .entry(location.clone())
+                .or_insert_with(|| (entry.type_key.clone(), full_path.clone()));
             rows.entry(location).or_default().push(entry);
         }
         let snapshot = opened.snapshot().await?;
@@ -1779,12 +1963,12 @@ pub(crate) async fn plan_collection(
         captured_lineages.push((branch.clone(), graph.clone(), effective_head));
         for version in &retained {
             if *version == head_version {
-                record_roots(db, &snapshot, &mut roots, &mut tables);
+                record_roots(db, &snapshot, &mut roots, &mut tables)?;
                 continue;
             }
             let pinned = opened.snapshot_at(*version).await?;
             report.cost.manifest_snapshots += 1;
-            record_roots(db, &pinned, &mut roots, &mut tables);
+            record_roots(db, &pinned, &mut roots, &mut tables)?;
         }
         views.push(BranchView {
             branch: branch.clone(),
@@ -1821,7 +2005,7 @@ pub(crate) async fn plan_collection(
                         .protected_manifest_branches
                         .extend(tag.branch.iter().cloned());
                     let snapshot = candidate.snapshot(db.root_uri(), &db.control_session())?;
-                    record_roots(db, &snapshot, &mut roots, &mut tables);
+                    record_roots(db, &snapshot, &mut roots, &mut tables)?;
                 }
             }
             continue;
@@ -1845,7 +2029,7 @@ pub(crate) async fn plan_collection(
                         .protected_manifest_branches
                         .extend(tag.branch.iter().cloned());
                     let snapshot = candidate.snapshot(db.root_uri(), &db.control_session())?;
-                    record_roots(db, &snapshot, &mut roots, &mut tables);
+                    record_roots(db, &snapshot, &mut roots, &mut tables)?;
                     report.retained_unattached_tags.push(record);
                 }
             }
@@ -1902,7 +2086,7 @@ pub(crate) async fn plan_collection(
             .protected_manifest_branches
             .extend(tag.branch.iter().cloned());
         report.cost.manifest_snapshots += 1;
-        record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
+        record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
         let branch = tag
             .branch
             .as_deref()
@@ -1938,7 +2122,7 @@ pub(crate) async fn plan_collection(
                 &candidate.snapshot(db.root_uri(), &db.control_session())?,
                 &mut roots,
                 &mut tables,
-            );
+            )?;
             report.retained_unattached_tags.push(record);
         }
     }
@@ -1962,13 +2146,22 @@ pub(crate) async fn plan_collection(
         .await?;
         report
             .protected_manifest_branches
-            .extend(pinned.dataset.manifest().branch.iter().cloned());
+            .extend(pinned.native_branch().map(str::to_owned));
         report.cost.manifest_snapshots += 1;
-        record_roots(db, &pinned.snapshot, &mut roots, &mut tables);
+        record_roots(db, &pinned.snapshot, &mut roots, &mut tables)?;
+    }
+    // Active reads affect only physical reachability. Never feed these
+    // coordinates into release floors, merge eligibility or tag lifetimes.
+    let mut readers = PinRoots::new();
+    for snapshot in db.write_queue.active_reads() {
+        report
+            .protected_manifest_branches
+            .extend(snapshot.native_branch().map(str::to_owned));
+        record_roots(db, &snapshot, &mut readers, &mut tables)?;
     }
     fail(&CLEANUP_COLLECTOR_POST_SNAPSHOT)?;
 
-    for (location, (table_key, full_path, table_branch)) in tables {
+    for (location, (table_key, full_path)) in tables {
         let mut plan = TableCollectionPlan {
             table_key,
             full_path,
@@ -1976,14 +2169,12 @@ pub(crate) async fn plan_collection(
             ..Default::default()
         };
         let table_rows = rows.remove(&location).unwrap_or_default();
-        let (detached_roots, linear_roots) = roots.remove(&location).unwrap_or_default();
         if let Err(error) = trace_table(
             db,
             &mut plan,
-            table_branch.as_deref(),
             &table_rows,
-            &detached_roots,
-            &linear_roots,
+            roots.remove(&location).unwrap_or_default(),
+            readers.remove(&location).unwrap_or_default(),
             &mut views,
             &registry,
             &mut table_tags,
@@ -1996,11 +2187,11 @@ pub(crate) async fn plan_collection(
         }
         report.tables.push(plan);
     }
-    let (auxiliary, auxiliary_cost) = auxiliary_native_origins(db, &report, cutoff).await?;
-    report.auxiliary_file_origins = auxiliary;
-    report.cost.listings += auxiliary_cost.listings;
-    report.cost.table_opens += auxiliary_cost.table_opens;
-    report.cost.index_reads += auxiliary_cost.index_reads;
+    if report.tables.iter().all(|table| table.errors.is_empty()) {
+        for inventory in table_tags.values() {
+            protect_native_branches(inventory, &mut report).await?;
+        }
+    }
     protect_borrowed_files(&mut report);
     let current_branches = super::optimize::cleanup_graph_branches(db).await?;
     if current_branches.as_slice() != branches {
@@ -2108,10 +2299,9 @@ fn parse_detached_name(name: &str) -> Option<u64> {
 async fn trace_table(
     db: &Omnigraph,
     plan: &mut TableCollectionPlan,
-    table_branch: Option<&str>,
     rows: &[DatasetEntry],
-    detached_roots: &BTreeSet<(u64, u64)>,
-    linear_roots: &BTreeSet<u64>,
+    mut pins: TablePins,
+    readers: TablePins,
     views: &mut [BranchView],
     registry: &CollectorBranch,
     table_tags: &mut HashMap<String, TableTagInventory>,
@@ -2119,20 +2309,17 @@ async fn trace_table(
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
-    let handle = db
-        .storage()
-        .open_dataset_head(&plan.full_path, table_branch)
-        .await?;
+    let handle = open_latest(db, &location).await?;
     if let std::collections::hash_map::Entry::Vacant(entry) =
         table_tags.entry(plan.full_path.clone())
     {
         entry.insert(TableTagInventory::capture(handle.dataset()).await?);
         cost.listings += 1;
     }
-    plan.object_base = location_base(handle.dataset()).to_string();
+    plan.object_base = location_base(handle.dataset());
     // Before this table's manifests are listed: see `UNVERIFIED_THRESHOLD_DAYS`.
     let store_now = clock
-        .reading(handle.dataset(), &location_base(handle.dataset()), cost)
+        .reading(handle.dataset(), &plan.object_base, cost)
         .await?;
     let (present, linear_present) = list_manifests(handle.dataset(), cost).await?;
     let post_inventory_live = registry
@@ -2148,13 +2335,24 @@ async fn trace_table(
         .iter()
         .filter_map(|entry| entry.version_metadata.last_linear_version())
         .max();
-    resolve_roots(
-        plan,
-        &present,
-        &linear_present,
-        detached_roots,
-        linear_roots,
-    );
+    resolve_roots(plan, &pins);
+    // A historical read can use one surviving table even when another
+    // pin was reclaimed in a previous run. Missing durable roots above
+    // are still an error. Protect every reader pin that is still present.
+    for (version, uuid) in readers.detached {
+        if present.contains_key(&version) {
+            pins.check_transaction(version, &uuid)?;
+            pins.detached.insert(version, uuid);
+            plan.roots.insert(version);
+        }
+    }
+    plan.linear_roots
+        .extend(readers.linear.intersection(&linear_present));
+    // Historical registrations prove which manifests are ours to sweep.
+    // Only the retained registrations above are roots.
+    for row in rows {
+        pins.record(row)?;
+    }
     for tag in table_tags[&plan.full_path].tags.values() {
         if tag.branch != handle.dataset().manifest().branch {
             continue;
@@ -2181,7 +2379,7 @@ async fn trace_table(
     }
     let mut traced = Traced::default();
     let (published, chain_order) =
-        discover_published(db, plan, rows, &present, &mut traced, cost).await?;
+        discover_published(db, plan, rows, &pins, &present, &mut traced, cost).await?;
     plan.published_set = published.clone();
     let untraced_roots = plan
         .roots
@@ -2197,21 +2395,31 @@ async fn trace_table(
             continue;
         };
         cost.table_opens += 1;
-        trace_root(plan, &handle, cost).await?;
+        let transaction = recorded_transaction(&handle, cost).await?;
+        if pins.detached.contains_key(&root) {
+            pins.check_transaction(
+                root,
+                &required_transaction(root, transaction.as_ref())?.uuid,
+            )?;
+        }
+        trace_root(plan, &handle, transaction.as_ref(), cost).await?;
     }
     let outside = judge_outside(
         db,
         plan,
         &present,
         &published,
-        rows,
+        &pins.linear,
         views,
         &post_inventory_live,
         cost,
     )
     .await?;
     plan_sweep(db, plan, &chain_order, &outside, traced, cost).await?;
-    plan.foreign_versions = foreign_versions(rows, &linear_present, plan.last_linear_version);
+    plan.foreign_versions = linear_present
+        .into_iter()
+        .filter(|version| *version > plan.last_linear_version.unwrap_or(0))
+        .collect();
     plan_orphans(handle.dataset(), plan, store_now, cost).await?;
     Ok(())
 }
@@ -2240,10 +2448,27 @@ async fn plan_orphans(
         let Some(relative) = relative_to(&base, &file.location) else {
             continue;
         };
+        // Check exact references before filtering out unowned layouts.
+        // An independent object has no orphan key. An adopted sidecar's
+        // key names its old parent, which need no longer exist.
+        if let Some(end) = plan.pending_blob_ends.remove(&relative)
+            && file.size < end
+        {
+            return Err(OmniError::blob_integrity(format!(
+                "retained Managed Blob range exceeds object size at {relative}"
+            )));
+        }
         let Some(key) = orphan_key(&relative) else {
             continue;
         };
-        if relative.ends_with(".blob") {
+        // A sidecar any traced manifest names exactly (Lance adopted it into
+        // a newer data file) outlives its parent: neither the parent's sweep
+        // nor the orphan rule takes it while that name is listed. Exact names
+        // never delete it either (`deletes_by_reference`), so it goes as an
+        // orphan once the last manifest naming it, exactly or through its
+        // parent, is gone.
+        let exact = plan.referenced_paths.contains(&relative);
+        if relative.ends_with(".blob") && !exact {
             if plan.sweep_paths.contains(&key) {
                 plan.sweep_paths.insert(relative.clone());
             } else if plan.dead_paths.contains(&key) {
@@ -2253,7 +2478,7 @@ async fn plan_orphans(
         if plan.sweep_paths.contains(&relative) || plan.dead_paths.contains(&relative) {
             plan.listed_sizes.insert(relative.clone(), file.size);
         }
-        if plan.referenced_paths.contains(&key) {
+        if exact || plan.referenced_paths.contains(&key) {
             continue;
         }
         let old = file.last_modified < cutoff;
@@ -2266,6 +2491,11 @@ async fn plan_orphans(
             plan.orphan_paths.insert(relative);
             plan.orphan_bytes += file.size;
         }
+    }
+    if let Some((missing, _)) = plan.pending_blob_ends.first_key_value() {
+        return Err(OmniError::blob_integrity(format!(
+            "retained Managed Blob is absent from the listing at {missing}"
+        )));
     }
     for (dir, (all_old, bytes)) in index_dirs {
         if all_old {
@@ -2356,9 +2586,17 @@ struct Traced {
 async fn trace_root(
     plan: &mut TableCollectionPlan,
     handle: &SnapshotHandle,
+    transaction: Option<&Transaction>,
     cost: &mut CollectorCost,
 ) -> Result<()> {
-    let paths = referenced_paths(handle, cost).await?;
+    let paths = referenced_paths_with(
+        handle,
+        transaction,
+        Fate::Kept,
+        &mut plan.pending_blob_ends,
+        cost,
+    )
+    .await?;
     plan.referenced_paths.extend(paths.iter().cloned());
     plan.marked_paths.extend(paths);
     plan.borrowed_origins
@@ -2375,6 +2613,7 @@ async fn discover_published(
     db: &Omnigraph,
     plan: &mut TableCollectionPlan,
     rows: &[DatasetEntry],
+    pins: &TablePins,
     present: &BTreeMap<u64, u64>,
     traced: &mut Traced,
     cost: &mut CollectorCost,
@@ -2393,18 +2632,28 @@ async fn discover_published(
                 published.remove(&version);
                 break;
             };
+            let transaction = recorded_transaction(&handle, cost).await?;
+            let link = required_transaction(version, transaction.as_ref())?;
+            pins.check_transaction(version, &link.uuid)?;
             walk.push(version);
             cost.table_opens += 1;
             if plan.roots.contains(&version) {
-                trace_root(plan, &handle, cost).await?;
+                trace_root(plan, &handle, transaction.as_ref(), cost).await?;
             } else {
-                let paths = referenced_paths(&handle, cost).await?;
+                // A published link that is not a root is swept.
+                let paths = referenced_paths_with(
+                    &handle,
+                    transaction.as_ref(),
+                    Fate::Removed,
+                    &mut plan.pending_blob_ends,
+                    cost,
+                )
+                .await?;
                 plan.referenced_paths.extend(paths.iter().cloned());
                 traced.swept_paths.extend(paths);
             }
             traced.versions.insert(version);
-            let link = db.storage().transaction_identity(&handle)?;
-            if !link.base_is_detached() {
+            if !crate::staging::is_detached_version(link.read_version) {
                 break;
             }
             version = link.read_version;
@@ -2414,30 +2663,20 @@ async fn discover_published(
     Ok((published, order))
 }
 
-/// Roots against the listing: a staged pin by its copy, or by its linear
-/// twin once the RFC 0067 reaper reclaimed the copy; a linear pin by its
-/// version. A pin the listing shows nowhere is an error of the table.
-fn resolve_roots(
-    plan: &mut TableCollectionPlan,
-    present: &BTreeMap<u64, u64>,
-    linear_present: &BTreeSet<u64>,
-    detached_roots: &BTreeSet<(u64, u64)>,
-    linear_roots: &BTreeSet<u64>,
-) {
-    for (root, twin) in detached_roots {
-        if present.contains_key(root) {
+/// A matching logical counter in the linear listing says nothing about
+/// the physical manifest of a detached pin.
+fn resolve_roots(plan: &mut TableCollectionPlan, pins: &TablePins) {
+    for root in pins.detached.keys() {
+        if plan.present_manifests.contains(root) {
             plan.roots.insert(*root);
-        } else if linear_present.contains(twin) {
-            plan.linear_roots.insert(*twin);
         } else {
             plan.errors.push(format!(
-                "detached version {root}, pinned by a retained `__manifest` version, is absent \
-                 from the listing and so is its linear twin {twin}"
+                "detached version {root}, pinned by a retained `__manifest` version, is absent from the listing"
             ));
         }
     }
-    for root in linear_roots {
-        if linear_present.contains(root) {
+    for root in &pins.linear {
+        if plan.linear_present.contains(root) {
             plan.linear_roots.insert(*root);
         } else {
             plan.errors.push(format!(
@@ -2466,16 +2705,6 @@ impl Outside {
     }
 }
 
-/// Whether a linear version the retained `__manifest` versions do not pin is
-/// swept: below the recorded last linear version and named by a registration
-/// (a v10 pin's linear twin, or a pin from before detached commits).
-fn linear_swept(plan: &TableCollectionPlan, rows: &[DatasetEntry], version: u64) -> bool {
-    plan.last_linear_version.is_some_and(|last| version < last)
-        && rows
-            .iter()
-            .any(|entry| entry.published_dataset_version == version)
-}
-
 /// The kept manifests outside the published set, the frozen linear versions
 /// and the unpublished staging, with each staging's verdict; the linear
 /// versions the run sweeps are recorded on the plan instead.
@@ -2485,7 +2714,7 @@ async fn judge_outside(
     plan: &mut TableCollectionPlan,
     present: &BTreeMap<u64, u64>,
     published: &BTreeSet<u64>,
-    rows: &[DatasetEntry],
+    registered_linear: &BTreeSet<u64>,
     views: &mut [BranchView],
     post_inventory_live: &BTreeSet<String>,
     cost: &mut CollectorCost,
@@ -2499,7 +2728,9 @@ async fn judge_outside(
         if plan.linear_roots.contains(version) {
             continue;
         }
-        if linear_swept(plan, rows, *version) {
+        if plan.last_linear_version.is_some_and(|last| *version < last)
+            && registered_linear.contains(version)
+        {
             plan.linear_sweep.push(*version);
             continue;
         }
@@ -2507,7 +2738,8 @@ async fn judge_outside(
             continue;
         };
         cost.table_opens += 1;
-        let paths = referenced_paths(&handle, cost).await?;
+        let paths =
+            referenced_paths(&handle, Fate::Kept, &mut plan.pending_blob_ends, cost).await?;
         plan.referenced_paths.extend(paths.iter().cloned());
         outside.linear.extend(paths);
         plan.borrowed_origins
@@ -2521,14 +2753,7 @@ async fn judge_outside(
             continue;
         };
         cost.table_opens += 1;
-        let paths = referenced_paths(&handle, cost).await?;
-        plan.referenced_paths.extend(paths.iter().cloned());
-        outside.unpublished.insert(*version, paths);
-        let transaction = handle
-            .dataset()
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?;
+        let transaction = recorded_transaction(&handle, cost).await?;
         let verdict = match transaction
             .as_ref()
             .and_then(StagingWitness::from_transaction)
@@ -2539,6 +2764,17 @@ async fn judge_outside(
             ),
             Some(witness) => judge_staging(&witness, views, post_inventory_live).await?,
         };
+        // Judged before it is read: the verdict decides what the read proves.
+        let paths = referenced_paths_with(
+            &handle,
+            transaction.as_ref(),
+            verdict.fate(),
+            &mut plan.pending_blob_ends,
+            cost,
+        )
+        .await?;
+        plan.referenced_paths.extend(paths.iter().cloned());
+        outside.unpublished.insert(*version, paths);
         if !matches!(verdict, StagingVerdict::Dead(_)) {
             plan.borrowed_origins
                 .extend(borrowed_origins(handle.dataset(), cost).await?);
@@ -2554,13 +2790,27 @@ async fn judge_outside(
 
 /// A native clone reads files at these origins without retaining their old
 /// manifest versions. Keep each borrowed origin's files until no retained
-/// snapshot references it; unrelated locations remain independently collectable.
+/// snapshot references it. Only a base recorded at this table's own opened
+/// location names an origin; any other one keeps the files of every table.
 async fn borrowed_origins(
     dataset: &lance::Dataset,
     cost: &mut CollectorCost,
 ) -> Result<BTreeSet<String>> {
-    let manifest = dataset.manifest();
-    let mut ids = BTreeSet::new();
+    let indices = dataset.load_indices().await.map_err(OmniError::storage)?;
+    cost.index_reads += 1;
+    referenced_origins(
+        dataset,
+        dataset.manifest(),
+        indices.iter().filter_map(|index| index.base_id),
+    )
+}
+
+fn referenced_origins(
+    dataset: &lance::Dataset,
+    manifest: &lance_table::format::Manifest,
+    index_bases: impl Iterator<Item = u32>,
+) -> Result<BTreeSet<String>> {
+    let mut ids: BTreeSet<_> = index_bases.collect();
     for fragment in manifest.fragments.iter() {
         ids.extend(
             fragment
@@ -2575,98 +2825,135 @@ async fn borrowed_origins(
                 .filter_map(|file| file.base_id),
         );
     }
-    let indices = dataset.load_indices().await.map_err(OmniError::storage)?;
-    cost.index_reads += 1;
-    ids.extend(indices.iter().filter_map(|index| index.base_id));
-    ids.into_iter()
-        .map(|id| {
-            let base = manifest.base_paths.get(&id).ok_or_else(|| {
-                OmniError::manifest_conflict(format!("retained snapshot lacks borrowed base {id}"))
-            })?;
-            Ok(base
-                .extract_path(dataset.session().store_registry())
-                .map_err(OmniError::storage)?
-                .to_string())
-        })
-        .collect()
+    // Managed Blob descriptors can refer to a base even after the enclosing
+    // fragment has been rewritten locally. Retain all possible bases.
+    if manifest.has_managed_blobs() {
+        ids.extend(recorded_bases(manifest).keys().copied());
+    }
+    let main = dataset
+        .branch_location()
+        .find_main()
+        .map_err(OmniError::storage)?;
+    let registry = dataset.session().store_registry();
+    // The bucket and the path in it: a moved table keeps its path in a new bucket.
+    let address = |uri: &str| {
+        let store = registry
+            .calculate_object_store_prefix(uri, dataset.initial_storage_options())
+            .ok()?;
+        let path = lance::io::ObjectStore::extract_path_from_uri(registry.clone(), uri).ok()?;
+        Some((store, path))
+    };
+    let table = address(&main.uri);
+    let mut origins = BTreeSet::new();
+    for id in ids {
+        let base = recorded_bases(manifest).get(&id).ok_or_else(|| {
+            OmniError::manifest_conflict(format!("retained snapshot lacks borrowed base {id}"))
+        })?;
+        origins.insert(if table.is_some() && address(&base.path) == table {
+            main.path.to_string()
+        } else {
+            // Another tool recorded this address, and it can lead to any table: a
+            // link, or this graph before it was moved. The empty prefix protects
+            // every table file without probing it.
+            String::new()
+        });
+    }
+    Ok(origins)
 }
 
-/// Protect borrowed origins of native trees absent from graph registrations.
-/// File protection expires after tree removal and never roots the tree itself.
-async fn auxiliary_native_origins(
-    db: &Omnigraph,
-    report: &CollectorReport,
-    cutoff: Option<chrono::DateTime<chrono::Utc>>,
-) -> Result<(BTreeSet<String>, CollectorCost)> {
-    let mut origins = BTreeSet::new();
-    let mut cost = CollectorCost::default();
-    if report.tables.iter().any(|table| !table.errors.is_empty()) {
-        return Ok((origins, cost));
+/// Graph writes stage detached versions. They never create native table
+/// branches, so neither a name nor an absent registration authorizes a
+/// tree deletion. Trace every version, including untagged and ref-less
+/// trees, before the sweep can delete files borrowed from another location.
+async fn protect_native_branches(
+    inventory: &TableTagInventory,
+    report: &mut CollectorReport,
+) -> Result<()> {
+    let dataset = &inventory.dataset;
+    // A tag promises an openable snapshot, even on a branch outside the graph.
+    for tag in inventory.tags.values() {
+        if let Some(name) = tag.branch.as_deref() {
+            // Not `branch_base::checkout`: the graph reads no row of a branch that
+            // another tool made, and its bases must not stop cleanup.
+            dataset
+                .checkout_version((name, tag.version))
+                .await
+                .map_err(OmniError::storage)?;
+            report.cost.table_opens += 1;
+        }
     }
-    let full_paths: BTreeSet<_> = report.tables.iter().map(|table| &table.full_path).collect();
-    for full_path in full_paths {
-        let handle = db.storage().open_dataset_head(full_path, None).await?;
-        let dataset = handle.dataset();
-        let retained =
-            super::optimize::auxiliary_native_tree_roots(dataset, full_path, report, cutoff)
-                .await?;
-        if retained.is_empty() {
+    let tree = dataset
+        .branch_location()
+        .find_main()
+        .map_err(OmniError::storage)?
+        .path
+        .join("tree");
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
+    let mut files = store.read_dir_all(&tree, None);
+    report.cost.listings += 1;
+    while let Some(file) = files.next().await {
+        let file = file.map_err(OmniError::storage)?;
+        let Some(relative) = relative_to(&tree, &file.location) else {
+            return Err(OmniError::manifest_conflict(format!(
+                "native tree listing escaped '{tree}'"
+            )));
+        };
+        let Some((_, name)) = relative.rsplit_once("/_versions/") else {
+            continue;
+        };
+        if name.contains('/') || !name.ends_with(".manifest") {
             continue;
         }
-        for native in &retained {
-            origins.insert(
-                dataset
-                    .branch_location()
-                    .find_branch(Some(native))
-                    .map_err(OmniError::storage)?
-                    .path
-                    .to_string(),
-            );
-        }
-        let base = location_base(dataset);
-        let store = dataset
-            .object_store(None)
+        // Lance checkout requires a live ref. Read the exact listed object
+        // instead, including the index section that can borrow its own base.
+        let mut manifest = read_manifest(&store, &file.location, Some(file.size))
             .await
             .map_err(OmniError::storage)?;
-        let tree = base.clone().join("tree");
-        let mut files = store.read_dir_all(&tree, None);
-        cost.listings += 1;
-        while let Some(file) = files.next().await {
-            let file = file.map_err(OmniError::storage)?;
-            let Some(relative) = relative_to(&tree, &file.location) else {
-                continue;
-            };
-            let Some((native, filename)) = relative.rsplit_once("/_versions/") else {
-                continue;
-            };
-            if !retained.iter().any(|root| {
-                native == root
-                    || native
-                        .strip_prefix(root.as_str())
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-            }) {
-                continue;
-            }
-            let version = parse_detached_name(filename).or_else(|| {
-                dataset
-                    .manifest_location()
-                    .naming_scheme
-                    .parse_version(filename)
-            });
-            let Some(version) = version else {
-                continue;
-            };
-            let location = format!("{full_path}/tree/{native}");
-            let Some(native) = open_at(db, &location, version).await? else {
-                return Err(OmniError::manifest_conflict(
-                    "native table history changed during borrowed-file capture; retry cleanup",
-                ));
-            };
-            cost.table_opens += 1;
-            origins.extend(borrowed_origins(native.dataset(), &mut cost).await?);
+        report.cost.table_opens += 1;
+        let naming_scheme = ManifestNamingScheme::detect_scheme(name).ok_or_else(|| {
+            OmniError::manifest_conflict(format!(
+                "unrecognized native manifest '{}'",
+                file.location
+            ))
+        })?;
+        let listed = parse_detached_name(name).or_else(|| naming_scheme.parse_version(name));
+        if manifest.version == 0 || listed != Some(manifest.version) {
+            return Err(OmniError::manifest_conflict(format!(
+                "native manifest '{}' reports version {}",
+                file.location, manifest.version
+            )));
         }
+        // A raw decode alone can hide references in an unsupported feature.
+        lance_table::feature_flags::ensure_can_read_manifest(&manifest)
+            .map_err(OmniError::storage)?;
+        lance_table::feature_flags::ensure_can_write_manifest(&manifest)
+            .map_err(OmniError::storage)?;
+        lance_table::format::storage_contract::check_manifest_storage_version(&mut manifest)
+            .map_err(OmniError::storage)?;
+        let location = ManifestLocation {
+            version: manifest.version,
+            path: file.location,
+            size: Some(file.size),
+            naming_scheme,
+            e_tag: file.e_tag,
+            identity: None,
+            last_modified: Some(file.last_modified),
+        };
+        let indices = read_manifest_indexes(&store, &location, &manifest)
+            .await
+            .map_err(OmniError::storage)?;
+        report.cost.index_reads += 1;
+        report.auxiliary_file_origins.insert(tree.to_string());
+        report.auxiliary_file_origins.extend(referenced_origins(
+            dataset,
+            &manifest,
+            indices.iter().filter_map(|index| index.base_id),
+        )?);
     }
-    Ok((origins, cost))
+    Ok(())
 }
 
 /// Object paths are normalized by Lance's registry. Equal paths in different
@@ -2701,12 +2988,8 @@ fn protect_borrowed_files(report: &mut CollectorReport) {
         .chain(report.auxiliary_file_origins.iter().cloned())
         .collect();
     for plan in &mut report.tables {
-        let base = object_store::path::Path::from(plan.object_base.as_str());
         let unborrowed = |relative: &String| {
-            let path: object_store::path::Path = base
-                .parts()
-                .chain(object_store::path::Path::from(relative.as_str()).parts())
-                .collect();
+            let path = probe_join(&plan.object_base, relative);
             !origins
                 .iter()
                 .any(|origin| physical_prefixes_overlap(path.as_ref(), origin))
@@ -2752,7 +3035,8 @@ async fn plan_sweep(
             continue;
         };
         cost.table_opens += 1;
-        let paths = referenced_paths(&handle, cost).await?;
+        let paths =
+            referenced_paths(&handle, Fate::Removed, &mut plan.pending_blob_ends, cost).await?;
         plan.referenced_paths.extend(paths.iter().cloned());
         swept_paths.extend(paths);
         if linear_candidates.contains(version) {
@@ -2765,7 +3049,8 @@ async fn plan_sweep(
     plan.sweep_paths = swept_paths
         .into_iter()
         .filter(|path| {
-            !plan.marked_paths.contains(path)
+            deletes_by_reference(path)
+                && !plan.marked_paths.contains(path)
                 && !outside.linear.contains(path)
                 && !staging_paths.contains(path)
         })
@@ -2777,7 +3062,8 @@ async fn plan_sweep(
         .filter_map(|version| outside.unpublished.get(version))
         .flat_map(|paths| paths.iter().cloned())
         .filter(|path| {
-            !plan.marked_paths.contains(path)
+            deletes_by_reference(path)
+                && !plan.marked_paths.contains(path)
                 && !outside.linear.contains(path)
                 && !kept_staging_paths.contains(path)
         })
@@ -2785,34 +3071,56 @@ async fn plan_sweep(
     Ok(())
 }
 
-/// Linear versions above the last linear version, or above the newest pin any
-/// registration names while none is recorded.
-fn foreign_versions(
-    rows: &[DatasetEntry],
-    linear_present: &BTreeSet<u64>,
-    last_linear_version: Option<u64>,
-) -> Vec<u64> {
-    let floor = last_linear_version.unwrap_or_else(|| {
-        rows.iter()
-            .map(|entry| entry.published_dataset_version)
-            .max()
-            .unwrap_or(0)
-    });
-    linear_present
-        .iter()
-        .copied()
-        .filter(|version| *version > floor)
-        .collect()
-}
-
-/// Every path under the location a manifest references, relative to it.
+/// Every path under the location a manifest references, relative to it: the
+/// files its fragments, transaction and indexes name, and, for a manifest the
+/// run keeps, every object its Managed descriptors name (see [`Fate`]).
 async fn referenced_paths(
     handle: &SnapshotHandle,
+    fate: Fate,
+    pending_blob_ends: &mut BTreeMap<String, u64>,
+    cost: &mut CollectorCost,
+) -> Result<BTreeSet<String>> {
+    let transaction = recorded_transaction(handle, cost).await?;
+    referenced_paths_with(handle, transaction.as_ref(), fate, pending_blob_ends, cost).await
+}
+
+/// The transaction a version's manifest records, read once per visit of the
+/// version: the caller derives the identity and the paths from the one read.
+async fn recorded_transaction(
+    handle: &SnapshotHandle,
+    cost: &mut CollectorCost,
+) -> Result<Option<Transaction>> {
+    let manifest = handle.dataset().manifest();
+    if manifest.transaction_file.is_some() || manifest.transaction_section.is_some() {
+        cost.transaction_reads += 1;
+    }
+    handle
+        .dataset()
+        .read_transaction()
+        .await
+        .map_err(OmniError::storage)
+}
+
+async fn referenced_paths_with(
+    handle: &SnapshotHandle,
+    transaction: Option<&Transaction>,
+    fate: Fate,
+    pending_blob_ends: &mut BTreeMap<String, u64>,
     cost: &mut CollectorCost,
 ) -> Result<BTreeSet<String>> {
     let dataset = handle.dataset();
     let manifest = dataset.manifest();
     let mut paths = BTreeSet::new();
+    if fate == Fate::Kept && manifest.has_managed_blobs() {
+        // Boxed: the scan's future stays off every ordinary caller's stack.
+        Box::pin(managed_object_paths(
+            dataset,
+            &mut paths,
+            pending_blob_ends,
+            cost,
+        ))
+        .await?;
+    }
     for fragment in manifest.fragments.iter() {
         for file in fragment.referenced_lance_files() {
             paths.insert(match file.base_id {
@@ -2839,16 +3147,9 @@ async fn referenced_paths(
     }
     if let Some(transaction_file) = &manifest.transaction_file {
         paths.insert(format!("_transactions/{transaction_file}"));
-        cost.transaction_reads += 1;
-        if let Some(DeletedIdsRecord::Spilled(relative)) = dataset
-            .read_transaction()
-            .await
-            .map_err(OmniError::storage)?
-            .as_ref()
-            .and_then(deleted_ids_record)
-        {
-            paths.insert(relative);
-        }
+    }
+    if let Some(DeletedIdsRecord::Spilled(relative)) = transaction.and_then(deleted_ids_record) {
+        paths.insert(relative);
     }
     let indices = dataset.load_indices().await.map_err(OmniError::storage)?;
     cost.index_reads += 1;
@@ -2859,6 +3160,144 @@ async fn referenced_paths(
         });
     }
     Ok(paths)
+}
+
+/// An independent Managed object: shared by any number of rows, files and
+/// snapshots, so no data file owns it. Tracing marks it; no pass deletes it
+/// until ownership and publication handoff are proven (RFC 2026-12-21).
+fn independent_object(path: &str) -> bool {
+    path.starts_with("_blobs/")
+}
+
+/// A Blob sidecar named by its exact path, `data/<stem>/<id>.blob`.
+fn exact_sidecar(path: &str) -> bool {
+    path.strip_prefix("data/")
+        .and_then(|tail| tail.split_once('/'))
+        .is_some_and(|(_, name)| !name.contains('/') && name.ends_with(".blob"))
+}
+
+/// Whether a swept or dead manifest's reference is authority to delete the
+/// path. Never for an independent object. Never for an exact sidecar either:
+/// a retained manifest can read the same bytes through the parent data file
+/// it names, which no exact reference set shows. A sidecar is deleted only by
+/// the orphan pass, through its parent's fate, once no traced manifest names
+/// it exactly, or as an orphan after its last reference has gone.
+fn deletes_by_reference(path: &str) -> bool {
+    !independent_object(path) && !exact_sidecar(path)
+}
+
+/// Add the objects Managed descriptors name to `paths`, relative to the
+/// location. Lance adopts a Packed or Dedicated sidecar in place, so a newer
+/// data file can reference `data/<old stem>/<id>.blob` after the old file
+/// dies: the exact path is marked, never inferred from a parent. An
+/// independent object under `_blobs/` is marked as itself. Every live range
+/// marks the whole object.
+///
+/// Runs only on a kept manifest that declares Managed Blobs, so an ordinary
+/// table and a removed manifest pay nothing. Reads descriptor columns only,
+/// one scan per fragment that stores a Blob column. Fails closed on what it
+/// cannot prove: a nested Blob field, a reference resolved through any base other than the location's
+/// own (a borrowed base belongs to another collection), or a path outside
+/// the two layouts.
+async fn managed_object_paths(
+    dataset: &lance::Dataset,
+    paths: &mut BTreeSet<String>,
+    pending: &mut BTreeMap<String, u64>,
+    cost: &mut CollectorCost,
+) -> Result<()> {
+    use futures::TryStreamExt;
+    if crate::blob::nested_blob_field(dataset.schema()).is_some() {
+        return Err(OmniError::blob_integrity(
+            "cannot trace nested Managed Blob descriptors",
+        ));
+    }
+    let fields: Vec<_> = dataset
+        .schema()
+        .fields
+        .iter()
+        .filter(|field| field.is_blob())
+        .collect();
+    if fields.is_empty() {
+        return Ok(());
+    }
+    for fragment in dataset.manifest().fragments.iter() {
+        // A field no file of the fragment stores reads as null there.
+        let columns: Vec<(&str, Option<u32>)> = fields
+            .iter()
+            .filter_map(|field| {
+                fragment
+                    .files
+                    .iter()
+                    .find(|file| file.fields.contains(&field.id))
+                    .map(|file| (field.name.as_str(), file.base_id))
+            })
+            .collect();
+        if columns.is_empty() {
+            continue;
+        }
+        let names: Vec<&str> = columns.iter().map(|(name, _)| *name).collect();
+        cost.blob_descriptor_scans += 1;
+        // A kept manifest whose files are gone cannot show what it names:
+        // a missing live file. Refuse rather than read it as naming nothing.
+        let unreadable = |error: &dyn std::fmt::Display| {
+            OmniError::blob_integrity(format!(
+                "cannot read Managed Blob descriptors of fragment {}: {error}",
+                fragment.id
+            ))
+        };
+        let mut stream = crate::table_store::TableStore::scan_stream_with(
+            dataset,
+            Some(&names),
+            None,
+            None,
+            false,
+            |scan| {
+                scan.with_fragments(vec![fragment.clone()])
+                    .batch_readahead(1);
+                Ok(())
+            },
+        )
+        .await
+        .map_err(|error| unreadable(&error))?;
+        while let Some(batch) = stream
+            .try_next()
+            .await
+            .map_err(|error| unreadable(&error))?
+        {
+            for (name, file_base) in &columns {
+                let descriptions = batch
+                    .column_by_name(name)
+                    .and_then(|column| column.as_any().downcast_ref::<arrow_array::StructArray>())
+                    .ok_or_else(|| OmniError::blob_integrity("expected Blob descriptors"))?;
+                let decoder = crate::blob::BlobDescriptorDecoder::try_new(descriptions)?;
+                for row in 0..batch.num_rows() {
+                    let Some(reference) = decoder.managed_reference(row, *file_base)? else {
+                        continue;
+                    };
+                    if let Some(base) = reference.base_id {
+                        return Err(OmniError::blob_integrity(format!(
+                            "cannot trace Managed Blob object through borrowed base {base}"
+                        )));
+                    }
+                    let path = reference.path;
+                    if !exact_sidecar(path) && !independent_object(path) {
+                        return Err(OmniError::blob_integrity(
+                            "cannot trace Managed Blob object outside data/ and _blobs/",
+                        ));
+                    }
+                    if !paths.contains(path) {
+                        paths.insert(path.to_owned());
+                    }
+                    if let Some(end) = pending.get_mut(path) {
+                        *end = (*end).max(reference.bytes.end);
+                    } else {
+                        pending.insert(path.to_owned(), reference.bytes.end);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Keep captured head decisions; judge absent owners only against a complete
@@ -2917,6 +3356,42 @@ mod path_probe_tests {
     use lance_index::{IndexType, scalar::ScalarIndexParams};
     use object_store::ObjectStoreExt;
     use std::sync::Arc;
+
+    #[test]
+    fn parent_expiry_precedes_dependent_scan_failure_issue_1619() {
+        use crate::error::ManifestConflictDetails;
+
+        let now = chrono::DateTime::UNIX_EPOCH;
+        for scan_first in [false, true] {
+            for written_at in [None, Some(now)] {
+                let mut probes = vec![
+                    (0, Ok(vec![("rows.lance".to_owned(), written_at)])),
+                    (1, Err(OmniError::blob_integrity("descriptor scan failed"))),
+                ];
+                if scan_first {
+                    probes.reverse();
+                }
+                let error = check_staged_dates(now, probes).unwrap_err();
+                if written_at.is_some() {
+                    assert!(
+                        matches!(error, OmniError::BlobIntegrity { .. }),
+                        "{error:?}"
+                    );
+                    continue;
+                }
+                let (cause, _) = error.into_completion_evidence();
+                assert!(
+                    matches!(
+                        cause,
+                        OmniError::Manifest(ref conflict)
+                            if matches!(&conflict.details, Some(ManifestConflictDetails::StagedObjectExpired(expiry))
+                                if expiry.object == "rows.lance" && expiry.written_at.is_none())
+                    ),
+                    "{cause:?}"
+                );
+            }
+        }
+    }
 
     async fn indexed_dataset(
         uri: &str,
@@ -3016,6 +3491,948 @@ mod path_probe_tests {
             .load()
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn managed_blob_manifests_trace_collection_and_refuse_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("managed.lance");
+        let mut dataset = indexed_dataset(uri.to_str().unwrap(), false, None).await;
+        let ordinary = dataset.clone();
+        assert!(!ordinary.manifest().has_managed_blobs());
+        let mut cost = CollectorCost::default();
+        let ordinary_paths = referenced_paths(
+            &SnapshotHandle::new(ordinary.clone()),
+            Fate::Kept,
+            &mut BTreeMap::new(),
+            &mut cost,
+        )
+        .await
+        .unwrap();
+        // The real opt-in: Lance sets the manifest feature from this key.
+        dataset
+            .update_schema_metadata([(lance_table::feature_flags::MANAGED_BLOBS_META_KEY, "true")])
+            .await
+            .unwrap();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "value",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(vec![4]))])
+            .unwrap();
+        let base = dataset.clone();
+        // forbidden-api-allow: test-only raw append that stages a new data file on a Managed table
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        assert!(base.manifest().has_managed_blobs());
+        assert!(dataset.manifest().has_managed_blobs());
+        // Collection traces a Managed manifest; with no Blob column it scans
+        // nothing and marks what an ordinary manifest marks.
+        let traced = referenced_paths(
+            &SnapshotHandle::new(base.clone()),
+            Fate::Kept,
+            &mut BTreeMap::new(),
+            &mut cost,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            traced.iter().filter(|p| p.starts_with("data/")).count(),
+            ordinary_paths
+                .iter()
+                .filter(|p| p.starts_with("data/"))
+                .count()
+        );
+        referenced_paths(
+            &SnapshotHandle::new(dataset.clone()),
+            Fate::Kept,
+            &mut BTreeMap::new(),
+            &mut cost,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cost.blob_descriptor_scans, 0);
+        // Publication still refuses until it proves ownership and handoff.
+        for (before, after) in [(&ordinary, &base), (&base, &dataset)] {
+            let error = verify_staged_objects(before, after, &[]).await.unwrap_err();
+            assert!(error.to_string().contains("Managed Blob"), "{error}");
+        }
+    }
+
+    /// Every file under `root`, relative to it.
+    fn listed(root: &std::path::Path) -> BTreeSet<String> {
+        fn walk(base: &std::path::Path, dir: &std::path::Path, out: &mut BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    walk(base, &path, out);
+                } else {
+                    let relative = path.strip_prefix(base).unwrap();
+                    out.insert(relative.to_str().unwrap().replace('\\', "/"));
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(root, root, &mut out);
+        out
+    }
+
+    /// The four linear versions of one Managed table, in Lance's real order:
+    /// `[0]` writes Packed and Dedicated sidecars before the opt-in, `[1]`
+    /// opts in, `[2]` appends two independent `_blobs/` objects, and `[3]`
+    /// compacts, adopting every sidecar in place under its old stem.
+    struct ManagedFixture {
+        _dir: tempfile::TempDir,
+        root: std::path::PathBuf,
+        sizes: Vec<usize>,
+        versions: Vec<lance::Dataset>,
+        sidecars: BTreeSet<String>,
+        independent: BTreeSet<String>,
+    }
+
+    impl ManagedFixture {
+        fn version(&self, index: usize) -> u64 {
+            self.versions[index].version().version
+        }
+
+        fn location(&self) -> String {
+            self.root.to_str().unwrap().to_string()
+        }
+
+        async fn paths(&self, index: usize, cost: &mut CollectorCost) -> BTreeSet<String> {
+            referenced_paths(
+                &SnapshotHandle::new(self.versions[index].clone()),
+                Fate::Kept,
+                &mut BTreeMap::new(),
+                cost,
+            )
+            .await
+            .unwrap()
+        }
+
+        /// Whether linear manifest `index` is still listed.
+        #[cfg(feature = "failpoints")]
+        fn has_manifest(&self, index: usize) -> bool {
+            let name = format!("_versions/{}.manifest", u64::MAX - self.version(index));
+            self.root.join(name).exists()
+        }
+
+        /// The data files of version `index` that version `other` lacks.
+        async fn own_files(&self, index: usize, other: usize) -> Vec<String> {
+            let mut cost = CollectorCost::default();
+            let theirs = self.paths(other, &mut cost).await;
+            self.paths(index, &mut cost)
+                .await
+                .into_iter()
+                .filter(|path| path.ends_with(".lance") && !theirs.contains(path))
+                .collect()
+        }
+
+        /// A completed deletion of linear manifest `index` (Lance's V2 names).
+        fn remove_manifest(&self, index: usize) {
+            let name = format!("_versions/{}.manifest", u64::MAX - self.version(index));
+            std::fs::remove_file(self.root.join(name)).unwrap();
+        }
+
+        fn remove(&self, paths: impl IntoIterator<Item = String>) {
+            for path in paths {
+                let full = self.root.join(path);
+                if full.is_dir() {
+                    std::fs::remove_dir_all(full).unwrap();
+                } else if full.exists() {
+                    std::fs::remove_file(full).unwrap();
+                }
+            }
+        }
+
+        /// Every value reads back, byte for byte, at version `index`.
+        async fn read_back(&self, index: usize) {
+            let reopened = Arc::new(
+                // forbidden-api-allow: test-only cold read of a raw Managed table after its deletions
+                lance::Dataset::open(self.root.to_str().unwrap())
+                    .await
+                    .unwrap()
+                    .checkout_version(self.version(index))
+                    .await
+                    .unwrap(),
+            );
+            let rows = self.sizes.len() as u64;
+            let values = reopened
+                .take_blobs_by_indices(&(0..rows).collect::<Vec<_>>(), "payload")
+                .await
+                .unwrap();
+            for (row, (blob, size)) in values.iter().zip(&self.sizes).enumerate() {
+                let bytes = blob.as_ref().unwrap().read().await.unwrap();
+                assert_eq!(
+                    bytes.as_ref(),
+                    vec![row as u8 + 1; *size].as_slice(),
+                    "row {row}"
+                );
+            }
+        }
+    }
+
+    /// An intact descriptor can outlive its payload. Check both adopted
+    /// sidecars and independent objects in the listing the plan already reads.
+    #[tokio::test]
+    async fn managed_blob_collection_requires_every_retained_range() {
+        let fixture = managed_fixture().await;
+        let retained = SnapshotHandle::new(fixture.versions[3].clone());
+        let packed_size = (fixture.sizes[0] + fixture.sizes[1]) as u64;
+        let packed = fixture
+            .sidecars
+            .iter()
+            .find(|path| fixture.root.join(path).metadata().unwrap().len() == packed_size)
+            .expect("the first two rows share an adopted sidecar");
+        // Keep the physical file and mask the last packed range. A newer
+        // root alone requires the first range. With both roots, tracing
+        // the shorter extent last must never shrink the requirement.
+        let mut current = fixture.versions[3].clone();
+        // forbidden-api-allow: test-only delete on a disposable Lance fixture
+        assert_eq!(
+            current
+                .delete("ordinal = 1")
+                .await
+                .unwrap()
+                .num_deleted_rows,
+            1
+        );
+        let current = SnapshotHandle::new(current);
+        let mut cost = CollectorCost::default();
+        let mut plan = TableCollectionPlan::default();
+        let tx = recorded_transaction(&current, &mut cost).await.unwrap();
+        trace_root(&mut plan, &current, tx.as_ref(), &mut cost)
+            .await
+            .unwrap();
+        assert_eq!(plan.pending_blob_ends[packed], fixture.sizes[0] as u64);
+        let tx = recorded_transaction(&retained, &mut cost).await.unwrap();
+        trace_root(&mut plan, &retained, tx.as_ref(), &mut cost)
+            .await
+            .unwrap();
+        assert_eq!(plan.pending_blob_ends[packed], packed_size);
+        for relative in [packed, fixture.independent.first().unwrap()] {
+            let path = fixture.root.join(relative);
+            let original = std::fs::read(&path).unwrap();
+            assert!(!original.is_empty());
+            for length in [Some(original.len()), Some(original.len() - 1), None] {
+                match length {
+                    Some(n) if n != original.len() => {
+                        std::fs::write(&path, &original[..n]).unwrap()
+                    }
+                    Some(_) => {}
+                    None => std::fs::remove_file(&path).unwrap(),
+                }
+                let mut cost = CollectorCost::default();
+                let mut plan = TableCollectionPlan {
+                    location: fixture.location(),
+                    ..Default::default()
+                };
+                let tx = recorded_transaction(&retained, &mut cost).await.unwrap();
+                trace_root(&mut plan, &retained, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
+                let tx = recorded_transaction(&current, &mut cost).await.unwrap();
+                trace_root(&mut plan, &current, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
+                assert_eq!(plan.pending_blob_ends[packed], packed_size);
+                let before = listed(&fixture.root);
+                let listings = cost.listings;
+                let result = plan_orphans(
+                    &fixture.versions[0],
+                    &mut plan,
+                    chrono::Utc::now() + chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS + 1),
+                    &mut cost,
+                )
+                .await;
+                assert_eq!(cost.listings, listings + 1);
+                if length == Some(original.len()) {
+                    result.unwrap();
+                    assert!(!plan.orphan_paths.contains(relative));
+                } else {
+                    let error = result.unwrap_err();
+                    assert!(error.to_string().contains(relative), "{error}");
+                    assert!(error.to_string().contains("Managed Blob"), "{error}");
+                }
+                assert_eq!(listed(&fixture.root), before);
+            }
+            std::fs::write(&path, &original).unwrap();
+        }
+        fixture.read_back(3).await;
+    }
+
+    async fn managed_fixture() -> ManagedFixture {
+        use lance::blob::{BlobArrayBuilder, blob_field};
+        // lance_arrow's threshold keys; the engine does not depend on it.
+        const BLOB_INLINE_SIZE_THRESHOLD_META_KEY: &str =
+            "lance-encoding:blob-inline-size-threshold";
+        const BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY: &str =
+            "lance-encoding:blob-dedicated-size-threshold";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("managed.lance");
+        // Rows 0..6 predate the opt-in; rows 6..8 are written after it.
+        // Rows 0 and 1 share a packed file. The second range reaches
+        // further than the first, even though it is shorter.
+        let sizes = vec![16usize, 12, 32, 6, 0, 40, 16, 32];
+        let columns = |rows: std::ops::Range<usize>| {
+            let ordinals = Int32Array::from_iter_values(rows.clone().map(|i| i as i32));
+            let mut blobs = BlobArrayBuilder::new(rows.len());
+            for row in rows {
+                blobs.push_bytes(vec![row as u8 + 1; sizes[row]]).unwrap();
+            }
+            vec![blobs.finish().unwrap(), Arc::new(ordinals)]
+        };
+        let mut field = blob_field("payload", true);
+        let mut metadata = field.metadata().clone();
+        metadata.insert(BLOB_INLINE_SIZE_THRESHOLD_META_KEY.into(), "8".into());
+        metadata.insert(BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.into(), "24".into());
+        field = field.with_metadata(metadata);
+        let schema = Arc::new(Schema::new(vec![
+            field,
+            Field::new("ordinal", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), columns(0..6)).unwrap();
+        // forbidden-api-allow: test-only raw table with Blob sidecars written before the Managed opt-in
+        let mut dataset = lance::Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            root.to_str().unwrap(),
+            Some(WriteParams {
+                max_rows_per_file: 3,
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(!dataset.manifest().has_managed_blobs());
+        let mut versions = vec![dataset.clone()];
+        dataset
+            .update_schema_metadata([(lance_table::feature_flags::MANAGED_BLOBS_META_KEY, "true")])
+            .await
+            .unwrap();
+        versions.push(dataset.clone());
+        let batch = RecordBatch::try_new(schema.clone(), columns(6..8)).unwrap();
+        // forbidden-api-allow: test-only raw append of Managed objects
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        assert!(dataset.manifest().has_managed_blobs());
+        assert_eq!(dataset.manifest().fragments.len(), 3);
+        versions.push(dataset.clone());
+        let before = listed(&root);
+        lance::dataset::optimize::compact_files(
+            &mut dataset,
+            lance::dataset::optimize::CompactionOptions {
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dataset.manifest().fragments.len(), 1);
+        assert!(dataset.manifest().has_managed_blobs());
+        versions.push(dataset);
+        let sidecars: BTreeSet<String> = before
+            .iter()
+            .filter(|path| path.starts_with("data/") && path.ends_with(".blob"))
+            .cloned()
+            .collect();
+        let independent: BTreeSet<String> = before
+            .iter()
+            .filter(|path| independent_object(path))
+            .cloned()
+            .collect();
+        assert!(
+            !sidecars.is_empty(),
+            "fixture stores no sidecar: {before:?}"
+        );
+        assert!(
+            !independent.is_empty(),
+            "fixture stores no _blobs object: {before:?}"
+        );
+        ManagedFixture {
+            _dir: dir,
+            root,
+            sizes,
+            versions,
+            sidecars,
+            independent,
+        }
+    }
+
+    /// Which versions a run retains, sweeps, and judges as a staging.
+    #[derive(Clone, Copy, Debug)]
+    enum Retention {
+        /// Keep the adopting compaction; sweep everything before it.
+        Adopter,
+        /// Keep the parent version; sweep the adopting compaction.
+        ParentOverSweptAdopter,
+        /// Keep the parent version; the adopting compaction is a dead staging.
+        ParentOverDeadAdopter,
+        /// Keep nothing published; the adopting compaction is a live staging.
+        LiveStagingAdopter,
+    }
+
+    /// The fixture versions a retention keeps as roots, sweeps, and judges
+    /// as a staging.
+    type Roles = (
+        &'static [usize],
+        &'static [usize],
+        Option<(usize, StagingVerdict)>,
+    );
+
+    impl Retention {
+        fn roles(self) -> Roles {
+            match self {
+                Retention::Adopter => (&[3], &[0, 1, 2], None),
+                Retention::ParentOverSweptAdopter => (&[2], &[0, 1, 3], None),
+                Retention::ParentOverDeadAdopter => (
+                    &[2],
+                    &[0, 1],
+                    Some((3, StagingVerdict::Dead("abandoned".into()))),
+                ),
+                Retention::LiveStagingAdopter => (&[], &[0, 1, 2], Some((3, StagingVerdict::Live))),
+            }
+        }
+
+        /// What the run must delete: the data files only removed versions name.
+        async fn doomed(self, fixture: &ManagedFixture) -> Vec<String> {
+            match self {
+                Retention::Adopter | Retention::LiveStagingAdopter => fixture.own_files(2, 3).await,
+                Retention::ParentOverSweptAdopter | Retention::ParentOverDeadAdopter => {
+                    fixture.own_files(3, 2).await
+                }
+            }
+        }
+    }
+
+    async fn scratch_graph() -> (tempfile::TempDir, Omnigraph) {
+        let graph = tempfile::tempdir().unwrap();
+        let db = Omnigraph::init(
+            graph.path().join("graph").to_str().unwrap(),
+            "node Person { name: String @key }",
+        )
+        .await
+        .unwrap();
+        (graph, db)
+    }
+
+    /// Plan a run through the real `plan_sweep` and `plan_orphans`, with every
+    /// object aged past the orphan threshold, run its deletions, rerun the
+    /// planner over what is left, and read every value back each time. The
+    /// roots and stagings are traced as `trace_root` and `judge_outside` trace
+    /// them.
+    async fn sweep_managed(retention: Retention) {
+        let fixture = managed_fixture().await;
+        let (_graph, db) = scratch_graph().await;
+        let (roots, swept, staging) = retention.roles();
+        let reader = roots.first().copied().unwrap_or(3);
+        let doomed = retention.doomed(&fixture).await;
+        assert!(!doomed.is_empty());
+        let aged = chrono::Utc::now() + chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS + 1);
+        let objects: Vec<&String> = fixture
+            .sidecars
+            .iter()
+            .chain(fixture.independent.iter())
+            .collect();
+        for pass in 0..2 {
+            let mut cost = CollectorCost::default();
+            let mut plan = TableCollectionPlan {
+                location: fixture.location(),
+                ..Default::default()
+            };
+            for root in roots {
+                let handle = SnapshotHandle::new(fixture.versions[*root].clone());
+                let tx = recorded_transaction(&handle, &mut cost).await.unwrap();
+                trace_root(&mut plan, &handle, tx.as_ref(), &mut cost)
+                    .await
+                    .unwrap();
+            }
+            let mut outside = Outside {
+                linear: BTreeSet::new(),
+                unpublished: BTreeMap::new(),
+            };
+            let live = matches!(staging, Some((_, StagingVerdict::Live)));
+            if let Some((version, verdict)) = staging.clone().filter(|_| pass == 0 || live) {
+                let handle = SnapshotHandle::new(fixture.versions[version].clone());
+                let paths = referenced_paths(
+                    &handle,
+                    verdict.fate(),
+                    &mut plan.pending_blob_ends,
+                    &mut cost,
+                )
+                .await
+                .unwrap();
+                plan.referenced_paths.extend(paths.iter().cloned());
+                outside.unpublished.insert(fixture.version(version), paths);
+                plan.unpublished.push(UnpublishedManifest {
+                    version: fixture.version(version),
+                    bytes: 0,
+                    verdict,
+                });
+            }
+            if pass == 0 {
+                plan.linear_sweep = swept.iter().map(|index| fixture.version(*index)).collect();
+            }
+            plan_sweep(&db, &mut plan, &[], &outside, Traced::default(), &mut cost)
+                .await
+                .unwrap();
+            for path in &objects {
+                assert!(
+                    !plan.sweep_paths.contains(*path),
+                    "{retention:?}: {path} swept"
+                );
+                assert!(
+                    !plan.dead_paths.contains(*path),
+                    "{retention:?}: {path} dead"
+                );
+            }
+            plan_orphans(&fixture.versions[0], &mut plan, aged, &mut cost)
+                .await
+                .unwrap();
+            for path in &objects {
+                assert!(
+                    !plan.sweep_paths.contains(*path),
+                    "{retention:?}: {path} swept"
+                );
+                assert!(
+                    !plan.dead_paths.contains(*path),
+                    "{retention:?}: {path} dead"
+                );
+                assert!(
+                    !plan.orphan_paths.contains(*path),
+                    "{retention:?}: {path} orphaned"
+                );
+            }
+            if pass == 0 {
+                for file in &doomed {
+                    assert!(
+                        plan.sweep_paths.contains(file) || plan.dead_paths.contains(file),
+                        "{retention:?}: {file} kept"
+                    );
+                }
+            }
+            let deleting: Vec<String> = plan
+                .sweep_paths
+                .iter()
+                .chain(plan.dead_paths.iter())
+                .chain(plan.orphan_paths.iter())
+                .cloned()
+                .collect();
+            fixture.remove(deleting);
+            if pass == 0 {
+                for index in swept {
+                    fixture.remove_manifest(*index);
+                }
+                for index in plan.dead_stagings() {
+                    let index = (0..4).find(|i| fixture.version(*i) == index).unwrap();
+                    fixture.remove_manifest(index);
+                }
+            }
+            let after = listed(&fixture.root);
+            for path in &objects {
+                assert!(
+                    after.contains(*path),
+                    "{retention:?} pass {pass}: {path} deleted"
+                );
+            }
+            fixture.read_back(reader).await;
+        }
+        // Progress: once no manifest names them, the sidecars go as orphans;
+        // independent objects never do.
+        let mut plan = TableCollectionPlan {
+            location: fixture.location(),
+            ..Default::default()
+        };
+        plan_orphans(
+            &fixture.versions[0],
+            &mut plan,
+            aged,
+            &mut CollectorCost::default(),
+        )
+        .await
+        .unwrap();
+        for path in &fixture.sidecars {
+            assert!(
+                plan.orphan_paths.contains(path),
+                "{retention:?}: {path} kept"
+            );
+        }
+        for path in &fixture.independent {
+            assert!(
+                !plan.orphan_paths.contains(path),
+                "{retention:?}: {path} orphaned"
+            );
+        }
+    }
+
+    /// A Managed table's compaction adopts Packed and Dedicated sidecars in
+    /// place: the new data file names `data/<old stem>/<id>.blob` while the
+    /// old data file dies. The sweep and orphan passes keep each adopted
+    /// sidecar and every independent `_blobs/` object.
+    #[tokio::test]
+    async fn managed_blob_collection_keeps_adopted_sidecars_and_independent_objects() {
+        let fixture = managed_fixture().await;
+        let mut cost = CollectorCost::default();
+        let retained = fixture.paths(3, &mut cost).await;
+        for path in fixture.sidecars.iter().chain(fixture.independent.iter()) {
+            assert!(retained.contains(path), "{path} not traced: {retained:?}");
+        }
+        // One scan per fragment of the compaction; the pre-opt-in manifest
+        // has no Managed flag and scans nothing.
+        assert_eq!(cost.blob_descriptor_scans, 1);
+        fixture.paths(0, &mut cost).await;
+        assert_eq!(cost.blob_descriptor_scans, 1);
+        sweep_managed(Retention::Adopter).await;
+    }
+
+    /// Reverse retention: the parent version stays, so it reads its sidecars
+    /// through its own data files, while the adopting compaction that names
+    /// them exactly is swept. The adopter's exact names must not delete them.
+    #[tokio::test]
+    async fn managed_blob_swept_adopter_keeps_sidecars_a_retained_parent_reads() {
+        sweep_managed(Retention::ParentOverSweptAdopter).await;
+    }
+
+    #[tokio::test]
+    async fn managed_blob_dead_adopter_keeps_sidecars_a_retained_parent_reads() {
+        sweep_managed(Retention::ParentOverDeadAdopter).await;
+    }
+
+    #[tokio::test]
+    async fn managed_blob_live_staging_keeps_adopted_sidecars() {
+        sweep_managed(Retention::LiveStagingAdopter).await;
+    }
+
+    /// A kept manifest whose data files are gone is a missing live file: its
+    /// descriptors cannot show what it names, so tracing it refuses rather
+    /// than read it as naming no object, as a root and as a live staging. A
+    /// removed manifest in the same state, which an older sweep could leave
+    /// (files before manifest), is planned for removal again instead.
+    #[tokio::test]
+    async fn managed_blob_plan_refuses_a_kept_manifest_whose_descriptors_are_gone() {
+        let fixture = managed_fixture().await;
+        let (_graph, db) = scratch_graph().await;
+        fixture.remove(fixture.own_files(3, 2).await);
+        let before = listed(&fixture.root);
+        let mut cost = CollectorCost::default();
+        let gone = SnapshotHandle::new(fixture.versions[3].clone());
+        for fate in [Fate::Kept, StagingVerdict::Live.fate()] {
+            let error = referenced_paths(&gone, fate, &mut BTreeMap::new(), &mut cost)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("Managed Blob"), "{error}");
+        }
+        let scans = cost.blob_descriptor_scans;
+        let removed = referenced_paths(
+            &gone,
+            StagingVerdict::Dead("abandoned".into()).fate(),
+            &mut BTreeMap::new(),
+            &mut cost,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            cost.blob_descriptor_scans, scans,
+            "a removed manifest scans nothing"
+        );
+        assert!(removed.iter().any(|path| path.ends_with(".lance")));
+        let mut plan = TableCollectionPlan {
+            location: fixture.location(),
+            linear_sweep: vec![fixture.version(3)],
+            ..Default::default()
+        };
+        let roots = fixture.paths(2, &mut cost).await;
+        plan.referenced_paths.extend(roots.iter().cloned());
+        plan.marked_paths.extend(roots);
+        let outside = Outside {
+            linear: BTreeSet::new(),
+            unpublished: BTreeMap::new(),
+        };
+        plan_sweep(&db, &mut plan, &[], &outside, Traced::default(), &mut cost)
+            .await
+            .unwrap();
+        assert_eq!(plan.would_remove(), vec![fixture.version(3)]);
+        for path in fixture.sidecars.iter().chain(fixture.independent.iter()) {
+            assert!(!plan.sweep_paths.contains(path), "{path} swept");
+        }
+        assert_eq!(listed(&fixture.root), before);
+        fixture.read_back(2).await;
+    }
+
+    /// One plan of the fixture as `trace_table` makes it, over the manifests
+    /// still listed: the roots traced as kept, the staging read as its
+    /// verdict decides, the listed swept versions as linear candidates, and
+    /// every object aged past the orphan threshold.
+    #[cfg(feature = "failpoints")]
+    async fn plan_managed(
+        db: &Omnigraph,
+        fixture: &ManagedFixture,
+        retention: Retention,
+        aged: chrono::DateTime<chrono::Utc>,
+    ) -> Result<TableCollectionPlan> {
+        let (roots, swept, staging) = retention.roles();
+        let mut cost = CollectorCost::default();
+        let mut plan = TableCollectionPlan {
+            location: fixture.location(),
+            ..Default::default()
+        };
+        for root in roots {
+            let handle = SnapshotHandle::new(fixture.versions[*root].clone());
+            let paths =
+                referenced_paths(&handle, Fate::Kept, &mut plan.pending_blob_ends, &mut cost)
+                    .await?;
+            plan.referenced_paths.extend(paths.iter().cloned());
+            plan.marked_paths.extend(paths);
+            plan.linear_roots.insert(fixture.version(*root));
+        }
+        let mut outside = Outside {
+            linear: BTreeSet::new(),
+            unpublished: BTreeMap::new(),
+        };
+        if let Some((index, verdict)) = staging.filter(|(index, _)| fixture.has_manifest(*index)) {
+            let handle = SnapshotHandle::new(fixture.versions[index].clone());
+            let paths = referenced_paths(
+                &handle,
+                verdict.fate(),
+                &mut plan.pending_blob_ends,
+                &mut cost,
+            )
+            .await?;
+            plan.referenced_paths.extend(paths.iter().cloned());
+            outside.unpublished.insert(fixture.version(index), paths);
+            plan.unpublished.push(UnpublishedManifest {
+                version: fixture.version(index),
+                bytes: 0,
+                verdict,
+            });
+        }
+        plan.linear_sweep = swept
+            .iter()
+            .filter(|index| fixture.has_manifest(**index))
+            .map(|index| fixture.version(*index))
+            .collect();
+        plan_sweep(db, &mut plan, &[], &outside, Traced::default(), &mut cost).await?;
+        plan_orphans(&fixture.versions[0], &mut plan, aged, &mut cost).await?;
+        Ok(plan)
+    }
+
+    /// Stop before manifest removal and verify that all data files remain.
+    /// Exercise recovery of the older files-first ordering on the same
+    /// fixture, including a removed manifest whose descriptors are gone.
+    #[cfg(feature = "failpoints")]
+    async fn interrupted_managed_sweep_recovers(
+        retention: Retention,
+        seam: &'static omnigraph_seams::DecideSeam,
+        seam_name: &str,
+    ) {
+        let _scenario = crate::seams::FailScenario::setup();
+        let fixture = managed_fixture().await;
+        let (_graph, db) = scratch_graph().await;
+        let (roots, swept, staging) = retention.roles();
+        let reader = roots[0];
+        let doomed = retention.doomed(&fixture).await;
+        let removed: Vec<usize> = swept
+            .iter()
+            .copied()
+            .chain(staging.iter().map(|(index, _)| *index))
+            .collect();
+        let aged = chrono::Utc::now() + chrono::Duration::days(UNVERIFIED_THRESHOLD_DAYS + 1);
+        let objects: Vec<String> = fixture
+            .sidecars
+            .iter()
+            .chain(fixture.independent.iter())
+            .cloned()
+            .collect();
+        let keeps_every_object = |plan: &TableCollectionPlan, pass: &str| {
+            for path in &objects {
+                for (set, name) in [
+                    (&plan.sweep_paths, "swept"),
+                    (&plan.dead_paths, "dead"),
+                    (&plan.orphan_paths, "orphaned"),
+                ] {
+                    assert!(!set.contains(path), "{retention:?} {pass}: {path} {name}");
+                }
+            }
+        };
+        let all_present = |pass: &str| {
+            let after = listed(&fixture.root);
+            for path in &objects {
+                assert!(after.contains(path), "{retention:?} {pass}: {path} deleted");
+            }
+        };
+
+        let plan = plan_managed(&db, &fixture, retention, aged).await.unwrap();
+        keeps_every_object(&plan, "first plan");
+        for file in &doomed {
+            assert!(
+                plan.sweep_paths.contains(file) || plan.dead_paths.contains(file),
+                "{retention:?}: {file} kept"
+            );
+        }
+        let mut stats = SweepStats::default();
+        {
+            let _stop = seam.fire_always();
+            let error = sweep_table(&db, &plan, &mut stats).await.unwrap_err();
+            assert!(error.to_string().contains(seam_name), "{error}");
+        }
+        let listing = listed(&fixture.root);
+        for file in &doomed {
+            assert!(
+                listing.contains(file),
+                "{retention:?}: {file} deleted early"
+            );
+        }
+        fixture.read_back(reader).await;
+        // Reproduce a legacy interruption only after checking today's ordering.
+        fixture.remove(doomed);
+        let left: Vec<usize> = removed
+            .iter()
+            .copied()
+            .filter(|index| fixture.has_manifest(*index))
+            .collect();
+        assert!(
+            !left.is_empty(),
+            "{retention:?}: the pass removed every manifest"
+        );
+        // Only a discarded manifest may lack its descriptors.
+        let mut cost = CollectorCost::default();
+        let mut unreadable = 0;
+        for index in &left {
+            let handle = SnapshotHandle::new(fixture.versions[*index].clone());
+            if referenced_paths(&handle, Fate::Kept, &mut BTreeMap::new(), &mut cost)
+                .await
+                .is_err()
+            {
+                unreadable += 1;
+            }
+        }
+        assert!(
+            unreadable > 0,
+            "{retention:?}: every left manifest still reads"
+        );
+        all_present("interrupted");
+        fixture.read_back(reader).await;
+
+        let plan = plan_managed(&db, &fixture, retention, aged)
+            .await
+            .unwrap_or_else(|error| panic!("{retention:?}: the rerun refused: {error}"));
+        keeps_every_object(&plan, "rerun");
+        let replanned: BTreeSet<u64> = plan
+            .would_remove()
+            .into_iter()
+            .chain(plan.dead_stagings())
+            .collect();
+        let expected: BTreeSet<u64> = left.iter().map(|index| fixture.version(*index)).collect();
+        assert_eq!(replanned, expected, "{retention:?}");
+        let mut stats = SweepStats::default();
+        sweep_table(&db, &plan, &mut stats).await.unwrap();
+        assert_eq!(
+            stats.manifests_removed as usize,
+            left.len(),
+            "{retention:?}"
+        );
+        for index in &removed {
+            assert!(!fixture.has_manifest(*index), "{retention:?}: {index} left");
+        }
+        all_present("rerun");
+        fixture.read_back(reader).await;
+
+        let plan = plan_managed(&db, &fixture, retention, aged).await.unwrap();
+        keeps_every_object(&plan, "repeat");
+        assert!(plan.would_remove().is_empty() && plan.dead_stagings().is_empty());
+        let mut stats = SweepStats::default();
+        sweep_table(&db, &plan, &mut stats).await.unwrap();
+        assert_eq!(stats.manifests_removed, 0, "{retention:?}");
+        all_present("repeat");
+        fixture.read_back(reader).await;
+
+        // Progress: once no manifest names them, the sidecars go as orphans;
+        // independent objects never do.
+        let mut plan = TableCollectionPlan {
+            location: fixture.location(),
+            ..Default::default()
+        };
+        plan_orphans(&fixture.versions[0], &mut plan, aged, &mut cost)
+            .await
+            .unwrap();
+        for path in &fixture.sidecars {
+            assert!(
+                plan.orphan_paths.contains(path),
+                "{retention:?}: {path} kept"
+            );
+        }
+        for path in &fixture.independent {
+            assert!(
+                !plan.orphan_paths.contains(path),
+                "{retention:?}: {path} orphaned"
+            );
+        }
+    }
+
+    /// Retain the adopter while sweeping its parents.
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_blob_sweep_stopped_before_swept_parents_recovers() {
+        interrupted_managed_sweep_recovers(
+            Retention::Adopter,
+            &CLEANUP_SWEEP_PRE_MANIFEST_DELETE,
+            "cleanup.sweep_pre_manifest_delete",
+        )
+        .await;
+    }
+
+    /// Retain the parent while sweeping the adopter.
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_blob_sweep_stopped_before_swept_adopter_recovers() {
+        interrupted_managed_sweep_recovers(
+            Retention::ParentOverSweptAdopter,
+            &CLEANUP_SWEEP_PRE_MANIFEST_DELETE,
+            "cleanup.sweep_pre_manifest_delete",
+        )
+        .await;
+    }
+
+    /// Reclaim a dead staging that adopted the sidecars.
+    #[cfg(feature = "failpoints")]
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn managed_blob_sweep_stopped_before_dead_staging_recovers() {
+        interrupted_managed_sweep_recovers(
+            Retention::ParentOverDeadAdopter,
+            &CLEANUP_SWEEP_PRE_DEAD_MANIFEST_DELETE,
+            "cleanup.sweep_pre_dead_manifest_delete",
+        )
+        .await;
+    }
+
+    /// Independent objects stay out of every deleting set, even when only a
+    /// swept manifest named them.
+    #[test]
+    fn independent_objects_are_never_swept_and_sidecars_keep_parent_keys() {
+        assert!(independent_object("_blobs/ab/cd.blob"));
+        assert!(!independent_object("data/x/0001.blob"));
+        assert!(exact_sidecar("data/x/0001.blob"));
+        assert!(!exact_sidecar("data/x.lance") && !exact_sidecar("_blobs/a/b.blob"));
+        for path in ["data/x/0001.blob", "_blobs/ab/cd.blob"] {
+            assert!(!deletes_by_reference(path), "{path}");
+        }
+        for path in ["data/x.lance", "_indices/u", "_deletions/1-2-3.arrow"] {
+            assert!(deletes_by_reference(path), "{path}");
+        }
+        assert_eq!(orphan_key("_blobs/ab/cd.blob"), None);
+        assert_eq!(
+            orphan_key("data/x/0001.blob").as_deref(),
+            Some("data/x.lance")
+        );
     }
 
     #[tokio::test]
@@ -3161,9 +4578,6 @@ mod borrowed_origin_tests {
     use super::*;
     use crate::Session;
     use crate::db::ReadTarget;
-    use crate::db::manifest::{
-        DatasetUpdate, HistoryReleaseBytes, ManifestChange, TableVersionMetadata,
-    };
     use crate::loader::LoadMode;
     use crate::settings::SessionSettings;
     use arrow_array::{Array, Int32Array, StringArray};
@@ -3187,10 +4601,10 @@ mod borrowed_origin_tests {
         .unwrap();
     }
 
-    /// An upgraded native fork can borrow files from a later main image than
-    /// its graph fork point. Reclaim main's history while keeping its files.
+    /// Another tool's branch of a table borrows that table's files. Reclaim main's
+    /// history while keeping them.
     #[tokio::test]
-    async fn cleanup_keeps_legacy_native_origins_and_reclaims_unrelated_payloads() {
+    async fn cleanup_keeps_files_of_a_native_branch_and_reclaims_unrelated_payloads() {
         #[cfg(feature = "failpoints")]
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
@@ -3202,11 +4616,9 @@ mod borrowed_origin_tests {
         );
         load_person(&db, "initial", 0).await;
         load_company(&db, "initial-company").await;
-        db.branch_create("legacy").await.unwrap();
         load_person(&db, "borrowed", 41).await;
         db.ensure_indices_as(None).await.unwrap();
         let source_snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
-        let entry = source_snapshot.dataset("node:Person").unwrap().clone();
         let mut source = source_snapshot
             .open_lance_dataset("node:Person")
             .await
@@ -3243,13 +4655,13 @@ mod borrowed_origin_tests {
             })
             .collect();
         assert!(!source_data.is_empty() && !source_indices.is_empty());
-        // forbidden-api-allow: test-only linear legacy fork source; its temporary linear manifest is removed before cleanup
+        // forbidden-api-allow: test-only linear source of a native fork; its temporary linear manifest is removed before cleanup
         source.restore().await.unwrap();
         let restored_version = source.version().version;
         let restored_path = source.manifest_location().path.clone();
-        let mut fork = crate::storage_layer::lance_clone::create_branch(
+        let fork = crate::storage_layer::lance_clone::create_branch(
             &mut source,
-            "legacy-table",
+            "native",
             restored_version,
             None,
         )
@@ -3262,41 +4674,8 @@ mod borrowed_origin_tests {
             .delete(&restored_path)
             .await
             .unwrap();
-        let mut coordinator = ManifestCoordinator::open_at_branch(uri, "legacy")
-            .await
-            .unwrap();
-        let old = coordinator
-            .snapshot()
-            .dataset("node:Person")
-            .unwrap()
-            .clone();
-        while fork.version().version <= old.published_dataset_version {
-            fork.delete("false").await.unwrap();
-        }
         let native_version = fork.version().version;
-        let metadata = TableVersionMetadata::from_dataset(uri, &entry.dataset_path, &fork)
-            .unwrap()
-            .with_last_linear_version(Some(native_version));
-        let lineage = db
-            .new_lineage_intent_for_branch(Some("legacy"), None, HistoryReleaseBytes::PRODUCTION)
-            .await
-            .unwrap();
-        coordinator
-            .commit_changes_with_lineage(
-                &[ManifestChange::Update(DatasetUpdate {
-                    identity: entry.identity,
-                    type_key: entry.type_key.clone(),
-                    published_dataset_version: native_version,
-                    native_dataset_branch: Some("legacy-table".into()),
-                    entity_count: 1,
-                    version_metadata: metadata,
-                })],
-                &Default::default(),
-                Some(&lineage),
-            )
-            .await
-            .unwrap();
-        drop((coordinator, fork, source_snapshot));
+        drop((fork, source_snapshot));
         load_company(&db, "unrelated-old").await;
         let company_snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
         let company = company_snapshot
@@ -3316,6 +4695,9 @@ mod borrowed_origin_tests {
             })
             .collect();
         assert!(!company_old.is_empty());
+        // Leave the native fork as the only borrower. An SDK snapshot
+        // would also keep the unrelated table version alive.
+        drop(company_snapshot);
         load_company(&db, "unrelated-current").await;
         load_person(&db, "main-current", 99).await;
         db.ensure_indices_as(None).await.unwrap();
@@ -3349,21 +4731,15 @@ mod borrowed_origin_tests {
                 "unrelated garbage survived: {path}"
             );
         }
-        drop((db, source, company, company_snapshot));
-        let reopened = Omnigraph::open(uri).await.unwrap();
-        let snapshot = reopened
-            .snapshot_of(ReadTarget::branch("legacy"))
+        let table_uri = source.uri().to_string();
+        drop((db, source, company));
+        // forbidden-api-allow: test-only cold read of a branch absent from graph registrations
+        let inherited = lance::dataset::builder::DatasetBuilder::from_uri(&table_uri)
+            .with_branch("native", Some(native_version))
+            .with_session(Arc::new(lance::session::Session::default()))
+            .load()
             .await
             .unwrap();
-        assert_eq!(
-            snapshot
-                .dataset("node:Person")
-                .unwrap()
-                .native_dataset_branch
-                .as_deref(),
-            Some("legacy-table")
-        );
-        let inherited = snapshot.open_lance_dataset("node:Person").await.unwrap();
         let mut scan = inherited.scan();
         scan.project(&["name", "age"]).unwrap();
         scan.filter("age = 41").unwrap();
@@ -3393,20 +4769,80 @@ mod borrowed_origin_tests {
         );
     }
     #[tokio::test]
-    async fn cleanup_keeps_files_borrowed_by_unregistered_tagged_native_fork() {
+    async fn cleanup_keeps_files_borrowed_by_unregistered_native_branches() {
         #[cfg(feature = "failpoints")]
         let _scenario = crate::seams::FailScenario::setup();
-        let dir = tempfile::tempdir().unwrap();
+        // Separate roots so a tag cannot mask loss of an untagged branch's files.
+        for (tagged, missing_ref) in [(true, false), (false, false), (false, true)] {
+            check_native_borrower(tagged, missing_ref).await;
+        }
+    }
+
+    fn check_indirect_native_bases(source: &lance::Dataset, fork: &lance::Dataset) {
+        let main = location_base(source).to_string();
+        let mut manifest = fork.manifest().clone();
+        assert_eq!(
+            referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
+            BTreeSet::from([main])
+        );
+        let base = manifest.base_paths.values_mut().next().unwrap();
+        // A clone may spell its parent differently, e.g. through a symlink.
+        base.path.push_str("-alias");
+        let origins = referenced_origins(source, &manifest, std::iter::empty()).unwrap();
+        assert_eq!(origins, BTreeSet::from([String::new()]));
+
+        // A local rewrite can leave only the Blob descriptors pointing back.
+        manifest.fragments = Arc::new(Vec::new());
+        assert!(
+            referenced_origins(source, &manifest, std::iter::empty())
+                .unwrap()
+                .is_empty()
+        );
+        manifest.reader_feature_flags |= lance_table::feature_flags::FLAG_MANAGED_BLOBS;
+        manifest.writer_feature_flags |= lance_table::feature_flags::FLAG_MANAGED_BLOBS;
+        assert_eq!(
+            referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
+            origins
+        );
+
+        // The table's address before a move names it no longer, even with the same key.
+        let key = location_base(source);
+        for old in [
+            format!("s3://bucket/{key}"),
+            format!("az://container/{key}"),
+            format!("/old{}", source.uri()),
+        ] {
+            let base = manifest.base_paths.values_mut().next().unwrap();
+            (base.name, base.path) = (Some("main".into()), old);
+            assert_eq!(
+                referenced_origins(source, &manifest, std::iter::empty()).unwrap(),
+                origins
+            );
+        }
+    }
+
+    async fn check_native_borrower(tagged: bool, missing_ref: bool) {
+        use object_store::ObjectStoreExt;
+        // Path::from would re-encode the already normalized '~' as '%7E'.
+        let dir = tempfile::Builder::new()
+            .prefix("native~")
+            .tempdir()
+            .unwrap();
         let uri = dir.path().to_str().unwrap();
+        let schema = "node Person { name: String @key age: I32 }\nnode Author { name: String @key age: I32 }";
         let db = Session::from_defaults(
-            Arc::new(
-                Omnigraph::init(uri, "node Person { name: String @key age: I32 }")
-                    .await
-                    .unwrap(),
-            ),
+            Arc::new(Omnigraph::init(uri, schema).await.unwrap()),
             SessionSettings::default(),
         );
-        load_person(&db, "tagged", 41).await;
+        let load = async |name: &str, age: i32| {
+            let rows = ["Person", "Author"].map(|kind| {
+                format!(r#"{{"type":"{kind}","data":{{"name":"{name}","age":{age}}}}}"#)
+            });
+            db.load_jsonl(&rows.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+        };
+        load("tagged", 41).await;
         let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
         let mut source = snapshot.open_lance_dataset("node:Person").await.unwrap();
         let version = source.version().version;
@@ -3419,50 +4855,122 @@ mod borrowed_origin_tests {
         .await
         .unwrap();
         let native_version = fork.version().version;
-        source
-            .tags()
-            .create("native-reader", ("native-only", native_version))
+        if tagged {
+            source
+                .tags()
+                .create("native-reader", ("native-only", native_version))
+                .await
+                .unwrap();
+        }
+        let store = fork.object_store(None).await.unwrap();
+        let path = fork.manifest_location().path.clone();
+        #[cfg(unix)]
+        if !tagged {
+            // An alias can point to the parent or to another table entirely.
+            let table = &snapshot.dataset("node:Person").unwrap().dataset_path;
+            let link = dir.path().join("old").join(table);
+            std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let kind = if missing_ref {
+                "node:Author"
+            } else {
+                "node:Person"
+            };
+            let table = &snapshot.dataset(kind).unwrap().dataset_path;
+            std::os::unix::fs::symlink(dir.path().join(table), &link).unwrap();
+            let mut manifest = fork.manifest().clone();
+            if missing_ref {
+                let other = snapshot.open_lance_dataset(kind).await.unwrap();
+                let file = &mut Arc::make_mut(&mut manifest.fragments)[0].files[0];
+                file.path
+                    .clone_from(&other.manifest().fragments[0].files[0].path);
+            }
+            let base = manifest.base_paths.values_mut().next().unwrap();
+            base.name = Some("main".into());
+            base.path = link.to_str().unwrap().to_owned();
+            let indices = read_manifest_indexes(&store, fork.manifest_location(), &manifest)
+                .await
+                .unwrap();
+            lance_table::io::commit::write_manifest_file_to_path(
+                &store,
+                &mut manifest,
+                Some(indices),
+                &path,
+                None,
+            )
             .await
             .unwrap();
-        crate::storage_layer::lance_clone::create_branch(
-            &mut source,
-            "unrelated-native",
-            version,
-            None,
-        )
-        .await
-        .unwrap();
+        }
+        let source_manifest = source.manifest_location().path.clone();
         let table_uri = source.uri().to_string();
+        let ref_path =
+            lance::dataset::refs::branch_contents_path(&location_base(&source), "native-only");
+        let saved_ref = if missing_ref {
+            check_indirect_native_bases(&source, &fork);
+            let bytes = store
+                .inner
+                .get(&ref_path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap();
+            store.delete(&ref_path).await.unwrap();
+            Some(bytes)
+        } else {
+            None
+        };
         drop((source, fork, snapshot));
-        load_person(&db, "current", 99).await;
+        load("current", 99).await;
         let options = super::super::optimize::CleanupPolicyOptions {
             keep_versions: Some(1),
             older_than: None,
         };
+        if missing_ref {
+            // An unreadable tree can borrow a file from any swept location.
+            let bytes = store.inner.get(&path).await.unwrap().bytes().await.unwrap();
+            let original = read_manifest(&store, &path, None).await.unwrap();
+            let mut unreadable = original.clone();
+            unreadable.reader_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_TREE;
+            let mut incompatible = original.clone();
+            incompatible.writer_feature_flags |= lance_table::feature_flags::FLAG_FRAGMENT_TREE;
+            let mut mismatched = original;
+            mismatched.version ^= 1;
+            for mut invalid in [unreadable, incompatible, mismatched] {
+                lance_table::io::commit::write_manifest_file_to_path(
+                    &store,
+                    &mut invalid,
+                    None,
+                    &path,
+                    None,
+                )
+                .await
+                .unwrap();
+                db.cleanup_plan(options.clone()).await.unwrap_err();
+            }
+            store.inner.put(&path, "corrupt".into()).await.unwrap();
+            db.cleanup_as(options.clone(), None).await.unwrap_err();
+            store.inner.put(&path, bytes.into()).await.unwrap();
+        }
         let plan = db.cleanup_plan(options.clone()).await.unwrap();
         assert!(
             plan.tables
                 .iter()
                 .any(|table| table.would_remove().contains(&version)),
-            "old source pin must be reclaimable without the native tag's borrowed files"
+            "the source pin can expire while its files are borrowed"
         );
         let rows = db.cleanup_as(options, None).await.unwrap();
         assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        assert!(!store.exists(&source_manifest).await.unwrap());
+        if let Some(bytes) = saved_ref {
+            store.inner.put(&ref_path, bytes.into()).await.unwrap();
+        }
         drop(db);
-        // forbidden-api-allow: test-only cold native read of a tagged fork absent from graph registrations
+        // forbidden-api-allow: test-only cold reads of tagged and untagged branches absent from graph registrations
         let native = lance::dataset::builder::DatasetBuilder::from_uri(&table_uri)
             .with_session(Arc::new(lance::session::Session::default()))
             .load()
             .await
             .unwrap();
-        assert!(
-            !native
-                .list_branches()
-                .await
-                .unwrap()
-                .contains_key("unrelated-native"),
-            "borrowing main's files must not retain unrelated native trees beneath main"
-        );
         let native = native
             .checkout_version(("native-only", native_version))
             .await
@@ -3923,6 +5431,8 @@ mod native_table_tag_tests {
         } else {
             source.clone()
         };
+        // Test the tag alone, without an active reader of the old version.
+        drop(snapshot);
         let version = tagged.version().version;
         let native_branch = tagged.manifest().branch.clone();
         let manifest_path = tagged.manifest_location().path.clone();

@@ -67,7 +67,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     assert!(planned.plan.ok, "{:?}", planned.plan.diagnostics);
     let expected = planned.authorization.unwrap();
 
-    // RFC 0067: an interrupted mutation arms no recovery — its detached
+    // ADR 0067: an interrupted mutation arms no recovery — its detached
     // staging is unreachable garbage — so it must NOT block planning. Only a
     // sidecar from a build that predates detached commits can occupy
     // `__recovery/`, and this build cannot interpret one; plant that.
@@ -90,7 +90,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     drop(writer);
     assert!(
         !graph.join("__recovery").exists(),
-        "an interrupted mutation leaves no recovery record (RFC 0067)"
+        "an interrupted mutation leaves no recovery record (ADR 0067)"
     );
     let unblocked = Box::pin(plan_config_dir_authorized(dir.path(), &caller)).await;
     assert!(
@@ -166,7 +166,7 @@ async fn identity_schema_apply_refuses_real_pending_data_recovery_without_effect
     assert_eq!(
         result.num_rows(),
         0,
-        "an unacknowledged write is never resurrected (RFC 0067)"
+        "an unacknowledged write is never resurrected (ADR 0067)"
     );
 }
 

@@ -6,9 +6,9 @@
 //! rather than in two comparators that can drift. Non-Blob user columns compare
 //! by Arrow logical equality on one-row slices (typed, offset-aware,
 //! validity-aware, so null, `""`, and `[]` stay distinct and no display-string
-//! join can conflate values); Blob columns compare payload-free by physical
-//! descriptor identity, with an exact payload byte-compare only on a descriptor
-//! tie so compaction cannot surface phantom updates. Only the five reserved
+//! join can conflate values). Blob columns compare by descriptor first.
+//! Only different placements of an equal positive length need an exact
+//! byte comparison, so compaction cannot surface phantom updates. Only the five reserved
 //! Lance virtual columns are skipped — a legal `_row_`-prefixed user property
 //! participates in change detection.
 
@@ -20,13 +20,11 @@ use lance::Dataset;
 use lance_core::is_system_column;
 use lance_table::format::Fragment;
 
-use omnigraph_compiler::{SYSTEM_COLUMNS_META, SystemColumns};
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
 use super::model::COMMIT_CHANGES_MAX_BYTES;
-use crate::blob::{BlobDescriptor, BlobDescriptorDecoder};
-use crate::db::{
-    LogicalBlobValue, RangedExternalBlobs, STABLE_PROPERTY_ID_METADATA_KEY, row_blob_values,
-};
+use crate::blob::{BlobDescriptorDecoder, BlobIdentity};
+use crate::db::{STABLE_PROPERTY_ID_METADATA_KEY, managed_blob_rows_equal};
 use crate::error::{OmniError, Result};
 use crate::ordered_cursor::{HydratedRow, KeyFilter, KeyOrder, OrderedRowCursor, WalkSubject};
 
@@ -34,15 +32,9 @@ use crate::ordered_cursor::{HydratedRow, KeyFilter, KeyOrder, OrderedRowCursor, 
 /// proof both change surfaces rely on: per field, its Arrow type, nullability,
 /// stable property identity marker, and whether it is a Blob. Name-keyed map
 /// comparison is order-insensitive, so a physical column reorder is not a false
-/// boundary. The system roles are keyed by role (`@id`, `@src`, `@dst`), not
-/// by the spelling `system_columns` resolved for this image, so the two
-/// vintages of one table fingerprint equal. The upgrade belongs to RFC 0040
-/// Rollout step 3. Shared by the per-commit enumerator (parent→child
-/// gate) and the cross-branch net diff so the two cannot drift.
+/// boundary. Both images must have passed the system column checks.
 pub(crate) fn user_schema_fingerprint(
     dataset: &Dataset,
-    system_columns: SystemColumns,
-    is_edge: bool,
 ) -> HashMap<String, (String, bool, Option<String>, bool)> {
     dataset
         .schema()
@@ -51,8 +43,7 @@ pub(crate) fn user_schema_fingerprint(
         .filter(|field| !is_system_column(&field.name))
         .map(|field| {
             (
-                column_name_at_vintage(&field.name, system_columns, SYSTEM_COLUMNS_META, is_edge)
-                    .to_string(),
+                field.name.clone(),
                 (
                     format!("{:?}", field.data_type()),
                     field.nullable,
@@ -64,18 +55,12 @@ pub(crate) fn user_schema_fingerprint(
         .collect()
 }
 
-/// One Blob column's comparison signature: its data-file-qualified physical
-/// identity plus whether it is a managed (inline/packed/dedicated) descriptor.
-/// External and null identities are source-independent and fully encode the
-/// logical value, so a difference is authoritative; a managed identity is
-/// qualified by the owning data file's immutable UUID path, so an equal managed
-/// identity implies equal bytes across overwrites and branches (see
-/// [`BlobDescriptorDecoder::physical_identity`]).
+/// Classify the descriptor once. The Blob decoder owns which identities
+/// prove logical equality and which still need bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BlobColumnSig {
     name: String,
-    identity: String,
-    managed: bool,
+    identity: BlobIdentity,
 }
 
 /// Ordered-scan batch shape, matching the other production ordered-by-id
@@ -302,7 +287,6 @@ impl BatchCursor {
             blob_signatures.push(BlobColumnSig {
                 name: blob_column.name.clone(),
                 identity,
-                managed: matches!(decoder.classify(row)?, BlobDescriptor::Managed { .. }),
             });
         }
 
@@ -327,39 +311,26 @@ pub(crate) struct OrderedRows {
     /// `(chunk, batch_index)` and prepared once for every row it holds.
     batch: Option<((u64, usize), BatchCursor)>,
     pending: Option<RawRow>,
-    id_col: &'static str,
 }
 
 impl OrderedRows {
-    pub(crate) async fn open(
-        dataset: Dataset,
-        after_id: Option<&str>,
-        id_col: &'static str,
-    ) -> Result<Self> {
-        Self::open_scan(
-            dataset,
-            after_id,
-            None,
-            None,
-            ScanTargets::default(),
-            id_col,
-        )
-        .await
+    pub(crate) async fn open(dataset: Dataset, after_id: Option<&str>) -> Result<Self> {
+        Self::open_scan(dataset, after_id, None, None, ScanTargets::default()).await
     }
 
     /// The full scan surface. `fragments` scopes the scan to exactly those
     /// physical fragments — the candidate path passes only the transaction's
-    /// new or touched fragments, while the version-window `extra_filter` drops
-    /// carried-over rows a fragment rewrite pulled along.
+    /// new or touched fragments. `extra_filter` limits rows by the recorded
+    /// deleted ids or by the row-identity candidates.
     pub(crate) async fn open_scan(
         dataset: Dataset,
         after_id: Option<&str>,
         extra_filter: Option<Expr>,
         fragments: Option<Vec<Fragment>>,
         targets: ScanTargets,
-        id_col: &'static str,
     ) -> Result<Self> {
-        let resume = after_id.map(|after_id| col(id_col).gt(lit(after_id.to_string())));
+        let resume =
+            after_id.map(|after_id| col(SYSTEM_COLUMNS_V3.id).gt(lit(after_id.to_string())));
         let filter = match (resume, extra_filter) {
             (Some(resume), Some(extra)) => Some(resume.and(extra)),
             (Some(resume), None) => Some(resume),
@@ -385,7 +356,7 @@ impl OrderedRows {
                 table: dataset.uri().to_string(),
                 role: "change",
             },
-            id_col,
+            SYSTEM_COLUMNS_V3.id,
         )
         .await?;
         Ok(Self {
@@ -393,7 +364,6 @@ impl OrderedRows {
             rows,
             batch: None,
             pending: None,
-            id_col,
         })
     }
 
@@ -446,7 +416,7 @@ impl OrderedRows {
         let cursor = match &mut self.batch {
             Some((prepared, cursor)) if *prepared == key => cursor,
             slot => {
-                let cursor = BatchCursor::try_new(&self.dataset, row.batch, self.id_col)?;
+                let cursor = BatchCursor::try_new(&self.dataset, row.batch, SYSTEM_COLUMNS_V3.id)?;
                 &mut slot.insert((key, cursor)).1
             }
         };
@@ -505,9 +475,9 @@ fn data_file_path_for_field(
 /// - **Managed**: the identity is qualified by the owning data file's immutable
 ///   UUID path, which is globally unique (it does not restart on `Overwrite` and
 ///   is not branch-local). So an equal managed identity implies equal bytes even
-///   across overwrites and branches — payload I/O is paid only on a descriptor
-///   difference (which proves nothing on its own, since compaction relocates
-///   identical bytes to a new file), where the byte-compare tie-break decides.
+///   across overwrites and branches. Unequal lengths differ and two empty
+///   values agree. Compare bytes only for different placements of an
+///   equal positive length, as after compaction.
 ///
 /// The two slices are required to share one user schema (both diff surfaces
 /// gate on a schema fingerprint before comparison), so a missing column is an
@@ -517,48 +487,6 @@ pub(crate) async fn rows_equal(
     left: &RawRow,
     to_dataset: &Dataset,
     right: &RawRow,
-) -> Result<bool> {
-    rows_equal_by_column(from_dataset, left, to_dataset, right, |name| name).await
-}
-
-pub(crate) async fn rows_equal_across_vintages(
-    from_dataset: &Dataset,
-    left: &RawRow,
-    to_dataset: &Dataset,
-    right: &RawRow,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
-) -> Result<bool> {
-    rows_equal_by_column(from_dataset, left, to_dataset, right, |name| {
-        column_name_at_vintage(name, from_columns, to_columns, is_edge)
-    })
-    .await
-}
-
-pub(crate) fn column_name_at_vintage(
-    name: &str,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
-) -> &str {
-    if name == from_columns.id {
-        to_columns.id
-    } else if is_edge && name == from_columns.src {
-        to_columns.src
-    } else if is_edge && name == from_columns.dst {
-        to_columns.dst
-    } else {
-        name
-    }
-}
-
-async fn rows_equal_by_column(
-    from_dataset: &Dataset,
-    left: &RawRow,
-    to_dataset: &Dataset,
-    right: &RawRow,
-    right_name: impl Fn(&str) -> &str,
 ) -> Result<bool> {
     let blob_columns: HashSet<&str> = left
         .blob_signatures
@@ -576,14 +504,11 @@ async fn rows_equal_by_column(
         if is_system_column(name) || blob_columns.contains(name.as_str()) {
             continue;
         }
-        let other = right
-            .slice
-            .column_by_name(right_name(name))
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!(
-                    "schema-gated change row is missing column '{name}'"
-                ))
-            })?;
+        let other = right.slice.column_by_name(name).ok_or_else(|| {
+            OmniError::manifest_internal(format!(
+                "schema-gated change row is missing column '{name}'"
+            ))
+        })?;
         if column.to_data() != other.to_data() {
             return Ok(false);
         }
@@ -601,50 +526,27 @@ async fn rows_equal_by_column(
         return Ok(false);
     }
 
-    // Classify each Blob column. A managed column whose data-file-qualified
-    // identity differs reaches the payload tie-break (the difference could be a
-    // compaction relocation of identical bytes); an equal identity proves equal
-    // bytes and is skipped. External/null identities are authoritative.
+    // A later column can decide the whole row. Finish checking descriptors
+    // before selecting any payload, even for an earlier inconclusive pair.
     let mut managed_to_bytecheck: HashSet<String> = HashSet::new();
     for (l, r) in left.blob_signatures.iter().zip(&right.blob_signatures) {
-        if l.managed && r.managed {
-            if l.identity != r.identity {
+        match l.identity.equal_by_descriptor(&r.identity) {
+            Some(true) => {}
+            Some(false) => return Ok(false),
+            None => {
                 managed_to_bytecheck.insert(l.name.clone());
             }
-        } else if l.identity != r.identity {
-            // At least one side is external or null: identity is authoritative
-            // and source-independent, so a difference is a real change.
-            return Ok(false);
         }
     }
     if managed_to_bytecheck.is_empty() {
         return Ok(true);
     }
-    let left_values = blob_values_for(from_dataset, &left.slice, &managed_to_bytecheck).await?;
-    let right_values = blob_values_for(to_dataset, &right.slice, &managed_to_bytecheck).await?;
-    Ok(left_values == right_values)
-}
-
-/// Managed Blob bytes for one row's selected columns, read through the same
-/// batched reader export uses. Only columns managed on both sides reach this:
-/// external and null cells are decided by descriptor identity in
-/// [`rows_equal_by_column`].
-async fn blob_values_for(
-    dataset: &Dataset,
-    slice: &RecordBatch,
-    columns: &HashSet<String>,
-) -> Result<HashMap<String, Vec<Option<LogicalBlobValue>>>> {
-    let row_id = slice
-        .column_by_name("_rowid")
-        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
-        .ok_or_else(|| OmniError::manifest_internal("change row is missing _rowid"))?
-        .value(0);
-    row_blob_values(
-        dataset,
-        slice,
-        row_id,
-        columns,
-        RangedExternalBlobs::Describe,
+    managed_blob_rows_equal(
+        from_dataset,
+        &left.slice,
+        to_dataset,
+        &right.slice,
+        &managed_to_bytecheck,
     )
     .await
 }

@@ -16,12 +16,12 @@ use omnigraph_compiler::CheckedRead;
 use omnigraph_compiler::catalog::Catalog;
 use omnigraph_compiler::ir::{IRExpr, IROp, ParamMap, QueryIR};
 use omnigraph_compiler::query::ast::Literal;
-use omnigraph_compiler::settings::{RrfPlan, SessionSettings, Traversal};
+use omnigraph_compiler::settings::{DecisionPin, RrfPlan, SessionSettings, Traversal};
 use omnigraph_compiler::types::Direction;
 use omnigraph_planner::{
     AcceptInput, AcceptedBoundPlan, AcceptedPlan, AdjacencyProof, Bounds, DatasetPin,
     EXPAND_INDEXED_MAX_FRONTIER_ENV, EXPAND_INDEXED_MAX_HOPS_ENV, ExpandStatistics, Explain,
-    FragmentStat, FullTextCoverage, GatePolicy, IndexFact, KeyIds, NodeTypeSpec, Operation,
+    FragmentStat, FullTextCoverage, GatePolicy, IndexFact, KeyIds, NodeTypeSpec, Operation, PassId,
     PlanError, PlanSource, PrefilterMode, ReplayEnvelope, ReplayRefusal, SideId, TableRef,
     Unrouted, ValidationLimits,
 };
@@ -230,7 +230,6 @@ pub(crate) fn engine_bounds(
         key_width_bytes: KEY_WIDTH_BYTES,
         ordered_scan_memory_bytes: crate::table_store::ORDERED_SCAN_MEMORY_BYTES,
         ordered_scan_max_input_batch_bytes: crate::table_store::ORDERED_SCAN_MAX_INPUT_BATCH_BYTES,
-        build_key_cap_rows: super::push::BUILD_KEY_CAP_ROWS as u64,
         query_memory_pool_bytes: memory_limit,
         late_materialization_only: false,
         load_workers_max: u32::try_from(load_workers_max).unwrap_or(u32::MAX).max(1),
@@ -532,6 +531,10 @@ impl PlanSource for QuerySource<'_> {
 
     fn traversal(&self) -> Traversal {
         self.settings.traversal()
+    }
+
+    fn pinned_choice(&self, pass: PassId, bindings: &[&str], choices: &[&str]) -> Option<usize> {
+        DecisionPin::choice_among(self.settings.pins(), pass.name(), bindings, choices)
     }
 
     fn ann_nprobes(&self) -> Option<usize> {

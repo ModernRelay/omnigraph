@@ -250,11 +250,11 @@ pub struct ServerConfig {
     /// When true, any quarantined or failed graph aborts startup.
     pub require_all_graphs: bool,
     /// What `GET /readyz` and `GET /graphs` report about the revision this
-    /// process booted from (RFC 0049).
+    /// process booted from (ADR 0049).
     pub witness: BootWitness,
     /// The bound on graceful shutdown: readiness turns off at the signal,
     /// in-flight requests drain, and at this deadline the process exits 2
-    /// (RFC 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
+    /// (ADR 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
     /// Root-wide stamped admission captured before the serving snapshot. It is
     /// retained through startup and serving, including failed startup/shutdown;
@@ -306,7 +306,7 @@ pub const DEFAULT_SHUTDOWN_GRACE: std::time::Duration = std::time::Duration::fro
 pub const SHUTDOWN_GRACE_ENV: &str = "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS";
 
 /// The shutdown grace: the `--shutdown-grace-seconds` flag when given, else
-/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (RFC 0049). A
+/// `OMNIGRAPH_SHUTDOWN_GRACE_SECONDS`, else 25 seconds (ADR 0049). A
 /// malformed environment value is an error only when the flag is absent.
 pub fn resolve_shutdown_grace(flag_seconds: Option<u64>) -> Result<std::time::Duration> {
     resolve_shutdown_grace_from(
@@ -335,7 +335,7 @@ fn resolve_shutdown_grace_from(
     }
 }
 
-/// The boot facts `GET /readyz` and `GET /graphs` report (RFC 0049), fixed
+/// The boot facts `GET /readyz` and `GET /graphs` report (ADR 0049), fixed
 /// for the life of the process.
 #[derive(Debug, Clone, Default)]
 pub struct BootWitness {
@@ -458,7 +458,7 @@ pub struct AppState {
     /// Bounded process-wide ownership for queued served-export bytes. The
     /// response body and detached producer jointly retain each reservation.
     export_transport: export_transport::ExportTransport,
-    /// What `/readyz` and `/graphs` report about the boot (RFC 0049).
+    /// What `/readyz` and `/graphs` report about the boot (ADR 0049).
     witness: Arc<BootWitness>,
     /// The index-coverage figure `/readyz` reports (a derived view).
     index_coverage: Arc<index_coverage::IndexCoverageView>,
@@ -1001,7 +1001,7 @@ impl AppState {
     }
 
     /// Attach the boot witness `/readyz` reports and the flag shutdown sets
-    /// (RFC 0049). `serve` calls this; a test may build its own.
+    /// (ADR 0049). `serve` calls this; a test may build its own.
     #[must_use]
     pub fn with_boot_witness(
         mut self,
@@ -1025,8 +1025,8 @@ impl AppState {
 
     /// The bytes one Blob put may store, inclusive: the process
     /// `write_max_bytes`, at most `BLOB_WRITE_MAX_BYTES`. A put takes no
-    /// request settings, so this is known before its body is read; ingress
-    /// reserves it and the route refuses a body past it.
+    /// request settings. Ingress reserves this much for an unknown length
+    /// and uses the declared size for a body that fits.
     pub(crate) fn blob_put_limit(&self) -> u64 {
         self.process_defaults
             .settings
@@ -1283,6 +1283,13 @@ impl ApiError {
         self
     }
 
+    /// Append guidance to the message; the code, details and completion
+    /// facts stay.
+    pub(crate) fn with_hint(mut self, hint: &str) -> Self {
+        self.message = format!("{}{hint}", self.message).into_boxed_str();
+        self
+    }
+
     /// HTTP 401, recording whether a bearer credential was presented so the
     /// response's challenge says which (RFC 6750 §3.1).
     pub(crate) fn unauthorized(
@@ -1470,10 +1477,8 @@ impl ApiError {
         )
     }
 
-    /// HTTP 429 Too Many Requests — actor exceeded their per-actor
-    /// admission cap (count or byte budget). Clients should respect the
-    /// `Retry-After` header. Mapped from `RejectReason::InFlightCountExceeded`
-    /// and `RejectReason::ByteBudgetExceeded`.
+    /// HTTP 429 Too Many Requests. The actor or server is at capacity.
+    /// Clients should respect the `Retry-After` header.
     pub fn too_many_requests(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::TooManyRequests, message)
     }
@@ -1982,7 +1987,11 @@ impl ApiError {
                     "precondition failed on branch '{branch}': expected head '{expected}' but current is {}",
                     actual.as_deref().unwrap_or("<absent>")
                 ),
-                api::PreconditionFailureOutput { expected, actual },
+                api::PreconditionFailureOutput {
+                    expected,
+                    actual,
+                    branch: Some(branch),
+                },
             ),
             OmniError::BlobWritePreconditionFailed { current_etag } => {
                 Self::blob_write_precondition_failed(current_etag)
@@ -2160,17 +2169,18 @@ impl ApiError {
         self.with_request_facts().into_judged_output()
     }
 
-    /// The output of one step's error, such as a merge's optional source
-    /// deletion, judged by that step alone: it may have taken effect only when
-    /// its own completion is uncertain.
+    /// The output of the error of a step that is a write of its own, such as a
+    /// merge's optional source deletion: judged as that write's own request
+    /// is, so a delete answers alike on its route and as a merge's step.
     pub(crate) fn into_step_output(self) -> ErrorOutput {
-        self.into_step().into_judged_output()
+        self.after_owned_write().into_judged_output()
     }
 
-    /// The facts of one step's error, judged by that step alone.
+    /// The facts of an embedded step's error, judged by that step alone: it may
+    /// have taken effect only when its completion is uncertain or an earlier
+    /// publication of its own stands, as the tombstone of a delete does.
     fn into_step(mut self) -> Self {
-        self.owned_write = self.completion_uncertain;
-        self.compound = false;
+        self.owned_write = self.completion_uncertain || self.compound;
         self
     }
 
@@ -2446,6 +2456,39 @@ mod api_error_tests {
             publish["disposition"],
             serde_json::json!({"effects": "none", "action": "refresh"}),
             "{publish}"
+        );
+
+        let after_a_tombstone =
+            || OmniError::manifest_writer_fenced("main", None, None, 1).after_earlier_publication();
+        let partial = serde_json::json!({"effects": "partial", "action": "refresh"});
+        let delete =
+            conflict_body(ApiError::from_omni(after_a_tombstone()).after_owned_write()).await;
+        assert_eq!(delete["code"], "writer_fenced", "{delete}");
+        assert_eq!(delete["disposition"], partial, "{delete}");
+        let step = ApiError::from_omni(after_a_tombstone()).into_step_output();
+        assert_eq!(
+            serde_json::to_value(step.disposition).unwrap(),
+            partial,
+            "a merge's deletion step reports its own earlier publication"
+        );
+        let embedded = engine_error_output(after_a_tombstone());
+        assert_eq!(
+            serde_json::to_value(embedded.disposition).unwrap(),
+            partial,
+            "an embedded merge judges its deletion step the same way"
+        );
+        let lost_commit =
+            || ApiError::from_omni(OmniError::RetryableCommitConflict("lost the commit".into()));
+        let request = lost_commit().after_owned_write().into_judged_output();
+        assert_eq!(
+            serde_json::to_value(request.disposition).unwrap(),
+            serde_json::json!({"effects": "unknown", "action": "reconcile"}),
+            "a typed failure that is no refusal may follow the request's write"
+        );
+        assert_eq!(
+            lost_commit().into_step_output().disposition,
+            request.disposition,
+            "a deletion step is a write of its own and answers as its request does"
         );
 
         let claim = conflict_body(ApiError::from_omni(OmniError::manifest_writer_fenced(
@@ -4041,7 +4084,7 @@ mod log_filter_tests {
                         super::api::HTTP_API_CONTRACT,
                     )
                     .header("content-type", "application/json")
-                    .body(axum::body::Body::from("{}"))
+                    .body(axum::body::Body::from(r#"{"expect_mutation":false}"#))
                     .unwrap(),
             )
             .await
@@ -4258,7 +4301,7 @@ async fn serve_config(
     oidc_identity_trust: Option<Arc<oidc_identity::OidcIdentityTrust>>,
     mcp: McpSettings,
 ) -> Result<()> {
-    // RFC 0049: the signal listener is installed before anything else, so
+    // ADR 0049: the signal listener is installed before anything else, so
     // the shutdown bound covers startup. On the signal it sets `draining`,
     // arms the watchdog thread, and releases the graceful shutdown.
     let draining = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -5126,7 +5169,7 @@ async fn shutdown_signal() {
     info!("shutdown signal received");
 }
 
-/// One absolute deadline on graceful shutdown (RFC 0049): in-flight work
+/// One absolute deadline on graceful shutdown (ADR 0049): in-flight work
 /// may finish until `grace` after the signal; then the process exits 2
 /// without claiming success. A zero grace is an immediate cutoff. The
 /// watchdog is an operating-system thread, not a task: a blocked executor,

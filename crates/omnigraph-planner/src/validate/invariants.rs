@@ -1,4 +1,4 @@
-//! The checks every accepted plan passes (RFC 0047, "Checks have explicit
+//! The checks every accepted plan passes (ADR 0047, "Checks have explicit
 //! boundaries"): binding and traversal identity, the eligibility predicates
 //! (every required conjunct placed, every placed conjunct required),
 //! correlated blocks, search identity and its declared approximation, the
@@ -344,11 +344,9 @@ impl Requirements {
         Ok(())
     }
 
-    /// Every written binding is read with its type: a node binding by a scan
-    /// (or a pushed-down count) of its node type, an edge binding by the
-    /// traversal that names it over its edge types; every traversal the query
-    /// writes runs once with its endpoints, edge selection, endpoint types,
-    /// hop bounds and edge binding, and no other traversal runs.
+    /// Every written binding is read with its type (a node by a scan or a
+    /// pushed-down count, an edge by the traversal naming it); every written
+    /// traversal runs once, in either orientation, and no other traversal runs.
     fn check_bindings(&self, plan: &PhysicalPlan, nodes: &[NodeId]) -> Result<(), ValidationError> {
         for (name, bound) in &self.bindings {
             let found = nodes.iter().any(|id| match (plan.node(*id), bound) {
@@ -407,11 +405,17 @@ impl Requirements {
                 continue;
             };
             let position = required.iter().position(|traversal| {
-                traversal.src == *src
+                let written = traversal.src == *src
                     && traversal.dst == *dst
                     && traversal.edges == *edges
                     && traversal.src_type == *src_type
-                    && traversal.dst_type == *dst_type
+                    && traversal.dst_type == *dst_type;
+                let reversed = traversal.src == *dst
+                    && traversal.dst == *src
+                    && traversal.edges.reversed() == *edges
+                    && traversal.src_type == *dst_type
+                    && traversal.dst_type == *src_type;
+                (written || reversed)
                     && traversal.min_hops == *min_hops
                     && traversal.max_hops == *max_hops
                     && traversal.edge_binding == *edge_binding
@@ -980,7 +984,7 @@ impl Requirements {
         Ok(())
     }
 
-    /// The final sort's comparator as RFC 0047 defines it: a ranking's score
+    /// The final sort's comparator as ADR 0047 defines it: a ranking's score
     /// (a fused ranking's `_rrf` descending) then the written keys; over a
     /// search-led aggregate or a `return distinct` the written keys then every
     /// group key not written, ascending; no sort where the query orders nothing.
@@ -1155,7 +1159,7 @@ impl Requirements {
         Ok(())
     }
 
-    /// The sort's metadata keys complete its comparator as RFC 0047 defines:
+    /// The sort's metadata keys complete its comparator as ADR 0047 defines:
     /// every written binding's identity (`@type` then `@id` for a selected
     /// edge) in binding-name order, ascending, nulls first. Three planner
     /// omissions are comparator equivalences and accepted: a key the
@@ -1237,7 +1241,7 @@ impl Requirements {
     }
 }
 
-/// The adaptive search policies the plan declares (RFC 0047, "Execution and
+/// The adaptive search policies the plan declares (ADR 0047, "Execution and
 /// replay use the same acceptance path"): every `nearest` scan's probe
 /// ladder terminates and keeps its correctness fallbacks, and every
 /// pre-pass draws its eligible set from required first hops, feeds only the

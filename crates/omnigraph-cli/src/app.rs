@@ -194,7 +194,7 @@ impl Write for StartedOutput<'_> {
 
 /// `evidence` classifies a data command's failure; `observed` only decides
 /// whether another command's refused `--as` assertion exits 4.
-fn finish(
+pub(crate) fn finish(
     result: Result<Completion>,
     evidence: Option<command_outcome::Evidence>,
     observed: Option<command_outcome::Evidence>,
@@ -316,6 +316,19 @@ fn finish(
             return Err(UndeliveredFailure { failure, delivery }.into());
         }
         return Ok(Completion::exit(failure.exit));
+    }
+    if error
+        .downcast_ref::<managed::Failure>()
+        .is_some_and(managed::Failure::has_auth_recovery)
+    {
+        let failure = error.downcast::<managed::Failure>()?;
+        if let Some(format) = machine {
+            let (body, exit) = failure.into_document();
+            write_machine(&body, format, stdout)?;
+            stdout.flush()?;
+            return Ok(Completion::exit(exit));
+        }
+        return Ok(Completion::exit(failure.emit(false, stdout, stderr)?));
     }
     let actor_refused = observed
         .as_ref()
@@ -555,6 +568,7 @@ async fn run_resolved(
             api.as_deref().unwrap_or("https://platform.omnigraph.dev"),
             organization.as_deref(),
             onboarding_choice(stdin, stdin_is_terminal, *json),
+            *json,
             stdout,
             stderr,
         )
@@ -577,7 +591,6 @@ async fn run_resolved(
                     | Command::Index {
                         command: IndexCommand::Build(_) | IndexCommand::Rebuild(_),
                     }
-                    | Command::RebuildFullTextIndexes(_)
             );
         let drops_commit = matches!(
             cli.command,
@@ -621,13 +634,32 @@ async fn run_resolved(
         } else {
             cli.graph.as_deref()
         };
-        scope::report(
-            &operator,
-            target,
-            graph,
-            scope::command_write_scope(&cli.command),
-            stderr,
-        )?;
+        if let Command::Login { json: false, .. } = cli.command
+            && let targets::TargetBinding::Managed(binding) = &target.binding
+            && binding.cluster.is_none()
+        {
+            let source = if cli.profile.is_some() {
+                "explicit"
+            } else {
+                "default"
+            };
+            writeln!(
+                stderr,
+                "profile {} ({source}) on {} · organization {}",
+                target.label(),
+                binding.api,
+                binding.organization_id.as_deref().unwrap_or("unselected")
+            )?;
+            stderr.flush()?;
+        } else {
+            scope::report(
+                &operator,
+                target,
+                graph,
+                scope::command_write_scope(&cli.command),
+                stderr,
+            )?;
+        }
     }
     let transports = crate::operator_routing::Transports::capture(&operator, target.as_ref())?;
     crate::operator_routing::TRANSPORTS
@@ -679,13 +711,17 @@ async fn dispatch(
         reader: stdin,
         is_terminal: stdin_is_terminal,
     };
-    if let Some(targets::ResolvedTarget {
-        binding: targets::TargetBinding::Managed(binding),
-        ..
-    }) = &target
+    if let Some(selected) = &target
+        && let targets::TargetBinding::Managed(binding) = &selected.binding
     {
-        if let Some(result) = managed::dispatch(&cli, binding, &operator, &mut input, stderr).await
+        if let Some(mut result) =
+            managed::dispatch(&cli, binding, &operator, &mut input, stderr).await
         {
+            match cli.command {
+                Command::Login { .. } => result.render_login(selected.label()),
+                Command::Logout { .. } => result.render_logout(selected.label()),
+                _ => {}
+            }
             return Ok(Completion::exit(result.emit(stdout, stderr)?));
         }
     }
@@ -1010,21 +1046,6 @@ async fn dispatch(
         Command::Index { command } => {
             return commands::maintenance::run_index(
                 command,
-                commands::maintenance::MaintenanceScope {
-                    operator: &operator,
-                    target: required_target(),
-                    graph: cli.graph.as_deref(),
-                    actor: cli.as_actor.as_deref(),
-                    yes: cli.yes,
-                },
-                stdout,
-                stderr,
-            )
-            .await;
-        }
-        Command::RebuildFullTextIndexes(args) => {
-            return commands::maintenance::run_full_text_rebuild(
-                args,
                 commands::maintenance::MaintenanceScope {
                     operator: &operator,
                     target: required_target(),

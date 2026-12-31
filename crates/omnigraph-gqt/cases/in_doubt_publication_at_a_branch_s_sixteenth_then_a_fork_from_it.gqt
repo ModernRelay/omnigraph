@@ -1,0 +1,99 @@
+# issue: none
+# notes: side's sixteenth publication, whose entry carries the branch's whole row set, loses its acknowledgement and
+# notes: its read-back and answers in doubt. Main is written, then a branch is started from side. The insert landed:
+# notes: the fork merges back into side over a later write, and a restart keeps every row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- mutate
+branch create side
+--- expect ok
+
+--- loop $i 1 16
+--- mutate branch: side
+query bump($n: I32) { update Person set { age: $n } where name = "alice" }
+--- params
+{"n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate branch: side
+query in_doubt() { insert Person { name: "d", age: 100 } }
+--- expect error: outcome is in doubt
+
+--- mutate
+query on_main() { insert Person { name: "m", age: 200 } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+branch create later from side
+--- expect ok
+
+--- mutate branch: side
+query after_the_fork() { insert Person { name: "n", age: 300 } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate branch: later
+query on_later() { insert Person { name: "l", age: 400 } }
+--- expect affected: nodes=1 edges=0
+
+--- query branch: later
+query later_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 15}
+{"p.name": "d", "p.age": 100}
+{"p.name": "l", "p.age": 400}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- mutate
+branch merge later into side
+--- expect outcome: merged
+
+--- restart
+
+--- query branch: side
+query cold_side_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 15}
+{"p.name": "d", "p.age": 100}
+{"p.name": "n", "p.age": 300}
+{"p.name": "l", "p.age": 400}
+--- expect shape
+p.name: String
+p.age: I32
+
+--- query
+query cold_main_rows() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.name": "alice", "p.age": 0}
+{"p.name": "m", "p.age": 200}
+--- expect shape
+p.name: String
+p.age: I32

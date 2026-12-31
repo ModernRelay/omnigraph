@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::SUITE_FORMAT_VERSION;
-use crate::case::{ValidatedCase, load_case};
+use crate::case::load_case;
+use crate::gqt_case::PlannedGqt;
 use crate::model::{
     Diagnostic, ValidationOutcome, declared_version, read_yaml_file, strict_yaml, valid_kebab_id,
 };
@@ -35,7 +36,7 @@ pub struct SuiteRunV1 {
 pub struct ResolvedRun {
     pub case_path: PathBuf,
     pub repetitions: u32,
-    pub case: ValidatedCase,
+    pub case: PlannedGqt,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -158,7 +159,7 @@ pub fn validate_suite(suite: SuiteV1) -> ValidationOutcome<SuiteV1> {
 ///
 /// The suite must be directly inside `<catalog>/suites`. Case references remain
 /// relative to the suite file, but their canonical targets must stay inside
-/// `<catalog>/cases`. Canonical paths, human case ids, and full point ids must
+/// `<catalog>/cases`. Canonical paths, case IDs and planned experiment identities must
 /// each be unique.
 pub fn load_suite(path: &Path) -> ValidationOutcome<ResolvedSuite> {
     if path.is_dir() {
@@ -348,23 +349,23 @@ fn reject_duplicate_identity(
     let mut points: BTreeMap<&str, usize> = BTreeMap::new();
     for (loaded_index, run) in runs.iter().enumerate() {
         let source_index = source_indices[loaded_index];
-        if let Some(first) = ids.insert(run.case.id(), source_index) {
+        if let Some(first) = ids.insert(&run.case.definition.id, source_index) {
             diagnostics.push(Diagnostic::error(
                 "duplicate_case_id",
                 format!("runs[{source_index}].case"),
                 format!(
                     "case id '{}' is already used by runs[{first}]",
-                    run.case.id()
+                    run.case.definition.id
                 ),
             ));
         }
-        if let Some(first) = points.insert(run.case.planned_identity(), source_index) {
+        if let Some(first) = points.insert(&run.case.planned_sha256, source_index) {
             diagnostics.push(Diagnostic::error(
                 "duplicate_point_id",
                 format!("runs[{source_index}].case"),
                 format!(
-                    "point id '{}' is already used by runs[{first}]",
-                    run.case.planned_identity()
+                    "planned experiment '{}' is already used by runs[{first}]",
+                    run.case.planned_sha256
                 ),
             ));
         }
@@ -445,22 +446,15 @@ fn load_suite_directory(path: &Path) -> ValidationOutcome<ResolvedSuite> {
 mod tests {
     use super::*;
 
-    const CASE: &str = r#"
-version: 1
-id: base-case
-scenario: branch-merge-v1
-fixture:
-  builder: { kind: synthetic-branch-merge, version: 3, seed: 0 }
-  data: { provenance: synthetic, tables: 8, rows_per_table: 1000, payload_bytes: 64, column_shape: scalars, topology_skew: uniform }
-  state: { aging: bulk-loaded, indexes: [], deletion_history: none, compaction_recency: not-optimized, history_depth: 21 }
-workload: { delta_rows_per_side: 50, diverged_tables: 4, arrival: unscheduled-single-shot, clients: 1, read_write_mix: write-heavy, contention: distinct-key }
-environment:
-  backend: { kind: local-fs, filesystem: apfs, storage_class: nvme-ssd }
-  network_position: same-host
-  execution: embedded
-  cache_condition: { process: fresh-per-repetition, engine: warmed-by-program, page_cache: program-conditioned, program: branch-merge-read-set-v1, iterations: 1 }
-protocol: { deadline_seconds: 60, attribution: per-phase, schedule: manual, reset: plain-copy, timer: monotonic }
-"#;
+    fn tiny_case() -> (tempfile::TempDir, String) {
+        let (directory, catalog) = crate::catalog_tests::setup();
+        let mut case = catalog.plan("custom-tiny-read").unwrap().definition;
+        case.fixture = crate::gqt_case::GqtFixture::Dataset {
+            path: "../fixtures/tiny_graph.gqt".into(),
+        };
+        case.workload.queries = "../workloads/tiny_read.gqt".into();
+        (directory, yaml_serde::to_string(&case).unwrap())
+    }
 
     fn suite(case: &str, repetitions: u32) -> String {
         format!(
@@ -478,24 +472,27 @@ protocol: { deadline_seconds: 60, attribution: per-phase, schedule: manual, rese
 
     #[test]
     fn resolves_relative_cases_and_keeps_quantity_outside_identity() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, case) = tiny_case();
         let (cases, suites) = catalog(dir.path());
-        fs::write(cases.join("base.yaml"), CASE).unwrap();
+        fs::write(cases.join("base.yaml"), &case).unwrap();
         let suite_path = suites.join("smoke.yaml");
         fs::write(&suite_path, suite("../cases/base.yaml", 5)).unwrap();
         let five = load_suite(&suite_path).into_result().unwrap();
         fs::write(&suite_path, suite("../cases/base.yaml", 20)).unwrap();
         let twenty = load_suite(&suite_path).into_result().unwrap();
-        assert_eq!(five.runs[0].case.point_id(), twenty.runs[0].case.point_id());
+        assert_eq!(
+            five.runs[0].case.planned_sha256,
+            twenty.runs[0].case.planned_sha256
+        );
         assert_eq!(five.runs[0].repetitions, 5);
         assert_eq!(twenty.runs[0].repetitions, 20);
     }
 
     #[test]
     fn rejects_duplicate_paths_after_resolution() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, case) = tiny_case();
         let (cases, suites) = catalog(dir.path());
-        fs::write(cases.join("case.yaml"), CASE).unwrap();
+        fs::write(cases.join("case.yaml"), &case).unwrap();
         let suite_path = suites.join("suite.yaml");
         fs::write(
             &suite_path,
@@ -513,17 +510,17 @@ protocol: { deadline_seconds: 60, attribution: per-phase, schedule: manual, rese
 
     #[test]
     fn rejects_duplicate_case_and_point_ids_independently() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, case) = tiny_case();
         let (cases, suites) = catalog(dir.path());
-        fs::write(cases.join("a.yaml"), CASE).unwrap();
+        fs::write(cases.join("a.yaml"), &case).unwrap();
         fs::write(
             cases.join("same-id.yaml"),
-            CASE.replace("delta_rows_per_side: 50", "delta_rows_per_side: 51"),
+            case.replace("attribution: per-phase", "attribution: off"),
         )
         .unwrap();
         fs::write(
             cases.join("same-point.yaml"),
-            CASE.replace("id: base-case", "id: another-case"),
+            case.replace("id: custom-tiny-read", "id: another-case"),
         )
         .unwrap();
         let suite_path = suites.join("suite.yaml");
@@ -537,8 +534,7 @@ protocol: { deadline_seconds: 60, attribution: per-phase, schedule: manual, rese
             .into_iter()
             .map(|diagnostic| diagnostic.code)
             .collect();
-        assert!(codes.contains(&"duplicate_case_id".to_string()));
-        assert!(codes.contains(&"duplicate_point_id".to_string()));
+        assert_eq!(codes, ["duplicate_case_id", "duplicate_point_id"]);
     }
 
     #[test]
@@ -585,7 +581,7 @@ protocol: { deadline_seconds: 60, attribution: per-phase, schedule: manual, rese
         let outside_cases = dir.path().join("outside-cases");
         fs::create_dir_all(&suites).unwrap();
         fs::create_dir_all(&outside_cases).unwrap();
-        fs::write(outside_cases.join("base.yaml"), CASE).unwrap();
+        fs::write(outside_cases.join("base.yaml"), "not: [valid").unwrap();
         symlink(&outside_cases, catalog_root.join("cases")).unwrap();
         let suite_path = suites.join("escape.yaml");
         fs::write(&suite_path, suite("../cases/base.yaml", 5)).unwrap();

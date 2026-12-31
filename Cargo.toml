@@ -9,7 +9,6 @@ members = [
     "crates/omnigraph-catalog",
     "crates/omnigraph-planner",
     "crates/omnigraph",
-    "crates/omnigraph-reference-engine",
     "crates/omnigraph-cli",
     "crates/omnigraph-config",
     "crates/omnigraph-api-types",
@@ -23,6 +22,7 @@ members = [
     "crates/omnigraph-gqt",
     "crates/omnigraph-gqt-core",
     "crates/omnigraph-gqt-served",
+    "crates/omnigraph-workspace-hack",
     "skills",
     "tools/omnigraph-vocabulary-guard",
 ]
@@ -72,8 +72,9 @@ lance-namespace = "=15.0.0"
 # compiled a second Lance/DataFusion world beside the two-feature one above.
 lance-namespace-impls = { version = "=15.0.0", default-features = false }
 lance-table = "=15.0.0"
+lance-table-runtime = { version = "=15.0.0", default-features = false }
 # Persistent FTS certificates identify this analyzer generation. A change needs
-# the RFC 0043 compatibility audit, not just a transitive lockfile refresh.
+# the ADR 0043 compatibility audit, not just a transitive lockfile refresh.
 lance-tokenizer = "=15.0.0"
 frostem = { version = "=1.20260821.3", default-features = false }
 stop-words = { version = "=0.10.0", default-features = false }

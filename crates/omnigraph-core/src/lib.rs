@@ -10,6 +10,7 @@
 // future Lance bumps stop needing this.
 #![recursion_limit = "256"]
 
+pub mod branch_base;
 pub mod branch_control;
 pub mod branch_names;
 pub mod dataset_index;
@@ -18,6 +19,7 @@ pub mod dst_gate;
 pub mod dst_ids;
 pub mod error;
 pub mod fts_compat;
+pub mod fts_fuzzy;
 pub mod graph_commit_id;
 pub mod handle_cache;
 pub mod instrumentation;

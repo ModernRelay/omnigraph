@@ -4,9 +4,10 @@
 //!
 //! [`DEFINITIONS`] is the list; [`SettingId`] has one variant and
 //! [`SessionSettings`] one field per row, and the unit tests hold the three
-//! equal in both directions. [`SessionSettings`] carries one further field,
-//! `traversal`, which no row names: it is a harness knob reached only through
-//! [`SessionSettings::with_traversal`]. Scope is not checked here: whether a `process`
+//! equal in both directions. [`SessionSettings`] carries two further fields,
+//! `traversal` and `pins`, which no row names: they are harness knobs reached
+//! only through [`SessionSettings::with_traversal`] and
+//! [`SessionSettings::with_pins`]. Scope is not checked here: whether a `process`
 //! setting may be set depends on the door, so the door calls
 //! [`SettingId::refuse_from_request`].
 
@@ -107,7 +108,7 @@ pub const DEFINITIONS: &[SettingSpec] = &[
         scope: SettingScope::Request,
         env: "OMNIGRAPH_ANN_NPROBES",
         limits: &[],
-        doc: "the partition cap per index delta of a `nearest` scan; `0` is no cap",
+        doc: "the partition cap per index delta of a `nearest` scan; `0` searches every partition",
     },
     SettingSpec {
         name: "stage_write_concurrency",
@@ -339,6 +340,43 @@ pub enum Traversal {
     Csr,
 }
 
+/// One cost decision a harness fixes before planning: the pass whose rule it
+/// replaces, the bindings that key the decision, and the choice, each spelled
+/// as the explain document spells it. No definition row names it: see
+/// [`SessionSettings::with_pins`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionPin {
+    pub pass: String,
+    pub bindings: Vec<String>,
+    pub choice: String,
+}
+
+impl DecisionPin {
+    /// Which of `choices` `pins` fix for the decision of `pass` at `bindings`:
+    /// `None` when no pin names that decision, or its choice is none of them.
+    pub fn choice_among(
+        pins: &[DecisionPin],
+        pass: &str,
+        bindings: &[&str],
+        choices: &[&str],
+    ) -> Option<usize> {
+        let pin = pins.iter().find(|pin| {
+            pin.pass == pass
+                && pin
+                    .bindings
+                    .iter()
+                    .map(String::as_str)
+                    .eq(bindings.iter().copied())
+        })?;
+        choices.iter().position(|choice| *choice == pin.choice)
+    }
+
+    /// The key a plan's `assumptions.settings` lists a taken pin under.
+    pub fn setting_key(pass: &str, bindings: &[&str]) -> String {
+        format!("pin.{pass}.{}", bindings.join("."))
+    }
+}
+
 /// `engine`: the route a read query runs on. `V2`, the plan runner, is the
 /// only value; a later engine version is a new variant.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -438,6 +476,7 @@ pub const STORED_QUERY_CARRIES_NO_SETTINGS: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSettings {
     traversal: Traversal,
+    pins: Vec<DecisionPin>,
     engine: Engine,
     rrf_plan: RrfPlan,
     merge_lineage: MergeLineage,
@@ -458,6 +497,7 @@ impl Default for SessionSettings {
     fn default() -> Self {
         let mut settings = SessionSettings {
             traversal: Traversal::Auto,
+            pins: Vec::new(),
             engine: Engine::V2,
             rrf_plan: RrfPlan::Auto,
             merge_lineage: MergeLineage::On,
@@ -631,6 +671,17 @@ impl SessionSettings {
         self.traversal
     }
 
+    /// A harness knob like [`Self::with_traversal`]: the cost decisions a GQT
+    /// `--- pin` section fixes for one step, each taken in place of its rule.
+    pub fn with_pins(mut self, pins: Vec<DecisionPin>) -> Self {
+        self.pins = pins;
+        self
+    }
+
+    pub fn pins(&self) -> &[DecisionPin] {
+        &self.pins
+    }
+
     pub fn engine(&self) -> Engine {
         self.engine
     }
@@ -647,7 +698,7 @@ impl SessionSettings {
         self.change_lineage
     }
 
-    /// The probe cap; `None` is no cap (spelled `0`).
+    /// The probe cap; `None` searches every partition (spelled `0`).
     pub fn ann_nprobes(&self) -> Option<usize> {
         self.ann_nprobes
     }

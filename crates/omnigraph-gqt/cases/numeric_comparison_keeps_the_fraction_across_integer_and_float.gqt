@@ -1,6 +1,6 @@
 # issue: none
 # notes: An I64 column or literal compared with a fractional F64 keeps the fraction on every arm:
-# notes: the projection, its swapped operands, an assignment constant and the pushed scan filter agree.
+# notes: projection, swapped operands, assignment, pushed filters and a negated column comparison agree.
 
 --- runner
 timeout_ms: 10000
@@ -14,11 +14,12 @@ environments:
 node Person {
     slug: String @key
     age: I64
+    score: F64
     adult: Bool
 }
 
 --- seed
-{"type":"Person","data":{"slug":"a","age":2,"adult":true}}
+{"type":"Person","data":{"slug":"a","age":2,"score":2.7,"adult":true}}
 
 --- query
 set engine = v2;
@@ -90,3 +91,14 @@ query pushed_mutation() {
 }
 
 --- expect affected: nodes=0 edges=0
+
+--- query
+query negated_column_comparison() {
+    match { $p: Person  not { $p.age < $p.score } }
+    return { $p.slug }
+}
+
+--- expect unordered
+
+--- expect shape
+p.slug: String

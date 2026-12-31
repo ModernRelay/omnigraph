@@ -1,9 +1,7 @@
 pub mod coerce;
-mod erase;
 pub mod fold;
 pub mod load;
 pub(crate) mod lower;
-pub mod untyped;
 pub(crate) mod validate;
 pub mod write;
 
@@ -362,9 +360,6 @@ impl SubqueryPredicate {
 
     pub fn is_existence_test(&self) -> bool {
         self.existence().is_some()
-    }
-    pub fn is_not_exists(&self) -> bool {
-        self.existence() == Some(false)
     }
 }
 

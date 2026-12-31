@@ -121,8 +121,8 @@ pub(crate) async fn catalogue_schema(
     let scope = state.catalogue_scope(None)?;
     Ok(Json(SchemaOutput {
         schema_source: String::new(),
-        system_columns: Some(scope.catalog().system_columns.into()),
-        catalogue_source: Some(scope.schema_source()),
+        system_columns: scope.catalog().system_columns.into(),
+        catalogue_source: scope.schema_source(),
     }))
 }
 

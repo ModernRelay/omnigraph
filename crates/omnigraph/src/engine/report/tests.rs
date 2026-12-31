@@ -507,6 +507,45 @@ fn ann_diagnostics_join_attempts_without_changing_search_decisions() {
     }
 }
 
+/// Rust and not `.gqt`: no case orders the records of two operators that ran
+/// side by side. A pass folds by node, each node's records in the order made.
+#[test]
+fn run_time_choices_fold_by_node_within_each_pass() {
+    use crate::engine::operators::RunChoice;
+
+    let hop = |hop: u32, switched: bool| RunChoice::ExpandHop {
+        hop,
+        observed_frontier: 12,
+        prev_frontier: 1,
+        remaining_hops: 2,
+        csr_ready: false,
+        switched,
+    };
+    let refused = RunChoice::BuildRefused {
+        refused_bytes: 9,
+        limit_bytes: 8,
+    };
+    let mut report = ExecutionReport::default();
+    report.choose(0, vec![(4, hop(2, false)), (1, refused), (4, hop(3, true))]);
+    report.choose(2, vec![(1, refused)]);
+    let hopped = |hop: u32, switched: bool| {
+        serde_json::json!({"id": 4, "rung": 0, "switch": "expand_hop", "hop": hop,
+            "observed_frontier": 12, "prev_frontier": 1, "remaining_hops": 2,
+            "csr_ready": false, "switched": switched})
+    };
+    let refusal = |rung: usize| {
+        serde_json::json!({"id": 1, "rung": rung, "switch": "build_refused",
+            "refused_bytes": 9, "limit_bytes": 8})
+    };
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        serde_json::json!({
+            "rows": [],
+            "switches": [refusal(0), hopped(2, false), hopped(3, true), refusal(2)],
+        })
+    );
+}
+
 /// The scan of binding `binding` and the join (`CrossJoin` or
 /// `ContainsJoin`) whose right side it is.
 fn right_scan_of_the_join(run: &Captured, binding: &str) -> (NodeId, NodeId) {

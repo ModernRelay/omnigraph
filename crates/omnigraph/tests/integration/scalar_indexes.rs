@@ -1,5 +1,4 @@
-//! Coverage for `build_indices_on_dataset_for_catalog`'s per-property index
-//! dispatch: which scalar/vector index each `@index`/`@key` column gets.
+//! Index dispatch for each declared `@index` and `@key` property.
 //!
 //! The observable signal is `SnapshotDataset::index_coverage`, which
 //! reports `Indexed` only when a BTREE covers the column (the same helper the

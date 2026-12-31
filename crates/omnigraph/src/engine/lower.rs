@@ -42,11 +42,11 @@ use omnigraph_planner::{
 use super::adapters::{GqProjectionExpr, LoweringId, Projected};
 use super::exact_aggregate::{EXACT_CARRIER, ExactIntegerUdaf};
 use super::operators::{
-    AntiJoinMaskExec, ArmOrder, CatalogueExec, ContainsJoinExec, CrossJoinExec, CsvSourceExec,
-    ExpandExec, ExpandExecution, ExpandStep, FilterExec, GraphEnv, HashJoinExec, HydrateExec,
-    KeptByKeys, LanceFragmentSink, LimitExec, LookupSpec, MetadataCountExec, OuterReferenceExec,
-    OuterSlot, ProjectionExec, RankFuseExec, RuntimeFilterSlot, ScanExec, ScanSource, SortExec,
-    SortKey, ValidateExec, fresh_tag_column, tagged_schema,
+    AntiJoinMaskExec, ArmOrder, CatalogueExec, Choices, ContainsJoinExec, CrossJoinExec,
+    CsvSourceExec, ExpandExec, ExpandExecution, ExpandStep, FilterExec, GraphEnv, HashJoinExec,
+    HydrateExec, KeptByKeys, LanceFragmentSink, LimitExec, LookupSpec, MetadataCountExec,
+    OuterReferenceExec, OuterSlot, PassChoices, ProjectionExec, RankFuseExec, RuntimeFilterSlot,
+    ScanExec, ScanSource, SortExec, SortKey, ValidateExec, fresh_tag_column, tagged_schema,
 };
 use super::*;
 use crate::loader::LoadMode;
@@ -80,6 +80,9 @@ pub(super) struct Lowered {
     /// What each nearest scan reported in this pass, by plan node: the
     /// overfetch ladder's input and the run's probe decisions.
     pub(super) report: Arc<Mutex<ScanReports>>,
+    /// The run-time choices the pass's operators made at their declared
+    /// switches.
+    pub(super) choices: Arc<PassChoices>,
     /// The in-memory filter applications of the tree, one per conjunct.
     in_memory_filters: usize,
 }
@@ -208,6 +211,7 @@ impl<'a> Lowering<'a> {
             root,
             operators: walk.operators,
             report: walk.report,
+            choices: walk.choices,
             in_memory_filters: walk.in_memory_filters,
         })
     }
@@ -242,6 +246,7 @@ impl<'a> Lowering<'a> {
                     property: ranked.property.clone(),
                     vector: vector.clone(),
                     k: rung.map_or(k, |rung| rung.k),
+                    ties: self.boundary_ties(spec.binding.as_deref(), ranked),
                 });
                 mode.ann_probe_budget = match rung {
                     Some(rung) => rung.maximum,
@@ -261,6 +266,32 @@ impl<'a> Lowering<'a> {
             }
         }
         Ok(mode)
+    }
+
+    /// Who chooses between the rows tied at the last place of `binding`'s
+    /// `nearest` window: the scan where the binding's id decides next (the
+    /// query's `Sort` holds no key between, or no `Sort` orders the ranked
+    /// rows because a fusion or an aggregate takes the window whole), and the
+    /// `Sort` above otherwise.
+    fn boundary_ties(&self, binding: Option<&str>, ranked: &RankedAccess) -> BoundaryTies {
+        let sorted_by_more = self.plan.live().any(|(_, node)| {
+            matches!(node, PhysicalNode::Sort { order_by, tiebreak, .. }
+            if order_by.len() > 1
+                || tiebreak.first().is_some_and(|key| {
+                    key.property.as_deref() != Some(IDENTITY_MEMBER)
+                        || Some(key.binding.as_str()) != binding
+                }))
+        });
+        let window_is_the_input = ranked.scope != RankScope::Order
+            || self
+                .plan
+                .live()
+                .any(|(_, node)| matches!(node, PhysicalNode::Aggregate { .. }));
+        if sorted_by_more && !window_is_the_input {
+            BoundaryTies::Keep
+        } else {
+            BoundaryTies::CutById
+        }
     }
 
     /// The type, binding and projection a scan of `spec` reads, the part of
@@ -508,6 +539,7 @@ struct Walk<'l, 'a> {
     pass: &'l Pass,
     scope: Scope,
     report: Arc<Mutex<ScanReports>>,
+    choices: Arc<PassChoices>,
     outers: Vec<OuterScope>,
     operators: HashMap<NodeId, Plan>,
     in_memory_filters: usize,
@@ -536,6 +568,7 @@ impl<'l, 'a> Walk<'l, 'a> {
                 ctx: Arc::new(ProjectionContext::for_plan(lowering.catalog, lowering.plan)),
             },
             report: Arc::new(Mutex::new(ScanReports::new())),
+            choices: Arc::default(),
             outers: Vec::new(),
             operators: HashMap::new(),
             in_memory_filters: 0,
@@ -737,7 +770,8 @@ impl Lower for Walk<'_, '_> {
             ))
             .into());
         }
-        let join = HashJoinExec::try_new(probe, build, fields.fallback, lookup)?;
+        let choices = Choices::of(id, &self.choices);
+        let join = HashJoinExec::try_new(probe, build, fields.fallback, lookup, choices)?;
         self.built(id, join)
     }
 
@@ -882,7 +916,7 @@ impl Lower for Walk<'_, '_> {
             frontier_estimate: fields.frontier_estimate,
         };
         let env = self.scope.env("a traversal")?;
-        let expand = ExpandExec::try_new(input, step, env)?;
+        let expand = ExpandExec::try_new(input, step, env, Choices::of(id, &self.choices))?;
         self.built(id, expand)
     }
 
@@ -960,6 +994,7 @@ impl Lower for Walk<'_, '_> {
             kept_by_keys,
             Arc::clone(self.lowering.catalog),
             Arc::clone(self.lowering.graph_index),
+            Choices::of(id, &self.choices),
         );
         self.built(id, mask)
     }

@@ -3,7 +3,6 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::body::Bytes;
 use axum::extract::{RawQuery, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
@@ -387,6 +386,12 @@ fn bounded_result<T: Serialize>(value: &T) -> Result<Encoded, ApiError> {
     Ok(Encoded::new(value))
 }
 
+async fn bounded_page(response: Response) -> Result<Encoded, ApiError> {
+    Encoded::from_json_body(response.into_body())
+        .await
+        .map_err(|_| ApiError::internal("change page delivery failed"))
+}
+
 /// One tool call's work, in its own allocation.
 type ToolFuture<'a> =
     std::pin::Pin<Box<dyn Future<Output = Result<Encoded, ApiError>> + Send + 'a>>;
@@ -483,13 +488,13 @@ impl ServerHost {
                                 "query needs `query` (GQ source) or `name` (a stored read)",
                             )
                         })?;
-                        let body = serde_json::to_vec(&InvokeStoredQueryRequest {
+                        let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: None,
                             snapshot: args.snapshot,
-                            expect_mutation: Some(false),
-                        })
-                        .map_err(|_| ApiError::bad_request("invalid query parameters"))?;
+                            expect_mutation: false,
+                        });
                         let output = handlers::server_invoke_query(
                             state(),
                             Extension(handle),
@@ -497,7 +502,7 @@ impl ServerHost {
                             Some(Extension(actor)),
                             ApiPath(QueryNamePath { query_name: name }),
                             HeaderMap::new(),
-                            Bytes::from(body),
+                            request,
                         )
                         .await?;
                         return bounded_result(&output.0);
@@ -516,7 +521,10 @@ impl ServerHost {
                         ApiJson(request),
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    match output {
+                        handlers::ReadDispatch::Rows(rows) => bounded_result(&rows),
+                        handlers::ReadDispatch::Page(page) => bounded_page(page).await,
+                    }
                 })
                 .await
             }
@@ -620,7 +628,7 @@ impl ServerHost {
                         RawQuery(query),
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_page(output).await
                 })
                 .await
             }
@@ -642,7 +650,7 @@ impl ServerHost {
                         RawQuery(query),
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_page(output).await
                 })
                 .await
             }
@@ -663,7 +671,7 @@ impl ServerHost {
                         RawQuery(query),
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_page(output).await
                 })
                 .await
             }
@@ -684,7 +692,7 @@ impl ServerHost {
                         RawQuery(query),
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_page(output).await
                 })
                 .await
             }
@@ -755,13 +763,13 @@ impl ServerHost {
                                 "mutate needs `query` (GQ source) or `name` (a stored mutation)",
                             )
                         })?;
-                        let body = serde_json::to_vec(&InvokeStoredQueryRequest {
+                        let request = ApiJson(InvokeStoredQueryRequest {
                             params: args.params.map(Value::Object),
                             branch: args.branch,
+                            from: args.from,
                             snapshot: None,
-                            expect_mutation: Some(true),
-                        })
-                        .map_err(|_| ApiError::bad_request("invalid mutation parameters"))?;
+                            expect_mutation: true,
+                        });
                         let path = ApiPath(QueryNamePath { query_name: name });
                         let output = match precondition {
                             Some(headers) => {
@@ -772,7 +780,7 @@ impl ServerHost {
                                     Some(Extension(actor)),
                                     path,
                                     headers,
-                                    Bytes::from(body),
+                                    request,
                                 )
                                 .await?
                             }
@@ -784,7 +792,7 @@ impl ServerHost {
                                     Some(Extension(actor)),
                                     path,
                                     HeaderMap::new(),
-                                    Bytes::from(body),
+                                    request,
                                 )
                                 .await?
                             }
@@ -796,6 +804,7 @@ impl ServerHost {
                         "name": args.name,
                         "params": args.params,
                         "branch": args.branch,
+                        "from": args.from,
                     }))?);
                     let output = match precondition {
                         Some(headers) => {
@@ -834,17 +843,22 @@ impl ServerHost {
                         from: args.from,
                         mode: args.mode.parse().map_err(ApiError::bad_request)?,
                         data: args.data,
-                        check: args.check,
                     };
-                    let output = handlers::server_load(
-                        state(),
-                        Extension(handle),
-                        Extension(ingress),
-                        Some(Extension(actor)),
-                        ApiJson(request),
+                    let route = if args.check.unwrap_or(false) {
+                        handlers::LoadRoute::Check
+                    } else {
+                        handlers::LoadRoute::Write
+                    };
+                    let output = handlers::run_json_load(
+                        route,
+                        self.state.clone(),
+                        handle,
+                        ingress,
+                        Some(&actor),
+                        request,
                     )
                     .await?;
-                    bounded_result(&output.0)
+                    bounded_result(&output)
                 })
                 .await
             }
@@ -1336,6 +1350,29 @@ mod tests {
         assert!(message.contains("128 KiB read budget"), "{message}");
         assert!(message.contains("Narrow the read"), "{message}");
         assert!(message.contains("`limit`"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn change_page_obeys_the_tool_result_limit_and_stops_on_failure() {
+        use axum::body::Body;
+        use futures::stream;
+        for extra in [0, 1] {
+            let inner = "x".repeat(omnigraph_mcp::RESULT_BYTES - 2 + extra);
+            let encoded = serde_json::to_vec(&inner).unwrap();
+            let chunks = encoded
+                .chunks(32 * 1024)
+                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                .collect::<Vec<_>>();
+            let output = bounded_page(Response::new(Body::from_stream(stream::iter(chunks))))
+                .await
+                .unwrap();
+            assert_eq!(output, Encoded::new(&inner));
+        }
+        let broken = Body::from_stream(stream::iter([
+            Ok("[]"),
+            Err(std::io::Error::other("lost frame")),
+        ]));
+        assert!(bounded_page(Response::new(broken)).await.is_err());
     }
 
     /// A DTO or an error body past the memory cap is not kept: the protocol

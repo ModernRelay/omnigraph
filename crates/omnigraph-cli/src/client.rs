@@ -257,7 +257,7 @@ async fn send_load(
         if delay >= deadline.saturating_duration_since(now) {
             return result;
         }
-        crate::command_outcome::settle_refused_retry();
+        crate::command_outcome::settle_ineffective_request();
         sleep_until(now + delay).await;
     }
 }
@@ -288,6 +288,8 @@ pub(crate) fn parse_set_flags(flags: &[String]) -> Result<Vec<(SettingId, Settin
     }
     Ok(settings)
 }
+
+pub(crate) const MANAGED_JSON_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) enum GraphClient {
     /// Local engine at `uri`. Reads (`resolve()`) leave `actor` empty;
@@ -354,6 +356,28 @@ impl EngineRead {
     }
 }
 
+/// An embedded mutation's failure as the command reports it: a named head that
+/// did not hold is the typed precondition failure unless the command created
+/// its branch first, and every other error keeps the engine's evidence.
+fn embedded_mutation_error(error: omnigraph::error::OmniError) -> color_eyre::Report {
+    use omnigraph::error::{CompletionEvidence, OmniError};
+    let message = error.to_string();
+    match error.into_completion_evidence() {
+        (
+            OmniError::PreconditionFailed {
+                branch,
+                expected,
+                actual,
+            },
+            None | Some(CompletionEvidence::BeforeEffect),
+        ) => precondition_failed_cli(message, branch, expected, actual).into(),
+        (source, Some(evidence)) => {
+            EngineWriteError(source.with_completion_evidence(evidence)).into()
+        }
+        (source, None) => EngineWriteError(source).into(),
+    }
+}
+
 /// The refusal every verb outside the catalogue scope's reads answers.
 pub(crate) fn catalogue_scope_refusal(verb: &str) -> color_eyre::Report {
     eyre!(
@@ -404,7 +428,7 @@ impl GraphClient {
             http: Box::new(GraphHttpClient::managed(endpoint)?.with_credential(credential)?),
             base_url,
             token: Some(token),
-            response_limit: Some(8 * 1024 * 1024),
+            response_limit: Some(MANAGED_JSON_BYTES),
             catalogue,
         })
     }
@@ -416,7 +440,7 @@ impl GraphClient {
         _stderr: &mut dyn Write,
     ) -> Result<Self> {
         if let TargetBinding::Managed(binding) = &target.binding {
-            return crate::managed::data::resource(binding, None).await;
+            return Ok(crate::managed::data::resource(binding, None).await?);
         }
         let TargetBinding::Server { endpoint, auth, .. } = &target.binding else {
             bail!("graph discovery requires a server target");
@@ -476,7 +500,7 @@ impl GraphClient {
             TargetBinding::Managed(binding) => {
                 let graph =
                     crate::scope::graph_selection(target, graph)?.expect("managed graph selection");
-                crate::managed::data::resource(binding, Some(graph)).await
+                Ok(crate::managed::data::resource(binding, Some(graph)).await?)
             }
         }
     }
@@ -858,16 +882,16 @@ impl GraphClient {
                 let db = Self::open_read_session(uri, binding, base.as_deref(), &[]).await?;
                 Ok(SchemaOutput {
                     schema_source: db.schema_source().to_string(),
-                    system_columns: Some(db.catalog().system_columns.into()),
-                    catalogue_source: Some(omnigraph_compiler::catalogue_declarations()),
+                    system_columns: db.catalog().system_columns.into(),
+                    catalogue_source: omnigraph_compiler::catalogue_declarations(),
                 })
             }
             GraphClient::Catalogue => {
                 let scope = Self::catalogue_scope(&[])?;
                 Ok(SchemaOutput {
                     schema_source: String::new(),
-                    system_columns: Some(scope.catalog().system_columns.into()),
-                    catalogue_source: Some(scope.schema_source()),
+                    system_columns: scope.catalog().system_columns.into(),
+                    catalogue_source: scope.schema_source(),
                 })
             }
         }
@@ -1181,10 +1205,11 @@ impl GraphClient {
         &self,
         commit_id: &str,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
         settings: &[(SettingId, SettingValue)],
-    ) -> Result<CommitChangesOutput> {
+    ) -> Result<crate::output::Received<CommitChangesOutput>> {
+        let limit = limits.limit;
         match self {
             GraphClient::Remote {
                 http,
@@ -1209,14 +1234,12 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, &["commits", commit_id, "changes"], &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -1227,9 +1250,26 @@ impl GraphClient {
                     Self::open_read_session(uri, binding, base.as_deref(), settings).await?;
                 let scope = change_scope(filter.kinds, filter.types, filter.ops);
                 let page = session
-                    .commit_changes_page(commit_id, &scope, page_token, limit, None)
+                    .db()
+                    .prepare_commit_changes(
+                        commit_id,
+                        &scope,
+                        page_token,
+                        limit,
+                        None,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(commit_changes_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(commit_changes_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_commit_changes(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("commit changes page")),
         }
@@ -1244,10 +1284,11 @@ impl GraphClient {
         cursor: Option<&str>,
         start: Option<&str>,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
         settings: &[(SettingId, SettingValue)],
-    ) -> Result<ChangeFeedOutput> {
+    ) -> Result<crate::output::Received<ChangeFeedOutput>> {
+        let limit = limits.limit;
         // A page token continues one poll and supersedes the start position.
         let (cursor, start) = if page_token.is_some() {
             (None, None)
@@ -1287,14 +1328,12 @@ impl GraphClient {
                         .map(|(name, value)| (*name, value.as_str())),
                 );
                 query.extend(set_values.iter().map(|value| ("set", value.as_str())));
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, &["changes"], &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -1313,16 +1352,30 @@ impl GraphClient {
                     )?)
                 };
                 let page = session
-                    .poll_change_feed(omnigraph::changes::ChangeFeedRequest {
-                        branch: branch.map(str::to_string),
-                        position,
-                        scope: change_scope(filter.kinds, filter.types, filter.ops),
-                        max_changes: limit,
-                        max_bytes: None,
-                        max_commits: None,
-                    })
+                    .db()
+                    .prepare_change_feed(
+                        omnigraph::changes::ChangeFeedRequest {
+                            branch: branch.map(str::to_string),
+                            position,
+                            scope: change_scope(filter.kinds, filter.types, filter.ops),
+                            max_changes: limit,
+                            max_bytes: None,
+                            max_commits: None,
+                        },
+                        &mut |_| true,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(change_feed_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(change_feed_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_change_feed(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("poll changes page")),
         }
@@ -1584,6 +1637,7 @@ impl GraphClient {
     pub(crate) async fn mutate(
         &self,
         branch: Option<&str>,
+        from: Option<&str>,
         query_source: &str,
         query_name: Option<&str>,
         params_json: Option<&Value>,
@@ -1610,6 +1664,7 @@ impl GraphClient {
                     name: query_name.map(ToOwned::to_owned),
                     params: params_json.cloned(),
                     branch: branch.map(str::to_string),
+                    from: from.map(str::to_string),
                     settings: Self::remote_settings(settings)?,
                 })?;
                 remote_json_bounded(
@@ -1632,40 +1687,77 @@ impl GraphClient {
                 let (selected_name, query_params) =
                     select_named_query(parse_query(query_source)?, query_name)?;
                 let params = query_params_from_json(&query_params, params_json)?;
-                refuse_noncanonical_branches([branch])?;
+                refuse_noncanonical_branches([branch, from])?;
                 if crate::admission::explicit_claim() {
                     let decl = omnigraph_compiler::find_named_query(query_source, &selected_name)?;
-                    crate::admission::require_publishing(matches!(
-                        decl.write_mode,
-                        omnigraph_compiler::query::ast::MutationWriteMode::Publish
-                    ))?;
+                    crate::admission::require_publishing(
+                        !decl.mutations.is_empty()
+                            && matches!(
+                                decl.write_mode,
+                                omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                            ),
+                    )?;
                 }
+                let hints_base = from.is_none()
+                    && omnigraph_compiler::find_named_query(query_source, &selected_name)
+                        .is_ok_and(|decl| {
+                            !decl.mutations.is_empty()
+                                && decl.write_mode
+                                    == omnigraph_compiler::query::ast::MutationWriteMode::Publish
+                        });
                 let session =
                     Self::open_write_session(binding, base.as_deref(), settings, stderr).await?;
                 let actor = actor.as_deref();
-                crate::admission::claim_for_write(&session, branch.unwrap_or("main"), actor)
-                    .await?;
-                let receipt = session
-                    .mutate_as_with_optional_branch_receipt(
-                        branch,
-                        query_source,
-                        &selected_name,
-                        &params,
-                        actor,
-                        expected_head,
-                    )
-                    .await
-                    .map_err(|err| {
-                        let message = err.to_string();
-                        match err {
-                            omnigraph::error::OmniError::PreconditionFailed {
-                                branch: _,
-                                expected,
-                                actual,
-                            } => precondition_failed_cli(message, expected, actual).into(),
-                            other => color_eyre::eyre::Report::from(EngineWriteError(other)),
-                        }
-                    })?;
+                if let Err(refusal) = crate::admission::claim_for_mutation(
+                    &session,
+                    branch.unwrap_or("main"),
+                    from,
+                    actor,
+                )
+                .await
+                {
+                    let missing = refusal
+                        .downcast_ref::<EngineWriteError>()
+                        .and_then(|error| error.0.missing_branch());
+                    if hints_base && let Some(missing) = missing {
+                        hint_base_for_missing_branch(stderr, missing);
+                    }
+                    return Err(refusal);
+                }
+                let outcome = match from {
+                    Some(base) => {
+                        session
+                            .mutate_as_with_base_receipt(
+                                branch,
+                                base,
+                                query_source,
+                                &selected_name,
+                                &params,
+                                actor,
+                                expected_head,
+                            )
+                            .await
+                    }
+                    None => {
+                        session
+                            .mutate_as_with_optional_branch_receipt(
+                                branch,
+                                query_source,
+                                &selected_name,
+                                &params,
+                                actor,
+                                expected_head,
+                            )
+                            .await
+                    }
+                };
+                if hints_base
+                    && let Err(error) = &outcome
+                    && let Some(missing) = error.missing_branch()
+                {
+                    hint_base_for_missing_branch(stderr, missing);
+                }
+                let receipt = outcome.map_err(embedded_mutation_error)?;
                 Ok(ChangeOutput {
                     branch: receipt.branch,
                     query_name: selected_name,
@@ -1673,6 +1765,8 @@ impl GraphClient {
                     affected_edges: receipt.result.affected_edges,
                     actor_id: actor.map(String::from),
                     commit: receipt.commit.as_ref().map(commit_output),
+                    base_branch: Some(receipt.base_branch),
+                    branch_created: Some(receipt.branch_created),
                     outcome: None,
                     executed: None,
                     indexes_not_current: None,
@@ -1837,6 +1931,8 @@ impl GraphClient {
                     affected_edges: 0,
                     actor_id: actor.clone(),
                     commit,
+                    base_branch: None,
+                    branch_created: None,
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
@@ -1946,6 +2042,8 @@ impl GraphClient {
                     affected_edges: 0,
                     actor_id: actor.clone(),
                     commit,
+                    base_branch: None,
+                    branch_created: None,
                     outcome: Some(outcome),
                     executed: None,
                     indexes_not_current: None,
@@ -2029,6 +2127,8 @@ impl GraphClient {
                     affected_edges: receipt.result.edges_loaded.values().sum(),
                     actor_id: actor.clone(),
                     commit: Some(commit_output(&receipt.commit)),
+                    base_branch: None,
+                    branch_created: None,
                     outcome: None,
                     executed,
                     indexes_not_current,
@@ -2443,6 +2543,7 @@ impl GraphClient {
         expect_mutation: bool,
         params_json: Option<&Value>,
         branch: Option<String>,
+        from: Option<String>,
         snapshot: Option<String>,
         expected_head: Option<&str>,
     ) -> Result<T> {
@@ -2457,8 +2558,9 @@ impl GraphClient {
                 let body = InvokeStoredQueryRequest {
                     params: params_json.cloned(),
                     branch,
+                    from,
                     snapshot,
-                    expect_mutation: Some(expect_mutation),
+                    expect_mutation,
                 };
                 remote_json_bounded(
                     http,
@@ -2760,9 +2862,10 @@ impl GraphClient {
         &self,
         sides: DiffSidesArg<'_>,
         page_token: Option<&str>,
-        limit: Option<usize>,
+        limits: ChangePageLimits,
         filter: &ChangeFilterArgs<'_>,
-    ) -> Result<DiffOutput> {
+    ) -> Result<crate::output::Received<DiffOutput>> {
+        let limit = limits.limit;
         match self {
             GraphClient::Remote {
                 http,
@@ -2792,14 +2895,12 @@ impl GraphClient {
                         .iter()
                         .map(|(name, value)| (*name, value.as_str())),
                 );
-                remote_json_bounded(
+                crate::output::receive(
                     http,
-                    Method::GET,
                     remote_url(base_url, segments, &query)?,
-                    None,
                     token.as_deref(),
-                    None,
                     *response_limit,
+                    limits.max_spool_bytes,
                 )
                 .await
             }
@@ -2822,15 +2923,29 @@ impl GraphClient {
                     }
                 };
                 let page = session
-                    .diff_page(&omnigraph::changes::GraphDiffRequest {
-                        sides,
-                        scope: change_scope(filter.kinds, filter.types, filter.ops),
-                        page_token: page_token.map(str::to_string),
-                        max_changes: limit,
-                        max_bytes: None,
-                    })
+                    .db()
+                    .prepare_diff_page(
+                        &omnigraph::changes::GraphDiffRequest {
+                            sides,
+                            scope: change_scope(filter.kinds, filter.types, filter.ops),
+                            page_token: page_token.map(str::to_string),
+                            max_changes: limit,
+                            max_bytes: None,
+                        },
+                        None,
+                        session.settings().change_lineage(),
+                    )
                     .await?;
-                Ok(diff_output(&page))
+                if !page.has_deferred_images() {
+                    let output = page.collect().await?;
+                    return Ok(diff_output(&output).into());
+                }
+                crate::output::receive_embedded(limits.max_spool_bytes, |tx| {
+                    omnigraph_api_types::write_diff(page, move |chunk| {
+                        crate::output::send_chunk(tx.clone(), chunk)
+                    })
+                })
+                .await
             }
             GraphClient::Catalogue => Err(catalogue_scope_refusal("diff page")),
         }
@@ -3136,14 +3251,14 @@ impl GraphClient {
         }
     }
 
-    /// `blob put` (with `bytes`) or `blob clear` (without): one Blob cell
+    /// `blob put` (with `payload`) or `blob clear` (without): one Blob cell
     /// write, sent once. The embedded arm calls the engine with the parsed
     /// precondition; the served arm sends `if_match` as the `If-Match` header
     /// the server parses the same way. Both answer the same receipt.
     pub(crate) async fn blob_write(
         &self,
         query: &BlobWriteQuery,
-        bytes: Option<bytes::Bytes>,
+        payload: Option<crate::blob_cli::PutInput>,
         if_match: Option<&str>,
         precondition: Option<omnigraph::BlobPrecondition>,
         stderr: &mut dyn Write,
@@ -3156,6 +3271,10 @@ impl GraphClient {
                 binding,
                 base,
             } => {
+                // The engine takes one buffer; read it before the graph opens.
+                let bytes = payload
+                    .map(crate::blob_cli::PutInput::into_bytes)
+                    .transpose()?;
                 let session =
                     Self::open_write_session(binding, base.as_deref(), &[], stderr).await?;
                 crate::admission::claim_for_write(&session, branch, actor.as_deref()).await?;
@@ -3199,19 +3318,38 @@ impl GraphClient {
                 ..
             } => {
                 let url = blob_write_url(base_url, query)?;
-                let request = match bytes {
-                    Some(bytes) => http
-                        .request(Method::PUT, url)?
-                        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                        .body(bytes),
-                    None => http.request(Method::DELETE, url)?,
+                // A put streams its captured input under its exact length;
+                // nothing holds the whole value in memory.
+                let (request, body_failure) = match payload {
+                    Some(payload) => {
+                        let length = payload.len();
+                        let (body, failure) = payload.into_body();
+                        let request = http
+                            .request(Method::PUT, url)?
+                            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+                            .header(reqwest::header::CONTENT_LENGTH, length)
+                            .body(body);
+                        (request, Some(failure))
+                    }
+                    None => (http.request(Method::DELETE, url)?, None),
                 };
                 let request = apply_bearer_token(request, token.as_deref());
                 let request = match if_match {
                     Some(tags) => request.header(reqwest::header::IF_MATCH, tags),
                     None => request,
                 };
-                let response = http.send(request).await?;
+                let response = match http.send(request).await {
+                    Ok(response) => response,
+                    Err(error) => {
+                        // The body failed before its last byte, so the server
+                        // never held a complete request and published nothing.
+                        if let Some(cause) = body_failure.as_ref().and_then(|f| f.take()) {
+                            crate::command_outcome::settle_ineffective_request();
+                            return Err(cause);
+                        }
+                        return Err(error);
+                    }
+                };
                 remote_response_json_bounded(response, token.as_deref(), *response_limit)
                     .await
                     .map_err(verified_blob_precondition)
@@ -3270,7 +3408,7 @@ impl GraphClient {
                     None,
                     token.as_deref(),
                     None,
-                    response_limit.or(Some(8 * 1024 * 1024)),
+                    response_limit.or(Some(MANAGED_JSON_BYTES)),
                 )
                 .await
             }
@@ -3362,6 +3500,22 @@ pub(crate) enum DiffSidesArg<'a> {
     Branch { source: &'a str, target: &'a str },
 }
 
+// Keep the initial read allowance for a pair of 32 MiB images independent of PUT policy.
+pub(crate) const DEFAULT_SPOOL_BYTES: u64 = 2 * (32_u64 * 1024 * 1024).div_ceil(3) * 4;
+
+/// The page length travels to the engine. Scratch space belongs only to the receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Args)]
+pub(crate) struct ChangePageLimits {
+    /// Changes per page, up to 8192. Automatic paging requests the maximum.
+    /// A single-page fetch uses the server default unless set.
+    #[arg(long)]
+    pub(crate) limit: Option<usize>,
+    /// Maximum temporary file bytes per change page for encoded image data.
+    /// Zero disables temporary file writes.
+    #[arg(long,default_value_t=DEFAULT_SPOOL_BYTES)]
+    pub(crate) max_spool_bytes: u64,
+}
+
 /// Shared spelling of the change-surface filters across the three verbs; one
 /// translation (`change_scope`) is used by the embedded arm and the server.
 pub(crate) struct ChangeFilterArgs<'a> {
@@ -3412,6 +3566,16 @@ fn refuse_noncanonical_branches<'a>(
             .map_err(|error| omnigraph::error::OmniError::manifest(error.to_string()))?;
     }
     Ok(())
+}
+
+/// Tell the caller of a mutation with no base that `--from` creates the
+/// branch `missing`. A failed write of the hint is dropped, so the refusal
+/// it follows is the one reported.
+fn hint_base_for_missing_branch(stderr: &mut dyn Write, missing: &str) {
+    let _ = writeln!(
+        stderr,
+        "hint: pass --from <BASE> to create branch '{missing}' before the write"
+    );
 }
 
 #[cfg(test)]
@@ -3507,7 +3671,7 @@ mod tests {
                     .await
                     .unwrap();
                     let result = client
-                        .invoke_named::<Value>("write", true, None, None, None, None)
+                        .invoke_named::<Value>("write", true, None, None, None, None, None)
                         .await;
                     let requests = server.requests();
                     assert_eq!(
@@ -3613,13 +3777,18 @@ mod tests {
 
         let target = IntentApiFixture::new(vec![]);
         crate::operator_routing::test_transport_scope(&[&target.origin], async {
-            let cases: [(u16, Vec<(String, String)>); 11] = [
+            let cases: [(u16, Vec<(String, String)>); _] = [
                 (200, vec![]),
                 (200, vec![(HEADER.into(), "0.11".into())]),
                 (200, vec![(HEADER.into(), "0.12".into())]),
                 (200, vec![(HEADER.into(), "0.13".into())]),
                 (200, vec![(HEADER.into(), "0.14".into())]),
+                (200, vec![(HEADER.into(), "0.15".into())]),
                 (200, vec![(HEADER.into(), "0.16".into())]),
+                (200, vec![(HEADER.into(), "01".into())]),
+                (200, vec![(HEADER.into(), "1.0".into())]),
+                (200, vec![(HEADER.into(), "v1".into())]),
+                (200, vec![(HEADER.into(), "2".into())]),
                 (
                     200,
                     vec![(HEADER.into(), format!("{CONTRACT}, {CONTRACT}"))],
@@ -3735,7 +3904,7 @@ mod tests {
             .unwrap();
             for expected in [json!({"one":1}), json!({"two":2})] {
                 let value: Value = client
-                    .invoke_named("read", false, None, None, None, None)
+                    .invoke_named("read", false, None, None, None, None, None)
                     .await
                     .unwrap();
                 assert_eq!(value, expected);
@@ -3977,7 +4146,7 @@ mod tests {
                     let mut output = Vec::new();
                     let result = match form {
                         "json" => client
-                            .invoke_named::<Value>("write", true, None, None, None, None)
+                            .invoke_named::<Value>("write", true, None, None, None, None, None)
                             .await
                             .map(|_| ()),
                         "ndjson" => client
@@ -4289,6 +4458,7 @@ mod tests {
                                     None,
                                     Some("main".into()),
                                     None,
+                                    None,
                                     (form == "stored-conditional").then_some("head-before"),
                                 )
                                 .await,
@@ -4302,6 +4472,7 @@ mod tests {
                             client
                                 .mutate(
                                     Some("main"),
+                                    None,
                                     "mutation m() {}",
                                     Some("m"),
                                     None,
@@ -4427,6 +4598,7 @@ mod tests {
                                         Some("main".into()),
                                         None,
                                         None,
+                                        None,
                                     )
                                     .await
                                     .map(|output| serde_json::to_value(output).unwrap()),
@@ -4522,6 +4694,7 @@ mod tests {
                     client
                         .mutate(
                             Some("main"),
+                            None,
                             "mutation m() {}",
                             Some("m"),
                             None,
@@ -4562,7 +4735,10 @@ mod tests {
                             None,
                             None,
                             None,
-                            None,
+                            ChangePageLimits {
+                                limit: None,
+                                max_spool_bytes: DEFAULT_SPOOL_BYTES,
+                            },
                             &ChangeFilterArgs {
                                 kinds: &[],
                                 types: &[],
@@ -4599,7 +4775,8 @@ mod tests {
                 "graph_commit_id": "head-after", "graph_branch": "main",
                 "graph_manifest_version": 7, "parent_commit_id": "head-before",
                 "merged_parent_commit_id": null,
-                "actor_id": "principal:alice", "created_at": 12345
+                "actor_id": "principal:alice", "created_at": 12345,
+                "published": true, "kind": "published", "root_commit_id": null
             }
         });
         let merged = json!({
@@ -4608,7 +4785,8 @@ mod tests {
                 "graph_commit_id": "merge", "graph_branch": null,
                 "graph_manifest_version": 8, "parent_commit_id": "target",
                 "merged_parent_commit_id": "source",
-                "actor_id": "principal:alice", "created_at": 12345
+                "actor_id": "principal:alice", "created_at": 12345,
+                "published": true, "kind": "published", "root_commit_id": null
             }
         });
         let server = IntentApiFixture::graph(vec![
@@ -4616,6 +4794,8 @@ mod tests {
             IntentReply::json(200, change.clone()),
             IntentReply::json(200, change.clone()),
             IntentReply::json(200, merged),
+            IntentReply::json(200, change.clone()),
+            IntentReply::json(200, change.clone()),
             IntentReply::json(200, change),
         ]);
         crate::operator_routing::test_transport_scope(&[&server.origin], async {
@@ -4644,6 +4824,7 @@ mod tests {
             client
                 .mutate(
                     Some("main"),
+                    None,
                     "mutation m() {}",
                     Some("m"),
                     None,
@@ -4655,6 +4836,7 @@ mod tests {
                 .unwrap();
             client
                 .mutate(
+                    Some("review"),
                     Some("main"),
                     "mutation m() {}",
                     Some("m"),
@@ -4681,6 +4863,7 @@ mod tests {
             client
                 .mutate(
                     Some("main"),
+                    None,
                     "mutation m() {}",
                     Some("m"),
                     None,
@@ -4690,14 +4873,43 @@ mod tests {
                 )
                 .await
                 .unwrap();
+            for from in [Some("main".to_string()), None] {
+                client
+                    .invoke_named::<ChangeOutput>(
+                        "m",
+                        true,
+                        None,
+                        Some("review".into()),
+                        from,
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
             let requests = server.workflow_requests();
-            assert_eq!(requests.len(), 5);
+            assert_eq!(requests.len(), 7);
+            assert_eq!(requests[5].path, "/graphs/knowledge/queries/m");
+            assert_eq!(requests[5].body["branch"], "review");
+            assert_eq!(
+                requests[5].body["from"], "main",
+                "a stored mutation carries the base its command named"
+            );
             assert_eq!(requests[4].path, "/graphs/knowledge/mutate");
             assert_eq!(requests[4].body["query"], "mutation m() {}");
             assert_eq!(requests[4].body["name"], "m");
             assert!(requests[4].body.get("query_source").is_none());
             assert!(requests[4].body.get("query_name").is_none());
             assert!(requests[4].body.get("settings").is_none());
+            for plain in [1, 4, 6] {
+                assert!(
+                    requests[plain].body.get("from").is_none(),
+                    "a request that names no base sends no `from` key, so a server that \
+                     predates the field accepts it"
+                );
+            }
+            assert_eq!(requests[2].body["branch"], "review");
+            assert_eq!(requests[2].body["from"], "main");
             let field = json!({"merge_lineage": "off", "ann_nprobes": 1, "write_max_bytes": 4093});
             assert_eq!(requests[0].path, "/graphs/knowledge/query");
             assert_eq!(requests[0].body["settings"], field);

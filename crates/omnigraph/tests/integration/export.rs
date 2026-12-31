@@ -50,7 +50,7 @@ query insert_counter($sequence: U64, $label: String) {
 }
 "#;
 
-const LEGACY_TEMPORAL_KEY_SCHEMA: &str = r#"
+const TEMPORAL_KEY_SCHEMA: &str = r#"
 node CalendarDay {
     day: Date @key
 }
@@ -62,13 +62,13 @@ node Instant {
 edge OccursOn: Instant -> CalendarDay
 "#;
 
-const LEGACY_TEMPORAL_KEY_DATA: &str = r#"
-{"edge":"OccursOn","id":"legacy-edge","from":"2024-01-01T00:00:00Z","to":"2024-01-01","data":{}}
-{"type":"CalendarDay","id":"2024-01-01","data":{"day":19723}}
-{"type":"Instant","id":"2024-01-01T00:00:00Z","data":{"happened_at":"2024-01-01T00:00:00Z"}}
+const TEMPORAL_KEY_DATA: &str = r#"
+{"edge":"OccursOn","id":"when","from":"1704067200000","to":"19723","data":{}}
+{"type":"CalendarDay","id":"19723","data":{"day":19723}}
+{"type":"Instant","id":"1704067200000","data":{"happened_at":"2024-01-01T00:00:00Z"}}
 "#;
 
-const LEGACY_TYPED_REMAP_SCHEMA: &str = r#"
+const NUMERIC_KEY_SCHEMA: &str = r#"
 node Exact {
     value: I32 @key
 }
@@ -84,10 +84,10 @@ node Padded {
 edge Converts: Exact -> Rounded
 "#;
 
-const LEGACY_TYPED_REMAP_DATA: &str = r#"
-{"edge":"Converts","id":"conversion","from":"16777217","to":"16777217","data":{}}
-{"type":"Rounded","id":"16777217","data":{"value":16777217}}
-{"type":"Padded","id":"00042","data":{"value":42}}
+const NUMERIC_KEY_DATA: &str = r#"
+{"edge":"Converts","id":"conversion","from":"16777217","to":"16777216","data":{}}
+{"type":"Rounded","id":"16777216","data":{"value":16777217}}
+{"type":"Padded","id":"42","data":{"value":42}}
 {"type":"Exact","id":"16777217","data":{"value":16777217}}
 "#;
 
@@ -334,6 +334,98 @@ async fn export_jsonl_round_trips_branch_snapshot() {
     }
 }
 
+/// The transport can refuse the first chunk. Its backpressure must reach
+/// the payload reader before a single large value has been materialized.
+#[tokio::test]
+async fn export_observes_backpressure_within_one_blob() {
+    use base64::Engine as _;
+    use lance_io::utils::tracking_store::IOTracker;
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri,
+        "node Document {\n    title: String @key\n    content: Blob?\n    caption: String?\n    thumb: Blob?\n}"
+    ).await.unwrap());
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"title":"one","caption":"λ\"\\\n","thumb":"base64:QQ=="}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let size = 2 * omnigraph::BLOB_READ_RANGE_MAX_BYTES + 3;
+    let body = bytes::Bytes::from((0..size).map(|i| (i % 251) as u8).collect::<Vec<_>>());
+    db.put_blob_at_as(
+        "main",
+        helpers::node_blob_cell("Document", "one", "content"),
+        body.clone(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    drop(db);
+    let db = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let probes = QueryIoProbes {
+        table_wrapper: Some(Arc::new(IOTracker::default())),
+        ..Default::default()
+    };
+    let stores = probes.table_stores.clone();
+    let mut calls = 0;
+    with_query_io_probes(probes, async {
+        let cut = db.capture_served_export_cut("main", &[]).await.unwrap();
+        let (_cut, result) = cut
+            .write_chunks(|chunk| {
+                calls += 1;
+                assert_eq!(chunk.len(), omnigraph::db::EXPORT_CHUNK_MAX_BYTES);
+                std::future::ready(Err(OmniError::manifest("sink closed")))
+            })
+            .await;
+        assert!(result.unwrap_err().to_string().contains("sink closed"));
+    })
+    .await;
+    assert_eq!(calls, 1);
+    let mut read = 0;
+    let mut ranges = Vec::new();
+    for store in stores.stores() {
+        let stats = store.io_stats_incremental();
+        read += stats.read_bytes;
+        ranges.extend(
+            stats
+                .requests
+                .into_iter()
+                .filter(|r| r.path.as_ref().ends_with(".blob"))
+                .filter_map(|r| r.range),
+        );
+    }
+    eprintln!("rejected first chunk, size={size} read={read} ranges={ranges:?}");
+    assert!(
+        read > 0 && read < size,
+        "read {read} bytes before first chunk of a {size}-byte value, ranges {ranges:?}"
+    );
+    assert!(
+        !ranges.is_empty()
+            && ranges
+                .iter()
+                .all(|r| r.end - r.start <= omnigraph::BLOB_READ_RANGE_MAX_BYTES),
+        "{ranges:?}"
+    );
+    let export = db.export_jsonl("main", &[]).await.unwrap();
+    let row: serde_json::Value = serde_json::from_str(&export).unwrap();
+    assert_eq!(row["data"]["caption"], "λ\"\\\n");
+    assert_eq!(row["data"]["thumb"], "base64:QQ==");
+    let encoded = row["data"]["content"]
+        .as_str()
+        .unwrap()
+        .strip_prefix("base64:")
+        .unwrap();
+    assert_eq!(encoded.len(), (size as usize).div_ceil(3) * 4);
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .unwrap();
+    assert!(body.as_ref() == bytes);
+}
+
 #[tokio::test]
 async fn served_export_chunks_are_bounded_and_match_direct_export() {
     const WIDE_SCHEMA: &str = r#"
@@ -485,14 +577,7 @@ async fn export_jsonl_round_trips_typed_u64_key_and_rejects_id_mismatch() {
             .await
             .unwrap(),
     );
-    let mismatch = rebuilt
-        .load_jsonl(&mismatched_rows.join("\n"), LoadMode::Overwrite)
-        .await
-        .unwrap_err();
-    assert!(
-        mismatch.to_string().contains("does not match @key"),
-        "explicit physical id mismatch must fail clearly: {mismatch}"
-    );
+    assert_noncanonical_id_refused(&rebuilt, &mismatched_rows.join("\n")).await;
     assert_eq!(count_rows(&rebuilt, "node:Counter").await, 0);
 
     rebuilt
@@ -506,24 +591,40 @@ async fn export_jsonl_round_trips_typed_u64_key_and_rejects_id_mismatch() {
     assert_exact_id_primary_key(&rebuilt, "node:Counter").await;
 }
 
+async fn assert_noncanonical_id_refused(db: &Session, input: &str) {
+    let before = snapshot_main(db).await.unwrap().graph_manifest_version();
+    let error = db.load_jsonl(input, LoadMode::Overwrite).await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("does not match its canonical @key id"),
+        "{error}"
+    );
+    assert_eq!(
+        snapshot_main(db).await.unwrap().graph_manifest_version(),
+        before,
+        "invalid input changed the graph"
+    );
+}
+
 #[tokio::test]
-async fn legacy_temporal_key_ids_are_canonicalized_with_edge_remap_and_round_trip() {
+async fn temporal_key_ids_must_be_canonical_and_round_trip_with_edges() {
     let source_dir = tempfile::tempdir().unwrap();
     let source = helpers::session(
-        Omnigraph::init(
-            source_dir.path().to_str().unwrap(),
-            LEGACY_TEMPORAL_KEY_SCHEMA,
-        )
-        .await
-        .unwrap(),
+        Omnigraph::init(source_dir.path().to_str().unwrap(), TEMPORAL_KEY_SCHEMA)
+            .await
+            .unwrap(),
     );
 
-    // This is the genuine old-export shape: the physical id retains the
-    // mutation literal spelling, while the key property is the exported typed
-    // Arrow value. The loader accepts typed equality, persists the canonical
-    // id, and rewrites edges even though the edge appears before its nodes.
+    for input in [
+        r#"{"type":"CalendarDay","id":"2024-01-01","data":{"day":19723}}"#,
+        r#"{"type":"CalendarDay","id":"2024-01-01T02:00:00+05:00","data":{"day":19722}}"#,
+        r#"{"type":"Instant","id":"2024-01-01T00:00:00Z","data":{"happened_at":"2024-01-01T00:00:00Z"}}"#,
+    ] {
+        assert_noncanonical_id_refused(&source, input).await;
+    }
     source
-        .load_jsonl(LEGACY_TEMPORAL_KEY_DATA, LoadMode::Overwrite)
+        .load_jsonl(TEMPORAL_KEY_DATA, LoadMode::Overwrite)
         .await
         .unwrap();
     assert_eq!(
@@ -586,39 +687,14 @@ async fn legacy_temporal_key_ids_are_canonicalized_with_edge_remap_and_round_tri
     assert_eq!(instant["id"], "1704067200000");
     assert_eq!(
         instant["data"]["happened_at"], "2024-01-01T00:00:00",
-        "Date64 exports as the DateTime string of RFC 0051"
+        "Date64 exports as the DateTime string of ADR 0051"
     );
-
-    let rejected_dir = tempfile::tempdir().unwrap();
-    let rejected = helpers::session(
-        Omnigraph::init(
-            rejected_dir.path().to_str().unwrap(),
-            LEGACY_TEMPORAL_KEY_SCHEMA,
-        )
-        .await
-        .unwrap(),
-    );
-    let mismatch = rejected
-        .load_jsonl(
-            r#"{"type":"CalendarDay","id":"2024-01-02","data":{"day":19723}}"#,
-            LoadMode::Overwrite,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        mismatch.to_string().contains("does not match @key"),
-        "a different typed Date must still be rejected: {mismatch}"
-    );
-    assert_eq!(count_rows(&rejected, "node:CalendarDay").await, 0);
 
     let rebuilt_dir = tempfile::tempdir().unwrap();
     let rebuilt = helpers::session(
-        Omnigraph::init(
-            rebuilt_dir.path().to_str().unwrap(),
-            LEGACY_TEMPORAL_KEY_SCHEMA,
-        )
-        .await
-        .unwrap(),
+        Omnigraph::init(rebuilt_dir.path().to_str().unwrap(), TEMPORAL_KEY_SCHEMA)
+            .await
+            .unwrap(),
     );
     rebuilt
         .load_jsonl(&exported, LoadMode::Overwrite)
@@ -643,15 +719,31 @@ async fn legacy_temporal_key_ids_are_canonicalized_with_edge_remap_and_round_tri
 }
 
 #[tokio::test]
-async fn legacy_numeric_ids_are_canonicalized_and_edge_remap_is_endpoint_typed() {
+async fn numeric_key_ids_must_match_the_stored_value_and_endpoints() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::session(
-        Omnigraph::init(dir.path().to_str().unwrap(), LEGACY_TYPED_REMAP_SCHEMA)
+        Omnigraph::init(dir.path().to_str().unwrap(), NUMERIC_KEY_SCHEMA)
             .await
             .unwrap(),
     );
 
-    db.load_jsonl(LEGACY_TYPED_REMAP_DATA, LoadMode::Overwrite)
+    for input in [
+        r#"{"type":"Rounded","id":"16777217","data":{"value":16777217}}"#,
+        r#"{"type":"Padded","id":"00042","data":{"value":42}}"#,
+    ] {
+        assert_noncanonical_id_refused(&db, input).await;
+    }
+    let wrong_endpoint = NUMERIC_KEY_DATA.replace(r#""to":"16777216""#, r#""to":"16777217""#);
+    let before = snapshot_main(&db).await.unwrap().graph_manifest_version();
+    db.load_jsonl(&wrong_endpoint, LoadMode::Overwrite)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        snapshot_main(&db).await.unwrap().graph_manifest_version(),
+        before
+    );
+
+    db.load_jsonl(NUMERIC_KEY_DATA, LoadMode::Overwrite)
         .await
         .unwrap();
 
@@ -666,8 +758,7 @@ async fn legacy_numeric_ids_are_canonicalized_and_edge_remap_is_endpoint_typed()
     );
     assert_eq!(
         collect_column_strings(&read_table(&db, "node:Padded").await, "__id"),
-        ["42"],
-        "a leading-zero legacy numeric id must rebuild to the typed canonical id"
+        ["42"]
     );
 
     let edges = read_table(&db, "edge:Converts").await;
@@ -692,37 +783,10 @@ async fn legacy_numeric_ids_are_canonicalized_and_edge_remap_is_endpoint_typed()
         "a later same-key append must conflict on the canonical id, not duplicate: {duplicate}"
     );
     assert_eq!(count_rows(&db, "node:Rounded").await, 1);
-
-    let collision_dir = tempfile::tempdir().unwrap();
-    let collision = helpers::session(
-        Omnigraph::init(
-            collision_dir.path().to_str().unwrap(),
-            LEGACY_TYPED_REMAP_SCHEMA,
-        )
-        .await
-        .unwrap(),
-    );
-    let collision_error = collision
-        .load_jsonl(
-            r#"
-{"type":"Padded","id":"00042","data":{"value":42}}
-{"type":"Padded","id":"42","data":{"value":42}}
-"#,
-            LoadMode::Append,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        collision_error.to_string().contains("duplicate")
-            || collision_error.to_string().contains("@unique violation")
-            || matches!(collision_error, OmniError::KeyConflict { .. }),
-        "distinct legacy spellings that collapse to one id must fail closed: {collision_error}"
-    );
-    assert_eq!(count_rows(&collision, "node:Padded").await, 0);
 }
 
 #[tokio::test]
-async fn composite_key_rebuild_uses_full_tuple_and_rejects_ambiguous_legacy_ids() {
+async fn composite_key_rebuild_requires_the_full_tuple() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::session(
         Omnigraph::init(dir.path().to_str().unwrap(), COMPOSITE_KEY_SCHEMA)
@@ -732,11 +796,23 @@ async fn composite_key_rebuild_uses_full_tuple_and_rejects_ambiguous_legacy_ids(
     // Accepted SchemaIR canonicalizes constraint columns, so the bound catalog
     // owns tuple order (`slot`, then `tenant`) on every write surface.
     let canonical = r#"["7","acme"]"#;
-    let legacy = r#"
+    assert_noncanonical_id_refused(
+        &db,
+        r#"
 {"edge":"Related","id":"related","from":"7","to":"7","data":{}}
-{"type":"Membership","id":"7","data":{"tenant":"acme","slot":7,"label":"legacy"}}
-"#;
-    db.load_jsonl(legacy, LoadMode::Overwrite).await.unwrap();
+{"type":"Membership","id":"7","data":{"tenant":"acme","slot":7,"label":"single"}}
+"#,
+    )
+    .await;
+    db.load_jsonl(
+        r#"
+{"edge":"Related","id":"related","from":"[\"7\",\"acme\"]","to":"[\"7\",\"acme\"]","data":{}}
+{"type":"Membership","data":{"tenant":"acme","slot":7,"label":"initial"}}
+"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
 
     assert_eq!(
         collect_column_strings(&read_table(&db, "node:Membership").await, "__id"),
@@ -792,34 +868,10 @@ async fn composite_key_rebuild_uses_full_tuple_and_rejects_ambiguous_legacy_ids(
         collect_column_strings(&read_table(&db, "node:Membership").await, "__id"),
         [canonical]
     );
-
-    let ambiguous_dir = tempfile::tempdir().unwrap();
-    let ambiguous = helpers::session(
-        Omnigraph::init(ambiguous_dir.path().to_str().unwrap(), COMPOSITE_KEY_SCHEMA)
-            .await
-            .unwrap(),
-    );
-    let ambiguity = ambiguous
-        .load_jsonl(
-            r#"
-{"type":"Membership","id":"7","data":{"tenant":"acme","slot":7,"label":"one"}}
-{"type":"Membership","id":"7","data":{"tenant":"globex","slot":7,"label":"two"}}
-"#,
-            LoadMode::Overwrite,
-        )
-        .await
-        .unwrap_err();
-    assert!(
-        ambiguity
-            .to_string()
-            .contains("ambiguous edge endpoint remap"),
-        "one legacy first-component id must not choose between tuple ids: {ambiguity}"
-    );
-    assert_eq!(count_rows(&ambiguous, "node:Membership").await, 0);
 }
 
 #[tokio::test]
-async fn composite_key_rebuild_accepts_mixed_pre_and_post_rename_scalar_ids() {
+async fn renamed_composite_key_refuses_either_scalar_component_as_identity() {
     let dir = tempfile::tempdir().unwrap();
     let db = helpers::session(
         Omnigraph::init(dir.path().to_str().unwrap(), RENAMED_COMPOSITE_KEY_SCHEMA)
@@ -827,18 +879,22 @@ async fn composite_key_rebuild_accepts_mixed_pre_and_post_rename_scalar_ids() {
             .unwrap(),
     );
 
-    // In v5, physical identity used the first runtime @key component. Before
-    // the lexical-crossing rename that was `alpha` (now `zzzz`, U32), while a
-    // later row used `aaaa` (formerly `zeta`, Date). A genuine export can thus
-    // contain both scalar-id generations under the current schema. Rebuild must
-    // accept both by typed equality, persist full tuple ids, and rewrite edge
-    // endpoints that still name those old physical ids.
-    let legacy = r#"
-{"edge":"Connects","id":"mixed-generation","from":"7","to":"2024-01-02","data":{}}
-{"type":"RenamedPair","id":"7","data":{"aaaa":19723,"zzzz":7,"label":"pre-rename"}}
-{"type":"RenamedPair","id":"2024-01-02","data":{"aaaa":"2024-01-02","zzzz":8,"label":"post-rename"}}
-"#;
-    db.load_jsonl(legacy, LoadMode::Overwrite).await.unwrap();
+    for row in [
+        r#"{"type":"RenamedPair","id":"7","data":{"aaaa":19723,"zzzz":7,"label":"first"}}"#,
+        r#"{"type":"RenamedPair","id":"2024-01-02","data":{"aaaa":"2024-01-02","zzzz":8,"label":"second"}}"#,
+    ] {
+        assert_noncanonical_id_refused(&db, row).await;
+    }
+    db.load_jsonl(
+        r#"
+{"edge":"Connects","id":"pair","from":"[\"19723\",\"7\"]","to":"[\"19724\",\"8\"]","data":{}}
+{"type":"RenamedPair","id":"[\"19723\",\"7\"]","data":{"aaaa":19723,"zzzz":7,"label":"first"}}
+{"type":"RenamedPair","data":{"aaaa":"2024-01-02","zzzz":8,"label":"second"}}
+"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
 
     let mut ids = collect_column_strings(&read_table(&db, "node:RenamedPair").await, "__id");
     ids.sort();
@@ -1174,6 +1230,7 @@ node Document {
     .await
     .unwrap();
     helpers::seed_ranged_external_blob_row(&db, uri).await;
+    db.ensure_indices_as(None).await.unwrap();
     // Fingerprinting can encode the complete descriptor without widening it.
     assert_eq!(checked_fingerprint(&db, "main").await.types[0].row_count, 1);
 
@@ -1487,7 +1544,7 @@ async fn fingerprint_charges_small_blob_columns_by_request() {
     assert_eq!(updated, full);
 }
 
-/// Export reads the managed Blob cells of a batch through one batched read per
+/// Export selects ordinary managed cells of a batch with one batched read per
 /// Blob column, not one read per row, and hands each row its own payload. The
 /// rows load in reverse id order, so an id-ordered chunk requests descending
 /// stable row ids. `thumb` holds a managed cell on `d000` only: one read for
@@ -1612,6 +1669,60 @@ async fn export_reads_each_batch_of_managed_blobs_in_one_read_per_column() {
         probes.ordered_cursor_hydration_calls() + 1
     );
     assert_eq!(probes.blob_payload_read_calls(), ROWS + 1);
+
+    // Two equal lengths with different contents exercise row order. The
+    // second row carries two lazy fields. Other cells stay null or small.
+    let large = [
+        (0, "content", 0x14, 1),
+        (2, "content", 0x9f, 1),
+        (2, "thumb", 0x8a, 2),
+    ];
+    let size = 2 * omnigraph::BLOB_READ_RANGE_MAX_BYTES as usize;
+    for (row, name, byte, tail) in large {
+        let key = format!("d{row:03}");
+        db.put_blob_at_as(
+            "main",
+            helpers::node_blob_cell("Document", &key, name),
+            vec![byte; size + tail].into(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    let probes = MergeWriteProbes::default();
+    let result = with_merge_write_probes(probes.clone(), db.export_jsonl("main", &[]))
+        .await
+        .unwrap();
+    assert_eq!(result.lines().count() as u64, ROWS);
+    for (row, line) in (0..ROWS).zip(result.lines()) {
+        let record = serde_json::from_str::<serde_json::Value>(line).unwrap();
+        assert_eq!(record["id"], format!("d{row:03}"));
+        let fields = &record["data"];
+        for (name, ordinary) in [
+            ("content", serde_json::Value::String(content(row))),
+            ("thumb", thumb(row)),
+        ] {
+            if let Some((_, _, byte, tail)) = large
+                .iter()
+                .find(|(id, column, _, _)| *id == row && *column == name)
+            {
+                let value = fields[name]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("base64:")
+                    .unwrap();
+                let payload = base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .unwrap();
+                assert_eq!(payload.len(), size + tail);
+                assert!(payload.iter().all(|v| v == byte));
+            } else {
+                assert!(fields[name] == ordinary, "row {row}, column {name}");
+            }
+        }
+    }
+    assert_eq!(probes.blob_payload_read_calls(), ROWS + 2);
 }
 
 /// Export orders each table by id. Sorting complete rows failed with

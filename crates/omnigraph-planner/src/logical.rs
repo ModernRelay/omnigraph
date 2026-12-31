@@ -165,7 +165,7 @@ impl Predicate {
 /// One projected value a GQ query reads through a binding: `$v.prop` names a
 /// property, a bare `$v` (`property: None`) the whole projected node object,
 /// and `$v.@id` the identity alone (`count($v)`; `@id` is the object member
-/// name of the identity in RFC 0040). Rendered `v.prop` / `v`; GQ
+/// name of the identity in ADR 0040). Rendered `v.prop` / `v`; GQ
 /// identifiers carry no `.`, so the first `.` splits exactly.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ColumnRef {
@@ -840,6 +840,13 @@ impl LogicalPlan {
 
     pub fn schema(&self, id: LogicalId) -> Option<&SchemaRef> {
         self.schemas.get(id.0).and_then(Option::as_ref)
+    }
+
+    /// The schema of a live node, replaced.
+    pub(crate) fn set_schema(&mut self, id: LogicalId, schema: SchemaRef) {
+        if let Some(slot) = self.schemas.get_mut(id.0) {
+            *slot = Some(schema);
+        }
     }
 
     /// Point every reference to `from` at `to`, then tombstone `from`.

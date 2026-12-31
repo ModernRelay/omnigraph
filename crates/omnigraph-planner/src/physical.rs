@@ -10,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::aggregate::AggregateSpec;
-use crate::cost::{AccessPath, AntiJoinStrategy, ExpandMode, ExpandPolicy, ValidateRemoval};
+use crate::cost::{
+    AccessPath, AntiJoinStrategy, EstimateRecord, ExpandMode, ExpandPolicy, ValidateRemoval,
+};
 use crate::error::{PlanError, SET_TRAVERSAL_WORK_LIMIT};
 use crate::logical::{
     ColumnRef, CsvSourceSpec, DeltaSourceSpec, FragmentWriteSpec, KeyJoinKind, LOGICAL_ID,
@@ -237,7 +239,8 @@ pub struct NearestPolicy {
     /// and uncapped once that reaches the ranked partitions.
     pub probe_factor: usize,
     /// Rows the prefilter admitted at `_distance = +inf` (the partition
-    /// search did not reach them) are rescanned flat and exact.
+    /// search did not reach them) are rescanned flat and exact, and so is an
+    /// uncapped scan that did not prove it scored every admitted row.
     pub flat_rescan_on_unreached: bool,
     /// A short capped scan without Lance's partition counters rescans
     /// uncapped (fail closed).
@@ -417,9 +420,9 @@ impl AccessPath {
 /// set. A `not` block keeps the complement and a count or aggregate block
 /// whose comparison is not an existence test (`count {…} > 0`, `>= 1` and
 /// `!= 0` are `exists` blocks) needs every match, so neither declares the
-/// fallback. A scan whose filter holds a full-text conjunct (`search`,
-/// `fuzzy`, `match_text`) declares a score column the id read does not yield,
-/// so it is not this scan either.
+/// fallback. A scan whose filter holds a `search` or `match_text` conjunct
+/// declares a score column the id read does not yield, so it is not this scan
+/// either.
 pub fn outer_scan_of<'p>(
     plan: &'p PhysicalPlan,
     input: NodeId,
@@ -440,7 +443,7 @@ pub fn outer_scan_of<'p>(
         predicate.gq_filters().iter().any(|filter| {
             matches!(
                 filter.comparison_parts().map(|(left, _, _)| left),
-                Some(IRExpr::Search { .. } | IRExpr::Fuzzy { .. } | IRExpr::MatchText { .. })
+                Some(IRExpr::Search { .. } | IRExpr::MatchText { .. })
             )
         })
     });
@@ -515,7 +518,7 @@ pub enum OrderKey {
 
 impl OrderKey {
     /// A written or score sort key: ascending keys place nulls first,
-    /// descending keys nulls last (RFC 0047, "One total order").
+    /// descending keys nulls last (ADR 0047, "One total order").
     pub fn of(ordering: &IROrdering) -> Self {
         Self::Expr {
             expr: ordering.expr.clone(),
@@ -547,6 +550,10 @@ impl std::fmt::Display for OrderKey {
 /// The properties a physical node declares: derived after selection,
 /// recomputed when a later pass changes the node, never recomputed by an
 /// executor. Each is a bound the executor adapts within, never above.
+/// `estimate` is the planner's row estimate of the logical node this one was
+/// lowered from, with the rule that made it (a hash join's build scan carries
+/// its own table read's, a column hydration its input's kept); `rows` is that number
+/// where the record exists.
 #[derive(Debug, Clone)]
 pub struct Properties {
     pub schema: SchemaRef,
@@ -555,6 +562,7 @@ pub struct Properties {
     pub work_bytes: Estimate,
     pub retained_limit: Option<u64>,
     pub sources: Vec<StatisticSource>,
+    pub estimate: Option<EstimateRecord>,
 }
 
 impl Properties {
@@ -571,6 +579,7 @@ impl Properties {
             "work_bytes": self.work_bytes,
             "retained_limit": self.retained_limit,
             "sources": self.sources,
+            "estimate": self.estimate,
         });
         if !query {
             let fields: Vec<&str> = self
@@ -678,14 +687,14 @@ macro_rules! physical_nodes {
                 shape: $shape:expr, sides: $sides:expr, cut: $cut:expr, order: $order:expr ;
         )*
     ) => {
-        /// The operator catalog. The change-feed and merge nodes (`Scan`,
-        /// `SortMergeJoin`, `HydrateByAddress`, `RowCompare`, `ClassifyThreeWay`,
-        /// `Page`) each have one push operator in the engine's `engine/push/`; the
-        /// read nodes (`CrossJoin` and `ContainsJoin` among them) each have one arm
-        /// in the engine's lowering
-        /// (`crates/omnigraph/src/engine/lower.rs`), whose exhaustive match is the
-        /// proof. A read node carries the IR pieces its arm takes, so the lowering
-        /// never re-derives from `QueryIR`.
+        /// The operator catalog. The read nodes (`CrossJoin` and `ContainsJoin`
+        /// among them) each have one method in the engine's lowering
+        /// (`crates/omnigraph/src/engine/lower.rs`); the exhaustive match of
+        /// [`PhysicalPlan::lower`] over the kinds is the proof. The change-feed
+        /// and merge nodes (`SortMergeJoin`, `HydrateByAddress`, `RowCompare`,
+        /// `ClassifyThreeWay`, `Page`) have no operator, and the lowering
+        /// refuses each by name. A read node carries the IR pieces its method
+        /// takes, so the lowering never re-derives from `QueryIR`.
         #[derive(Debug, Clone)]
         pub enum PhysicalNode {
             $(
@@ -1675,10 +1684,9 @@ impl PhysicalPlan {
     /// pipeline drained into the breaker and the breaker the source of the
     /// pipeline above; a scan is a source. Child pipelines come first, so a
     /// pipeline's `depends_on` names only earlier pipelines, and the last
-    /// pipeline is the root one feeding the consumer. The push executor
-    /// builds diff and merge plans from this decomposition; for a query or a
-    /// load it describes the pull chain the engine lowers, cut where the
-    /// engine's shape wrappers hold their input.
+    /// pipeline is the root one feeding the consumer. For a query or a load
+    /// it describes the pull chain the engine lowers, cut where the engine's
+    /// shape wrappers hold their input.
     pub fn pipelines(&self) -> Vec<PipelineSpec> {
         let mut pipelines = Vec::new();
         let mut operators = Vec::new();
@@ -1971,10 +1979,10 @@ impl PhysicalPlan {
 }
 
 /// One pipeline of a plan: `source` feeds `operators` in run order and the
-/// last operator's output reaches `sink`. The push executor consumes the same
-/// decomposition explain serializes, and the engine builds every operator's
-/// stream through the wrapper named by [`PhysicalNode::shape`], so the
-/// printed pipelines are the executed ones on every route.
+/// last operator's output reaches `sink`. The engine's lowering refuses an
+/// operator whose emission disagrees with the cut [`PhysicalNode::shape`]
+/// names, so the pipelines printed for a plan the engine runs are the
+/// executed ones.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PipelineSpec {
     /// Position in [`PhysicalPlan::pipelines`], child pipelines first.

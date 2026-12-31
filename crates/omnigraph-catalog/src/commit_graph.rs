@@ -9,10 +9,11 @@ use ulid::Ulid;
 
 use crate::error::{OmniError, Result};
 use crate::history;
+use crate::reader_seam::ManifestRowsReader;
 use crate::state::{BlockRun, LineageRegistry, MergeEdge};
 
 /// What a graph commit is on the wire: a commit of a branch's lineage, a
-/// publishable proposal (RFC "Unpublished graph commits"), or an unattached
+/// publishable proposal (ADR "Unpublished graph commits"), or an unattached
 /// snapshot that is never published (RFC "Unattached graph branches").
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -182,9 +183,13 @@ impl HistoryCache {
             .remove(&block);
     }
 
-    /// The registry rows of the cold fragments of `dataset`'s version,
-    /// cached by data-file path while retained in this handle.
-    pub(crate) async fn cold_registry(&self, dataset: &Dataset) -> Result<LineageRegistry> {
+    /// The registry rows of the cold fragments of `dataset`'s version, read
+    /// through `reader`, cached by data-file path while retained in this handle.
+    pub(crate) async fn cold_registry(
+        &self,
+        dataset: &Dataset,
+        reader: &dyn ManifestRowsReader,
+    ) -> Result<LineageRegistry> {
         let fragments = crate::state::cold_fragments(dataset);
         let mut registry = LineageRegistry::default();
         let mut named = Vec::with_capacity(fragments.len());
@@ -206,7 +211,12 @@ impl HistoryCache {
                 Some(rows) => rows,
                 None => {
                     let rows = Arc::new(
-                        crate::state::read_cold_registry(dataset, std::slice::from_ref(fragment))
+                        reader
+                            .cold_registry(
+                                dataset,
+                                dataset.version().version,
+                                std::slice::from_ref(fragment),
+                            )
                             .await?,
                     );
                     self.cold
@@ -340,9 +350,10 @@ pub struct CommitGraph {
     history: HistoryCache,
     /// The registry rows the `__manifest` version's hot fragment holds.
     registry: Arc<LineageRegistry>,
-    /// That version, for its cold registry fragments; `None` for a head
-    /// read from no `__manifest` version, which the walk serves by records.
-    manifest: Option<Dataset>,
+    /// That version and its graph's reader, for its cold registry fragments;
+    /// `None` for a head read from no `__manifest` version, which the walk
+    /// serves by records.
+    manifest: Option<(Dataset, Arc<dyn ManifestRowsReader>)>,
 }
 
 /// The commits one `__manifest` version holds: its head and, oldest first, the
@@ -568,10 +579,15 @@ impl CommitGraph {
 
     /// With the block registry of the `__manifest` version the head was read
     /// from: `registry` is its hot fragment's rows, `dataset` names its cold
-    /// fragments, read by a merge and never by an open.
-    pub fn with_registry(mut self, registry: Arc<LineageRegistry>, dataset: &Dataset) -> Self {
+    /// fragments, read through `reader` by a merge and never by an open.
+    pub fn with_registry(
+        mut self,
+        registry: Arc<LineageRegistry>,
+        dataset: &Dataset,
+        reader: &Arc<dyn ManifestRowsReader>,
+    ) -> Self {
         self.registry = registry;
-        self.manifest = Some(dataset.clone());
+        self.manifest = Some((dataset.clone(), Arc::clone(reader)));
         self
     }
 
@@ -579,8 +595,9 @@ impl CommitGraph {
     /// rows; a merge walks it and copies it into the target.
     pub async fn registry(&self) -> Result<LineageRegistry> {
         let mut registry = self.registry.as_ref().clone();
-        if let Some(dataset) = &self.manifest {
-            registry.merge(&self.history.cold_registry(dataset).await?);
+        if let Some((dataset, reader)) = &self.manifest {
+            let cold = self.history.cold_registry(dataset, reader.as_ref()).await?;
+            registry.merge(&cold);
         }
         Ok(registry)
     }
@@ -601,7 +618,7 @@ impl CommitGraph {
     #[cfg(any(test, feature = "test-util"))]
     async fn open_branch(root_uri: &str, branch: Option<&str>) -> Result<Self> {
         let session = crate::lance_access::control_session();
-        let (rows, dataset) =
+        let (rows, dataset, reader) =
             crate::ManifestCoordinator::read_rows_at(root_uri, branch, &session).await?;
         Ok(Self::from_head(
             root_uri,
@@ -610,7 +627,7 @@ impl CommitGraph {
             rows.buffer.commits(),
             HistoryCache::default(),
         )
-        .with_registry(Arc::new(rows.registry), &dataset))
+        .with_registry(Arc::new(rows.registry), &dataset, &reader))
     }
 
     pub fn head(&self) -> &GraphCommit {
@@ -778,7 +795,7 @@ impl CommitGraph {
         start: &str,
         limit: usize,
     ) -> Result<Option<FirstParentPage>> {
-        let (commits, end) = self.read_first_parents(start, limit).await?;
+        let (commits, end) = self.read_first_parents(start, limit, |_| false).await?;
         match end {
             ChainEnd::Missing(_) if commits.is_empty() => Ok(None),
             ChainEnd::Missing(id) => Err(missing_parent(&id)),
@@ -816,21 +833,32 @@ impl CommitGraph {
         }
         let generation = match generation {
             Some(generation) => generation,
-            None => match self.read_first_parents(commit_id, 1).await?.0.first() {
+            None => match self
+                .read_first_parents(commit_id, 1, |_| false)
+                .await?
+                .0
+                .first()
+            {
                 Some(commit) => commit.generation,
                 None => return Ok(false),
             },
         };
+        let decision = |commit: &GraphCommit| {
+            if commit.graph_commit_id == commit_id {
+                Some(true)
+            } else if commit.merged_parent_commit_id.is_some() || commit.generation <= generation {
+                Some(false)
+            } else {
+                None
+            }
+        };
         let mut start = descendant.to_string();
         loop {
-            let (commits, end) = self.read_first_parents(&start, limit).await?;
-            for commit in &commits {
-                if commit.graph_commit_id == commit_id {
-                    return Ok(true);
-                }
-                if commit.merged_parent_commit_id.is_some() || commit.generation <= generation {
-                    return Ok(false);
-                }
+            let (commits, end) = self
+                .read_first_parents(&start, limit, |commit| decision(commit).is_some())
+                .await?;
+            if let Some(answer) = commits.last().and_then(decision) {
+                return Ok(answer);
             }
             match end {
                 ChainEnd::Next(next) => start = next,
@@ -840,11 +868,13 @@ impl CommitGraph {
     }
 
     /// Up to `limit` commits of the first-parent chain from `start`, newest
-    /// first, and how the run ended.
+    /// first, and how the run ended. The run also ends after the first commit
+    /// `last` accepts, before its parent is read.
     async fn read_first_parents(
         &self,
         start: &str,
         limit: usize,
+        last: impl Fn(&GraphCommit) -> bool,
     ) -> Result<(Vec<GraphCommit>, ChainEnd)> {
         let settled = self.history.held();
         let mut read: HashMap<String, GraphCommit> = HashMap::new();
@@ -894,7 +924,11 @@ impl CommitGraph {
                 )));
             }
             next = commit.parent_commit_id.clone();
+            let ends = last(&commit);
             commits.push(commit);
+            if ends {
+                break;
+            }
         }
         Ok((
             commits,

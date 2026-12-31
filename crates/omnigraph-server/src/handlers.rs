@@ -44,8 +44,9 @@ where
 pub(crate) mod catalogue;
 mod dispatch;
 
+pub(crate) use dispatch::ReadDispatch;
 use dispatch::{
-    CommitControlOutcome, Door, ReadDispatch, branch_read_body, classify, commit_control_body,
+    CommitControlOutcome, Door, branch_read_body, classify, commit_control_body,
     commit_write_at_read_door, control_write_at_read_door, explain_at_write_door,
     load_at_read_door, read_at_write_door, refuse_empty_file, refuse_explain,
     refuse_process_settings, refuse_statement_envelope, refuse_wrong_door, run_branch_statement,
@@ -75,7 +76,7 @@ pub(crate) async fn server_health() -> Json<HealthOutput> {
     })
 }
 
-/// Readiness witness (RFC 0049).
+/// Readiness witness (ADR 0049).
 ///
 /// Unauthenticated, and therefore minimal: it reports whether this replica
 /// is serving or draining, the applied `config_digest` it booted from, the
@@ -1000,6 +1001,8 @@ pub(crate) fn access_body(
     Ok(output)
 }
 
+const STREAM_BUSY: &str = "All response streams are busy";
+
 #[utoipa::path(
     post,
     path = "/query",
@@ -1013,6 +1016,7 @@ pub(crate) fn access_body(
         (status = 409, description = "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
         (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 424, description = "A load explain could not probe an allowed external source", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
     ),
     security(("bearer_token" = [])),
@@ -1053,25 +1057,23 @@ pub(crate) async fn server_query(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiJson(request): ApiJson<QueryRequest>,
-) -> std::result::Result<Json<ReadOutput>, ApiError> {
+) -> std::result::Result<ReadDispatch, ApiError> {
     let session = state.session(&handle, request.settings.as_ref())?;
-    let output = run_query(
+    run_query(
         handle,
         session,
         actor.as_ref().map(|Extension(actor)| actor),
-        Door::Query,
+        &state,
         &request.query,
         request.name.as_deref(),
         request.params.as_ref(),
         request.branch,
         request.snapshot,
     )
-    .await?
-    .into_read_output()?;
-    Ok(Json(output))
+    .await
 }
 
-/// A result the JSON writer refuses to render answers 500 (RFC 0051), never 400.
+/// A result the JSON writer refuses to render answers 500 (ADR 0051), never 400.
 fn render_error(err: impl std::fmt::Display) -> ApiError {
     ApiError::internal(err.to_string())
 }
@@ -1262,8 +1264,9 @@ pub(crate) async fn server_blob_head(
 ///
 /// The cell's old value is never read; the entity's other cells are carried
 /// unchanged. Authorization of `change` on the branch runs before the body is
-/// read. Once admitted the write is owned by the server: a disconnect loses
-/// only the response, never cancels or replays the write.
+/// read. The server reserves the declared length or the full put limit.
+/// An incomplete upload has no effect. Once the body is complete the
+/// server can finish the write even if the client disconnects.
 pub(crate) async fn server_blob_put(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -1293,52 +1296,45 @@ pub(crate) async fn server_blob_put(
             "a Blob put requires Content-Type: application/octet-stream",
         ));
     }
-    let declared = match request.headers().get(CONTENT_LENGTH) {
-        None => None,
-        Some(value) => Some(
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| ApiError::bad_request("invalid Content-Length"))?,
-        ),
-    };
-    let limit = state.blob_put_limit();
-    if let Some(declared) = declared.filter(|declared| *declared > limit) {
-        return Err(blob_put_too_large(limit, declared));
-    }
-
+    let size = request
+        .extensions()
+        .get::<ingress::BlobBodySize>()
+        .ok_or_else(|| ApiError::internal("missing Blob body size"))?;
+    let declared = size.declared()?;
     let deadline = request
         .extensions()
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let bytes = tokio::time::timeout_at(
-        deadline.0,
-        collect_blob_put_body(request.into_body(), declared, limit),
-    )
-    .await
-    .map_err(|_| ingress::body_timeout())??;
-    ingress
-        .shrink(bytes.len() as u64)
-        .map_err(ApiError::from_workload_reject)?;
     let actor_arc = actor
         .map(|actor| Arc::clone(&actor.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
+    // Admit before the first body byte, charging the most the body may
+    // hold: its declared length, else the limit.
     let admission = state
         .workload
-        .try_admit(&actor_arc, bytes.len() as u64)
+        .try_admit(&actor_arc, size.reservation())
         .map_err(ApiError::from_workload_reject)?;
 
     let session = state.session(&handle, None)?;
     let selector = BlobSelectorOutput::from(&query);
     let cell = blob_write_cell(query);
     let actor_id = actor.map(|actor| actor.actor_id.to_string());
+    // The body streams into the engine inside the owned write, read only as
+    // the engine pulls it. A disconnect, a deadline or a length mismatch
+    // while it arrives fails the write before any effect; once the body is
+    // complete, the server owns the write through settlement.
+    let (chunks, transport) = ingress::RawBodyChunks::new(request.into_body(), declared, deadline);
+    let body = omnigraph::BlobBody::from_stream(declared, chunks);
     let output = owned_write(&state, admission, ingress, handle.clone(), async move {
         let outcome = session
-            .put_blob_at_as(&branch, cell, bytes, precondition, actor_id.as_deref())
+            .put_blob_body_at_as(&branch, cell, body, precondition, actor_id.as_deref())
             .await
-            .map_err(ApiError::from_omni)?;
+            .map_err(|error| {
+                transport
+                    .take()
+                    .unwrap_or_else(|| ApiError::from_omni(error))
+            })?;
         Ok(api::blob_write_output(selector, branch, &outcome, actor_id))
     })
     .await?;
@@ -1461,46 +1457,7 @@ fn blob_write_cell(query: BlobWriteQuery) -> omnigraph::BlobCell {
     }
 }
 
-/// The same resource, limit and message the engine reports for an oversized embedded
-/// put.
-fn blob_put_too_large(limit: u64, actual: u64) -> ApiError {
-    ApiError::from_omni(OmniError::resource_limit(
-        omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
-        limit,
-        actual,
-    ))
-}
-
-/// `declared` is already checked against `limit`, so it can size the buffer. The engine
-/// adopts the buffer without a copy.
-async fn collect_blob_put_body(
-    body: Body,
-    declared: Option<u64>,
-    limit: u64,
-) -> std::result::Result<Bytes, ApiError> {
-    let capacity = declared.map_or(Ok(0), usize::try_from).map_err(|_| {
-        ApiError::bad_request("Content-Length does not fit in this platform's memory")
-    })?;
-    let mut data = Vec::with_capacity(capacity);
-    let mut body = body.into_data_stream();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|err| {
-            ApiError::bad_request(format!("failed to read Blob request body: {err}"))
-        })?;
-        let actual = data.len().saturating_add(chunk.len()) as u64;
-        if actual > limit {
-            return Err(blob_put_too_large(limit, actual));
-        }
-        data.extend_from_slice(&chunk);
-    }
-    if declared.is_some_and(|declared| declared != data.len() as u64) {
-        return Err(ApiError::bad_request(
-            "Blob request body length does not match its Content-Length",
-        ));
-    }
-    Ok(Bytes::from(data))
-}
-
+/// A write receipt with its `ETag` header when the cell holds a managed value.
 fn blob_write_response(output: BlobWriteOutput) -> std::result::Result<Response, ApiError> {
     let mut headers = HeaderMap::new();
     if let Some(etag) = output.etag.as_deref() {
@@ -1593,7 +1550,8 @@ fn redact_blob_api_error(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Export authority conflict", body = ErrorOutput),
-        (status = 413, description = "Export cut or transport capacity exhausted", body = ErrorOutput),
+        (status = 413, description = "Export cut exceeds a resource limit", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
@@ -1627,11 +1585,7 @@ pub(crate) async fn server_export(
     )?;
     // Reserve the response transport before the cut, so that clients waiting for
     // process memory never hold graph authority. Both finish before the 200 headers.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let cut = handle
         .engine
         .capture_served_export_cut(&branch, &request.type_names)
@@ -1744,6 +1698,10 @@ fn reject_graph_commit_expected_head(
 /// never mistaken for a branch the caller spelled: a branch statement refuses a spelled
 /// one, and a child unattached write requires it to name the recorded target of its
 /// base.
+///
+/// `from` names the base a missing `branch` is created from. A request that names one
+/// needs `branch_create` from it to `branch` whether or not `branch` exists, so the
+/// grant is asked here, before admission and without a look at the branch list.
 pub(crate) async fn run_mutate(
     state: AppState,
     handle: GraphRequest,
@@ -1755,6 +1713,7 @@ pub(crate) async fn run_mutate(
     name: Option<&str>,
     params_json: Option<&Value>,
     branch: Option<String>,
+    from: Option<String>,
     expected_head: Option<&str>,
 ) -> std::result::Result<ChangeOutput, ApiError> {
     let file = classify(query)?;
@@ -1766,6 +1725,7 @@ pub(crate) async fn run_mutate(
             refuse_wrong_door(door, &stmt)?;
             refuse_statement_envelope(
                 branch.is_some(),
+                from.is_some(),
                 name.is_some() || params_json.is_some(),
                 expected_head.is_some(),
             )?;
@@ -1785,6 +1745,7 @@ pub(crate) async fn run_mutate(
             }
             refuse_statement_envelope(
                 branch.is_some(),
+                from.is_some(),
                 name.is_some() || params_json.is_some(),
                 expected_head.is_some(),
             )?;
@@ -1797,6 +1758,7 @@ pub(crate) async fn run_mutate(
             }
             refuse_statement_envelope(
                 false,
+                from.is_some(),
                 name.is_some() || params_json.is_some(),
                 expected_head.is_some(),
             )?;
@@ -1852,6 +1814,22 @@ pub(crate) async fn run_mutate(
             branch
         }
     };
+    let publishes = decl.write_mode == MutationWriteMode::Publish && !decl.mutations.is_empty();
+    if let Some(base) = &from {
+        require_canonical_branches([Some(base.as_str())])?;
+        let engine_refuses_or_ignores_base = !publishes || branch == "main" || *base == branch;
+        if !engine_refuses_or_ignores_base {
+            authorize_request(
+                actor,
+                handle.policy.as_deref(),
+                PolicyRequest {
+                    action: PolicyAction::BranchCreate,
+                    branch: Some(base.clone()),
+                    target_branch: Some(branch.clone()),
+                },
+            )?;
+        }
+    }
     let actor_arc = actor
         .map(|a| Arc::clone(&a.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
@@ -1869,17 +1847,43 @@ pub(crate) async fn run_mutate(
     let expected_head = expected_head.map(str::to_owned);
     let actor_id = actor_id.map(str::to_owned);
     owned_write(&state, admission, ingress, handle.clone(), async move {
-        let receipt = session
-            .mutate_as_with_expected_head_receipt(
-                &branch,
-                &query,
-                &selected_name,
-                &params,
-                actor_id.as_deref(),
-                expected_head.as_deref(),
-            )
-            .await
-            .map_err(ApiError::from_omni)?;
+        let outcome = match from.as_deref() {
+            Some(base) => {
+                session
+                    .mutate_as_with_base_receipt(
+                        Some(&branch),
+                        base,
+                        &query,
+                        &selected_name,
+                        &params,
+                        actor_id.as_deref(),
+                        expected_head.as_deref(),
+                    )
+                    .await
+            }
+            None => {
+                session
+                    .mutate_as_with_expected_head_receipt(
+                        &branch,
+                        &query,
+                        &selected_name,
+                        &params,
+                        actor_id.as_deref(),
+                        expected_head.as_deref(),
+                    )
+                    .await
+            }
+        };
+        let receipt = outcome.map_err(|error| {
+            let missing_with_no_base =
+                publishes && from.is_none() && error.missing_branch() == Some(branch.as_str());
+            let response = ApiError::from_omni(error);
+            if missing_with_no_base {
+                response.with_hint("; pass `from` to create it")
+            } else {
+                response
+            }
+        })?;
         Ok(ChangeOutput {
             branch: receipt.branch,
             query_name: selected_name,
@@ -1887,6 +1891,8 @@ pub(crate) async fn run_mutate(
             affected_edges: receipt.result.affected_edges,
             actor_id,
             commit: receipt.commit.as_ref().map(api::commit_output),
+            base_branch: Some(receipt.base_branch),
+            branch_created: Some(receipt.branch_created),
             outcome: None,
             executed: None,
             indexes_not_current: None,
@@ -1948,14 +1954,13 @@ async fn unattached_child_target(
     Ok(target)
 }
 
-/// The backend of `/query` and of a stored read. Unlike [`run_mutate`] it takes no
-/// [`AppState`]: a read has no per-actor admission, and the server's read observers
-/// bound it.
+/// The backend of a direct or stored read. Only a deferred change page
+/// needs a reservation from the streaming transport.
 pub(crate) async fn run_query(
     handle: GraphRequest,
     session: Session,
     actor: Option<&AuthenticatedActor>,
-    door: Door,
+    state: &AppState,
     query: &str,
     name: Option<&str>,
     params_json: Option<&Value>,
@@ -1968,25 +1973,27 @@ pub(crate) async fn run_query(
     let queries = match file.body {
         FileBody::Queries(queries) => queries,
         FileBody::Branch(stmt) => {
-            refuse_wrong_door(door, &stmt)?;
+            refuse_wrong_door(Door::Query, &stmt)?;
             refuse_statement_envelope(
                 branch.is_some() || snapshot.is_some(),
+                false,
                 name.is_some() || params_json.is_some(),
                 false,
             )?;
             return match stmt {
-                BranchStmt::List => Ok(ReadDispatch::BranchList(
-                    branch_list_body(&handle, actor).await?,
+                BranchStmt::List => ReadDispatch::rows(api::branch_list_read_output(
+                    &branch_list_body(&handle, actor).await?,
                 )),
-                BranchStmt::Read(read) => Ok(ReadDispatch::BranchRead(
-                    branch_read_body(&handle, &session, actor, read).await?,
-                )),
+                BranchStmt::Read(read) => {
+                    branch_read_body(state, &handle, &session, actor, read).await
+                }
                 BranchStmt::Write(write) => Err(control_write_at_read_door(&write)),
             };
         }
         FileBody::Commit(write) => {
             refuse_statement_envelope(
                 branch.is_some() || snapshot.is_some(),
+                false,
                 name.is_some() || params_json.is_some(),
                 false,
             )?;
@@ -1995,6 +2002,7 @@ pub(crate) async fn run_query(
         FileBody::Load(stmt) => {
             refuse_statement_envelope(
                 branch.is_some() || snapshot.is_some(),
+                false,
                 name.is_some() || params_json.is_some(),
                 false,
             )?;
@@ -2003,22 +2011,24 @@ pub(crate) async fn run_query(
         FileBody::Show(id) => {
             refuse_statement_envelope(
                 branch.is_some() || snapshot.is_some(),
+                false,
                 name.is_some() || params_json.is_some(),
                 false,
             )?;
             authorize_scope_free_read(&handle, actor)?;
             let session = session_with_prefix(&session, &file.settings)?;
-            return Ok(ReadDispatch::Show(session.show(id)));
+            return ReadDispatch::rows(api::show_read_output(&session.show(id)));
         }
         body @ FileBody::Explain(_) => {
-            refuse_explain(door)?;
+            refuse_explain(Door::Query)?;
             body.into_read_declarations()
                 .map_err(ApiError::bad_request)?
         }
         FileBody::ExplainLoad(stmt) => {
-            refuse_explain(door)?;
+            refuse_explain(Door::Query)?;
             refuse_statement_envelope(
                 snapshot.is_some(),
+                false,
                 name.is_some() || params_json.is_some(),
                 false,
             )?;
@@ -2038,12 +2048,12 @@ pub(crate) async fn run_query(
                 .explain_load(target.clone(), &stmt)
                 .await
                 .map_err(ApiError::from_omni)?;
-            return Ok(ReadDispatch::Rows {
-                query_name: stmt.statement_name().to_string(),
-                target,
+            return ReadDispatch::rows(api::read_output(
+                stmt.statement_name().to_string(),
+                &target,
                 result,
                 graph_commit_id,
-            });
+            ));
         }
     };
     let target = resolve_authorized_read_target(&handle, actor, branch, snapshot).await?;
@@ -2063,12 +2073,12 @@ pub(crate) async fn run_query(
         .query_with_head(target.clone(), query, &selected_name, &params)
         .await
         .map_err(ApiError::from_omni)?;
-    Ok(ReadDispatch::Rows {
-        query_name: selected_name,
-        target,
+    ReadDispatch::rows(api::read_output(
+        selected_name,
+        &target,
         result,
         graph_commit_id,
-    })
+    ))
 }
 
 /// The read target of a request that names a branch or a snapshot, after the `read`
@@ -2137,11 +2147,11 @@ fn engine_error_with_cause(error: OmniError) -> (ApiError, Option<RedactedCause>
     request_body = ChangeRequest,
     responses(
         (status = 200, description = "Mutation results", body = ChangeOutput),
-        (status = 400, description = "Bad request - also returned when `branch list` or a branch control read (`branch diff`, `branch merge-base`, `branch merge … dry run`) arrives here instead of POST /query, when a request target accompanies a branch statement, when a name or parameters accompany a branch statement, and when a commit precondition accompanies a branch statement", body = ErrorOutput),
+        (status = 400, description = "Bad request - also returned when `branch list` or a branch control read (`branch diff`, `branch merge-base`, `branch merge … dry run`) arrives here instead of POST /query, when a request target accompanies a branch statement, when a name or parameters accompany a branch statement, when a commit precondition accompanies a branch statement, and when `from` accompanies a statement, a mutation that does not publish to its branch (`as commit`, `as unattached branch`) or a `branch` of the same name", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
-        (status = 404, description = "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers", body = ErrorOutput),
-        (status = 409, description = "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 404, description = "`branch delete` of a branch that does not exist, as DELETE /branches/{branch_name} answers; a mutation whose `branch` does not exist when it names no `from`; or a `from` that names no branch", body = ErrorOutput),
+        (status = 409, description = "Write-authority conflict; also `branch create` of a branch that exists (`branch_exists`), a conflicting `branch merge`, whose body carries `merge_conflicts`, and a branch that was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)", body = ErrorOutput),
         (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 413, description = "Keyed write exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
         (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
@@ -2161,6 +2171,15 @@ fn engine_error_with_cause(error: OmniError) -> (ApiError, Option<RedactedCause>
 ///
 /// Conditional callers use `POST /mutate/if-graph-commit`, which requires and
 /// validates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.
+///
+/// `from` names the branch a missing `branch` is created from before the
+/// mutation runs on it. The create and the write are two steps: the answer's
+/// `branch_created` says whether this request created the branch. After the
+/// create a typed refusal reports `effects: partial` and any other failure
+/// `unknown`. A request that names `from` and a `branch` other than `main`
+/// needs `branch_create` from it to `branch`, whether or not `branch` exists.
+/// Without `from`, a missing `branch` is a 404, which for a mutation that
+/// publishes to its branch ends with a hint to pass `from`.
 ///
 /// Pairs with `POST /query` (read-only).
 ///
@@ -2194,6 +2213,7 @@ pub(crate) async fn server_mutate(
             request.name.as_deref(),
             request.params.as_ref(),
             request.branch,
+            request.from,
             None,
         )
         .await?,
@@ -2206,15 +2226,16 @@ pub(crate) async fn server_mutate(
     tag = "mutations",
     request_body = ChangeRequest,
     params(
-        ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The mutation runs only while the branch's effective head still equals it."),
+        ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The mutation runs only while the effective head of `branch` still equals it, or the head of `from` while `branch` does not exist."),
     ),
     responses(
         (status = 200, description = "Conditional mutation results", body = ChangeOutput),
         (status = 400, description = "Missing, duplicate, malformed, or invalid request", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
-        (status = 409, description = "Write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
-        (status = 412, description = "Graph-commit precondition failed; the write had no effect", body = ErrorOutput),
+        (status = 404, description = "The `branch` does not exist and the request names no `from`, or `from` names no branch", body = ErrorOutput),
+        (status = 409, description = "Write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)", body = ErrorOutput),
+        (status = 412, description = "Graph-commit precondition failed; the mutation wrote nothing. `precondition_failure.branch` names the branch whose head was compared: `branch`, or `from` while `branch` does not exist. A request that created its branch before the comparison failed reports `effects: partial`", body = ErrorOutput),
         (status = 413, description = "Keyed write exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
         (status = 424, description = "An allowed external Blob source could not be probed or read", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
@@ -2228,6 +2249,10 @@ pub(crate) async fn server_mutate(
 /// This explicit conditional route requires `Omnigraph-If-Graph-Commit` and
 /// validates its precondition before mutation effects. `/mutate` rejects the
 /// precondition header; conditional callers must use this route.
+///
+/// With `from`, a `branch` that does not exist is created only while the head
+/// of `from` is the named commit, and it starts there; the mutation then runs
+/// under the same precondition on the new branch.
 pub(crate) async fn server_mutate_if_graph_commit(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2250,6 +2275,7 @@ pub(crate) async fn server_mutate_if_graph_commit(
             request.name.as_deref(),
             request.params.as_ref(),
             request.branch,
+            request.from,
             Some(&expected_head),
         )
         .await?,
@@ -2261,19 +2287,6 @@ pub(crate) struct QueryNamePath {
     pub(crate) query_name: String,
 }
 
-pub(crate) fn parse_optional_invoke_body(
-    body: Bytes,
-) -> std::result::Result<InvokeStoredQueryRequest, ApiError> {
-    if body.is_empty() {
-        return Ok(InvokeStoredQueryRequest::default());
-    }
-    serde_json::from_slice::<Option<InvokeStoredQueryRequest>>(&body)
-        .map(|request| request.unwrap_or_default())
-        .map_err(|err| {
-            ApiError::bad_request(format!("invalid stored-query invocation body: {err}"))
-        })
-}
-
 #[utoipa::path(
     post,
     path = "/queries/{query_name}",
@@ -2281,15 +2294,16 @@ pub(crate) fn parse_optional_invoke_body(
     params(
         ("query_name" = String, Path, description = "Stored query name (the registry key)"),
     ),
-    request_body = Option<InvokeStoredQueryRequest>,
+    request_body = InvokeStoredQueryRequest,
     responses(
         (status = 200, description = "Read envelope (ReadOutput) or mutation envelope (ChangeOutput), serialized untagged", body = InvokeStoredQueryOutput),
-        (status = 400, description = "Bad request (param type error; snapshot on a stored mutation)", body = ErrorOutput),
+        (status = 400, description = "Invalid invocation, including missing or mismatched expect_mutation", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
-        (status = 403, description = "Forbidden (the inner `change` gate for a stored mutation)", body = ErrorOutput),
-        (status = 404, description = "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant", body = ErrorOutput),
-        (status = 409, description = "Stored mutation write-authority conflict, or a full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
+        (status = 403, description = "Forbidden (the inner `change` gate for a stored mutation, and `branch_create` when the request names `from`)", body = ErrorOutput),
+        (status = 404, description = "Unknown stored query, or `invoke_query` denied — indistinguishable to a caller without the grant; or a stored mutation whose `branch` does not exist when the request names no `from`, or whose `from` names no branch", body = ErrorOutput),
+        (status = 409, description = "Stored mutation write-authority conflict, or a full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)", body = ErrorOutput),
         (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
@@ -2299,9 +2313,11 @@ pub(crate) fn parse_optional_invoke_body(
 )]
 /// Invoke a curated, server-side stored query by name.
 ///
-/// The query source comes from the graph's `queries:` registry, not the
-/// request body — callers send only runtime inputs (`params`, `branch`,
-/// `snapshot`). Gated by the `invoke_query` Cedar action at the boundary;
+/// Send `expect_mutation` as `false` for a read or `true` for a mutation.
+/// The graph's `queries:` registry supplies the source. Callers may supply
+/// `params`, `branch` or `snapshot`, and for a stored mutation `from`, the
+/// branch a missing `branch` is created from, under the rules of
+/// `POST /mutate`. The boundary checks `invoke_query` and
 /// a stored *mutation* additionally passes the engine's `change` gate
 /// (double-gated). An actor **without** `invoke_query` cannot tell a denied
 /// query from a missing one — both return the same 404, so the catalog
@@ -2315,10 +2331,10 @@ pub(crate) async fn server_invoke_query(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
     headers: axum::http::HeaderMap,
-    body: Bytes,
+    ApiJson(req): ApiJson<InvokeStoredQueryRequest>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     reject_graph_commit_expected_head(&headers, &format!("/queries/{name}/if-graph-commit"))?;
-    invoke_stored_query(state, handle, ingress, actor, name, body, None).await
+    invoke_stored_query(state, handle, ingress, actor, name, req, None).await
 }
 
 #[utoipa::path(
@@ -2327,18 +2343,19 @@ pub(crate) async fn server_invoke_query(
     tag = "queries",
     params(
         ("query_name" = String, Path, description = "Stored mutation name (the registry key)"),
-        ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The stored mutation runs only while the branch's effective head still equals it."),
+        ("Omnigraph-If-Graph-Commit" = String, Header, description = "Required raw graph-head commit id. The stored mutation runs only while the effective head of `branch` still equals it, or the head of `from` while `branch` does not exist."),
     ),
-    request_body = Option<InvokeStoredQueryRequest>,
+    request_body = InvokeStoredQueryRequest,
     responses(
         (status = 200, description = "Stored conditional mutation result", body = ChangeOutput),
         (status = 400, description = "Missing, duplicate, malformed, read-only, or invalid invocation", body = ErrorOutput),
         (status = 401, description = "Unauthorized", body = ErrorOutput),
-        (status = 403, description = "Forbidden (the inner `change` gate)", body = ErrorOutput),
-        (status = 404, description = "Unknown stored mutation, or `invoke_query` denied", body = ErrorOutput),
-        (status = 409, description = "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
-        (status = 412, description = "Stored mutation graph-commit precondition failed; the write had no effect", body = ErrorOutput),
+        (status = 403, description = "Forbidden (the inner `change` gate, and `branch_create` when the request names `from`)", body = ErrorOutput),
+        (status = 404, description = "Unknown stored mutation, or `invoke_query` denied; or a `branch` that does not exist when the request names no `from`, or a `from` that names no branch", body = ErrorOutput),
+        (status = 409, description = "Stored mutation write-authority conflict, or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`). A stored mutation that names `from` and creates its branch can answer what POST /branches answers for a create from a branch, such as a name that shares a path with a live branch (`branch_exists`)", body = ErrorOutput),
+        (status = 412, description = "Stored mutation graph-commit precondition failed; the mutation wrote nothing. `precondition_failure.branch` names the branch whose head was compared: `branch`, or `from` while `branch` does not exist. A request that created its branch before the comparison failed reports `effects: partial`", body = ErrorOutput),
         (status = 413, description = "Stored keyed mutation exceeds the per-commit entity or byte ceiling", body = ErrorOutput),
+        (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 424, description = "A stored mutation could not probe or read an allowed external Blob source", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
@@ -2348,8 +2365,8 @@ pub(crate) async fn server_invoke_query(
 )]
 /// Invoke one stored mutation with a required graph-head precondition.
 ///
-/// A distinct path makes support observable before any mutation runs; older
-/// servers return 404 instead of ignoring an unknown conditional header.
+/// Set `expect_mutation` to `true`. The conditional route requires the
+/// `Omnigraph-If-Graph-Commit` header.
 pub(crate) async fn server_invoke_query_if_graph_commit(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2357,7 +2374,7 @@ pub(crate) async fn server_invoke_query_if_graph_commit(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(QueryNamePath { query_name: name }): ApiPath<QueryNamePath>,
     headers: axum::http::HeaderMap,
-    body: Bytes,
+    ApiJson(req): ApiJson<InvokeStoredQueryRequest>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
     let expected_head = require_graph_commit_expected_head(&headers)?;
     invoke_stored_query(
@@ -2366,7 +2383,7 @@ pub(crate) async fn server_invoke_query_if_graph_commit(
         ingress,
         actor,
         name,
-        body,
+        req,
         Some(expected_head),
     )
     .await
@@ -2378,10 +2395,9 @@ async fn invoke_stored_query(
     ingress: IngressLease,
     actor: Option<Extension<AuthenticatedActor>>,
     name: String,
-    body: Bytes,
+    req: InvokeStoredQueryRequest,
     expected_head: Option<String>,
 ) -> std::result::Result<Json<InvokeStoredQueryOutput>, ApiError> {
-    let req = parse_optional_invoke_body(body)?;
     // `GraphGrant::authorize` refuses with this same text, so a caller without
     // `invoke_query` cannot tell a denied query from a missing one.
     const NOT_FOUND: &str = "stored query not found";
@@ -2411,19 +2427,15 @@ async fn invoke_stored_query(
     let query_name = stored.name.clone();
     let is_mutation = stored.is_mutation();
 
-    // RFC-011 D3: the CLI sends the kind its verb names, so `query` on a stored
-    // mutation is refused instead of run.
-    if let Some(expected) = req.expect_mutation {
-        if expected != is_mutation {
-            let (actual, verb) = if is_mutation {
-                ("mutation", "mutate")
-            } else {
-                ("read", "query")
-            };
-            return Err(ApiError::bad_request(format!(
-                "'{query_name}' is a {actual} — use omnigraph {verb} {query_name}"
-            )));
-        }
+    if req.expect_mutation != is_mutation {
+        let (actual, verb) = if is_mutation {
+            ("mutation", "mutate")
+        } else {
+            ("read", "query")
+        };
+        return Err(ApiError::bad_request(format!(
+            "'{query_name}' is a {actual} — use omnigraph {verb} {query_name}"
+        )));
     }
 
     info!(
@@ -2452,6 +2464,7 @@ async fn invoke_stored_query(
             Some(&query_name),
             req.params.as_ref(),
             req.branch,
+            req.from,
             expected_head.as_deref(),
         )
         .await?;
@@ -2462,11 +2475,16 @@ async fn invoke_stored_query(
                 "the graph-commit conditional route applies only to stored mutations",
             ));
         }
-        let output = run_query(
+        if req.from.is_some() {
+            return Err(ApiError::bad_request(
+                "a base branch applies only to stored mutations; drop `from`",
+            ));
+        }
+        let ReadDispatch::Rows(output) = run_query(
             handle,
             session,
             actor_ref,
-            Door::Query,
+            &state,
             &source,
             Some(&query_name),
             req.params.as_ref(),
@@ -2474,7 +2492,12 @@ async fn invoke_stored_query(
             req.snapshot,
         )
         .await?
-        .into_read_output()?;
+        else {
+            // A named read cannot be a standalone branch statement.
+            return Err(ApiError::internal(
+                "stored query returned a branch diff page",
+            ));
+        };
         Ok(Json(InvokeStoredQueryOutput::Read(output)))
     }
 }
@@ -2561,8 +2584,8 @@ pub(crate) async fn server_schema_get(
     };
     Ok(Json(SchemaOutput {
         schema_source,
-        system_columns: Some(system_columns.into()),
-        catalogue_source: Some(omnigraph_compiler::catalogue_declarations()),
+        system_columns: system_columns.into(),
+        catalogue_source: omnigraph_compiler::catalogue_declarations(),
     }))
 }
 
@@ -2616,23 +2639,13 @@ async fn authorize_load_scope(
     Ok(())
 }
 
-/// A check route always checks. Only the original routes read the request's `check`
-/// flag.
-enum LoadRoute {
-    Standard,
+/// The endpoint fixes the load's effect before decoding any input.
+pub(crate) enum LoadRoute {
+    Write,
     Check,
 }
 
-impl LoadRoute {
-    fn check_only(self, requested: Option<bool>) -> bool {
-        match self {
-            Self::Standard => requested.unwrap_or(false),
-            Self::Check => true,
-        }
-    }
-}
-
-async fn run_json_load(
+pub(crate) async fn run_json_load(
     route: LoadRoute,
     state: AppState,
     handle: GraphRequest,
@@ -2662,7 +2675,7 @@ async fn run_json_load(
         .map_err(ApiError::from_workload_reject)?;
     let actor_id = actor_id.map(str::to_owned);
     let options = omnigraph::loader::LoadOptions {
-        check: route.check_only(request.check),
+        check: matches!(route, LoadRoute::Check),
         on_error: omnigraph::loader::OnError::Fail,
     };
     owned_write(&state, admission, ingress, handle.clone(), async move {
@@ -2708,7 +2721,7 @@ async fn run_json_load(
     ),
     security(("bearer_token" = [])),
 )]
-/// Compatibility-load NDJSON data through a JSON envelope.
+/// Load NDJSON data through a JSON envelope.
 ///
 /// `data` is NDJSON with one record per line. Choose a `mode` explicitly.
 /// `append` refuses existing ids. `replace` writes each node or edge in full,
@@ -2720,8 +2733,7 @@ async fn run_json_load(
 /// 404, never an implicit fork. **Destructive** when `mode` is `overwrite`
 /// or when the load produces conflicting writes.
 ///
-/// For validation use `POST /load/check`. Older servers can ignore the
-/// compatibility flag `check: true` on this route and publish.
+/// For validation use `POST /load/check`. A `check` field is rejected.
 pub(crate) async fn server_load(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2731,7 +2743,7 @@ pub(crate) async fn server_load(
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     Ok(Json(
         run_json_load(
-            LoadRoute::Standard,
+            LoadRoute::Write,
             state,
             handle,
             ingress,
@@ -2766,8 +2778,8 @@ pub(crate) async fn server_load(
 ///
 /// Applies the same permissions, limits, validation and resolution as
 /// `POST /load`. A missing target with `from` is checked against its base.
-/// The route always checks, even if `check` is omitted or false. If the
-/// server lacks this route, never retry through `POST /load`.
+/// Omit the `check` field. If the server lacks this route, never retry
+/// through `POST /load`.
 pub(crate) async fn server_load_check(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2827,7 +2839,7 @@ async fn collect_graph_batch_body(
     request_body(
         content = String,
         content_type = "application/x-ndjson",
-        description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. Legacy-vintage graphs also accept `data.id` as identity when top-level `id` is absent and refuse both placements together. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
+        description = "Strict raw graph-level NDJSON. Each nonblank line is exactly one node envelope {\"type\":\"<Node>\",\"id\":\"<entity-id>\",\"data\":{...}} or edge envelope {\"edge\":\"<Edge>\",\"id\":\"<entity-id>\",\"from\":\"<src-id>\",\"to\":\"<dst-id>\",\"data\":{...}}. `data` defaults to {} and holds user properties; the optional top-level `id` follows ordinary ID semantics. The `id` property inside `data` is an ordinary user property. Duplicate, unknown, reserved physical, and noncanonical supplied entity-ID members are refused."
     ),
     responses(
         (status = 200, description = "Graph-batch load report", body = LoadReportOutput),
@@ -2851,8 +2863,7 @@ async fn collect_graph_batch_body(
 /// branch authorization checks before polling the raw body. The report
 /// describes logical schema declarations and names the commit if published.
 ///
-/// For validation use `POST /load/ndjson/check`. Older servers can ignore
-/// the compatibility parameter `check=true` on this route and publish.
+/// For validation use `POST /load/ndjson/check`. A `check` parameter is rejected.
 pub(crate) async fn server_load_ndjson(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2861,7 +2872,7 @@ pub(crate) async fn server_load_ndjson(
     request: Request,
 ) -> std::result::Result<Json<LoadReportOutput>, ApiError> {
     run_ndjson_load(
-        LoadRoute::Standard,
+        LoadRoute::Write,
         state,
         handle,
         actor.as_ref().map(|Extension(actor)| actor),
@@ -2901,9 +2912,8 @@ pub(crate) async fn server_load_ndjson(
 ///
 /// Applies the same permissions, limits, validation and resolution as
 /// `POST /load/ndjson`. A missing target with `from` is checked against its
-/// base. Authorization precedes reading the body. The route always checks,
-/// even if `check` is omitted or false. If the server lacks this route,
-/// never retry through `POST /load/ndjson`.
+/// base. Authorization precedes reading the body. Omit the `check` parameter.
+/// If the server lacks this route, never retry through `POST /load/ndjson`.
 pub(crate) async fn server_load_ndjson_check(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -2939,7 +2949,7 @@ async fn run_ndjson_load(
     let from = query.from;
     let mode = query.mode;
     let options = omnigraph::loader::LoadOptions {
-        check: route.check_only(query.check),
+        check: matches!(route, LoadRoute::Check),
         on_error: match query.on_error.unwrap_or(api::LoadOnError::Fail) {
             api::LoadOnError::Fail => omnigraph::loader::OnError::Fail,
             api::LoadOnError::Skip => omnigraph::loader::OnError::Skip {
@@ -3376,7 +3386,7 @@ fn branch_method_not_allowed(action: Option<BranchAction>) -> Response {
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
-        (status = 409, description = "Another process holds `main` (`writer_fenced`); nothing was written", body = ErrorOutput),
+        (status = 409, description = "Another process holds `main` (`writer_fenced`); with `effects: partial` the delete had ended the branch first, otherwise nothing was written", body = ErrorOutput),
         (status = 429, description = "Per-actor admission cap exceeded; honor `Retry-After` header", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`), or unsettled write completion (code `outcome_unknown`); follow the returned disposition before another write", body = ErrorOutput),
         (status = 503, description = "An overlapping durable recovery intent must be resolved before retry", body = ErrorOutput),
@@ -3644,11 +3654,10 @@ async fn delete_merged_source_branch(
             target_branch: Some(source.to_string()),
         },
     )
-    .map_err(|mut error| {
+    .map_err(|error| {
         // The engine was not called, so a policy failure leaves no doubt about the
         // branch.
-        error.completion_uncertain = false;
-        error
+        error.applied_nothing()
     })?;
     let actor_id = actor.map(|actor| actor.actor_id.as_ref());
     handle
@@ -4541,6 +4550,7 @@ pub(crate) fn parse_change_query(
         (status = 409, description = "Commit cannot be entity-diffed (parentless commit or schema boundary); see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Required retained history is no longer readable; see change_feed_gap and capture a new baseline", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4558,7 +4568,7 @@ pub(crate) async fn server_commit_changes(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(CommitPath { commit_id }): ApiPath<CommitPath>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::CommitChangesOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), COMMIT_CHANGES_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     // Unlike `server_commit_show`, this answer carries entity images, so `read` is
@@ -4591,7 +4601,7 @@ pub(crate) async fn server_commit_changes(
     }
     let scope = api::change_scope(&params.kinds, &params.types, &params.ops);
     let page = db
-        .commit_changes_page_under(
+        .prepare_commit_changes(
             &commit_id,
             &scope,
             params.page_token.as_deref(),
@@ -4601,7 +4611,54 @@ pub(crate) async fn server_commit_changes(
         )
         .await
         .map_err(change_route_error)?;
-    Ok(Json(api::commit_changes_output(&page)))
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::commit_changes_output(&page)).into_response());
+    }
+    stream_changes(&state, "commit_changes", move |tx| async move {
+        api::write_commit_changes(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
+}
+
+// Reserve queue space only for pages that still need object reads.
+// Selection has released the capture gate, so a slow reader retains
+// only its selected images through this bounded wait.
+async fn stream_changes<Fut>(
+    state: &AppState,
+    stream: &'static str,
+    write: impl FnOnce(export_transport::ExportSender) -> Fut,
+) -> std::result::Result<Response, ApiError>
+where
+    Fut: std::future::Future<Output = omnigraph::error::Result<()>> + Send + 'static,
+{
+    let lease = state.export_transport.reserve().await?;
+    let body = export_transport::json_page(lease, stream, write)
+        .await
+        .map_err(change_route_error)?;
+    Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+async fn serve_diff(
+    state: AppState,
+    page: omnigraph::changes::PreparedDiff,
+) -> std::result::Result<Response, ApiError> {
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::diff_output(&page)).into_response());
+    }
+    stream_changes(&state, "diff", move |tx| async move {
+        api::write_diff(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
 }
 
 fn validate_change_http_limit(limit: Option<usize>) -> std::result::Result<(), ApiError> {
@@ -4649,6 +4706,7 @@ fn required_diff_param(value: Option<String>, name: &str) -> std::result::Result
         (status = 409, description = "The two sides cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for an endpoint is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4666,7 +4724,7 @@ pub(crate) async fn server_diff(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::DiffOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), DIFF_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let from = required_diff_param(params.from, "from")?;
@@ -4682,7 +4740,7 @@ pub(crate) async fn server_diff(
         state.change_lineage(),
     )
     .await?;
-    Ok(Json(api::diff_output(&page)))
+    serve_diff(state, page).await
 }
 
 /// One page of the net change between two read targets. The engine checks `read` on the
@@ -4699,7 +4757,7 @@ pub(crate) async fn two_point_diff_page(
     page_token: Option<String>,
     max_changes: Option<usize>,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     readable_diff_page(
         handle,
         actor,
@@ -4720,14 +4778,14 @@ async fn readable_diff_page(
     actor: Option<&AuthenticatedActor>,
     request: omnigraph::changes::GraphDiffRequest,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     let policy = handle.policy.as_deref();
     let mut failure = None;
     let page = handle
         .engine
-        .diff_page_readable_under(
+        .prepare_diff_page(
             &request,
-            &mut |branch| read_decision(actor, policy, &mut failure, branch),
+            Some(&mut |branch| read_decision(actor, policy, &mut failure, branch)),
             lineage,
         )
         .await;
@@ -4794,6 +4852,7 @@ pub(crate) fn authorize_branch_reads(
         (status = 409, description = "The base and the source head cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for the base is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4809,7 +4868,7 @@ pub(crate) async fn server_branch_diff(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::DiffOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), BRANCH_DIFF_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let source = required_diff_param(params.source, "source")?;
@@ -4824,7 +4883,7 @@ pub(crate) async fn server_branch_diff(
         state.change_lineage(),
     )
     .await?;
-    Ok(Json(api::diff_output(&page)))
+    serve_diff(state, page).await
 }
 
 /// `read` is checked on both branches before any lineage is read. A continuation can
@@ -4840,7 +4899,7 @@ pub(crate) async fn branch_diff_page(
     page_token: Option<String>,
     max_changes: Option<usize>,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     let source = requested_branch(Some(source))?;
     let target = requested_branch(target)?;
     authorize_branch_reads(actor, handle.policy.as_deref(), [&source, &target])?;
@@ -5042,6 +5101,7 @@ fn parse_change_feed_start(
         (status = 409, description = "The feed crossed an unprovable schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Feed gap: required history was reclaimed; reset via the baseline handshake", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -5059,7 +5119,7 @@ pub(crate) async fn server_changes_feed(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::ChangeFeedOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), CHANGE_FEED_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let branch = requested_branch(params.branch.as_deref())?;
@@ -5098,7 +5158,7 @@ pub(crate) async fn server_changes_feed(
     let mut failure = None;
     let page = handle
         .engine
-        .poll_change_feed_readable_under(
+        .prepare_change_feed(
             omnigraph::changes::ChangeFeedRequest {
                 branch: Some(branch.clone()),
                 position,
@@ -5127,7 +5187,18 @@ pub(crate) async fn server_changes_feed(
         OmniError::Policy(message) => ApiError::forbidden(message),
         other => change_route_error(other),
     })?;
-    Ok(Json(api::change_feed_output(&page)))
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::change_feed_output(&page)).into_response());
+    }
+    stream_changes(&state, "change_feed", move |tx| async move {
+        api::write_change_feed(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -5141,7 +5212,8 @@ pub(crate) async fn server_changes_feed(
         (status = 401, description = "Unauthorized", body = api::ChangeErrorOutput),
         (status = 403, description = "Forbidden", body = api::ChangeErrorOutput),
         (status = 404, description = "Branch not found", body = api::ChangeErrorOutput),
-        (status = 413, description = "Baseline cut or transport capacity exhausted", body = api::ChangeErrorOutput),
+        (status = 413, description = "Baseline cut exceeds a resource limit", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while capturing the baseline", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required", body = api::ChangeErrorOutput),
     ),
@@ -5173,11 +5245,7 @@ pub(crate) async fn server_changes_baseline(
         },
     )?;
     // Transport first, then the cut, as in `server_export`.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let scope = api::change_scope(&request.kind, &request.r#type, &request.op);
     let (handshake, cut) = handle
         .engine

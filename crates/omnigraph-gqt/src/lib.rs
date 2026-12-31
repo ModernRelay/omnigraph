@@ -2,16 +2,16 @@
 
 use futures::FutureExt as _;
 use omnigraph::Session;
-use omnigraph::db::{Omnigraph, ReadTarget};
+use omnigraph::db::Omnigraph;
 use omnigraph::storage::StorageAdapter;
+use omnigraph_compiler::QueryResult;
 use omnigraph_compiler::settings::{DEFINITIONS, Engine};
-use omnigraph_compiler::{ParamMap, QueryResult};
 use omnigraph_gqt_core::concurrent::{ConcurrentStep, Pass, permutation};
 pub use omnigraph_gqt_core::runner_config;
 use omnigraph_gqt_core::runner_config::{Execution, SeamDirective};
 use omnigraph_gqt_core::{
-    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, QueryStep, Step, StepFail,
-    canonical_json, case_session, parse_case, run_session, seed_case,
+    Case, ControlStep, ControlWrite, ExecutionHost, Item, Observer, Step, StepFail, canonical_json,
+    case_session, parse_case, run_session, seed_case,
 };
 pub use omnigraph_gqt_core::{ServerTarget, admit_served};
 use serde_json::Value;
@@ -26,6 +26,7 @@ pub mod check;
 mod concurrent;
 mod discovery;
 mod dst_runner;
+mod fixture_base;
 mod measure;
 mod trace;
 pub use check::{check_cases, explain};
@@ -39,29 +40,39 @@ pub const CASE_TIMEOUT_ENV: &str = "OMNIGRAPH_GQ_CASE_TIMEOUT_SECS";
 pub const DEFAULT_CASE_TIMEOUT_SECS: u64 = 10;
 pub const BLESS_ENV: &str = "OMNIGRAPH_GQ_BLESS";
 pub const ENGINE_ENV: &str = "OMNIGRAPH_GQ_ENGINE";
-/// The runner's input for the engine's publisher seam: a worker installs this
-/// [`SecondPublisher`] before it opens a graph.
+/// The runner's input for the engine's publisher and reader seams: a worker
+/// installs this [`SecondPublisher`] before it opens a graph.
 pub const SECOND_PUBLISHER_ENV: &str = "OMNIGRAPH_GQ_SECOND_PUBLISHER";
 
-/// What a worker installs on the engine's publisher seam.
+/// Which catalog implementation the graphs a worker creates are born on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SecondPublisher {
-    /// Nothing: a coordinator holds the `__manifest` publisher alone.
+    /// Nothing: a graph is born at the binary's own stamp, on the `__manifest`
+    /// chain.
     Off,
-    /// The forwarder (`omnigraph::publisher_seam::Forwarder`): it
-    /// hands every call to the `__manifest` publisher it wraps, so the store
-    /// is written as under `Off`.
-    Forwarder,
+    /// The graph log: the worker configures the process for the log, so every
+    /// graph it creates is born on it, every publication is one entry under
+    /// `__log/entries/` and every read of the catalog is the log reader's.
+    GraphLog,
 }
 
 impl SecondPublisher {
-    pub const ALL: [Self; 2] = [Self::Off, Self::Forwarder];
+    pub const ALL: [Self; 2] = [Self::Off, Self::GraphLog];
 
     pub const fn spelling(self) -> &'static str {
         match self {
             Self::Off => "off",
-            Self::Forwarder => "forwarder",
+            Self::GraphLog => "graph_log",
+        }
+    }
+
+    /// The catalog a worker under this value publishes and reads through,
+    /// which a case's `# catalog:` requirement is held against.
+    pub const fn catalog(self) -> omnigraph_gqt_core::CatalogRequirement {
+        match self {
+            Self::Off => omnigraph_gqt_core::CatalogRequirement::Chain,
+            Self::GraphLog => omnigraph_gqt_core::CatalogRequirement::Log,
         }
     }
 
@@ -111,26 +122,6 @@ impl ExecutionHost for GqtHost {
     }
     fn finish_seams(&self, guard: Self::StepGuard) -> Result<(), String> {
         dst_runner::finish_seams(guard)
-    }
-    fn active(&self) -> bool {
-        dst_runner::active()
-    }
-    fn reference_query<'a>(
-        &'a self,
-        session: &'a Session,
-        step: &'a QueryStep,
-        target: ReadTarget,
-        params: &'a ParamMap,
-    ) -> futures::future::BoxFuture<'a, Result<QueryResult, String>> {
-        async move {
-            session
-                .clone()
-                .with_read_executor(Arc::new(omnigraph_reference_engine::ReferenceEngine))
-                .query(target, &step.source, &step.name, params)
-                .await
-                .map_err(|error| error.to_string())
-        }
-        .boxed()
     }
     fn concurrent_step<'a, O: Observer>(
         &'a self,
@@ -231,9 +222,23 @@ fn execute_case<'a>(
     path: &'a Path,
     bless: bool,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    match engine_from_env().and_then(|engine| in_process_second_publisher().map(|()| engine)) {
-        Ok(engine) => execute_case_on_engine(case, path, bless, engine, None, None),
-        Err(error) => futures::future::ready(Err(error)).boxed(),
+    let engine =
+        match engine_from_env().and_then(|engine| in_process_second_publisher().map(|()| engine)) {
+            Ok(engine) => engine,
+            Err(error) => return futures::future::ready(Err(error)).boxed(),
+        };
+    let in_process = SecondPublisher::Off.catalog();
+    match case.catalog().filter(|required| *required != in_process) {
+        Some(required) => {
+            println!(
+                "GQT not run: {}: its `# catalog: {}` requirement is not met in process, where the catalog is the {}",
+                stem_of(path),
+                required.spelling(),
+                in_process.spelling()
+            );
+            futures::future::ready(Ok(())).boxed()
+        }
+        None => execute_case_on_engine(case, path, bless, engine, &[], None),
     }
 }
 
@@ -261,45 +266,59 @@ fn execute_case_on_engine<'a>(
     path: &'a Path,
     bless: bool,
     engine: Engine,
-    store: Option<&'a str>,
+    roots: &'a [String],
     base: Option<&'a str>,
 ) -> futures::future::BoxFuture<'a, Result<(), String>> {
-    execute_case_inner(case, path, bless, engine, store, base).boxed()
+    execute_case_inner(case, path, bless, engine, roots, base).boxed()
 }
 
-/// With `base`, the `--store` root is opened as a clone read through to that
-/// graph (`Omnigraph::open_clone`); without it, as the graph it holds.
+/// The graph at `root`, or with `base` the clone of that graph rooted there.
+async fn open_root(
+    case: &Case,
+    engine: Engine,
+    root: &str,
+    base: Option<&str>,
+) -> Result<Session, String> {
+    let db = match base {
+        Some(base) => Omnigraph::open_clone(base, root).await,
+        None => Omnigraph::open(root).await,
+    }
+    .map_err(|e| format!("open failed: {e}"))?;
+    case_session(with_case_external_blob_policy(db, case)?, case, engine)
+}
+
+/// One pass per root, each on its own; with none, every pass seeds a graph of
+/// its own from the case's fixture.
 async fn execute_case_inner(
     case: &Case,
     path: &Path,
     bless: bool,
     engine: Engine,
-    store: Option<&str>,
+    roots: &[String],
     base: Option<&str>,
 ) -> Result<(), String> {
-    case.admit_store(store)?;
-    if let Some(uri) = store {
-        let db = match base {
-            Some(base) => Omnigraph::open_clone(base, uri).await,
-            None => Omnigraph::open(uri).await,
-        }
-        .map_err(|e| format!("open failed: {e}"))?;
-        let db = with_case_external_blob_policy(db, case)?;
-        let session = case_session(db, case, engine)?;
+    case.admit_store(roots.first().map(String::as_str))?;
+    let passes = match roots.len() {
+        0 if bless => 1,
+        0 => case.plain_passes(),
+        given => given,
+    };
+    for pass in 0..passes {
+        let (session, uri, _dir) = match roots.get(pass) {
+            Some(root) => {
+                let session = open_root(case, engine, root, base).await?;
+                (session, root.clone(), None)
+            }
+            None => {
+                let (session, uri, dir) = open_case_store(case, engine).await?;
+                (session, uri, Some(dir))
+            }
+        };
+        let pass = Pass(pass);
         let host = GqtHost {
             base: base.map(str::to_owned),
-            pass: Pass(0),
+            pass,
         };
-        return omnigraph_gqt_core::execute_steps(
-            case, path, bless, session, uri, None, &host, &host,
-        )
-        .await
-        .map(|_| ());
-    }
-    let passes = if bless { 1 } else { case.plain_passes() };
-    for pass in (0..passes).map(Pass) {
-        let (session, uri, _dir) = open_case_store(case, engine).await?;
-        let host = GqtHost { base: None, pass };
         omnigraph_gqt_core::execute_steps(case, path, bless, session, &uri, None, &host, &host)
             .await
             .map_err(|e| {
@@ -403,16 +422,19 @@ async fn run_concurrent_step(
             run.draining_flag(),
         );
         let run = Arc::clone(&run);
-        measure::SESSION.scope(ctx, async move {
+        let scoped = measure::SESSION.scope(ctx, async move {
             let outcome = match run.start_session(index).await {
                 Ok(()) => run_session(observer, session, op, 0).await,
                 Err(aborted) => Err(aborted),
             };
             let script = run.finish_session(index).await;
             (outcome, script)
-        })
+        });
+        #[cfg(tokio_unstable)]
+        let scoped = dst_runner::atomic_lance_cpu(scoped);
+        scoped
     });
-    let results = futures::future::join_all(sessions).await;
+    let results = concurrent::join_in_order(sessions.collect()).await;
     let block = run.end();
     let sessions_evidence: Vec<Value> = step
         .sessions
@@ -535,7 +557,7 @@ pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
         Ok(v) if v.is_empty() => Ok(SecondPublisher::Off),
         Ok(v) => SecondPublisher::from_spelling(&v).ok_or_else(|| {
             format!(
-                "invalid_case: {SECOND_PUBLISHER_ENV} takes off or forwarder (or empty/unset), got `{v}`"
+                "invalid_case: {SECOND_PUBLISHER_ENV} takes off or graph_log (or empty/unset), got `{v}`"
             )
         }),
     }
@@ -544,7 +566,12 @@ pub fn second_publisher_from_env() -> Result<SecondPublisher, String> {
 /// A case run in this process opens its engines under `off`: the switch is a
 /// worker's, installed before the worker opens a graph.
 fn in_process_second_publisher() -> Result<(), String> {
-    match second_publisher_from_env()? {
+    refuse_in_process(second_publisher_from_env()?)
+}
+
+/// The refusal of [`in_process_second_publisher`] for a value read already.
+fn refuse_in_process(value: SecondPublisher) -> Result<(), String> {
+    match value {
         SecondPublisher::Off => Ok(()),
         value => Err(format!(
             "invalid_case: {SECOND_PUBLISHER_ENV}={} reaches a worker alone; this case runs in process",

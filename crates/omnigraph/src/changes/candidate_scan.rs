@@ -1,5 +1,5 @@
 //! Finds the changed rows of one interval from Lance fragment metadata, so the change
-//! enumerator can skip the full merge (RFC-030 §4.2 and §4.3).
+//! enumerator can skip the full merge (ADR 0030).
 //!
 //! [`super::enumerate`] can always derive the changes between two pinned versions by an
 //! ordered merge of both, at a cost of the whole dataset. This module decides, per
@@ -7,14 +7,10 @@
 //! rows are in the child fragments it added, and before-images are in the parent
 //! fragments it updated or removed. On any doubt the caller runs the full merge.
 //!
-//! **Two proofs admit an interval** ([`IntervalProof`]). On the stamp path the
-//! endpoints are linear versions one apart, and a window over
-//! `_row_last_updated_at_version` drops the rows that a fragment rewrite carried along.
-//! On the commit path (RFC "Detached-only tables", Change discovery) the `to` side is a
-//! detached pin whose recorded transaction names the opened `from` version as its base.
-//! Every row of a new fragment was written by that commit, so it needs no window, and a
-//! `Delete` can be derived when its transaction records the removed ids
-//! (`omnigraph.deleted_ids`).
+//! An adjacent write is a detached pin whose recorded transaction names
+//! the opened parent version. Every row of a new fragment was written by
+//! that commit. For deletes, the transaction must also record the removed
+//! ids (`omnigraph.deleted_ids`).
 //!
 //! One engine transaction never both writes and deletes rows, because the D2 rule
 //! refuses such a mutation when it is parsed. [`transaction_is_row_set_preserving`]
@@ -29,16 +25,14 @@ use lance_table::format::Fragment;
 
 use super::enumerate::{Emit, next_emit};
 use super::model::{ChangeFeedScope, ChangeOpKind};
-use super::row_compare::{OrderedRows, ScanTargets, rows_equal_across_vintages};
+use super::row_compare::{OrderedRows, ScanTargets};
 use super::row_identity::{row_id_filter, row_identity_plan, verify_emit_agreement};
 use crate::db::DatasetEntry;
 use crate::error::Result;
-use crate::staging::is_detached_version;
 use crate::table_store::{
-    StagedTransactionIdentity, has_insert_absence_certificate, has_no_by_source_delete_marker,
-    load_deleted_ids,
+    has_insert_absence_certificate, has_no_by_source_delete_marker, load_deleted_ids,
 };
-use omnigraph_compiler::SystemColumns;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
 /// With more recorded ids than this, the delete emitter filters by its id set alone and
 /// pushes no `IN` list into the parent scan.
@@ -48,7 +42,7 @@ const DELETE_ID_FILTER_MAX: usize = 1024;
 /// or re-stamp a logical id.
 ///
 /// The match has no wildcard arm, so a new Lance `Operation` does not compile until
-/// someone classifies it (RFC-030 §9).
+/// someone classifies it (ADR 0030).
 pub(crate) fn operation_is_row_set_preserving(operation: &Operation) -> bool {
     match operation {
         Operation::Append { .. } => true,
@@ -123,9 +117,6 @@ pub(crate) enum CandidatePlan {
     Upserts {
         child_fragments: Vec<Fragment>,
         parent_fragments: Vec<Fragment>,
-        /// The `_row_last_updated_at_version` window `(from, to]`. `None` on the commit
-        /// path.
-        stamp_window: Option<(u64, u64)>,
     },
     /// Before-images by recorded id, from the parent fragments the delete touched.
     Deletes {
@@ -143,45 +134,28 @@ pub(crate) enum CandidatePlan {
     },
 }
 
-/// How an interval is proven before its one transaction is read. The module docs
-/// describe both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IntervalProof {
-    Stamp { from: u64, to: u64 },
-    Commit,
-}
-
-impl IntervalProof {
-    fn stamp_window(self) -> Option<(u64, u64)> {
-        match self {
-            Self::Stamp { from, to } => Some((from, to)),
-            Self::Commit => None,
-        }
-    }
-}
-
 /// The candidate plan of one interval, or `None` for the exact ordered merge.
 ///
-/// An interval with no proof reads no transaction: it pairs rows by identity when
-/// `pair_rows_by_identity` allows it. A stateless page can be resumed many times, so
-/// walking the history on each page would multiply that work by the number of pages. A
-/// proven interval reads one transaction, the child's own.
+/// Each opened pin already carries the identity of its recorded transaction.
+/// Only an adjacent interval needs the child operation. Walking history
+/// instead would repeat the entire walk on each stateless page.
 ///
 /// Fragment discovery relies on Lance's manifest: fragments are sorted by id, ids are
 /// never reused, and one Append or Update gives its new fragments consecutive ids above
 /// the parent's highest. So binary searches find them, and the cost follows the touched
 /// fragments and not the dataset.
 ///
-/// The transaction file is the one the pinned child manifest names, and the caller
+/// The transaction is the one the pinned child manifest records, and the caller
 /// stores the whole plan before its final check of the branch head. Emission reads no
 /// history.
 pub(crate) async fn interval_candidate_plan(
     from_entry: &DatasetEntry,
     to_entry: &DatasetEntry,
     from_dataset: &Dataset,
-    to_dataset: &Dataset,
+    child: &omnigraph_core::metadata::OpenedPin,
     pair_rows_by_identity: bool,
 ) -> Result<Option<CandidatePlan>> {
+    let to_dataset = child.pin().dataset();
     if from_entry.native_dataset_branch != to_entry.native_dataset_branch
         || from_entry.identity != to_entry.identity
         || !to_dataset.manifest.uses_stable_row_ids()
@@ -189,29 +163,22 @@ pub(crate) async fn interval_candidate_plan(
     {
         return Ok(None);
     }
-    let from_opened = from_dataset.version().version;
-    let to_opened = to_dataset.version().version;
-    let Some(proof) = interval_proof(from_entry, to_entry, from_opened, to_opened, to_dataset)
-    else {
+    let Some(transaction) = child.transaction() else {
+        return Ok(None);
+    };
+    if transaction.read_version != from_dataset.version_id() {
         if !pair_rows_by_identity {
             return Ok(None);
         }
         return row_identity_plan(from_dataset, to_dataset).await;
-    };
+    }
 
     crate::instrumentation::record_candidate_transaction_read();
-    let Ok(Some(transaction)) = to_dataset.read_transaction().await else {
-        return Ok(None);
-    };
-    if transaction.read_version != from_opened {
-        return Ok(None);
-    }
-    if transaction_is_row_set_preserving(&transaction) {
+    if transaction_is_row_set_preserving(transaction) {
         return Ok(upsert_plan_from_transaction(
             &transaction.operation,
             from_dataset,
             to_dataset,
-            proof.stamp_window(),
         ));
     }
     if is_column_patch(&transaction.operation) {
@@ -223,9 +190,6 @@ pub(crate) async fn interval_candidate_plan(
         }
         return row_identity_plan(from_dataset, to_dataset).await;
     }
-    if proof != IntervalProof::Commit {
-        return Ok(None);
-    }
     let Operation::Delete {
         updated_fragments,
         deleted_fragment_ids,
@@ -234,7 +198,7 @@ pub(crate) async fn interval_candidate_plan(
     else {
         return Ok(None);
     };
-    let Some(ids) = load_deleted_ids(to_dataset, &transaction).await? else {
+    let Some(ids) = load_deleted_ids(to_dataset, transaction).await? else {
         return Ok(None);
     };
     Ok(delete_plan(
@@ -243,40 +207,6 @@ pub(crate) async fn interval_candidate_plan(
         deleted_fragment_ids,
         ids,
     ))
-}
-
-/// The proof an interval offers from its registrations and opened manifests, before any
-/// transaction read.
-fn interval_proof(
-    from_entry: &DatasetEntry,
-    to_entry: &DatasetEntry,
-    from_opened: u64,
-    to_opened: u64,
-    to_dataset: &Dataset,
-) -> Option<IntervalProof> {
-    if is_detached_version(to_opened) {
-        if to_entry.version_metadata.staged_version() != Some(to_opened) {
-            return None;
-        }
-        let recorded = StagedTransactionIdentity::recorded_by(to_dataset)?;
-        if Some(recorded.uuid.as_str()) != to_entry.version_metadata.transaction_uuid()
-            || recorded.read_version != from_opened
-        {
-            return None;
-        }
-        return Some(IntervalProof::Commit);
-    }
-    if from_entry.published_dataset_version.checked_add(1)
-        != Some(to_entry.published_dataset_version)
-        || to_opened != to_entry.published_dataset_version
-        || from_opened != from_entry.published_dataset_version
-    {
-        return None;
-    }
-    Some(IntervalProof::Stamp {
-        from: from_entry.published_dataset_version,
-        to: to_entry.published_dataset_version,
-    })
 }
 
 /// `None` when the base manifest lacks a fragment the delete touched.
@@ -315,7 +245,6 @@ fn upsert_plan_from_transaction(
     operation: &Operation,
     from_dataset: &Dataset,
     to_dataset: &Dataset,
-    stamp_window: Option<(u64, u64)>,
 ) -> Option<CandidatePlan> {
     let (new_fragment_count, mut parent_fragment_ids) = match operation {
         Operation::Append { fragments } => (fragments.len(), Vec::new()),
@@ -381,23 +310,10 @@ fn upsert_plan_from_transaction(
         parent_fragments.push(fragment.clone());
     }
 
-    // The scan filters on `_row_last_updated_at_version`, and Lance fills that
-    // column with 1 when a fragment has no sequence for it. With a window that starts
-    // above 1, such rows would fall outside it and real updates would vanish without an
-    // error. The exact merge does not read the column.
-    if stamp_window.is_some()
-        && !child_fragments
-            .iter()
-            .all(fragment_version_metadata_is_loadable)
-    {
-        crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
-        return None;
-    }
     crate::instrumentation::record_candidate_fragment_metadata_steps(metadata_steps);
     Some(CandidatePlan::Upserts {
         child_fragments: child_fragments.to_vec(),
         parent_fragments,
-        stamp_window,
     })
 }
 
@@ -437,24 +353,6 @@ fn find_fragment(fragments: &[Fragment], id: u64) -> (Option<&Fragment>, u64) {
     (None, steps)
 }
 
-/// Whether the fragment's `_row_last_updated_at_version` sequence is present, decodable
-/// and as long as `physical_rows`. `uses_stable_row_ids()` is a flag of the dataset and
-/// proves nothing about one fragment. A spilled sequence would need dataset IO, so it
-/// counts as not loadable.
-fn fragment_version_metadata_is_loadable(fragment: &Fragment) -> bool {
-    let Some(lance_table::rowids::version::RowDatasetVersionMeta::Inline(data)) =
-        fragment.last_updated_at_version_meta.as_ref()
-    else {
-        return false;
-    };
-    let Ok(sequence) = lance_table::rowids::version::read_dataset_versions(data) else {
-        return false;
-    };
-    fragment
-        .physical_rows
-        .is_some_and(|rows| sequence.len() == rows as u64)
-}
-
 /// Emits the inserts and updates of one interval by merging two scans in id order.
 /// Parent payloads are read only for the ids that also appear in the current chunk of
 /// candidates. No BTREE is used, so a missing or partial index cannot turn the parent
@@ -465,44 +363,28 @@ pub(crate) struct CandidateUpserts {
     parents: Option<OrderedRows>,
     candidates: OrderedRows,
     scope: ChangeFeedScope,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
 }
 
 impl CandidateUpserts {
-    #[allow(clippy::too_many_arguments)]
     async fn open(
-        from_entry: &DatasetEntry,
         from_dataset: Dataset,
         to_dataset: Dataset,
         child_fragments: Vec<Fragment>,
         parent_fragments: Vec<Fragment>,
-        stamp_window: Option<(u64, u64)>,
         after_id: Option<&str>,
         scope: ChangeFeedScope,
         scan_targets: ScanTargets,
-        from_columns: SystemColumns,
-        to_columns: SystemColumns,
     ) -> Result<Self> {
         crate::instrumentation::record_candidate_scan_targets(
             scan_targets.rows(),
             scan_targets.bytes(),
         );
-        // The window drops the rows a fragment rewrite carried over, which leaves the
-        // inserted and updated ones.
-        let window = stamp_window.map(|(from, to)| {
-            col("_row_last_updated_at_version")
-                .gt(lit(from))
-                .and(col("_row_last_updated_at_version").lt_eq(lit(to)))
-        });
         let candidates = OrderedRows::open_scan(
             to_dataset,
             after_id,
-            window,
+            None,
             Some(child_fragments),
             scan_targets,
-            to_columns.id,
         )
         .await?;
         let parents = if parent_fragments.is_empty() {
@@ -515,7 +397,6 @@ impl CandidateUpserts {
                     None,
                     Some(parent_fragments),
                     scan_targets,
-                    from_columns.id,
                 )
                 .await?,
             )
@@ -525,9 +406,6 @@ impl CandidateUpserts {
             parents,
             candidates,
             scope,
-            from_columns,
-            to_columns,
-            is_edge: from_entry.type_key.starts_with("edge:"),
         })
     }
 
@@ -557,27 +435,15 @@ impl CandidateUpserts {
 
             let emit = match before {
                 None => Emit::Insert(candidate),
-                Some(before) => {
-                    if rows_equal_across_vintages(
-                        &self.parent_dataset,
-                        &before,
-                        self.candidates.dataset(),
-                        &candidate,
-                        self.from_columns,
-                        self.to_columns,
-                        self.is_edge,
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    Emit::Update {
-                        before,
-                        after: candidate,
-                    }
-                }
+                Some(before) => Emit::Update {
+                    before,
+                    after: candidate,
+                },
             };
-            if self.scope.wants_op(emit.op()) {
+            if emit
+                .matches(&self.scope, self.parent_dataset(), self.child_dataset())
+                .await?
+            {
                 return Ok(Some(emit));
             }
         }
@@ -602,14 +468,14 @@ impl CandidateDeletes {
         after_id: Option<&str>,
         scope: ChangeFeedScope,
         scan_targets: ScanTargets,
-        from_columns: SystemColumns,
     ) -> Result<Self> {
         crate::instrumentation::record_candidate_scan_targets(
             scan_targets.rows(),
             scan_targets.bytes(),
         );
         let membership: Option<Expr> = (ids.len() <= DELETE_ID_FILTER_MAX).then(|| {
-            col(from_columns.id).in_list(ids.iter().map(|id| lit(id.as_str())).collect(), false)
+            col(SYSTEM_COLUMNS_V3.id)
+                .in_list(ids.iter().map(|id| lit(id.as_str())).collect(), false)
         });
         let parents = OrderedRows::open_scan(
             from_dataset,
@@ -617,7 +483,6 @@ impl CandidateDeletes {
             membership,
             Some(parent_fragments),
             scan_targets,
-            from_columns.id,
         )
         .await?;
         Ok(Self {
@@ -648,9 +513,6 @@ pub(crate) struct FullMergeRows {
     from: OrderedRows,
     to: OrderedRows,
     scope: ChangeFeedScope,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
 }
 
 /// The change emitter of one interval. Every variant yields the same `Emit` stream in
@@ -682,36 +544,27 @@ impl EmitSource {
     /// Open the emitter for the plan that [`interval_candidate_plan`] made. It reads no
     /// live history, so a branch deleted and created again after the caller's final
     /// head check cannot change the route.
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn plan(
-        from_entry: &DatasetEntry,
         from_dataset: Dataset,
         to_dataset: Dataset,
         candidate_plan: Option<CandidatePlan>,
         after_id: Option<&str>,
         scope: &ChangeFeedScope,
         scan_targets: ScanTargets,
-        from_columns: SystemColumns,
-        to_columns: SystemColumns,
     ) -> Result<Self> {
         match candidate_plan {
             Some(CandidatePlan::Upserts {
                 child_fragments,
                 parent_fragments,
-                stamp_window,
             }) => Ok(Self::Pruned(Box::new(
                 CandidateUpserts::open(
-                    from_entry,
                     from_dataset,
                     to_dataset,
                     child_fragments,
                     parent_fragments,
-                    stamp_window,
                     after_id,
                     scope.clone(),
                     scan_targets,
-                    from_columns,
-                    to_columns,
                 )
                 .await?,
             ))),
@@ -727,7 +580,6 @@ impl EmitSource {
                     after_id,
                     scope.clone(),
                     scan_targets,
-                    from_columns,
                 )
                 .await?,
             ))),
@@ -747,7 +599,6 @@ impl EmitSource {
                     row_id_filter(from_row_ids),
                     Some(from_fragments),
                     scan_targets,
-                    from_columns.id,
                 )
                 .await?;
                 let to = OrderedRows::open_scan(
@@ -756,28 +607,21 @@ impl EmitSource {
                     row_id_filter(to_row_ids),
                     Some(to_fragments),
                     scan_targets,
-                    to_columns.id,
                 )
                 .await?;
                 Ok(Self::FullMerge(Box::new(FullMergeRows {
                     from,
                     to,
                     scope: scope.clone(),
-                    from_columns,
-                    to_columns,
-                    is_edge: from_entry.type_key.starts_with("edge:"),
                 })))
             }
             None => {
-                let from = OrderedRows::open(from_dataset, after_id, from_columns.id).await?;
-                let to = OrderedRows::open(to_dataset, after_id, to_columns.id).await?;
+                let from = OrderedRows::open(from_dataset, after_id).await?;
+                let to = OrderedRows::open(to_dataset, after_id).await?;
                 Ok(Self::FullMerge(Box::new(FullMergeRows {
                     from,
                     to,
                     scope: scope.clone(),
-                    from_columns,
-                    to_columns,
-                    is_edge: from_entry.type_key.starts_with("edge:"),
                 })))
             }
         }
@@ -785,17 +629,7 @@ impl EmitSource {
 
     pub(crate) async fn next(&mut self) -> Result<Option<Emit>> {
         match self {
-            Self::FullMerge(full) => {
-                next_emit(
-                    &mut full.from,
-                    &mut full.to,
-                    &full.scope,
-                    full.from_columns,
-                    full.to_columns,
-                    full.is_edge,
-                )
-                .await
-            }
+            Self::FullMerge(full) => next_emit(&mut full.from, &mut full.to, &full.scope).await,
             Self::Pruned(candidates) => candidates.next().await,
             Self::Deleted(deletes) => deletes.next().await,
             Self::Verified {
@@ -977,46 +811,5 @@ mod tests {
             lookup_steps <= 17,
             "65k-fragment parent lookup must stay logarithmic, got {lookup_steps} steps"
         );
-    }
-
-    #[test]
-    fn missing_row_version_metadata_is_not_loadable() {
-        // The default of `Fragment::new` has no sequence. Real fragments with one are
-        // covered by the pruned cost tests, which would fail if the interval fell back.
-        assert!(!fragment_version_metadata_is_loadable(&Fragment::new(7)));
-    }
-
-    #[test]
-    fn spilled_row_version_metadata_is_not_loadable() {
-        let mut fragment = Fragment::new(7);
-        fragment.last_updated_at_version_meta =
-            Some(lance_table::rowids::version::RowDatasetVersionMeta::Column);
-        assert!(!fragment_version_metadata_is_loadable(&fragment));
-    }
-
-    #[test]
-    fn short_row_version_sequence_is_not_loadable() {
-        // Lance takes a sequence with a single run as covering every row it is asked
-        // for, without checking its length.
-        use lance_table::rowids::version::{
-            RowDatasetVersionMeta, RowDatasetVersionSequence, write_dataset_versions,
-        };
-
-        let mut fragment = Fragment::new(7);
-        fragment.physical_rows = Some(5);
-        let short = RowDatasetVersionSequence::from_uniform_row_count(3, 42);
-        fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Inline(
-            write_dataset_versions(&short).into(),
-        ));
-        assert!(!fragment_version_metadata_is_loadable(&fragment));
-
-        let exact = RowDatasetVersionSequence::from_uniform_row_count(5, 42);
-        fragment.last_updated_at_version_meta = Some(RowDatasetVersionMeta::Inline(
-            write_dataset_versions(&exact).into(),
-        ));
-        assert!(fragment_version_metadata_is_loadable(&fragment));
-
-        fragment.physical_rows = None;
-        assert!(!fragment_version_metadata_is_loadable(&fragment));
     }
 }

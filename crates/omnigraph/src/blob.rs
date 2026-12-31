@@ -24,7 +24,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::changes::EntityKind;
-use crate::db::manifest::open_dataset_entry;
+use crate::db::manifest::open_fresh_dataset_entry;
+use crate::db::omnigraph::schema_for_table_key;
 use crate::db::{Omnigraph, ReadTarget, ResolvedTarget};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
@@ -169,40 +170,136 @@ impl fmt::Display for RangedExternalBlob {
 ///
 /// The Lance dataset and Blob handle remain private so callers cannot recover
 /// a writable dataset or substrate-specific API from this graph-level facade.
-/// Pinning prevents retargeting; it is not a durable lease, so branch-tree or
-/// version reclamation may make an uncached later range fail loudly.
+/// A reader keeps the captured version through cleanup in this process.
+/// A separate process must coordinate cleanup with readers externally.
 #[derive(Clone)]
 pub struct BlobReader {
     _dataset: Arc<Dataset>,
-    file: Arc<BlobFile>,
-    length: u64,
+    _pin: Option<Arc<crate::db::write_queue::ReadPin>>,
+    file: Arc<ManagedFile>,
 }
 
 impl fmt::Debug for BlobReader {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("BlobReader")
-            .field("length", &self.length)
+            .field("length", &self.len())
             .finish_non_exhaustive()
     }
 }
 
 impl BlobReader {
     pub fn len(&self) -> u64 {
-        self.length
+        self.file.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.length == 0
+        self.len() == 0
     }
 
     /// Read one Blob-local half-open byte range without changing reader state.
     pub async fn read_range(&self, range: Range<u64>) -> Result<Bytes> {
-        if range.start > range.end || range.end > self.length {
+        self.file.read_range(range).await
+    }
+}
+
+/// Lazy payload handle. The caller holds the snapshot for its lifetime.
+/// Both bulk readers and the public single-cell facade use the same checks.
+pub(crate) struct ManagedFile(BlobFile);
+
+impl ManagedFile {
+    /// Select one batch of (stable row ID, expected length) in caller order.
+    pub(crate) async fn select(
+        dataset: &Arc<Dataset>,
+        column: &str,
+        rows: &[(u64, u64)],
+    ) -> Result<Vec<Self>> {
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = rows.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+        let files = dataset
+            .take_blobs(&ids, column)
+            .await
+            .map_err(OmniError::storage)?;
+        if files.len() != rows.len() {
+            return Err(OmniError::blob_integrity(format!(
+                "managed Blob lookup returned {} slots instead of {}",
+                files.len(),
+                rows.len()
+            )));
+        }
+        files
+            .into_iter()
+            .zip(rows)
+            .map(|(file, &(_, length))| {
+                let file = file.ok_or_else(|| {
+                    OmniError::blob_integrity(
+                        "a non-null managed Blob descriptor resolved to a null payload slot",
+                    )
+                })?;
+                if file.kind() == BlobKind::External || file.uri().is_some() {
+                    return Err(OmniError::blob_integrity(
+                        "a managed Blob descriptor resolved to an external payload handle",
+                    ));
+                }
+                if file.size() != length {
+                    return Err(OmniError::blob_integrity(format!(
+                        "managed Blob descriptor length {} disagrees with payload length {}",
+                        length,
+                        file.size()
+                    )));
+                }
+                Ok(Self(file))
+            })
+            .collect()
+    }
+
+    pub(crate) fn len(&self) -> u64 {
+        self.0.size()
+    }
+
+    pub(crate) async fn equal_bytes(&self, other: &Self) -> Result<bool> {
+        if self.len() != other.len() {
+            return Ok(false);
+        }
+        let mut equal = true;
+        // Keep the pair within one range budget and issue one request at
+        // a time. Stop at the first difference.
+        for range in self.ranges(BLOB_READ_RANGE_MAX_BYTES / 2) {
+            let a = self.read_range(range.clone()).await?;
+            let b = other.read_range(range).await?;
+            if a != b {
+                equal = false;
+                break;
+            }
+        }
+        // Count logical payload reads independently of range count.
+        crate::instrumentation::record_blob_payload_read();
+        crate::instrumentation::record_blob_payload_read();
+        Ok(equal)
+    }
+
+    /// No prefetch. The caller finishes consuming each range before the
+    /// next request. Short reads are terminal, including on the last range.
+    pub(crate) fn chunks(&self, width: u64) -> impl futures::Stream<Item = Result<Bytes>> + '_ {
+        use futures::StreamExt;
+        futures::stream::iter(self.ranges(width)).then(move |range| self.read_range(range))
+    }
+
+    fn ranges(&self, width: u64) -> impl Iterator<Item = Range<u64>> {
+        let length = self.len();
+        (0..length)
+            .step_by(width as usize)
+            .map(move |start| start..length.min(start.saturating_add(width)))
+    }
+
+    pub(crate) async fn read_range(&self, range: Range<u64>) -> Result<Bytes> {
+        if range.start > range.end || range.end > self.len() {
             return Err(OmniError::BlobRangeNotSatisfiable {
                 start: range.start,
                 end: range.end,
-                length: self.length,
+                length: self.len(),
             });
         }
 
@@ -218,10 +315,14 @@ impl BlobReader {
             return Ok(Bytes::new());
         }
 
-        self.file
-            .read_range(range)
-            .await
-            .map_err(OmniError::storage)
+        let bytes = self.0.read_range(range).await.map_err(OmniError::storage)?;
+        if bytes.len() as u64 != requested {
+            return Err(OmniError::blob_integrity(format!(
+                "managed Blob range returned {} bytes, expected {requested}",
+                bytes.len()
+            )));
+        }
+        Ok(bytes)
     }
 }
 
@@ -1018,6 +1119,53 @@ pub(crate) enum BlobDescriptor {
     },
 }
 
+/// Comparison evidence from a single decoded descriptor. A file-relative
+/// placement qualifies the range by its immutable owning file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlobIdentity {
+    Null,
+    External(ExternalBlobRef),
+    File {
+        path: String,
+        kind: u8,
+        offset: u64,
+        length: u64,
+        blob_id: u32,
+    },
+}
+
+impl BlobIdentity {
+    fn managed_length(&self) -> Option<u64> {
+        match self {
+            Self::File { length, .. } => Some(*length),
+            Self::External(_) | Self::Null => None,
+        }
+    }
+
+    /// None means the descriptors alone cannot decide. Only distinct
+    /// placements of the same positive length need a payload comparison.
+    pub(crate) fn equal_by_descriptor(&self, other: &Self) -> Option<bool> {
+        if self == other {
+            return Some(true);
+        }
+        match (self.managed_length(), other.managed_length()) {
+            (Some(0), Some(0)) => Some(true),
+            (Some(left), Some(right)) if left == right => None,
+            _ => Some(false),
+        }
+    }
+}
+
+/// One range of a Lance Managed object, with its storage base resolved.
+/// All ranges keep the entire object live. Only equal ranges can stand in
+/// for one another without comparing bytes.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ManagedBlobReference<'a> {
+    pub base_id: Option<u32>,
+    pub path: &'a str,
+    pub bytes: Range<u64>,
+}
+
 /// A schema-validated view over one Arrow batch of Blob-v2 descriptions.
 ///
 /// Construction validates the exact five-child v2 shape once. Per-row
@@ -1224,6 +1372,63 @@ impl<'a> BlobDescriptorDecoder<'a> {
         }
     }
 
+    /// A file-relative sidecar id and the first byte after the referenced range.
+    /// Classification validates the placement, sentinels and checked range first.
+    pub(crate) fn sidecar_range_end(&self, row: usize) -> Result<Option<(u32, u64)>> {
+        if let BlobDescriptor::Managed { length } = self.classify(row)? {
+            let id = self.blob_ids.value(row);
+            if id != 0 {
+                return Ok(Some((id, self.positions.value(row) + length)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Resolve a Managed reference against the file that holds the descriptor.
+    /// An explicit base, including 0, wins over the file base. Classify every
+    /// other row too, so a corrupt descriptor cannot look unreferenced.
+    /// Logical reads still refuse these kinds through [`Self::classify`].
+    pub(crate) fn managed_reference(
+        &self,
+        row: usize,
+        file_base: Option<u32>,
+    ) -> Result<Option<ManagedBlobReference<'a>>> {
+        if row >= self.descriptions.len()
+            || self.descriptions.is_null(row)
+            || self.kinds.is_null(row)
+        {
+            return self.classify(row).map(|_| None);
+        }
+        let kind = self.kinds.value(row);
+        if kind != BlobKind::Managed as u8 && kind != BlobKind::ManagedWithBase as u8 {
+            return self.classify(row).map(|_| None);
+        }
+        if self.positions.is_null(row)
+            || self.sizes.is_null(row)
+            || self.blob_ids.is_null(row)
+            || self.blob_uris.is_null(row)
+        {
+            return Err(malformed_descriptor(format!(
+                "non-null Managed row {row} has a null child"
+            )));
+        }
+        let path = self.blob_uris.value(row);
+        let offset = self.positions.value(row);
+        let size = self.sizes.value(row);
+        lance_core::utils::blob::validate_managed_reference(path, offset, size)
+            .map_err(|error| malformed_descriptor(format!("Managed row {row}: {error}")))?;
+        let base_id = if kind == BlobKind::ManagedWithBase as u8 {
+            Some(self.blob_ids.value(row))
+        } else {
+            file_base
+        };
+        Ok(Some(ManagedBlobReference {
+            base_id,
+            path,
+            bytes: offset..offset + size,
+        }))
+    }
+
     /// Canonical payload identity of one descriptor row, qualified by the
     /// owning immutable data file. Equal identities reference identical stored
     /// bytes, so a comparator can skip payload I/O on equality; inequality
@@ -1252,25 +1457,25 @@ impl<'a> BlobDescriptorDecoder<'a> {
         &self,
         row: usize,
         managed_data_file: impl FnOnce() -> Result<&'path str>,
-    ) -> Result<String> {
+    ) -> Result<BlobIdentity> {
         match self.classify(row)? {
-            BlobDescriptor::Null => Ok("null".to_string()),
+            BlobDescriptor::Null => Ok(BlobIdentity::Null),
             BlobDescriptor::External {
                 uri,
                 offset,
                 length,
-            } => Ok(format!(
-                "ext:{offset}:{}:{uri}",
-                length.map(|len| len.to_string()).unwrap_or_default(),
-            )),
-            BlobDescriptor::Managed { .. } => Ok(format!(
-                "mgd:{}:{}:{}:{}:{}",
-                managed_data_file()?,
-                self.kinds.value(row),
-                self.positions.value(row),
-                self.sizes.value(row),
-                self.blob_ids.value(row),
-            )),
+            } => Ok(BlobIdentity::External(ExternalBlobRef {
+                uri,
+                offset,
+                length,
+            })),
+            BlobDescriptor::Managed { length } => Ok(BlobIdentity::File {
+                path: managed_data_file()?.to_owned(),
+                kind: self.kinds.value(row),
+                offset: self.positions.value(row),
+                length,
+                blob_id: self.blob_ids.value(row),
+            }),
         }
     }
 }
@@ -1447,19 +1652,14 @@ impl Omnigraph {
 
         fail(&BLOB_READ_POST_CAPTURE)?;
 
-        let dataset = Arc::new(if entry.native_dataset_branch.is_some() {
+        let pin = if entry.native_dataset_branch.is_some() {
             // Local filesystems provide no manifest e-tag, so the ordinary
             // live-read cache key cannot distinguish delete/recreate ABA at the
             // same named branch and numeric table version. Blob reads need a
             // coherent physical-incarnation witness; bypass the held handle for
             // named-native-branch tables and prove the graph ref again below.
-            let fresh = crate::lance_access::statement_session(
-                self.read_caches().session.store_registry(),
-                0,
-                0,
-            );
-            match open_dataset_entry(entry, self.uri(), Some(&fresh)).await {
-                Ok(dataset) => dataset,
+            match open_fresh_dataset_entry(entry, self.uri(), &self.read_caches().session).await {
+                Ok(opened) => opened.into_pin(),
                 Err(error @ OmniError::HistoricalVersionReclaimed { .. }) => {
                     // Incarnation-suffixed refs put a recreated branch on a new
                     // path, so a live-branch capture racing delete/recreate
@@ -1488,24 +1688,12 @@ impl Omnigraph {
         } else {
             resolved_target
                 .snapshot
-                .open_lance_dataset(&resolved_cell.table_key)
+                .open_pin(&resolved_cell.table_key)
                 .await?
-        });
-        let actual_table_version = dataset.version().version;
-        // RFC 0067: a pending pin resolves to its staged version.
-        let pending_staged = entry.version_metadata.staged_version() == Some(actual_table_version);
-        if actual_table_version != expected_table_version && !pending_staged {
-            return Err(OmniError::blob_integrity(format!(
-                "selected dataset for {} type '{}' opened at Lance version {}, expected published dataset version {}",
-                entity_label(cell.entity),
-                cell.type_name,
-                actual_table_version,
-                expected_table_version
-            )));
-        }
+        };
         if entry.native_dataset_branch.is_some() {
             // A named Lance branch can be deleted and recreated at the same
-            // path and numeric version. Neither V6 graph entries nor Lance's
+            // path and numeric version. Neither the table counter nor Lance's
             // local manifest e-tag persist a branch-incarnation witness strong
             // enough to distinguish that ABA. Re-proving the effective current
             // graph head *after* the table open therefore covers both explicit
@@ -1541,7 +1729,17 @@ impl Omnigraph {
                 )));
             }
         }
-        if !entry.version_metadata.witnesses(&dataset) {
+        // The version that has no transaction is compared with the schema of its own
+        // commit. For a snapshot `catalog` is the current one, which can have other columns.
+        let declared = if entry.version_metadata.transaction_uuid().is_none() {
+            let (then, _) = self
+                .accepted_catalog_for_snapshot(&resolved_target.snapshot)
+                .await?;
+            schema_for_table_key(&then, &entry.type_key)?
+        } else {
+            schema_for_table_key(&catalog, &resolved_cell.table_key)?
+        };
+        if !entry.witnesses(&pin, &declared) {
             return Err(OmniError::blob_integrity(format!(
                 "selected dataset for {} type '{}' opened a different Lance manifest incarnation at published dataset version {}",
                 entity_label(cell.entity),
@@ -1550,6 +1748,7 @@ impl Omnigraph {
             )));
         }
 
+        let dataset = Arc::new(pin.into_dataset());
         let field = dataset.schema().field(&cell.property).ok_or_else(|| {
             OmniError::manifest(format!(
                 "Blob property '{}.{}' is unavailable at the selected target",
@@ -1605,11 +1804,7 @@ impl Omnigraph {
                 if live_cell.stable_table_id != resolved_cell.stable_table_id
                     || live_cell.table_incarnation_id != resolved_cell.table_incarnation_id
                     || live_cell.stable_property_id != resolved_cell.stable_property_id
-                    || live_entry.published_dataset_version != entry.published_dataset_version
-                    || live_entry.native_dataset_branch != entry.native_dataset_branch
-                    || !live_entry
-                        .version_metadata
-                        .same_read_witness(&entry.version_metadata)
+                    || !live_entry.same_physical_version(entry)
                 {
                     return Err(OmniError::manifest(format!(
                         "Blob property '{}.{}' has no persisted property-lifetime witness at the selected target",
@@ -1651,9 +1846,8 @@ impl Omnigraph {
             BlobDescriptor::Managed { length } => {
                 // Lance's branch identifier is resolved from the *current*
                 // named ref and can change underneath an older pinned Dataset
-                // after branch delete/recreate. The transaction-file identity
-                // is stored in this exact immutable manifest and carries the
-                // UUID of the transaction that produced this table version.
+                // after branch delete/recreate. This immutable manifest's
+                // opaque transaction-file name is stable across those changes.
                 let etag = managed_blob_etag(
                     &dataset,
                     stable_table_id,
@@ -1662,40 +1856,18 @@ impl Omnigraph {
                     stable_row_id,
                     &cell,
                 )?;
-                let mut files = dataset
-                    .take_blobs(&[stable_row_id], &cell.property)
-                    .await
-                    .map_err(OmniError::storage)?;
-                if files.len() != 1 {
-                    return Err(OmniError::blob_integrity(format!(
-                        "managed Blob lookup returned {} slots instead of one",
-                        files.len()
-                    )));
-                }
-                let file = files.pop().flatten().ok_or_else(|| {
-                    OmniError::blob_integrity(
-                        "a non-null managed Blob descriptor resolved to a null payload slot",
-                    )
-                })?;
-                if file.kind() == BlobKind::External || file.uri().is_some() {
-                    return Err(OmniError::blob_integrity(
-                        "a managed Blob descriptor resolved to an external payload handle",
-                    ));
-                }
-                if file.size() != length {
-                    return Err(OmniError::blob_integrity(format!(
-                        "managed Blob descriptor length {} disagrees with payload length {}",
-                        length,
-                        file.size()
-                    )));
-                }
+                let file =
+                    ManagedFile::select(&dataset, &cell.property, &[(stable_row_id, length)])
+                        .await?
+                        .pop()
+                        .ok_or_else(|| OmniError::blob_integrity("missing managed Blob handle"))?;
                 BlobContent::Managed {
                     length,
                     etag,
                     reader: BlobReader {
                         _dataset: Arc::clone(&dataset),
+                        _pin: resolved_target.snapshot.read_pin(),
                         file: Arc::new(file),
-                        length,
                     },
                 }
             }
@@ -2536,7 +2708,7 @@ mod tests {
                 .unwrap()
                 .physical_identity(0, no_file)
                 .unwrap(),
-            "null"
+            BlobIdentity::Null
         );
         let external = descriptor(
             Some(3),
@@ -2550,14 +2722,24 @@ mod tests {
                 .unwrap()
                 .physical_identity(0, no_file)
                 .unwrap(),
-            "ext:4:8:s3://bucket/object"
+            BlobIdentity::External(ExternalBlobRef {
+                uri: "s3://bucket/object".into(),
+                offset: 4,
+                length: Some(8)
+            })
         );
 
         let managed = descriptor(Some(1), Some(16), Some(8), Some(2), Some(""));
         let decoder = BlobDescriptorDecoder::try_new(&managed).unwrap();
         assert_eq!(
             decoder.physical_identity(0, || Ok("a.lance")).unwrap(),
-            "mgd:a.lance:1:16:8:2"
+            BlobIdentity::File {
+                path: "a.lance".into(),
+                kind: 1,
+                offset: 16,
+                length: 8,
+                blob_id: 2
+            }
         );
         assert_blob_integrity(
             decoder
@@ -2687,6 +2869,77 @@ mod tests {
             assert_eq!(message, display);
             assert!(!message.contains("secret") && !message.contains("bucket"));
         }
+    }
+
+    #[test]
+    fn managed_references_name_their_object_and_fail_closed() {
+        let adopted = descriptor(Some(4), Some(2), Some(3), Some(0), Some("data/a/1.blob"));
+        let decoder = BlobDescriptorDecoder::try_new(&adopted).unwrap();
+        assert_eq!(
+            decoder.managed_reference(0, None).unwrap(),
+            Some(ManagedBlobReference {
+                base_id: None,
+                path: "data/a/1.blob",
+                bytes: 2..5
+            })
+        );
+        assert_eq!(
+            decoder
+                .managed_reference(0, Some(9))
+                .unwrap()
+                .unwrap()
+                .base_id,
+            Some(9)
+        );
+        // Reads and writes still refuse the kind.
+        assert!(decoder.classify(0).is_err());
+        let based = descriptor(Some(5), Some(0), Some(3), Some(7), Some("_blobs/x.blob"));
+        let decoder = BlobDescriptorDecoder::try_new(&based).unwrap();
+        assert_eq!(
+            decoder.managed_reference(0, Some(9)).unwrap(),
+            Some(ManagedBlobReference {
+                base_id: Some(7),
+                path: "_blobs/x.blob",
+                bytes: 0..3
+            })
+        );
+        for uri in [
+            "",
+            "/abs.blob",
+            "data/../x.blob",
+            "s3://b/x.blob",
+            "data//x.blob",
+        ] {
+            let bad = descriptor(Some(4), Some(0), Some(1), Some(0), Some(uri));
+            let decoder = BlobDescriptorDecoder::try_new(&bad).unwrap();
+            assert!(decoder.managed_reference(0, None).is_err(), "{uri:?}");
+        }
+        let zero = descriptor(
+            Some(5),
+            Some(u64::MAX),
+            Some(0),
+            Some(0),
+            Some("_blobs/x.blob"),
+        );
+        let decoder = BlobDescriptorDecoder::try_new(&zero).unwrap();
+        assert_eq!(
+            decoder.managed_reference(0, Some(9)).unwrap(),
+            Some(ManagedBlobReference {
+                base_id: Some(0),
+                path: "_blobs/x.blob",
+                bytes: u64::MAX..u64::MAX
+            })
+        );
+        assert!(decoder.managed_reference(1, None).is_err());
+        let overflow = descriptor(Some(4), Some(u64::MAX), Some(1), Some(0), Some("_blobs/x"));
+        let decoder = BlobDescriptorDecoder::try_new(&overflow).unwrap();
+        assert!(decoder.managed_reference(0, None).is_err());
+        let packed = descriptor(Some(1), Some(0), Some(4), Some(1), Some(""));
+        let decoder = BlobDescriptorDecoder::try_new(&packed).unwrap();
+        assert_eq!(decoder.managed_reference(0, None).unwrap(), None);
+        let unknown = descriptor(Some(6), Some(0), Some(1), Some(0), Some(""));
+        let decoder = BlobDescriptorDecoder::try_new(&unknown).unwrap();
+        assert!(decoder.managed_reference(0, None).is_err());
     }
 
     #[test]

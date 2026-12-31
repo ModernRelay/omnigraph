@@ -12,9 +12,42 @@ An effectful data `mutate --json` or `load --json` returns `commit` with the exa
 commit published by that attempt; a no-op mutation returns `"commit": null`.
 
 Protect a mutation derived from a read with `--if-commit <graph_commit_id>`.
-Any intervening branch commit fails without effects (HTTP `412`; CLI exit `4`,
-through a server or a direct `--target` open).
-Re-read and decide again rather than retrying the stale mutation.
+Any intervening branch commit makes the mutation fail and write nothing (HTTP
+`412`; CLI exit `4`, through a server or a direct `--target` open). Its
+`precondition_failure` names the `branch` whose head was compared.
+Re-read that branch and decide again rather than retrying the stale mutation.
+
+## A branch created by its first write
+
+`mutate` writes to a branch that exists; a missing branch is refused as not
+found. Add `--from <base>` (HTTP and MCP: `from`) to let the mutation create
+the branch first:
+
+```bash
+omnigraph mutate add_person --query queries.gq --target ./graph.omni \
+  --params '{"name":"Ada"}' \
+  --branch review --from main --if-commit <graph_commit_id> --json
+```
+
+- With `--if-commit`, a missing branch is created only while the head of
+  `--from` is that commit, and it starts there. A base that moved refuses the
+  write (exit `4`, `precondition_failure.branch` is the base) and creates
+  nothing: read the base again.
+- A branch that exists is written as it is; `--if-commit` then compares the
+  branch's own head. So one request shape serves every write: the first names
+  the commit read on the base, each later one names the commit the write
+  before it returned.
+- The answer carries `base_branch` and `branch_created`. The create and the
+  write are two steps: a write that fails after the create leaves the branch
+  (CLI exit `2`), with `effects: partial` for a typed refusal and `unknown`
+  for any other failure.
+- Without `--if-commit` nothing is compared: a retry writes twice. Name the
+  head on every write that names a base.
+- Under a policy, naming a base needs `branch_create` from the base to the
+  branch, whether or not the branch exists.
+- `--from` is refused on a statement, on a read query, on a mutation declared
+  `as commit` or `as unattached branch`, on a stored read, and when it names
+  its own branch. Beside `--branch main` it is ignored.
 
 ## Branch statements
 
@@ -52,6 +85,25 @@ Large results use `next_page_token`. The CLI normally follows every page;
 `--page-token` fetches exactly one. A page token continues one commit result and
 is not a feed cursor. Parentless commits and unsupported schema-boundary diffs return `409`;
 capture a baseline instead of treating them as empty changes.
+
+For `commit changes`, `diff`, `branch diff` and `changes poll`, one
+update can carry both full Blob images. Allow temporary disk for
+the encoded bytes. The CLI checks a complete page before printing
+that page. Earlier pages may have printed if a later page fails.
+Keep only a position saved with its effects. Use `--max-spool-bytes N`
+for the local temporary file. It defaults to 89,478,488 bytes per page.
+Zero prevents payload writes to disk. The CLI opens the file only for
+encoded bytes that fit the budget. On managed targets the CLI allows
+300 seconds per page request including download and limits the rest of the
+page to 8 MiB. When comparing branches with large images, use the
+`branch diff` command. The GQ `branch diff` statement keeps the default
+30 seconds and 8 MiB for the whole response.
+Lowering `--limit` cannot split one change.
+A first-page `--json` refusal returns an error document on
+stdout. Check the exit status before using any position. A scratch
+refusal reports `resource_limit` and needs a changed allowance.
+For a busy response stream (`429 too_many_requests`), honor
+`Retry-After` and retry from the same position.
 
 ## Compare two points or review a branch
 

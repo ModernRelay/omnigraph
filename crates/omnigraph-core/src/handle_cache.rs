@@ -10,6 +10,8 @@ use lance_io::object_store::ChainedWrappingObjectStore;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::error::Result;
+use crate::metadata::{PinnedDataset, TableVersionMetadata};
+use crate::staging::StagedTransactionIdentity;
 
 #[derive(Debug)]
 pub struct LruMap<K, V>
@@ -184,7 +186,7 @@ struct TableHandleCacheInner {
 }
 
 struct HeldHandle {
-    dataset: Dataset,
+    pin: PinnedDataset,
     /// `DeepSizeOf` of the dataset's manifest, measured once on admission.
     /// The byte budget weighs this alone: derived values are not counted, so a
     /// derived type must stay small (the facts held today are O(indexes +
@@ -194,6 +196,14 @@ struct HeldHandle {
     /// [`TableHandleCache::derived`]). It lives and dies with the handle, so
     /// it is exactly as fresh as the pin the key names.
     derived: DerivedSlots,
+}
+
+impl HeldHandle {
+    /// A hit still has to prove the registration's transaction. The key
+    /// identifies a physical manifest, not its expected transaction UUID.
+    fn check_pin(&self, key: &TableHandleKey, metadata: &TableVersionMetadata) -> Result<()> {
+        metadata.check_pin(metadata.pinned_version(key.version)?, &self.pin)
+    }
 }
 
 /// Values computed from one pinned dataset version, one per type. Reached
@@ -257,19 +267,23 @@ impl TableHandleCache {
         dataset_path: &str,
         table_branch: Option<&str>,
         version: u64,
-        e_tag: Option<&str>,
-        staged_version: Option<u64>,
-        transaction_uuid: Option<&str>,
-        last_linear_version: Option<u64>,
+        metadata: &TableVersionMetadata,
         location: &str,
         session: Option<&Arc<Session>>,
         statement_wrapper: Option<Arc<crate::read_memo::RangeMemoWrapper>>,
-    ) -> Result<Dataset> {
-        let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
+    ) -> Result<PinnedDataset> {
+        let key = TableHandleKey::new(
+            dataset_path,
+            table_branch,
+            version,
+            metadata.staged_version(),
+            metadata.e_tag(),
+        );
         {
             let mut inner = self.lock();
             if let Some(held) = inner.entries.get(&key) {
-                return Ok(held.dataset.clone());
+                held.check_pin(&key, metadata)?;
+                return Ok(held.pin.clone());
             }
         }
         let memo = statement_wrapper.clone();
@@ -287,47 +301,44 @@ impl TableHandleCache {
         // Miss: open without holding the lock (the open is async IO). A concurrent
         // double-miss opens twice and one wins the insert — correct (the dataset
         // at a version is immutable) and rare.
-        let ds = crate::instrumentation::open_pinned_dataset(
-            location,
-            version,
-            staged_version,
-            transaction_uuid,
-            last_linear_version,
-            session,
-            wrapper,
+        let pin = crate::instrumentation::open_pinned_dataset(
+            location, version, metadata, session, wrapper,
         )
-        .await?;
+        .await?
+        .into_pin();
         if let (Some(memo), Some(session)) = (memo, session) {
-            memo.register_dataset(&ds, session).await;
+            memo.register_dataset(pin.dataset(), session).await;
         }
         // O(fragments), like the decode this miss already paid.
-        let manifest_bytes = ds.manifest().deep_size_of();
+        let manifest_bytes = pin.dataset().manifest().deep_size_of();
         let mut inner = self.lock();
         if let Some(existing) = inner.entries.get(&key) {
-            return Ok(existing.dataset.clone());
+            existing.check_pin(&key, metadata)?;
+            return Ok(existing.pin.clone());
         }
         inner.insert(
             key,
             HeldHandle {
-                dataset: ds.clone(),
+                pin: pin.clone(),
                 manifest_bytes,
                 derived: DerivedSlots::default(),
             },
         );
-        Ok(ds)
+        Ok(pin)
     }
 
-    /// The `T` derived from the pinned version `key` names, when its handle is
-    /// held and one was stored. A derived value is a pure function of that
-    /// immutable version (a statistic of its fragments, its index list), so
-    /// the key is its whole freshness: a write, a branch switch or a schema
-    /// apply names another key and never reads this one.
-    pub fn derived<T: std::any::Any + Send + Sync>(&self, key: &TableHandleKey) -> Option<Arc<T>> {
+    /// A cached statistic or index list shares the handle's pin checks.
+    pub fn derived<T: std::any::Any + Send + Sync>(
+        &self,
+        key: &TableHandleKey,
+        metadata: &TableVersionMetadata,
+    ) -> Result<Option<Arc<T>>> {
         let mut inner = self.lock();
-        inner
-            .entries
-            .get(key)
-            .and_then(|held| held.derived.get::<T>())
+        let Some(held) = inner.entries.get(key) else {
+            return Ok(None);
+        };
+        held.check_pin(key, metadata)?;
+        Ok(held.derived.get::<T>())
     }
 
     /// Store `value` as the `T` derived from the pin `key` names; nothing when
@@ -337,21 +348,6 @@ impl TableHandleCache {
         if let Some(held) = inner.entries.get_mut(key) {
             held.derived.set(value);
         }
-    }
-
-    /// A held handle for this pin, without opening on a miss (RFC 0067: a
-    /// writer that just published a pin holds the handle it needs).
-    pub async fn get(
-        &self,
-        dataset_path: &str,
-        table_branch: Option<&str>,
-        version: u64,
-        staged_version: Option<u64>,
-        e_tag: Option<&str>,
-    ) -> Option<Dataset> {
-        let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
-        let mut inner = self.lock();
-        inner.entries.get(&key).map(|held| held.dataset.clone())
     }
 
     /// Move exactly this pin, if held, to the eviction front: a writer calls
@@ -371,7 +367,7 @@ impl TableHandleCache {
             .values()
             .fold(HandleCacheOccupancy::default(), |mut total, held| {
                 total.handles += 1;
-                total.fragments += held.dataset.manifest().fragments.len();
+                total.fragments += held.pin.dataset().manifest().fragments.len();
                 total.manifest_bytes += held.manifest_bytes;
                 total
             })
@@ -396,28 +392,37 @@ impl TableHandleCache {
 
     /// Hold `dataset` for the pin a writer just committed, under the key the
     /// published registration will carry, so the next open of that pin on
-    /// this handle costs no request (RFC 0067: the writer holds the handle it
+    /// this handle costs no request (ADR 0067: the writer holds the handle it
     /// needs; the pin is immutable, so a lost publish leaves a harmless entry).
-    pub async fn insert(
+    pub fn insert(
         &self,
         dataset_path: &str,
         table_branch: Option<&str>,
         version: u64,
-        staged_version: Option<u64>,
-        e_tag: Option<&str>,
+        metadata: &TableVersionMetadata,
         dataset: Dataset,
-    ) {
-        let key = TableHandleKey::new(dataset_path, table_branch, version, staged_version, e_tag);
-        let manifest_bytes = dataset.manifest().deep_size_of();
+        identity: StagedTransactionIdentity,
+    ) -> Result<()> {
+        let pin = PinnedDataset::committed(dataset, &identity.uuid);
+        metadata.check_pin(metadata.pinned_version(version)?, &pin)?;
+        let key = TableHandleKey::new(
+            dataset_path,
+            table_branch,
+            version,
+            metadata.staged_version(),
+            metadata.e_tag(),
+        );
+        let manifest_bytes = pin.dataset().manifest().deep_size_of();
         let mut inner = self.lock();
         inner.insert(
             key,
             HeldHandle {
-                dataset,
+                pin,
                 manifest_bytes,
                 derived: DerivedSlots::default(),
             },
         );
+        Ok(())
     }
 }
 
@@ -460,6 +465,7 @@ mod tests {
     use lance::dataset::{WriteMode, WriteParams};
 
     use super::*;
+    use crate::metadata::OpenedPin;
 
     /// One Lance table with `versions` versions; version `v` lists `v`
     /// fragments, the shape a steadily appended graph table has.
@@ -486,11 +492,217 @@ mod tests {
         }
     }
 
+    fn linear(version: u64) -> TableVersionMetadata {
+        TableVersionMetadata::from_json_str(r#"{"manifest_path":"t"}"#)
+            .unwrap()
+            .with_last_linear_version(Some(version))
+    }
+
     async fn open(cache: &TableHandleCache, uri: &str, version: u64) -> Dataset {
         cache
-            .get_or_open("t", None, version, None, None, None, None, uri, None, None)
+            .get_or_open("t", None, version, &linear(version), uri, None, None)
             .await
             .unwrap()
+            .into_dataset()
+    }
+
+    async fn detached_append(uri: &str) -> (Dataset, String) {
+        use lance::dataset::transaction::{Operation, Transaction};
+
+        appended_table(uri, 2).await;
+        let base = open(&TableHandleCache::default(), uri, 1).await;
+        let mut transaction = Transaction::new(1, Operation::Append { fragments: vec![] }, None);
+        // Span several local blocks while fitting in a single prefetched tail.
+        transaction.transaction_properties = Some(Arc::new(HashMap::from([(
+            "label".to_string(),
+            "x".repeat(16 * 1024),
+        )])));
+        let uuid = transaction.uuid.clone();
+        let staged = crate::lance_commit::commit_builder(Arc::new(base))
+            .with_detached(true)
+            .with_skip_auto_cleanup(true)
+            .execute(transaction)
+            .await
+            .unwrap();
+        (staged, uuid)
+    }
+
+    /// A logical counter can coincide with a foreign linear HEAD. Neither
+    /// that HEAD nor a held handle can stand in for a staged transaction.
+    #[tokio::test]
+    async fn detached_pin_checks_version_and_transaction_on_cache_hits_and_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t");
+        let uri = uri.to_str().unwrap();
+        let cache = TableHandleCache::default();
+        let (staged, uuid) = detached_append(uri).await;
+        let version = staged.version_id();
+        let pin = TableVersionMetadata::from_dataset(dir.path().to_str().unwrap(), "t", &staged)
+            .unwrap()
+            .with_last_linear_version(Some(1))
+            .with_staged(version, uuid);
+        let forged = pin.clone().with_staged(version, "foreign".to_owned());
+        let staged_name = staged
+            .manifest_location()
+            .path
+            .filename()
+            .unwrap()
+            .to_owned();
+        assert!(
+            !forged.witnesses(OpenedPin::read(staged).await.unwrap().pin()),
+            "a matching ETag cannot mask a bad transaction"
+        );
+        for _ in 0..2 {
+            let error = cache
+                .get_or_open("t", None, 2, &forged, uri, None, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("transaction"), "{error}");
+            let held = cache
+                .get_or_open("t", None, 2, &pin, uri, None, None)
+                .await
+                .unwrap();
+            assert_eq!(held.dataset().version_id(), version);
+        }
+        let key = TableHandleKey::new("t", None, 2, Some(version), pin.e_tag());
+        cache.set_derived(&key, Arc::new(version));
+        assert_eq!(
+            cache.derived::<u64>(&key, &pin).unwrap().as_deref(),
+            Some(&version)
+        );
+        assert!(cache.derived::<u64>(&key, &forged).is_err());
+
+        // If resolution returns a different version, even an unpinned
+        // retention open must refuse the fallback.
+        let wrong_version = version ^ 1;
+        let location = lance_table::io::commit::ManifestNamingScheme::V2
+            .manifest_path(&object_store::path::Path::default(), wrong_version);
+        let versions = dir.path().join("t").join("_versions");
+        std::fs::copy(
+            versions.join(staged_name),
+            versions.join(location.filename().unwrap()),
+        )
+        .unwrap();
+        let refused = crate::instrumentation::open_dataset_to_retain(
+            uri,
+            crate::instrumentation::VersionResolution::At(wrong_version),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(refused, crate::error::OmniError::HistoricalVersionReclaimed {
+            published_dataset_version
+        } if published_dataset_version == wrong_version),
+            "{refused}"
+        );
+
+        let foreign = open(&cache, uri, 2).await;
+        let identity =
+            StagedTransactionIdentity::from(&foreign.read_transaction().await.unwrap().unwrap());
+        let foreign = OpenedPin::read(foreign).await.unwrap().into_pin();
+        assert!(!pin.witnesses(&foreign));
+        assert!(
+            cache
+                .insert("t", None, 2, &pin, foreign.dataset().clone(), identity)
+                .is_err()
+        );
+        assert!(
+            cache
+                .get_or_open("t", None, 2, &pin, uri, None, None)
+                .await
+                .is_ok()
+        );
+        // Exercise the hit check independently of admission.
+        cache.lock().entries.get_mut(&key).unwrap().pin = foreign;
+        assert!(
+            cache
+                .get_or_open("t", None, 2, &pin, uri, None, None)
+                .await
+                .is_err()
+        );
+    }
+
+    /// A detached commit whose file has a distinct attempt id must open
+    /// on a cold miss. The same check also covers warm and derived hits.
+    #[tokio::test]
+    async fn pin_is_verified_against_the_recorded_transaction_not_the_file_name() {
+        use crate::staging::transaction_fixture::{Edit, edit};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("t");
+        let uri = uri.to_str().unwrap();
+        let (staged, uuid) = detached_append(uri).await;
+        let version = staged.version_id();
+        let attempt = edit(&staged, Edit::FileName).await;
+        let original = staged.object_store(None).await.unwrap();
+
+        let pin = TableVersionMetadata::from_dataset(dir.path().to_str().unwrap(), "t", &staged)
+            .unwrap()
+            .with_last_linear_version(Some(1))
+            .with_staged(version, uuid);
+        let by_file_name = pin.clone().with_staged(version, attempt);
+        let key = TableHandleKey::new("t", None, 2, Some(version), pin.e_tag());
+        let reopened = TableHandleCache::default();
+        let session = Arc::new(Session::default());
+        assert!(
+            reopened
+                .get_or_open("t", None, 2, &by_file_name, uri, None, None)
+                .await
+                .is_err()
+        );
+        for _ in 0..2 {
+            let held = reopened
+                .get_or_open("t", None, 2, &pin, uri, Some(&session), None)
+                .await
+                .expect("the recorded transaction proves the pin whatever its file is named");
+            assert_eq!(held.dataset().version_id(), version);
+            assert!(pin.witnesses(&held));
+            assert_eq!(
+                held.dataset()
+                    .object_store(None)
+                    .await
+                    .unwrap()
+                    .block_size(),
+                original.block_size(),
+                "a manifest tail read must not change data reads"
+            );
+            assert_eq!(
+                held.dataset().store_params().and_then(|p| p.block_size),
+                staged.store_params().and_then(|p| p.block_size)
+            );
+            assert!(!by_file_name.witnesses(&held));
+            let error = reopened
+                .get_or_open("t", None, 2, &by_file_name, uri, None, None)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("transaction"), "{error}");
+        }
+        // A second physical open must still observe the manifest, but
+        // need not reread the transaction already resident in Lance.
+        let held = reopened
+            .get_or_open("t", None, 2, &pin, uri, Some(&session), None)
+            .await
+            .unwrap();
+        let store = held.dataset().object_store(None).await.unwrap();
+        let cold = store.io_stats_snapshot().read_bytes;
+        let fresh = crate::instrumentation::open_pinned_dataset(uri, 2, &pin, Some(&session), None)
+            .await
+            .unwrap();
+        assert!(pin.witnesses(fresh.pin()));
+        let warm = store.io_stats_snapshot().read_bytes - cold;
+        assert!(
+            warm > 0 && warm < cold,
+            "manifest bytes cold {cold}, warm {warm}"
+        );
+
+        reopened.set_derived(&key, Arc::new(version));
+        assert_eq!(
+            reopened.derived::<u64>(&key, &pin).unwrap().as_deref(),
+            Some(&version)
+        );
+        assert!(reopened.derived::<u64>(&key, &by_file_name).is_err());
     }
 
     /// Issue 859: every commit of a hot table is a new key, and each held
@@ -616,10 +828,7 @@ mod tests {
         cache
             .demote(&TableHandleKey::new("t", None, 2, None, None))
             .await;
-        assert!(
-            cache.get("t", None, 2, None, None).await.is_some(),
-            "a hit on a demoted pin"
-        );
+        open(&cache, uri, 2).await; // A hit on a demoted pin.
         open(&cache, uri, 4).await;
         let held = cache.held_keys().await;
         assert_eq!(
@@ -641,32 +850,34 @@ mod tests {
 
         let cache = TableHandleCache::default();
         let key = |version| TableHandleKey::new("t", None, version, None, None);
+        let facts = |version| {
+            cache
+                .derived::<Facts>(&key(version), &linear(version))
+                .unwrap()
+        };
         open(&cache, uri, 2).await;
         open(&cache, uri, 3).await;
-        assert!(cache.derived::<Facts>(&key(2)).is_none());
+        assert!(facts(2).is_none());
 
         cache.set_derived(&key(2), Arc::new(Facts(2)));
-        assert_eq!(cache.derived::<Facts>(&key(2)).unwrap().0, 2);
+        assert_eq!(facts(2).unwrap().0, 2);
         assert!(
-            cache.derived::<Facts>(&key(3)).is_none(),
+            facts(3).is_none(),
             "a newer pin starts with no derived value"
         );
-        assert!(
-            cache.derived::<Facts>(&key(1)).is_none(),
-            "a pin that is not held has none"
-        );
+        assert!(facts(1).is_none(), "a pin that is not held has none");
         cache.set_derived(&key(2), Arc::new(Facts(99)));
         assert_eq!(
-            cache.derived::<Facts>(&key(2)).unwrap().0,
+            facts(2).unwrap().0,
             2,
             "the first stored value stays: it is a function of the pin"
         );
 
         cache.invalidate_all().await;
-        assert!(cache.derived::<Facts>(&key(2)).is_none());
+        assert!(facts(2).is_none());
         open(&cache, uri, 2).await;
         assert!(
-            cache.derived::<Facts>(&key(2)).is_none(),
+            facts(2).is_none(),
             "a reopened handle recomputes rather than inheriting"
         );
     }

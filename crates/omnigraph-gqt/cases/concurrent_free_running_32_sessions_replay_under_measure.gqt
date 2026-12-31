@@ -1,0 +1,57 @@
+# issue: none
+# notes: A free-running block of 32 sessions replays under DST: four generated branches each take eight inserts of disjoint keys, the largest block the format admits (four labels of eight workers). Above 30 sessions `futures::future::join_all` polls in wake order, so the runner joins a block's sessions in declaration order itself; under `--measure` the two executions of a seed agree on every session's request counts, repeat reads and waits, as they do at 24 sessions.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 1]
+
+--- schema
+node Reading { sensor: String @key level: I64 }
+
+--- seed
+{"type":"Reading","data":{"sensor":"base","level":0}}
+
+--- branches generate: v1 seed: 0 count: 4 prefix: site from: main
+tables:
+  - kind: node
+    name: Reading
+    rows: 1
+    commits: 1
+    columns:
+      sensor: {kind: key, prefix: ${branch}-, width: 3}
+      level: {kind: ordinal, start: 10, step: 1}
+
+--- concurrent
+north x8 on site0: query north_add() { insert Reading { sensor: "north-${worker}", level: 1 } }
+south x8 on site1: query south_add() { insert Reading { sensor: "south-${worker}", level: 2 } }
+east x8 on site2: query east_add() { insert Reading { sensor: "east-${worker}", level: 3 } }
+west x8 on site3: query west_add() { insert Reading { sensor: "west-${worker}", level: 4 } }
+--- expect
+north: ok
+south: ok
+east: ok
+west: ok
+
+--- query branch: site0
+query on_site0() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 10}
+--- expect shape
+readings: I64
+
+--- query branch: site3
+query on_site3() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 10}
+--- expect shape
+readings: I64
+
+--- query
+query on_main() { match { $r: Reading } return { count($r) as readings } }
+--- expect unordered
+{"readings": 1}
+--- expect shape
+readings: I64

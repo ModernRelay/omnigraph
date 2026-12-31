@@ -16,7 +16,7 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `cli.lifecycle` | `omnigraph-cli` | Operator `lifecycle/<sha256>/pending-lifecycle.json and accepted-lifecycle.json requests` | JSON `version` | Rewritten | 1 |
 | `cli.m2m` | `omnigraph-cli` | Operator `organization/<sha256>/m2m-applications.json entries` | JSON `version` | Rewritten | 1 |
 | `cli.organization` | `omnigraph-cli` | Operator `organization/<sha256>/requests.json entries` | JSON `version` | Rewritten | 1 |
-| `cli.session` | `omnigraph-cli` | Operator `keychain credential:<sha256>` | JSON `version` | Rewritten | 2 |
+| `cli.session` | `omnigraph-cli` | Operator `keychain credential:<sha256>` | JSON `version` | Rewritten | 2, 3 |
 | `cli.session_index` | `omnigraph-cli` | Operator `keychain origin` | JSON `version` | Rewritten | 2 |
 | `cli.skill` | `omnigraph-cli` | Artifact `.omnigraph-skill.json` | JSON `format` | Rewritten | 1 |
 | `cluster.bootstrap_receipt` | `omnigraph-cluster` | Artifact `BootstrapServingReceipt` | JSON `version` | Immutable | 1 |
@@ -41,8 +41,8 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `graph.schema_identity` | `omnigraph-engine` | Nested `schema contract identity` | schema_identity_version | Immutable | 2 |
 | `graph.schema_ir` | `omnigraph-compiler` | Nested `schema contract IR` | JSON `ir_version` | Immutable | 5 |
 | `graph.traversal_index` | `omnigraph-engine` | Graph `__graph_index/csr-current.bin` | `OGCSRIDX` then u32 | Derived | 3 |
-| `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 11 |
-| `plan.replay` | `omnigraph-planner` | Artifact `replay envelope` | JSON `replay_version` | Immutable | 1 |
+| `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 12 |
+| `plan.replay` | `omnigraph-planner` | Artifact `replay envelope` | JSON `replay_version` | Immutable | 2 |
 | `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 2 |
 | `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 4 |
 
@@ -70,9 +70,9 @@ A dash means the operation does no such I/O.
 | `cli.m2m` | resume | 1 | — |
 | `cli.organization` | record | — | 1 |
 | `cli.organization` | resume | 1 | — |
-| `cli.session` | renew | — | 2 |
-| `cli.session` | restore | 2 | — |
-| `cli.session` | save | — | 2 |
+| `cli.session` | renew | — | 3 |
+| `cli.session` | restore | 2, 3 | — |
+| `cli.session` | save | — | 3 |
 | `cli.session_index` | lookup | 2 | — |
 | `cli.session_index` | remove | — | 2 |
 | `cli.session_index` | save | — | 2 |
@@ -148,10 +148,10 @@ A dash means the operation does no such I/O.
 | `graph.schema_ir` | validate | 5 | — |
 | `graph.traversal_index` | load | 3 | — |
 | `graph.traversal_index` | optimize | — | 3 |
-| `plan.bound` | load | 11 | — |
-| `plan.bound` | save | — | 11 |
-| `plan.replay` | replay | 1 | — |
-| `plan.replay` | save | — | 1 |
+| `plan.bound` | load | 12 | — |
+| `plan.bound` | save | — | 12 |
+| `plan.replay` | replay | 2 | — |
+| `plan.replay` | save | — | 2 |
 | `plan.rules` | replay | 2 | — |
 | `plan.rules` | save | — | 2 |
 | `plan.semantics` | replay | 4 | — |

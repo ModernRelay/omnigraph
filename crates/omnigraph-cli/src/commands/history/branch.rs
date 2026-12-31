@@ -117,11 +117,7 @@ pub(crate) async fn run_branch(
             // Keep the successful merge receipt on stdout; optional
             // deletion has its own structured result and human warning.
             if let Some(error) = &payload.branch_delete_error_details {
-                writeln!(
-                    stderr,
-                    "warning: merged, but could not delete branch '{}': {}",
-                    payload.source, error.error
-                )?;
+                writeln!(stderr, "{}", delete_failure_warning(&payload.source, error))?;
             }
             if json {
                 write_json(&payload, stdout)?;
@@ -159,7 +155,7 @@ pub(crate) async fn run_branch(
         BranchCommand::Diff {
             source,
             into,
-            limit,
+            limits,
             page_token,
             kinds,
             types,
@@ -177,7 +173,7 @@ pub(crate) async fn run_branch(
             run_diff(
                 &client,
                 sides,
-                Pagination::from_args(page_token, limit),
+                Pagination::from_args(page_token, limits),
                 ChangeFilter::from_args(kinds, types, ops),
                 json,
                 stdout,
@@ -198,4 +194,57 @@ pub(crate) async fn run_branch(
         }
     }
     Ok(())
+}
+
+/// The warning of a merge whose source deletion failed. With `effects: partial`
+/// the delete ended the branch before it failed; with `unknown` it may have.
+fn delete_failure_warning(source: &str, error: &omnigraph_api_types::ErrorOutput) -> String {
+    use omnigraph_api_types::DispositionEffects;
+    let cause = &error.error;
+    match error.disposition.map(|disposition| disposition.effects) {
+        Some(DispositionEffects::Partial) => format!(
+            "warning: merged, and ended branch '{source}', but its delete did not finish; \
+             it is retirement pending until a `branch delete` finishes it: {cause}"
+        ),
+        Some(DispositionEffects::Unknown) => format!(
+            "warning: merged, but the delete of branch '{source}' failed and may have ended \
+             it; check `branch list` before deleting again: {cause}"
+        ),
+        _ => format!("warning: merged, but could not delete branch '{source}': {cause}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::delete_failure_warning;
+    use omnigraph_api_types::{
+        DispositionAction, DispositionEffects, DispositionOutput, ErrorOutput,
+    };
+
+    #[test]
+    fn a_merge_whose_delete_was_fenced_after_its_tombstone_warns_that_the_branch_is_ended() {
+        let warning = |effects| {
+            let mut error = ErrorOutput::message("writer fenced on branch 'main'".to_string());
+            error.disposition = Some(DispositionOutput {
+                effects,
+                action: DispositionAction::Refresh,
+            });
+            delete_failure_warning("feature", &error)
+        };
+        assert_eq!(
+            warning(DispositionEffects::None),
+            "warning: merged, but could not delete branch 'feature': writer fenced on branch 'main'"
+        );
+        assert_eq!(
+            warning(DispositionEffects::Partial),
+            "warning: merged, and ended branch 'feature', but its delete did not finish; \
+             it is retirement pending until a `branch delete` finishes it: \
+             writer fenced on branch 'main'"
+        );
+        assert_eq!(
+            warning(DispositionEffects::Unknown),
+            "warning: merged, but the delete of branch 'feature' failed and may have ended \
+             it; check `branch list` before deleting again: writer fenced on branch 'main'"
+        );
+    }
 }

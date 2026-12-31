@@ -1,0 +1,53 @@
+# issue: none
+# notes: four writers in one free-running block on a simulated S3 bucket, one on main and three on a branch, then the branch merged into main: the corpus's one concurrent block on a simulated bucket, where the other concurrent cases run in memory; under the graph log every entry's create crosses the bucket's own store beside the writers' racing publications
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: s3-compatible
+    seeds: [42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I64
+}
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+{"type":"Person","data":{"name":"bob","age":40}}
+
+--- mutate
+branch create b
+--- expect ok
+
+--- concurrent
+w1: query w1() { insert Person { name: "w1", age: 1 } }
+w2 on b: query w2() { insert Person { name: "w2", age: 2 } }
+w3 on b: query w3() { insert Person { name: "w3", age: 3 } }
+w4 on b: query w4() { insert Person { name: "w4", age: 4 } }
+--- expect
+w1: ok
+w2: ok
+w3: ok
+w4: ok
+
+--- mutate
+branch merge b into main
+--- expect outcome: merged
+
+--- query
+query probe() { match { $p: Person } return { $p.name, $p.age } }
+--- expect unordered
+{"p.age":1,"p.name":"w1"}
+{"p.age":2,"p.name":"w2"}
+{"p.age":3,"p.name":"w3"}
+{"p.age":30,"p.name":"alice"}
+{"p.age":4,"p.name":"w4"}
+{"p.age":40,"p.name":"bob"}
+
+--- expect shape
+p.name: String
+p.age: I64

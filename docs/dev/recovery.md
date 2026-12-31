@@ -21,9 +21,10 @@ recovery audit. Table pins are not promoted onto linear history. A manifest with
 Every table effect is a detached commit of the table's pinned base, and the
 branch's `__manifest` registration names it as the pin
 `(published_dataset_version, staged_version, transaction_uuid)`. The pin is
-final: readers open `staged_version` and check that its transaction file
-carries `transaction_uuid`, nothing replays the commit onto the table's
-linear history, and the linear HEAD stays at the table's creation version.
+final. Readers open `staged_version` and check `transaction_uuid` against the
+[transaction Lance records](lance-fences.md#detached-commits). A missing
+record or a mismatched UUID refuses the open. Nothing replays the commit
+onto linear history. The linear HEAD stays at the table's creation version.
 Each registration records that stopping point as
 `omnigraph.last_linear_version` (`TableVersionMetadata`,
 `crates/omnigraph-core/src/metadata.rs`); a row at or below it that names no
@@ -83,7 +84,7 @@ the operation. No current process resumes or clears it.
 
 ## Sidecars from older builds
 
-No build at or after RFC 0067 step 5 writes or reads a recovery sidecar. A
+No build at or after ADR 0067 step 5 writes or reads a recovery sidecar. A
 file under `__recovery/` can only come from an earlier build that stopped
 mid-write. This build cannot interpret it, so a read-write open
 refuses the graph, naming the operation ids, until the build
@@ -169,7 +170,7 @@ make that entire entrypoint read-only.
 A graph branch exists as
 a `branch` row of `main`'s catalog, carried in `main`'s version file and
 published through the publisher as a strict zero-retry overwrite of `main`'s
-version (RFC 2026-11-19, "Branch existence in the catalog"). Create publishes
+version ([Branch existence in the catalog](../adr/2026-11-19-branch-row-in-the-catalog.md)). Create publishes
 the row, writes its native Lance ref with create-if-absent, then shallow-clones
 the fork point. A process that dies before the clone leaves a not-ready branch: listed by name,
 refusing reads and writes with `branch_not_ready`, retired by `branch delete`
@@ -180,7 +181,11 @@ publishes the retired row (`-` under the branch's key) on `main`. A crash
 between the two leaves a tombstoned branch that refuses reads and writes with
 `branch_deleted` and lists as retirement pending; the next `branch delete`
 finishes it, since a delete that finds its tombstone already landed completes
-the retirement. Two creates of one name race on `main`'s version: the loser
+the retirement. A delete that fails after it published its tombstone reports
+the tombstone as an earlier publication, so a refusal there, or a failure to
+settle the branch's history, answers `effects: partial`; a delete that found
+the tombstone landed published none.
+Two creates of one name race on `main`'s version: the loser
 reloads, finds the name live and refuses `branch_exists` before it has written
 a native ref or tree. The
 collector reclaims every tree under `__manifest/tree/` that no live row names
@@ -222,10 +227,10 @@ and Lance ancestry no longer require a tree before removing it.
 - Cluster recovery has a separate control-plane protocol described in
   [control-plane.md](control-plane.md); it never substitutes for graph recovery.
 
-The design rationale is [RFC 0067](../rfcs/0067-detached-table-commits.md),
+The design rationale is [ADR 0067](../adr/0067-detached-table-commits.md),
 which supersedes the sidecar protocol of
-[RFC 0022](../rfcs/0022-unified-write-path.md), and
-[RFC: Detached-only tables](../rfcs/2026-09-21-detached-only-tables.md),
-which removes RFC 0067's promotion. The
+[ADR 0022](../adr/0022-unified-write-path.md), and
+[ADR: Detached-only tables](../adr/2026-09-21-detached-only-tables.md),
+which removes ADR 0067's promotion. The
 [schema-contract RFC](../rfcs/2026-09-30-schema-contract-in-manifest.md)
 replaces its separate contract installation.

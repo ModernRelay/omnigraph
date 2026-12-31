@@ -1808,6 +1808,17 @@ pub fn run_both(
     server: &TestServer,
     args: &[&str],
 ) -> (std::process::Output, std::process::Output) {
+    run_twins(local_graph, local_operator_home, server, args, args)
+}
+
+/// Give each independently written twin the position its own history returned.
+pub fn run_twins(
+    local_graph: &Path,
+    local_operator_home: &Path,
+    server: &TestServer,
+    args: &[&str],
+    remote_args: &[&str],
+) -> (std::process::Output, std::process::Output) {
     // The same global --target grammar addresses both direct and served arms.
     // Reads reject --as; the fixture passes it only to actor-bearing verbs.
     let mut local = cli();
@@ -1826,14 +1837,14 @@ pub fn run_both(
     let mut remote = cli();
     remote
         .envs(server.credential(PARITY_TOKEN))
-        .args(args)
+        .args(remote_args)
         .arg("--target")
         .fixture_target(&server.base_url)
         // RFC-011: the parity server is cluster-only (multi-graph), so the
         // remote arm must name the graph it addresses.
         .arg("--graph")
         .arg(PARITY_GRAPH_ID);
-    if args.first() == Some(&"blob") {
+    if remote_args.first() == Some(&"blob") {
         remote.env("NO_COLOR", "1");
     }
     std::thread::scope(|scope| {
@@ -1844,18 +1855,16 @@ pub fn run_both(
 }
 
 pub fn parity_accepts_actor(args: &[&str]) -> bool {
-    matches!(
-        args.first().copied(),
-        Some("mutate" | "load" | "rebuild-full-text-indexes")
-    ) || matches!(
-        (args.first().copied(), args.get(1).copied()),
-        (Some("branch"), Some("create" | "delete" | "merge"))
-            | (Some("blob"), Some("put" | "clear"))
-            | (Some("index"), Some("build" | "rebuild"))
-            | (Some("commit"), Some("publish" | "drop"))
-            | (Some("schema"), Some("apply"))
-            | (Some("cluster"), Some("plan" | "apply"))
-    )
+    matches!(args.first().copied(), Some("mutate" | "load"))
+        || matches!(
+            (args.first().copied(), args.get(1).copied()),
+            (Some("branch"), Some("create" | "delete" | "merge"))
+                | (Some("blob"), Some("put" | "clear"))
+                | (Some("index"), Some("build" | "rebuild"))
+                | (Some("commit"), Some("publish" | "drop"))
+                | (Some("schema"), Some("apply"))
+                | (Some("cluster"), Some("plan" | "apply"))
+        )
 }
 
 /// Parse, scrub, and pretty-print for diffable assertion messages.

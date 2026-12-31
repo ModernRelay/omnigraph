@@ -58,7 +58,12 @@ pub(crate) fn resolve(
                 )
             })?;
         let profile = source.profiles.get(name).ok_or_else(|| {
-            targets::refusal("profile_unknown", format!("unknown profile '{name}'"))
+            let hint = if matches!(cli.command, Command::Login { .. }) {
+                ". Check its name or create a managed profile with `omnigraph login --create-profile NAME`"
+            } else {
+                ""
+            };
+            targets::refusal("profile_unknown", format!("unknown profile '{name}'{hint}"))
         })?;
         let target = ResolvedTarget::new(
             TargetBinding::Managed(crate::managed::Binding {
@@ -122,11 +127,10 @@ pub(crate) fn resolve(
         || selection.contains(':')
         || selection.contains('/')
         || selection.starts_with('~');
-    if (is_default
+    let registered_only = is_default
         || alias.is_some()
-        || matches!(need, Requirement::Authentication | Requirement::Credential))
-        && inline
-    {
+        || matches!(need, Requirement::Authentication | Requirement::Credential);
+    if registered_only && inline {
         return Err(targets::refusal(
             "target_invalid",
             "this selection requires a registered target name",
@@ -191,7 +195,15 @@ pub(crate) fn resolve(
         )
     } else {
         ResolvedTarget::new(
-            config.binding(selection)?,
+            if registered_only {
+                config
+                    .targets
+                    .get(selection)
+                    .ok_or_else(|| targets::unknown_registered_target(selection))?
+                    .binding_at(selection, &config.base_dir)?
+            } else {
+                config.binding(selection)?
+            },
             if is_default {
                 TargetProvenance::Default {
                     name: selection.into(),
@@ -378,7 +390,6 @@ pub(crate) fn command_write_scope(command: &Command) -> Option<WriteScope<'_>> {
             // A read of index state names no write scope.
             IndexCommand::Status(_) => None,
         },
-        Command::RebuildFullTextIndexes(args) => Some(WriteScope::Branch(&args.branch)),
         Command::Init(_)
         | Command::Schema {
             command: SchemaCommand::Apply { .. },
@@ -718,7 +729,6 @@ defaults: {target: local, profile: work}
                 "1",
                 "--confirm",
             ],
-            vec!["rebuild-full-text-indexes", "--graph", "knowledge"],
         ] {
             let mut args = args;
             args.extend(["--target", root]);

@@ -32,22 +32,51 @@ pub(crate) struct KeySetTree {
     pub root: LogicalId,
 }
 
-/// One `Expand` of the block's pattern as the correlated tree wrote it.
-struct PatternEdge {
-    src: String,
-    dst: String,
-    edges: EdgeSelection,
-    src_type: String,
-    dst_type: String,
-    min_hops: u32,
-    max_hops: Option<u32>,
-    edge_binding: Option<String>,
+/// One `Expand` of a pattern as the plan wrote it: a correlated block's
+/// chain here, the top-level chain in `join_order`.
+pub(crate) struct PatternEdge {
+    pub(crate) src: String,
+    pub(crate) dst: String,
+    pub(crate) edges: EdgeSelection,
+    pub(crate) src_type: String,
+    pub(crate) dst_type: String,
+    pub(crate) min_hops: u32,
+    pub(crate) max_hops: Option<u32>,
+    pub(crate) edge_binding: Option<String>,
 }
 
 impl PatternEdge {
+    /// The edge an `Expand` node writes; `None` for any other node.
+    pub(crate) fn from_node(node: &LogicalNode) -> Option<Self> {
+        let LogicalNode::Expand {
+            src,
+            dst,
+            edges,
+            src_type,
+            dst_type,
+            min_hops,
+            max_hops,
+            edge_binding,
+            ..
+        } = node
+        else {
+            return None;
+        };
+        Some(Self {
+            src: src.clone(),
+            dst: dst.clone(),
+            edges: edges.clone(),
+            src_type: src_type.clone(),
+            dst_type: dst_type.clone(),
+            min_hops: *min_hops,
+            max_hops: *max_hops,
+            edge_binding: edge_binding.clone(),
+        })
+    }
+
     /// This edge's `Expand` leaving `from`, reversed when it was written
     /// toward `from`.
-    fn leaving(&self, from: &str, input: LogicalId) -> LogicalNode {
+    pub(crate) fn leaving(&self, from: &str, input: LogicalId) -> LogicalNode {
         let reversed = self.dst == from;
         LogicalNode::Expand {
             input,
@@ -134,40 +163,25 @@ pub(crate) fn key_set_tree(
     let mut last_expand_dst: Option<String> = None;
     for &id in &chain {
         match plan.node(id) {
-            Some(LogicalNode::Expand {
-                src,
-                dst,
-                edges: selection,
-                src_type,
-                dst_type,
-                min_hops,
-                max_hops,
-                edge_binding,
-                ..
-            }) => {
+            Some(node @ LogicalNode::Expand { .. }) => {
+                let Some(edge) = PatternEdge::from_node(node) else {
+                    return Ok(None);
+                };
                 let fresh = |name: &str| name != outer_var && !introduced.contains(name);
-                if !vertices.contains(src)
-                    || !fresh(dst)
-                    || edge_binding
+                if !vertices.contains(&edge.src)
+                    || !fresh(&edge.dst)
+                    || edge
+                        .edge_binding
                         .as_deref()
                         .is_some_and(|binding| !fresh(binding))
                 {
                     return Ok(None);
                 }
-                vertices.push(dst.clone());
-                introduced.insert(dst.clone());
-                introduced.extend(edge_binding.iter().cloned());
-                edges.push(PatternEdge {
-                    src: src.clone(),
-                    dst: dst.clone(),
-                    edges: selection.clone(),
-                    src_type: src_type.clone(),
-                    dst_type: dst_type.clone(),
-                    min_hops: *min_hops,
-                    max_hops: *max_hops,
-                    edge_binding: edge_binding.clone(),
-                });
-                last_expand_dst = Some(dst.clone());
+                vertices.push(edge.dst.clone());
+                introduced.insert(edge.dst.clone());
+                introduced.extend(edge.edge_binding.iter().cloned());
+                last_expand_dst = Some(edge.dst.clone());
+                edges.push(edge);
             }
             Some(LogicalNode::TableScan { spec, .. }) => {
                 let binding = spec.binding.as_deref();

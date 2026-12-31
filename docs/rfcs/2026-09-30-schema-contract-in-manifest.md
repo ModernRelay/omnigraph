@@ -7,7 +7,7 @@ implementation: in-progress
 authors:
   - azimafroozeh
 created: 2026-09-30
-updated: 2026-12-17
+updated: 2026-12-20
 discussion: null
 supersedes: []
 superseded_by: []
@@ -35,16 +35,16 @@ running, but the gate behind it worked inside one process only.
 
 - The accepted schema source, the compiled schema and their identity are one
   `schema_contract` row of `__manifest`. Each live branch has exactly one.
-- Schema apply and the system-column upgrade replace that row in the same
-  publication as the table references and the graph head. Nothing is installed
-  afterward, so no other process has anything to finish.
+- Schema apply replaces that row in the same publication as the table
+  references and the graph head. No other process has to finish
+  installing the schema after publication.
 - A missing, duplicate, malformed or mismatching row refuses the open. Serving
   never falls back to schema files.
 - A live read uses the schema of the version it resolved. A read of an older
   commit uses today's schema, matched to the old tables by stable identity.
   Keeping old rows does not add a schema history.
-- Normal open never converts an older graph. Conversion is the explicit, offline
-  `omnigraph upgrade`.
+- Open requires the current format. The [Internal format registry](../adr/2026-12-03-internal-format-registry.md)
+  retired offline conversion and the system-column upgrade.
 
 ### Apply and table creation
 

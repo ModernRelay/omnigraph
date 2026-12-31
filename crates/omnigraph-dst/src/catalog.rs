@@ -1,5 +1,5 @@
 //! The full crash-window catalog for the hunt
-//! (`dst_hunt_crash_window_sweep`): 56 of the engine's decision seams
+//! (`dst_hunt_crash_window_sweep`): 54 of the engine's decision seams
 //! (`omnigraph::seams::catalog`) at the pinned engine version. A seam added
 //! to the engine enters here as never-reached until its workload exists.
 //!
@@ -7,7 +7,7 @@
 //! be a name the engine catalog declares, so a typo'd or renamed-away window
 //! fails the suite instead of compiling and silently never firing.
 
-pub const CRASH_WINDOWS: [&str; 56] = [
+pub const CRASH_WINDOWS: [&str; 54] = [
     "blob_read.post_capture",
     "branch_control.pre_gates",
     "branch_delete.post_table_gates",
@@ -21,10 +21,7 @@ pub const CRASH_WINDOWS: [&str; 56] = [
     "branch_merge.post_phase_b_pre_manifest_commit",
     "branch_merge.rewrite_after_delete_pre_confirm",
     "branch_merge.rewrite_after_merge_pre_delete",
-    "classify.fresh_read",
     "cleanup.pre_gates",
-    "cleanup.reconcile_fork",
-    "cleanup.resolve_branch_snapshot",
     "cleanup.table_gc",
     "ensure_indices.post_phase_b_pre_manifest_commit",
     "ensure_indices.post_stage_pre_commit_btree",
@@ -66,16 +63,20 @@ pub const CRASH_WINDOWS: [&str; 56] = [
     "branch_delete.pre_tombstone",
     "branch_delete.post_tombstone",
     "branch_delete.post_retired_row",
+    "mutation.post_branch_create_pre_stage",
 ];
 
-/// Index-derived seeds identify individual probe runs. Leave the old slots
-/// 2, 3 and 51 vacant after removing the three ref-based branch windows.
+/// Keep each probe's seed stable as windows retire. Slots 2, 3, 15,
+/// 17, 18 and 51 belong to removed branch windows.
 pub fn census_seed_offset(index: usize) -> u64 {
-    match index {
-        0..2 => index as u64,
-        2..49 => index as u64 + 2,
-        _ => index as u64 + 3,
-    }
+    let offset = match index {
+        0..2 => 0,
+        2..13 => 2,
+        13 => 3,
+        14..46 => 5,
+        _ => 6,
+    };
+    index as u64 + offset
 }
 
 #[cfg(test)]

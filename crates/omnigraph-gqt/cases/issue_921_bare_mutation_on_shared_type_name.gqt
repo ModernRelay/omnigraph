@@ -1,0 +1,70 @@
+# issue: 921
+# red_on: main @ 91990504; before the fix a bare mutation on a name both namespaces declare runs on the node type instead of being refused.
+# notes: A node type and an edge type share the name `Link`, and the node type declares properties named `from` and `to`, which only an edge type reserves.
+# notes: Each mutation below names `Link` without `node:` or `edge:`. Before the fix each one takes the node type without saying so: the edge-shaped insert writes a node, and the delete and the update run on nodes.
+# notes: A bare name both namespaces declare is refused; the statement names the namespace it means. The target is resolved before the statement's assignments are read: the refusal comes before the keyed-write check and before a repeated assignment, and an unknown name with a repeated assignment is `T10`.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Link {
+    from: String
+    to: String
+    label: String?
+}
+edge Link: Link -> Link
+
+--- seed
+
+--- mutate
+query edge_shaped_insert_on_shared_name() {
+    insert Link { from: "a", to: "a" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query delete_by_id_on_shared_name() {
+    delete Link where @id = "a"
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query update_on_shared_name() {
+    update Link set { label: "x" } where label = "y"
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query upsert_on_shared_name() {
+    upsert Link { from: "a", to: "a" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query replace_on_shared_name() {
+    replace Link { from: "a", to: "a" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query repeated_assignment_on_shared_name() {
+    insert Link { from: "a", from: "b", to: "a" }
+}
+
+--- expect error: T62: type `Link` is both a node type and an edge type; write `node:Link` or `edge:Link`
+
+--- mutate
+query repeated_assignment_on_unknown_name() {
+    insert Ghost { from: "a", from: "b" }
+}
+
+--- expect error: T10: unknown node/edge type `Ghost`

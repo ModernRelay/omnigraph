@@ -16,7 +16,7 @@ deployment.
 - [Query language](queries/index.md), [session settings](queries/settings.md), [explain](queries/explain.md), [cost decisions](queries/cost-decisions.md), [explaining a load statement](queries/explain-load.md), and the [engine catalogue](queries/catalogue.md)
 - [Traversal patterns and edge selections](queries/traversal.md)
 - [Diagnostics](queries/diagnostics.md)
-- [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md) and [load check, skip and report](mutations/load-check-and-report.md)
+- [Mutations and loading](mutations/index.md), [conditional mutations](mutations/conditional.md), [node and edge types that share a name](mutations/shared-type-names.md) and [load check, skip and report](mutations/load-check-and-report.md)
 - [Search](search/index.md) and [embeddings](search/embeddings.md)
 - [Blob values](blobs.md)
 - [Storage and durability](concepts/storage.md)
@@ -60,6 +60,7 @@ deployment.
 - [Foreign versions](operations/cleanup-foreign-versions.md): Lance commits Omnigraph did not write, listed by `cleanup`
 - [Recorded operations](operations/recorded-operations.md): optimize through the serving owner, looked up by id
 - [S3 cluster roots](operations/s3-cluster-roots.md): deployment, recovery and maintenance with the server stopped
+- [Move or restore a cluster](operations/move-a-root.md): a whole root at another path, bucket or container
 - [Serve a graph shallow clone](operations/shallow-clone-server.md): a server on an empty root over another cluster root, with `--base`
 - [Storage requirements, rebuild and cluster cutover](operations/upgrade.md)
 

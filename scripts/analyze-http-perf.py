@@ -271,7 +271,7 @@ def analyze(directory):
                 "RSS is sampled process residency, not live heap or allocation retention; five seconds idle cannot prove a leak or its absence.",
                 "Comparison threshold is a conservative screening rule, not a confidence interval or hypothesis test.",
                 "State treatments jointly change fragments, history and possibly indices; optimize is a maintenance bundle.",
-                "No storage-call accounting, controlled host isolation or RFC 0039 durable archive; claim_eligible remains false."]}
+                "No storage-call accounting, controlled host isolation or ADR 0039 durable archive; claim_eligible remains false."]}
 
 
 def display(value):
@@ -297,7 +297,7 @@ def machine_label(machine):
 
 def markdown(result):
     session = result["session"]
-    lines = ["# Controlled HTTP comparison", "", "Exploratory local diagnostic; **not an RFC 0039 publishable benchmark record**.", "",
+    lines = ["# Controlled HTTP comparison", "", "Exploratory local diagnostic; **not an ADR 0039 publishable benchmark record**.", "",
              f"Raw session: `{result['session_directory']}`. Full input digests and all per-repetition values are in `analysis.json`.", "",
              "## Acquisition", "", machine_label(session["machine"]), ""]
     for arm in ARMS:

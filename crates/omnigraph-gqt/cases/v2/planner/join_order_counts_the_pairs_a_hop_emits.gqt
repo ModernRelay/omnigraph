@@ -1,0 +1,87 @@
+# issue: none
+# traversal: auto
+# notes: The join_order pass prices an order by the pairs each hop emits as
+# notes: well as the rows the destination's own bound keeps of them. Every
+# notes: engineer is on the one team and the team owns every service, so a
+# notes: chain started at two engineers reaches the team with two rows and
+# notes: then emits two pairs per service (8) before the service's key keeps
+# notes: 2: 20 rows in all. The written start, the one service, emits one
+# notes: pair per engineer (4) on its widest hop: 13 rows in all, and the
+# notes: written order stands. Priced by the rows each hop keeps alone, the
+# notes: start at the engineers reads 5 against 6 and wins.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Service {
+    name: String @key
+}
+node Team {
+    name: String @key
+}
+node Engineer {
+    name: String @key
+}
+node Laptop {
+    name: String @key
+}
+edge Owns: Team -> Service
+edge MemberOf: Engineer -> Team
+edge Uses: Engineer -> Laptop
+
+--- seed
+{"type":"Team","data":{"name":"core"}}
+{"type":"Service","data":{"name":"s1"}}
+{"type":"Service","data":{"name":"s2"}}
+{"type":"Service","data":{"name":"s3"}}
+{"type":"Service","data":{"name":"s4"}}
+{"type":"Engineer","data":{"name":"e1"}}
+{"type":"Engineer","data":{"name":"e2"}}
+{"type":"Engineer","data":{"name":"e3"}}
+{"type":"Engineer","data":{"name":"e4"}}
+{"type":"Laptop","data":{"name":"l1"}}
+{"type":"Laptop","data":{"name":"l2"}}
+{"type":"Laptop","data":{"name":"l3"}}
+{"type":"Laptop","data":{"name":"l4"}}
+{"edge":"Owns","from":"core","to":"s1"}
+{"edge":"Owns","from":"core","to":"s2"}
+{"edge":"Owns","from":"core","to":"s3"}
+{"edge":"Owns","from":"core","to":"s4"}
+{"edge":"MemberOf","from":"e1","to":"core"}
+{"edge":"MemberOf","from":"e2","to":"core"}
+{"edge":"MemberOf","from":"e3","to":"core"}
+{"edge":"MemberOf","from":"e4","to":"core"}
+{"edge":"Uses","from":"e1","to":"l1"}
+{"edge":"Uses","from":"e2","to":"l2"}
+{"edge":"Uses","from":"e3","to":"l3"}
+{"edge":"Uses","from":"e4","to":"l4"}
+
+--- query
+set engine = v2;
+query the_start_that_emits_fewer_pairs_stands() {
+    match {
+        $s: Service { name: "s1" }
+        $t: Team
+        $e: Engineer
+        $l: Laptop
+        $t owns $s
+        $e memberOf $t
+        $e uses $l
+        $e.name in ["e1", "e2"]
+    }
+    return { $l.name }
+}
+--- expect unordered
+{"l.name":"l1"}
+{"l.name":"l2"}
+--- expect shape
+l.name: String
+--- expect plan
+expand $s $t: selection named [Owns in]
+expand $t $e: selection named [MemberOf in]
+expand $e $l: selection named [Uses out]
+not pass join_order

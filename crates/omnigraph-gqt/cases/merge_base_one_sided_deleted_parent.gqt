@@ -1,6 +1,6 @@
 # issue: none
 # notes: Only main imports x before x is deleted; s still descends from the original fork.
-# notes: Merging s must use that shared fork, not x's one-sided commit (RFC 0063).
+# notes: Merging s must use that shared fork, not x's one-sided commit (ADR 0063).
 
 --- runner
 timeout_ms: 10000

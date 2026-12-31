@@ -1,4 +1,4 @@
-//! Blob cell writes (RFC 0033 Phase 3): replace one cell with managed bytes,
+//! Blob cell writes (ADR 0033): replace one cell with managed bytes,
 //! or clear it, on an existing node or edge addressed by exact id.
 //!
 //! A cell write is not a new writer kind. It stages the row's replacement
@@ -15,14 +15,14 @@ use bytes::Bytes;
 use datafusion::arrow::buffer::{Buffer, OffsetBuffer, ScalarBuffer};
 use datafusion::prelude::{col, lit};
 
+use super::blob_body::BlobBody;
 use super::mutation::{
     build_null_blob_array, concat_match_batches_to_schema, open_table_for_mutation,
 };
 use super::staging::{MutationStaging, PendingMode};
 use crate::blob::{
-    BLOB_WRITE_MAX_BYTES, BLOB_WRITE_PAYLOAD_RESOURCE, BlobCell, BlobDescriptor, BlobEtag,
-    BlobPrecondition, BlobWriteOutcome, entity_label, locate_blob_cell, managed_blob_etag,
-    resolve_blob_cell,
+    BLOB_WRITE_MAX_BYTES, BlobCell, BlobDescriptor, BlobEtag, BlobPrecondition, BlobWriteOutcome,
+    entity_label, locate_blob_cell, managed_blob_etag, resolve_blob_cell,
 };
 use crate::changes::EntityKind;
 use crate::db::Omnigraph;
@@ -49,6 +49,8 @@ impl Session {
     /// policy (`StoredExternalBlobDenied` otherwise). A failed `precondition`
     /// returns `BlobWritePreconditionFailed` without effect. The outcome's
     /// ETag equals what a read at its commit returns.
+    ///
+    /// This is [`Self::put_blob_body_at_as`] with a body already in memory.
     pub async fn put_blob_at_as(
         &self,
         branch: &str,
@@ -57,18 +59,41 @@ impl Session {
         precondition: Option<BlobPrecondition>,
         actor_id: Option<&str>,
     ) -> Result<BlobWriteOutcome> {
-        let length = u64::try_from(bytes.len())
-            .map_err(|_| OmniError::manifest_internal("Blob write payload length exceeds u64"))?;
-        let limit = self.settings().write_max_bytes().min(BLOB_WRITE_MAX_BYTES);
-        if length > limit {
-            return Err(OmniError::resource_limit(
-                BLOB_WRITE_PAYLOAD_RESOURCE,
-                limit,
-                length,
-            ));
-        }
-        self.write_blob_cell_as(
+        self.put_blob_body_at_as(
             branch,
+            cell,
+            BlobBody::from_bytes(bytes),
+            precondition,
+            actor_id,
+        )
+        .await
+    }
+
+    /// Replace one Blob cell with the bytes of a streamed body, under the
+    /// rules of [`Self::put_blob_at_as`].
+    ///
+    /// A declared length over the limit is refused before policy is checked
+    /// or any chunk is polled. Policy is checked before the first chunk is
+    /// polled. The body is then read under the limit and its declared
+    /// length: the first byte past either, a short body or a source error is
+    /// refused with pre-effect evidence, before any table is opened. No
+    /// graph gate is held while the body is read.
+    pub async fn put_blob_body_at_as(
+        &self,
+        branch: &str,
+        cell: BlobCell,
+        body: BlobBody,
+        precondition: Option<BlobPrecondition>,
+        actor_id: Option<&str>,
+    ) -> Result<BlobWriteOutcome> {
+        let limit = self.settings().write_max_bytes().min(BLOB_WRITE_MAX_BYTES);
+        let body = body.bounded(limit)?;
+        let requested = self.authorize_blob_cell_write(branch, actor_id)?;
+        // Today's row writer stores a cell from one buffer: this is the one
+        // place a put body is collected, bounded by `limit`.
+        let bytes = body.materialize().await?;
+        self.write_authorized_blob_cell_as(
+            requested,
             cell,
             BlobCellValue::Bytes(bytes),
             precondition,
@@ -102,6 +127,18 @@ impl Session {
         precondition: Option<BlobPrecondition>,
         actor_id: Option<&str>,
     ) -> Result<BlobWriteOutcome> {
+        let requested = self.authorize_blob_cell_write(branch, actor_id)?;
+        self.write_authorized_blob_cell_as(requested, cell, value, precondition, actor_id)
+            .await
+    }
+
+    /// Check `change` on the branch a cell write names, and return its
+    /// normalized name.
+    fn authorize_blob_cell_write(
+        &self,
+        branch: &str,
+        actor_id: Option<&str>,
+    ) -> Result<Option<String>> {
         let requested = Omnigraph::normalize_branch_name(branch)?;
         self.enforce(
             omnigraph_policy::PolicyAction::Change,
@@ -110,6 +147,17 @@ impl Session {
             ),
             actor_id,
         )?;
+        Ok(requested)
+    }
+
+    async fn write_authorized_blob_cell_as(
+        &self,
+        requested: Option<String>,
+        cell: BlobCell,
+        value: BlobCellValue,
+        precondition: Option<BlobPrecondition>,
+        actor_id: Option<&str>,
+    ) -> Result<BlobWriteOutcome> {
         let settings = self.effective("")?;
         self.write_blob_cell(
             requested.as_deref(),
@@ -229,18 +277,7 @@ impl Omnigraph {
         }
 
         let mut staging = MutationStaging::new(write_budget);
-        let (handle, _full_path, _table_branch) = open_table_for_mutation(
-            self,
-            &mut staging,
-            requested,
-            &resolved.table_key,
-            crate::db::MutationOpKind::Update,
-            Some(&txn),
-        )
-        .await?;
-        let base = handle.ok_or_else(|| {
-            OmniError::manifest_internal("a strict Blob write opened no table handle")
-        })?;
+        let base = open_table_for_mutation(self, &mut staging, &resolved.table_key, &txn).await?;
         let id_column = catalog.system_columns.id;
         let (base_row_id, base_cell) = locate_blob_cell(base.dataset(), id_column, cell)
             .await?

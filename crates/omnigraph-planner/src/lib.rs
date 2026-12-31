@@ -7,10 +7,10 @@
 //! until a plan route has integration and differential evidence. The planner
 //! reads no environment and opens no data: every statistic a pass consults comes
 //! through [`PlanSource`], which the engine implements over its pinned
-//! snapshot, and every physical node is executed by an engine operator: the
-//! [`Lower`] trait has one method per [`PhysicalNode`] variant,
-//! [`PhysicalPlan::lower`] walks the plan itself, and the engine's report
-//! names an operator of every node (`docs/dev/execution.md`, "V2 plan
+//! snapshot, and every node of a plan the engine runs is executed by an
+//! engine operator: the [`Lower`] trait has one method per [`PhysicalNode`]
+//! variant, [`PhysicalPlan::lower`] walks the plan itself, and the engine's
+//! report names an operator of every node (`docs/dev/execution.md`, "V2 plan
 //! lowering and operator ownership").
 //!
 //! [`plan_query`] builds executable read plans. [`route`] returns routing
@@ -30,6 +30,7 @@ pub mod decision;
 pub mod error;
 pub mod explain;
 pub mod gate;
+mod join_order;
 mod key_set;
 pub mod logical;
 pub mod lower;
@@ -53,14 +54,17 @@ pub use aggregate::{
 };
 pub use bound::{BOUND_PLAN_VERSION, BoundPlan, ValueTable};
 pub use cost::{
-    AccessCostInputs, AccessPath, AntiJoinStrategy, CSR_BUILD_FACTOR, CoverageProvenance,
-    EndpointProbe, ExpandCostInputs, ExpandMode, ExpandPolicy, HASH_JOIN_POOL_DIVISOR,
-    HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization, PROBE_CHUNK_KEYS,
-    SOURCE_PARTITION_BYTES, ValidateAccess, ValidateCostInputs, ValidateIndexCoverage,
-    ValidateRemoval, chain_rows, choose_access_path, choose_anti_join_strategy, choose_expand_mode,
-    choose_materialization, choose_validate_access, coverage_validate_access,
-    direction_probe_factor, estimate_rows, executed_hops, hydrate_chunk_bytes, scan_row_estimate,
-    should_switch_to_csr,
+    AccessCostInputs, AccessPath, AccessPathMargin, AntiJoinMargin, AntiJoinStrategy,
+    CSR_BUILD_FACTOR, CoverageProvenance, EndpointProbe, EstimateKind, EstimateRecord,
+    EstimateRule, Estimator, ExpandCostInputs, ExpandMode, ExpandModeMargin, ExpandPolicy,
+    HASH_JOIN_POOL_DIVISOR, HASH_JOIN_RATIO, HYDRATE_ROW_RATIO, IndexCoverage, Materialization,
+    MaterializationMargin, OuterReadMargin, PROBE_CHUNK_KEYS, SOURCE_PARTITION_BYTES,
+    SelectivityFactor, SwitchMargin, ValidateAccess, ValidateCostInputs, ValidateIndexCoverage,
+    ValidateRemoval, access_path_margin, chain_rows, choose_access_path, choose_anti_join_strategy,
+    choose_expand_mode, choose_materialization, choose_validate_access, coverage_validate_access,
+    direction_probe_factor, estimate_rows, executed_hops, expand_mode_margin, hydrate_chunk_bytes,
+    materialization_margin, outer_read_margin, scan_estimate, scan_row_estimate,
+    should_switch_to_csr, switch_margin, switch_margin_between_batches,
 };
 pub use decision::{CostChoice, CostDecision};
 pub use error::PlanError;
@@ -85,11 +89,11 @@ pub use output::{NodeObjectType, validate_output_schemas};
 pub use passes::{PassId, PassRow, PassStage, pass_rows};
 pub use physical::{
     Assumptions, DatasetPin, Eligibility, EmptyEligible, Estimate, GatePolicy, Hop,
-    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OperatorRow, OrderKey, OverfetchRung,
-    PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink, PipelineSource,
-    PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX, RankArm, RankKind,
-    RankScope, RankedAccess, ScanInput, SideChain, StatisticSource, operator_rows, outer_scan_of,
-    validate_streams,
+    HydratedBinding, HydratedColumn, NearestPolicy, NodeId, OVERFETCH_STEP, OperatorRow, OrderKey,
+    OverfetchRung, PhysicalNode, PhysicalNodeKind, PhysicalPlan, PipelineShape, PipelineSink,
+    PipelineSource, PipelineSpec, Prefilter, PrefilterMode, Properties, ROW_ADDRESS_PREFIX,
+    RankArm, RankKind, RankScope, RankedAccess, ScanInput, SideChain, StatisticSource,
+    operator_rows, outer_scan_of, validate_streams,
 };
 pub use ranking::{PlannedRanking, planned_ranking};
 pub use registry::{Coverage, Entry, Route, Shape};

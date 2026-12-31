@@ -29,7 +29,6 @@ fn production_formats_have_owners_and_use_named_versions() {
         let member = member.as_str().unwrap();
         match member {
             "crates/omnigraph-formats" // The authority itself.
-            | "crates/omnigraph-reference-engine" // Frozen GQT oracle.
             | "crates/omnigraph-bench" | "crates/omnigraph-dst" | "crates/omnigraph-gqt"
             | "crates/omnigraph-gqt-core" | "crates/omnigraph-gqt-served"
             | "tools/omnigraph-vocabulary-guard" => continue,

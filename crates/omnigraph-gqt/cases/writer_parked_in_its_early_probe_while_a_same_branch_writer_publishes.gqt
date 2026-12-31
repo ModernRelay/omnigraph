@@ -1,6 +1,7 @@
 # issue: none
 # notes: A writer on main parked inside its freshness probe, taken beside its staging puts, while a same-branch writer
 # notes: publishes: the probe answered current but the handle's head moved, so the writer probes again under its gates; an insert and an update each reprepare and land.
+# catalog: chain
 
 --- runner
 timeout_ms: 6000

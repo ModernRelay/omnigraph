@@ -1,9 +1,6 @@
-//! RFC-024 Gate A: production-shaped, test-only evidence for durable table-head
-//! lookup.  This deliberately does not use OmniGraph's production manifest
-//! schema or publisher: the heads format is not accepted yet.  Instead it models
-//! the relevant `__manifest` columns and publication shape in an isolated Lance
-//! dataset, so the physical lookup candidate can be accepted or rejected before
-//! any irreversible format code lands.
+//! Lookup cost for the rejected table-head design (ADR 0024).
+//! The fixture models its manifest columns and publication shape in an
+//! isolated Lance dataset.
 //!
 //! Each logical publish atomically merge-inserts immutable table-version and
 //! graph-commit journal rows together with mutable `table_head:<stable_id>` and
@@ -185,7 +182,7 @@ impl HeadFixture {
         };
         let dataset = Dataset::write(reader, &uri, Some(params))
             .await
-            .unwrap_or_else(|err| panic!("failed to create RFC-024 fixture at {uri}: {err}"));
+            .unwrap_or_else(|err| panic!("failed to create ADR 0024 fixture at {uri}: {err}"));
 
         Self {
             uri,
@@ -1205,7 +1202,7 @@ fn assert_matrix_contract(curve: &[CurvePoint], depths: &[u64], backend: Storage
 
     // Negative control: without the derived index, the rows_scanned proxy must
     // grow with uncompacted journal history.  This proves the instrument can see the
-    // original RFC-024 problem instead of reporting vacuous zeros.
+    // original ADR 0024 problem instead of reporting vacuous zeros.
     let shallow = point(
         curve,
         depths[0],
@@ -1302,7 +1299,7 @@ async fn s3_durable_head_lookup_matrix_is_correct_and_observable() {
     );
     let (store, path) = lance_io::object_store::ObjectStore::from_uri(&base_uri)
         .await
-        .expect("configured RFC-024 S3/RustFS fixture prefix must resolve");
+        .expect("configured ADR 0024 S3/RustFS fixture prefix must resolve");
     run_with_cleanup(
         async {
             let curve = run_matrix(&base_uri, &DEFAULT_DEPTHS, StorageBackend::S3).await;
@@ -1313,7 +1310,7 @@ async fn s3_durable_head_lookup_matrix_is_correct_and_observable() {
                 .await
                 .map_err(|error| error.to_string())
         },
-        "configured RFC-024 S3/RustFS fixture cleanup must succeed",
+        "configured ADR 0024 S3/RustFS fixture cleanup must succeed",
     )
     .await;
 }
@@ -1322,7 +1319,7 @@ async fn s3_durable_head_lookup_matrix_is_correct_and_observable() {
 /// local matrix at 10/100/1,000 publishes; keep it out of default CI because it
 /// performs thousands of real Lance commits and index builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "RFC-024 decision instrument: thousands of real Lance commits"]
+#[ignore = "instrument: ADR 0024 decision instrument: thousands of real Lance commits"]
 async fn local_durable_head_lookup_matrix_at_one_thousand_commits() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().join("rfc024-head-cost-decision");

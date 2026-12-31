@@ -121,8 +121,14 @@ pub struct GqtEnvironment {
     pub backend: Backend,
     pub target: Target,
     pub network_position: NetworkPosition,
+    /// What the run does to the kernel's page cache before each repetition.
+    /// The run supplies it (`run --page-cache-cold`), as it supplies the
+    /// backend; it enters the point identity through the derived condition.
+    pub page_cache: PageCacheTreatment,
 }
-/// Embedded identities omit the implicit target and position; served ones always name the position.
+/// Embedded identities omit the implicit target and position; served ones
+/// always name the position. The page-cache treatment is written only when
+/// the run evicts, so no earlier point's identity moved when the field arrived.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GqtEnvironmentWire {
@@ -131,6 +137,25 @@ struct GqtEnvironmentWire {
     target: Target,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     network_position: Option<NetworkPosition>,
+    #[serde(default, skip_serializing_if = "PageCacheTreatment::is_uncontrolled")]
+    page_cache: PageCacheTreatment,
+}
+/// The run's treatment of the kernel's page cache before each repetition.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PageCacheTreatment {
+    /// Whatever the machine holds: the fixture's pages from the restore, the
+    /// base's from the previous repetition's reads.
+    #[default]
+    Uncontrolled,
+    /// The fixture's files flushed and advised out of the page cache before
+    /// the repetition's process starts, their residency witnessed on the sample.
+    Evicted,
+}
+impl PageCacheTreatment {
+    fn is_uncontrolled(&self) -> bool {
+        *self == Self::Uncontrolled
+    }
 }
 impl TryFrom<GqtEnvironmentWire> for GqtEnvironment {
     type Error = String;
@@ -149,6 +174,7 @@ impl TryFrom<GqtEnvironmentWire> for GqtEnvironment {
             backend: wire.backend,
             target: wire.target,
             network_position,
+            page_cache: wire.page_cache,
         })
     }
 }
@@ -162,6 +188,7 @@ impl From<GqtEnvironment> for GqtEnvironmentWire {
             backend: environment.backend,
             target: environment.target,
             network_position,
+            page_cache: environment.page_cache,
         }
     }
 }
@@ -184,6 +211,7 @@ impl GqtEnvironment {
             backend,
             target: Target::Engine,
             network_position: NetworkPosition::SameHost,
+            page_cache: PageCacheTreatment::Uncontrolled,
         }
     }
 }
@@ -275,8 +303,7 @@ fn block_run(case: &Case, selected: usize) -> Option<BlockRun> {
     })
 }
 
-/// The admission of a host with neither the DST runner's gate nor the
-/// reference engine, at the bench host's worker bounds.
+/// The bench host runs without the DST gate and enforces its own worker limits.
 pub(crate) fn admit_case(case: &Case) -> Result<(), String> {
     omnigraph_gqt_core::admit_ungated_case(case, "the bench host", |block| {
         if block.measured {
@@ -584,6 +611,7 @@ impl PlannedGqt {
             &queries,
             &self.definition.workload.measured_step,
             self.definition.environment.target,
+            self.definition.environment.page_cache,
             self.definition.protocol.reset,
         )?;
         if self.definition.environment.target == Target::Server {
@@ -662,13 +690,22 @@ fn validate_run(
     {
         return Err("gqt-v1 requires a manual local reset and a 1..=3600 second budget".into());
     }
-    if matches!(environment.backend, Backend::S3 { .. })
-        && protocol.reset != ResetMode::Clone
-        && !started_server(environment.target, protocol.reset)
-    {
+    if matches!(environment.backend, Backend::S3 { .. }) && protocol.reset != ResetMode::Clone {
         return Err(
             "gqt-v1 reaches an S3 store under reset: clone, embedded or through a server started per repetition".into(),
         );
+    }
+    if environment.page_cache == PageCacheTreatment::Evicted {
+        if environment.target == Target::Server {
+            return Err(
+                "page-cache-cold evicts the fixture's files from this host's page cache before the bench's own process reads them; a server point's graph is read by the server".into(),
+            );
+        }
+        if matches!(environment.backend, Backend::S3 { .. }) {
+            return Err(
+                "page-cache-cold applies to a local store; an S3 store holds the fixture in no local file, and a fresh process is already its cold state".into(),
+            );
+        }
     }
     match environment.target {
         Target::Engine => {
@@ -678,15 +715,14 @@ fn validate_run(
             }
         }
         Target::Server => {
-            if !(protocol.reset == ResetMode::None
-                || started_server(environment.target, protocol.reset))
+            if !matches!(protocol.reset, ResetMode::None | ResetMode::Clone)
                 || protocol.attribution != crate::case::Attribution::Off
             {
                 return Err(
                     "served execution requires reset: none (a provisioned graph) or reset: clone (a server started per repetition over the frozen cluster root), and attribution: off".into(),
                 );
             }
-            if started_server(environment.target, protocol.reset)
+            if protocol.reset == ResetMode::Clone
                 && environment.network_position != NetworkPosition::SameHost
             {
                 return Err(
@@ -698,12 +734,9 @@ fn validate_run(
     Ok(())
 }
 
-/// Whether a point of `target` under `reset` runs against a server the run
-/// starts per repetition: `clone`, over the frozen cluster root, and
-/// `rebuild`, the level of records written before the clone level, which no
-/// run plans anymore.
-pub fn started_server(target: Target, reset: ResetMode) -> bool {
-    target == Target::Server && matches!(reset, ResetMode::Clone | ResetMode::Rebuild)
+/// The run starts a fresh server over a frozen cluster root for each repetition.
+fn started_server(target: Target, reset: ResetMode) -> bool {
+    target == Target::Server && reset == ResetMode::Clone
 }
 
 fn validate_step(step: &MeasuredStep) -> Result<(), String> {
@@ -860,6 +893,7 @@ pub fn load_points(path: &Path, case: ScenarioCase, root: &Path) -> Result<Scena
                 &parsed_queries,
                 &definition.workload.measured_step,
                 definition.environment.target,
+                definition.environment.page_cache,
                 definition.protocol.reset,
             )?,
             needs_indices: parsed_queries.needs_indices || parsed_dataset.needs_indices,
@@ -935,15 +969,24 @@ pub(crate) fn admit_target_queries(
     selected: &MeasuredStep,
     target: Target,
 ) -> Result<CacheCondition, String> {
-    admit_point_queries(case, selected, target, ResetMode::None)
+    admit_point_queries(
+        case,
+        selected,
+        target,
+        PageCacheTreatment::Uncontrolled,
+        ResetMode::None,
+    )
 }
-/// [`admit_target_queries`] for a point whose reset level is known: under
-/// the clone reset every step is its own `omnigraph` process, which the
-/// process route's admission and the derived cache condition both state.
+/// [`admit_target_queries`] for a point whose reset level and page-cache
+/// treatment are known: under the clone reset every step is its own
+/// `omnigraph` process, which the process route's admission and the derived
+/// cache condition both state; an evicted page cache is a condition of a
+/// process-cold point alone, since a preparation read conditions it again.
 pub(crate) fn admit_point_queries(
     case: &Case,
     selected: &MeasuredStep,
     target: Target,
+    page_cache: PageCacheTreatment,
     reset: ResetMode,
 ) -> Result<CacheCondition, String> {
     admit_target_environment(case, target)?;
@@ -1090,13 +1133,24 @@ pub(crate) fn admit_point_queries(
             "queries require explicit verification steps after the measured operation".into(),
         );
     }
+    if page_cache == PageCacheTreatment::Evicted && case.measured_block().is_some() {
+        return Err(
+            "page-cache-cold applies to one measured operation: a measured block's warmup and its own iterations read the fixture back into the page cache".into(),
+        );
+    }
+    let conditioned = reads > 0 && target == Target::Engine;
     Ok(CacheCondition {
         process,
         engine: engine_preparation(reopened, reads, process),
-        page_cache: if reads > 0 && target == Target::Engine {
-            PageCacheCondition::ProgramConditioned
-        } else {
-            PageCacheCondition::Uncontrolled
+        page_cache: match (page_cache, conditioned) {
+            (PageCacheTreatment::Evicted, true) => {
+                return Err(
+                    "page-cache-cold applies to a process-cold point: a preparation read conditions the page cache again before the measured step".into(),
+                );
+            }
+            (PageCacheTreatment::Evicted, false) => PageCacheCondition::Evicted,
+            (PageCacheTreatment::Uncontrolled, true) => PageCacheCondition::ProgramConditioned,
+            (PageCacheTreatment::Uncontrolled, false) => PageCacheCondition::Uncontrolled,
         },
         program: if reads > 0 {
             WarmupProgram::GqtReadSetV1
@@ -1106,49 +1160,6 @@ pub(crate) fn admit_point_queries(
         iterations: reads,
     })
 }
-/// Explicit CLI inputs are frozen by their supplied paths and need not live in a catalog.
-pub fn override_sources(
-    mut plan: PlannedGqt,
-    dataset: Option<&Path>,
-    queries: Option<&Path>,
-) -> Result<PlannedGqt, String> {
-    if let Some(path) = dataset {
-        plan.dataset = DatasetRecipe::Gqt {
-            source: read_source(path)?,
-        };
-        plan.definition.fixture = GqtFixture::Dataset {
-            path: path.to_path_buf(),
-        };
-    }
-    if let Some(path) = queries {
-        plan.queries = read_source(path)?;
-        plan.definition.workload.queries = path.to_path_buf();
-    }
-    let parsed = plan.queries.parse()?;
-    admit_one_point(&parsed)?;
-    plan.definition.protocol.deadline_seconds = Some(budget_seconds(parsed.runner.timeout_ms));
-    let dataset = match &plan.dataset {
-        DatasetRecipe::Gqt { source } => source.parse()?,
-        DatasetRecipe::Registered { preparation, .. } => preparation.parse()?,
-    };
-    plan.cache_condition = admit_point_queries(
-        &parsed,
-        &plan.definition.workload.measured_step,
-        plan.definition.environment.target,
-        plan.definition.protocol.reset,
-    )?;
-    plan.block = block_run(&parsed, plan.definition.workload.measured_step.ordinal);
-    plan.needs_indices = dataset.needs_indices || parsed.needs_indices;
-    plan.recipe_sha256 = recipe_hash(&plan.dataset)?;
-    plan.case_digest = typed_sha256(&plan.definition).map_err(|e| e.to_string())?;
-    plan.planned_sha256 = plan.planned_hash()?;
-    plan.revalidate()?;
-    if serde_json::to_vec(&plan).map_err(|e| e.to_string())?.len() > 256 * 1024 {
-        return Err("frozen inputs exceed 256 KiB protocol budget".into());
-    }
-    Ok(plan)
-}
-
 /// The read step kinds a served workload may contain anywhere in its program
 /// without further condition; `served_step_refusal` admits the writes.
 pub const SERVED_READ_KINDS: [StepKind; 4] = [
@@ -1303,7 +1314,7 @@ pub fn validate_point_spec(spec: &GqtPointIdentityV1) -> Result<(), String> {
                 (c.engine, c.page_cache, c.program, c.iterations),
                 (
                     EnginePreparation::PreparationOnly,
-                    PageCacheCondition::Uncontrolled,
+                    PageCacheCondition::Uncontrolled | PageCacheCondition::Evicted,
                     WarmupProgram::None,
                     0,
                 ) | (
@@ -1319,7 +1330,7 @@ pub fn validate_point_spec(spec: &GqtPointIdentityV1) -> Result<(), String> {
                 (c.engine, c.page_cache, c.program, c.iterations),
                 (
                     EnginePreparation::PreparationOnly,
-                    PageCacheCondition::Uncontrolled,
+                    PageCacheCondition::Uncontrolled | PageCacheCondition::Evicted,
                     WarmupProgram::None,
                     0,
                 ) | (
@@ -1332,6 +1343,13 @@ pub fn validate_point_spec(spec: &GqtPointIdentityV1) -> Result<(), String> {
     };
     if !valid {
         return Err("invalid GQT cache condition tuple".into());
+    }
+    if (c.page_cache == PageCacheCondition::Evicted)
+        != (spec.environment.page_cache == PageCacheTreatment::Evicted)
+    {
+        return Err(
+            "an evicted page cache is the condition of exactly the points whose run asked for page-cache-cold".into(),
+        );
     }
     for d in [
         &spec.dataset_recipe_sha256,
@@ -1429,6 +1447,7 @@ pub fn explicit_pair_in_environment(
             &query_case,
             &definition.workload.measured_step,
             definition.environment.target,
+            definition.environment.page_cache,
             definition.protocol.reset,
         )?,
         needs_indices: query_case.needs_indices || dataset_case.needs_indices,

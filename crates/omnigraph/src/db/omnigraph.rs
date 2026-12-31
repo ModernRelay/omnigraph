@@ -50,10 +50,8 @@ pub use collector::{
     UnpublishedManifest, unattached_release_order,
 };
 #[doc(hidden)]
-pub use export::{EXPORT_CHUNK_MAX_BYTES, ExportCut};
-pub(crate) use export::{
-    LogicalBlobValue, RangedExternalBlobs, logical_row_image, row_blob_values,
-};
+pub use export::{EXPORT_CHUNK_MAX_BYTES, ExportCut, JsonChunks, json_field_range};
+pub(crate) use export::{ImageBlobs, managed_blob_rows_equal, prepare_row_image};
 pub use optimize::{
     ArtifactRefresh, ArtifactSkip, AuthorityCapture, CleanupPolicyOptions, ConfigurationClear,
     DatasetCleanupStats, DatasetOptimizeStats, DeferReason, OptimizeBeforePublish,
@@ -68,7 +66,6 @@ pub use schema_apply::{
     PreparedSchemaApply, PreparedSchemaSettlement, SchemaApplyReconciliation,
     SchemaApplySettlement, SchemaContractDigest, SchemaNonPublicationProof,
 };
-pub(crate) use table_ops::OpenedForMutation;
 pub(crate) use table_ops::Publication;
 pub use table_ops::{
     BuiltIndex, BuiltIndexAction, BuiltIndexKind, FullTextIndexRebuildResult, IndexBuildResult,
@@ -138,9 +135,13 @@ pub struct BranchCreated {
     pub from_commit_id: String,
 }
 
-/// `Head` names a branch, whose head is read when it is captured.
+/// `Head` names a branch, whose head is read when it is captured, and may
+/// name the commit that head must be.
 enum CreateStart {
-    Head(String),
+    Head {
+        branch: String,
+        expected_head: Option<String>,
+    },
     Commit(GraphCommit),
 }
 
@@ -546,12 +547,10 @@ impl Omnigraph {
 
         preflight_init_target(&root, storage.as_ref(), options).await?;
 
-        let system_columns = omnigraph_compiler::SYSTEM_COLUMNS_V3;
         let schema_ir = match prepared {
             Some(prepared) => prepared.validated_schema_ir(omnigraph_formats::Purpose("apply"))?,
             None => initial_schema_ir(
                 schema_source,
-                system_columns,
                 SchemaIdentityDomain::from_ulid(crate::dst_ids::new_ulid()),
             )?,
         };
@@ -713,7 +712,7 @@ impl Omnigraph {
     }
 
     /// Open a shallow clone of the graph at `base_uri`, rooted at `root_uri`
-    /// (`docs/rfcs/2026-11-10-graph-shallow-clone.md`). The clone starts with every
+    /// (`docs/adr/2026-11-10-graph-shallow-clone.md`). The clone starts with every
     /// branch, version, commit and index of the base. Its writes land under `root_uri`,
     /// and the base is never written. Both are local directories, or `s3://` prefixes
     /// of one endpoint. `root_uri` is an empty root or one that an earlier call built.
@@ -1475,7 +1474,7 @@ impl Omnigraph {
             && coord.held_head() == Some(latest.version))
     }
 
-    /// Open a write on the unattached snapshot `base` (RFC "Unattached graph
+    /// Open a write on the unattached snapshot `base` (ADR "Unattached graph
     /// branches"). Table opens, validation and expected versions read `base`. The
     /// authority is the live head of `target`, the branch the chain's root captured.
     /// Refused when that head, the branch lifetime or the schema has changed since: the
@@ -1681,48 +1680,6 @@ impl Omnigraph {
             target_identity.write_authority(target.0, target.1),
             target.2,
         ))
-    }
-
-    pub(crate) async fn resolved_branch_target(
-        &self,
-        branch: Option<&str>,
-    ) -> Result<ResolvedTarget> {
-        let resolved = self.resolved_branch_target_unchecked(branch).await?;
-        let (catalog, _) = self
-            .accepted_catalog_for_snapshot(&resolved.snapshot)
-            .await?;
-        validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
-        Ok(resolved)
-    }
-
-    async fn resolved_branch_target_unchecked(
-        &self,
-        branch: Option<&str>,
-    ) -> Result<ResolvedTarget> {
-        let requested = ReadTarget::Branch(branch.unwrap_or("main").to_string());
-        let normalized = normalize_branch_name(branch.unwrap_or("main"))?;
-        let coord = self.coordinator.load_full();
-        if normalized.as_deref() == coord.current_branch() {
-            let graph_commit_id = coord.effective_graph_head().await?;
-            let snapshot_id = graph_commit_id
-                .as_deref()
-                .map(SnapshotId::new)
-                .unwrap_or_else(|| {
-                    SnapshotId::synthetic(
-                        coord.current_branch(),
-                        coord.version(),
-                        coord.manifest_incarnation().e_tag.as_deref(),
-                    )
-                });
-            return Ok(ResolvedTarget {
-                requested,
-                branch: coord.current_branch().map(str::to_string),
-                snapshot_id,
-                graph_commit_id,
-                snapshot: coord.snapshot(),
-            });
-        }
-        coord.resolve_target(&requested).await
     }
 
     /// With `fresh`, a held coordinator is used only after it proves to be current.
@@ -2183,12 +2140,6 @@ impl Omnigraph {
         Ok(())
     }
 
-    pub(crate) async fn snapshot_for_branch(&self, branch: Option<&str>) -> Result<Snapshot> {
-        self.resolved_branch_target(branch)
-            .await
-            .map(|resolved| resolved.snapshot)
-    }
-
     /// The branch's live snapshot, read from storage and never from a warm cache, with
     /// the branch's effective head at that version.
     ///
@@ -2230,9 +2181,10 @@ impl Omnigraph {
     }
 
     pub async fn snapshot_of(&self, target: impl Into<ReadTarget>) -> Result<Snapshot> {
-        self.resolved_target(target)
-            .await
-            .map(|resolved| resolved.snapshot)
+        let capture = self.write_queue.capture_read().await?;
+        let mut snapshot = self.resolved_target(target).await?.snapshot;
+        snapshot.protect(&capture);
+        Ok(snapshot)
     }
 
     pub async fn graph_manifest_version_of(&self, target: impl Into<ReadTarget>) -> Result<u64> {
@@ -2447,25 +2399,32 @@ impl Omnigraph {
         target: impl Into<ReadTarget>,
     ) -> Result<(ResolvedTarget, Arc<Catalog>)> {
         let target = target.into();
-        let validate_live_snapshot = matches!(&target, ReadTarget::Branch(_));
-        let bind_historical_aliases = matches!(&target, ReadTarget::Snapshot(_));
         let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        self.capture_read_under_schema_gate(target).await
+    }
+
+    async fn capture_read_under_schema_gate(
+        &self,
+        target: ReadTarget,
+    ) -> Result<(ResolvedTarget, Arc<Catalog>)> {
+        let capture = self.write_queue.capture_read().await?;
         let mut resolved = self.resolve_target_after_schema_validation(target).await?;
-        if validate_live_snapshot {
-            let (catalog, _) = self
-                .accepted_catalog_for_snapshot(&resolved.snapshot)
-                .await?;
-            validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
-            return Ok((resolved, catalog));
-        }
-        let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
-        if bind_historical_aliases {
-            let catalog = self
-                .catalog_for_image_vintage(&resolved.snapshot, catalog)
-                .await?;
-            resolved.snapshot.bind_catalog_aliases(&catalog, &live)?;
-            return Ok((resolved, catalog));
-        }
+        let catalog = match &resolved.requested {
+            ReadTarget::Branch(_) => {
+                let (catalog, _) = self
+                    .accepted_catalog_for_snapshot(&resolved.snapshot)
+                    .await?;
+                validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
+                catalog
+            }
+            ReadTarget::Snapshot(_) => {
+                let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
+                Self::bind_historical_catalog(&mut resolved.snapshot, &catalog, &live).await?;
+                catalog
+            }
+        };
+        // Enroll only the caller's copy, never the schema or coordinator cache.
+        resolved.snapshot.protect(&capture);
         Ok((resolved, catalog))
     }
 
@@ -2477,14 +2436,8 @@ impl Omnigraph {
             .current_branch()
             .unwrap_or("main")
             .to_string();
-        let resolved = self
-            .resolve_target_after_schema_validation(ReadTarget::branch(current_branch))
-            .await?;
-        let (catalog, _) = self
-            .accepted_catalog_for_snapshot(&resolved.snapshot)
-            .await?;
-        validate_bound_catalog_against_snapshot(&catalog, &resolved.snapshot)?;
-        Ok((resolved, catalog))
+        self.capture_read_under_schema_gate(ReadTarget::branch(current_branch))
+            .await
     }
 
     pub(crate) async fn capture_historical_read_view(
@@ -2492,6 +2445,7 @@ impl Omnigraph {
         version: u64,
     ) -> Result<(Snapshot, Arc<Catalog>)> {
         let _schema_permit = self.write_queue().acquire_schema_shared().await?;
+        let capture = self.write_queue.capture_read().await?;
         let (catalog, live) = self.load_accepted_view_with_schema_gate_held().await?;
         let branch = self
             .coordinator
@@ -2507,40 +2461,34 @@ impl Omnigraph {
             )
             .await?,
         );
-        let catalog = self.catalog_for_image_vintage(&snapshot, catalog).await?;
-        snapshot.bind_catalog_aliases(&catalog, &live)?;
+        Self::bind_historical_catalog(&mut snapshot, &catalog, &live).await?;
+        snapshot.protect(&capture);
         Ok((snapshot, catalog))
     }
 
-    /// Reject images whose system column names disagree with the accepted schema.
-    async fn catalog_for_image_vintage(
-        &self,
-        snapshot: &Snapshot,
-        catalog: Arc<Catalog>,
-    ) -> Result<Arc<Catalog>> {
-        let mut image_vintage = None;
+    /// Check the first available pin before binding historical names to the
+    /// live catalog. A reclaimed table must not prevent reading another table.
+    async fn bind_historical_catalog(
+        snapshot: &mut Snapshot,
+        catalog: &Catalog,
+        live: &Snapshot,
+    ) -> Result<()> {
         for entry in snapshot.datasets() {
-            match snapshot.open_dataset(&entry.type_key).await {
-                Ok(image) => {
-                    image_vintage = Some(crate::db::manifest::system_columns_at_image(
-                        image.schema(),
-                        &entry.type_key,
-                    )?);
-                    break;
-                }
+            let image = match snapshot.open_dataset(&entry.type_key).await {
+                Ok(image) => image,
                 Err(OmniError::HistoricalVersionReclaimed { .. }) => continue,
                 Err(error) => return Err(error),
+            };
+            let columns =
+                crate::db::manifest::system_columns_at_image(image.schema(), &entry.type_key)?;
+            if columns != catalog.system_columns {
+                return Err(OmniError::manifest_conflict(
+                    "the pinned image does not use the current system columns",
+                ));
             }
+            break;
         }
-        let Some(image_vintage) = image_vintage else {
-            return Ok(catalog);
-        };
-        if image_vintage == catalog.system_columns {
-            return Ok(catalog);
-        }
-        Err(OmniError::manifest_conflict(
-            "the pinned image does not use the current system columns",
-        ))
+        snapshot.bind_catalog_aliases(catalog, live)
     }
 
     /// Resolve a target without attaching read caches. A read of the bound branch uses
@@ -2612,6 +2560,33 @@ impl Omnigraph {
         max_bytes: Option<u64>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::CommitChangesPage> {
+        self.prepare_commit_changes(
+            commit_id,
+            scope,
+            page_token,
+            max_changes,
+            max_bytes,
+            lineage,
+        )
+        .await?
+        .collect()
+        .await
+    }
+
+    /// Select a page from the same coherent pair as
+    /// [`Self::commit_changes_page_under`]. The caller must authorize the
+    /// commit's authored branch before selection. Dropping the prepared
+    /// page releases every deferred reader.
+    pub async fn prepare_commit_changes(
+        &self,
+        commit_id: &str,
+        scope: &crate::changes::ChangeFeedScope,
+        page_token: Option<&str>,
+        max_changes: Option<usize>,
+        max_bytes: Option<u64>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::PreparedCommitChanges> {
+        let mut changes = Vec::new();
         use crate::changes::token;
 
         let max_changes = max_changes.unwrap_or(crate::changes::COMMIT_CHANGES_DEFAULT_CHANGES);
@@ -2627,6 +2602,7 @@ impl Omnigraph {
             error => error,
         };
 
+        let capture = self.write_queue.capture_read().await?;
         let coord = self.coordinator.load_full();
         let commit = coord.resolve_commit(&SnapshotId::new(commit_id)).await?;
         let Some(parent_id) = commit.parent_commit_id.clone() else {
@@ -2634,18 +2610,21 @@ impl Omnigraph {
                 graph_commit_id: commit.graph_commit_id,
             });
         };
-        let child = coord
+        let mut child = coord
             .resolve_target(&ReadTarget::Snapshot(SnapshotId::new(
                 commit.graph_commit_id.clone(),
             )))
             .await
             .map_err(&map_gap)?;
-        let parent = coord
+        let mut parent = coord
             .resolve_target(&ReadTarget::Snapshot(SnapshotId::new(parent_id)))
             .await
             .map_err(&map_gap)?;
         drop(coord);
 
+        child.snapshot.protect(&capture);
+        parent.snapshot.protect(&capture);
+        drop(capture);
         let graph_identity = self.schema_view.load().schema_identity_domain.clone();
         let filter_digest = token::filter_digest(scope);
         let resume = page_token
@@ -2673,7 +2652,6 @@ impl Omnigraph {
             .transpose()?;
 
         let mut budget = crate::changes::enumerate::PageBudget::new(max_changes, max_bytes);
-        let mut changes = Vec::new();
         let outcome = crate::changes::enumerate::enumerate_commit_changes(
             &self.table_store,
             &parent.snapshot,
@@ -2715,13 +2693,13 @@ impl Omnigraph {
             }
         };
 
-        Ok(crate::changes::CommitChangesPage {
-            block: crate::changes::GraphChangeBlock {
-                cause: crate::changes::ChangeCause::from(&commit),
-                changes,
-            },
+        crate::changes::PreparedCommitChanges::selected(
+            crate::changes::ChangeCause::from(&commit),
+            changes,
             next_page_token,
-        })
+            &parent.snapshot,
+            &child.snapshot,
+        )
     }
 
     /// One poll of a branch's change feed along first parents. The cursor it returns
@@ -2756,6 +2734,26 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::ChangeFeedPage> {
+        self.prepare_change_feed(request, can_read, lineage)
+            .await?
+            .collect()
+            .await
+    }
+
+    /// Select a page under the same checks as [`Self::poll_change_feed_readable_under`].
+    /// The caller must first authorize the requested branch. The read check
+    /// verifies each authored branch before selecting its changes.
+    /// Release the capture gate before delivery and keep only the pins
+    /// still needed for the selected images.
+    pub async fn prepare_change_feed(
+        &self,
+        request: crate::changes::ChangeFeedRequest,
+        can_read: &mut ReadCheck<'_>,
+        lineage: ChangeLineage,
+    ) -> Result<crate::changes::PreparedChangeFeed> {
+        // Hand admission to the first snapshot pair. The cached cut
+        // and cursor never retain a pin of their own.
+        let capture = self.write_queue.capture_read().await?;
         let branch = request
             .branch
             .as_deref()
@@ -2808,11 +2806,12 @@ impl Omnigraph {
             &request,
             can_read,
             lineage,
+            capture,
         )
         .await
     }
 
-    /// One page of a graph diff (RFC 0030 §8): the net entity changes between two read
+    /// One page of a graph diff (ADR 0030): the net entity changes between two read
     /// targets, or between the merge base of two branches and the source's head.
     /// Changes have the shape and order of a commit diff, without a cause.
     ///
@@ -2832,8 +2831,10 @@ impl Omnigraph {
         request: &crate::changes::GraphDiffRequest,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::GraphDiffPage> {
-        let prepared = self.prepare_diff(request, None, lineage).await?;
-        self.run_diff_page(prepared, lineage).await
+        self.prepare_diff_page(request, None, lineage)
+            .await?
+            .collect()
+            .await
     }
 
     /// [`Self::diff_page`] for a caller that may read only some branches.
@@ -2868,18 +2869,33 @@ impl Omnigraph {
         can_read: &mut ReadCheck<'_>,
         lineage: ChangeLineage,
     ) -> Result<crate::changes::GraphDiffPage> {
-        let prepared = self.prepare_diff(request, Some(can_read), lineage).await?;
-        self.run_diff_page(prepared, lineage).await
+        self.prepare_diff_page(request, Some(can_read), lineage)
+            .await?
+            .collect()
+            .await
     }
 
-    /// Resolve the ends and the position of a diff page. `ChangeLineage::Off` never
-    /// pairs rows, so it skips the lineage reads that decide descent.
-    async fn prepare_diff(
+    /// Select the complete page before delivering its images. Authorization
+    /// follows [Self::diff_page_readable] when a read check is supplied.
+    /// As there, branch reads require the caller to authorize both names.
+    pub async fn prepare_diff_page(
         &self,
         request: &crate::changes::GraphDiffRequest,
         can_read: Option<&mut ReadCheck<'_>>,
         lineage: ChangeLineage,
-    ) -> Result<PreparedDiffPage> {
+    ) -> Result<crate::changes::PreparedDiff> {
+        let prepared = self.resolve_diff_page(request, can_read, lineage).await?;
+        self.select_diff_page(prepared, lineage).await
+    }
+
+    /// Resolve the ends and the position of a diff page. `ChangeLineage::Off` never
+    /// pairs rows, so it skips the lineage reads that decide descent.
+    async fn resolve_diff_page(
+        &self,
+        request: &crate::changes::GraphDiffRequest,
+        can_read: Option<&mut ReadCheck<'_>>,
+        lineage: ChangeLineage,
+    ) -> Result<ResolvedDiffPage> {
         use crate::changes::token;
 
         let max_changes = request
@@ -2893,7 +2909,8 @@ impl Omnigraph {
         let graph_identity = self.schema_view.load().schema_identity_domain.clone();
         let filter_digest = token::filter_digest(&request.scope);
         let sides_digest = token::sides_digest(&request.sides);
-        let (endpoints, resume) = match request.page_token.as_deref() {
+        let capture = self.write_queue.capture_read().await?;
+        let (mut endpoints, resume) = match request.page_token.as_deref() {
             None => (
                 self.resolve_diff_endpoints(&request.sides, can_read, lineage)
                     .await?,
@@ -2931,7 +2948,9 @@ impl Omnigraph {
                 (endpoints, Some(resume))
             }
         };
-        Ok(PreparedDiffPage {
+        endpoints.from_snapshot.protect(&capture);
+        endpoints.to_snapshot.protect(&capture);
+        Ok(ResolvedDiffPage {
             scope: request.scope.clone(),
             max_changes,
             max_bytes,
@@ -2943,14 +2962,14 @@ impl Omnigraph {
         })
     }
 
-    async fn run_diff_page(
+    async fn select_diff_page(
         &self,
-        prepared: PreparedDiffPage,
+        prepared: ResolvedDiffPage,
         lineage: ChangeLineage,
-    ) -> Result<crate::changes::GraphDiffPage> {
+    ) -> Result<crate::changes::PreparedDiff> {
         use crate::changes::token;
 
-        let PreparedDiffPage {
+        let ResolvedDiffPage {
             scope,
             max_changes,
             max_bytes,
@@ -3017,17 +3036,21 @@ impl Omnigraph {
             }
         };
 
-        Ok(crate::changes::GraphDiffPage {
-            from_commit_id: endpoints.from_commit_id,
-            to_commit_id: endpoints.to_commit_id,
-            base_commit_id: endpoints.base_commit_id,
+        crate::changes::PreparedDiff::selected(
+            crate::changes::DiffRange {
+                from_commit_id: endpoints.from_commit_id,
+                to_commit_id: endpoints.to_commit_id,
+                base_commit_id: endpoints.base_commit_id,
+            },
             changes,
             next_page_token,
-        })
+            &endpoints.from_snapshot,
+            &endpoints.to_snapshot,
+        )
     }
 
     /// The commit a merge of `source` into `target` would compare against, by the rule
-    /// a merge uses, with the two heads it was computed from (RFC 0030 §8.4). Reads no
+    /// a merge uses, with the two heads it was computed from (ADR 0030). Reads no
     /// table rows.
     pub async fn merge_base(
         &self,
@@ -3151,9 +3174,9 @@ impl Omnigraph {
         }
     }
 
-    /// Decide [`DiffEndpoints::linear_descent`] for a two-point diff, walking from `to`
-    /// in the lineage of the branch that `to_side` names. `false` for a `to` spelled as
-    /// a commit.
+    /// Decide [`DiffEndpoints::linear_descent`] for the page's pinned commits.
+    /// A published commit's first parents are fixed even if its branch moves.
+    /// If its lineage is unavailable, the exact merge needs only the snapshots.
     async fn diff_descends_linearly(
         &self,
         from: &str,
@@ -3161,20 +3184,31 @@ impl Omnigraph {
         to: &str,
         to_side: &DiffReadTarget,
     ) -> Result<bool> {
-        let DiffReadTarget::Branch(resolved) = to_side else {
-            return Ok(false);
+        let branch = match to_side {
+            DiffReadTarget::Branch(resolved) => resolved.branch.as_deref(),
+            DiffReadTarget::Commit(commit) if commit.published => commit.graph_branch.as_deref(),
+            DiffReadTarget::Commit(_) => return Ok(false),
         };
         if to == from {
             return Ok(true);
         }
-        let branch = resolved.branch.as_deref();
         {
             let coord = self.coordinator.load_full();
             if branch == coord.current_branch() {
                 return Self::descends_linearly_from(&coord, from, from_commit, to).await;
             }
         }
-        let cache = self.validated_cached_coordinator(branch).await?;
+        let cache = match self.validated_cached_coordinator(branch).await {
+            Ok(cache) => cache,
+            // The branch a published commit was written on was deleted since:
+            // no live lineage of that name holds it, so take the exact merge.
+            Err(OmniError::BranchNotFound { .. })
+                if matches!(to_side, DiffReadTarget::Commit(_)) =>
+            {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
         let (_, coord) = cache
             .as_ref()
             .expect("validated authority cache entry is present");
@@ -3535,11 +3569,15 @@ impl Omnigraph {
         &self,
         graph_manifest_version: u64,
     ) -> Result<Snapshot> {
+        let capture = self.write_queue.capture_read().await?;
         self.ensure_schema_state_valid().await?;
-        self.coordinator
+        let mut snapshot = self
+            .coordinator
             .load_full()
             .snapshot_at_graph_manifest_version(graph_manifest_version)
-            .await
+            .await?;
+        snapshot.protect(&capture);
+        Ok(snapshot)
     }
 
     pub async fn export_jsonl(&self, branch: &str, type_names: &[String]) -> Result<String> {
@@ -3668,6 +3706,7 @@ impl Omnigraph {
             self,
             branch.as_deref(),
             snapshot,
+            &self.catalog(),
             only,
             table_ops::TrainabilityProbe::Skip,
         )
@@ -3925,7 +3964,10 @@ impl Omnigraph {
         let start = match from.into() {
             ReadTarget::Branch(branch) => {
                 self.enforce_branch_create_from(&branch, name, actor)?;
-                CreateStart::Head(branch)
+                CreateStart::Head {
+                    branch,
+                    expected_head: None,
+                }
             }
             ReadTarget::Snapshot(id) => {
                 let addressed = self.addressed_commit(id.as_str()).await?;
@@ -3960,6 +4002,34 @@ impl Omnigraph {
         Box::pin(self.branch_create_from_impl(start, name)).await
     }
 
+    /// [`Self::branch_create_from_as`] at the head of branch `from`, only
+    /// while that head is `expected_head`, the commit a read of `from`
+    /// returns. The create's gates hold `from` still between the comparison
+    /// and the registration, so within one writing process the new branch
+    /// starts at that commit.
+    ///
+    /// # Errors
+    ///
+    /// [`OmniError::PreconditionFailed`] naming `from`, before any effect,
+    /// when its head is another commit.
+    pub(crate) async fn branch_create_from_expected_head_as(
+        &self,
+        from: &str,
+        expected_head: &str,
+        name: &str,
+        actor: Option<&str>,
+    ) -> Result<BranchCreated> {
+        self.enforce_branch_create_from(from, name, actor)?;
+        Box::pin(self.branch_create_from_impl(
+            CreateStart::Head {
+                branch: from.to_string(),
+                expected_head: Some(expected_head.to_string()),
+            },
+            name,
+        ))
+        .await
+    }
+
     async fn branch_create_from_impl(
         &self,
         start: CreateStart,
@@ -3968,7 +4038,7 @@ impl Omnigraph {
         // A commit start clones the branch that wrote the commit, where its version
         // lives.
         let branch = match &start {
-            CreateStart::Head(branch) => normalize_branch_name(branch)?,
+            CreateStart::Head { branch, .. } => normalize_branch_name(branch)?,
             CreateStart::Commit(commit) => match commit.graph_branch.as_deref() {
                 Some(branch) => normalize_branch_name(branch)?,
                 None => None,
@@ -3998,12 +4068,27 @@ impl Omnigraph {
             .await
             .map_err(OmniError::before_effect)?;
         let (mut source_coord, start_record) = match &start {
-            CreateStart::Head(_) => (
-                self.capture_branch_control_source(branch.as_deref())
+            CreateStart::Head { expected_head, .. } => {
+                let source = self
+                    .capture_branch_control_source(branch.as_deref())
                     .await
-                    .map_err(OmniError::before_effect)?,
-                None,
-            ),
+                    .map_err(OmniError::before_effect)?;
+                if let Some(expected) = expected_head {
+                    let actual = source
+                        .effective_graph_head()
+                        .await
+                        .map_err(OmniError::before_effect)?;
+                    if actual.as_deref() != Some(expected.as_str()) {
+                        return Err(OmniError::precondition_failed(
+                            branch.as_deref().unwrap_or("main"),
+                            expected,
+                            actual,
+                        )
+                        .before_effect());
+                    }
+                }
+                (source, None)
+            }
             CreateStart::Commit(commit) => {
                 let (source, record) =
                     Box::pin(self.capture_commit_start_source(branch.as_deref(), commit))
@@ -4025,7 +4110,7 @@ impl Omnigraph {
             .map_err(OmniError::before_effect)?;
         let installed = self.coordinator.load_full();
         let created = match (start, start_record) {
-            (CreateStart::Head(from), _) => BranchCreated {
+            (CreateStart::Head { branch: from, .. }, _) => BranchCreated {
                 from_commit_id: source_coord.branch_create(&target_branch).await?,
                 from,
             },
@@ -4131,10 +4216,9 @@ impl Omnigraph {
                 BranchStartRefusal::SchemaChanged,
             ));
         }
-        // A pin the head also holds is safe: the collector never deletes a root's
-        // files. Any other pin may belong to a version that an interrupted cleanup
-        // already emptied. A sweep deletes a version's files before its manifest, so an
-        // open manifest proves nothing about them, and each object is probed.
+        // The source head already relies on its pins. For every additional pin,
+        // verify the physical objects before committing a new branch that would
+        // depend on them. A manifest open alone cannot detect missing data.
         //
         // This runs under the exclusive schema gate, which every write in the process
         // waits on. So the probes run together, up to a limit, and stop at the first
@@ -4346,7 +4430,7 @@ impl Omnigraph {
         Ok(())
     }
 
-    /// Main at its latest version, where `branch`'s row is resolved (RFC "Branch
+    /// Main at its latest version, where `branch`'s row is resolved (ADR "Branch
     /// existence in the catalog" §Delete, step 1).
     async fn main_control_for_delete(
         &self,
@@ -4577,7 +4661,7 @@ impl Omnigraph {
     }
 
     /// The live unattached snapshots whose recorded target is `branch` (`None` is
-    /// main), newest first (RFC "Unattached graph branches"). Costs one tag listing,
+    /// main), newest first (ADR "Unattached graph branches"). Costs one tag listing,
     /// one read per candidate tag and one target scan per distinct chain.
     pub async fn list_unattached_commits(&self, branch: Option<&str>) -> Result<Vec<GraphCommit>> {
         self.ensure_schema_state_valid().await?;
@@ -4879,42 +4963,12 @@ impl Omnigraph {
         .await
     }
 
-    /// Opens with no transaction, for fixtures that write raw rows.
-    #[cfg(test)]
-    async fn open_for_mutation(
-        &self,
-        table_key: &str,
-        op_kind: crate::db::MutationOpKind,
-    ) -> Result<OpenedForMutation> {
-        let branch = self.active_branch().await;
-        self.open_for_mutation_on_branch(branch.as_deref(), table_key, op_kind, None)
-            .await
-    }
-
-    pub(crate) async fn open_for_mutation_on_branch(
-        &self,
-        branch: Option<&str>,
-        table_key: &str,
-        op_kind: crate::db::MutationOpKind,
-        txn: Option<&crate::db::WriteTxn>,
-    ) -> Result<OpenedForMutation> {
-        table_ops::open_for_mutation_on_branch(self, branch, table_key, op_kind, txn).await
-    }
-
     pub(crate) async fn open_pinned_for_write(
         &self,
         full_path: &str,
         entry: &crate::db::DatasetEntry,
     ) -> Result<SnapshotHandle> {
         promotion::open_pinned_for_write(self, full_path, entry).await
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn commit_updates(
-        &mut self,
-        updates: &[crate::db::DatasetUpdate],
-    ) -> Result<u64> {
-        table_ops::commit_updates(self, updates).await
     }
 
     pub(crate) async fn commit_updates_on_branch_with_expected(
@@ -5205,16 +5259,6 @@ fn read_schema_shape_from_source(schema_source: &str) -> Result<SchemaShape> {
     compile_schema_shape(&schema_ast).map_err(|err| OmniError::manifest(err.to_string()))
 }
 
-pub(crate) fn read_schema_shape_for_vintage(
-    schema_source: &str,
-    system_columns: omnigraph_compiler::SystemColumns,
-) -> Result<SchemaShape> {
-    if system_columns != omnigraph_compiler::SYSTEM_COLUMNS_V3 {
-        return Err(OmniError::manifest_conflict("unsupported system columns"));
-    }
-    read_schema_shape_from_source(schema_source)
-}
-
 const INIT_CLAIM_FILENAME: &str = "__init_claim.json";
 
 #[derive(Debug)]
@@ -5314,7 +5358,7 @@ async fn verify_local_create_if_absent(root: &str, storage: &dyn StorageAdapter)
             // must not delete it.
             continue;
         }
-        return storage.delete(&probe_uri).await;
+        return storage.delete(&probe_uri).await.map_err(Into::into);
     }
     Err(OmniError::manifest_internal(format!(
         "local create-if-absent capability probe at '{root}' could not claim a unique object name after {CREATE_IF_ABSENT_PROBE_CLAIM_ATTEMPTS} attempts; refusing read-write bind"
@@ -5437,7 +5481,7 @@ pub struct BranchDetail {
     pub from_lifetime_id: Option<String>,
     /// The commit a read of the branch sees: its newest, or the one it started at while
     /// it has written none. `None` while the branch has no tree to read: its create
-    /// wrote the row and no tree (RFC "Branch existence in the catalog" §Readers), or
+    /// wrote the row and no tree (ADR "Branch existence in the catalog" §Readers), or
     /// its retirement is pending.
     pub head: Option<GraphCommit>,
     /// The branch this one started from, as that branch was named then; it
@@ -5533,7 +5577,7 @@ impl DiffReadTarget {
     }
 }
 
-struct PreparedDiffPage {
+struct ResolvedDiffPage {
     scope: crate::changes::ChangeFeedScope,
     max_changes: usize,
     max_bytes: u64,
@@ -5584,7 +5628,6 @@ struct DiffEndpoints {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int32Array, new_null_array};
 
     use super::*;
     use crate::db::manifest::ManifestCoordinator;
@@ -5593,7 +5636,9 @@ mod tests {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use crate::storage::{ListDirBounds, ObjectStorageAdapter, StorageAdapter, join_uri};
+    use crate::storage::{
+        ListDirBounds, ObjectStorageAdapter, StorageAdapter, StorageResult, join_uri,
+    };
 
     const TEST_SCHEMA: &str = r#"
 node Person {
@@ -5653,12 +5698,12 @@ edge WorksAt: Person -> Company
 
     #[async_trait]
     impl StorageAdapter for RecordingStorageAdapter {
-        async fn read_text(&self, uri: &str) -> Result<String> {
+        async fn read_text(&self, uri: &str) -> StorageResult<String> {
             self.reads.lock().unwrap().push(uri.to_string());
             self.inner.read_text(uri).await
         }
 
-        async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>> {
+        async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
             self.reads.lock().unwrap().push(uri.to_string());
             self.inner.read_text_if_exists(uri).await
         }
@@ -5667,7 +5712,7 @@ edge WorksAt: Person -> Company
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.reads.lock().unwrap().push(uri.to_string());
             self.inner.read_text_if_exists_bounded(uri, max_bytes).await
         }
@@ -5676,24 +5721,24 @@ edge WorksAt: Person -> Company
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<Vec<u8>>> {
+        ) -> StorageResult<Option<Vec<u8>>> {
             self.reads.lock().unwrap().push(uri.to_string());
             self.inner
                 .read_bytes_if_exists_bounded(uri, max_bytes)
                 .await
         }
 
-        async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
+        async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
             self.writes.lock().unwrap().push(uri.to_string());
             self.inner.write_text(uri, contents).await
         }
 
-        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
+        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
             self.writes.lock().unwrap().push(uri.to_string());
             self.inner.write_bytes(uri, contents).await
         }
 
-        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
+        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
             self.writes.lock().unwrap().push(uri.to_string());
             let created = self.inner.write_text_if_absent(uri, contents).await?;
             if !created && self.reads_back_creates {
@@ -5702,12 +5747,12 @@ edge WorksAt: Person -> Company
             Ok(created)
         }
 
-        async fn exists(&self, uri: &str) -> Result<bool> {
+        async fn exists(&self, uri: &str) -> StorageResult<bool> {
             self.exists_checks.lock().unwrap().push(uri.to_string());
             self.inner.exists(uri).await
         }
 
-        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()> {
+        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
             self.renames
                 .lock()
                 .unwrap()
@@ -5715,12 +5760,12 @@ edge WorksAt: Person -> Company
             self.inner.rename_text(from_uri, to_uri).await
         }
 
-        async fn delete(&self, uri: &str) -> Result<()> {
+        async fn delete(&self, uri: &str) -> StorageResult<()> {
             self.deletes.lock().unwrap().push(uri.to_string());
             self.inner.delete(uri).await
         }
 
-        async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
+        async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
             self.inner.list_dir(dir_uri).await
         }
 
@@ -5729,14 +5774,25 @@ edge WorksAt: Person -> Company
             dir_uri: &str,
             matching_suffix: &str,
             bounds: ListDirBounds,
-        ) -> Result<Vec<String>> {
+        ) -> StorageResult<Vec<String>> {
             self.inner
                 .list_dir_bounded(dir_uri, matching_suffix, bounds)
                 .await
         }
 
-        async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)> {
+        async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
             self.inner.read_text_versioned(uri).await
+        }
+
+        async fn read_text_versioned_if_exists_bounded(
+            &self,
+            uri: &str,
+            max_bytes: u64,
+        ) -> StorageResult<Option<(String, String)>> {
+            self.reads.lock().unwrap().push(uri.to_string());
+            self.inner
+                .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                .await
         }
 
         async fn write_text_if_match(
@@ -5744,13 +5800,13 @@ edge WorksAt: Person -> Company
             uri: &str,
             contents: &str,
             expected_version: &str,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner
                 .write_text_if_match(uri, contents, expected_version)
                 .await
         }
 
-        async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
+        async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
             self.inner.delete_prefix(prefix_uri).await
         }
     }
@@ -5768,11 +5824,11 @@ edge WorksAt: Person -> Company
 
     #[async_trait]
     impl StorageAdapter for InitRaceStorageAdapter {
-        async fn read_text(&self, uri: &str) -> Result<String> {
+        async fn read_text(&self, uri: &str) -> StorageResult<String> {
             self.inner.read_text(uri).await
         }
 
-        async fn read_text_if_exists(&self, uri: &str) -> Result<Option<String>> {
+        async fn read_text_if_exists(&self, uri: &str) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists(uri).await
         }
 
@@ -5780,7 +5836,7 @@ edge WorksAt: Person -> Company
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner.read_text_if_exists_bounded(uri, max_bytes).await
         }
 
@@ -5788,21 +5844,21 @@ edge WorksAt: Person -> Company
             &self,
             uri: &str,
             max_bytes: u64,
-        ) -> Result<Option<Vec<u8>>> {
+        ) -> StorageResult<Option<Vec<u8>>> {
             self.inner
                 .read_bytes_if_exists_bounded(uri, max_bytes)
                 .await
         }
 
-        async fn write_text(&self, uri: &str, contents: &str) -> Result<()> {
+        async fn write_text(&self, uri: &str, contents: &str) -> StorageResult<()> {
             self.inner.write_text(uri, contents).await
         }
 
-        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> Result<()> {
+        async fn write_bytes(&self, uri: &str, contents: &[u8]) -> StorageResult<()> {
             self.inner.write_bytes(uri, contents).await
         }
 
-        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> Result<bool> {
+        async fn write_text_if_absent(&self, uri: &str, contents: &str) -> StorageResult<bool> {
             if uri != init_claim_uri(&self.root) {
                 return self.inner.write_text_if_absent(uri, contents).await;
             }
@@ -5816,7 +5872,7 @@ edge WorksAt: Person -> Company
             result
         }
 
-        async fn exists(&self, uri: &str) -> Result<bool> {
+        async fn exists(&self, uri: &str) -> StorageResult<bool> {
             let exists = self.inner.exists(uri).await?;
             if !self.first_exists_seen.swap(true, Ordering::SeqCst) {
                 // Hold both callers after their first probe, so that neither reaches
@@ -5826,11 +5882,11 @@ edge WorksAt: Person -> Company
             Ok(exists)
         }
 
-        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> Result<()> {
+        async fn rename_text(&self, from_uri: &str, to_uri: &str) -> StorageResult<()> {
             self.inner.rename_text(from_uri, to_uri).await
         }
 
-        async fn delete(&self, uri: &str) -> Result<()> {
+        async fn delete(&self, uri: &str) -> StorageResult<()> {
             if [
                 join_uri(&self.root, "_schema.pg"),
                 join_uri(&self.root, "_schema.ir.json"),
@@ -5844,7 +5900,7 @@ edge WorksAt: Person -> Company
             self.inner.delete(uri).await
         }
 
-        async fn list_dir(&self, dir_uri: &str) -> Result<Vec<String>> {
+        async fn list_dir(&self, dir_uri: &str) -> StorageResult<Vec<String>> {
             self.inner.list_dir(dir_uri).await
         }
 
@@ -5853,14 +5909,24 @@ edge WorksAt: Person -> Company
             dir_uri: &str,
             matching_suffix: &str,
             bounds: ListDirBounds,
-        ) -> Result<Vec<String>> {
+        ) -> StorageResult<Vec<String>> {
             self.inner
                 .list_dir_bounded(dir_uri, matching_suffix, bounds)
                 .await
         }
 
-        async fn read_text_versioned(&self, uri: &str) -> Result<(String, String)> {
+        async fn read_text_versioned(&self, uri: &str) -> StorageResult<(String, String)> {
             self.inner.read_text_versioned(uri).await
+        }
+
+        async fn read_text_versioned_if_exists_bounded(
+            &self,
+            uri: &str,
+            max_bytes: u64,
+        ) -> StorageResult<Option<(String, String)>> {
+            self.inner
+                .read_text_versioned_if_exists_bounded(uri, max_bytes)
+                .await
         }
 
         async fn write_text_if_match(
@@ -5868,13 +5934,13 @@ edge WorksAt: Person -> Company
             uri: &str,
             contents: &str,
             expected_version: &str,
-        ) -> Result<Option<String>> {
+        ) -> StorageResult<Option<String>> {
             self.inner
                 .write_text_if_match(uri, contents, expected_version)
                 .await
         }
 
-        async fn delete_prefix(&self, prefix_uri: &str) -> Result<()> {
+        async fn delete_prefix(&self, prefix_uri: &str) -> StorageResult<()> {
             self.inner.delete_prefix(prefix_uri).await
         }
     }
@@ -6361,44 +6427,15 @@ edge WorksAt: Person -> Company
             .collect()
     }
 
-    async fn seed_person_row(db: &mut Omnigraph, name: &str, age: Option<i32>) {
-        let identity = db.snapshot().await.dataset("node:Person").unwrap().identity;
-        let (ds, full_path, table_branch) = db
-            .open_for_mutation("node:Person", crate::db::MutationOpKind::Insert)
-            .await
-            .unwrap()
-            .require_handle("seed_person_row test");
-        let schema: Arc<Schema> = Arc::new(ds.dataset().schema().into());
-        let columns: Vec<Arc<dyn Array>> = schema
-            .fields()
-            .iter()
-            .map(|field| match field.name().as_str() {
-                "id" | "__id" => Arc::new(StringArray::from(vec![name])) as Arc<dyn Array>,
-                "name" => Arc::new(StringArray::from(vec![name])) as Arc<dyn Array>,
-                "age" => Arc::new(Int32Array::from(vec![age])) as Arc<dyn Array>,
-                _ => new_null_array(field.data_type(), 1),
-            })
-            .collect();
-        let batch = RecordBatch::try_new(Arc::clone(&schema), columns).unwrap();
-        let staged = db.storage().stage_append(&ds, batch, &[]).await.unwrap();
-        let committed = db.storage().commit_staged(ds, staged).await.unwrap();
-        let state = db
-            .storage()
-            .table_state(&full_path, &committed)
+    fn schema_session(db: Omnigraph) -> crate::Session {
+        crate::Session::from_defaults(Arc::new(db), crate::settings::SessionSettings::default())
+    }
+
+    async fn seed_person_row(db: &crate::Session, name: &str) {
+        let row = serde_json::json!({"type": "Person", "data": {"name": name, "age": 30}});
+        db.load_jsonl(&row.to_string(), crate::loader::LoadMode::Append)
             .await
             .unwrap();
-        db.commit_updates(&[crate::db::DatasetUpdate {
-            identity,
-            type_key: "node:Person".to_string(),
-            published_dataset_version: state.version,
-            native_dataset_branch: table_branch,
-            entity_count: state.row_count,
-            version_metadata: state
-                .version_metadata
-                .with_table_fork_owner(db.snapshot().await.native_branch()),
-        }])
-        .await
-        .unwrap();
     }
 
     #[tokio::test]
@@ -6407,8 +6444,8 @@ edge WorksAt: Person -> Company
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let mut db = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
-        seed_person_row(&mut db, "Alice", Some(30)).await;
+        let db = schema_session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
+        seed_person_row(&db, "Alice").await;
 
         let desired = TEST_SCHEMA.replace(
             "    age: I32?\n}",
@@ -6437,8 +6474,8 @@ edge WorksAt: Person -> Company
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let mut db = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
-        seed_person_row(&mut db, "Alice", Some(30)).await;
+        let db = schema_session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
+        seed_person_row(&db, "Alice").await;
 
         let desired = TEST_SCHEMA.replace(
             "    age: I32?\n}",
@@ -6504,10 +6541,10 @@ edge WorksAt: Person -> Company
         let uri = dir.path().to_str().unwrap();
         let owner = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
         owner.branch_create("dev").await.unwrap();
-        let mut reader = Omnigraph::open(uri).await.unwrap();
+        let reader = schema_session(Omnigraph::open(uri).await.unwrap());
         reader.sync_branch("dev").await.unwrap();
         for name in ["Alice", "Bob", "Carol"] {
-            seed_person_row(&mut reader, name, Some(30)).await;
+            seed_person_row(&reader, name).await;
         }
         let old = reader.snapshot().await;
         owner.branch_delete("dev").await.unwrap();
@@ -6545,10 +6582,10 @@ edge WorksAt: Person -> Company
         let uri = dir.path().to_str().unwrap();
         let owner = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
         owner.branch_create("dev").await.unwrap();
-        let mut old_reader = Omnigraph::open(uri).await.unwrap();
+        let old_reader = schema_session(Omnigraph::open(uri).await.unwrap());
         old_reader.sync_branch("dev").await.unwrap();
         for name in ["Alice", "Bob", "Carol"] {
-            seed_person_row(&mut old_reader, name, Some(30)).await;
+            seed_person_row(&old_reader, name).await;
         }
         let old = old_reader.snapshot().await;
         let old_identity = snapshot_contract_identity(&old).unwrap();
@@ -6557,7 +6594,7 @@ edge WorksAt: Person -> Company
         owner.apply_schema(&desired).await.unwrap();
         owner.branch_create("dev").await.unwrap();
         let reader = Omnigraph::open(uri).await.unwrap();
-        let current = reader.snapshot_for_branch(Some("dev")).await.unwrap();
+        let current = reader.snapshot_of(ReadTarget::branch("dev")).await.unwrap();
         let current_identity = snapshot_contract_identity(&current).unwrap();
         assert_eq!(
             old.graph_manifest_version(),
@@ -6608,8 +6645,8 @@ edge WorksAt: Person -> Company
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let mut db = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
-        seed_person_row(&mut db, "Alice", Some(30)).await;
+        let db = schema_session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
+        seed_person_row(&db, "Alice").await;
         let before_version = db.snapshot().await.graph_manifest_version();
 
         let desired = TEST_SCHEMA
@@ -6637,10 +6674,7 @@ edge WorksAt: Person -> Company
         let _scenario = crate::seams::FailScenario::setup();
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let db = crate::Session::from_defaults(
-            std::sync::Arc::new(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap()),
-            omnigraph_compiler::settings::SessionSettings::default(),
-        );
+        let db = schema_session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
 
         db.load_jsonl(
             r#"{"type": "Person", "data": {"name": "Alice", "age": 30}}"#,
@@ -6736,11 +6770,10 @@ edge WorksAt: Person -> Company
     async fn test_apply_schema_defers_index_then_reconciler_builds_it() {
         #[cfg(feature = "failpoints")]
         let _scenario = crate::seams::FailScenario::setup();
-        // `age`, because the seed already indexes `name`, the key.
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
-        let mut db = Omnigraph::init(uri, TEST_SCHEMA).await.unwrap();
-        seed_person_row(&mut db, "Alice", Some(30)).await;
+        let db = schema_session(Omnigraph::init(uri, TEST_SCHEMA).await.unwrap());
+        seed_person_row(&db, "Alice").await;
 
         let desired = TEST_SCHEMA.replace("age: I32?", "age: I32? @index");
         db.apply_schema(&desired).await.unwrap();
@@ -6776,8 +6809,9 @@ edge WorksAt: Person -> Company
         let dir = tempfile::tempdir().unwrap();
         let uri = dir.path().to_str().unwrap();
         let initial_schema = TEST_SCHEMA.replace("name: String @key", "name: String @key @index");
-        let mut db = Omnigraph::init(uri, &initial_schema).await.unwrap();
-        seed_person_row(&mut db, "Alice", Some(30)).await;
+        let db = schema_session(Omnigraph::init(uri, &initial_schema).await.unwrap());
+        seed_person_row(&db, "Alice").await;
+        db.ensure_indices_as(None).await.unwrap();
 
         let desired = initial_schema.replace(
             "    age: I32?\n}",

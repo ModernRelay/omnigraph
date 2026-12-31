@@ -69,15 +69,58 @@ credential, refuses without falling back to another inventory.
 
 New human sessions can renew for 30 days from login. Refresh and repeated login
 preserve saved deadlines, including older shorter sessions; provider inactivity
-or revocation can end them sooner. Rotation stays in OS custody. Access JWTs
-last at most 15 minutes, independently of graph credentials. Transient renewal
-and identity-verification failures receive bounded retries; exhausted recovery
-or a secure-store failure may still require explicit login. No graph operation
-is replayed to repair authentication.
+or revocation can end them sooner. Rotation stays in OS custody: the CLI saves
+each refresh token the identity provider returns before the API verifies the
+new access token, and authorizes no operation with a new access token until the
+API verifies it for the profile's principal. Access JWTs last at most 15
+minutes, independently of graph credentials. No graph operation is replayed to
+repair authentication.
 
-Use an upgraded CLI consistently for a profile. Older binaries reject a new
-30-day cache; before deliberately downgrading, log out using the newer binary,
-then sign in with the older one. Cache contents are never silently deleted.
+Transient renewal and identity-verification failures receive bounded retries
+within one command. A renewal that still cannot finish keeps the saved sign-in
+and defers that step. The local wait varies between half and all of a window
+that starts at 2 seconds and doubles with each failed command up to 2 minutes.
+A longer `Retry-After` from the identity provider or API takes precedence.
+If that wait reaches the sign-in deadline, the CLI requires a new sign-in at expiry.
+Every later command of the profile honours the deferral; meanwhile the access
+token the API last verified keeps serving requests until it expires, and a new
+selection verifies it again unless the API itself asked to wait. After the
+deferral, a command verifies a saved new access token or retries the exchange
+with the newest saved refresh token, which the provider either accepts or
+refuses. Only a refusal (`login_required`), an elapsed sign-in deadline, or a
+changed verified identity needs `login` again; none of these is covered by the
+older token. For a deferred step, `renewal` gives the `stage`
+(`exchange` or `verify`), HTTP `status`, `attempts`, `retry_at` and any provider
+request ID. Check `recovery.action` before deciding how to proceed.
+
+- `wait_for_renewal` means the CLI saved the session. Wait until
+  `renewal.retry_at` before expecting another attempt.
+- `login_at_expiry` means the wait reaches the sign-in deadline. Sign in
+  again at that time.
+- `login` means interactive sign-in is needed. A timeout selecting an
+  organization during device login can return `refresh_outcome_unknown`
+  with this action and no saved retry.
+
+In a graph command's JSON error, read the managed failure's top-level
+`type` and optional `recovery` and `renewal` fields. The `error` string is
+a human message. Older versions embedded a JSON document in that string.
+Additional diagnostics such as `secure_store` appear under `managed_details` when present.
+An absent `recovery` means the CLI has no sign-in action to recommend.
+Use the command's `disposition` to decide whether to repeat a write.
+
+For commands without a graph disposition, a managed sign-in recovery
+message goes to stderr by default. With `--json`, the failure document
+goes to stdout. A required login exits 2. When reporting a saved
+deferral, the exchange stage exits 2 and verification exits 1. The initial
+failure keeps its own exit status. Both stages can report `wait_for_renewal`, so use
+`recovery.action` to choose the next step. A secure-store failure is reported
+as such, and the saved sign-in keeps the newest tokens the store accepted.
+
+Use an upgraded CLI consistently for a profile. This release reads sessions
+saved by earlier releases and saves them in a new format at their next renewal
+or login; earlier releases refuse that format rather than misread it. Before
+deliberately downgrading, log out using the newer binary, then sign in with
+the older one. Cache contents are never silently deleted.
 
 Data credentials belong to the selected profile and resource binding,
 including endpoint and incarnation. They remain separate from control sessions;
@@ -100,13 +143,21 @@ profiles require control verification and invocation-only exchange; do not assum
 universal control-plane independence. Missing or expired access uses only the
 selected provider; auth never falls back or replays an uncertain write.
 
-Managed JSON requests refuse redirects and accept at most 8 MiB of response data,
-with a 30-second deadline and at most 10 seconds to connect. A branch merge
-has a 300-second deadline instead, whether it publishes or is a dry run, and
-whether it is sent as `branch merge` or as a GQ `branch merge` statement,
-because its time grows with what both branches changed.
-A lost write response never triggers an automatic retry. Managed loads
-have the bounds below; Blob and streaming operations keep their own bounds.
+Managed JSON requests refuse redirects and allow at most 10 seconds to connect.
+The default limits are 30 seconds per request and 8 MiB per response.
+The GQ `branch diff` statement uses both defaults. When comparing branches
+with large Blob images, use the `branch diff` CLI command. Like the other
+[change commands](../branching/changes.md#receiving-large-change-images),
+it allows 300 seconds per page request, including the download, and has
+a separate budget for encoded images.
+
+`changes baseline` and `export` stream their output under the 30-second
+request deadline. Branch merges and previews allow 300 seconds through both
+the CLI command and the GQ statement. Managed loads have the bounds below.
+
+`blob put` and `blob clear` use the 30-second default, including upload time.
+The CLI sets no total request deadline for `blob get` or `blob stat`. It never
+retries a lost write response automatically.
 
 Use `commit list --target production --branch main --graph knowledge --json`
 and `commit show COMMIT_ID --target production --graph knowledge --json` to

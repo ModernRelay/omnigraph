@@ -71,24 +71,38 @@ pub(crate) async fn onboard(
     api: &str,
     organization: Option<&str>,
     choice: crate::managed::OrganizationChoice<'_>,
+    json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> Result<()> {
     if !targets::valid_name(name) {
-        bail!("profile names must start with an ASCII letter");
+        return Err(targets::refusal(
+            "profile_invalid",
+            "profile names must start with an ASCII letter and contain only ASCII letters, digits, dots, underscores or hyphens",
+        ));
     }
+    let check_available = |schema: &crate::operator_schema::OperatorConfig| -> Result<()> {
+        if let Some(existing) = schema.profiles.get(name) {
+            let hint = match existing.auth {
+                AuthProfile::Omnigraph => format!("Use `omnigraph login --profile {name}`"),
+                _ => "Choose a different name for device sign-in".to_owned(),
+            };
+            return Err(targets::refusal(
+                "profile_exists",
+                format!("profile already exists. {hint}"),
+            ));
+        }
+        Ok(())
+    };
     let editable = Editable::open(input)?;
     let configured = input.get(stderr)?;
-    if configured
-        .schema
-        .as_ref()
-        .is_some_and(|s| s.profiles.contains_key(name))
-    {
-        bail!("profile already exists; use login --profile");
+    if let Some(schema) = &configured.schema {
+        check_available(schema)?;
     }
     let candidate = serde_json::json!({"version":1,"profiles":{name:{"api":api,"organization_id":"org_pending","auth":{"provider":"omnigraph"}}}});
     let validated =
-        crate::operator_schema::parse(&serde_json::to_string(&candidate)?, &configured.base_dir)?;
+        crate::operator_schema::parse(&serde_json::to_string(&candidate)?, &configured.base_dir)
+            .map_err(|error| targets::refusal("profile_invalid", error.to_string()))?;
     let mut profile = validated.profiles[name].clone();
     let route = profile.api.trim_end_matches('/').to_owned();
     profile.api = route.clone();
@@ -100,12 +114,8 @@ pub(crate) async fn onboard(
             // Another creator may have published this profile while we waited
             // for its session. Recheck before reading or replacing that session.
             let current = crate::operator::load_operator_config_at(&path(input)?)?;
-            if current
-                .schema
-                .as_ref()
-                .is_some_and(|schema| schema.profiles.contains_key(name))
-            {
-                bail!("profile already exists; use login --profile");
+            if let Some(schema) = &current.schema {
+                check_available(schema)?;
             }
             let receipt = registration.login(choice, stderr).await?;
             let organization = receipt.body["data"]["account_id"]
@@ -113,9 +123,7 @@ pub(crate) async fn onboard(
                 .ok_or_else(|| eyre!("verified login response has no organization"))?;
             profile.organization_id = organization.to_owned();
             if let Err(error) = editable.edit(|config| {
-                if config.profiles.contains_key(name) {
-                    bail!("profile was registered concurrently");
-                }
+                check_available(config)?;
                 config.profiles.insert(name.into(), profile);
                 Ok(())
             }) {
@@ -127,10 +135,7 @@ pub(crate) async fn onboard(
                 .await);
             }
             drop(registration);
-            crate::output::write_json(
-                &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
-                stdout,
-            )
+            receipt.write_registration(name, &route, json, stdout)
         })
         .await
 }
@@ -270,7 +275,7 @@ pub(crate) async fn run_target(
             let target = source
                 .targets
                 .get(&name)
-                .ok_or_else(|| eyre!("unknown target '{name}'"))?;
+                .ok_or_else(|| targets::unknown_registered_target(&name))?;
             let mut output = serde_json::json!({"name":name,"target":target});
             if resolved {
                 if let Target::Managed { profile, .. } = target {
@@ -506,6 +511,10 @@ pub(crate) async fn run_credential(
     }
     let auth = crate::operator_routing::AUTH.with(Clone::clone);
     if auth.is_none() && matches!(command, CredentialCommand::Status { .. }) {
+        if matches!(command, CredentialCommand::Status { json: false }) {
+            writeln!(stdout, "Anonymous access. Identity unknown.")?;
+            return Ok(());
+        }
         return crate::output::write_json(
             &serde_json::json!({"owner":target.label(),"profile":profile_name,"availability":"anonymous","identity":"unknown"}),
             stdout,
@@ -597,8 +606,16 @@ pub(crate) async fn run_credential(
             }
             if json {
                 crate::output::write_json(&result, stdout)?;
+            } else if result.get("session").is_some() {
+                writeln!(
+                    stdout,
+                    "Identity unknown. This offline check does not open the secure store or contact the service."
+                )?;
             } else {
-                writeln!(stdout, "{}", serde_json::to_string_pretty(&result)?)?;
+                writeln!(
+                    stdout,
+                    "Credential availability  {availability}. Server validity unverified."
+                )?;
             }
         }
         CredentialCommand::Export => {

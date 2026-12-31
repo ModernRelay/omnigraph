@@ -79,15 +79,15 @@ operations on nonlocal storage. The retired `--quiet` cannot hide the destinatio
 | `lint` | Validate `.gq` source | local schema or direct graph |
 | `optimize` | Compact data and reconcile declared indexes on `main`; a server target runs it as a [recorded operation](../operations/recorded-operations.md), waiting for its record unless `--no-wait` | direct or served |
 | `index build` | Build a branch's missing declared indexes and refresh lagging BTREE and vector coverage ([Maintenance](../operations/maintenance.md#build-indexes)) | direct |
-| `index rebuild --kind full-text` | Replace full-text indexes on one branch; `rebuild-full-text-indexes` is its deprecated spelling | direct |
+| `index rebuild --kind full-text` | Replace full-text indexes on one branch | direct |
 | `cleanup` | Delete table versions that no retained graph commit pins, under an explicit retention policy ([Maintenance](../operations/maintenance.md#cleanup)) | direct |
 | `graphs list` | List graph metadata or minimal identity discovery | served |
-| `queries list` | List stored queries: a cluster root's registry (`--graph` narrows it to one graph), or one served graph's catalog, whose `--json` is the body of `GET /graphs/{id}/queries` | cluster or served |
+| `queries list` | [List stored queries](index.md#list-stored-queries) by graph at a cluster root or read one served graph's catalog | cluster or served |
 | `queries validate` | Type-check a cluster's applied query registry | cluster |
 | `cluster validate/plan/apply/...` | Operate self-hosted declarative state; [deployment/recovery flags](../clusters/index.md) | config, server, explicit root |
 | `cluster create/list/members/pull/push/delete/undo-delete/token/operation/history/cancel` | Operate a managed cluster | profile or managed target |
 | `policy validate/test/explain` | Validate or evaluate applied policy | cluster |
-| `embed` | Generate, clean, or refresh seed embeddings | local tooling |
+| `embed` | Generate, clean, or refresh [seed embeddings](../search/embeddings.md#offline-file-pipeline) | local tooling |
 | `login`, `logout` | Create a profile with `login --create-profile NAME` or manage an existing `omnigraph` profile session | managed profile |
 | `target list/inspect/add/refresh/remove` | Inspect/edit targets; managed add/refresh uses discovery | local or managed API |
 | `credentials set/status/remove/export` | Manage static custody or export access to a pipe; explicit profile or standalone target required | profile or server; managed target for export |
@@ -133,8 +133,8 @@ gives a [session setting](index.md#session-settings) a value for the run of
 `query`, `mutate`, `branch merge`, `commit changes`, `changes poll`, and `load`.
 The source may instead be one branch statement, `mutate -e
 'branch create b0'` or `query -e 'branch list'` (writes through `mutate`, the
-listing through `query`; no `--branch`, `--snapshot`, `--if-commit`, name, or
-params; see [Work with branches](index.md#work-with-branches)), or one
+listing through `query`; no `--branch`, `--snapshot`, `--from`, `--if-commit`,
+name, or params; see [Work with branches](index.md#work-with-branches)), or one
 `explain` statement, `query -e 'explain query q() { … }'`, answering the plan
 as rows under the query's own target and params; see [Explain](../queries/explain.md).
 
@@ -149,8 +149,10 @@ quote, or line break, so [`load csv`](../mutations/index.md#csv-loading)
 reads a null back as null and the string `null` as that string. `load csv`
 also reads `""` as null, because it has no spelling for an empty string, and
 it skips empty lines, so a null row of a one-column result is not loaded back.
-`--format json` prints the
-envelope pretty and the `rows` array compact. `--format toon` encodes that same
+
+The CLI rejects a result if `row_count` differs from the number of rows or a row
+contains a field outside `columns`. Rows may omit null fields. `--format json`
+indents the envelope and keeps the `rows` array compact. `--format toon` encodes the same
 document as [TOON](https://github.com/toon-format/spec) (specification 4.4,
 comma delimiter, two-space indent). `rows` declares its fields once when every
 row has the same keys. A null cell omits its key, so one null makes the rows
@@ -218,7 +220,7 @@ omnigraph mutate update_person --query queries.gq --target ./graph.omni \
 commit. Any intervening commit on the branch invalidates the condition, even
 when it changed unrelated data. A mismatch skips the mutation and exits 4 if the command had no earlier effects.
 If a direct `--claim` advanced the writer epoch first, the command reports `effects: partial` and exits 2.
-JSON output includes `precondition_failure` with `expected` and optional `actual` commit ids. Re-read the branch before choosing a new condition.
+JSON output includes `precondition_failure` with `expected`, optional `actual` commit ids and the `branch` whose head was compared. Re-read that branch before choosing a new condition. `mutate --from <BASE>` creates a missing `--branch` from that base before the write, and with `--if-commit` only while the base is at that commit; `--json` output then carries `base_branch` and `branch_created`. See [create the branch with the first write](../mutations/conditional.md#create-the-branch-with-the-first-write).
 
 ## Storage upgrade
 

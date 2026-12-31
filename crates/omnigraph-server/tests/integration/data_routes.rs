@@ -892,6 +892,7 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     let graph = graph_path(temp.path());
     let workload = omnigraph_server::workload::WorkloadController::with_limits(
         omnigraph_server::workload::WorkloadLimits {
+            ingress_bytes_max: LIMIT as u64,
             body_timeout: Duration::from_secs(2),
             ..Default::default()
         },
@@ -924,6 +925,39 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     assert!(!polled.load(Ordering::SeqCst), "415 precedes the body");
     assert_admission_open(&operations, &workload, "415").await;
+
+    // Another request leaves one byte of ingress capacity. Admit an exact
+    // fit. A larger or unframed body must wait for a retry. No refusal
+    // gets to poll the body or publish a change.
+    let held = workload.try_ingress(LIMIT as u64 - 1).unwrap();
+    let start = main_commit_count(&app).await;
+    let oversized = (LIMIT + 1).to_string();
+    for (declared, expected) in [
+        (Some("1"), StatusCode::OK),
+        (Some("2"), StatusCode::TOO_MANY_REQUESTS),
+        (None, StatusCode::TOO_MANY_REQUESTS),
+        (Some("invalid"), StatusCode::BAD_REQUEST),
+        (Some(oversized.as_str()), StatusCode::PAYLOAD_TOO_LARGE),
+    ] {
+        let (polled, body) = watched_body();
+        let mut request = blob_write_request(Method::PUT, &uri, body, None);
+        if let Some(length) = declared {
+            request
+                .headers_mut()
+                .insert("content-length", HeaderValue::from_str(length).unwrap());
+        }
+        let (status, _, bytes) = blob_exchange(&app, request).await;
+        assert_eq!(
+            status,
+            expected,
+            "length {declared:?}: {}",
+            String::from_utf8_lossy(&bytes)
+        );
+        assert_eq!(polled.load(Ordering::SeqCst), expected.is_success());
+    }
+    drop(held);
+    assert_admission_open(&operations, &workload, "one byte left").await;
+    assert_eq!(main_commit_count(&app).await, start + 1);
 
     let (polled, body) = watched_body();
     let mut request = blob_write_request(Method::PUT, &uri, body, None);
@@ -1046,6 +1080,205 @@ async fn blob_put_raw_body_bounds_media_type_length_and_deadline() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+}
+
+/// The raw PUT body streams into the engine. Chunked bodies with an exact
+/// or absent length are stored byte for byte, and an empty body stores an
+/// empty value. A false `Content-Length`, a transport abort and an expired
+/// deadline refuse, and an unknown-length body is pulled only up to its
+/// first byte past the limit. Every refusal publishes nothing, leaves the
+/// stored value unchanged and leaves admission open.
+#[tokio::test(flavor = "multi_thread")]
+async fn blob_put_streams_chunks_and_publishes_nothing_on_a_failed_body() {
+    let temp = init_graph_with_schema_and_data(BLOB_HTTP_SCHEMA, BLOB_HTTP_DATA).await;
+    let graph = graph_path(temp.path());
+    let workload = omnigraph_server::workload::WorkloadController::with_limits(
+        omnigraph_server::workload::WorkloadLimits {
+            body_timeout: Duration::from_secs(2),
+            ..Default::default()
+        },
+    );
+    let (settings, sources) = omnigraph::settings::from_env_with(|variable| {
+        (variable == "OMNIGRAPH_WRITE_MAX_BYTES").then(|| "4093".to_string())
+    })
+    .unwrap();
+    let state = AppState::new_with_workload(
+        graph.to_string_lossy().to_string(),
+        Omnigraph::open(graph.to_str().unwrap()).await.unwrap(),
+        Vec::new(),
+        workload.clone(),
+    )
+    .with_process_defaults(ProcessDefaults { settings, sources });
+    let operations = state.operation_runtime().clone();
+    let app = build_app(state);
+    let uri = blob_uri("node", "Document", "readme", "content", "");
+    let put = |body: Body, length: Option<&str>| {
+        let mut request = blob_write_request(Method::PUT, &uri, body, None);
+        if let Some(length) = length {
+            request
+                .headers_mut()
+                .insert("content-length", HeaderValue::from_str(length).unwrap());
+        }
+        request
+    };
+    let chunked = |parts: &[&'static [u8]]| {
+        Body::from_stream(futures::stream::iter(
+            parts
+                .iter()
+                .map(|part| Ok::<Bytes, Infallible>(Bytes::from_static(part)))
+                .collect::<Vec<_>>(),
+        ))
+    };
+    let stored = |app: axum::Router| {
+        let uri = uri.clone();
+        async move {
+            let (status, _, bytes) = blob_exchange(
+                &app,
+                blob_write_request(Method::GET, &uri, Body::empty(), None),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            bytes
+        }
+    };
+
+    // Successes: exact and unknown length over several chunks, then empty.
+    let parts: &[&'static [u8]] = &[b"ab", b"cd", b"", b"ef", b"g"];
+    for (length, expected) in [(Some("7"), &b"abcdefg"[..]), (None, &b"abcdefg"[..])] {
+        let commits = main_commit_count(&app).await;
+        let (status, _, body) = blob_exchange(&app, put(chunked(parts), length)).await;
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["size"], 7);
+        assert_eq!(stored(app.clone()).await, expected);
+        assert_eq!(
+            main_commit_count(&app).await,
+            commits + 1,
+            "one publication"
+        );
+        assert_admission_open(&operations, &workload, "chunked").await;
+    }
+    for (body, length) in [(Body::empty(), Some("0")), (chunked(&[]), None)] {
+        let (status, _, body) = blob_exchange(&app, put(body, length)).await;
+        let receipt: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(
+            receipt["size"], 0,
+            "an empty body is an empty value, not null"
+        );
+        assert!(stored(app.clone()).await.is_empty());
+        assert_admission_open(&operations, &workload, "empty").await;
+    }
+    let (status, _, _) = blob_exchange(&app, put(chunked(&[b"kept"]), Some("4"))).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Refusals. Each names its status and code; none publishes.
+    let commits = main_commit_count(&app).await;
+    let aborted = Body::from_stream(futures::stream::iter([
+        Ok(Bytes::from_static(b"partial")),
+        Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "client went away",
+        )),
+    ]));
+    let cases: Vec<(&str, Body, Option<&str>, StatusCode, &str)> = vec![
+        (
+            "short",
+            chunked(&[b"abc"]),
+            Some("10"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "long",
+            chunked(&[b"ab", b"c"]),
+            Some("2"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "abort",
+            aborted,
+            None,
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "stalled",
+            Body::from_stream(futures::StreamExt::chain(
+                futures::stream::once(async { Ok::<Bytes, Infallible>(Bytes::from_static(b"x")) }),
+                futures::stream::pending(),
+            )),
+            Some("4"),
+            StatusCode::REQUEST_TIMEOUT,
+            "request_timeout",
+        ),
+    ];
+    for (step, body, length, expected, code) in cases {
+        let (status, _, body) = tokio::time::timeout(
+            Duration::from_secs(10),
+            blob_exchange(&app, put(body, length)),
+        )
+        .await
+        .expect("every failed body settles within its deadline");
+        assert_eq!(
+            status,
+            expected,
+            "{step}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let refused: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(refused["code"], code, "{step}: {refused}");
+        let action = if expected == StatusCode::REQUEST_TIMEOUT {
+            "retry"
+        } else {
+            "fix"
+        };
+        assert_eq!(
+            refused["disposition"],
+            json!({"effects": "none", "action": action}),
+            "{step} failed before the input was complete"
+        );
+        assert_eq!(
+            main_commit_count(&app).await,
+            commits,
+            "{step} publishes nothing"
+        );
+        assert_eq!(stored(app.clone()).await, b"kept", "{step}");
+        assert_admission_open(&operations, &workload, step).await;
+    }
+
+    // An unknown-length body past the limit is read only to its first
+    // excess byte: the engine pulls the fifth 1000-byte chunk, refuses it,
+    // and drops the transport without pulling another.
+    let pulled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = Arc::clone(&pulled);
+    let endless = futures::stream::repeat_with(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        Ok::<Bytes, Infallible>(Bytes::from(vec![7_u8; 1000]))
+    });
+    let (status, _, body) = blob_exchange(&app, put(Body::from_stream(endless), None)).await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    let refused = serde_json::from_slice::<ErrorOutput>(&body)
+        .unwrap()
+        .resource_limit
+        .unwrap();
+    assert_eq!(
+        (refused.resource.as_str(), refused.limit, refused.actual),
+        ("Blob write payload bytes", 4093, 5000)
+    );
+    assert_eq!(
+        pulled.load(Ordering::SeqCst),
+        5,
+        "no chunk past the refusal is read"
+    );
+    assert_eq!(
+        main_commit_count(&app).await,
+        commits,
+        "413 publishes nothing"
+    );
+    assert_eq!(stored(app.clone()).await, b"kept");
+    assert_admission_open(&operations, &workload, "streamed 413").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1669,7 +1902,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     let (temp, app) = app_for_loaded_graph_with_auth_tokens(&[("act-andrew", "token-one")]).await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -1725,7 +1957,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // The fork publishes before the rows, so a typed refusal of the rows
     // follows effects: the body says so, and the branch is there.
     let refused = IngestRequest {
-        check: None,
         branch: Some("feature-refused".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Append,
@@ -1761,7 +1992,6 @@ async fn ingest_creates_branch_returns_metadata_and_stamps_actor() {
     // Onto a branch that exists, `from` forks nothing: the refused rows were
     // the load's one publication, and it did not happen.
     let unforked = IngestRequest {
-        check: None,
         branch: Some("feature-ingest".to_string()),
         ..refused
     };
@@ -1958,7 +2188,6 @@ async fn ingest_existing_branch_skips_branch_create_policy_check() {
     .unwrap();
     let app = build_app(state);
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("other-base".to_string()),
         mode: LoadMode::Replace,
@@ -1988,7 +2217,6 @@ async fn ingest_without_from_returns_404_for_missing_branch_and_creates_nothing(
     let (temp, app) = app_for_loaded_graph().await;
     let graph = graph_path(temp.path());
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature-typo".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2031,7 +2259,6 @@ async fn ingest_without_from_loads_into_existing_branch() {
             .unwrap();
     }
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -2063,7 +2290,6 @@ async fn ingest_denies_missing_branch_without_branch_create_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2098,7 +2324,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
     )
     .await;
     let ingest = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2129,7 +2354,6 @@ async fn ingest_denies_when_actor_lacks_change_permission() {
 async fn ingest_rejects_payloads_over_32_mib() {
     let (_temp, app) = app_for_loaded_graph().await;
     let oversize = IngestRequest {
-        check: None,
         branch: Some("feature".to_string()),
         from: Some("main".to_string()),
         mode: LoadMode::Replace,
@@ -2295,13 +2519,14 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         "{\"edge\":\"WorksAt\",\"from\":\"Owned\",\"to\":\"OwnedCo\"}\n"
     );
     const PHOTO: &str = "owned photo";
-    for door in [
-        "/mutate",
-        "/load",
-        "/load/ndjson",
-        "/branches/merge",
-        "PUT /blob",
-        "DELETE /blob",
+    for (door, declared) in [
+        ("/mutate", None),
+        ("/load", None),
+        ("/load/ndjson", None),
+        ("/branches/merge", None),
+        ("PUT /blob", Some(PHOTO.len() as u64)),
+        ("PUT /blob", None),
+        ("DELETE /blob", None),
     ] {
         // A Blob door writes Alice's photo on the standard rows; it adds no
         // Person, so its Person counts stay one lower.
@@ -2338,7 +2563,14 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
                 .await
                 .unwrap();
         }
-        let workload = omnigraph_server::workload::WorkloadController::new(1, 1_000_000);
+        // A streaming PUT acquires both reservations before the first
+        // byte. With no declared size it must be able to hold the limit.
+        let cap = if door == "PUT /blob" && declared.is_none() {
+            omnigraph::BLOB_WRITE_MAX_BYTES
+        } else {
+            1_000_000
+        };
+        let workload = omnigraph_server::workload::WorkloadController::new(1, cap);
         let state = AppState::new_multi(
             vec![Arc::new(omnigraph_server::registry::GraphHandle {
                 key: omnigraph_server::identity::GraphKey::cluster(
@@ -2373,7 +2605,21 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
                 .header("content-type", "application/x-ndjson")
                 .body(Body::from(BATCH))
                 .unwrap(),
-            "PUT /blob" => blob_write_request(Method::PUT, &alice_photo_uri(), PHOTO, None),
+            "PUT /blob" => {
+                let put = || blob_write_request(Method::PUT, &alice_photo_uri(), PHOTO, None);
+                let mut request = put();
+                if let Some(length) = declared {
+                    // Same input without a length cannot fit the smaller
+                    // operation budget. Refusal must leave the slot free.
+                    let (status, _, _) = blob_exchange(&app, put()).await;
+                    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                    assert_admission_open(&operations, &workload, "unframed PUT").await;
+                    request
+                        .headers_mut()
+                        .insert("content-length", HeaderValue::from(length));
+                }
+                request
+            }
             "DELETE /blob" => {
                 blob_write_request(Method::DELETE, &alice_photo_uri(), Body::empty(), None)
             }
@@ -2446,8 +2692,12 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         assert_eq!(workload.snapshot().operation_count, 1);
         assert_eq!(workload.snapshot().ingress_count, 1);
         match door {
-            // The raw put body's reservation shrank to the bytes received.
-            "PUT /blob" => assert_eq!(workload.snapshot().ingress_bytes, PHOTO.len() as u64),
+            "PUT /blob" => {
+                let held = declared.unwrap_or(omnigraph::BLOB_WRITE_MAX_BYTES);
+                let snapshot = workload.snapshot();
+                assert_eq!(snapshot.ingress_bytes, held);
+                assert_eq!(snapshot.operation_bytes, held);
+            }
             "DELETE /blob" => assert_eq!(workload.snapshot().ingress_bytes, 0),
             _ => assert!(
                 workload.snapshot().ingress_bytes > 0,
@@ -2484,6 +2734,7 @@ async fn disconnected_writes_keep_admission_until_the_original_operation_finishe
         assert_eq!(operations.snapshot().active_writes, 0);
         assert_eq!(operations.snapshot().uncertain_writes, 0);
         assert_eq!(workload.snapshot().operation_count, 0);
+        assert_eq!(workload.snapshot().operation_bytes, 0);
         assert_eq!(workload.snapshot().ingress_count, 0);
         assert_eq!(workload.snapshot().ingress_bytes, 0);
         tokio::time::timeout(Duration::from_secs(10), transition.wait_requests())
@@ -4051,7 +4302,11 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
     .await;
     let (status, body) = json_response(
         &app,
-        invoke_request("sprout_root", "t-full", json!({"params": {"name": "Root"}})),
+        invoke_request(
+            "sprout_root",
+            "t-full",
+            json!({"expect_mutation":true,"params": {"name": "Root"}}),
+        ),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -4067,7 +4322,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Child", "base": root_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Child", "base": root_id}}),
         ),
     )
     .await;
@@ -4086,7 +4341,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Grandchild", "base": child_id}}),
+            json!({"expect_mutation":true,"params": {"name": "Grandchild", "base": child_id}}),
         ),
     )
     .await;
@@ -4099,7 +4354,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
+            json!({"expect_mutation":true,"params": {"name": "Astray", "base": root_id}, "branch": "feature"}),
         ),
     )
     .await;
@@ -4109,7 +4364,7 @@ async fn stored_unattached_mutation_keeps_its_clause_per_invocation() {
         invoke_request(
             "sprout_child",
             "t-full",
-            json!({"params": {"name": "Lost"}}),
+            json!({"expect_mutation":true,"params": {"name": "Lost"}}),
         ),
     )
     .await;
@@ -5158,8 +5413,36 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
     let ndjson = |query: &str, body: &str| ndjson_post(&format!("/load/ndjson?{query}"), body);
     let valid = r#"{"type":"Person","data":{"name":"Zed","age":30}}"#;
 
+    // Never interpret a request to validate as a write. The route alone
+    // selects the effect, including for a load that could create a branch.
+    for suffix in ["", "/check"] {
+        for check in [true, false] {
+            for request in [
+                json_post(
+                    &format!("/load{suffix}"),
+                    &json!({"branch":"planned","from":"main","mode":"replace","data":valid,"check":check}),
+                ),
+                ndjson_post(
+                    &format!(
+                        "/load/ndjson{suffix}?branch=planned&from=main&mode=replace&check={check}"
+                    ),
+                    valid,
+                ),
+            ] {
+                let (status, error) = json_response(&app, request).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+                assert_eq!(error["disposition"]["effects"], "none", "{error}");
+                assert!(
+                    error["error"].as_str().unwrap().contains("check"),
+                    "{error}"
+                );
+            }
+        }
+    }
+
     // Strict door, check: no commit, the would-be counts, the report fields.
-    let (status, report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
+    let (status, report) =
+        json_response(&app, ndjson_post("/load/ndjson/check?mode=replace", valid)).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["status"], "checked", "{report}");
     assert!(report["commit"].is_null(), "{report}");
@@ -5173,13 +5456,11 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         "a check publishes nothing"
     );
 
+    let strict_report = report;
     // JSON door, check: the same shape.
     let (status, report) = json_response(
         &app,
-        json_post(
-            "/load",
-            &json!({"mode": "replace", "data": valid, "check": true}),
-        ),
+        json_post("/load/check", &json!({"mode": "replace", "data": valid})),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{report}");
@@ -5193,7 +5474,6 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         keys.sort();
         keys
     };
-    let (_, strict_report) = json_response(&app, ndjson("mode=replace&check=true", valid)).await;
     assert_eq!(keys(&report), keys(&strict_report));
     assert!(report["uri"].is_string() && strict_report.get("uri").is_none());
     for field in [
@@ -5206,21 +5486,17 @@ async fn load_doors_answer_one_report_with_check_and_skip() {
         assert!(report.get(field).is_some(), "the JSON door reports {field}");
     }
 
-    // A dedicated check never publishes, even when the legacy flag is false.
     // Check both an existing target and a load that would first create a branch.
     let mixed = format!("{valid}\nnot json");
     let edge = r#"{"edge":"Knows","from":"Diana","to":"Alice"}"#;
     for (request, branch, rejected) in [
         (
-            json_post(
-                "/load/check",
-                &json!({"data": edge, "mode": "overwrite", "check": false}),
-            ),
+            json_post("/load/check", &json!({"data": edge, "mode": "overwrite"})),
             "main",
             0,
         ),
         (
-            ndjson_post("/load/ndjson/check?mode=overwrite&check=false", edge),
+            ndjson_post("/load/ndjson/check?mode=overwrite", edge),
             "main",
             0,
         ),
@@ -5381,6 +5657,7 @@ async fn repeated_read_after_change_sees_updated_state_from_same_app() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Mina", "age": 28 })),
         branch: Some("main".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, change_body) = json_response(
@@ -5547,7 +5824,7 @@ async fn query_endpoint_answers_an_explain_load_statement_as_rows() {
         assert_eq!(validate["inputs"][0]["node"], "CsvSource", "{physical}");
         assert_eq!(explain_tree(&body, "logical")["node"], "FragmentWrite");
         assert_eq!(explain_plan_rows(&body, "route"), ["engine"], "{body}");
-        assert_eq!(explain_plan_rows(&body, "explain_version"), ["8"], "{body}");
+        assert_eq!(explain_plan_rows(&body, "explain_version"), ["9"], "{body}");
     }
     assert_eq!(
         main_head_commit_id(&app).await,
@@ -5887,7 +6164,6 @@ async fn load_endpoint_loads_into_existing_branch() {
     // The canonical bulk-load endpoint (RFC-009), with no deprecation signal.
     let (_temp, app) = app_for_loaded_graph().await;
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -6543,6 +6819,7 @@ async fn remote_branch_list_create_merge_flow_works() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Zoe", "age": 33 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, change_body) = json_response(
@@ -6847,6 +7124,7 @@ async fn branch_merge_delete_branch_retires_parent_with_live_child() {
         name: Some("insert_person".to_string()),
         params: Some(json!({ "name": "Zoe", "age": 33 })),
         branch: Some("feature".to_string()),
+        from: None,
         settings: None,
     };
     let (change_status, _) = json_response(
@@ -6993,9 +7271,14 @@ async fn branch_merge_delete_branch_refusal_is_non_fatal() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial(branch_merge_pre_return)]
-async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_slow_reads() {
-    use omnigraph::seams::catalog::BRANCH_DELETE_PRE_TOMBSTONE;
-    for compound in [false, true] {
+async fn delete_failure_preserves_receipt_and_write_capacity_under_slow_reads_issue_1774() {
+    use omnigraph::seams::catalog::{BRANCH_DELETE_POST_TOMBSTONE, BRANCH_DELETE_PRE_TOMBSTONE};
+    for (seam, compound, effects) in [
+        (&BRANCH_DELETE_PRE_TOMBSTONE, false, "none"),
+        (&BRANCH_DELETE_PRE_TOMBSTONE, true, "none"),
+        (&BRANCH_DELETE_POST_TOMBSTONE, false, "partial"),
+        (&BRANCH_DELETE_POST_TOMBSTONE, true, "partial"),
+    ] {
         let temp = init_loaded_graph().await;
         let graph = graph_path(temp.path());
         let workload = omnigraph_server::workload::WorkloadController::with_limits(
@@ -7044,7 +7327,7 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
         assert_eq!(held_read.status(), StatusCode::OK);
         assert_eq!(operations.snapshot().active_reads, 1);
         let (status, output) = {
-            let _before_any_effect = BRANCH_DELETE_PRE_TOMBSTONE.fire_always();
+            let _fault = seam.fire_always();
             if compound {
                 json_response(
                     &app,
@@ -7075,6 +7358,10 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
                 output["branch_delete_error_details"]["code"], "bad_request",
                 "the injected seam failure is a manifest error: {output}"
             );
+            assert_eq!(
+                output["branch_delete_error_details"]["disposition"]["effects"], effects,
+                "{output}"
+            );
             assert!(
                 !output["commit"]["graph_commit_id"]
                     .as_str()
@@ -7083,11 +7370,11 @@ async fn pre_effect_delete_failure_preserves_receipt_and_write_capacity_under_sl
             );
         } else {
             assert_eq!(status, StatusCode::BAD_REQUEST, "{output}");
-            assert_eq!(output["disposition"]["effects"], "none", "{output}");
+            assert_eq!(output["disposition"]["effects"], effects, "{output}");
         }
         assert!(
             !operations.snapshot().closed,
-            "a failure proven before the delete's first effect closes nothing"
+            "a delete failure whose effects the engine names closes nothing"
         );
         assert_eq!(workload.snapshot().ingress_count, 0);
         let (status, sentinel) = json_response(
@@ -7344,6 +7631,7 @@ async fn change_long_lived_handle_refreshes_before_preparing_write() {
                     name: Some("set_age".to_string()),
                     params: Some(json!({ "name": "Alice", "age": 33 })),
                     branch: Some("main".to_string()),
+                    from: None,
                     settings: None,
                 })
                 .unwrap(),
@@ -7388,6 +7676,7 @@ async fn change_concurrent_inserts_same_key_serialize_without_409() {
                 name: Some("insert_person".to_string()),
                 params: Some(json!({ "name": format!("racer-{i}"), "age": i as i32 })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7650,6 +7939,7 @@ async fn change_concurrent_updates_same_key_all_commit_by_rerunning_issue_1331()
                 name: Some("set_age".to_string()),
                 params: Some(json!({ "name": "Alice", "age": target_age })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7739,6 +8029,7 @@ query insert_c($name: String) {
                 name: Some("insert_p".to_string()),
                 params: Some(json!({ "name": format!("p-{i}"), "age": i as i32 })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7758,6 +8049,7 @@ query insert_c($name: String) {
                 name: Some("insert_c".to_string()),
                 params: Some(json!({ "name": format!("c-{i}") })),
                 branch: Some("main".to_string()),
+                from: None,
                 settings: None,
             })
             .unwrap();
@@ -7893,7 +8185,6 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             barrier.wait().await;
 
             let body = serde_json::to_vec(&IngestRequest {
-                check: None,
                 data: format!(
                     "{{\"type\":\"Person\",\"data\":{{\"name\":\"flooder-{i}\",\"age\":{i}}}}}\n"
                 ),
@@ -7968,6 +8259,306 @@ async fn ingest_per_actor_admission_cap_returns_429() {
             results[*i].1,
         );
     }
+}
+
+/// The mutation routes take `from`: a missing branch is created from it before
+/// the write, a named head covers that create, and the answer says what
+/// happened. Without `from` it is a 404, and every refusal leaves no branch.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_with_from_creates_a_missing_branch() {
+    fn mutate_request(body: &Value, expected_commit: Option<&str>) -> Request<Body> {
+        let path = if expected_commit.is_some() {
+            "/mutate/if-graph-commit"
+        } else {
+            "/mutate"
+        };
+        let mut builder = Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g(path))
+            .method(Method::POST)
+            .header("content-type", "application/json");
+        if let Some(commit_id) = expected_commit {
+            builder = builder.header("omnigraph-if-graph-commit", commit_id);
+        }
+        builder
+            .body(Body::from(serde_json::to_vec(body).unwrap()))
+            .unwrap()
+    }
+    fn insert(name: &str, branch: &str, from: Option<&str>) -> Value {
+        let mut body = json!({
+            "query": MUTATION_QUERIES,
+            "name": "insert_person",
+            "params": { "name": name, "age": 33 },
+            "branch": branch,
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        body
+    }
+    async fn main_head(app: &axum::Router) -> String {
+        let (status, out) = json_response(
+            app,
+            Request::builder()
+                .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+                .uri(g("/query"))
+                .method(Method::POST)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "query": FIND_PERSON_GQ,
+                        "params": { "name": "Alice" },
+                        "branch": "main",
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        out["graph_commit_id"].as_str().unwrap().to_string()
+    }
+
+    let (temp, app) = app_for_loaded_graph().await;
+
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Zoe", "review", None), None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"],
+        "branch 'review' not found; pass `from` to create it"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Zoe", "review", Some("main")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "review");
+    assert_eq!(body["branch_created"], true);
+    assert_eq!(body["base_branch"], "main");
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Yan", "review", Some("main")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], false);
+    assert_eq!(body["base_branch"], "main");
+
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Xia", "review", None), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        (body.get("base_branch"), &body["branch_created"]),
+        (Some(&Value::Null), &json!(false)),
+        "a mutation's answer carries both fields when its request named no base: {body}"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&json!({ "query": "branch create b9" }), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.get("base_branch").is_none() && body.get("branch_created").is_none(),
+        "a statement's answer carries neither field: {body}"
+    );
+    let (status, body) = json_response(
+        &app,
+        mutate_request(
+            &json!({ "query": "branch create b10", "from": "main" }),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(
+        body["error"],
+        "a statement takes no base branch; `from` applies to a mutation declaration"
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Wes", "solo", Some("solo")), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot be its own base"),
+        "{body}"
+    );
+    let (status, body) = json_response(
+        &app,
+        mutate_request(
+            &json!({
+                "query": "query propose($name: String, $age: I32) as commit {\n    insert Person { name: $name, age: $age }\n}",
+                "params": { "name": "Vik", "age": 33 },
+                "branch": "proposal",
+                "from": "main",
+            }),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("a base branch applies only to a mutation that publishes"),
+        "{body}"
+    );
+    let read = |from: Option<&str>| {
+        let mut body = json!({
+            "query": FIND_PERSON_GQ,
+            "params": { "name": "Alice" },
+            "branch": "reader",
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        mutate_request(&body, None)
+    };
+    let (status, body) = json_response(&app, read(Some("main"))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body["error"]
+            .as_str()
+            .unwrap()
+            .contains("called on a read query"),
+        "a read declaration is refused before its base creates a branch: {body}"
+    );
+    let (status, body) = json_response(&app, read(None)).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(
+        body["error"], "branch 'reader' not found",
+        "the hint is for a mutation, which a base would let through"
+    );
+
+    let head = main_head(&app).await;
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Uma", "cond", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["branch_created"], true);
+    let (status, body) =
+        json_response(&app, mutate_request(&insert("Tom", "main", None), None)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Sam", "late", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    assert_eq!(body["disposition"]["effects"], "none");
+    let error: ErrorOutput = serde_json::from_value(body).unwrap();
+    let failure = error.precondition_failure.unwrap();
+    assert_eq!(
+        failure.branch.as_deref(),
+        Some("main"),
+        "while the branch does not exist, the head compared is the base's"
+    );
+    assert_eq!(failure.expected, head);
+    assert_eq!(
+        failure.actual.as_deref(),
+        Some(main_head(&app).await.as_str())
+    );
+
+    let (status, body) = json_response(
+        &app,
+        mutate_request(&insert("Ray", "cond", Some("main")), Some(&head)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+    let error: ErrorOutput = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        error.precondition_failure.unwrap().branch.as_deref(),
+        Some("cond"),
+        "once the branch exists, the head compared is its own"
+    );
+
+    let db = Omnigraph::open(graph_path(temp.path()).to_str().unwrap())
+        .await
+        .unwrap();
+    let mut branches = db.branch_list().await.unwrap();
+    branches.sort();
+    assert_eq!(branches, ["b9", "cond", "main", "review"]);
+}
+
+/// A request that names `from` needs `branch_create` from it to its branch
+/// whether or not the branch exists, and the handler asks before admission:
+/// with no admission slot to take, a denial is still 403.
+#[tokio::test(flavor = "multi_thread")]
+async fn mutate_with_from_asks_the_creation_grant_whatever_the_branch() {
+    let temp = init_loaded_graph().await;
+    let graph = graph_path(temp.path());
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    db.branch_create_from(ReadTarget::branch("main"), "feature")
+        .await
+        .unwrap();
+    let policy_path = temp.path().join("policy.yaml");
+    fs::write(&policy_path, POLICY_YAML).unwrap();
+    let policy =
+        omnigraph_server::PolicyEngine::load_graph(&policy_path, graph.to_string_lossy().as_ref())
+            .unwrap();
+    let no_admission_slot = omnigraph_server::workload::WorkloadController::new(0, 1_000_000_000);
+    let app = build_app(AppState::new_single(
+        graph.to_string_lossy().to_string(),
+        db,
+        vec![("act-bruno".to_string(), "team-token".to_string())],
+        Some(policy),
+        no_admission_slot,
+    ));
+    let request = |branch: &str, from: Option<&str>| {
+        let mut body = json!({
+            "query": MUTATION_QUERIES,
+            "name": "insert_person",
+            "params": { "name": "Zoe", "age": 33 },
+            "branch": branch,
+        });
+        if let Some(from) = from {
+            body["from"] = json!(from);
+        }
+        Request::builder()
+            .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+            .uri(g("/mutate"))
+            .method(Method::POST)
+            .header("authorization", "Bearer team-token")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(&body).unwrap()))
+            .unwrap()
+    };
+
+    for branch in ["feature", "fresh"] {
+        let (status, body) = json_response(&app, request(branch, Some("main"))).await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{branch}: `act-bruno` may change unprotected branches and create none: {body}"
+        );
+        assert_eq!(body["disposition"]["effects"], "none", "{branch}: {body}");
+    }
+    let (status, body) = json_response(&app, request("feature", None)).await;
+    assert_eq!(
+        status,
+        StatusCode::TOO_MANY_REQUESTS,
+        "without a base `act-bruno` may change `feature`, so the request reaches admission: {body}"
+    );
+
+    let db = Omnigraph::open(graph.to_str().unwrap()).await.unwrap();
+    let mut branches = db.branch_list().await.unwrap();
+    branches.sort();
+    assert_eq!(branches, ["feature", "main"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -8780,7 +9371,6 @@ async fn merge_dry_run_conflict_matches_the_merge_409() {
 
 async fn load_commit(app: &axum::Router, ndjson: &str) -> String {
     let request = IngestRequest {
-        check: None,
         branch: Some("main".to_string()),
         from: None,
         mode: LoadMode::Replace,
@@ -8815,6 +9405,228 @@ async fn get_json(app: &axum::Router, uri: String) -> (StatusCode, Value) {
             .unwrap(),
     )
     .await
+}
+
+/// Consume leased frames like an HTTP client. Collecting Bytes handles
+/// until EOF would keep every frame credit and prevent forward progress.
+async fn change_bytes(app: &axum::Router, uri: String) -> Vec<u8> {
+    let request = Request::builder()
+        .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
+        .uri(uri)
+        .body(Body::empty())
+        .unwrap();
+    change_response_bytes(app, request).await
+}
+
+async fn change_response_bytes(app: &axum::Router, request: Request<Body>) -> Vec<u8> {
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], "application/json");
+    let mut stream = response.into_body().into_data_stream();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = stream.try_next().await.unwrap() {
+        assert!(!chunk.is_empty() && chunk.len() <= omnigraph::db::EXPORT_CHUNK_MAX_BYTES);
+        bytes.extend_from_slice(&chunk);
+    }
+    bytes
+}
+
+/// Compare the exact HTTP representation with the collecting DTOs. Neither
+/// page boundaries nor empty blocks may depend on the chunk writer.
+#[tokio::test(flavor = "multi_thread")]
+async fn commit_changes_and_change_feed_stream_the_collecting_dtos() {
+    use omnigraph::changes::{ChangeFeedPosition, ChangeFeedRequest, ChangeFeedScope};
+    use omnigraph::db::EXPORT_CHUNK_MAX_BYTES;
+    use omnigraph_server::api;
+
+    let rows = |size, payload: Option<&str>| {
+        let key = "base64:\"[]\nλ";
+        [
+            json!({"type":"Document","data":{"title":key,"content":repeated_zero_blob_input(size)}}),
+            json!({"type":"Document","data":{"title":"peer"}}),
+            json!({"edge":"Attachment","id":"attachment-1","from":key,"to":"peer","data":{"payload":payload}}),
+        ].map(|v|v.to_string()).join("\n")
+    };
+    let n = 4 * 1024 * 1024;
+    let (temp, app) = app_for_blob_http_data(&rows(n + 1, None)).await;
+    let (status, branch) = json_response(
+        &app,
+        json_post("/mutate", &json!({"query":"branch create frozen"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{branch}");
+    let origin = main_head_commit_id(&app).await;
+    let (status, start) = get_json(&app, g("/changes?start=now")).await;
+    assert_eq!(status, StatusCode::OK);
+    let commit = load_commit(&app, &rows(n + 3, Some("base64:"))).await;
+    let db = Omnigraph::open(graph_path(temp.path()).to_str().unwrap())
+        .await
+        .unwrap();
+    let scope = ChangeFeedScope::default();
+    let lineage = SessionSettings::default().change_lineage();
+
+    // Refusing the very first chunk must stop the writer. Reselect the
+    // same page with its original request before trying again.
+    let mut calls = 0;
+    let failure = api::write_commit_changes(
+        db.prepare_commit_changes(&commit, &scope, None, Some(1), None, lineage)
+            .await
+            .unwrap(),
+        |chunk| {
+            calls += 1;
+            assert_eq!(chunk.len(), EXPORT_CHUNK_MAX_BYTES);
+            std::future::ready(Err(omnigraph::error::OmniError::Io(std::io::Error::other(
+                "cancel",
+            ))))
+        },
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(failure, omnigraph::error::OmniError::Io(_)));
+    assert_eq!(calls, 1);
+
+    let mut token = None;
+    let mut position = ChangeFeedPosition::Cursor(start["cursor"].as_str().unwrap().to_owned());
+    for first in [true, false] {
+        let mut bytes = Vec::new();
+        let mut emit = |chunk: Vec<u8>| {
+            assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+            bytes.extend_from_slice(&chunk);
+            std::future::ready(Ok(()))
+        };
+        let page = db
+            .commit_changes_page(&commit, &scope, token.as_deref(), Some(1), None)
+            .await
+            .unwrap();
+        let expected = api::commit_changes_output(&page);
+        assert_eq!(expected.changes.len(), 1);
+        assert_eq!(expected.next_page_token.is_some(), first);
+        api::write_commit_changes(
+            db.prepare_commit_changes(&commit, &scope, token.as_deref(), Some(1), None, lineage)
+                .await
+                .unwrap(),
+            &mut emit,
+        )
+        .await
+        .unwrap();
+        assert_eq!(bytes.len() > 8 * 1024 * 1024, first);
+        assert!(bytes == serde_json::to_vec(&expected).unwrap());
+        let suffix = token
+            .as_ref()
+            .map(|t| format!("&page_token={t}"))
+            .unwrap_or_default();
+        assert!(
+            bytes
+                == change_bytes(
+                    &app,
+                    g(&format!("/commits/{commit}/changes?limit=1{suffix}"))
+                )
+                .await
+        );
+        token = expected.next_page_token;
+
+        let request = ChangeFeedRequest {
+            branch: Some("main".into()),
+            position: position.clone(),
+            scope: scope.clone(),
+            max_changes: Some(1),
+            max_bytes: None,
+            max_commits: None,
+        };
+        let expected =
+            api::change_feed_output(&db.poll_change_feed(request.clone()).await.unwrap());
+        assert_eq!(expected.next_page_token.is_some(), first);
+        assert_eq!(expected.cursor.is_some(), !first);
+        let selected = db
+            .prepare_change_feed(request, &mut |_| true, lineage)
+            .await
+            .unwrap();
+        bytes.clear();
+        api::write_change_feed(selected, |chunk| {
+            assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+            bytes.extend_from_slice(&chunk);
+            std::future::ready(Ok(()))
+        })
+        .await
+        .unwrap();
+        assert!(bytes == serde_json::to_vec(&expected).unwrap());
+        let start = match &position {
+            ChangeFeedPosition::Cursor(t) => format!("cursor={t}"),
+            ChangeFeedPosition::PageToken(t) => format!("page_token={t}"),
+            _ => unreachable!(),
+        };
+        assert!(bytes == change_bytes(&app, g(&format!("/changes?limit=1&{start}"))).await);
+        if let Some(next) = expected.next_page_token {
+            position = ChangeFeedPosition::PageToken(next);
+        }
+    }
+    use omnigraph::changes::{GraphDiffRequest, GraphDiffSides};
+    for (route, statement, sides) in [
+        (
+            format!("/diff?from={origin}&to=main"),
+            format!(r#"branch diff "{origin}" to main"#),
+            GraphDiffSides::Between {
+                from: origin.clone(),
+                to: "main".into(),
+            },
+        ),
+        (
+            "/branches/diff?source=main&target=frozen".to_owned(),
+            "branch diff main into frozen".to_owned(),
+            GraphDiffSides::Branch {
+                source: "main".into(),
+                target: "frozen".into(),
+            },
+        ),
+    ] {
+        let mut request = GraphDiffRequest {
+            sides,
+            scope: scope.clone(),
+            max_changes: Some(1),
+            page_token: None,
+            max_bytes: None,
+        };
+        for first in [true, false] {
+            let diff = db.diff_page(&request).await.unwrap();
+            let expected = api::diff_output(&diff);
+            assert_eq!(expected.to_commit_id, commit);
+            assert_eq!(expected.from_commit_id, origin);
+            assert_eq!(expected.changes.len(), 1);
+            assert_eq!(expected.next_page_token.is_some(), first);
+            let expected_bytes = serde_json::to_vec(&expected).unwrap();
+            assert_eq!(expected_bytes.len() > 8 * 1024 * 1024, first);
+            let plan = db.prepare_diff_page(&request, None, lineage).await.unwrap();
+            assert_eq!(plan.has_deferred_images(), first);
+            let mut wire = Vec::new();
+            api::write_diff(plan, |chunk| {
+                assert!(!chunk.is_empty() && chunk.capacity() <= EXPORT_CHUNK_MAX_BYTES);
+                wire.extend_from_slice(&chunk);
+                std::future::ready(Ok(()))
+            })
+            .await
+            .unwrap();
+            assert!(wire == expected_bytes);
+            let suffix = request
+                .page_token
+                .as_ref()
+                .map(|t| format!("&page_token={t}"))
+                .unwrap_or_default();
+            assert!(
+                change_bytes(&app, g(&format!("{route}&limit=1{suffix}"))).await == expected_bytes
+            );
+            let after = request
+                .page_token
+                .as_ref()
+                .map(|t| format!(r#" after page "{t}""#))
+                .unwrap_or_default();
+            let query = format!("{statement}{after} limit 1");
+            let http =
+                change_response_bytes(&app, json_post("/query", &json!({"query":query}))).await;
+            let rows = api::branch_diff_read_output(&diff).unwrap();
+            assert!(http == serde_json::to_vec(&rows).unwrap(), "{query}");
+            request.page_token = expected.next_page_token;
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -9032,8 +9844,15 @@ async fn commit_changes_limit_bounds_and_token_rejections() {
 
     let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=0"))).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
+    let (status, body) =
+        get_json(&app, g(&format!("/commits/{commit_id}/changes?limit=8193"))).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(body["code"], "payload_too_large");
+    assert_eq!(body["disposition"]["action"], "fix");
+    assert_eq!(
+        body["resource_limit"],
+        json!({"resource":"commit_changes_page_changes","limit":8192,"actual":8193})
+    );
 
     let (status, rejected) = get_json(
         &app,
@@ -9237,8 +10056,7 @@ node Document {
     // Abandoning delivery does not advance a checkpoint. Replaying its exact
     // token returns the complete wide change again, then continuation visits
     // every authored change exactly once in the completed checkpoint walk.
-    let (status, resumed) = get_json(&app, wide_uri).await;
-    assert_eq!(status, StatusCode::OK);
+    let resumed: Value = serde_json::from_slice(&change_bytes(&app, wide_uri).await).unwrap();
     assert_eq!(resumed["blocks"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["blocks"][0]["changes"].as_array().unwrap().len(), 1);
     assert_eq!(resumed["blocks"][0]["cause"]["graph_commit_id"], commit_id);

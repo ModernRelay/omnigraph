@@ -1,4 +1,4 @@
-//! RFC-025 pre-activation decision instrument for checkpoint-registry access.
+//! Access costs for the rejected checkpoint registry (ADR 0025).
 //!
 //! This is deliberately a production-neutral Lance fixture.  It models the
 //! proposed checkpoint name, header, table, and GC-boundary rows in an isolated
@@ -176,7 +176,7 @@ impl RetentionFixture {
         };
         let dataset = Dataset::write(reader, &uri, Some(params))
             .await
-            .unwrap_or_else(|error| panic!("failed to create RFC-025 fixture at {uri}: {error}"));
+            .unwrap_or_else(|error| panic!("failed to create ADR 0025 fixture at {uri}: {error}"));
 
         Self {
             uri,
@@ -221,7 +221,7 @@ impl RetentionFixture {
             .execute_reader(Box::new(reader))
             .await
             .unwrap_or_else(|error| {
-                panic!("RFC-025 fixture publish at depth {next_depth} failed: {error}")
+                panic!("ADR 0025 fixture publish at depth {next_depth} failed: {error}")
             });
         assert_eq!(stats.num_inserted_rows, 2);
         assert_eq!(stats.num_updated_rows, 1);
@@ -232,7 +232,7 @@ impl RetentionFixture {
     async fn compact(&mut self) {
         compact_files(&mut self.dataset, CompactionOptions::default(), None)
             .await
-            .unwrap_or_else(|error| panic!("RFC-025 fixture compaction failed: {error}"));
+            .unwrap_or_else(|error| panic!("ADR 0025 fixture compaction failed: {error}"));
     }
 
     async fn create_authority_indices(&mut self) {
@@ -246,7 +246,7 @@ impl RetentionFixture {
                 .name(name.to_string())
                 .replace(true)
                 .await
-                .unwrap_or_else(|error| panic!("RFC-025 {column} BTREE creation failed: {error}"));
+                .unwrap_or_else(|error| panic!("ADR 0025 {column} BTREE creation failed: {error}"));
         }
     }
 
@@ -299,7 +299,7 @@ impl RetentionFixture {
         let session = Arc::new(Session::default());
         let dataset = open_tracked_lance_dataset(&self.uri, session, &tracker)
             .await
-            .unwrap_or_else(|error| panic!("tracked RFC-025 open failed: {error}"));
+            .unwrap_or_else(|error| panic!("tracked ADR 0025 open failed: {error}"));
 
         let cold = execute_operation(&dataset, operation).await;
         let cold_io = tracker.incremental_stats();
@@ -346,7 +346,7 @@ fn checkpoint_name(index: usize) -> String {
     format!("checkpoint-{index:02}")
 }
 
-/// Test-only reference contract for RFC-025's eventual checkpoint-name-v1
+/// Test-only reference contract for the proposed checkpoint-name-v1
 /// normalizer.  Identity is deliberately ASCII and case-sensitive: successful
 /// normalization returns the input unchanged, so no case folding or Unicode
 /// equivalence can collapse two authority keys.
@@ -1422,7 +1422,7 @@ async fn s3_checkpoint_retention_matrix_is_exact_and_records_the_current_no_go()
     );
     let (store, path) = lance_io::object_store::ObjectStore::from_uri(&base_uri)
         .await
-        .expect("configured RFC-025 S3/RustFS fixture prefix must resolve");
+        .expect("configured ADR 0025 S3/RustFS fixture prefix must resolve");
     run_with_cleanup(
         async {
             let curve = run_matrix(&base_uri, &DEFAULT_DEPTHS, StorageBackend::S3).await;
@@ -1433,7 +1433,7 @@ async fn s3_checkpoint_retention_matrix_is_exact_and_records_the_current_no_go()
                 .await
                 .map_err(|error| error.to_string())
         },
-        "configured RFC-025 S3/RustFS fixture cleanup must succeed",
+        "configured ADR 0025 S3/RustFS fixture cleanup must succeed",
     )
     .await;
 }
@@ -1442,7 +1442,7 @@ async fn s3_checkpoint_retention_matrix_is_exact_and_records_the_current_no_go()
 /// across both physical layouts and all index states at 10/100/1,000 real
 /// Lance commits, so it remains outside the every-PR test path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "RFC-025 decision instrument: thousands of real Lance commits"]
+#[ignore = "instrument: ADR 0025 decision instrument: thousands of real Lance commits"]
 async fn local_checkpoint_retention_matrix_at_one_thousand_commits() {
     let dir = tempfile::tempdir().unwrap();
     let base_uri = dir.path().join("rfc025-retention-cost-decision");

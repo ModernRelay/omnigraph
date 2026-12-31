@@ -77,7 +77,7 @@ send `"dry_run": true` in the JSON body. Unknown JSON request fields and
 branch selectors return `400`. Older servers can ignore them and write to `main`.
 
 Every request to a graph, registry or deployment route must carry exactly one
-`Omnigraph-Http-Api: 0.15` header; a missing, repeated or other value is
+`Omnigraph-Http-Api: 1` header; a missing, repeated or other value is
 refused with `400 api_contract_mismatch` before graph access. Responses carry
 the same header. `/healthz`, `/readyz` and `/openapi.json` need none. Upgrade
 the CLI, server and HTTP clients together.
@@ -85,9 +85,10 @@ the CLI, server and HTTP clients together.
 There is no schema-apply route: change a served graph's schema with
 `cluster plan`/`cluster apply`.
 
-Canonical `/query` JSON includes the graph commit pinned with its rows when the
-read snapshot has an effective graph head; a fresh pre-commit graph can omit it. Exact
-write receipts and conditional semantics are summarized in
+Canonical `/query` JSON reports `columns` in projection order and includes the graph commit
+pinned with its rows when the read snapshot has an effective graph head. The CLI rejects
+responses with a mismatched `row_count` or row fields outside `columns`. Null fields may
+be omitted. Exact write receipts and conditional semantics are summarized in
 [commit changes and feeds](changes.md). Blob delivery is in [Blob values](blobs.md).
 
 Canonical `/query` accepts `branch list` and the branch reads `branch diff`,
@@ -95,8 +96,8 @@ Canonical `/query` accepts `branch list` and the branch reads `branch diff`,
 create`, `branch delete`, `branch merge`, `commit publish` and `commit drop`
 with no request target, name or params, and `load csv` with the request
 `branch` as its target. Branch and commit statements return branch outcomes, not ordinary data-mutation receipts; see
-[branch statements](changes.md#branch-statements). `/schema` reports the graph's
-physical `system_columns`; GQ uses `@id`/`@src`/`@dst`.
+[branch statements](changes.md#branch-statements). `/schema` reports `schema_source`,
+physical `system_columns` and read-only `catalogue_source`. GQ uses `@id`/`@src`/`@dst`.
 
 `/readyz` is unauthenticated and contains no graph names. It identifies the
 applied revision this process booted from, reports `ready: false`/HTTP 503 while
@@ -205,7 +206,9 @@ A stored read needs
 `change`. A denied and unknown stored-query name both appear as `404` to a
 caller lacking `invoke_query`. A load needs `change` on the destination. For
 a missing destination, `from` also requires `branch_create` from the base to
-the new branch, even for `--check`. A merge with `delete_branch` needs
+the new branch, even for `--check`. A mutation that names `from` requires
+`branch_create` from the base to its branch whether or not the branch exists,
+unless that branch is `main`. A merge with `delete_branch` needs
 `branch_delete` for cleanup (a denied deletion leaves the merge successful).
 
 ## Declare and test policy

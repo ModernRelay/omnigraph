@@ -20,10 +20,10 @@ formats! {
     }
 
     bound("plan.bound", "omnigraph-planner", Artifact("saved bound plan"), Json("bound_plan_version"), Immutable) {
-        V11 = 11 => ["load"], ["save"], [Specimen];
+        V12 = 12 => ["load"], ["save"], [Specimen];
     }
     replay("plan.replay", "omnigraph-planner", Artifact("replay envelope"), Json("replay_version"), Immutable) {
-        V1 = 1 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     rules("plan.rules", "omnigraph-planner", Nested("plan.replay"), Json("rules_version"), Immutable) {
         V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];

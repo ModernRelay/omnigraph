@@ -1,0 +1,108 @@
+# issue: none
+# notes: Three consecutive inserts, the fourteenth to the sixteenth after the seed, each lose their acknowledgement
+# notes: and their read-back. Each answers in doubt, each landed, and the same handle reads each one right after.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- loop $i 1 14
+--- mutate
+query add($name: String, $n: I32) {
+    insert Person { name: $name, age: $n }
+}
+--- params
+{"name": "p${i}", "n": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query add_d1() { insert Person { name: "d1", age: 101 } }
+--- expect error: outcome is in doubt
+
+--- query
+query after_d1() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 15}
+--- expect shape
+n: I64
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query add_d2() { insert Person { name: "d2", age: 102 } }
+--- expect error: outcome is in doubt
+
+--- query
+query after_d2() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 16}
+--- expect shape
+n: I64
+
+--- seam
+at: publish.post_merge_pre_ack
+occurrence: 1
+action: fail
+scope: next_step
+--- seam
+at: publish.read_back
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+query add_d3() { insert Person { name: "d3", age: 103 } }
+--- expect error: outcome is in doubt
+
+--- query
+query after_d3() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 17}
+--- expect shape
+n: I64
+
+--- mutate
+query add_last() { insert Person { name: "last", age: 104 } }
+--- expect affected: nodes=1 edges=0
+
+--- restart
+
+--- query
+query cold() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 18}
+--- expect shape
+n: I64

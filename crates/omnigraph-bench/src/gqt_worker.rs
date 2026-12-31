@@ -4,7 +4,7 @@ use std::io::{BufReader, BufWriter};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, Receiver};
 
-use crate::gqt_case::BoundGqt as ValidatedCase;
+use crate::gqt_case::BoundGqt;
 use crate::gqt_protocol::{
     ChildFrameV2, ParentFrameV2, WORKER_PROTOCOL_VERSION, WorkerRequestV2, WorkerStageV1,
     digest_worker_executable, read_frame, validate_protocol_version, write_frame,
@@ -190,7 +190,7 @@ async fn execute_request(
     }
 }
 
-fn validate_worker_case(request: &WorkerRequestV2) -> RunnerResult<ValidatedCase> {
+fn validate_worker_case(request: &WorkerRequestV2) -> RunnerResult<BoundGqt> {
     request
         .execution
         .validate(&request.case)

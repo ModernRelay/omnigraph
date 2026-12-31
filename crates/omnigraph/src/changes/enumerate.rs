@@ -5,16 +5,15 @@
 //! pinned endpoints. Logical operation is defined only by the two
 //! graph-visible states: absent/present classifies inserts and deletes, and a
 //! typed structural image comparison classifies updates while suppressing
-//! physical no-ops. Blob columns compare payload-free by physical descriptor
-//! identity, with an exact payload byte-compare only on a descriptor tie, so
-//! compaction cannot surface phantom updates.
+//! physical no-ops. Blob descriptors can decide equality directly. Different
+//! placements of an equal positive length require an exact byte comparison.
 //!
 //! Emission order within a block is frozen as
 //! `(entity kind: nodes first, opaque type identity, id, operation rank)`;
 //! the continuation key inside a page token names a position in that order.
 
 use lance::Dataset;
-use omnigraph_compiler::SystemColumns;
+use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 use omnigraph_compiler::settings::ChangeLineage;
 
 use super::candidate_scan::{CandidatePlan, EmitSource};
@@ -22,16 +21,13 @@ use super::model::{
     COMMIT_CHANGES_MAX_BYTES, ChangeEntityKind, ChangeFeedScope, ChangeOpKind, EntityEndpoints,
     EntityImage, GraphEntityChange, GraphTypeRef,
 };
-use super::row_compare::{
-    OrderedRows, RawRow, ScanTargets, rows_equal_across_vintages, user_schema_fingerprint,
-};
+use super::row_compare::{OrderedRows, RawRow, ScanTargets, rows_equal, user_schema_fingerprint};
 use super::token::{cursor_rejected, opaque_type_id};
 use super::{changed_table_intervals, parse_table_key};
-use crate::db::DatasetEntry;
 use crate::db::Snapshot;
 use crate::db::commit_graph::GraphCommit;
-use crate::db::logical_row_image;
 use crate::db::manifest::system_columns_at_image;
+use crate::db::{ImageBlobs, prepare_row_image};
 use crate::error::{OmniError, Result};
 use crate::seams::{decide_seam, fail};
 use crate::table_store::TableStore;
@@ -124,38 +120,183 @@ pub(crate) enum CommitEnumeration {
     Exhausted { required_bytes: u64 },
 }
 
-/// Materialize the exact logical image for one row entering the page: the
-/// commit-era flat row image with the logical `id` hoisted out and, for
-/// edges, `src`/`dst` hoisted into public `{from, to}` endpoints. This is the
-/// only place Blob payloads are read for emitted changes. Each managed Blob
-/// column takes one batched read of this row alone: the page admits one change
-/// at a time against its byte budget, so reading the next rows' payloads ahead
-/// could fetch values a closed page discards.
+/// The SDK's Serialize implementation owns the byte budget. Count the
+/// ordinary fields with that exact encoder, then add the known lengths of
+/// the base64 suffixes. Neither operation allocates a serialized change.
+#[derive(Default)]
+struct EncodedSize(u64);
+impl std::io::Write for EncodedSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 = self
+            .0
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| std::io::Error::other("change image size exceeds u64"))?;
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct PendingImage {
+    image: EntityImage,
+    blobs: ImageBlobs,
+}
+
+pub(crate) struct PendingChange {
+    change: GraphEntityChange,
+    // The exact charge used for packing. This includes both placeholders
+    // and their padded base64 suffixes, even for a solo oversized change.
+    pub(super) encoded_bytes: u64,
+    before: ImageBlobs,
+    after: ImageBlobs,
+}
+
+/// One entity change borrowed from a protected block. The image
+/// properties are available only through the complete JSON writer.
+pub struct ChangeView<'a> {
+    pub kind: ChangeEntityKind,
+    pub entity_type: &'a GraphTypeRef,
+    pub id: &'a str,
+    pub op: ChangeOpKind,
+    pub before: Option<ImageView<'a>>,
+    pub after: Option<ImageView<'a>>,
+}
+
+/// A block keeps its source versions alive while this view is borrowed.
+pub struct ImageView<'a> {
+    pub endpoints: Option<&'a EntityEndpoints>,
+    properties: &'a serde_json::Map<String, serde_json::Value>,
+    blobs: &'a ImageBlobs,
+}
+
+impl ImageView<'_> {
+    /// Emit a complete JSON object in bounded chunks. On error discard
+    /// the unfinished output and retry from the last complete page.
+    pub async fn write_properties<F, Fut>(
+        &self,
+        emit: &mut crate::db::JsonChunks<'_, F>,
+    ) -> Result<()>
+    where
+        F: FnMut(Vec<u8>) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<()>> + Send,
+    {
+        self.blobs.write_properties(self.properties, emit).await
+    }
+}
+
+impl PendingChange {
+    pub(super) fn view(&self) -> ChangeView<'_> {
+        fn image<'a>(image: &'a EntityImage, blobs: &'a ImageBlobs) -> ImageView<'a> {
+            ImageView {
+                endpoints: image.endpoints.as_ref(),
+                properties: &image.properties,
+                blobs,
+            }
+        }
+        ChangeView {
+            kind: self.change.kind,
+            entity_type: &self.change.entity_type,
+            id: &self.change.id,
+            op: self.change.op,
+            before: self
+                .change
+                .before
+                .as_ref()
+                .map(|side| image(side, &self.before)),
+            after: self
+                .change
+                .after
+                .as_ref()
+                .map(|side| image(side, &self.after)),
+        }
+    }
+
+    fn new(
+        kind: ChangeEntityKind,
+        entity_type: GraphTypeRef,
+        id: String,
+        op: ChangeOpKind,
+        before: Option<PendingImage>,
+        after: Option<PendingImage>,
+    ) -> Result<Self> {
+        let split = |value: Option<PendingImage>| match value {
+            Some(pending) => (Some(pending.image), pending.blobs),
+            None => (None, ImageBlobs::default()),
+        };
+        let (before, old) = split(before);
+        let (after, new) = split(after);
+        let change = GraphEntityChange {
+            kind,
+            entity_type,
+            id,
+            op,
+            before,
+            after,
+        };
+        let mut count = EncodedSize::default();
+        serde_json::to_writer(&mut count, &change)
+            .map_err(|error| OmniError::manifest_internal(error.to_string()))?;
+        let before_bytes = old.encoded_bytes()?;
+        let after_bytes = new.encoded_bytes()?;
+        let encoded_bytes = count
+            .0
+            .checked_add(before_bytes)
+            .and_then(|n| n.checked_add(after_bytes))
+            .ok_or_else(|| OmniError::manifest_internal("change image size exceeds u64"))?;
+        Ok(Self {
+            change,
+            encoded_bytes,
+            before: old,
+            after: new,
+        })
+    }
+
+    pub(crate) fn deferred_sides(&self) -> (bool, bool) {
+        (!self.before.is_empty(), !self.after.is_empty())
+    }
+
+    pub(super) async fn materialize(mut self) -> Result<GraphEntityChange> {
+        if let Some(image) = &mut self.change.before {
+            self.before.finish(&mut image.properties).await?;
+        }
+        if let Some(image) = &mut self.change.after {
+            self.after.finish(&mut image.properties).await?;
+        }
+        Ok(self.change)
+    }
+}
+
+/// Hoist the endpoint roles from this commit's schema. Keep large
+/// managed values lazy until the page admits the complete change.
 async fn emitted_image(
     dataset: &Dataset,
     raw: &RawRow,
     kind: ChangeEntityKind,
-    system_columns: SystemColumns,
-) -> Result<EntityImage> {
+) -> Result<PendingImage> {
     crate::instrumentation::record_change_image_materialized();
-    let mut properties = logical_row_image(dataset, &raw.slice, 0, system_columns.id).await?;
-    properties.remove(system_columns.id);
+    let (mut properties, blobs) =
+        prepare_row_image(dataset, &raw.slice, 0, SYSTEM_COLUMNS_V3.id).await?;
+    properties.remove(SYSTEM_COLUMNS_V3.id);
     let endpoints = if kind == ChangeEntityKind::Edge {
         let from = properties
-            .remove(system_columns.src)
+            .remove(SYSTEM_COLUMNS_V3.src)
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or_else(|| OmniError::manifest_internal("edge image is missing src"))?;
         let to = properties
-            .remove(system_columns.dst)
+            .remove(SYSTEM_COLUMNS_V3.dst)
             .and_then(|value| value.as_str().map(str::to_string))
             .ok_or_else(|| OmniError::manifest_internal("edge image is missing dst"))?;
         Some(EntityEndpoints { from, to })
     } else {
         None
     };
-    Ok(EntityImage {
-        properties,
-        endpoints,
+    Ok(PendingImage {
+        image: EntityImage {
+            properties,
+            endpoints,
+        },
+        blobs,
     })
 }
 
@@ -166,6 +307,23 @@ pub(crate) enum Emit {
 }
 
 impl Emit {
+    /// Two rows with a common id can only emit an update. Apply the
+    /// operation filter before a comparison that may read both Blobs.
+    pub(crate) async fn matches(
+        &self,
+        scope: &ChangeFeedScope,
+        parent: &Dataset,
+        child: &Dataset,
+    ) -> Result<bool> {
+        if !scope.wants_op(self.op()) {
+            return Ok(false);
+        }
+        match self {
+            Self::Update { before, after } => Ok(!rows_equal(parent, before, child, after).await?),
+            Self::Insert(_) | Self::Delete(_) => Ok(true),
+        }
+    }
+
     pub(crate) fn op(&self) -> ChangeOpKind {
         match self {
             Self::Insert(_) => ChangeOpKind::Insert,
@@ -176,15 +334,12 @@ impl Emit {
 }
 
 /// The next in-scope logical change in the ordered id merge, or `None` when
-/// both sides are exhausted. Equal rows and out-of-scope operations are
-/// consumed without image or payload work.
+/// both sides are exhausted. Excluded operations need no image or
+/// payload work. An in-scope update can require a byte comparison.
 pub(crate) async fn next_emit(
     from: &mut OrderedRows,
     to: &mut OrderedRows,
     scope: &ChangeFeedScope,
-    from_columns: SystemColumns,
-    to_columns: SystemColumns,
-    is_edge: bool,
 ) -> Result<Option<Emit>> {
     loop {
         let left_id = from.peek().await?.map(|row| row.id.clone());
@@ -202,26 +357,13 @@ pub(crate) async fn next_emit(
             (Some(_), Some(_)) => {
                 let left = from.pop().await?.expect("peeked row present");
                 let right = to.pop().await?.expect("peeked row present");
-                if rows_equal_across_vintages(
-                    from.dataset(),
-                    &left,
-                    to.dataset(),
-                    &right,
-                    from_columns,
-                    to_columns,
-                    is_edge,
-                )
-                .await?
-                {
-                    continue;
-                }
                 Emit::Update {
                     before: left,
                     after: right,
                 }
             }
         };
-        if !scope.wants_op(emit.op()) {
+        if !emit.matches(scope, from.dataset(), to.dataset()).await? {
             continue;
         }
         return Ok(Some(emit));
@@ -231,27 +373,21 @@ pub(crate) async fn next_emit(
 /// One paired table lifetime that survived the schema gate, with both pinned
 /// datasets already open (the same handles the scans consume, so a changed
 /// interval costs at most two opens per page).
-pub(crate) struct IntervalPlan {
+struct IntervalPlan {
     /// The published opaque type identity: the block ordering key, the
     /// continuation key, and `GraphTypeRef.id`, all one value.
     opaque_id: String,
     kind: ChangeEntityKind,
     type_name: String,
-    /// The paired manifest entries (begin/end version, branch, identity).
-    pub(crate) from_entry: DatasetEntry,
-    pub(crate) from_dataset: Dataset,
-    pub(crate) to_dataset: Dataset,
-    /// The system column spellings each side's image carries, resolved from
-    /// the image (RFC 0040 Historical reads); the two differ only across the
-    /// upgrade commit.
-    pub(crate) from_columns: SystemColumns,
-    pub(crate) to_columns: SystemColumns,
+    type_key: String,
+    from_dataset: Dataset,
+    to_dataset: Dataset,
     /// The candidate-pruning decision, computed by `plan_intervals` BEFORE the
     /// final post-open head witness. The adjacent transaction is referenced by
     /// the already-pinned child manifest, and `Some` stores the complete
     /// transaction-touched parent/child fragment plan so emission performs no
     /// later history lookup. `None` means the exact ordered merge.
-    pub(crate) candidate_plan: Option<CandidatePlan>,
+    candidate_plan: Option<CandidatePlan>,
 }
 
 /// Resolve the exceptional bounded digest position to its exact logical ID.
@@ -268,29 +404,11 @@ async fn resolve_digest_position(
     key: &ContinuationKey,
 ) -> Result<String> {
     debug_assert!(key.position.is_digest());
-    let mut left = OrderedRows::open(
-        plan.from_dataset.clone(),
-        Some(key.position.scan_after()),
-        plan.from_columns.id,
-    )
-    .await?;
-    let mut right = OrderedRows::open(
-        plan.to_dataset.clone(),
-        Some(key.position.scan_after()),
-        plan.to_columns.id,
-    )
-    .await?;
+    let after = Some(key.position.scan_after());
+    let mut left = OrderedRows::open(plan.from_dataset.clone(), after).await?;
+    let mut right = OrderedRows::open(plan.to_dataset.clone(), after).await?;
     let mut resolved: Option<String> = None;
-    while let Some(emit) = next_emit(
-        &mut left,
-        &mut right,
-        scope,
-        plan.from_columns,
-        plan.to_columns,
-        plan.kind == ChangeEntityKind::Edge,
-    )
-    .await?
-    {
+    while let Some(emit) = next_emit(&mut left, &mut right, scope).await? {
         let (id, operation_rank) = match &emit {
             Emit::Insert(row) | Emit::Delete(row) => (row.id.as_str(), emit.op().rank()),
             Emit::Update { after, .. } => (after.id.as_str(), emit.op().rank()),
@@ -392,19 +510,16 @@ async fn plan_intervals(
                 }
             }
             (Some(from), Some(to)) => {
-                let from_dataset = store.open_at_entry_verified(from).await?;
-                let to_dataset = store.open_at_entry_verified(to).await?;
-                let from_columns = system_columns_at_image(from_dataset.schema(), table_key)?;
-                let to_columns = system_columns_at_image(to_dataset.schema(), table_key)?;
-                if user_schema_fingerprint(
-                    &from_dataset,
-                    from_columns,
-                    crate::db::manifest::is_edge_table_key(table_key),
-                ) != user_schema_fingerprint(
-                    &to_dataset,
-                    to_columns,
-                    crate::db::manifest::is_edge_table_key(table_key),
-                ) {
+                let from_dataset = store
+                    .open_at_entry_verified(from)
+                    .await?
+                    .into_pin()
+                    .into_dataset();
+                let child_pin = store.open_at_entry_verified(to).await?;
+                let to_dataset = child_pin.pin().dataset();
+                system_columns_at_image(from_dataset.schema(), table_key)?;
+                system_columns_at_image(to_dataset.schema(), table_key)?;
+                if user_schema_fingerprint(&from_dataset) != user_schema_fingerprint(to_dataset) {
                     return Err(schema_boundary(graph_commit_id, table_key));
                 }
                 let (kind, type_name) = parse_table_key(table_key);
@@ -420,7 +535,7 @@ async fn plan_intervals(
                         from,
                         to,
                         &from_dataset,
-                        &to_dataset,
+                        &child_pin,
                         pair_rows_by_identity,
                     )
                     .await?
@@ -431,11 +546,9 @@ async fn plan_intervals(
                     opaque_id: opaque_type_id(schema_identity_domain, interval.identity),
                     kind,
                     type_name: type_name.to_string(),
-                    from_entry: from.clone(),
+                    type_key: from.type_key.clone(),
                     from_dataset,
-                    to_dataset,
-                    from_columns,
-                    to_columns,
+                    to_dataset: child_pin.into_pin().into_dataset(),
                     candidate_plan,
                 });
             }
@@ -537,7 +650,7 @@ pub(crate) async fn enumerate_commit_changes(
     scope: &ChangeFeedScope,
     resume: Option<&ContinuationKey>,
     budget: &mut PageBudget,
-    out: &mut Vec<GraphEntityChange>,
+    out: &mut Vec<PendingChange>,
 ) -> Result<CommitEnumeration> {
     let plans = plan_intervals(
         store,
@@ -608,15 +721,12 @@ pub(crate) async fn enumerate_commit_changes(
         let oracle = if verify {
             Some(
                 EmitSource::plan(
-                    &plan.from_entry,
                     plan.from_dataset.clone(),
                     plan.to_dataset.clone(),
                     None,
                     after_id.as_deref(),
                     scope,
                     scan_targets,
-                    plan.from_columns,
-                    plan.to_columns,
                 )
                 .await?,
             )
@@ -624,26 +734,22 @@ pub(crate) async fn enumerate_commit_changes(
             None
         };
         let mut source = EmitSource::plan(
-            &plan.from_entry,
             plan.from_dataset,
             plan.to_dataset,
             plan.candidate_plan,
             after_id.as_deref(),
             scope,
             scan_targets,
-            plan.from_columns,
-            plan.to_columns,
         )
         .await?;
         if let Some(oracle) = oracle {
-            source = EmitSource::verified(source, oracle, &plan.from_entry.type_key);
+            source = EmitSource::verified(source, oracle, &plan.type_key);
         }
 
         while let Some(emit) = source.next().await? {
-            // The source yields one look-ahead change so we can distinguish a
-            // complete block from a truncated one. If the page's row budget (or
-            // an already-used byte budget) is exhausted, that sentinel must not
-            // materialize JSON or Blob payloads merely to prove continuation.
+            // A token promises another logical change. Finding one can
+            // require comparing relocated Blobs of the same length. Once
+            // the budget runs out, never build that change's output images.
             if budget.remaining_rows == 0 || (budget.remaining_bytes == 0 && budget.has_emitted()) {
                 return Ok(match last_emitted {
                     Some(key) if emitted_this_call => CommitEnumeration::Truncated(key),
@@ -656,45 +762,23 @@ pub(crate) async fn enumerate_commit_changes(
             let op = emit.op();
             let (id, before, after) = match emit {
                 Emit::Insert(raw) => {
-                    let image =
-                        emitted_image(source.child_dataset(), &raw, plan.kind, plan.to_columns)
-                            .await?;
+                    let image = emitted_image(source.child_dataset(), &raw, plan.kind).await?;
                     (raw.id, None, Some(image))
                 }
                 Emit::Delete(raw) => {
-                    let image =
-                        emitted_image(source.parent_dataset(), &raw, plan.kind, plan.from_columns)
-                            .await?;
+                    let image = emitted_image(source.parent_dataset(), &raw, plan.kind).await?;
                     (raw.id, Some(image), None)
                 }
                 Emit::Update { before, after } => {
-                    let before_image = emitted_image(
-                        source.parent_dataset(),
-                        &before,
-                        plan.kind,
-                        plan.from_columns,
-                    )
-                    .await?;
+                    let before_image =
+                        emitted_image(source.parent_dataset(), &before, plan.kind).await?;
                     let after_image =
-                        emitted_image(source.child_dataset(), &after, plan.kind, plan.to_columns)
-                            .await?;
+                        emitted_image(source.child_dataset(), &after, plan.kind).await?;
                     (after.id, Some(before_image), Some(after_image))
                 }
             };
-            let change = GraphEntityChange {
-                kind: plan.kind,
-                entity_type: type_ref.clone(),
-                id,
-                op,
-                before,
-                after,
-            };
-            let encoded_bytes = u64::try_from(
-                serde_json::to_vec(&change)
-                    .map_err(|error| OmniError::manifest_internal(error.to_string()))?
-                    .len(),
-            )
-            .map_err(|_| OmniError::manifest_internal("change image size exceeds u64"))?;
+            let pending = PendingChange::new(plan.kind, type_ref.clone(), id, op, before, after)?;
+            let encoded_bytes = pending.encoded_bytes;
 
             // Forward progress: the byte budget is a packing target, never a
             // wall. A change that exceeds the remaining bytes ends the page at
@@ -715,6 +799,8 @@ pub(crate) async fn enumerate_commit_changes(
                     },
                 });
             }
+            let position = super::token::IdPositionV1::for_id(&pending.change.id);
+            out.push(pending);
             budget.remaining_rows -= 1;
             // Saturating: a solo over-budget change drives remaining_bytes to 0,
             // so the next change (if any) ends the page here rather than
@@ -723,13 +809,12 @@ pub(crate) async fn enumerate_commit_changes(
             budget.record_emitted();
             last_emitted = Some(ContinuationKey {
                 type_id: plan.opaque_id.clone(),
-                position: super::token::IdPositionV1::for_id(&change.id),
+                position,
                 operation_rank: op.rank(),
                 change_index: next_change_index,
             });
             emitted_this_call = true;
             next_change_index = next_change_index.saturating_add(1);
-            out.push(change);
         }
     }
 

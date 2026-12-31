@@ -14,10 +14,14 @@ async fn login_uses_the_default_profile_without_starting_onboarding_issue_1115()
     let path = home.path().join("config.yaml");
     let source = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: token, source: {env: UNUSED_TOKEN}}\ndefaults: {profile: work}\n";
     std::fs::write(&path, source).unwrap();
-    for args in [
-        vec!["omnigraph", "login", "--json"],
-        vec!["omnigraph", "login", "--profile", "work", "--json"],
-    ] {
+    for (explicit, json) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut args = vec!["omnigraph", "login"];
+        if explicit {
+            args.extend(["--profile", "work"]);
+        }
+        if json {
+            args.push("--json");
+        }
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let result = super::execute(
@@ -32,11 +36,21 @@ async fn login_uses_the_default_profile_without_starting_onboarding_issue_1115()
         .await
         .unwrap();
         assert_ne!(result.code(), 0);
-        let error: Value = serde_json::from_slice(&stdout).unwrap();
-        assert_eq!(
-            error["type"], "authentication_mode_conflict",
-            "the selected token profile must reach the login provider check: {error}"
-        );
+        let report = String::from_utf8(stderr).unwrap();
+        if json {
+            let error: Value = serde_json::from_slice(&stdout).unwrap();
+            assert_eq!(error["type"], "authentication_mode_conflict", "{error}");
+            assert!(
+                report.contains("profile work") && report.contains("org_work"),
+                "{report}"
+            );
+        } else {
+            let source = if explicit { "explicit" } else { "default" };
+            assert!(stdout.is_empty());
+            assert!(report.starts_with(&format!("profile work ({source}) on https://control.example.com · organization org_work\n")), "{report}");
+            assert!(report.contains("authentication_mode_conflict"));
+            assert!(!report.contains("config="));
+        }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), source);
     }
 }
@@ -909,8 +923,14 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                                             property: "content".into(),
                                             branch: None,
                                         },
-                                        bytes: (command == "put")
-                                            .then(|| bytes::Bytes::from_static(b"\x00\xff\n")),
+                                        payload: (command == "put").then(|| {
+                                            crate::blob_cli::open_put_input(
+                                                None,
+                                                &mut b"\x00\xff\n".as_slice(),
+                                                false,
+                                            )
+                                            .unwrap()
+                                        }),
                                         if_match: None,
                                         precondition: None,
                                         json,
@@ -983,6 +1003,9 @@ async fn transfer_receipt_delivery_failure_keeps_write_evidence_without_replay()
                             _ => b"",
                         }
                     );
+                    if command == "put" {
+                        assert_eq!(requests[0].headers["content-length"], "3");
+                    }
                     server.assert_complete();
                 })
                 .await;
@@ -1260,7 +1283,9 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
     .unwrap();
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    let completion = super::execute(
+    // Boxed: the whole command future, inside the transport scope, outgrows
+    // the default test-thread stack.
+    let completion = Box::pin(super::execute(
         parsed,
         crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
         &mut FailedInput,
@@ -1268,7 +1293,7 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
         &mut stdout,
         false,
         &mut stderr,
-    )
+    ))
     .await
     .unwrap();
     assert_eq!(completion.code(), 1);
@@ -1286,6 +1311,158 @@ async fn blob_input_failure_returns_before_resolution_or_dispatch() {
     assert!(server.requests().is_empty());
     server.assert_complete();
 }).await;
+}
+
+/// A remote put streams its captured input under its exact Content-Length.
+/// A non-empty input whose length no longer matches fails the body before its
+/// last byte: the server never holds a complete request, and the command
+/// reports the input failure with no effects. An input proven empty at
+/// capture is a fixed empty body: growth after capture reaches no request.
+#[tokio::test]
+async fn remote_blob_put_streams_exact_length_and_never_completes_a_changed_input() {
+    use crate::blob_cli::open_put_input;
+    use crate::client::GraphClient;
+    use crate::commands::transfer::blob::{BlobOperation, execute_blob};
+    use crate::managed_http_fixture::{IntentApiFixture, IntentReply};
+    use omnigraph_api_types::{BlobWriteQuery, EntityKind};
+
+    let query = BlobWriteQuery {
+        entity: EntityKind::Node,
+        r#type: "Document".into(),
+        id: "manual".into(),
+        property: "content".into(),
+        branch: None,
+    };
+    let receipt = |size: usize| {
+        json!({"selector":{"entity":"node", "type":"Document", "id":"manual", "property":"content"},
+            "branch":"main", "kind":"managed", "size":size, "etag":"\"blob\"", "actor_id":null,
+            "commit":{"graph_commit_id":"written", "graph_branch":"main", "graph_manifest_version":2,
+                "parent_commit_id":"before", "merged_parent_commit_id":null, "actor_id":null,
+                "created_at":1, "published":true, "kind":"published"}})
+    };
+    let temp = tempfile::tempdir().unwrap();
+    // (label, bytes captured, size the file has once the request head is
+    // built, whether the put is refused)
+    let large = 3 * 64 * 1024 + 5;
+    for (label, length, changed, refused) in [
+        ("empty", 0, None, false),
+        ("empty, then grown", 0, Some(large as u64), false),
+        ("chunked", large, None, false),
+        ("shrunk", large, Some(large as u64 - 1), true),
+        ("grown", large, Some(large as u64 + 1), true),
+        ("emptied", large, Some(0), true),
+    ] {
+        let path = temp.path().join(format!("{label}.bin"));
+        let bytes: Vec<u8> = (0..length).map(|index| (index % 253) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        let resize = path.clone();
+        let replies = if refused {
+            Vec::new()
+        } else {
+            vec![IntentReply::json(200, receipt(length))]
+        };
+        let server = IntentApiFixture::graph_with_discovery_hook(replies, move || {
+            if let Some(size) = changed {
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&resize)
+                    .unwrap()
+                    .set_len(size)
+                    .unwrap();
+            }
+        });
+        // Only a refused put may leave the fixture a short body.
+        let server = if refused {
+            server.tolerating_truncated_bodies()
+        } else {
+            server
+        };
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, "test-token"),
+            )
+            .unwrap();
+            let payload = open_put_input(Some(&path), &mut io::empty(), false).unwrap();
+            let mut stdout = Vec::new();
+            let (result, evidence) =
+                command_outcome::observe(command_outcome::CommandKind::Write, async {
+                    execute_blob(
+                        &client,
+                        BlobOperation::Write {
+                            query: query.clone(),
+                            payload: Some(payload),
+                            if_match: None,
+                            precondition: None,
+                            json: true,
+                        },
+                        &mut stdout,
+                        &mut Vec::new(),
+                    )
+                    .await?;
+                    Ok::<_, color_eyre::Report>(Completion::success())
+                })
+                .await;
+            let requests = server.workflow_requests();
+            match refused {
+                false => {
+                    let _completion = result.unwrap();
+                    let output: Value = serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(output["size"], length, "{label}");
+                    assert_eq!(requests.len(), 1, "{label}");
+                    assert_eq!(requests[0].method, "PUT");
+                    assert_eq!(
+                        requests[0].headers["content-length"],
+                        length.to_string(),
+                        "{label}"
+                    );
+                    assert!(!requests[0].headers.contains_key("transfer-encoding"));
+                    assert_eq!(requests[0].raw_body, bytes, "{label}");
+                }
+                true => {
+                    let error = result.unwrap_err();
+                    assert_eq!(
+                        error.to_string(),
+                        format!(
+                            "cannot read --file {}: the input changed size while it was read",
+                            path.display()
+                        ),
+                        "{label}"
+                    );
+                    assert!(requests.is_empty(), "{label}: no complete request");
+                    // The fixture sees the abort once its relay closes.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                    while server.truncated_requests() == 0 && std::time::Instant::now() < deadline {
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                    assert_eq!(server.truncated_requests(), 1, "{label}");
+                    assert!(server.workflow_requests().is_empty(), "{label}");
+                    let mut stdout = Vec::new();
+                    let mut stderr = Vec::new();
+                    let completed = finish(
+                        Err(error),
+                        Some(evidence),
+                        None,
+                        Some(MachineErrors::Json),
+                        false,
+                        &mut stdout,
+                        &mut stderr,
+                    )
+                    .unwrap();
+                    assert_eq!(completed.code(), 1, "{label}");
+                    let failure: Value = serde_json::from_slice(&stdout).unwrap();
+                    assert_eq!(
+                        failure["disposition"],
+                        json!({"effects":"none", "action":"refresh"}),
+                        "{label}"
+                    );
+                }
+            }
+            server.assert_complete();
+        })
+        .await;
+    }
 }
 
 #[tokio::test]
@@ -1526,7 +1703,9 @@ async fn init_output_failure_preserves_the_initialized_graph() {
 #[tokio::test]
 async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
     use crate::client::GraphClient;
-    use crate::commands::maintenance::rebuild_full_text_indexes;
+    use crate::commands::maintenance::{
+        IndexCommand, IndexRebuildArgs, IndexRebuildKind, MaintenanceScope, run_index,
+    };
 
     for json in [false, true] {
         for fault in [OutputFault::AfterPrefix, OutputFault::Flush] {
@@ -1542,6 +1721,7 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
             let client = GraphClient::embedded_test(uri.clone(), None);
             client
                 .mutate(
+                    None,
                     None,
                     "query add() { insert Person { slug: \"one\" } }",
                     None,
@@ -1595,22 +1775,30 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
                 bytes: Vec::new(),
             };
             let mut stderr = Vec::new();
+            let operator = crate::operator::InvocationConfig::at(None, None);
+            let target = direct_test_target(&uri, false);
+            let scope = MaintenanceScope {
+                operator: &operator,
+                target: &target,
+                graph: None,
+                actor: Some("maintenance-operator"),
+                yes: false,
+            };
+            let rebuild = || {
+                IndexCommand::Rebuild(IndexRebuildArgs {
+                    kind: IndexRebuildKind::FullText,
+                    branch: "search".to_owned(),
+                    json,
+                })
+            };
             let result = crate::admission::scope(
                 false,
-                rebuild_full_text_indexes(
-                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))
-                        .unwrap(),
-                    "search",
-                    Some("maintenance-operator"),
-                    json,
-                    &mut stdout,
-                    &mut stderr,
-                ),
+                run_index(rebuild(), scope, &mut stdout, &mut stderr),
             )
             .await;
             assert_eq!(result.is_ok(), matches!(fault, OutputFault::Flush));
             let error = finish(
-                result.map(|()| Completion::success()),
+                result,
                 None,
                 None,
                 json.then_some(MachineErrors::Json),
@@ -1660,21 +1848,13 @@ async fn maintenance_delivery_failure_preserves_one_rebuild_and_its_actor() {
             };
             let error = crate::admission::scope(false, async {
                 crate::scope::report(
-                    &crate::operator::InvocationConfig::at(None, None),
-                    &direct_test_target(&uri, false),
+                    &operator,
+                    &target,
                     None,
                     Some(crate::scope::WriteScope::Branch("search")),
                     &mut stderr,
                 )?;
-                rebuild_full_text_indexes(
-                    &crate::scope::capture_storage_binding(&direct_test_target(&uri, false))?,
-                    "search",
-                    Some("maintenance-operator"),
-                    json,
-                    &mut stdout,
-                    &mut stderr,
-                )
-                .await
+                run_index(rebuild(), scope, &mut stdout, &mut stderr).await
             })
             .await
             .unwrap_err();
@@ -1925,6 +2105,7 @@ async fn direct_deployment_delivery_failure_retains_one_result_and_original_iden
             let error = crate::admission::scope(
                 false,
                 graph.mutate(
+                    None,
                     None,
                     "query add() { insert Person { slug: \"never-written\" } }",
                     None,
@@ -2329,4 +2510,108 @@ fn server_test_target(endpoint: &str) -> crate::targets::ResolvedTarget {
             address: endpoint.into(),
         },
     )
+}
+
+#[tokio::test]
+async fn registered_target_refusals_are_machine_readable() {
+    let home = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["login", "--target", "missing"],
+        vec!["target", "inspect", "missing"],
+        vec!["target", "inspect", "missing", "--resolved"],
+    ] {
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let result = super::execute(
+            crate::invocation::parse_from(["omnigraph"].into_iter().chain(args).chain(["--json"]))
+                .unwrap(),
+            crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
+            &mut io::empty(),
+            false,
+            &mut stdout,
+            false,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.code(), 2);
+        let body: Value = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(body["code"], "target_unknown");
+        assert!(
+            body["error"]
+                .as_str()
+                .unwrap()
+                .contains("omnigraph target list")
+        );
+        assert!(!body.to_string().contains("./missing"));
+        assert!(!stderr.contains(&27));
+    }
+}
+
+#[tokio::test]
+async fn profile_status_and_duplicate_registration_are_offline() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "version: 1\nprofiles:\n  work:\n    api: https://control.example.com\n    organization_id: org_work\n    auth: {provider: omnigraph}\n  robot:\n    api: https://control.example.com\n    organization_id: org_robot\n    auth: {provider: token, source: {env: UNUSED_TOKEN}}\n";
+    std::fs::write(home.path().join("config.yaml"), config).unwrap();
+    for args in [
+        vec!["credentials", "status", "--profile", "work"],
+        vec!["credentials", "status", "--profile", "work", "--json"],
+        vec!["login", "--create-profile", "work", "--json"],
+        vec!["login", "--create-profile", "robot", "--json"],
+        vec![
+            "login",
+            "--create-profile",
+            "good",
+            "--api",
+            "invalid",
+            "--json",
+        ],
+        vec!["login", "--create-profile", "abc!", "--json"],
+    ] {
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let result = super::execute(
+            crate::invocation::parse_from(["omnigraph"].into_iter().chain(args.iter().copied()))
+                .unwrap(),
+            crate::operator::InvocationConfig::at(Some(home.path().to_owned()), None),
+            &mut io::empty(),
+            false,
+            &mut stdout,
+            false,
+            &mut stderr,
+        )
+        .await
+        .unwrap();
+        if args[0] == "login" {
+            assert_eq!(result.code(), 2);
+            let body = serde_json::from_slice::<Value>(&stdout).unwrap();
+            let message = body["error"].as_str().unwrap();
+            match args[2] {
+                "work" => assert!(message.contains("login --profile work")),
+                "robot" => assert!(!message.contains("login --profile")),
+                "good" => assert!(message.contains("api")),
+                _ => assert!(message.contains("ASCII")),
+            }
+            assert_eq!(
+                body["code"],
+                if matches!(args[2], "work" | "robot") {
+                    "profile_exists"
+                } else {
+                    "profile_invalid"
+                }
+            );
+        } else {
+            assert_eq!(result.code(), 0);
+            if args.contains(&"--json") {
+                let body = serde_json::from_slice::<Value>(&stdout).unwrap();
+                assert_eq!(body["identity"], "unknown");
+                assert_eq!(body["server_validity"], "unverified");
+            } else {
+                assert!(
+                    String::from_utf8(stdout)
+                        .unwrap()
+                        .contains("Identity unknown")
+                );
+            }
+        }
+    }
 }

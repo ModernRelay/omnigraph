@@ -7,25 +7,34 @@ implementation: partial
 authors:
   - azimafroozeh
 created: 2026-10-15
-updated: 2026-10-16
+updated: 2026-12-20
 discussion: null
 supersedes: []
 superseded_by: []
-blocked_on: []
+blocked_on:
+  - "Record the SF30 acceptance run with its settings and actual worker counts."
+  - "Demonstrate validation, retry and resource behavior for all four modes under the plan, including served loads."
 ---
-
-<!-- Date-slug naming: no provisional number to reserve; the registry row in
-README.md is the merge-time collision check. -->
 
 # RFC: Bulk load as a query plan
 
-> A term set in ***bold italics*** is defined at that spot; it is plain text afterwards.
+This draft keeps [E1–E5, write:5 and write:6](../dev/contract.md) and the
+[current storage contract](../dev/versioning.md#current-storage-contract).
+It proposes no new format or upgrade route.
+
+The [execution guide](../dev/execution.md#loads-and-graph-batches) describes
+what shipped. CSV overwrite runs a plan and can stage private fragments
+during validation. Append, replace and upsert use the keyed adapters.
+All four modes support [load `explain`](../user/mutations/index.md#csv-loading).
+The remaining sections describe the proposal against the October 2026
+baseline. The original design requires validation before any staging.
+[Rollout](#rollout) lists the evidence needed to finish the work.
 
 ## Summary
 
 A bulk `load csv` statement executes as a ***load plan***, a physical operator
-tree the engine's executor runs, where today the loader is one fixed pipeline
-that parses and validates on one core. The statement text and validation
+tree the engine's executor runs. The original implementation parsed and
+validated on one core. The statement text and validation
 semantics stay the same for inputs admitted by both routes. Validation still
 precedes table staging, and one `__manifest` publication per statement makes
 the load visible atomically. Resource acceptance changes: `write_max_bytes`
@@ -38,7 +47,7 @@ within-table fragment writer. Validation shares committed-state reads within
 one statement, suppressing duplicate reads while still reading the distinct
 fragments its chosen access path needs. `explain` accepts a load statement and
 prints the accepted adaptive plan, including its maximum worker count and
-fallback. All three modes must use the plan before this RFC is complete.
+fallback. All four modes must use the plan before this RFC is complete.
 
 ## Motivation
 
@@ -78,12 +87,11 @@ change in validation scope. The in-place alternative is compared below.
 ## User and operational behavior
 
 - The statement is unchanged:
-  `load csv "<uri>" into <kind>:<Type> mode <overwrite|append|merge>
+  `load csv "<uri>" into <kind>:<Type> mode <overwrite|append|replace|upsert>
   [delimiter "<c>"] [header] [columns (...)]`. Options may come in any
   order; `mode` stays required (a modeless statement is refused at parse).
-- `explain` on a load statement prints the load plan. This is a grammar
-  addition: today `explain` wraps only a query declaration
-  (`crates/omnigraph-compiler/src/query/query.pest`). Explain reads no payload
+- `explain` wraps a query declaration or a load statement
+  (`crates/omnigraph-compiler/src/query/query.pest`). Load explain reads no payload
   bytes. Served explain-load calls require the load's `change` permission on
   its target branch before any source metadata access. The HTTP query door
   and MCP read tool perform that decision without admitting or executing a
@@ -95,7 +103,7 @@ change in validation scope. The in-place alternative is compared below.
   after boundary inspection; it cannot silently select another access path.
   Executed-plan measurements record actual partitions and rows. Separate
   explain and execution calls may accept different plans if their inputs or
-  captured statistics change. This follows RFC 0047's inspectable acceptance
+  captured statistics change. This follows ADR 0047's inspectable acceptance
   principle while making the load plan's adaptive choice explicit. The
   fields below are normative; exact line spellings are settled at step 2.
 
@@ -140,18 +148,17 @@ change in validation scope. The in-place alternative is compared below.
   obligations; their typed resource refusals are not all workload 429s.
   Hold the served reservation through owned execution settlement.
 - The initial plan retains the whole decoded input until validation and any
-  permitted reprepare finish. Partitions do not reduce that total. Extend
-  the existing `query_memory_bytes` setting, currently read-query-only, to
-  one load plan's aggregate tracked memory through the existing executor
-  pool. Retained raw source buffers, decoded Arrow allocations, consulted
-  keys, validation hash/aggregate state and load staging-adapter buffers all
-  consume it. Shared backing allocations are charged once through their last
-  borrower. Design defines acquisition and worker ownership; the settlement
-  RFC's unimplemented native-resource qualification is not assumed complete.
+  permitted reprepare finish. Partitions do not reduce that total. Apply
+  `query_memory_bytes` to one load plan's aggregate tracked memory through
+  the existing executor pool. Retained raw source buffers, decoded Arrow
+  allocations, consulted keys, validation hash/aggregate state and load
+  staging-adapter buffers all consume it. Shared backing allocations are charged once through their last
+  borrower. Design defines acquisition and worker ownership. Native resource
+  accounting remains open under [Engine settlement and resource bounds](../adr/2026-10-01-engine-settlement-and-resource-bounds.md#left-out).
 - `write_max_bytes` additionally bounds each staged-write input. Move the
   current CSV whole-statement typed-byte check to the aggregate pool above;
   keeping that old check would prevent the intended relaxation. Existing
-  append/merge keyed-row and retained-keyed-byte limits, removed-ID and Blob
+  keyed-row and retained-keyed-byte limits, removed-ID and Blob
   guards remain additional checks with their existing scopes. A single-scan
   fallback emits bounded batches and can subdivide writes; a row or adapter
   operation that cannot fit its applicable bounds is refused. Today's route
@@ -215,8 +222,9 @@ not introduce a second set of semantic rules.
    table version, columns and compatible predicates. Deduplicating identical
    metadata/range fetches does not eliminate reads of distinct fragments or
    the differing key columns a check needs. This follows the cost-based
-   discipline of RFC 2026-10-08, index facts as planner input. Endpoint
-   probes use one filtered scan; uniqueness probes repeat it per key chunk.
+   discipline of [Index facts as planner input](../adr/2026-10-08-index-facts-as-planner-input.md).
+   Endpoint probes use one filtered scan. Uniqueness probes repeat the
+   scan per key chunk.
    The initial row-work model charges indexed lookups at the existing
    dependent-scan factor of eight per estimated input row, and grants that
    discount only to complete usable BTREE coverage. Without that proof it
@@ -229,14 +237,15 @@ not introduce a second set of semantic rules.
    Value, enum, Date and DateTime text guards keep their existing judgment,
    including protection against digits Arrow's native parsers drop. Checks
    against committed state use `CommittedState::load`
-   (`crates/omnigraph/src/validate.rs`): append/merge see the pinned base;
-   an overwritten table's committed view is empty, while untouched tables
+   (`crates/omnigraph/src/validate.rs`). Append, replace and upsert see the
+   pinned base. Upsert fills omitted properties on a match before validation.
+   An overwritten table's committed view is empty, while untouched tables
    retain the base. Under that view:
    - **Uniqueness** first aggregates duplicates across the whole source,
      including repeated non-null keys that derive the same ID, preserving
      existing nullable-tuple exemptions. Only afterwards may staging apply
-     its source-order coalescing. CSV merge therefore still refuses repeated
-     input keys; last-writer-wins staging cannot erase an invalid row. For
+     its source-order coalescing. Replace and upsert therefore still refuse
+     repeated input keys. Coalescing cannot erase an invalid row. For
      non-key unique groups, a ***semi-join***, which keeps probe rows with a
      build-side match, checks committed holders excluding superseded rows.
      Its output must be empty. Key-derived identity needs no redundant
@@ -252,7 +261,7 @@ not introduce a second set of semantic rules.
    - **Cardinality** counts the final edge-ID set: subtract deleted/replaced
      committed IDs, then add the validated, coalesced delta. Check both
      minimum and maximum for the evaluator's affected sources, including
-     moved-from sources in append/merge, with its deleted-source exclusions.
+     moved-from sources on replacement, with its deleted-source exclusions.
      All lookups use the same per-mode view; overwrite does not introduce a
      new scan of the replaced edge table's old sources. Replacing one keyed
      edge must not count it twice.
@@ -275,9 +284,10 @@ not introduce a second set of semantic rules.
    overwrite composition mechanism. Fragment sizes follow Lance's target
    sizing, allowing a final partial fragment.
 
-   Append/merge retain the existing fenced `StrictInsert`/`Upsert` keyed
-   adapters and their bounds. Plan enablement does not promise parallel
-   fragment production for those modes or replace them with raw appends.
+   Append keeps the fenced `StrictInsert` adapter. Replace and upsert keep
+   the `Upsert` adapter. Both adapters retain their bounds. Plan enablement
+   neither requires parallel fragment production for those modes nor
+   replaces the adapters with raw appends.
    All fragment writers remain inside the sealed storage boundary. The
    existing cross-table width is not a second multiplier on load workers.
 6. **Publish through the existing authority gate.** Recheck the complete
@@ -287,10 +297,11 @@ not introduce a second set of semantic rules.
    adds no graph-publication door. Publisher-internal retries preserving the
    accepted authority remain publisher work; they do not authorize
    retargeting a prepared load.
-7. **Reprepare only when the mode and outcome permit it.** Append/merge keep
-   the existing bounded outer retry on definitive retryable `ReadSetChanged`.
-   Overwrite keeps its strict mismatch refusal without outer replay. Every
-   new attempt captures fresh authority and reruns affected validation.
+7. **Reprepare only when the mode and outcome permit it.** Follow the
+   [shared retry rules](../dev/writes.md#mutation-and-load) for a pre-effect
+   `ReadSetChanged`. Overwrite and upsert refuse a changed branch identity or
+   accepted schema on retry. Every new attempt captures fresh authority and
+   reruns affected validation.
    Reuse typed batches only after proving unchanged interpretation authority:
    accepted schema/catalog shape, target incarnation, column mapping, system
    columns and identity derivation. Otherwise renormalize the retained raw
@@ -329,9 +340,8 @@ it neither spills the retained source nor establishes a process-wide quota.
 
 This is a bound on named, tracked load representations, not process RSS.
 Lance-internal buffers/caches, opaque native I/O and allocator overhead need
-the settlement RFC's remaining qualification work (2026-10-01, engine
-settlement and resource bounds). Registering a worker does not account for
-those resources. This RFC does not claim those broader gates are complete.
+separate qualification as described in the engine settlement ADR. Registering
+a worker does not account for those resources.
 
 **Parallelism lives inside load operators.** The outer DataFusion plan keeps
 one output partition, matching the current `QueryContext` and graph-operator
@@ -380,7 +390,7 @@ integration work, not facilities the current loader already has.
 - **Invariant 11 (failures and resource use are bounded and observable).**
   The plan adds aggregate tracked-memory admission and bounded owned workers;
   OCC retries remain bounded and seams expose stage costs. Native-resource
-  qualification remains with the settlement RFC.
+  qualification remains open ([#1656](https://github.com/ModernRelay/omnigraph/issues/1656)).
 
 Two deny-list items are near this design and both are argued, not brushed:
 parallel fragment writers stay inside the sealed storage boundary (no raw
@@ -435,10 +445,12 @@ batching and refusal rules are part of the new route, not rollback behavior.
 
 ## Evidence and tests
 
-- Published numbers follow invariant 13 and its owners: cost claims ride
-  the checked-in instruments, the end-to-end benchmark (RFC 0039) for the
-  SF30 acceptance run and the comparative cost harness (RFC 0031) for
-  competitor numbers, each with a persisted run record.
+- Record the SF30 acceptance run with the [end-to-end benchmark](../adr/0039-end-to-end-benchmark.md).
+  The [harness](../../crates/omnigraph-bench/README.md) still lacks the build
+  proof required for a published claim. The competitor timings above are
+  historical context only. Publishing a comparison still requires a checked-in
+  instrument and persisted run records under invariant 13. No instrument
+  has been selected for that comparison.
 - The eleven scaling cases ship with step 1 into
   `crates/omnigraph-gqt/cases/`. At 1/4/16 consulted fragments, the measured
   request counts are 29/45/117 and repeat-read counts 12/19/55. Even removing
@@ -454,11 +466,12 @@ batching and refusal rules are part of the new route, not rollback behavior.
   duplicate CSV keys across partitions before coalescing, nullable unique
   tuples, node overwrite with retained incident edges, replacement at maximum
   cardinality and moved-from minimum cardinality. They compare admitted inputs
-  against the shared evaluator in all three modes.
+  against the shared evaluator in all four modes.
 - Authority/source cases cover schema changes requiring renormalization,
-  incarnation replacement refusal, append/merge reprepare, strict overwrite
-  conflict, version changes between range reads, single-response fallback,
-  and publication acknowledgement loss without unsafe replay/reclamation.
+  branch replacement, reprepare in each mode, identity changes that refuse
+  overwrite and upsert, version changes between range reads, single-response
+  fallback and publication acknowledgement loss without unsafe replay or
+  reclamation.
 - Resource cases cross the aggregate allowance with several individually
   admissible partitions, retain charges for live borrowers/workers, test
   cancellation settlement, and prove preparation refusal starts no fragment
@@ -484,10 +497,9 @@ batching and refusal rules are part of the new route, not rollback behavior.
    `query_memory_bytes` through the existing pool/lease owners: reserve before
    retaining, hold through the last borrower, and evict unborrowed cache
    entries or skip caching when the allowance cannot admit them. Keep the
-   current source and whole-statement write guards. This is the first setting
-   scope extension; update its owning settings documentation and the session
-   settings RFC (2026-09-16) here. Step 2 extends this same pool to the entire
-   load plan. The eleven cases and before/after request, byte and repeat-read
+   current source and whole-statement write guards. Document the scope in
+   [Session settings](../user/queries/settings.md).
+   Step 2 extends this same pool to the entire load plan. The eleven cases and before/after request, byte and repeat-read
    measurements, with admitted reuse and uncached fallback, verify this step.
    `implementation` moves to in-progress.
 2. **Lower embedded overwrite and add load `explain`.** Execution consumes
@@ -503,17 +515,18 @@ batching and refusal rules are part of the new route, not rollback behavior.
    maximum policy under the same aggregate allowance and verify single-scan
    fallback, source-version enforcement, fragment composition and worker
    settlement. Verifying record: those regressions plus the SF30 acceptance
-   run through the end-to-end benchmark (RFC 0039), with settings and actual
+   run through the end-to-end benchmark (ADR 0039), with settings and actual
    worker counts recorded, meeting the threshold above.
-4. **Enable append and merge plans, attribution and served loads.** Retain
-   fenced keyed adapters and their existing mode-specific bounds. Require
-   mode-specific plan expectations, validation parity and retry records for
-   both modes, including cross-partition duplicate refusal. Add validation
-   and write seams, and make GQT load expectations corpus convention. Served
+4. **Extend plan execution to append, replace and upsert.** Retain fenced
+   keyed adapters and their existing mode-specific bounds. Require plan
+   expectations, validation parity and retry records for each mode, including
+   cross-partition duplicate refusal and omitted properties on upsert. Add
+   validation and write seams, and make GQT load expectations corpus
+   convention. Served
    enablement keeps the current conservative source-cap reservation and
    verifies added execution accounting and settlement. Its records include
    per-stage attribution, controller admission refusal with 429 and distinct
-   engine resource refusals. Only when all three modes pass these records
+   engine resource refusals. Only when all four modes pass these records
    does `implementation` move to complete.
 
 Each step ships independently.
@@ -521,8 +534,8 @@ Each step ships independently.
 ## Unresolved questions
 
 1. How is the finite load-worker maximum selected, and what is its default?
-   A new setting would belong to the session settings RFC (2026-09-16);
-   deriving it must not mistake today's outer target-partitions value of one
+   A new setting would follow the [Session settings ADR](../adr/2026-09-16-session-settings.md).
+   Deriving it must not mistake the outer target-partitions value of one
    for an existing parallel scheduler. Decided by the author in the step-3
    change. One maximum still bounds all active load children.
 2. Which supported validation join/aggregate implementations best use the
@@ -536,3 +549,9 @@ Each step ships independently.
    step 3: the query document, `explain_version` 6.
 
 ## Decision log
+
+- 2026-12-20. The [current load modes](../user/mutations/index.md#csv-loading)
+  replace the original `merge` mode with `replace` for complete rows and
+  `upsert` for partial edits. The acceptance checks now cover both, alongside
+  `append` and `overwrite`. The comparative cost draft supplied no instrument
+  for publishing competitor results.

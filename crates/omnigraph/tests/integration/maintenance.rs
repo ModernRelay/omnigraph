@@ -4,6 +4,7 @@
 // `cleanup`, and the keep-versions cap that protects head.
 
 use crate::helpers;
+use omnigraph_core::staging::transaction_fixture::{Edit, edit};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -1459,7 +1460,7 @@ async fn optimize_preserves_versions_under_stale_auto_cleanup_config_on_data_tab
 // appended after it was built (build_indices is existence-gated), so those
 // rows are scanned unindexed. `optimize` must fold them back in via Lance's
 // incremental `optimize_indices`, restoring BTREE coverage. Full-text coverage
-// is refreshed only by an explicit rebuild (RFC 0043).
+// is refreshed only by an explicit rebuild (ADR 0043).
 #[tokio::test]
 async fn optimize_reindexes_fragments_appended_after_index_build() {
     const SCHEMA: &str = r#"
@@ -1584,7 +1585,7 @@ node Doc {
 // History: Lance 8 fixed the first blob-v2 compaction failure, but Lance 9 still
 // misclassified a valid empty inline blob at the start of a fragment as null
 // during compaction (lance#7965), with a blob-v1 form that could damage a
-// neighbouring payload. Lance 10 is therefore the RFC-033 prerequisite. This
+// neighbouring payload. Lance 10 is therefore the ADR 0033 prerequisite. This
 // graph-level twin of `lance_surface_guards.rs::compact_files_succeeds_on_blob_columns`
 // proves `optimize` publishes the fixed result atomically with a plain table and
 // preserves Arrow validity plus exact bytes, not merely row count.
@@ -3659,6 +3660,65 @@ async fn cleanup_keep_one_preserves_head_and_table_remains_readable() {
     );
 }
 
+// contract: E1, read+reclaim
+#[tokio::test]
+async fn cleanup_keeps_a_snapshot_until_its_last_scan_stream_drops_issue_958() {
+    // Reopen on every sweep so no graph handle spans two steps.
+    async fn sweep(uri: &str, person: &str) -> BTreeSet<u64> {
+        let db = Omnigraph::open(uri).await.unwrap();
+        let rows = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
+        detached_versions(person).await
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "before").await;
+    let person = node_table_uri(&db, "Person").await;
+    let pin = helpers::pinned_version(&db, "main", "node:Person").await;
+    let snapshot = snapshot_main(&db).await.unwrap();
+    db.load_jsonl(TEST_DATA, LoadMode::Overwrite).await.unwrap();
+    drop(db);
+
+    assert!(sweep(uri, &person).await.contains(&pin), "snapshot");
+    let dataset = snapshot.open_dataset("node:Person").await.unwrap();
+    drop(snapshot);
+    assert!(sweep(uri, &person).await.contains(&pin), "dataset");
+    let scanner = dataset.scan();
+    drop(dataset);
+    assert!(sweep(uri, &person).await.contains(&pin), "scanner");
+    let stream = scanner.try_into_stream().await.unwrap();
+    drop(scanner);
+    assert!(sweep(uri, &person).await.contains(&pin), "stream");
+
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert!(
+        helpers::collect_column_strings(&batches, "name")
+            .iter()
+            .any(|name| name == "before")
+    );
+    assert!(!sweep(uri, &person).await.contains(&pin), "stream dropped");
+
+    // An idle handle holds no read. A new index report must capture the live
+    // branch, even after a different handle has swept its old table version.
+    let idle = Omnigraph::open(uri).await.unwrap();
+    let stale = helpers::pinned_version(&idle, "main", "node:Person").await;
+    let writer = helpers::session(Omnigraph::open(uri).await.unwrap());
+    insert_person(&writer, "main", "after").await;
+    drop(writer);
+    assert!(!sweep(uri, &person).await.contains(&stale), "idle handle");
+    // Cleanup can itself publish a release decision. Compare with a cold open
+    // after the sweep, before the idle handle has done any other work.
+    let fresh = Omnigraph::open(uri).await.unwrap();
+    let head = snapshot_main(&fresh)
+        .await
+        .unwrap()
+        .graph_manifest_version();
+    let report = idle.index_status("main", None).await.unwrap();
+    assert_eq!(report.graph_manifest_version, head);
+}
+
 #[tokio::test]
 async fn cleanup_keep_exceeding_history_preserves_every_available_version() {
     let dir = tempfile::tempdir().unwrap();
@@ -3898,6 +3958,12 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
 
     db.branch_create("feature").await.unwrap();
     let feature_pin = helpers::pinned_version(&db, "feature", "node:Person").await;
+    let published = snapshot_main(&db)
+        .await
+        .unwrap()
+        .dataset("node:Person")
+        .unwrap()
+        .published_dataset_version;
     add_person_fragments(&db).await;
     assert_ne!(
         helpers::pinned_version(&db, "main", "node:Person").await,
@@ -3905,6 +3971,11 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         "precondition: main advanced"
     );
 
+    // Put different data at exactly the lazy branch's logical counter.
+    // A matching linear version must never authorize deletion.
+    let foreign =
+        helpers::forge_linear_head_from_pin(&db, "main", "node:Person", published - 1).await;
+    assert_eq!(foreign, published);
     let person_uri = node_table_uri(&db, "Person").await;
     std::fs::remove_file(
         std::path::Path::new(&person_uri)
@@ -3948,7 +4019,9 @@ async fn cleanup_fails_closed_when_live_lazy_branch_pin_is_unopenable() {
         company
             .error
             .as_deref()
-            .is_some_and(|error| error.contains("another table")),
+            .is_some_and(|error| error.contains("another table")
+                && error.contains("node:Person")
+                && error.contains(&feature_pin.to_string())),
         "a failed capture cannot authorize a graph-wide release: {company:?}"
     );
     assert_eq!(company.manifests_removed, 0);
@@ -4188,19 +4261,16 @@ async fn cleanup_then_optimize_preserves_rows_and_table_remains_writable() {
 }
 
 #[tokio::test]
-async fn cleanup_reconciles_orphaned_branch_forks() {
-    // An incomplete prior `branch_delete` can leave a per-table Lance branch
-    // that the manifest no longer references (a "zombie" fork). It is
-    // unreachable through any snapshot but pins its `tree/{branch}/` storage.
-    // `cleanup` must reconcile it away: drop every Lance branch absent from the
-    // manifest authority, without touching `main`.
+async fn cleanup_preserves_unowned_native_table_branches() {
+    // Neither absence from the graph catalog nor a generated-looking name
+    // proves that Omnigraph owns a table branch. Exercise both and a child.
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
     let people_before = count_rows(&db, "node:Person").await;
     assert!(people_before > 0, "fixture should seed Person rows");
 
-    // Forge an orphaned fork the manifest never knew about.
+    let lookalike = "fork.01ARZ3NDEKTSV4RRFFQ69G5FAV.m42.01ARZ3NDEKTSV4RRFFQ69G5FAW";
     let person_uri = node_table_uri(&db, "Person").await;
     let tagged_ref =
         std::path::Path::new(&person_uri).join("_refs/branches/protected%2Fdata%2Ftopic.json");
@@ -4208,6 +4278,7 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
         let base = ds.version().version;
         ds.create_branch("ghost", base, None).await.unwrap();
+        ds.create_branch(lookalike, base, None).await.unwrap();
         let mut parent = ds
             .create_branch("long-orphan-parent", base, None)
             .await
@@ -4288,36 +4359,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     .await
     .unwrap();
 
-    // Orphan reclaimed; main untouched.
-    {
-        let ds = Dataset::open(&person_uri).await.unwrap();
-        assert!(
-            !ds.list_branches()
-                .await
-                .unwrap()
-                .keys()
-                .any(|name| helpers::is_incarnation_of(name, "ghost")),
-            "cleanup should reconcile the orphaned 'ghost' fork away"
-        );
-    }
-    for branch in [
-        "ghost",
-        "long-orphan-parent",
-        "z",
-        "zombie",
-        "partial",
-        "team",
-    ] {
-        assert!(
-            !std::path::Path::new(&person_uri)
-                .join("tree")
-                .join(branch)
-                .exists(),
-            "cleanup must reclaim native tree {branch}"
-        );
-    }
     let ds = Dataset::open(&person_uri).await.unwrap();
-    assert!(ds.list_branches().await.unwrap().contains_key("tagged"));
+    let refs = ds.list_branches().await.unwrap();
+    for name in ["ghost", lookalike, "long-orphan-parent", "z", "tagged"] {
+        assert!(refs.contains_key(name), "lost native table ref {name}");
+        ds.checkout_branch(name).await.unwrap();
+    }
+    for name in ["zombie", "partial", "team"] {
+        assert!(
+            std::path::Path::new(&person_uri)
+                .join("tree")
+                .join(name)
+                .exists(),
+            "a missing ref does not confer ownership of {name}"
+        );
+    }
     ds.tags().delete("keep").await.unwrap();
     assert!(
         std::path::Path::new(&person_uri)
@@ -4329,37 +4385,21 @@ async fn cleanup_reconciles_orphaned_branch_forks() {
     assert_eq!(
         count_rows(&db, "node:Person").await,
         people_before,
-        "cleanup must not disturb main while reconciling orphans"
+        "cleanup must preserve main"
     );
 
-    // Idempotent: a second cleanup with the orphan already gone is a no-op.
-    db.cleanup_as(
-        CleanupPolicyOptions {
-            keep_versions: Some(1),
-            older_than: None,
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/tagged")
-            .exists()
-    );
-    assert!(
-        !std::path::Path::new(&person_uri)
-            .join("tree/protected")
-            .exists(),
-        "removing the last tag must let cleanup converge on the ambiguous root"
-    );
+    // Removing tags releases the tag pins, not ownership of their branches.
+    db.cleanup_as(keep_one(), None).await.unwrap();
+    let ds = Dataset::open(&person_uri).await.unwrap();
+    for name in ["ghost", lookalike, "tagged", "protected/data/topic"] {
+        ds.checkout_branch(name).await.unwrap();
+    }
 }
 
-/// cleanup reclaims a manifest-unreferenced native ref named for a live
-/// branch, while that branch's own writes, staged on the inherited location
-/// with no fork, keep their registration and rows.
+/// The graph's own write uses the inherited table location. A native table
+/// ref with the exact same name as the live graph ref still has its own owner.
 #[tokio::test]
-async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write() {
+async fn cleanup_preserves_the_branch_write_and_a_same_named_native_ref() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
 
@@ -4376,9 +4416,7 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Forge a manifest-unreferenced Person fork on the SAME live branch: the
-    // manifest's `feature` snapshot still places Person on main (Person was
-    // never written on feature), so this ref is an origin-2 orphan.
+    // The feature branch has never written Person.
     let person_uri = node_table_uri(&db, "Person").await;
     {
         let mut ds = Dataset::open(&person_uri).await.unwrap();
@@ -4425,15 +4463,14 @@ async fn cleanup_reconciles_live_branch_orphan_fork_and_keeps_the_branch_write()
     .await
     .unwrap();
 
-    // Origin-2 orphan reclaimed...
     {
         let ds = Dataset::open(&person_uri).await.unwrap();
         assert!(
-            !ds.list_branches()
+            ds.list_branches()
                 .await
                 .unwrap()
                 .contains_key(&feature_native),
-            "cleanup must reclaim the manifest-unreferenced Person fork on the live branch"
+            "a graph ref cannot authorize deletion of a table ref"
         );
     }
     assert!(
@@ -4482,6 +4519,8 @@ async fn cleanup_age_window_preserves_a_recent_snapshot_across_a_pointer_switch(
         saved.dataset("node:Company").unwrap().native_dataset_branch,
         None
     );
+    // Exercise the policy alone, without a running reader.
+    drop(saved);
     let saved_pin = helpers::pinned_version(&db, "feature", "node:Company").await;
     let company_uri = node_table_uri(&db, "Company").await;
     assert_eq!(
@@ -4608,8 +4647,8 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
     .await
     .unwrap();
     assert!(
-        !grouped.exists(),
-        "expired ref-absent residue must still converge"
+        old_file.exists() && recent_file.exists(),
+        "age alone cannot authorize deleting unowned table files"
     );
 }
 
@@ -4617,7 +4656,7 @@ async fn cleanup_age_window_preserves_recent_ref_absent_descendant() {
 /// the tree no live row names, then the retired entry, and counts both on the
 /// `__manifest` row. The directory layout and the row set need the Rust owner.
 #[tokio::test]
-async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
+async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry_after_the_last_reader_issue_958() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -4651,6 +4690,8 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         Some(native.as_str())
     );
     std::fs::write(&native_ref, bytes).unwrap();
+    insert_person(&db, "feature", "held").await;
+    let read = db.snapshot_of(ReadTarget::branch("feature")).await.unwrap();
     db.branch_delete("feature").await.unwrap();
     assert!(
         helpers::native_ref_for(&manifest, "feature")
@@ -4668,6 +4709,23 @@ async fn cleanup_reclaims_a_retired_branch_tree_and_its_entry() {
         tree.exists() && native_ref.exists(),
         "the retired tree stays addressable until cleanup"
     );
+    let held = db.cleanup_as(keep_one(), None).await.unwrap();
+    assert!(held.iter().all(|row| row.error.is_none()), "{held:?}");
+    assert!(
+        tree.exists() && native_ref.exists(),
+        "reader lost its branch"
+    );
+    assert_eq!(
+        read.open_dataset("node:Person")
+            .await
+            .unwrap()
+            .count_rows(None)
+            .await
+            .unwrap(),
+        5
+    );
+    drop(read);
+
     let rows = db.cleanup_as(keep_one(), None).await.unwrap();
     assert!(rows.iter().all(|row| row.error.is_none()), "{rows:?}");
     let manifest_row = rows
@@ -4897,8 +4955,8 @@ async fn cleanup_age_window_preserves_recent_native_mutation_and_aged_parent() {
         .list_branches()
         .await
         .unwrap();
-    assert!(!branches.contains_key("aged-child"));
-    assert!(!branches.contains_key("aged-parent"));
+    assert!(branches.contains_key("aged-child"));
+    assert!(branches.contains_key("aged-parent"));
 }
 
 /// A child branch created from `feature` keeps reading its Company pin after
@@ -5020,10 +5078,10 @@ async fn cleanup_preserves_the_pin_a_lazy_child_reads_after_its_parent_retires()
     }
 }
 
-/// Reclaims dead table forks across branch retirement and type drop/re-add.
+/// Preserve unowned native branches across graph retirement and type drop/re-add.
 /// Requires native ref and path inspection beyond GQT's observable results.
 #[tokio::test]
-async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
+async fn cleanup_preserves_unowned_table_trees_across_drop_and_readd() {
     let dir = tempfile::tempdir().unwrap();
     let db = init_and_load(&dir).await;
     db.branch_create("feature").await.unwrap();
@@ -5066,8 +5124,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         .await
         .unwrap();
     assert!(
-        !branches.contains_key(&dead_native),
-        "cleanup must reclaim a dead incarnation's fork while the logical branch is live"
+        branches.contains_key(&dead_native),
+        "an incarnation-shaped suffix is not proof of ownership"
     );
     assert_eq!(
         count_rows_branch(&db, "feature", "node:Company").await,
@@ -5084,6 +5142,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
         companies_before
     );
 
+    // Release both graph handles' reads before testing physical reclamation.
+    drop((published, after));
     db.branch_delete("feature").await.unwrap();
     let dropped_versions = detached_versions(&company_uri).await;
     assert!(!dropped_versions.is_empty());
@@ -5131,8 +5191,8 @@ async fn cleanup_reclaims_dead_incarnation_fork_of_live_branch() {
     .await
     .unwrap();
     assert!(
-        !old_tree.exists(),
-        "cleanup must discover forks of a dropped table incarnation"
+        old_tree.exists(),
+        "dropping a type does not transfer ownership of its native branches"
     );
     assert!(
         detached_versions(&company_uri).await.is_empty(),
@@ -5487,12 +5547,6 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.sweep.len(),
         "the cleanup row carries the would-remove count: {row:?}"
     );
-    let twin = snapshot_main(&db)
-        .await
-        .unwrap()
-        .dataset("node:Person")
-        .unwrap()
-        .published_dataset_version;
     let report = db.cleanup_plan(keep_one()).await.unwrap();
     let plan = main_plan(&report, "node:Person");
     assert!(
@@ -5501,10 +5555,9 @@ async fn collector_sweeps_the_pin_that_only_a_pruned_manifest_version_names() {
         plan.errors
     );
     assert!(
-        plan.roots.contains(&second) || plan.linear_roots.contains(&twin),
-        "the retained pin is a root by its copy or its twin: {:?} / {:?}",
-        plan.roots,
-        plan.linear_roots
+        plan.roots.contains(&second),
+        "the retained detached pin must remain a root: {:?}",
+        plan.roots
     );
     for plan in &report.tables {
         assert!(
@@ -5727,7 +5780,7 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
         );
         assert!(
             plan.would_remove().is_empty(),
-            "{}: today's cleanup (the RFC 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
+            "{}: today's cleanup (the ADR 0067 reaper, or the collector under the detached-only switch) left nothing to remove: {:?}",
             plan.location,
             plan.would_remove()
         );
@@ -5743,7 +5796,65 @@ async fn collector_finds_nothing_to_sweep_after_todays_cleanup() {
     );
 }
 
-/// The `cleanup` consumer fixture on a detached-only graph (RFC Rollout 4):
+/// ADR 0067: a registration pins the transaction it staged, and everything
+/// that opens the pin proves it against the transaction the manifest records.
+/// Lance can name that transaction's file by an attempt id other than its
+/// UUID, so the file name is not evidence: the pin still verifies, the
+/// collector still walks and plans, and the next write still stages on it.
+#[tokio::test]
+async fn pin_verifies_when_its_transaction_file_is_named_by_another_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "Eve").await;
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    let rows = count_rows(&db, "node:Person").await;
+    drop(db);
+    edit(&table, Edit::FileName).await;
+
+    let reopened = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    assert_eq!(count_rows(&reopened, "node:Person").await, rows);
+    let report = reopened.cleanup_plan(keep_one()).await.unwrap();
+    for plan in &report.tables {
+        assert!(
+            plan.errors.is_empty(),
+            "{}: {:?}",
+            plan.location,
+            plan.errors
+        );
+    }
+    insert_person(&reopened, "main", "Fay").await;
+    assert_eq!(count_rows(&reopened, "node:Person").await, rows + 1);
+}
+
+/// A pin that does not match the transaction its manifest records is
+/// refused, wherever it is opened, even when the transaction file's name still
+/// carries the pin's UUID.
+#[tokio::test]
+async fn pin_is_refused_when_the_recorded_transaction_is_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = init_and_load(&dir).await;
+    insert_person(&db, "main", "Eve").await;
+    let table = helpers::open_pinned_dataset_for_test(&db, "main", "node:Person").await;
+    drop(db);
+    edit(&table, Edit::InlineUuid).await;
+
+    let reopened = helpers::session(Omnigraph::open(dir.path().to_str().unwrap()).await.unwrap());
+    let snapshot = snapshot_main(&reopened).await.unwrap();
+    let error = snapshot.open_dataset("node:Person").await.unwrap_err();
+    assert!(error.to_string().contains("transaction"), "{error}");
+    let report = reopened.cleanup_plan(keep_one()).await;
+    assert!(
+        report.is_err()
+            || report
+                .unwrap()
+                .tables
+                .iter()
+                .any(|plan| !plan.errors.is_empty()),
+        "the collector must not plan over a pin its manifest does not record"
+    );
+}
+
+/// The `cleanup` consumer fixture on a detached-only graph (ADR "Detached-only tables"):
 /// `--keep N` counts content publications. Both removal fields carry the
 /// manifests removed, nothing is deferred or GC'd by Lance, a rerun finds nothing.
 #[tokio::test]
@@ -5855,7 +5966,7 @@ async fn cleanup_on_a_detached_only_graph_counts_content_publications_for_keep()
     );
 }
 
-/// The detached-only collector's two ceilings (RFC Acceptance thresholds), on
+/// The detached-only collector's two cost ceilings, on
 /// its own cost counters over two live branches and a forked table.
 #[tokio::test]
 async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
@@ -5939,8 +6050,8 @@ async fn collector_cost_is_bounded_by_retained_versions_and_garbage_examined() {
         .len() as u64;
     assert_eq!(
         report.cost.listings,
-        2 * (report.tables.len() as u64 + physical_tables),
-        "discovery lists manifests and objects per location, and captures and revalidates tags per physical table"
+        2 * report.tables.len() as u64 + 3 * physical_tables,
+        "list manifests and objects per location, then native trees and both tag inventories per physical table"
     );
     let examined: u64 = report
         .tables
@@ -6427,6 +6538,589 @@ async fn collector_reclaims_blob_sidecars_after_the_last_retained_pin() {
         .await,
         current_payload,
     );
+}
+
+/// One graph journey over Blob values, from cell writes on a branch through
+/// merge, the change feed, export, a retained historical read and cleanup.
+/// Each value state is covered: a replacement, a clear to null, null to valid
+/// empty, an untouched empty and an untouched null, and one value of exactly
+/// the fixed put limit at default settings, which a byte more refuses before
+/// any graph effect. A row-writing merge (the target changed the same table
+/// after the fork) is refused when the values it takes exceed one operation's
+/// payload allowance, and admitted at exactly the allowance; an unmoved
+/// target takes the branch by fast-forward.
+/// Rust, not GQT: the format has no Blob put, merge, feed or cleanup step, and
+/// reclamation is a physical sidecar assertion.
+// contract: merge:2, read:5, E4, E5, reclaim:1, write:3
+#[test]
+fn blob_values_survive_branch_merge_change_feed_export_and_cleanup() {
+    on_big_stack(blob_value_journey);
+}
+
+/// Run the journey on a thread with a large stack, as `merge_cost.rs` does:
+/// the debug merge future of a 32 MiB row overflows the default test stack.
+fn on_big_stack<F>(body: impl FnOnce() -> F + Send + 'static)
+where
+    F: std::future::Future<Output = ()>,
+{
+    std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(body());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn blob_value_journey() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()>>> {
+    Box::pin(async move {
+        use bytes::Bytes;
+        use omnigraph::changes::{
+            ChangeFeedContinuation, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedScope,
+            ChangeFeedStart, ChangeOpKind,
+        };
+        use omnigraph::{BLOB_WRITE_MAX_BYTES, BlobContent};
+
+        const LIMIT: usize = BLOB_WRITE_MAX_BYTES as usize;
+        assert_eq!(LIMIT, 32 * 1024 * 1024, "the acceptance size is 32 MiB");
+        let b64 = |bytes: &[u8]| {
+            format!(
+                "base64:{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
+        let cell = |slug: &str| helpers::node_blob_cell("Doc", slug, "content");
+        let feed = |branch: &str, position: ChangeFeedPosition, max_bytes: Option<u64>| {
+            ChangeFeedRequest {
+                branch: Some(branch.to_string()),
+                position,
+                scope: ChangeFeedScope::default(),
+                max_changes: None,
+                max_bytes,
+                max_commits: None,
+            }
+        };
+        let cursor_of = |continuation: &ChangeFeedContinuation| match continuation {
+            ChangeFeedContinuation::AtBlockBoundary { cursor, .. } => cursor.clone(),
+            other => panic!("expected a block-boundary continuation, got {other:?}"),
+        };
+        let blob_sidecars = |root: &std::path::Path| {
+            let mut found = BTreeMap::new();
+            let mut stack = vec![root.to_path_buf()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).unwrap() {
+                    let entry = entry.unwrap();
+                    let path = entry.path();
+                    if entry.file_type().unwrap().is_dir() {
+                        stack.push(path);
+                    } else if path.extension().is_some_and(|ext| ext == "blob") {
+                        found.insert(path, entry.metadata().unwrap().len());
+                    }
+                }
+            }
+            found
+        };
+        let assert_null = |error: OmniError, slug: &str| {
+            assert!(
+                matches!(&error, OmniError::Manifest(manifest)
+                    if manifest.kind == omnigraph::error::ManifestErrorKind::NotFound
+                        && manifest.message.contains("is null")),
+                "{slug} must read as null, got {error:?}"
+            );
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let db = helpers::session(
+            Omnigraph::init(
+                uri,
+                "node Doc { slug: String @key content: Blob? note: String? }",
+            )
+            .await
+            .unwrap(),
+        );
+        let seed = [
+            serde_json::json!({"type": "Doc", "data": {"slug": "big", "content": b64(b"seed")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "replaced", "content": b64(b"v1")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "cleared", "content": b64(b"gone")}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "emptied"}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "empty-kept", "content": "base64:"}}),
+            serde_json::json!({"type": "Doc", "data": {"slug": "null-kept"}}),
+        ]
+        .map(|row| row.to_string())
+        .join("\n");
+        db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
+        db.branch_create("feature").await.unwrap();
+        let fork = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Start(ChangeFeedStart::Now),
+                None,
+            ))
+            .await
+            .unwrap();
+        let feature_cursor = cursor_of(&fork.continuation);
+
+        // Small value states first, one cell write per commit.
+        db.put_blob_at_as(
+            "feature",
+            cell("replaced"),
+            Bytes::from_static(b"v2"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.clear_blob_at_as("feature", cell("cleared"), None, None)
+            .await
+            .unwrap();
+        db.put_blob_at_as("feature", cell("emptied"), Bytes::new(), None, None)
+            .await
+            .unwrap();
+
+        // The exact limit is admitted at default settings; one byte more is
+        // refused before the write captures anything.
+        let big = Bytes::from(
+            (0..LIMIT)
+                .map(|index| (index % 251) as u8)
+                .collect::<Vec<u8>>(),
+        );
+        db.put_blob_at_as("feature", cell("big"), big.clone(), None, None)
+            .await
+            .expect("a value of exactly the fixed put limit is admitted");
+        let feature_head = helpers::version_branch(&db, "feature").await.unwrap();
+        let over = db
+            .put_blob_at_as(
+                "feature",
+                cell("big"),
+                Bytes::from(vec![1_u8; LIMIT + 1]),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&over, OmniError::ResourceLimitExceeded { resource, limit, actual }
+                if resource == "Blob write payload bytes"
+                    && *limit == LIMIT as u64
+                    && *actual == LIMIT as u64 + 1),
+            "{over:?}"
+        );
+        assert_eq!(
+            helpers::version_branch(&db, "feature").await.unwrap(),
+            feature_head,
+            "the refusal precedes any graph effect"
+        );
+        assert!(
+            helpers::read_managed_blob_bytes(&db, ReadTarget::branch("feature"), cell("big")).await
+                == big,
+            "the exact-limit value reads back byte for byte on its branch"
+        );
+
+        // The feature feed delivers the three small commits with exact images,
+        // in order, then stops at the large commit's boundary.
+        let page = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Cursor(feature_cursor),
+                None,
+            ))
+            .await
+            .unwrap();
+        let images = page
+            .blocks
+            .iter()
+            .map(|block| {
+                assert_eq!(block.changes.len(), 1, "{block:?}");
+                let change = &block.changes[0];
+                assert_eq!(change.op, ChangeOpKind::Update, "{change:?}");
+                (
+                    change.id.clone(),
+                    change
+                        .before
+                        .as_ref()
+                        .unwrap()
+                        .properties
+                        .get("content")
+                        .cloned(),
+                    change
+                        .after
+                        .as_ref()
+                        .unwrap()
+                        .properties
+                        .get("content")
+                        .cloned(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            images[..3.min(images.len())],
+            [
+                (
+                    "replaced".to_string(),
+                    Some(serde_json::json!(b64(b"v1"))),
+                    Some(serde_json::json!(b64(b"v2"))),
+                ),
+                (
+                    "cleared".to_string(),
+                    Some(serde_json::json!(b64(b"gone"))),
+                    Some(serde_json::Value::Null),
+                ),
+                (
+                    "emptied".to_string(),
+                    Some(serde_json::Value::Null),
+                    Some(serde_json::json!("base64:")),
+                ),
+            ],
+        );
+        assert_eq!(
+            images.len(),
+            3,
+            "the page ends at the large commit's boundary"
+        );
+        // The next poll at the default page budget delivers the large commit
+        // alone: one change whose exact images exceed the budget is still
+        // delivered whole, never cut off or skipped.
+        let page = db
+            .poll_change_feed(feed(
+                "feature",
+                ChangeFeedPosition::Cursor(cursor_of(&page.continuation)),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(page.blocks.len(), 1, "one commit per page");
+        let changes = &page.blocks[0].changes;
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].id, "big");
+        assert_eq!(changes[0].op, ChangeOpKind::Update);
+        assert!(
+            changes[0].before.as_ref().unwrap().properties["content"]
+                == serde_json::json!(b64(b"seed")),
+            "the large change's before image"
+        );
+        assert!(
+            changes[0].after.as_ref().unwrap().properties["content"]
+                == serde_json::json!(b64(&big)),
+            "the large change's after image carries the exact-limit value"
+        );
+        assert!(
+            matches!(
+                page.continuation,
+                ChangeFeedContinuation::AtBlockBoundary {
+                    caught_up: true,
+                    ..
+                }
+            ),
+            "the feature feed is caught up after the large commit"
+        );
+
+        // A row-writing merge materializes every value it takes from the source
+        // under one operation's payload allowance. A target that changed the same
+        // table after the fork therefore refuses the feature, whose exact-limit
+        // value and two-byte replacement together exceed it, before any effect.
+        db.branch_create("diverged").await.unwrap();
+        let main_only = serde_json::json!({"type": "Doc", "data": {"slug": "main-only", "content": b64(b"main")}})
+            .to_string();
+        db.load("diverged", &main_only, LoadMode::Append)
+            .await
+            .unwrap();
+        let diverged_head = helpers::version_branch(&db, "diverged").await.unwrap();
+        let refused = db.branch_merge("feature", "diverged").await.unwrap_err();
+        assert!(
+            matches!(&refused, OmniError::ResourceLimitExceeded { resource, limit, actual }
+                if resource == "materialized blob payload bytes"
+                    && *limit == LIMIT as u64
+                    && *actual == LIMIT as u64 + 2),
+            "{refused:?}"
+        );
+        assert_eq!(
+            helpers::version_branch(&db, "diverged").await.unwrap(),
+            diverged_head,
+            "the refused merge publishes nothing"
+        );
+        db.branch_delete("diverged").await.unwrap();
+
+        // `main` has not moved since the fork, so it takes the feature whole.
+        let main_before_merge = db
+            .poll_change_feed(feed(
+                "main",
+                ChangeFeedPosition::Start(ChangeFeedStart::Now),
+                None,
+            ))
+            .await
+            .unwrap();
+        let main_cursor = cursor_of(&main_before_merge.continuation);
+        let merged = db.branch_merge("feature", "main").await.unwrap();
+        assert_eq!(merged.outcome, MergeOutcome::FastForward);
+        let mut merge_receipts = BTreeSet::from([merged.commit.unwrap().graph_commit_id]);
+
+        // A second branch replaces the large value with another of exactly the
+        // limit while `main` changes the same table, so this merge writes rows
+        // and materializes exactly the allowance, which is inclusive.
+        db.branch_create("feature2").await.unwrap();
+        let big2 = Bytes::from(
+            (0..LIMIT)
+                .map(|index| (index % 241) as u8 ^ 0x5a)
+                .collect::<Vec<u8>>(),
+        );
+        db.put_blob_at_as("feature2", cell("big"), big2.clone(), None, None)
+            .await
+            .unwrap();
+        db.load("main", &main_only, LoadMode::Append).await.unwrap();
+        let merged = db.branch_merge("feature2", "main").await.unwrap();
+        assert_eq!(merged.outcome, MergeOutcome::Merged);
+        merge_receipts.insert(merged.commit.unwrap().graph_commit_id);
+        let merged_snapshot = db.resolve_snapshot("main").await.unwrap();
+
+        let expect_main = |slug: &'static str, bytes: Option<&'static [u8]>| (slug, bytes);
+        for (slug, expected) in [
+            expect_main("replaced", Some(b"v2")),
+            expect_main("emptied", Some(b"")),
+            expect_main("empty-kept", Some(b"")),
+            expect_main("main-only", Some(b"main")),
+            expect_main("cleared", None),
+            expect_main("null-kept", None),
+        ] {
+            match expected {
+                Some(bytes) => assert_eq!(
+                    helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell(slug))
+                        .await,
+                    bytes,
+                    "{slug} after merge"
+                ),
+                None => assert_null(
+                    db.read_blob_at(ReadTarget::branch("main"), cell(slug))
+                        .await
+                        .unwrap_err(),
+                    slug,
+                ),
+            }
+        }
+        assert!(
+            helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell("big")).await
+                == big2,
+            "the exact-limit value survives a row-writing merge byte for byte"
+        );
+
+        // `main`'s feed after the fork: the feature's four commits, taken by
+        // fast-forward, then `main`'s insert, then the merge commit, which
+        // carries the second large value without replaying the branch. Pages
+        // follow the default budget.
+        let mut delivered: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        let mut merge_commits = BTreeSet::new();
+        let mut position = ChangeFeedPosition::Cursor(main_cursor);
+        loop {
+            let page = db
+                .poll_change_feed(feed("main", position, None))
+                .await
+                .unwrap();
+            for block in &page.blocks {
+                if block.cause.merged_parent_commit_id.is_some() {
+                    merge_commits.insert(block.cause.graph_commit_id.clone());
+                }
+                for change in &block.changes {
+                    let content = |image: &Option<omnigraph::changes::EntityImage>| {
+                        image
+                            .as_ref()
+                            .map(|image| image.properties.get("content").cloned())
+                    };
+                    delivered.entry(change.id.clone()).or_default().push((
+                        change.op,
+                        content(&change.before),
+                        content(&change.after),
+                    ));
+                }
+            }
+            position = match page.continuation {
+                ChangeFeedContinuation::MidBlock { page_token } => {
+                    ChangeFeedPosition::PageToken(page_token)
+                }
+                ChangeFeedContinuation::AtBlockBoundary {
+                    caught_up: true, ..
+                } => break,
+                ChangeFeedContinuation::AtBlockBoundary { cursor, .. } => {
+                    ChangeFeedPosition::Cursor(cursor)
+                }
+            };
+        }
+        assert_eq!(
+            merge_commits, merge_receipts,
+            "the feed names each merge receipt's commit once: the fast-forward's and the row-writing merge's"
+        );
+        let json = |value: serde_json::Value| Some(Some(value));
+        assert_eq!(
+            delivered.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["big", "cleared", "emptied", "main-only", "replaced"],
+        );
+        assert!(
+            delivered["big"]
+                == [
+                    (
+                        ChangeOpKind::Update,
+                        json(serde_json::json!(b64(b"seed"))),
+                        json(serde_json::json!(b64(&big)))
+                    ),
+                    (
+                        ChangeOpKind::Update,
+                        json(serde_json::json!(b64(&big))),
+                        json(serde_json::json!(b64(&big2)))
+                    ),
+                ],
+            "main's feed carries both exact-limit values in order"
+        );
+        assert_eq!(
+            delivered["replaced"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::json!(b64(b"v1"))),
+                json(serde_json::json!(b64(b"v2")))
+            )]
+        );
+        assert_eq!(
+            delivered["cleared"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::json!(b64(b"gone"))),
+                json(serde_json::Value::Null)
+            )]
+        );
+        assert_eq!(
+            delivered["emptied"],
+            [(
+                ChangeOpKind::Update,
+                json(serde_json::Value::Null),
+                json(serde_json::json!("base64:"))
+            )]
+        );
+        assert_eq!(
+            delivered["main-only"],
+            [(
+                ChangeOpKind::Insert,
+                None,
+                json(serde_json::json!(b64(b"main")))
+            )]
+        );
+
+        // Export reproduces every state: the exact-limit value as one base64
+        // line, valid empty as `base64:`, and null as an absent or null cell.
+        let exported = db.export_jsonl("main", &[]).await.unwrap();
+        let exported = exported
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .map(|row| {
+                (
+                    row["data"]["slug"].as_str().unwrap().to_string(),
+                    row["data"]
+                        .get("content")
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(exported.len(), 7, "{:?}", exported.keys());
+        assert!(
+            exported["big"] == serde_json::json!(b64(&big2)),
+            "big export"
+        );
+        assert_eq!(exported["replaced"], serde_json::json!(b64(b"v2")));
+        assert_eq!(exported["emptied"], serde_json::json!("base64:"));
+        assert_eq!(exported["empty-kept"], serde_json::json!("base64:"));
+        assert_eq!(exported["cleared"], serde_json::Value::Null);
+        assert_eq!(exported["null-kept"], serde_json::Value::Null);
+
+        // Replace the large value on `main` and drop the branch: the merged
+        // commit is now the large value's last retained reference.
+        db.put_blob_at_as(
+            "main",
+            cell("big"),
+            Bytes::from_static(b"small"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        db.branch_delete("feature").await.unwrap();
+        db.branch_delete("feature2").await.unwrap();
+        // Release the historical reader before testing reclamation of its files.
+        {
+            let retained = db
+                .read_blob_at(ReadTarget::snapshot(merged_snapshot.clone()), cell("big"))
+                .await
+                .unwrap();
+            let BlobContent::Managed { length, reader, .. } = retained.content else {
+                panic!("the retained version keeps a managed value")
+            };
+            assert_eq!(length, LIMIT as u64);
+            assert!(
+                helpers::read_managed_blob_bytes(
+                    &db,
+                    ReadTarget::snapshot(merged_snapshot.clone()),
+                    cell("big")
+                )
+                .await
+                    == big2,
+                "the retained version reads the replaced value byte for byte"
+            );
+            // An open reader protects its physical version even when the
+            // retention policy would otherwise release it.
+            let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+            assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+            assert_eq!(
+                reader.read_range(length - 64..length).await.unwrap(),
+                big2.slice(LIMIT - 64..)
+            );
+        }
+        let before_cleanup = blob_sidecars(dir.path());
+        assert!(
+            before_cleanup.values().sum::<u64>() >= LIMIT as u64,
+            "the exact-limit value is stored in Blob sidecars: {before_cleanup:?}"
+        );
+
+        let stats = db.cleanup_as(keep_one(), None).await.unwrap();
+        assert!(stats.iter().all(|row| row.error.is_none()), "{stats:?}");
+        let after_cleanup = blob_sidecars(dir.path());
+        for path in before_cleanup.keys() {
+            assert!(
+                !after_cleanup.contains_key(path),
+                "a sidecar of the unretained value remains: {path:?}"
+            );
+        }
+        let reclaimed = db
+            .read_blob_at(ReadTarget::snapshot(merged_snapshot), cell("big"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(reclaimed, OmniError::HistoricalVersionReclaimed { .. }),
+            "{reclaimed:?}"
+        );
+        for (slug, bytes) in [
+            ("big", &b"small"[..]),
+            ("replaced", b"v2"),
+            ("emptied", b""),
+            ("empty-kept", b""),
+            ("main-only", b"main"),
+        ] {
+            assert_eq!(
+                helpers::read_managed_blob_bytes(&db, ReadTarget::branch("main"), cell(slug)).await,
+                bytes,
+                "{slug} after cleanup"
+            );
+        }
+        for slug in ["cleared", "null-kept"] {
+            assert_null(
+                db.read_blob_at(ReadTarget::branch("main"), cell(slug))
+                    .await
+                    .unwrap_err(),
+                slug,
+            );
+        }
+    })
 }
 
 /// Issue 1252: the sweep sends a table's freed files as one delete stream,

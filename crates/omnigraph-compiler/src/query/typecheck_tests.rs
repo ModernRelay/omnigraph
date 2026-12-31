@@ -164,30 +164,36 @@ embedding: Vector(3)
 }
 
 #[test]
-fn mutation_target_retains_node_namespace_when_an_edge_shares_its_name() {
+fn mutation_target_retains_its_namespace_when_an_edge_shares_its_name_issue_921() {
     let catalog = setup_same_named_node_and_edge();
-    let qf = parse_query(
-        r#"
-query insert_shared() {
-insert Shared { label: "node" }
-}
-"#,
-    )
-    .unwrap();
-
-    let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
-    match checked {
-        CheckedQuery::Mutation(ctx) => assert_eq!(
-            ctx.ops
-                .iter()
-                .map(CheckedMutationOp::target)
-                .cloned()
-                .collect::<Vec<_>>(),
-            vec![MutationTarget::Node {
+    for (statement, expected) in [
+        (
+            r#"insert node:Shared { label: "node" }"#,
+            MutationTarget::Node {
                 type_name: "Shared".to_string(),
-            }]
+            },
         ),
-        CheckedQuery::Read(_) => panic!("expected mutation typecheck result"),
+        (
+            r#"insert edge:Shared { from: "a", to: "b" }"#,
+            MutationTarget::Edge {
+                type_name: "Shared".to_string(),
+            },
+        ),
+    ] {
+        let qf = parse_query(&format!("query insert_shared() {{\n{statement}\n}}\n")).unwrap();
+        let checked = typecheck_query_decl(&catalog, qf.single_decl()).unwrap();
+        match checked {
+            CheckedQuery::Mutation(ctx) => assert_eq!(
+                ctx.ops
+                    .iter()
+                    .map(CheckedMutationOp::target)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+                vec![expected],
+                "{statement}"
+            ),
+            CheckedQuery::Read(_) => panic!("expected mutation typecheck result"),
+        }
     }
 }
 

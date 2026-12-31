@@ -30,7 +30,7 @@ block without rows is walked from its records. Registry rows past
 reuses by reference. A registry push repacks smaller cold fragments; a merge
 caches them by data-file path and imports only rows absent from the target.
 `optimize` preserves this fragment layout; only the catalog publisher repacks it.
-See the [block registry RFC](../rfcs/2026-10-10-merge-base-block-registry.md).
+See the [block registry ADR](../adr/2026-10-10-merge-base-block-registry.md).
 
 ## Per-table decision
 
@@ -62,7 +62,8 @@ An optimization miss is not a merge failure. Missing transaction history,
 unknown certificate fields, or an unfamiliar Lance shape
 falls back to the general route.
 
-A dry run (`Session::branch_merge_dry_run`, RFC 0030 §8.4) takes the same
+A [dry run](https://github.com/ModernRelay/omnigraph/blob/5b7ab1c27e0203f6ee9323bb61b7efa25c3a5c92/docs/rfcs/0030-cdc-time-travel.md#L769-L785)
+(`Session::branch_merge_dry_run`, ADR 0030) takes the same
 path through base resolution, classification and constraint validation, then
 returns before the queue guards and the first detached commit. It is a read:
 it takes neither the schema permit nor the branch gates, pins no merge-input
@@ -75,7 +76,7 @@ A named target takes the source's exact registration. So does `main` when
 the source table has no native dataset branch. This pointer switch copies
 the pin without a fenced insert, keyed update or payload copy. External
 Blob descriptors stay external. The publication's manifest version orders
-registrations within the graph branch (RFC 0062).
+registrations within the graph branch (ADR 0062).
 
 When the source table names a native dataset branch, `main` applies any
 delta to its own lineage. For an empty delta it keeps its own version
@@ -394,7 +395,7 @@ The route is chosen per table. A table the target changed since the merge base
 chains its chunks as detached commits on the target's pin, on main as on a
 named branch, and publishes one pin per table: the target's version plus the
 chain's link count as its `published_dataset_version` and the chain's tip as
-its `staged_version` (RFC 0067, detached-only). When the target still
+its `staged_version` (ADR 0067, detached-only). When the target still
 matches the base, it takes the source's pin without staging unless `main`
 is adopting a table from a native dataset branch. In that case `main`
 stages any delta on its own lineage and keeps its version for an empty delta.
@@ -436,7 +437,7 @@ carries `None`, and a dry run reports its outcome with `commit: None`. Return th
 HEAD or history: a concurrent writer may have advanced the target already.
 Optional source deletion is a subsequent action with its own authorization and
 structured error; it cannot replace the successful merge receipt. See
-[Exact merge receipts](../rfcs/2026-09-30-exact-merge-receipts.md).
+[Exact merge receipts](../adr/2026-09-30-exact-merge-receipts.md).
 
 ## Owners
 
@@ -464,4 +465,4 @@ structured error; it cannot replace the successful merge receipt. See
 - `crates/omnigraph-core/src/instrumentation.rs` — route and timing probes.
 
 See [writes.md](writes.md), [recovery.md](recovery.md), and
-[RFC 0023](../rfcs/0023-key-conflict-fencing.md).
+[ADR 0023](../adr/0023-key-conflict-fencing.md).

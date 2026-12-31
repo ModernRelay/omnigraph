@@ -1,4 +1,4 @@
-//! RFC 0053: bounded offline data credentials. Public trust is fixed at boot;
+//! ADR 0053: bounded offline data credentials. Public trust is fixed at boot;
 //! signature verification never performs network I/O or creates policy actors.
 
 use std::collections::HashSet;

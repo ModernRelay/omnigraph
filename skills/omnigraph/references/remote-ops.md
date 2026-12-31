@@ -81,22 +81,27 @@ omnigraph mutate update_person --target production --graph knowledge \
 ```
 
 An intervening branch commit makes the condition fail. HTTP returns `412` with
-`precondition_failure: {expected, actual?}`. The CLI exits `4` if the command
+`precondition_failure: {expected, actual?, branch}`. The CLI exits `4` if the command
 had no earlier effects. A direct command whose `--claim` advanced the writer
-epoch before the mismatch exits `2`. Re-read the data before choosing a new
-condition. Fetching a head id after the read does not close the race.
+epoch before the mismatch exits `2`, and so does a mutation that created its
+branch with `--from` before the mismatch. Re-read the `branch` the failure
+names before choosing a new condition. Fetching a head id after the read does
+not close the race. With `--from`, a missing branch is created by the write;
+see [a branch created by its first write](changes.md#a-branch-created-by-its-first-write).
 
-Over HTTP, beside the `Omnigraph-Http-Api: 0.15` header every graph request
+Over HTTP, beside the `Omnigraph-Http-Api: 1` header every graph request
 needs, send the raw id in the `Omnigraph-If-Graph-Commit` header to
 `POST /graphs/{graph_id}/mutate/if-graph-commit` or
-`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. The plain routes reject that
-header; an older server answers `404`, so never fall back to the unconditional
-route.
+`POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`. For a stored mutation,
+include `"expect_mutation": true` in the JSON body. The plain routes reject the
+header. Never fall back to the unconditional route after a refusal.
 
 ## Typed failures and recovery
 
-- `429 Too Many Requests`: the write did not start. Honor `Retry-After`, then
-  retry. The CLI marks this case with exit `75` and a `disposition` whose
+- A `429 Too Many Requests` can mean the server is busy streaming exports,
+  baselines or change pages. Honor `Retry-After` and retry a refused read
+  from the same position. A write refused at admission did not start.
+  The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
 - A managed NDJSON `load` automatically retries a native HTTP `408`
   `request_timeout` up to twice when the server confirms `effects: none`,
@@ -121,13 +126,16 @@ route.
   into an upsert.
 - `staged_object_expired` (HTTP `409`, `action: retry`, `effects: none`): a
   write that stalled between staging and publishing for about seven days, or
-  whose staged file the store no longer holds, was refused before it published.
+  whose staged file (including a Blob sidecar) the store no longer holds,
+  was refused before it published.
   Send the same request again; it stages fresh files.
 - `writer_fenced` (HTTP `409` with `writer_fenced: {held?, read?, current,
   admission?, current_admission?}`): the branch's writer epoch refused the
   writing process, because another process claimed the branch or the serving
   one holds no claim there. Nothing was written and the same request to the
-  same process is refused again. A cluster server claims each graph's `main`
+  same process is refused again. The one exception is a `branch delete`
+  refused with `effects: partial`: it already ended the branch, which lists as
+  `deleted (retirement pending)`. A cluster server claims each graph's `main`
   before it serves writes. `current_admission` means a later cluster
   admission took over: the answering server has closed write admission on
   every graph, so send new work to the current server and look up earlier

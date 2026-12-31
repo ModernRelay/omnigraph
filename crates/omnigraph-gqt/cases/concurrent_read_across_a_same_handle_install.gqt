@@ -1,5 +1,6 @@
 # issue: none
 # notes: r1 loads the pre-publish coordinator, parks at its manifest listing, and resumes after w1 installs; the stale-Arc refresh must finish ok and leave the new version installed. A lock-holding engine starves here because the parked read holds the coordinator.
+# catalog: chain
 
 --- runner
 timeout_ms: 10000

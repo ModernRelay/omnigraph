@@ -55,7 +55,7 @@ only non-secret deployment inputs, the bundle hash, readiness-attempt count,
 bootstrap Job execution identifier, the healthy result, UTC time, endpoint,
 and two immutable image references. Keep it with the deployment record. This is
 deployment output, not a substitute for the still-pending adversarial
-live-Azure acceptance record required by RFC-0029.
+live-Azure acceptance record that ADR 0029 requires (#1749).
 
 Updates use the same command and order. The script closes ingress and
 deactivates the old revision, builds a new bundle image, runs the lease-wrapped
