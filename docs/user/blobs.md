@@ -96,8 +96,10 @@ If-Match: "<current ETag>"
 <raw bytes>
 ```
 
-An embedded `Session` does the same with `put_blob_at_as` and
-`clear_blob_at_as`. A put returns the stored length, its ETag and the commit.
+On an embedded `Session`, use `put_blob_at_as` for bytes or `put_blob_body_at_as`
+for a stream. Give `BlobBody::from_stream` the exact length or `None`. A length
+mismatch leaves the graph unchanged. Both puts enforce the same limit and return
+the length, ETag and commit. Use `clear_blob_at_as` to clear a nullable cell.
 Clearing a cell that is already null publishes nothing and returns no commit.
 
 Each write that changes the cell is one graph commit and needs the `change`
@@ -137,18 +139,21 @@ Over HTTP:
   does not arrive before the server's body deadline is a `408`;
 - both verbs take `branch` (default `main`) and refuse `snapshot` or any other
   unknown parameter with a `400`. A missing branch is a `404`;
-- `change` is authorized before the body is read;
+- before reading a put, the server checks `change` and reserves the declared
+  `Content-Length` or the full put limit if the length is unknown. The
+  reservation lasts until the write finishes. Send `Content-Length` when
+  possible. If the actor's byte budget is below the put limit, even a small
+  upload without a length receives `429` on every attempt.
 - success is a `200` with a receipt: `selector`, `branch`, `kind` (`managed` or
   `null`), `size` and `etag` for a managed value, `actor_id`, and `commit`,
   which is `null` only for a clear of a cell that was already null. A `PUT` also
   returns the `ETag` header;
-- once the server admits a write it finishes it even if the client
-  disconnects, so a lost response means the write may have landed: read the
-  cell before writing again.
+- a rejected upload with `effects: none` made no change. Retry a body timeout
+  or fix a length mismatch. If the reply is lost, a complete upload can still
+  commit. Check the cell and commit history before writing again.
 
-From the CLI, `blob put` stores the bytes of `--file` or stdin and `blob clear`
-nulls the cell. Both take `--branch`, `--if-match` and `--json`, and print the
-receipt the server returns:
+The CLI accepts `--file` or stdin for `blob put`. Both `blob put` and `blob clear`
+print the receipt and accept `--branch`, `--if-match` and `--json`.
 
 ```bash
 omnigraph blob put node Document manual content --file manual.pdf \
@@ -156,13 +161,14 @@ omnigraph blob put node Document manual content --file manual.pdf \
 omnigraph blob clear node Document manual content --target prod --graph knowledge
 ```
 
-The CLI refuses input over 32 MiB and a malformed `--if-match` before it
-addresses the graph. The value must also fit `write_max_bytes`: the process's
-`OMNIGRAPH_WRITE_MAX_BYTES` for a `--target` write, the server's for a served
-one. `--as` names the actor of a `--target` write; a served
-write takes its actor from the bearer token, and `--as` there only asserts it. A Blob precondition failure exits 4,
-embedded or served, as a graph-commit precondition does. Each write is sent
-once: after an unknown outcome, read the cell before writing again.
+The CLI rejects input over 32 MiB and malformed `--if-match` before dispatch.
+Remote puts stream nonempty regular files and spool other input, including
+stdin and files reporting zero bytes, to disk. The CLI checks the length
+before sending the last byte. Keep files unchanged. Same-length edits go undetected.
+The local process or server also applies `write_max_bytes` from
+`OMNIGRAPH_WRITE_MAX_BYTES`. Locally `--as` names the actor. On the server it
+checks the token's actor. A failed Blob or commit precondition exits 4.
+The CLI sends each write once. Check the cell before retrying a lost reply.
 
 ## Query behavior
 
@@ -295,7 +301,15 @@ whole-value buffer, and one HTTP response holds at most two ranges at a time.
 `omnigraph optimize` bounds the Blob payload of each compaction batch
 separately; see [Optimize](operations/maintenance.md#optimize).
 
+Export and baseline stream `base64:` in ranges. `export_jsonl` collects
+all output. One large change can fill a page with its complete images.
+
 ## Lifecycle
+
+If cleanup reclaims a staged file, the write fails with `staged_object_expired`.
+Retry to stage fresh bytes. A short staged file also prevents publication.
+If a retained Managed object is missing or short, cleanup stops before deletion.
+Restore the complete object before retrying cleanup.
 
 Blob readers stay pinned to the snapshot selected when they were opened. They
 never switch to newer bytes when a branch advances. Embedded cleanup on the same

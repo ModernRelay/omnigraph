@@ -32,6 +32,7 @@ use super::{
     TableRegistration,
 };
 use omnigraph_core::graph_commit_id::parse_history_block_id;
+use omnigraph_core::metadata::PinnedDataset;
 use ulid::Ulid;
 
 #[derive(Debug, Clone)]
@@ -71,17 +72,18 @@ impl DatasetEntry {
             && self.version_metadata == other.version_metadata
     }
 
-    /// Whether `dataset`, opened at this registration's path, is the version it names.
+    /// Whether `pin`, opened at this registration's path, is the version it names.
     ///
     /// A written version is known by its transaction. Only the empty version 1 that
     /// creating a type makes has none. Copying a graph can change that version's ETag,
     /// so it is known by its content: no row, no fragment, no base, and exactly the
     /// columns of `declared`, the type's schema at the commit this registration is read
     /// at. Nothing else is left that a read could return.
-    pub fn witnesses(&self, dataset: &Dataset, declared: &Schema) -> bool {
+    pub fn witnesses(&self, pin: &PinnedDataset, declared: &Schema) -> bool {
         if self.version_metadata.transaction_uuid().is_some() {
-            return self.version_metadata.witnesses(dataset);
+            return self.version_metadata.witnesses(pin);
         }
+        let dataset = pin.dataset();
         let pinned = self
             .version_metadata
             .pinned_version(self.published_dataset_version);

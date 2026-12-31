@@ -127,8 +127,8 @@ refused there; schema-and-seed datasets with zero steps are admitted.
 `GQT (second)` runs the case corpus alone (`--test gq_logic_tests`) a second
 time under `OMNIGRAPH_GQ_SECOND_PUBLISHER=graph_log`, so every direct and DST
 worker tells its process the graph log before it opens a graph: every
-publication of a graph the case creates is one log entry under
-`__log/entries/` below the graph root, committed through the first writer's
+publication of a graph the case creates is one entry of its branch's log, under
+`__log/entries/<branch>/` below the graph root, committed through the first writer's
 loop in place of a `__manifest` version, and every read of the catalog is the
 log reader's, selected at the reader seam by the same setting; the same worker
 installs a forwarding reader on that seam, through which every such read and
@@ -505,6 +505,14 @@ does not guarantee a hit. Changing the pinned `sccache` version changes
 its cache namespace. Cargo can print `Compiling` on a cache hit:
 use the action's post-step hit/miss counts and build timings to measure
 reuse.
+
+The `Bench Binaries` build job retains those timings. Each of its three
+builds runs under `--timings`, and the job's last step, on a red run too,
+uploads the pages those builds wrote as `bench-build-timings`, kept 14 days:
+one page a build, which names its package in its `Targets` row. A page times
+its own call on the arm64 runner: a unit the restored archive or an earlier
+call left fresh reads `0.0s`. The binary's own unit holds the release
+profile's thin LTO and the link, and no cache serves it.
 
 A cache is derived state, and no job may need one to fit its budget. The
 repository's caches exceed GitHub's cap, so every save evicts the least

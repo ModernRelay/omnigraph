@@ -254,7 +254,7 @@ match {
 ```gq
 match {
     $d: Doc
-    fuzzy($d.title, $q, 2)     // fuzzy match, max 2 edits
+    fuzzy($d.title, $q, 2)     // a term within 2 edits; reads each candidate's text
 }
 ```
 

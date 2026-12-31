@@ -207,6 +207,7 @@ pub(crate) enum Command {
     Embed(EmbedArgs),
     /// Sign in to an existing managed profile, or explicitly create one.
     Login {
+        /// Confirm the new verified principal ID before replacing a different identity.
         #[arg(long, conflicts_with_all = ["create_profile", "api", "organization"])]
         replace_principal: Option<String>,
         /// Create a new local profile after verifying login and organization selection.

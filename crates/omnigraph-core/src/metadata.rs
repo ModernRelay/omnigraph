@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use lance::Dataset;
+use lance::dataset::transaction::Transaction;
 use lance_namespace::Error as LanceNamespaceError;
 use lance_namespace::models::CreateTableVersionRequest;
 #[cfg(any(test, feature = "test-util"))]
@@ -8,7 +10,7 @@ use lance_namespace::models::TableVersion;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{OmniError, Result};
-use crate::staging::{StagedTransactionIdentity, is_detached_version};
+use crate::staging::{is_detached_version, required_transaction};
 use crate::storage::{StorageKind, join_uri, storage_kind_for_uri};
 
 pub const OMNIGRAPH_ROW_COUNT_KEY: &str = "omnigraph.row_count";
@@ -129,6 +131,70 @@ pub struct TableVersionMetadata {
     last_linear_version: Option<u64>,
 }
 
+/// The full record lives only through the open and any immediate
+/// planning. A held handle keeps just the evidence for future pin checks.
+pub struct OpenedPin {
+    pin: PinnedDataset,
+    record: Option<Transaction>,
+}
+
+impl OpenedPin {
+    pub(crate) async fn read(dataset: Dataset) -> Result<Self> {
+        let version = dataset.version_id();
+        let record = if is_detached_version(version) {
+            let record = dataset
+                .read_transaction()
+                .await
+                .map_err(OmniError::storage)?;
+            required_transaction(version, record.as_ref())?;
+            record
+        } else {
+            None
+        };
+        let pin = PinnedDataset {
+            dataset,
+            transaction_uuid: record.as_ref().map(|tx| Arc::from(tx.uuid.as_str())),
+        };
+        Ok(Self { pin, record })
+    }
+
+    pub fn pin(&self) -> &PinnedDataset {
+        &self.pin
+    }
+
+    pub fn into_pin(self) -> PinnedDataset {
+        self.pin
+    }
+
+    pub fn transaction(&self) -> Option<&Transaction> {
+        self.record.as_ref()
+    }
+}
+
+/// An immutable physical version and its detached transaction identity.
+#[derive(Debug, Clone)]
+pub struct PinnedDataset {
+    dataset: Dataset,
+    transaction_uuid: Option<Arc<str>>,
+}
+
+impl PinnedDataset {
+    pub(crate) fn committed(dataset: Dataset, uuid: &str) -> Self {
+        Self {
+            dataset,
+            transaction_uuid: Some(Arc::from(uuid)),
+        }
+    }
+
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    pub fn into_dataset(self) -> Dataset {
+        self.dataset
+    }
+}
+
 impl TableVersionMetadata {
     /// Conservative owned-string allocation of a clone; shared state is excluded.
     pub fn clone_allocation_bytes(&self) -> usize {
@@ -218,10 +284,11 @@ impl TableVersionMetadata {
         }
     }
 
-    /// A staged manifest must identify the transaction in the registration,
-    /// including on a cache hit. Lance records it in the transaction file name.
-    pub(crate) fn check_pin(&self, expected: u64, dataset: &Dataset) -> Result<()> {
-        if dataset.version_id() != expected || !self.matches_transaction(dataset) {
+    /// Every open and cache hit proves the physical version and its transaction.
+    pub(crate) fn check_pin(&self, expected: u64, pin: &PinnedDataset) -> Result<()> {
+        if pin.dataset.version_id() != expected
+            || self.transaction_uuid() != pin.transaction_uuid.as_deref()
+        {
             return Err(OmniError::manifest_internal(format!(
                 "table manifest does not match the pinned version {expected} and transaction"
             )));
@@ -229,23 +296,18 @@ impl TableVersionMetadata {
         Ok(())
     }
 
-    fn matches_transaction(&self, dataset: &Dataset) -> bool {
-        self.transaction_uuid().is_none_or(|uuid| {
-            StagedTransactionIdentity::recorded_by(dataset)
-                .is_some_and(|identity| identity.uuid == uuid)
-        })
-    }
-
-    /// A staged transaction identifies its exact detached manifest even if
-    /// copying the dataset changed the object store's ETag.
-    pub fn witnesses(&self, dataset: &Dataset) -> bool {
+    /// Copying a graph may change the ETag of a detached manifest. Its
+    /// pinned version and recorded transaction still identify it.
+    pub fn witnesses(&self, pin: &PinnedDataset) -> bool {
         match (self.staged_version, self.transaction_uuid()) {
-            (Some(staged), Some(_)) => {
-                dataset.version_id() == staged && self.matches_transaction(dataset)
+            (Some(staged), Some(_)) => self.check_pin(staged, pin).is_ok(),
+            (None, None) => {
+                self.last_linear_version == Some(pin.dataset.version_id())
+                    && pin.transaction_uuid.is_none()
+                    && self.e_tag.as_deref().is_none_or(|expected| {
+                        pin.dataset.manifest_location().e_tag.as_deref() == Some(expected)
+                    })
             }
-            (None, None) => self.e_tag.as_deref().is_none_or(|expected| {
-                dataset.manifest_location().e_tag.as_deref() == Some(expected)
-            }),
             _ => false,
         }
     }

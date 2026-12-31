@@ -1,0 +1,266 @@
+# issue: 748
+# notes: Every word of a `fuzzy` query keeps its matches. Lance expands a whole query to at most 50
+# notes: indexed terms, so 74 titles one edit from "kat" used to use up the budget: 24 of them were
+# notes: missing, and "qqq", an exact match of the other word, too.
+# red_on: 6d2d2de0; both queries return 50 titles, and the first misses `qqq`.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    title: String @index
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"aat","title":"aat"}}
+{"type":"Doc","data":{"slug":"bat","title":"bat"}}
+{"type":"Doc","data":{"slug":"cat","title":"cat"}}
+{"type":"Doc","data":{"slug":"dat","title":"dat"}}
+{"type":"Doc","data":{"slug":"eat","title":"eat"}}
+{"type":"Doc","data":{"slug":"fat","title":"fat"}}
+{"type":"Doc","data":{"slug":"gat","title":"gat"}}
+{"type":"Doc","data":{"slug":"hat","title":"hat"}}
+{"type":"Doc","data":{"slug":"iat","title":"iat"}}
+{"type":"Doc","data":{"slug":"jat","title":"jat"}}
+{"type":"Doc","data":{"slug":"kaa","title":"kaa"}}
+{"type":"Doc","data":{"slug":"kab","title":"kab"}}
+{"type":"Doc","data":{"slug":"kac","title":"kac"}}
+{"type":"Doc","data":{"slug":"kad","title":"kad"}}
+{"type":"Doc","data":{"slug":"kae","title":"kae"}}
+{"type":"Doc","data":{"slug":"kaf","title":"kaf"}}
+{"type":"Doc","data":{"slug":"kag","title":"kag"}}
+{"type":"Doc","data":{"slug":"kah","title":"kah"}}
+{"type":"Doc","data":{"slug":"kai","title":"kai"}}
+{"type":"Doc","data":{"slug":"kaj","title":"kaj"}}
+{"type":"Doc","data":{"slug":"kak","title":"kak"}}
+{"type":"Doc","data":{"slug":"kal","title":"kal"}}
+{"type":"Doc","data":{"slug":"kam","title":"kam"}}
+{"type":"Doc","data":{"slug":"kan","title":"kan"}}
+{"type":"Doc","data":{"slug":"kao","title":"kao"}}
+{"type":"Doc","data":{"slug":"kap","title":"kap"}}
+{"type":"Doc","data":{"slug":"kaq","title":"kaq"}}
+{"type":"Doc","data":{"slug":"kar","title":"kar"}}
+{"type":"Doc","data":{"slug":"kas","title":"kas"}}
+{"type":"Doc","data":{"slug":"kau","title":"kau"}}
+{"type":"Doc","data":{"slug":"kav","title":"kav"}}
+{"type":"Doc","data":{"slug":"kaw","title":"kaw"}}
+{"type":"Doc","data":{"slug":"kax","title":"kax"}}
+{"type":"Doc","data":{"slug":"kay","title":"kay"}}
+{"type":"Doc","data":{"slug":"kaz","title":"kaz"}}
+{"type":"Doc","data":{"slug":"kbt","title":"kbt"}}
+{"type":"Doc","data":{"slug":"kct","title":"kct"}}
+{"type":"Doc","data":{"slug":"kdt","title":"kdt"}}
+{"type":"Doc","data":{"slug":"kft","title":"kft"}}
+{"type":"Doc","data":{"slug":"kgt","title":"kgt"}}
+{"type":"Doc","data":{"slug":"kht","title":"kht"}}
+{"type":"Doc","data":{"slug":"kit","title":"kit"}}
+{"type":"Doc","data":{"slug":"kjt","title":"kjt"}}
+{"type":"Doc","data":{"slug":"kkt","title":"kkt"}}
+{"type":"Doc","data":{"slug":"klt","title":"klt"}}
+{"type":"Doc","data":{"slug":"kmt","title":"kmt"}}
+{"type":"Doc","data":{"slug":"knt","title":"knt"}}
+{"type":"Doc","data":{"slug":"kot","title":"kot"}}
+{"type":"Doc","data":{"slug":"kpt","title":"kpt"}}
+{"type":"Doc","data":{"slug":"kqt","title":"kqt"}}
+{"type":"Doc","data":{"slug":"krt","title":"krt"}}
+{"type":"Doc","data":{"slug":"kst","title":"kst"}}
+{"type":"Doc","data":{"slug":"ktt","title":"ktt"}}
+{"type":"Doc","data":{"slug":"kut","title":"kut"}}
+{"type":"Doc","data":{"slug":"kvt","title":"kvt"}}
+{"type":"Doc","data":{"slug":"kwt","title":"kwt"}}
+{"type":"Doc","data":{"slug":"kxt","title":"kxt"}}
+{"type":"Doc","data":{"slug":"kyt","title":"kyt"}}
+{"type":"Doc","data":{"slug":"kzt","title":"kzt"}}
+{"type":"Doc","data":{"slug":"lat","title":"lat"}}
+{"type":"Doc","data":{"slug":"mat","title":"mat"}}
+{"type":"Doc","data":{"slug":"nat","title":"nat"}}
+{"type":"Doc","data":{"slug":"oat","title":"oat"}}
+{"type":"Doc","data":{"slug":"pat","title":"pat"}}
+{"type":"Doc","data":{"slug":"qat","title":"qat"}}
+{"type":"Doc","data":{"slug":"rat","title":"rat"}}
+{"type":"Doc","data":{"slug":"sat","title":"sat"}}
+{"type":"Doc","data":{"slug":"tat","title":"tat"}}
+{"type":"Doc","data":{"slug":"uat","title":"uat"}}
+{"type":"Doc","data":{"slug":"vat","title":"vat"}}
+{"type":"Doc","data":{"slug":"wat","title":"wat"}}
+{"type":"Doc","data":{"slug":"xat","title":"xat"}}
+{"type":"Doc","data":{"slug":"yat","title":"yat"}}
+{"type":"Doc","data":{"slug":"zat","title":"zat"}}
+{"type":"Doc","data":{"slug":"qqq","title":"qqq"}}
+
+--- query
+query a_common_and_a_rare_word() { match { $d: Doc fuzzy($d.title, "kat qqq", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"aat"}
+{"d.slug":"bat"}
+{"d.slug":"cat"}
+{"d.slug":"dat"}
+{"d.slug":"eat"}
+{"d.slug":"fat"}
+{"d.slug":"gat"}
+{"d.slug":"hat"}
+{"d.slug":"iat"}
+{"d.slug":"jat"}
+{"d.slug":"kaa"}
+{"d.slug":"kab"}
+{"d.slug":"kac"}
+{"d.slug":"kad"}
+{"d.slug":"kae"}
+{"d.slug":"kaf"}
+{"d.slug":"kag"}
+{"d.slug":"kah"}
+{"d.slug":"kai"}
+{"d.slug":"kaj"}
+{"d.slug":"kak"}
+{"d.slug":"kal"}
+{"d.slug":"kam"}
+{"d.slug":"kan"}
+{"d.slug":"kao"}
+{"d.slug":"kap"}
+{"d.slug":"kaq"}
+{"d.slug":"kar"}
+{"d.slug":"kas"}
+{"d.slug":"kau"}
+{"d.slug":"kav"}
+{"d.slug":"kaw"}
+{"d.slug":"kax"}
+{"d.slug":"kay"}
+{"d.slug":"kaz"}
+{"d.slug":"kbt"}
+{"d.slug":"kct"}
+{"d.slug":"kdt"}
+{"d.slug":"kft"}
+{"d.slug":"kgt"}
+{"d.slug":"kht"}
+{"d.slug":"kit"}
+{"d.slug":"kjt"}
+{"d.slug":"kkt"}
+{"d.slug":"klt"}
+{"d.slug":"kmt"}
+{"d.slug":"knt"}
+{"d.slug":"kot"}
+{"d.slug":"kpt"}
+{"d.slug":"kqt"}
+{"d.slug":"krt"}
+{"d.slug":"kst"}
+{"d.slug":"ktt"}
+{"d.slug":"kut"}
+{"d.slug":"kvt"}
+{"d.slug":"kwt"}
+{"d.slug":"kxt"}
+{"d.slug":"kyt"}
+{"d.slug":"kzt"}
+{"d.slug":"lat"}
+{"d.slug":"mat"}
+{"d.slug":"nat"}
+{"d.slug":"oat"}
+{"d.slug":"pat"}
+{"d.slug":"qat"}
+{"d.slug":"rat"}
+{"d.slug":"sat"}
+{"d.slug":"tat"}
+{"d.slug":"uat"}
+{"d.slug":"vat"}
+{"d.slug":"wat"}
+{"d.slug":"xat"}
+{"d.slug":"yat"}
+{"d.slug":"zat"}
+{"d.slug":"qqq"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query the_common_word() { match { $d: Doc fuzzy($d.title, "kat", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"aat"}
+{"d.slug":"bat"}
+{"d.slug":"cat"}
+{"d.slug":"dat"}
+{"d.slug":"eat"}
+{"d.slug":"fat"}
+{"d.slug":"gat"}
+{"d.slug":"hat"}
+{"d.slug":"iat"}
+{"d.slug":"jat"}
+{"d.slug":"kaa"}
+{"d.slug":"kab"}
+{"d.slug":"kac"}
+{"d.slug":"kad"}
+{"d.slug":"kae"}
+{"d.slug":"kaf"}
+{"d.slug":"kag"}
+{"d.slug":"kah"}
+{"d.slug":"kai"}
+{"d.slug":"kaj"}
+{"d.slug":"kak"}
+{"d.slug":"kal"}
+{"d.slug":"kam"}
+{"d.slug":"kan"}
+{"d.slug":"kao"}
+{"d.slug":"kap"}
+{"d.slug":"kaq"}
+{"d.slug":"kar"}
+{"d.slug":"kas"}
+{"d.slug":"kau"}
+{"d.slug":"kav"}
+{"d.slug":"kaw"}
+{"d.slug":"kax"}
+{"d.slug":"kay"}
+{"d.slug":"kaz"}
+{"d.slug":"kbt"}
+{"d.slug":"kct"}
+{"d.slug":"kdt"}
+{"d.slug":"kft"}
+{"d.slug":"kgt"}
+{"d.slug":"kht"}
+{"d.slug":"kit"}
+{"d.slug":"kjt"}
+{"d.slug":"kkt"}
+{"d.slug":"klt"}
+{"d.slug":"kmt"}
+{"d.slug":"knt"}
+{"d.slug":"kot"}
+{"d.slug":"kpt"}
+{"d.slug":"kqt"}
+{"d.slug":"krt"}
+{"d.slug":"kst"}
+{"d.slug":"ktt"}
+{"d.slug":"kut"}
+{"d.slug":"kvt"}
+{"d.slug":"kwt"}
+{"d.slug":"kxt"}
+{"d.slug":"kyt"}
+{"d.slug":"kzt"}
+{"d.slug":"lat"}
+{"d.slug":"mat"}
+{"d.slug":"nat"}
+{"d.slug":"oat"}
+{"d.slug":"pat"}
+{"d.slug":"qat"}
+{"d.slug":"rat"}
+{"d.slug":"sat"}
+{"d.slug":"tat"}
+{"d.slug":"uat"}
+{"d.slug":"vat"}
+{"d.slug":"wat"}
+{"d.slug":"xat"}
+{"d.slug":"yat"}
+{"d.slug":"zat"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query the_rare_word() { match { $d: Doc fuzzy($d.title, "qqq", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"qqq"}
+
+--- expect shape
+d.slug: String
+
