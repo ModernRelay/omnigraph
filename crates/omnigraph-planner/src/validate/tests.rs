@@ -270,7 +270,10 @@ const MEAN: &str = r#"query q() {
 fn a_semantics_4_envelope_asks_for_the_query_again_whatever_its_plan() {
     let relabelled = |saved: &[u8]| {
         let mut value: serde_json::Value = serde_json::from_slice(saved).unwrap();
+        assert_eq!(value["replay_version"], 2);
+        assert_eq!(value["rules_version"], 2);
         assert_eq!(value["semantics_version"], 4);
+        assert_eq!(value["plan"]["bound_plan_version"], 12);
         value["semantics_version"] = SEMANTICS_VERSION.into();
         decode_replay(
             &serde_json::to_vec(&value).unwrap(),
