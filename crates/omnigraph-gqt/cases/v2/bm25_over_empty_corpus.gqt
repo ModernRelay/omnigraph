@@ -1,0 +1,49 @@
+# issue: none
+# notes: An empty BM25 scan retains its projected columns before the first write and after the last delete.
+# red_on: 29e02c334
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    text: String @index
+}
+
+--- seed
+
+--- query
+query ranked() {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, "graph") as score }
+    order { bm25($d.text, "graph") }
+}
+--- expect ordered
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- mutate
+query add() { insert Doc { slug: "a", text: "graph" } }
+--- expect affected: nodes=1 edges=0
+
+--- mutate
+query remove() { delete Doc where slug = "a" }
+--- expect affected: nodes=1 edges=0
+
+--- query
+query ranked() {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, "graph") as score }
+    order { bm25($d.text, "graph") }
+}
+--- expect ordered
+
+--- expect shape
+d.slug: String
+score: F32

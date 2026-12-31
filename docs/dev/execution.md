@@ -1222,7 +1222,8 @@ secondary keys and every binding's identity before the query limit; a full
 candidate window cannot prove that it contains the leading tied identities.
 For a scalar text property, BM25 counts live texts that yield at least
 one term, including texts without a query term (`engine/live_statistics.rs`).
-When the manifest proves that the index covers every allocated fragment
+Lance selects the row index for the column. Only segments of that logical
+index contribute. When each segment covers every allocated fragment
 and none has lost a row, Lance uses its stored statistics directly.
 Otherwise the scan derives the indexed contribution from each segment's
 document lengths, row ids and term frequencies. Lance adds the contribution
@@ -1246,8 +1247,9 @@ gate's eligible set and the members of its search predicates):
 `before_scoring`, Lance's prefilter, only when the property's full-text index
 covers every fragment at the pinned version, a fact the plan records in
 `Assumptions.full_text`; `after_scoring`, Lance's postfilter, otherwise.
-Lance scores uncovered fragments flat from statistics over the rows its
-prefilter admits, so filtering before scoring there would change scores.
+For ordinary term queries Lance 15 includes all live uncovered documents
+in the corpus before applying candidate eligibility. Either placement
+preserves scores (see [the compatibility fence](lance-fences.md#full-text-eligibility-placement)).
 
 A `nearest` scan carries a probe cap per index delta (the `ann_nprobes`
 session setting, `request` scope, default 20, `0` searches every partition; the process

@@ -3454,6 +3454,25 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
         out
     }
 
+    async fn compare(db: &Session, at: usize, state: &str) {
+        let branch = format!("rebuilt-{at}");
+        db.branch_create(&branch).await.unwrap();
+        db.rebuild_full_text_indices_on_as(&branch, None)
+            .await
+            .unwrap();
+        for ((query, main), (_, rebuilt)) in answers(db, "main")
+            .await
+            .into_iter()
+            .zip(answers(db, &branch).await)
+        {
+            assert_eq!(
+                main.columns(),
+                rebuilt.columns(),
+                "{state} (step {at}): {query}"
+            );
+        }
+    }
+
     let steps: [(&str, &[Mutation]); 9] = [
         ("indexed", &[]),
         (
@@ -3518,25 +3537,43 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
                 .iter()
                 .filter_map(|metric| metric.values.get("bm25_rows_checked").copied()),
         );
-        let branch = format!("rebuilt-{at}");
-        db.branch_create(&branch).await.unwrap();
-        db.rebuild_full_text_indices_on_as(&branch, None)
-            .await
-            .unwrap();
-        for ((query, main), (_, rebuilt)) in answers(&db, "main")
-            .await
-            .into_iter()
-            .zip(answers(&db, &branch).await)
-        {
-            assert_eq!(
-                main.columns(),
-                rebuilt.columns(),
-                "{state} (step {at}): {query}"
-            );
-        }
+        compare(&db, at, state).await;
     }
     // The manifest proves the first state. Later the rows looked up are the
     // ids outside the index's live rows (64 assigned by the end), or its live
     // rows once those are fewer.
     assert_eq!(checked, [0, 2, 4, 6, 7, 7, 7, 7, 15]);
+
+    // A flat document of length 257 would round down to 256 under Lance's
+    // quantized norms. Compare its score before and after it gains postings.
+    let long = format!("alpha {}", "beta ".repeat(256));
+    mutate_main(
+        &db,
+        LIVE_CORPUS_MUTATIONS,
+        "add",
+        &params(&[("$slug", "long"), ("$text", &long)]),
+    )
+    .await
+    .unwrap();
+    compare(&db, steps.len(), "long flat document").await;
+
+    // Reproducible churn across both indexed and residual rows.
+    let mut seed = 0x517c_c1b7_u32;
+    for at in 1..=6 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let slug = format!("d{:02}", 7 * (seed % 8) + 6);
+        let text = live_corpus_text((seed >> 16) as usize);
+        mutate_main(
+            &db,
+            LIVE_CORPUS_MUTATIONS,
+            "rewrite",
+            &params(&[("$slug", &slug), ("$text", &text)]),
+        )
+        .await
+        .unwrap();
+        if seed.count_ones().is_multiple_of(2) {
+            db.optimize_as(None, Default::default()).await.unwrap();
+        }
+        compare(&db, steps.len() + at, &slug).await;
+    }
 }

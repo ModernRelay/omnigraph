@@ -174,11 +174,25 @@ plan the statistics of the live rows (`MatchQueryExec::with_base_scorer`,
 the table still holds every fragment it ever allocated, the segment covers
 them and none has a deletion file; `InvertedIndex::bm25_row_stats_for_terms`
 leaves out a set of row ids; a flat search adds its rows to the scorer it is
-given and shares the sum with the indexed search. Drop this fence when Lance
-scores from live rows.
+given and shares the sum with the indexed search.
 
-**Owners:** `search.rs::bm25_scores_do_not_change_when_the_index_is_rebuilt`,
-`cases/v2/bm25_scores_count_live_rows_only.gqt`, `omnigraph-dst` storage-cost
+Use Lance's `load_segments` for the row index. A second index on the same
+field describes the same documents. Counting both inflates the corpus.
+A new table without fragments may lack a segment. Once it has fragments,
+a missing row index fails closed. A unary chain can end at an empty scan
+even when Lance projects columns above it. The other supported shapes
+are one indexed match or a shared corpus with one flat producer and one
+indexed consumer. An empty branch cannot fill either role. Lance's
+`SharedFtsScorerExec::binding` checks their association. The adapter rejects
+extra output branches. It also refuses data overlays on the ranked field
+because they can replace a text without moving or deleting its row.
+Before enabling such writes, account for overlay visibility in both paths.
+Keep flat and indexed document lengths equivalent when changing the index
+format. Drop this fence when Lance scores from live rows.
+
+**Owners:** `engine/live_statistics.rs` unit tests,
+`search.rs::bm25_scores_do_not_change_when_the_index_is_rebuilt`,
+`cases/v2/bm25_scores_count_live_rows_only.gqt`, `cases/v2/bm25_over_empty_corpus.gqt`, `omnigraph-dst` storage-cost
 rows `RankedTextIntact` and `RankedTextAfterDelete`
 
 ### Full-text analyzer
