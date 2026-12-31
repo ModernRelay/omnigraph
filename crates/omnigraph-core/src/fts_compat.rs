@@ -9,6 +9,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use lance::{Dataset, index::scalar::IndexDetails};
 use lance_core::cache::CacheKey;
+use lance_index::scalar::InvertedIndexParams;
 use lance_table::format::{IndexFile, IndexMetadata};
 use object_store::path::Path;
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,12 @@ pub const CERTIFICATE_FILE: &str = "omnigraph_fts_compat.json";
 // Lance 15 uses a new English stop-word list. A certificate from the previous
 // generation cannot establish that postings contain terms the new analyzer keeps.
 pub const ANALYZER_GENERATION: &str = "lance15.0.0-frostem1.20260821.3-v1";
+/// The parameters, and so the analyzer, of every full-text index this release
+/// builds. A segment certified for [`ANALYZER_GENERATION`] was built with them.
+pub fn index_params() -> InvertedIndexParams {
+    InvertedIndexParams::default()
+}
+
 const FORMAT_VERSION: u32 = omnigraph_formats::catalog::fts_compat::V1;
 pub const MAX_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const MAX_PAYLOAD_BYTES: usize = 4096;

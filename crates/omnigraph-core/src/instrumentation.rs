@@ -132,9 +132,9 @@ pub struct QueryIoProbes {
     /// allocation cost grows with the backlog even when the page is small, and the IO
     /// counters do not show it.
     pub feed_commits_visited: Arc<AtomicU64>,
-    /// Transaction files read while classifying CDC candidate intervals. An interval
-    /// with no proof of adjacency must read none, so that resuming with tiny pages
-    /// stays constant in history depth.
+    /// Transaction operations inspected by CDC candidate planning after
+    /// pin verification. Wider intervals inspect none. Object-store probes
+    /// count the physical reads, including those at open.
     pub candidate_transaction_reads: Arc<AtomicU64>,
     /// Manifest fragment entries compared or validated while deriving a CDC candidate
     /// plan: a CPU cost the IO counters do not show.
@@ -1863,11 +1863,12 @@ pub async fn open_pinned_dataset(
     metadata: &crate::metadata::TableVersionMetadata,
     session: Option<&Arc<lance::session::Session>>,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
-) -> Result<Dataset> {
+) -> Result<crate::metadata::OpenedPin> {
     let version = metadata.pinned_version(published)?;
     let dataset = open_dataset(uri, VersionResolution::At(version), session, wrapper).await?;
-    metadata.check_pin(version, &dataset)?;
-    Ok(dataset)
+    let opened = crate::metadata::OpenedPin::read(dataset).await?;
+    metadata.check_pin(version, opened.pin())?;
+    Ok(opened)
 }
 
 /// Open a dataset. Every engine open goes through this module, so each one is counted
@@ -1974,8 +1975,31 @@ async fn load_as_stored(
     session: Option<&Arc<lance::session::Session>>,
     wrapper: Option<Arc<dyn WrappingObjectStore>>,
 ) -> Result<std::result::Result<Dataset, lance::Error>> {
-    let builder = dataset_builder(uri, version, session, &wrapper).await?;
-    let dataset = match builder.load().await {
+    record_open(uri);
+    let session = session
+        .cloned()
+        .unwrap_or_else(crate::lance_access::control_session);
+    let mut params = crate::storage::lance_store_params_for_session(uri, &session)?;
+    if let Some(wrapper) = &wrapper {
+        params.object_store_wrapper = Some(Arc::clone(wrapper));
+    }
+    let handler = crate::lance_clone::configured_commit_handler(uri, &Some(params.clone()), None)
+        .await
+        .map_err(OmniError::storage)?;
+    let builder = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::clone(&session))
+        .with_store_params(params.clone())
+        .with_commit_handler(handler);
+    let opened = match version {
+        VersionResolution::Latest => builder.load().await,
+        VersionResolution::At(v) if crate::staging::is_detached_version(v) => {
+            // The detached open carries Lance's store builder and loader across
+            // awaits. Keep that state out of every caller's future.
+            Box::pin(load_detached(builder, uri, v, session, params)).await
+        }
+        VersionResolution::At(v) => builder.with_version(v).load().await,
+    };
+    let dataset = match opened {
         Ok(dataset) => dataset,
         Err(error) => return Ok(Err(error)),
     };
@@ -1989,32 +2013,66 @@ async fn load_as_stored(
     Ok(Ok(dataset))
 }
 
-async fn dataset_builder(
+/// One cloud-sized tail read can bring in the manifest and its inline
+/// transaction together. This is a hint, never a size limit or proof that
+/// the transaction is present. Lance reads any missing bytes on demand.
+pub const DETACHED_MANIFEST_TAIL_BYTES: usize = 64 * 1024;
+
+async fn load_detached(
+    builder: DatasetBuilder,
     uri: &str,
-    version: VersionResolution,
-    session: Option<&Arc<lance::session::Session>>,
-    wrapper: &Option<Arc<dyn WrappingObjectStore>>,
-) -> Result<DatasetBuilder> {
-    record_open(uri);
-    let mut builder = DatasetBuilder::from_uri(uri);
-    if let VersionResolution::At(version) = version {
-        builder = builder.with_version(version);
+    version: u64,
+    session: Arc<lance::session::Session>,
+    params: lance::io::ObjectStoreParams,
+) -> lance::Result<Dataset> {
+    let (store, base, handler) = builder.build_object_store().await?;
+    // Change only the opening read. Share the client, wrapper and I/O
+    // tracker, and leave caller-selected block sizes alone. A resident
+    // transaction saves the extra bytes on a continuation. This probe is
+    // only a hint. A hit never replaces opening and verifying the pin.
+    let table_session: &lance_table_runtime::TableSession = session.as_ref().as_ref();
+    let prefetch = store.block_size() < DETACHED_MANIFEST_TAIL_BYTES
+        && params.resolved_block_size()?.is_none()
+        && session.file_metadata_cache().capacity_bytes() != Some(0)
+        && !table_session
+            .metadata_cache()
+            .for_dataset(uri)
+            .peek_resident_with_key(&lance_table_runtime::caches::TransactionKey { version })
+            .await;
+    let opening_store = if prefetch {
+        Arc::new(store.with_block_size(DETACHED_MANIFEST_TAIL_BYTES))
+    } else {
+        Arc::clone(&store)
+    };
+    let mut dataset = DatasetBuilder::load_by_uri(
+        session,
+        None,
+        None,
+        uri.to_owned(),
+        Some(version),
+        opening_store,
+        base,
+        handler,
+        Some(params),
+        None,
+    )
+    .await?;
+    // Like DatasetBuilder::load, reject load_by_uri's fallback to latest
+    // when the exact manifest was reclaimed.
+    if dataset.version_id() != version {
+        return Err(lance::Error::VersionNotFound {
+            message: format!("version {version} not found"),
+        });
     }
-    let session = session
-        .cloned()
-        .unwrap_or_else(crate::lance_access::control_session);
-    let mut store_params = crate::storage::lance_store_params_for_session(uri, &session)?;
-    builder = builder.with_session(session);
-    if let Some(wrapper) = wrapper {
-        store_params.object_store_wrapper = Some(wrapper.clone());
+    if prefetch {
+        dataset = dataset.with_object_store(Arc::clone(&store), None);
+        dataset.refs = lance::dataset::refs::Refs::new(
+            store,
+            dataset.commit_handler(),
+            dataset.branch_location(),
+        );
     }
-    let handler =
-        crate::lance_clone::configured_commit_handler(uri, &Some(store_params.clone()), None)
-            .await
-            .map_err(OmniError::storage)?;
-    Ok(builder
-        .with_store_params(store_params)
-        .with_commit_handler(handler))
+    Ok(dataset)
 }
 
 #[derive(Debug, Default)]

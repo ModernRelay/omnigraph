@@ -2,6 +2,7 @@
 # red_on: 2026-09-05, main b570ebb2: query failed: search-ordered query produced rows without its 'c._score' ranking column
 # notes: A Blob property must not lose the search ranking column when the batch is rebuilt.
 # notes: Equal-length texts isolate term frequency; both rankings oppose ID order, catching constant scores.
+# notes: Assigning a payload changes no analyzed text. Both scores must stay the same.
 
 --- runner
 timeout_ms: 10000
@@ -27,7 +28,7 @@ query ranked($q: String) {
         $c: Chunk
         search($c.text, $q)
     }
-    return { $c.slug }
+    return { $c.slug, bm25($c.text, $q) as score }
     order { bm25($c.text, $q) }
 }
 
@@ -35,11 +36,12 @@ query ranked($q: String) {
 {"q": "needle"}
 
 --- expect ordered
-{"c.slug": "chunk-01"}
-{"c.slug": "chunk-00"}
+{"c.slug": "chunk-01", "score": 0.2865054}
+{"c.slug": "chunk-00", "score": 0.1823216}
 
 --- expect shape
 c.slug: String
+score: F32
 
 --- query
 query closest($v: Vector(2)) {
@@ -58,3 +60,33 @@ query closest($v: Vector(2)) {
 
 --- expect shape
 c.slug: String
+
+--- mutate
+query attach($payload: Blob) {
+    update Chunk set { payload: $payload } where slug = "chunk-00"
+}
+
+--- params
+{"payload":"base64:BwcHBwcHBwcHBwcHBwcHBw=="}
+--- expect affected: nodes=1 edges=0
+
+--- query
+query ranked($q: String) {
+    match {
+        $c: Chunk
+        search($c.text, $q)
+    }
+    return { $c.slug, bm25($c.text, $q) as score }
+    order { bm25($c.text, $q) }
+}
+
+--- params
+{"q": "needle"}
+
+--- expect ordered
+{"c.slug": "chunk-01", "score": 0.2865054}
+{"c.slug": "chunk-00", "score": 0.1823216}
+
+--- expect shape
+c.slug: String
+score: F32

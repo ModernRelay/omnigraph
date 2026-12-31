@@ -38,7 +38,7 @@ The `ErrorCode` schema in `openapi.json` lists each code together with its HTTP 
 | 415 | The body's content type is not one the route accepts (`unsupported_media_type`) | Send JSON with `Content-Type: application/json`, or the type the route names |
 | 416 | Blob byte range is outside the value (`range_not_satisfiable`) | Use the returned length to choose a valid range |
 | 424 | An allowed external Blob source could not be read | Restore source availability or correct its URI/credentials |
-| 429 | Server or per-actor admission limit reached | Use the whole-command disposition below before retrying; preserve `Retry-After` |
+| 429 | Server or per-actor admission limit reached, including busy [response streams](../deployment.md#admission-limits) | Honor `Retry-After` and check the whole-command disposition below. Retry a refused change page from the same position |
 | 500 | Server or stored-data integrity failure | Check server logs; do not assume partial success. A Blob delivery, change-route or streamed-response failure logs its error class (`error_variant`, and `storage_kind` for a storage failure), never its storage path; see below |
 | 503 | Admission is closed, the server's OIDC identity snapshot has expired, or the graph is not served (`service_unavailable`, `graph_unavailable`, both with `Retry-After`), or a published schema change requires completion (`recovery_required`) | Inspect the structured error; generic 503 is not permission to repeat a write |
 
@@ -172,8 +172,12 @@ policy refusal precedes every publication, a `load --from` fork included, so it
 has `effects: none` on both planes, as does a `load csv` source over a storage
 root. After a fork that published, a typed refusal has `effects: partial` on
 both planes, and an error the engine cannot prove wrote nothing has `unknown`. A
-`load --from` onto a branch that already exists forks nothing. Any later
-failure, such as rendering a committed receipt, stays `unknown`.
+`load --from` onto a branch that already exists forks nothing. A `branch delete`
+that ended the branch and then failed at a step that wrote nothing has
+`effects: partial` too, on its own and as the deletion step of a merge: the
+branch lists as [retirement pending](../branching/index.md) until a delete
+finishes it. Any later failure, such as rendering a committed receipt, stays
+`unknown`.
 Disconnecting an admitted HTTP write does not cancel it: the server keeps
 running the original operation, and a lost response can leave the caller's
 outcome unknown. There is no durable request-result lookup in this release.

@@ -70,6 +70,7 @@ pub use blob::{
     ExternalBlobRef, RangedExternalBlob, StorageRootConflict,
 };
 pub use changes::EntityKind;
+pub use exec::blob_body::{BlobBody, BoundedBlobBody};
 pub use omnigraph_compiler::settings;
 pub use session::Session;
 pub use table_store::{ExternalSourceProbe, IndexCoverage};

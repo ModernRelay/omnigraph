@@ -1,0 +1,78 @@
+# issue: none
+# notes: A create that fails after its catalog row leaves a listed branch with no tree. A delete
+# notes: of it publishes only the retired row, so a failure after that row leaves the branch
+# notes: deleted and its name free.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0, 42]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":30}}
+
+--- seam
+at: branch_create.post_row
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch create b
+
+--- expect error: injected failpoint triggered: branch_create.post_row
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "b"}
+{"name": "main"}
+
+--- expect shape
+name: String
+
+--- seam
+at: branch_delete.post_retired_row
+occurrence: 1
+action: fail
+scope: next_step
+
+--- mutate
+branch delete b
+
+--- expect error: injected failpoint triggered: branch_delete.post_retired_row
+
+--- query
+branch list
+
+--- expect unordered
+{"name": "main"}
+
+--- expect shape
+name: String
+
+--- mutate
+branch create b
+
+--- expect ok
+
+--- query branch: b
+query names_on_recreated_b() {
+    match { $p: Person }
+    return { $p.name }
+}
+
+--- expect unordered
+{"p.name": "alice"}
+
+--- expect shape
+p.name: String

@@ -1,5 +1,5 @@
 //! Canonical row encoding. Both scans pass through this exact encoder.
-use super::super::export::{BlobCell, BlobRowReader, named_string_column};
+use super::super::export::{BlobCell, BlobRowReader, RangedExternalBlobs, named_string_column};
 use super::*;
 use crate::blob::BlobDescriptor;
 use crate::storage_layer::BLOB_READ_IO_BUFFER_BYTES;
@@ -75,13 +75,14 @@ impl<'a> Type<'a> {
             }
             ids.values().as_ref()
         };
+        let mut range_reserved = false;
         let mut blobs = BlobRowReader::open_with_buffers(
             ds,
             batch,
             row_ids,
             self.blobs,
             RangedExternalBlobs::Describe,
-            |cells| blob_read_buffer(cells, &mut retained),
+            |cells| blob_read_buffer(cells, &mut retained, &mut range_reserved),
         )
         .await?;
         let fields = self
@@ -113,7 +114,7 @@ impl<'a> Type<'a> {
                         .ok_or_else(|| {
                             OmniError::blob_integrity("missing or misordered Blob column")
                         })?;
-                    blob(&mut hash, ty, col.next_cell().await?, stats)?;
+                    blob(&mut hash, ty, col.next_cell().await?, stats).await?;
                 } else {
                     presence(&mut hash, values.is_valid(row), ty)?;
                     if values.is_null(row) {
@@ -142,44 +143,47 @@ impl<'a> Type<'a> {
 /// Charge descriptors, row IDs and one physical batch per column. A small
 /// selection needs less than the default ceiling. Apply that smaller budget
 /// to Lance too, since coalescing nearby ranges can read the gaps between
-/// values. A single value larger than the buffer travels alone.
-fn blob_read_buffer(cells: &[BlobDescriptor], retained: &mut u64) -> Result<u64> {
+/// values. Large files are consumed one at a time. Charge the shared
+/// range window once and the handles against their own column.
+fn blob_read_buffer(
+    cells: &[BlobDescriptor],
+    retained: &mut u64,
+    range_reserved: &mut bool,
+) -> Result<u64> {
     let mut bytes = cells.len() as u64 * (size_of::<BlobDescriptor>() as u64 + 8);
     let mut requested = 0u64;
-    let mut largest = 0;
     for cell in cells {
         match cell {
             BlobDescriptor::Managed { length } => {
-                requested = requested.saturating_add(*length);
-                largest = largest.max(*length);
+                if super::super::export::needs_ranges(*length, BLOB_READ_IO_BUFFER_BYTES) {
+                    bytes += size_of::<crate::blob::ManagedFile>() as u64;
+                    if !*range_reserved {
+                        bytes += crate::BLOB_READ_RANGE_MAX_BYTES;
+                        *range_reserved = true;
+                    }
+                } else {
+                    requested = requested.saturating_add(*length);
+                }
             }
             BlobDescriptor::External { uri, .. } => bytes += uri.capacity() as u64,
             BlobDescriptor::Null => {}
         }
     }
     let buffer = requested.min(BLOB_READ_IO_BUFFER_BYTES);
-    *retained = retained
-        .saturating_add(bytes)
-        .saturating_add(buffer.max(largest));
+    *retained = retained.saturating_add(bytes).saturating_add(buffer);
     limit("fingerprint_batch_bytes", MAX_BATCH_BYTES, *retained)?;
     // Lance requires a positive budget even for a valid empty value.
     Ok(buffer.max(1))
 }
 
-fn blob(
+async fn blob(
     hash: &mut Hash,
     ty: &PropType,
     cell: BlobCell,
     stats: &mut FingerprintStats,
 ) -> Result<()> {
-    match cell {
-        BlobCell::Null => presence(hash, false, ty)?,
-        BlobCell::Managed(bytes) => {
-            hash.0.update([1, 0]);
-            hash.number(bytes.len() as u64);
-            hash.0.update(Sha256::digest(&bytes));
-            stats.payload_bytes += bytes.len() as u64;
-        }
+    let (length, digest) = match cell {
+        BlobCell::Null => return presence(hash, false, ty),
         BlobCell::External(reference) => {
             hash.0.update([1, 1]);
             hash.bytes(reference.uri.as_bytes());
@@ -188,8 +192,23 @@ fn blob(
             if let Some(length) = reference.length {
                 hash.number(length);
             }
+            return Ok(());
         }
-    }
+        BlobCell::Managed(bytes) => (bytes.len() as u64, Sha256::digest(&bytes)),
+        BlobCell::Ranges(file) => {
+            let mut digest = Sha256::new();
+            let mut parts = std::pin::pin!(file.chunks(crate::BLOB_READ_RANGE_MAX_BYTES));
+            while let Some(part) = parts.try_next().await? {
+                digest.update(part);
+            }
+            crate::instrumentation::record_blob_payload_read();
+            (file.len(), digest.finalize())
+        }
+    };
+    hash.0.update([1, 0]);
+    hash.number(length);
+    hash.0.update(digest);
+    stats.payload_bytes += length;
     Ok(())
 }
 
@@ -259,22 +278,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blob_batch_admission_caps_the_stream_and_charges_an_oversized_cell_in_full() {
+    fn blob_batch_admission_bounds_whole_reads_and_charges_one_shared_range_window() {
         let managed = |length| BlobDescriptor::Managed { length };
-        let large = 2 * BLOB_READ_IO_BUFFER_BYTES;
-        let mut retained = 0;
-        let buffer = blob_read_buffer(&[managed(large), managed(1)], &mut retained).unwrap();
+        let mut all_small = 0;
+        let mut reserved = false;
+        let buffer = blob_read_buffer(
+            &[managed(BLOB_READ_IO_BUFFER_BYTES), managed(1)],
+            &mut all_small,
+            &mut reserved,
+        )
+        .unwrap();
         assert_eq!(buffer, BLOB_READ_IO_BUFFER_BYTES);
-        assert!(retained >= large);
-        let overhead = retained - large;
-        let mut exact = MAX_BATCH_BYTES - overhead - large;
-        blob_read_buffer(&[managed(large), managed(1)], &mut exact).unwrap();
+        assert!(!reserved);
+        assert!(all_small > BLOB_READ_IO_BUFFER_BYTES);
+        let large = 2 * BLOB_READ_IO_BUFFER_BYTES;
+        let cells = [managed(large), managed(1)];
+        let mut retained = 0;
+        let buffer = blob_read_buffer(&cells, &mut retained, &mut reserved).unwrap();
+        assert_eq!(buffer, 1);
+        assert!(reserved);
+        assert!(retained > crate::BLOB_READ_RANGE_MAX_BYTES && retained < large);
+        let mut second = 0;
+        blob_read_buffer(&[managed(10 << 30), managed(1)], &mut second, &mut reserved).unwrap();
+        assert_eq!(second + crate::BLOB_READ_RANGE_MAX_BYTES, retained);
+        let mut exact = MAX_BATCH_BYTES - retained;
+        blob_read_buffer(&cells, &mut exact, &mut false).unwrap();
         assert_eq!(exact, MAX_BATCH_BYTES);
-        let mut over = MAX_BATCH_BYTES - overhead - large + 1;
+        let mut over = MAX_BATCH_BYTES - retained + 1;
         assert!(matches!(
-            blob_read_buffer(&[managed(large), managed(1)], &mut over),
-            Err(OmniError::ResourceLimitExceeded { limit: MAX_BATCH_BYTES, actual, .. })
-                if actual == MAX_BATCH_BYTES + 1
+            blob_read_buffer(&cells, &mut over, &mut false),
+            Err(OmniError::ResourceLimitExceeded { limit: MAX_BATCH_BYTES, actual, .. }) if actual == MAX_BATCH_BYTES + 1
         ));
     }
 }
