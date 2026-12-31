@@ -885,12 +885,6 @@ pub trait TableStorage: sealed::Sealed + Send + Sync + Debug {
         )>,
     >;
 
-    /// ADR 0067: the identity of the transaction a version records.
-    fn transaction_identity(
-        &self,
-        snapshot: &SnapshotHandle,
-    ) -> Result<crate::table_store::StagedTransactionIdentity>;
-
     /// Stage an overwrite (Operation::Overwrite).
     async fn stage_overwrite(
         &self,
@@ -1503,13 +1497,6 @@ impl TableStorage for TableStore {
         )
         .await?;
         Ok((SnapshotHandle::new(dataset), identity))
-    }
-
-    fn transaction_identity(
-        &self,
-        snapshot: &SnapshotHandle,
-    ) -> Result<crate::table_store::StagedTransactionIdentity> {
-        TableStore::transaction_identity(self, snapshot.dataset())
     }
 
     async fn commit_staged_detached_after_removal(

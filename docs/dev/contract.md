@@ -233,7 +233,9 @@ one stays, and the answer says so (`effects: partial`) `D12`.
 
 **E1. It sees one commit.** An operation reads the graph as of one commit,
 every type together, for its whole run. It never sees part of another
-operation's change.
+operation's change. When a commit identifies a table version by its
+transaction, opening that version must verify the recorded transaction.
+A missing or different transaction cannot stand in for it.
 *Why:* an agent decides from what it read, and a mixed view is a state that
 never existed. *Kept by:* invariant 3.
 *Named:* a snapshot read. With `E2`, one branch is a linearizable object
@@ -328,7 +330,7 @@ failure shape; the embedded engine returns its own error type.
 
 **E7. It stays in its kind.** An operation changes only what its kind may
 change. Only `reclaim` removes published commits `D1`. Only `maintain`
-rewrites physical state, and it never changes an answer `G3`: a read says
+rewrites physical state, and it never changes an answer `G14`: a read says
 what it wants, never how to find it.
 *Why:* history is the agents' memory, and a search must mean the same
 whatever has been built to speed it up. *Kept by:* invariants 7 and 12.
@@ -351,7 +353,7 @@ this page promises.
 | **merge** | two heads and their ancestor | one commit on the target, or none | sides disagree on an entity `D5`; constraint broken | what both sides changed |
 | **schema** | head of `main` at publish | one commit on `main` that changes the schema, or none | stored data breaks a new rule; another branch is live `D6` | types changed |
 | **branch** | a commit to start from | a name, never data `D1` | name taken | not the graph's size |
-| **maintain** | all heads | physical state, never an answer `G3` | graph is held; the branch moved since it began | what is out of shape |
+| **maintain** | all heads | physical state, never an answer `G14` | graph is held; the branch moved since it began | what is out of shape |
 | **reclaim** | all branches | removes commits | consent missing; graph is held | history removed |
 
 Not allowed (`E6`) and over a limit (`E5`) apply to every kind and are not
@@ -734,7 +736,7 @@ under snapshot isolation.
 | Availability | Consistency over availability | `E5` |
 | Time | Commit time only | Definitions, `D22` |
 | Delivery of changes | At least once, in commit order, with no gaps | `read:5`, `read:7` |
-| Data independence | Physical state never changes an answer | `E7`, `G3` |
+| Data independence | Physical state never changes an answer | `E7`, `G14` |
 
 ## Gaps
 
@@ -746,7 +748,6 @@ statement. "See" names the invariant or the design that bears on it.
 |---|---|---|---|
 | `G1` | `E4` | On a local filesystem an acknowledged commit survives a crash of the process, not necessarily a power loss. On an object store it is stored for good at success | Invariants deny-list: no acknowledgement before durable visibility |
 | `G2` | Boundary, Processes | One writing server or program per cluster is supported. Across two, a `write`, `merge`, `schema` or `maintain` that loses the race for a head is checked against the new head or refused; branch create and delete, schema apply, dropping a proposal and `cleanup` are safe from one only. Writers through one server are served in arrival order; across two, a writer that keeps losing the race is refused after five attempts and nothing keeps it from starving. A writer that was displaced while it was stalled can no longer publish over a head that moved; it can still delete a branch or finish a `cleanup` whose authority check already passed. On a claimed `main`, a new cleanup from a displaced writer or a writer that never held the claim refuses before the first delete. On v20, a delayed sweep can remove historical pins only after a completed release has excluded their snapshots from future forks and merges | [#1758](https://github.com/ModernRelay/omnigraph/issues/1758): qualify branch control, schema apply and cleanup across writer processes |
-| `G3` | `E7`, `maintain.changes` | Building a full-text index can change `bm25` scores, their order and a limited result | Invariant 7 |
 | `G4` | Boundary, The store | Azure writes are a preview, and need a separate guard that admits one writer | [#1749](https://github.com/ModernRelay/omnigraph/issues/1749): the live-Azure qualification tests |
 | `G6` | `write.changes` | A write that changes no value still publishes a commit, and so does a load with no rows; a `skip` load that rejected every record publishes none (`write:8`) | No design yet |
 | `G7` | `E4` | Graph writes carry no request identity. Only a write with a named head or a keyed upsert is safe to send again, the second at the cost of a commit. A write that names a base and a head is safe to send again unless its branch was deleted after its commit reached a branch other than its base, by a merge elsewhere or by a branch started from it: the second send then creates the branch again and applies. Recorded operations do carry one | No design yet |
@@ -756,7 +757,7 @@ statement. "See" names the invariant or the design that bears on it.
 | `G11` | `branch:3` | A branch listing shows head, origin and times, not owner, task or changed entities | No design yet |
 | `G12` | `read:9` | Types and properties carry descriptions, and nothing searches them | No design yet |
 | `G13` | Boundary, Processes | One server serves a cluster, and read-only CLI commands may read beside it. There is no read-only serving mode | No design yet |
-| `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows in physical order, which `optimize` can change. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
+| `G14` | `read:11`, `E7` | A `limit` without an `order` returns the first rows the plan emits: physical order, which `optimize` can change, from the binding the planner starts a `match` chain at, which the row estimates decide. No test pins it | [GQ 3](https://github.com/ModernRelay/omnigraph/pull/1302), draft: one total order for every read |
 | `G15` | `E5` | Traversal adjacency has no byte limit during construction or retention. A single cold build or successive historical scans filling the cache can exhaust the host | Invariant 11 |
 | `G16` | Boundary, Versions | A format number identifies an encoding. Two different releases that write stamp 20 cannot distinguish their releases by the stamp. | [Storage upgrade support matrix](versioning.md#storage-upgrade-support-matrix) |
 

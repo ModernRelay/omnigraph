@@ -1,0 +1,151 @@
+# issue: 748
+# notes: A `fuzzy` query goes through the field's analyzer at every edit budget. The index holds
+# notes: lowercased stems ("Introduction" -> "introduct"), and the query used to be split bare at a
+# notes: nonzero budget, so each capital letter spent one edit: "introductio" matched and
+# notes: "Introductio" did not. The matches at 0, 1 and 2 edits are nested. An edit is one inserted,
+# notes: deleted or substituted character, whatever its UTF-8 length; two swapped letters are two.
+# notes: Any one query word is enough. A query of only stop words has no term and matches nothing.
+# red_on: 6d2d2de0; `Introductio` at two edits returns no row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    title: String? @index
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"intro","title":"Introduction to Deep Learning"}}
+{"type":"Doc","data":{"slug":"basics","title":"Deep Learning Basics"}}
+{"type":"Doc","data":{"slug":"guide","title":"A Guide to Graphs"}}
+{"type":"Doc","data":{"slug":"greek","title":"λόγος"}}
+{"type":"Doc","data":{"slug":"stop","title":"the and of"}}
+{"type":"Doc","data":{"slug":"untitled"}}
+
+--- query
+query lowercase() { match { $d: Doc fuzzy($d.title, "introductio", 2) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query capitalised() { match { $d: Doc fuzzy($d.title, "Introductio", 2) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query capitalised_default_budget() { match { $d: Doc fuzzy($d.title, "INTRODUCTIO") } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query stemmed() { match { $d: Doc fuzzy($d.title, "graphs", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"guide"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query zero_edits() { match { $d: Doc fuzzy($d.title, "Deep", 0) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+{"d.slug":"basics"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query misspelled_zero_edits() { match { $d: Doc fuzzy($d.title, "Daep", 0) } return { $d.slug } }
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- query
+query misspelled_one_edit() { match { $d: Doc fuzzy($d.title, "Daep", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+{"d.slug":"basics"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query swapped_one_edit() { match { $d: Doc fuzzy($d.title, "Depe", 1) } return { $d.slug } }
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- query
+query swapped_two_edits() { match { $d: Doc fuzzy($d.title, "Depe", 2) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"intro"}
+{"d.slug":"basics"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query one_greek_letter() { match { $d: Doc fuzzy($d.title, "λόγoς", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"greek"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query any_word() { match { $d: Doc fuzzy($d.title, "zzzzzz guida", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"guide"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query only_stop_words() { match { $d: Doc fuzzy($d.title, "the and", 2) } return { $d.slug } }
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- query
+query with_search() { match { $d: Doc search($d.title, "learning") fuzzy($d.title, "Basicz", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"basics"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query with_comparison() { match { $d: Doc $d.slug != "intro" fuzzy($d.title, "Daep", 1) } return { $d.slug } }
+--- expect unordered
+{"d.slug":"basics"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query under_a_ranking() {
+    match { $d: Doc fuzzy($d.title, "Basicz", 1) }
+    return { $d.slug }
+    order { bm25($d.title, "deep") }
+}
+--- expect ordered
+{"d.slug":"basics"}
+--- expect shape
+d.slug: String

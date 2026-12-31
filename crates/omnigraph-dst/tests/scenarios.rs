@@ -3644,13 +3644,21 @@ fn graph_index_retention_cost_rows(replay: &str) -> String {
     )
 }
 
-/// A cold read combining two posting-backed text predicates, an indexed ID
-/// list and a scalar refinement. Measure the row evaluation of the scalar
-/// filter while both text indexes contain postings.
-fn boolean_text_filter_cost_rows(replay: &str) -> String {
-    const LABEL: &str = "BooleanTextFilter";
+/// Text predicates, each read on a freshly opened handle: two posting-backed
+/// predicates beside an indexed ID list and a scalar refinement, which is
+/// evaluated from rows while both text indexes contain postings; `fuzzy`,
+/// which reads the text column and no postings; then one `bm25` ranking while
+/// the manifest proves every indexed row live, and again after a delete, when
+/// the index's own row ids and lengths correct the statistics.
+fn text_filter_cost_rows(replay: &str) -> String {
+    const LABELS: [&str; 4] = [
+        "BooleanTextFilter",
+        "FuzzyTextFilter",
+        "RankedTextIntact",
+        "RankedTextAfterDelete",
+    ];
     const SCHEMA: &str = "node Doc {\n slug: String @key\n body: String @index\n summary: String @index\n open: Bool\n}";
-    const QUERY: &str = r#"
+    const QUERIES: &str = r#"
 query matching() {
     match {
         $d: Doc { open: true }
@@ -3660,15 +3668,28 @@ query matching() {
     }
     return { $d.slug }
 }
+query misspelled() {
+    match {
+        $d: Doc { open: false }
+        fuzzy($d.summary, "beacom", 1)
+    }
+    return { $d.slug }
+}
+query ranked() {
+    match { $d: Doc { open: false } }
+    return { $d.slug }
+    order { bm25($d.body, "needle") }
+}
+query remove() { delete Doc where slug = "outside" }
 "#;
 
-    struct BooleanTextFilter;
+    struct TextFilter;
 
-    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for BooleanTextFilter {
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for TextFilter {
         type Output = ();
 
         async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
-            omnigraph_dst::cost::set_label("_boolean_text_setup");
+            omnigraph_dst::cost::set_label("_text_filter_setup");
             let writer = session(
                 Omnigraph::init_with_storage(
                     &resources.root,
@@ -3690,31 +3711,50 @@ query matching() {
             writer.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
             writer.ensure_indices_as(None).await.unwrap();
             drop(writer);
-            let reader = session(
-                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+            for (label, query, slug) in [
+                (LABELS[0], "matching", "hit"),
+                (LABELS[1], "misspelled", "closed"),
+                (LABELS[2], "ranked", "closed"),
+                (LABELS[3], "ranked", "closed"),
+            ] {
+                omnigraph_dst::cost::set_label("_text_filter_open");
+                if label == LABELS[3] {
+                    let writer = session(
+                        Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                            .await
+                            .unwrap(),
+                    );
+                    writer
+                        .mutate("main", QUERIES, "remove", &Default::default())
+                        .await
+                        .unwrap();
+                }
+                let reader = session(
+                    Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                        .await
+                        .unwrap(),
+                );
+                omnigraph_dst::cost::set_label(label);
+                let matches = reader
+                    .query(
+                        omnigraph::db::ReadTarget::branch("main"),
+                        QUERIES,
+                        query,
+                        &Default::default(),
+                    )
                     .await
-                    .unwrap(),
-            );
-            omnigraph_dst::cost::set_label(LABEL);
-            let matches = reader
-                .query(
-                    omnigraph::db::ReadTarget::branch("main"),
-                    QUERY,
-                    "matching",
-                    &Default::default(),
-                )
-                .await
-                .unwrap()
-                .to_rust_json()
-                .unwrap();
-            assert_eq!(matches, serde_json::json!([{"d.slug": "hit"}]));
+                    .unwrap()
+                    .to_rust_json()
+                    .unwrap();
+                assert_eq!(matches, serde_json::json!([{"d.slug": slug}]));
+            }
         }
     }
 
-    labeled_cost_rows(
-        format!("shared-memory://dst-boolean-text-cost-{replay}"),
-        &BooleanTextFilter,
-        LABEL,
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-text-filter-cost-{replay}"),
+        &TextFilter,
+        &LABELS,
     )
 }
 
@@ -3849,6 +3889,126 @@ query many() {
     labeled_cost_rows_of(
         format!("shared-memory://dst-exists-block-cost-{replay}"),
         &ExistsBlockCost,
+        &LABELS,
+    )
+}
+
+/// A chain declared from its unbounded end with a key equality on the far
+/// binding, which the planner starts at that binding (`join_order`), on a
+/// freshly opened handle and again on the warm one.
+fn join_order_cost_rows(replay: &str) -> String {
+    const LABELS: [&str; 2] = ["JoinOrderChainCold", "JoinOrderChainWarm"];
+    const SCHEMA: &str = "node Place {\n slug: String @key\n}\nnode Person {\n slug: String @key\n}\nnode Comment {\n slug: String @key\n}\nedge LocatedIn: Person -> Place\nedge CreatedBy: Comment -> Person\n";
+    const QUERIES: &str = r#"
+query comments_from() {
+    match {
+        $c: Comment
+        $p: Person
+        $l: Place { slug: "berlin" }
+        $c createdBy $p
+        $p locatedIn $l
+    }
+    return { $c.slug }
+}
+"#;
+
+    struct JoinOrderCost;
+
+    impl JoinOrderCost {
+        async fn comments(reader: &Session) -> Vec<String> {
+            let rows = reader
+                .query(
+                    omnigraph::db::ReadTarget::branch("main"),
+                    QUERIES,
+                    "comments_from",
+                    &Default::default(),
+                )
+                .await
+                .unwrap()
+                .to_rust_json()
+                .unwrap();
+            let mut slugs: Vec<String> = rows
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["c.slug"].as_str().unwrap().to_string())
+                .collect();
+            slugs.sort();
+            slugs
+        }
+    }
+
+    impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for JoinOrderCost {
+        type Output = ();
+
+        async fn run(&self, resources: &mut omnigraph_dst::memory::MemoryStorage, _seed: u64) {
+            omnigraph_dst::cost::set_label("_join_order_setup");
+            let writer = session(
+                Omnigraph::init_with_storage(
+                    &resources.root,
+                    SCHEMA,
+                    resources.adapter.clone(),
+                    InitOptions::default(),
+                )
+                .await
+                .unwrap(),
+            );
+            let mut seed: Vec<String> = ["berlin", "paris"]
+                .iter()
+                .map(|place| format!(r#"{{"type":"Place","data":{{"slug":"{place}"}}}}"#))
+                .collect();
+            for person in 0..4 {
+                let place = if person < 2 { "berlin" } else { "paris" };
+                seed.push(format!(
+                    r#"{{"type":"Person","data":{{"slug":"p{person}"}}}}"#
+                ));
+                seed.push(format!(
+                    r#"{{"edge":"LocatedIn","from":"p{person}","to":"{place}"}}"#
+                ));
+                for comment in [2 * person, 2 * person + 1] {
+                    seed.push(format!(
+                        r#"{{"type":"Comment","data":{{"slug":"c{comment}"}}}}"#
+                    ));
+                    seed.push(format!(
+                        r#"{{"edge":"CreatedBy","from":"c{comment}","to":"p{person}"}}"#
+                    ));
+                }
+            }
+            writer
+                .load_jsonl(&seed.join("\n"), LoadMode::Overwrite)
+                .await
+                .unwrap();
+            writer.ensure_indices_as(None).await.unwrap();
+            drop(writer);
+            omnigraph_dst::cost::set_label("_join_order_open");
+            let reader = session(
+                Omnigraph::open_with_storage(&resources.root, resources.adapter.clone())
+                    .await
+                    .unwrap(),
+            );
+            omnigraph_dst::cost::set_label(LABELS[0]);
+            let cold = Self::comments(&reader).await;
+            omnigraph_dst::cost::set_label(LABELS[1]);
+            let warm = Self::comments(&reader).await;
+            omnigraph_dst::cost::set_label("_join_order_verify");
+            let explain = reader
+                .explain_query("main", QUERIES, "comments_from", &Default::default())
+                .await
+                .unwrap();
+            let reordered = explain["passes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|pass| pass == "join_order");
+            assert!(reordered, "the chain must start at the key-bound Place");
+            assert_eq!(cold, ["c0", "c1", "c2", "c3"]);
+            assert_eq!(warm, cold);
+        }
+    }
+
+    labeled_cost_rows_of(
+        format!("shared-memory://dst-join-order-cost-{replay}"),
+        &JoinOrderCost,
         &LABELS,
     )
 }
@@ -5871,7 +6031,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&graph_index_retention_cost_rows("a"));
     table.push_str(&update_patch_cost_rows("a"));
     table.push_str(&keyed_write_table_size_cost_rows("a"));
-    table.push_str(&boolean_text_filter_cost_rows("a"));
+    table.push_str(&text_filter_cost_rows("a"));
     table.push_str(&nearest_cost_rows("a"));
     table.push_str(&exists_block_cost_rows("a"));
     table.push_str(&vector_index_recovery_cost_rows("a"));
@@ -5880,6 +6040,7 @@ fn dst_bench_cost_count_golden() {
     table.push_str(&direct_graph_admission_cost_rows("a"));
     table.push_str(&mutation_base_cost_rows("a"));
     table.push_str(&edge_statement_cost_rows("a"));
+    table.push_str(&join_order_cost_rows("a"));
     let ledger2 = omnigraph_dst::cost::arm();
     let _ = run_universe("shared-memory://dst-bench-cost-b", &sc);
     let mut table2 = ledger2.render_calls();
@@ -5897,7 +6058,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&graph_index_retention_cost_rows("b"));
     table2.push_str(&update_patch_cost_rows("b"));
     table2.push_str(&keyed_write_table_size_cost_rows("b"));
-    table2.push_str(&boolean_text_filter_cost_rows("b"));
+    table2.push_str(&text_filter_cost_rows("b"));
     table2.push_str(&nearest_cost_rows("b"));
     table2.push_str(&exists_block_cost_rows("b"));
     table2.push_str(&vector_index_recovery_cost_rows("b"));
@@ -5906,6 +6067,7 @@ fn dst_bench_cost_count_golden() {
     table2.push_str(&direct_graph_admission_cost_rows("b"));
     table2.push_str(&mutation_base_cost_rows("b"));
     table2.push_str(&edge_statement_cost_rows("b"));
+    table2.push_str(&join_order_cost_rows("b"));
     assert_eq!(
         table, table2,
         "the counting pass must replay identically before any golden claim"

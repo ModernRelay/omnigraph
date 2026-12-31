@@ -63,7 +63,7 @@ pub(crate) async fn run_diff_command(
     let DiffArgs {
         from,
         to,
-        limit,
+        limits,
         page_token,
         kinds,
         types,
@@ -79,7 +79,7 @@ pub(crate) async fn run_diff_command(
     run_diff(
         &client,
         sides,
-        Pagination::from_args(page_token, limit),
+        Pagination::from_args(page_token, limits),
         ChangeFilter::from_args(kinds, types, ops),
         json,
         stdout,
@@ -100,12 +100,12 @@ async fn run_diff(
     stdout: &mut dyn Write,
 ) -> Result<()> {
     let filter = filter.as_args();
-    if let Pagination::One { token, limit } = &pagination {
+    if let Some(token) = &pagination.token {
         let page = client
-            .diff_page(sides, Some(token), *limit, &filter)
+            .diff_page(sides, Some(token), pagination.limits, &filter)
             .await?;
         if json {
-            write_json(&page, stdout)?;
+            crate::output::write_change_page_json(&page, stdout)?;
         } else {
             write_diff_human(&page, stdout)?;
         }
@@ -119,11 +119,11 @@ async fn run_diff(
                 .diff_page(
                     sides,
                     next_page_token.as_deref(),
-                    pagination.limit(),
+                    pagination.limits,
                     &filter,
                 )
                 .await?;
-            next_page_token = page.next_page_token.clone();
+            next_page_token = page.next_page_token();
             output.write_page(&page)?;
             if next_page_token.is_none() {
                 break;
@@ -137,11 +137,11 @@ async fn run_diff(
                 .diff_page(
                     sides,
                     next_page_token.as_deref(),
-                    pagination.limit(),
+                    pagination.limits,
                     &filter,
                 )
                 .await?;
-            next_page_token = page.next_page_token.clone();
+            next_page_token = page.next_page_token();
             output.write_page(&page)?;
             if next_page_token.is_none() {
                 break;

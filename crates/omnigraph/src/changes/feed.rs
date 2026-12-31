@@ -2,7 +2,7 @@
 //!
 //! A poll walks one captured branch incarnation's first-parent chain from the
 //! caller's position toward the captured head (the cut), emitting one
-//! [`GraphChangeBlock`] per commit through the shared per-commit enumerator.
+//! [`super::GraphChangeBlock`] per commit through the shared per-commit enumerator.
 //! The durable cursor advances only over complete commits: a response that
 //! ends inside a block carries a page token and no cursor, so a caller can
 //! never checkpoint a partial block. The server persists no consumer state —
@@ -13,21 +13,22 @@ use std::collections::{HashMap, HashSet};
 use omnigraph_compiler::settings::ChangeLineage;
 
 use super::enumerate::{
-    self, ChangeDiscovery, CommitEnumeration, ContinuationKey, PageBudget, enumerate_commit_changes,
+    self, ChangeDiscovery, CommitEnumeration, ContinuationKey, PageBudget, PendingChange,
+    enumerate_commit_changes,
 };
 use super::model::{
     CHANGE_FEED_DEFAULT_COMMITS_PER_POLL, CHANGE_FEED_MAX_COMMITS_PER_POLL,
     COMMIT_CHANGES_DEFAULT_BYTES, COMMIT_CHANGES_DEFAULT_CHANGES, ChangeCause,
-    ChangeFeedContinuation, ChangeFeedPage, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedStart,
-    GraphChangeBlock, GraphEntityChange,
+    ChangeFeedContinuation, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedStart,
 };
 use super::token::{
     self, BranchScopeV1, FEED_PURPOSE, FeedCursorV1, FeedPageTokenV1, KIND_FEED_CURSOR,
     KIND_FEED_PAGE, cursor_rejected,
 };
+use super::{PreparedBlock, PreparedChangeFeed};
 use crate::db::commit_graph::Lineage;
 use crate::db::manifest::{CommitBuffer, HistoryRecord, history};
-use crate::db::{ReadCheck, Snapshot};
+use crate::db::{ReadCheck, Snapshot, write_queue::ReadCapture};
 use crate::error::{OmniError, Result};
 use crate::table_store::TableStore;
 
@@ -218,6 +219,7 @@ struct ResolvedPosition {
 }
 
 /// One poll of the change feed against one captured cut.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn poll(
     root_uri: &str,
     store: &TableStore,
@@ -226,7 +228,8 @@ pub(crate) async fn poll(
     request: &ChangeFeedRequest,
     can_read: &mut ReadCheck<'_>,
     lineage: ChangeLineage,
-) -> Result<ChangeFeedPage> {
+    capture: ReadCapture,
+) -> Result<PreparedChangeFeed> {
     let max_changes = request
         .max_changes
         .unwrap_or(COMMIT_CHANGES_DEFAULT_CHANGES);
@@ -273,7 +276,7 @@ pub(crate) async fn poll(
     // membership, so this counter is the poll's complete chain-walk CPU term.
     crate::instrumentation::record_feed_commits_visited(chain.len());
     if chain.is_empty() {
-        return Ok(ChangeFeedPage {
+        return Ok(PreparedChangeFeed {
             blocks: Vec::new(),
             continuation: ChangeFeedContinuation::AtBlockBoundary {
                 cursor: scope.mint_cursor(&position.after_commit_id)?,
@@ -290,14 +293,16 @@ pub(crate) async fn poll(
     }
 
     let mut budget = PageBudget::new(max_changes, max_bytes);
-    let mut blocks: Vec<GraphChangeBlock> = Vec::new();
+    let mut blocks: Vec<PreparedBlock<ChangeCause>> = Vec::new();
     let mut after_completed = position.after_commit_id.clone();
     let mut opened = None;
+    let manager = capture.manager();
+    let mut initial = Some(capture);
 
     for (index, commit_id) in chain.iter().enumerate() {
         let boundary_stop =
-            |blocks: Vec<GraphChangeBlock>, after: &str| -> Result<ChangeFeedPage> {
-                Ok(ChangeFeedPage {
+            |blocks: Vec<PreparedBlock<ChangeCause>>, after: &str| -> Result<PreparedChangeFeed> {
+                Ok(PreparedChangeFeed {
                     blocks,
                     continuation: ChangeFeedContinuation::AtBlockBoundary {
                         cursor: scope.mint_cursor(after)?,
@@ -330,16 +335,25 @@ pub(crate) async fn poll(
             return boundary_stop(blocks, &after_completed);
         }
 
+        // Only this pair is in use. The previous child remains pinned
+        // while we admit the next one on the original cut. If cleanup
+        // reached a later commit first, report the usual gap or stop
+        // at the last complete block.
+        let capture = match initial.take() {
+            Some(guard) => guard,
+            None => manager.capture_read().await?,
+        };
         let (snapshots, parent_snapshot) = match &mut opened {
             Some(pair) => pair,
             None => {
                 let mut snapshots =
                     PollSnapshots::read(root_uri, cut, &after_completed, &chain).await?;
-                let parent = snapshots.of(&after_completed).await?;
+                let mut parent = snapshots.of(&after_completed).await?;
+                parent.protect(&capture);
                 opened.insert((snapshots, parent))
             }
         };
-        let child_snapshot = match snapshots.of(commit_id).await {
+        let mut child_snapshot = match snapshots.of(commit_id).await {
             Ok(snapshot) => snapshot,
             Err(error) => {
                 return first_or_boundary(
@@ -352,12 +366,14 @@ pub(crate) async fn poll(
                 );
             }
         };
+        child_snapshot.protect(&capture);
+        drop(capture);
         let resume = position
             .resume
             .as_ref()
             .filter(|(current, _)| index == 0 && current == commit_id)
             .map(|(_, key)| key.clone());
-        let mut changes: Vec<GraphEntityChange> = Vec::new();
+        let mut changes: Vec<PendingChange> = Vec::new();
         let outcome = enumerate_commit_changes(
             store,
             parent_snapshot,
@@ -374,7 +390,12 @@ pub(crate) async fn poll(
         let cause = ChangeCause::from(commit);
         match outcome {
             Ok(CommitEnumeration::Complete) => {
-                blocks.push(GraphChangeBlock { cause, changes });
+                blocks.push(PreparedBlock::selected(
+                    cause,
+                    changes,
+                    parent_snapshot,
+                    &child_snapshot,
+                )?);
                 after_completed = commit_id.clone();
                 *parent_snapshot = child_snapshot;
             }
@@ -385,8 +406,13 @@ pub(crate) async fn poll(
                     commit_id,
                     &key,
                 )?;
-                blocks.push(GraphChangeBlock { cause, changes });
-                return Ok(ChangeFeedPage {
+                blocks.push(PreparedBlock::selected(
+                    cause,
+                    changes,
+                    parent_snapshot,
+                    &child_snapshot,
+                )?);
+                return Ok(PreparedChangeFeed {
                     blocks,
                     continuation: ChangeFeedContinuation::MidBlock { page_token },
                 });
@@ -419,7 +445,7 @@ pub(crate) async fn poll(
         }
     }
 
-    Ok(ChangeFeedPage {
+    Ok(PreparedChangeFeed {
         blocks,
         continuation: ChangeFeedContinuation::AtBlockBoundary {
             cursor: scope.mint_cursor(&after_completed)?,
@@ -435,11 +461,11 @@ pub(crate) async fn poll(
 fn first_or_boundary(
     error: OmniError,
     commit_id: &str,
-    blocks: Vec<GraphChangeBlock>,
+    blocks: Vec<PreparedBlock<ChangeCause>>,
     position: &ResolvedPosition,
     scope: &FeedScope,
     after_completed: &str,
-) -> Result<ChangeFeedPage> {
+) -> Result<PreparedChangeFeed> {
     let typed = match error {
         OmniError::HistoricalVersionReclaimed { .. } => OmniError::ChangeFeedGap {
             cursor: position.durable_cursor.clone(),
@@ -452,7 +478,7 @@ fn first_or_boundary(
     }
     match typed {
         OmniError::ChangeFeedGap { .. } | OmniError::ChangeSchemaBoundary { .. } => {
-            Ok(ChangeFeedPage {
+            Ok(PreparedChangeFeed {
                 blocks,
                 continuation: ChangeFeedContinuation::AtBlockBoundary {
                     cursor: scope.mint_cursor(after_completed)?,

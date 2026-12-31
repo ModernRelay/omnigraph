@@ -253,7 +253,7 @@ write_surfaces! {
     "db/omnigraph.rs" => WriteProtocol::Composed("read-write admission + owned local-root create-if-absent capability probe") => ["open", "open_with_storage", "open_with_io_scope", "open_clone"],
     "exec/mutation.rs" => MUTATION_V9 => ["mutate", "mutate_with_receipt", "mutate_as", "mutate_as_with_receipt", "mutate_as_with_expected_head", "mutate_as_with_expected_head_receipt", "mutate_as_with_optional_branch_receipt", "mutate_declaration_as_with_receipt"],
     "exec/mutation.rs" => WriteProtocol::Composed("optional branch create, then Mutation v9") => ["mutate_as_with_base_receipt"],
-    "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "clear_blob_at_as"],
+    "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "put_blob_body_at_as", "clear_blob_at_as"],
     "loader/mod.rs" => LOAD_V9 => ["load_jsonl", "load_jsonl_file", "load", "load_with_receipt", "load_file", "load_graph_batch"],
     "loader/mod.rs" => WriteProtocol::Composed("optional branch create, then Load v9") => ["load_as", "load_as_with_receipt", "load_file_as", "load_file_as_with_receipt", "load_graph_batch_as", "load_graph_batch_as_with_receipt", "load_with_options_as", "load_graph_batch_with_options_as"],
     "loader/mod.rs" => WriteProtocol::Composed("external object read under the Blob policy, then Load v9 on an existing branch") => ["load_csv_as_with_receipt"],
@@ -326,6 +326,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "sync_branch"),
     ("db/omnigraph.rs", "resolve_snapshot"),
     ("db/omnigraph.rs", "diff_page"),
+    ("db/omnigraph.rs", "prepare_diff_page"),
     ("db/omnigraph.rs", "merge_base"),
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
@@ -333,7 +334,9 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("exec/mutation.rs", "mutation_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
+    ("db/omnigraph.rs", "prepare_commit_changes"),
     ("db/omnigraph.rs", "poll_change_feed"),
+    ("db/omnigraph.rs", "prepare_change_feed"),
     ("db/omnigraph.rs", "diff_page_under"),
     ("db/omnigraph.rs", "diff_page_readable_under"),
     ("db/omnigraph.rs", "commit_changes_page_under"),
@@ -932,7 +935,7 @@ gateway_surfaces! {
     ],
     "storage_layer.rs" => "TableStorage" => GatewayDisposition::ReadOrPure => [
         "validate_initial_empty_table",
-        "transaction_identity", "row_preserving_chain",
+        "row_preserving_chain",
         "open_snapshot_at_entry", "open_snapshot_at_table", "open_dataset_head",
         "branch_identifier",
         "scan", "scan_with_row_id", "scan_filtered", "scan_filtered_row_addrs", "scan_batches",
@@ -964,7 +967,6 @@ gateway_surfaces! {
     ],
     "table_store.rs" => "TableStore" => GatewayDisposition::ReadOrPure => [
         "session", "validate_initial_empty_table",
-        "transaction_identity",
         "new", "root_uri", "dataset_uri", "open_snapshot_table", "open_at_entry",
         "open_at_entry_verified", "open_dataset_head",
         "named_fork_is_absent",
@@ -1017,7 +1019,7 @@ gateway_surfaces! {
         "is_btree_details", "is_vector_index",
     ],
     "omnigraph-core/staging.rs" => "(free fn)" => GatewayDisposition::ReadOrPure => [
-        "is_detached_version",
+        "is_detached_version", "required_transaction",
     ],
     "omnigraph-catalog/publisher.rs" => "ManifestBatchPublisher" => GatewayDisposition::ReadOrPure => [
         "cached_rows",
@@ -1067,8 +1069,11 @@ gateway_surfaces! {
     "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's one `__manifest` version CAS of an attempt, between the two seams of the lost-acknowledgement window; the chain's commit point calls it for a claim")) => [
         "merge_rows",
     ],
-    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment, a schema contract or a checkpoint, then appends its own entry over the version")) => [
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's commit of a publication: the version CAS of `merge_rows` and, where the put returned no answer, the read-back of the version it attempted by its head commit; the chain's commit point calls it for every publication, and a second catalog implementation's for one that writes a cold fragment or a schema contract, then appends its own entry over the version")) => [
         "write_version",
+    ],
+    "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("a second catalog implementation's checkpoint: rows its log already holds through a position, written as the anchor's next version with the mark of that position, after the entry that committed them; a copy and no commit, so it crosses no publish seam, has no read-back, and its failure fails no publication")) => [
+        "write_checkpoint",
     ],
     "omnigraph-catalog/publisher.rs" => "ChainCommit" => GatewayDisposition::Durable(WriteProtocol::Exact("the chain's config-only `__manifest` version of a row intent, the loaded fragments named again, and, where the put returned no answer, the read-back of the version it attempted by the intent's entries; the chain's commit point calls it for a branch row, and a second catalog implementation's too, then appends its own entry over the version")) => [
         "write_row",
@@ -1104,6 +1109,7 @@ durable_calls! {
     ("omnigraph-core/fts_compat.rs", ".put(", 1, WriteProtocol::Composed("staged index artifact")),
     ("omnigraph-core/lance_commit.rs", "CommitBuilder::new(", 1, WriteProtocol::Exact("the one commit constructor, which runs every commit on the session its `CommitDestination` carries (an opened dataset's own, or one named beside a URI), never Lance's default, and applies the commit-timeout policy (Lance's default in production, none while the simulation clock is installed); every commit the engine and the catalog make calls `commit_builder(` and is counted at its own site")),
     ("table_store.rs", ".put(", 1, WriteProtocol::Composed("deleted-ids record spilled to `_omnigraph/deleted_ids/<uuid>.json` before the detached delete commit that names it in its transaction properties; marked by the collector as one of the root's files")),
+    ("omnigraph-core/handle_cache.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // The `__manifest` Create write is the manifest's entire birth: entries,
     // genesis lineage, and the internal-schema stamp all ride the one commit,
     // so the stamp is atomic with birth and no bootstrap write follows it.
@@ -1112,6 +1118,8 @@ durable_calls! {
     ("omnigraph-catalog/graph.rs", "Dataset::write(", 2, WriteProtocol::Bootstrap),
     ("omnigraph-catalog/history.rs", ".commit(", 4, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/history.rs", ".put_if_absent(", 2, WriteProtocol::Composed("create-only puts of immutable `__history` objects: an extent of settled commit records (`write_extent`), issued by the publisher before its `__manifest` CAS and by branch deletion before the ref is retired, and a schema content object named by its hash")),
+    ("omnigraph-catalog/lib.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    ("omnigraph-catalog/state.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/publisher.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("omnigraph-catalog/publisher.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("manifest publisher trait forwarding")),
     ("omnigraph-catalog/publisher.rs", ".tags(", 2, WriteProtocol::Composed("proposal or candidate tag put-if-absent at the detached candidate version, and its readback when the creation reports a conflict; one arm shared by the unpublished and the unattached writer")),
@@ -1164,10 +1172,12 @@ durable_calls! {
     ("omnigraph-storage/simulated_bucket.rs", ".abort(", 1, WriteProtocol::Composed("simulated bucket, compiled into a test or a DST build alone: its caller's multipart abort forwarded to the bucket's own `InMemory` upload, in this process and never durable")),
     ("engine/operators/memory.rs", ".abort(", 1, WriteProtocol::ReadTaskCancellation),
     ("omnigraph-storage/lib.rs", ".rename(", 1, WriteProtocol::Composed("object storage rename primitive")),
+    ("table_store.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("storage_layer.rs", ".commit_staged_create_exact(", 1, WriteProtocol::Exact("sealed TableStorage create forwarding")),
     ("storage_layer.rs", ".commit_staged_detached(", 1, WriteProtocol::Exact("sealed TableStorage forwarding")),
-    ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 1, WriteProtocol::ReadOnlyAccess),
-    ("storage_layer.rs", ".dataset()", 39, WriteProtocol::Composed("sealed TableStorage forwarding")),
+    ("db/omnigraph/promotion.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/promotion.rs", "SnapshotHandle::new(", 2, WriteProtocol::ReadOnlyAccess),
+    ("storage_layer.rs", ".dataset()", 38, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("storage_layer.rs", ".into_arc()", 4, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("storage_layer.rs", "SnapshotHandle::new(", 3, WriteProtocol::Composed("sealed TableStorage forwarding")),
     ("table_store.rs", "Dataset::write(", 2, WriteProtocol::EphemeralScratch),
@@ -1230,23 +1240,28 @@ durable_calls! {
     // coverage lag, and deferred full-text coverage.
     ("db/omnigraph/table_ops.rs", ".dataset()", 8, WriteProtocol::ReadOnlyAccess),
     // Two pinned entity row scans and one schema read for system-role resolution.
+    ("db/omnigraph/fingerprint/mod.rs", ".into_dataset()", 2, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/export.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Blob live-branch recheck: lists the table's refs to prove a vanished
     // fork before the incarnation refusal; read-only access to the handle.
+    ("blob.rs", ".into_dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("blob.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     ("exec/blob_write.rs", ".dataset()", 4, WriteProtocol::ReadOnlyAccess),
     // A delete cascade plans its edge-table reads from the edge table's index
     // coverage (`validate::RemovalEdgeReads`); read-only metadata access.
     ("exec/mutation.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    // The snapshot a Lance search node already holds, for the node's copy.
+    ("engine/live_statistics.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     // Commit-change enumeration: pinned parent/child handles for the ordered
     // merge's typed row comparison. Read-only by construction — the enumerator
     // stages no transaction and publishes nothing.
-    ("changes/enumerate.rs", ".dataset()", 2, WriteProtocol::ReadOnlyAccess),
+    ("changes/enumerate.rs", ".into_dataset()", 2, WriteProtocol::ReadOnlyAccess),
+    ("changes/enumerate.rs", ".dataset()", 3, WriteProtocol::ReadOnlyAccess),
     // Candidate-pruning emitter: pinned parent/child handles for the O(delta)
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
     ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
-    ("db/omnigraph/collector.rs", ".dataset()", 20, WriteProtocol::ReadOnlyAccess),
+    ("db/omnigraph/collector.rs", ".dataset()", 21, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: unretained manifests (links before tips), then dead staging manifests, then their files. A stopped pass leaves unreferenced files subject to the orphan age")),
     ("db/omnigraph/schema_apply.rs", ".dataset()", 1, SCHEMA_V9),
@@ -4751,12 +4766,9 @@ fn lance_ordering_stays_behind_bounded_scan_executor() {
     );
 }
 
-/// Pins the per-file call counts of Lance's Blob selection APIs, of
-/// `with_io_buffer_size_bytes`, and of `managed_blob_payloads`, the one batched
-/// managed read, in the production sources of the engine crate and the
-/// `GUARDED_CRATES`. A bulk Blob reader calls the helper and adds its row here;
-/// a second raw `read_blobs` call, or `take_blobs` and one `BlobFile::read` per
-/// row, fails.
+/// Keep both managed selections centralized. TableStore batches whole
+/// values. ManagedFile checks one batch of lazy handles for large values
+/// and for the single-cell facade. No additional Lance call sites.
 #[test]
 fn lance_batched_blob_read_call_counts_are_pinned() {
     let src = engine_src_root();
@@ -4795,9 +4807,7 @@ fn lance_batched_blob_read_call_counts_are_pinned() {
             ("take_blobs", "blob.rs".to_string(), 1),
             ("with_io_buffer_size_bytes", "table_store.rs".to_string(), 1),
         ],
-        "the per-file call counts of the Blob read APIs changed: a bulk Blob \
-         read goes through managed_blob_payloads, and only the single-cell \
-         read facade keeps take_blobs"
+        "bulk payloads use managed_blob_payloads and lazy selections use ManagedFile::select"
     );
 }
 
@@ -6641,7 +6651,7 @@ const FIRST_READER_FILE: &str = "omnigraph-catalog/state.rs";
 
 /// How often each file that names a row reader does, tests aside: the first
 /// writer's three, whose reads are steps of a publication, the log's store,
-/// which reads the checkpoint version a pointer names, and the first reader's.
+/// which reads the version a pointer names, and the first reader's.
 const ROW_READER_MENTIONS: &[(&str, usize)] = &[
     ("omnigraph-catalog/chain_commit.rs", 2),
     ("omnigraph-catalog/commit.rs", 1),

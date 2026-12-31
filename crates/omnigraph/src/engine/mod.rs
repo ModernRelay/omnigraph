@@ -44,6 +44,7 @@ mod exact_aggregate;
 mod explain;
 mod expr;
 mod graph;
+mod live_statistics;
 mod lower;
 mod operators;
 pub(crate) mod plan_source;

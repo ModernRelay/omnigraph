@@ -3,31 +3,23 @@
 use omnigraph_api_types::{ChangeOp, EntityKind};
 
 use super::args::{ChangeKindArg, ChangeOpArg};
-use crate::client::ChangeFilterArgs;
+use crate::client::{ChangeFilterArgs, ChangePageLimits};
 
 /// An explicit token requests exactly one page and preserves the server's
 /// default limit. Automatic traversal asks for the public maximum unless set.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Pagination {
-    One { token: String, limit: Option<usize> },
-    All { limit: usize },
+pub(super) struct Pagination {
+    pub(super) token: Option<String>,
+    pub(super) limits: ChangePageLimits,
 }
-
 impl Pagination {
-    pub(super) fn from_args(token: Option<String>, limit: Option<usize>) -> Self {
-        match token {
-            Some(token) => Self::One { token, limit },
-            None => Self::All {
-                limit: limit.unwrap_or(omnigraph::changes::COMMIT_CHANGES_MAX_CHANGES),
-            },
+    pub(super) fn from_args(token: Option<String>, mut limits: ChangePageLimits) -> Self {
+        if token.is_none() {
+            limits
+                .limit
+                .get_or_insert(omnigraph::changes::COMMIT_CHANGES_MAX_CHANGES);
         }
-    }
-
-    pub(super) fn limit(&self) -> Option<usize> {
-        match self {
-            Self::One { limit, .. } => *limit,
-            Self::All { limit } => Some(*limit),
-        }
+        Self { token, limits }
     }
 }
 
@@ -79,30 +71,34 @@ impl CommitListSelection {
 
 #[cfg(test)]
 mod tests {
-    use super::Pagination;
+    use super::{ChangePageLimits, Pagination};
 
     #[test]
     fn explicit_page_preserves_server_default_while_automatic_uses_public_maximum() {
-        assert_eq!(
-            Pagination::from_args(Some("opaque".into()), None),
-            Pagination::One {
-                token: "opaque".into(),
-                limit: None
+        for limit in [None, Some(0), Some(17), Some(usize::MAX)] {
+            for max_spool_bytes in [0, 1, u64::MAX] {
+                let limits = ChangePageLimits {
+                    limit,
+                    max_spool_bytes,
+                };
+                let token = Some("opaque".into());
+                assert_eq!(
+                    Pagination::from_args(token.clone(), limits),
+                    Pagination { token, limits }
+                );
+                assert_eq!(
+                    Pagination::from_args(None, limits),
+                    Pagination {
+                        token: None,
+                        limits: ChangePageLimits {
+                            limit: Some(
+                                limit.unwrap_or(omnigraph::changes::COMMIT_CHANGES_MAX_CHANGES)
+                            ),
+                            max_spool_bytes
+                        },
+                    }
+                );
             }
-        );
-        assert_eq!(
-            Pagination::from_args(None, None).limit(),
-            Some(omnigraph::changes::COMMIT_CHANGES_MAX_CHANGES)
-        );
-        for limit in [0, 17, usize::MAX] {
-            assert_eq!(
-                Pagination::from_args(Some("opaque".into()), Some(limit)).limit(),
-                Some(limit)
-            );
-            assert_eq!(
-                Pagination::from_args(None, Some(limit)).limit(),
-                Some(limit)
-            );
         }
     }
 }

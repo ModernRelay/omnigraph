@@ -58,10 +58,10 @@ CLI does not resubmit it automatically. Inspect the intended target changes and
 relevant history before deciding what to do next; a later head alone cannot
 identify the missing merge receipt.
 
-Against a managed target, every merge request has a 300-second deadline, the
-same as a bulk load, rather than the 30-second deadline of other requests:
-`branch merge` and the GQ `branch merge` statement, published or `as commit`,
-and the dry run of each (`branch merge --dry-run`, `branch merge … dry run`).
+On a managed target the CLI allows 300 seconds for each merge request.
+This covers `branch merge` and the GQ `branch merge` statement, published or
+`as commit`, and the dry run of each (`branch merge --dry-run`,
+`branch merge … dry run`).
 A merge whose response does not arrive within that time may still have
 committed, as above; a dry run that times out changed nothing.
 

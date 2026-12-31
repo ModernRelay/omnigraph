@@ -729,76 +729,58 @@ async fn acquire_resource(
     }
 }
 
-pub(crate) async fn resource(
-    binding: &super::Binding,
-    graph: Option<&str>,
-) -> color_eyre::Result<GraphClient> {
-    let result = async {
-        let context = binding.context()?;
-        let authentication = crate::operator_routing::AUTH
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let store = match authentication.as_ref() {
-            Some(auth) => ResourceStore::for_profile(
-                &auth.profile,
-                &auth.derived_credentials,
-                &auth::DATA_STORE,
-                false,
-            ),
-            None => ResourceStore::Persistent(&auth::DATA_STORE),
-        };
-        acquire_resource(
-            graph,
-            &context,
-            &store,
-            async |context| {
-                auth::selected_principal(
-                    &context.api,
-                    &context.organization_id,
-                    context.control_auth,
-                )
+pub(crate) async fn resource(binding: &super::Binding, graph: Option<&str>) -> Result<GraphClient> {
+    let context = binding.context()?;
+    let authentication = crate::operator_routing::AUTH
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
+    let store = match authentication.as_ref() {
+        Some(auth) => ResourceStore::for_profile(
+            &auth.profile,
+            &auth.derived_credentials,
+            &auth::DATA_STORE,
+            false,
+        ),
+        None => ResourceStore::Persistent(&auth::DATA_STORE),
+    };
+    acquire_resource(
+        graph,
+        &context,
+        &store,
+        async |context| {
+            auth::selected_principal(&context.api, &context.organization_id, context.control_auth)
                 .await
-            },
-            async |context| context.client().await,
-        )
-        .await
-    }
-    .await;
-    result.map_err(|failure: Failure| color_eyre::eyre::eyre!("{}", failure.body))
+        },
+        async |context| context.client().await,
+    )
+    .await
 }
 
 /// Forget only the exact rejected credential of this resource. A concurrent
 /// replacement must survive; the next acquisition still verifies current
 /// profile authority and never opens an interactive login.
-pub(crate) async fn forget_refused(
-    binding: &super::Binding,
-    refused_token: &str,
-) -> color_eyre::Result<()> {
-    let result = async {
-        let context = binding.context()?;
-        let authentication = crate::operator_routing::AUTH
-            .try_with(Clone::clone)
-            .ok()
-            .flatten();
-        let store = match authentication.as_ref() {
-            Some(auth) => ResourceStore::for_profile(
-                &auth.profile,
-                &auth.derived_credentials,
-                &auth::DATA_STORE,
-                false,
-            ),
-            None => ResourceStore::Persistent(&auth::DATA_STORE),
-        };
-        let _lock = if store.persistent() {
-            Some(auth::cache_lock(&format!("data:{}", key(&context))).await?)
-        } else {
-            None
-        };
-        remove_refused(&store, &context, refused_token)
-    }
-    .await;
-    result.map_err(|failure: Failure| color_eyre::eyre::eyre!("{}", failure.body))
+pub(crate) async fn forget_refused(binding: &super::Binding, refused_token: &str) -> Result<()> {
+    let context = binding.context()?;
+    let authentication = crate::operator_routing::AUTH
+        .try_with(Clone::clone)
+        .ok()
+        .flatten();
+    let store = match authentication.as_ref() {
+        Some(auth) => ResourceStore::for_profile(
+            &auth.profile,
+            &auth.derived_credentials,
+            &auth::DATA_STORE,
+            false,
+        ),
+        None => ResourceStore::Persistent(&auth::DATA_STORE),
+    };
+    let _lock = if store.persistent() {
+        Some(auth::cache_lock(&format!("data:{}", key(&context))).await?)
+    } else {
+        None
+    };
+    remove_refused(&store, &context, refused_token)
 }
 
 fn remove_refused(store: &impl Store, context: &Context, refused_token: &str) -> Result<()> {

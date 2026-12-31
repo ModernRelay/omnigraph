@@ -842,6 +842,13 @@ impl LogicalPlan {
         self.schemas.get(id.0).and_then(Option::as_ref)
     }
 
+    /// The schema of a live node, replaced.
+    pub(crate) fn set_schema(&mut self, id: LogicalId, schema: SchemaRef) {
+        if let Some(slot) = self.schemas.get_mut(id.0) {
+            *slot = Some(schema);
+        }
+    }
+
     /// Point every reference to `from` at `to`, then tombstone `from`.
     pub fn splice_out(&mut self, from: LogicalId, to: LogicalId) {
         for slot in self.slots.iter_mut().flatten() {

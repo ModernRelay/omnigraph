@@ -25,14 +25,12 @@ use lance_table::format::Fragment;
 
 use super::enumerate::{Emit, next_emit};
 use super::model::{ChangeFeedScope, ChangeOpKind};
-use super::row_compare::{OrderedRows, ScanTargets, rows_equal};
+use super::row_compare::{OrderedRows, ScanTargets};
 use super::row_identity::{row_id_filter, row_identity_plan, verify_emit_agreement};
 use crate::db::DatasetEntry;
 use crate::error::Result;
-use crate::staging::is_detached_version;
 use crate::table_store::{
-    StagedTransactionIdentity, has_insert_absence_certificate, has_no_by_source_delete_marker,
-    load_deleted_ids,
+    has_insert_absence_certificate, has_no_by_source_delete_marker, load_deleted_ids,
 };
 use omnigraph_compiler::SYSTEM_COLUMNS_V3;
 
@@ -138,26 +136,26 @@ pub(crate) enum CandidatePlan {
 
 /// The candidate plan of one interval, or `None` for the exact ordered merge.
 ///
-/// An interval with no proof reads no transaction: it pairs rows by identity when
-/// `pair_rows_by_identity` allows it. A stateless page can be resumed many times, so
-/// walking the history on each page would multiply that work by the number of pages. A
-/// proven interval reads one transaction, the child's own.
+/// Each opened pin already carries the identity of its recorded transaction.
+/// Only an adjacent interval needs the child operation. Walking history
+/// instead would repeat the entire walk on each stateless page.
 ///
 /// Fragment discovery relies on Lance's manifest: fragments are sorted by id, ids are
 /// never reused, and one Append or Update gives its new fragments consecutive ids above
 /// the parent's highest. So binary searches find them, and the cost follows the touched
 /// fragments and not the dataset.
 ///
-/// The transaction file is the one the pinned child manifest names, and the caller
+/// The transaction is the one the pinned child manifest records, and the caller
 /// stores the whole plan before its final check of the branch head. Emission reads no
 /// history.
 pub(crate) async fn interval_candidate_plan(
     from_entry: &DatasetEntry,
     to_entry: &DatasetEntry,
     from_dataset: &Dataset,
-    to_dataset: &Dataset,
+    child: &omnigraph_core::metadata::OpenedPin,
     pair_rows_by_identity: bool,
 ) -> Result<Option<CandidatePlan>> {
+    let to_dataset = child.pin().dataset();
     if from_entry.native_dataset_branch != to_entry.native_dataset_branch
         || from_entry.identity != to_entry.identity
         || !to_dataset.manifest.uses_stable_row_ids()
@@ -165,17 +163,10 @@ pub(crate) async fn interval_candidate_plan(
     {
         return Ok(None);
     }
-    let from_opened = from_dataset.version().version;
-    let to_opened = to_dataset.version().version;
-    if !is_detached_version(to_opened) {
+    let Some(transaction) = child.transaction() else {
         return Ok(None);
-    }
-    let adjacent = to_entry.version_metadata.staged_version() == Some(to_opened)
-        && StagedTransactionIdentity::recorded_by(to_dataset).is_some_and(|recorded| {
-            recorded.read_version == from_opened
-                && Some(recorded.uuid.as_str()) == to_entry.version_metadata.transaction_uuid()
-        });
-    if !adjacent {
+    };
+    if transaction.read_version != from_dataset.version_id() {
         if !pair_rows_by_identity {
             return Ok(None);
         }
@@ -183,13 +174,7 @@ pub(crate) async fn interval_candidate_plan(
     }
 
     crate::instrumentation::record_candidate_transaction_read();
-    let Ok(Some(transaction)) = to_dataset.read_transaction().await else {
-        return Ok(None);
-    };
-    if transaction.read_version != from_opened {
-        return Ok(None);
-    }
-    if transaction_is_row_set_preserving(&transaction) {
+    if transaction_is_row_set_preserving(transaction) {
         return Ok(upsert_plan_from_transaction(
             &transaction.operation,
             from_dataset,
@@ -213,7 +198,7 @@ pub(crate) async fn interval_candidate_plan(
     else {
         return Ok(None);
     };
-    let Some(ids) = load_deleted_ids(to_dataset, &transaction).await? else {
+    let Some(ids) = load_deleted_ids(to_dataset, transaction).await? else {
         return Ok(None);
     };
     Ok(delete_plan(
@@ -450,24 +435,15 @@ impl CandidateUpserts {
 
             let emit = match before {
                 None => Emit::Insert(candidate),
-                Some(before) => {
-                    if rows_equal(
-                        &self.parent_dataset,
-                        &before,
-                        self.candidates.dataset(),
-                        &candidate,
-                    )
-                    .await?
-                    {
-                        continue;
-                    }
-                    Emit::Update {
-                        before,
-                        after: candidate,
-                    }
-                }
+                Some(before) => Emit::Update {
+                    before,
+                    after: candidate,
+                },
             };
-            if self.scope.wants_op(emit.op()) {
+            if emit
+                .matches(&self.scope, self.parent_dataset(), self.child_dataset())
+                .await?
+            {
                 return Ok(Some(emit));
             }
         }

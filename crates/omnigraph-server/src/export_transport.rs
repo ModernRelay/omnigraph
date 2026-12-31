@@ -10,6 +10,7 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::time::timeout;
 
+use crate::ApiError;
 use crate::redacted_cause::RedactedCause;
 
 /// At most two produced chunks may wait behind the response consumer.
@@ -21,7 +22,7 @@ const EXPORT_OUTSTANDING_FRAMES: usize = EXPORT_QUEUE_CHUNKS + 1;
 /// One response reserves payload capacity for outstanding and pending chunks.
 pub(crate) const EXPORT_QUEUE_RESERVED_BYTES: usize =
     (EXPORT_QUEUE_CHUNKS + 2) * EXPORT_CHUNK_MAX_BYTES;
-/// At most eight fully reserved export responses may coexist process-wide.
+/// Exports, baselines and deferred change pages share eight reservations.
 pub(crate) const EXPORT_PROCESS_QUEUE_RESERVED_BYTES: usize = 8 * EXPORT_QUEUE_RESERVED_BYTES;
 /// A saturated request waits only briefly for a queue reservation.
 pub(crate) const EXPORT_RESERVATION_TIMEOUT: Duration = Duration::from_millis(250);
@@ -35,7 +36,6 @@ static PROCESS_EXPORT_QUEUE_BYTES: OnceLock<Arc<Semaphore>> = OnceLock::new();
 pub(crate) struct ExportTransport {
     available_bytes: Arc<Semaphore>,
     queue_reserved_bytes: u32,
-    process_queue_reserved_bytes: usize,
     reservation_timeout: Duration,
 }
 
@@ -49,7 +49,6 @@ impl ExportTransport {
             available_bytes,
             queue_reserved_bytes: u32::try_from(EXPORT_QUEUE_RESERVED_BYTES)
                 .expect("served export response reservation fits in u32"),
-            process_queue_reserved_bytes: EXPORT_PROCESS_QUEUE_RESERVED_BYTES,
             reservation_timeout: EXPORT_RESERVATION_TIMEOUT,
         }
     }
@@ -67,12 +66,11 @@ impl ExportTransport {
         Self {
             available_bytes: Arc::new(Semaphore::new(process_queue_reserved_bytes)),
             queue_reserved_bytes,
-            process_queue_reserved_bytes,
             reservation_timeout,
         }
     }
 
-    pub(crate) async fn reserve(&self) -> Result<Arc<ExportQueueLease>> {
+    pub(crate) async fn reserve(&self) -> std::result::Result<Arc<ExportQueueLease>, ApiError> {
         let acquisition =
             Arc::clone(&self.available_bytes).acquire_many_owned(self.queue_reserved_bytes);
         match timeout(self.reservation_timeout, acquisition).await {
@@ -80,17 +78,14 @@ impl ExportTransport {
                 _permit: permit,
                 frames: Arc::new(Semaphore::new(EXPORT_OUTSTANDING_FRAMES)),
             })),
-            Ok(Err(_closed)) => Err(OmniError::manifest_internal(
-                "served export transport byte budget closed unexpectedly",
+            Ok(Err(_closed)) => Err(ApiError::internal(
+                "response stream capacity closed unexpectedly",
             )),
-            Err(_elapsed) => Err(OmniError::ResourceLimitExceeded {
-                resource: "stream_export_transport_bytes".to_string(),
-                limit: self.process_queue_reserved_bytes as u64,
-                actual: self
-                    .process_queue_reserved_bytes
-                    .saturating_add(self.queue_reserved_bytes as usize)
-                    as u64,
-            }),
+            // Every response fits on its own. Other responses hold the
+            // capacity, so the caller can retry the same request.
+            Err(_elapsed) => Err(ApiError::too_many_requests(
+                "too many concurrent response streams",
+            )),
         }
     }
 }
@@ -171,6 +166,10 @@ impl ExportSender {
     /// and the log names the failure by its class. A failure after the client
     /// has gone reaches nobody and is not logged.
     pub(crate) async fn finish(&self, cut: ExportCut, failure: Option<OmniError>) {
+        self.terminal(Some(Box::new(cut)), failure).await;
+    }
+
+    async fn terminal(&self, cut: Option<Box<ExportCut>>, failure: Option<OmniError>) {
         let error = failure.map(|failure| {
             if !self.sender.is_closed() {
                 let cause = RedactedCause::of(&failure);
@@ -185,13 +184,7 @@ impl ExportSender {
             }
             io::Error::other(SERVED_STREAM_FAILED)
         });
-        let _ = self
-            .sender
-            .send(ExportFrame::Terminal {
-                cut: Box::new(cut),
-                error,
-            })
-            .await;
+        let _ = self.sender.send(ExportFrame::Terminal { cut, error }).await;
     }
 }
 
@@ -231,7 +224,7 @@ enum ExportFrame {
     Terminal {
         /// The move-only cut stays queued behind every data frame. Dropping a
         /// disconnected response drops this frame and releases the root slot.
-        cut: Box<ExportCut>,
+        cut: Option<Box<ExportCut>>,
         error: Option<io::Error>,
     },
 }
@@ -265,6 +258,49 @@ pub(crate) fn channel(
     )
 }
 
+/// Drive one page on the HTTP body's own task. Ingress keeps the graph,
+/// operation and read lease alive through the body and all yielded slices.
+/// A disconnect drops the producer synchronously, along with its read pins.
+pub(crate) async fn json_page<Fut>(
+    lease: Arc<ExportQueueLease>,
+    stream: &'static str,
+    write: impl FnOnce(ExportSender) -> Fut,
+) -> Result<axum::body::Body>
+where
+    Fut: Future<Output = Result<()>> + Send + 'static,
+{
+    use futures::{FutureExt, StreamExt, TryStreamExt};
+    let (sender, mut body) = channel(lease, stream);
+    let mut producer = Box::pin(write(sender.clone()));
+    // Preserve ordinary pre-header errors, including a failed first read.
+    // The sender stays open until we supply the terminal frame below.
+    let first = tokio::select! {
+        biased;
+        result = &mut producer => {
+            result?;
+            None
+        }
+        chunk = body.try_next() => {
+            Some(chunk?.ok_or_else(||OmniError::manifest_internal("empty change stream"))?)
+        }
+    };
+    let pending = first.is_some();
+    let mut delivery = Box::pin(
+        async move {
+            let failure = if pending { producer.await.err() } else { None };
+            sender.terminal(None, failure).await;
+        }
+        .fuse(),
+    );
+    let rest = futures::stream::poll_fn(move |cx| {
+        // A full queue parks the writer. Dequeuing one item wakes it.
+        let _ = delivery.as_mut().poll(cx);
+        Pin::new(&mut body).poll_next(cx)
+    });
+    let prefix = futures::stream::iter(first.map(Ok));
+    Ok(axum::body::Body::from_stream(prefix.chain(rest)))
+}
+
 impl Stream for ExportBodyStream {
     type Item = std::result::Result<Bytes, io::Error>;
 
@@ -276,7 +312,6 @@ impl Stream for ExportBodyStream {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Some(ExportFrame::Data(bytes))) => Poll::Ready(Some(Ok(bytes))),
             Poll::Ready(Some(ExportFrame::Terminal { cut, error })) => {
-                let cut = *cut;
                 drop(cut);
                 self.lease.take();
                 self.done = true;
@@ -299,6 +334,7 @@ impl Stream for ExportBodyStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::StatusCode;
     use futures::StreamExt;
     use omnigraph::db::Omnigraph;
 
@@ -313,24 +349,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn json_page_preserves_pre_header_errors_and_never_ends_a_failed_body_cleanly() {
+        use futures::TryStreamExt;
+        let transport = ExportTransport::new(4, 4, Duration::from_millis(10));
+        let failure = || OmniError::manifest_internal("test page failure");
+        let result = json_page(transport.reserve().await.unwrap(), "test", |_| async move {
+            Err(failure())
+        })
+        .await;
+        assert!(matches!(result,Err(error) if error.to_string().contains("test page failure")));
+        let body = json_page(
+            transport.reserve().await.unwrap(),
+            "test",
+            |tx| async move {
+                for _ in 0..=EXPORT_QUEUE_CHUNKS {
+                    tx.send_chunk(vec![b'x']).await?;
+                }
+                Err(failure())
+            },
+        )
+        .await
+        .unwrap();
+        let mut stream = body.into_data_stream();
+        for _ in 0..=EXPORT_QUEUE_CHUNKS {
+            assert_eq!(&stream.try_next().await.unwrap().unwrap()[..], b"x");
+        }
+        let error = stream.try_next().await.unwrap_err();
+        assert_eq!(error.to_string(), SERVED_STREAM_FAILED);
+        assert!(stream.try_next().await.unwrap().is_none());
+        drop(stream);
+        assert_eq!(transport.available_bytes.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn json_page_disconnect_releases_the_producer_while_frames_still_hold_credit() {
+        use futures::TryStreamExt;
+        let transport = ExportTransport::new(
+            EXPORT_QUEUE_RESERVED_BYTES,
+            EXPORT_QUEUE_RESERVED_BYTES,
+            Duration::from_millis(10),
+        );
+        let pin = Arc::new(());
+        let observer = Arc::downgrade(&pin);
+        let body = json_page(
+            transport.reserve().await.unwrap(),
+            "test",
+            move |tx| async move {
+                for _ in 0..=EXPORT_OUTSTANDING_FRAMES {
+                    tx.send_chunk(vec![b'a'; EXPORT_CHUNK_MAX_BYTES]).await?;
+                }
+                drop(pin);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        let mut body = body.into_data_stream();
+        let mut held = Vec::new();
+        for _ in 0..EXPORT_OUTSTANDING_FRAMES {
+            held.push(body.try_next().await.unwrap().unwrap().slice(..1));
+        }
+        assert!(futures::poll!(body.try_next()).is_pending());
+        assert!(observer.upgrade().is_some());
+        drop(body);
+        assert!(observer.upgrade().is_none());
+        assert_eq!(transport.available_bytes.available_permits(), 0);
+        drop(held);
+        assert_eq!(
+            transport.available_bytes.available_permits(),
+            EXPORT_QUEUE_RESERVED_BYTES
+        );
+    }
+
+    #[tokio::test]
     async fn saturated_budget_refuses_then_recovers_without_leaking() {
         let transport = ExportTransport::new(4, 4, Duration::from_millis(10));
         let first = transport.reserve().await.unwrap();
 
         let error = transport.reserve().await.unwrap_err();
-        assert!(matches!(
-            error,
-            OmniError::ResourceLimitExceeded {
-                ref resource,
-                limit: 4,
-                actual: 8,
-            } if resource == "stream_export_transport_bytes"
-        ));
+        assert_eq!(error.status(), StatusCode::TOO_MANY_REQUESTS);
 
         drop(first);
         let second = transport.reserve().await.unwrap();
         drop(second);
         assert_eq!(transport.available_bytes.available_permits(), 4);
+
+        transport.available_bytes.close();
+        let closed = transport.reserve().await.unwrap_err();
+        assert_eq!(closed.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     #[tokio::test]
@@ -353,19 +459,20 @@ mod tests {
         drop(yielded);
         drop(sender);
         drop(body);
-        assert!(matches!(
-            transport.reserve().await.unwrap_err(),
-            OmniError::ResourceLimitExceeded { .. }
-        ));
+        assert_eq!(
+            transport.reserve().await.unwrap_err().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
 
         drop(producer_lease);
-        assert!(matches!(
+        assert_eq!(
             transport
                 .reserve()
                 .await
-                .expect_err("a retained slice must keep its whole chunk charged"),
-            OmniError::ResourceLimitExceeded { .. }
-        ));
+                .expect_err("a retained slice must keep its whole chunk charged")
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
         drop(cloned);
         assert_eq!(transport.available_bytes.available_permits(), 0);
         assert_eq!(retained.as_ref(), b"x");

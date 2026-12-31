@@ -93,7 +93,7 @@ query no_source() {
     match {
         $s: Source { slug: "absent" }
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
     }
     return { $s.slug, $d.slug }
     order { $s.slug, $d.slug }

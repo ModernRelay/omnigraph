@@ -19,7 +19,9 @@
 # notes: rows keep 4 * 8 / 20 of the listed docs, rounded up to two, and each of the two
 # notes: nested blocks starts from those two, the second one too, after the first is lowered.
 # notes: A build scan under a filter of its own carries that filter's estimate, never the
-# notes: table's count: one title in a hundred of twenty docs, rounded up to one.
+# notes: table's count: one title in a hundred of twenty docs, rounded up to one. That step
+# notes: keys its source to one doc, so both ends estimate one row and the chain keeps its
+# notes: written start, and pins the hash join, which the cost rule leaves for one input row.
 
 --- runner
 timeout_ms: 10000
@@ -233,12 +235,15 @@ scan Doc as $f: rows 1 estimate
 --- query
 query cites_the_doc_of_one_title() {
     match {
-        $a: Doc
+        $a: Doc { slug: "d01" }
         $a cites $b
         $b.title = "t-02"
     }
     return { $a.slug, $b.slug }
 }
+
+--- pin
+access_path $b: hash_join
 
 --- expect unordered
 {"a.slug":"d01","b.slug":"d02"}

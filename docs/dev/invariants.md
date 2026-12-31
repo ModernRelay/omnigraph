@@ -27,8 +27,9 @@ five more changes like this one?**
    visible table pointer, accepted schema contract and graph-lineage update.
    A write to an existing registered table never moves its linear HEAD: its effects are detached commits the `__manifest`
    pin `(published_dataset_version, staged_version, transaction_uuid)`
-   names, every pin is a detached version that opens, and the pin is the
-   table's version for its whole life. A graph table's linear HEAD stays at
+   names. Opening a pin verifies its physical version and recorded transaction
+   UUID, including on a cache hit. The pin identifies the same version for
+   its whole life. A graph table's linear HEAD stays at
    its creation version, recorded per registration as
    `omnigraph.last_linear_version`; the collector reads it to list foreign
    versions. Added-type

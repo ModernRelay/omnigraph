@@ -1605,17 +1605,14 @@ impl StagedMutation {
                 .with_table_fork_owner(table_fork_owner)
                 .with_staged(state.version, identity.uuid.clone())
                 .with_last_linear_version(path.entry.version_metadata.last_linear_version());
-            db.read_caches()
-                .handles
-                .insert(
-                    &path.entry.dataset_path,
-                    path.table_branch.as_deref(),
-                    target,
-                    Some(state.version),
-                    version_metadata.e_tag(),
-                    detached.dataset().clone(),
-                )
-                .await;
+            db.read_caches().handles.insert(
+                &path.entry.dataset_path,
+                path.table_branch.as_deref(),
+                target,
+                &version_metadata,
+                detached.dataset().clone(),
+                identity,
+            )?;
             let update = DatasetUpdate {
                 identity: path.entry.identity,
                 type_key: table_key.clone(),
