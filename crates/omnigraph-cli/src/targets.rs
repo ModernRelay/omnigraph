@@ -715,6 +715,13 @@ pub(crate) fn capture_server_scope(
     Ok(scope)
 }
 
+pub(crate) fn unknown_registered_target(name: &str) -> color_eyre::Report {
+    refusal(
+        "target_unknown",
+        format!("unknown target '{name}'. Run `omnigraph target list` to see registered targets"),
+    )
+}
+
 impl OperatorConfig {
     pub(crate) fn default_target(&self) -> Option<&str> {
         self.defaults.target.as_deref()

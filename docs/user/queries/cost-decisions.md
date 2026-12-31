@@ -100,6 +100,39 @@ record with its node's properties, so a replay prints the same document. The
 beside the rows that flowed, and a `.gqt` case claims it with `scan <Type>[ as
 $var]: rows <n> <kind>` and `expand $src <Edge> $dst: rows <n> <kind>`.
 
+## Join order
+
+The planner also decides where a `match` chain starts and in which order it
+takes its traversals, the `join_order` pass. The chain starts at the binding,
+bounded by its `scan` estimate below its table's row count, whose order costs
+the fewest estimated rows in all: its own rows and, for each traversal, the
+pairs the traversal emits and the rows its destination keeps of them. The
+pairs are the `fanout` rule's estimate from the rows before the traversal, and
+the rows kept are the `dependent_fraction` rule's share of those pairs under
+the destination's own `scan` estimate. From there the pass takes, step by
+step, the traversal that keeps the fewest rows. A traversal the query wrote
+toward the start runs reversed and emits
+the same endpoint pairs, so the result is the same bag of rows. The rows leave
+in another sequence: a `limit` with no `order` keeps the first of them, so it
+can keep other rows than before, and a query that needs particular rows gives
+an `order`.
+
+The order a query is written in still decides three things. A tie keeps what
+the written order does first: the start is the tied binding it reaches first
+(the first-declared binding when that is one of them), and each step is the
+tied traversal it runs first. The traversal that closes a cycle is the one the
+written order closes it with, and it runs only after both of its ends are
+bound. A chain with no bounded binding keeps its written order: an unbounded
+table is cheaper scanned at the start than reached row by row through a
+traversal.
+
+The decision has no record in `decisions`. `passes` names `join_order` when
+the planner started a chain at a binding other than the first declared or
+took its traversals in another order. A ranked query, a query with an edge
+alternation or a wildcard, a `match` whose pattern falls into unconnected
+parts, and the pattern inside a `not { }`, `exists { }` or aggregate block
+keep their written order.
+
 ## In the profile
 
 The run's [profile](explain.md#profile) ends with one `node` `decision` row

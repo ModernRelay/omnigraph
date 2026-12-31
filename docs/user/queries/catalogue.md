@@ -143,18 +143,19 @@ binary's rows.
 | position | name |
 |---|---|
 | 0 | resolve |
-| 1 | predicate_pushdown |
-| 2 | aggregate_pushdown |
-| 3 | projection_pushdown |
-| 4 | fragment_scope |
-| 5 | address_short_circuit |
-| 6 | late_materialization |
-| 7 | join_algorithm |
-| 8 | expand_mode |
-| 9 | access_path |
-| 10 | anti_join_strategy |
-| 11 | key_to_id |
-| 12 | scan_access |
+| 1 | join_order |
+| 2 | predicate_pushdown |
+| 3 | aggregate_pushdown |
+| 4 | projection_pushdown |
+| 5 | fragment_scope |
+| 6 | address_short_circuit |
+| 7 | late_materialization |
+| 8 | join_algorithm |
+| 9 | expand_mode |
+| 10 | access_path |
+| 11 | anti_join_strategy |
+| 12 | key_to_id |
+| 13 | scan_access |
 <!-- /catalogue:passes -->
 
 <!-- catalogue:settings -->

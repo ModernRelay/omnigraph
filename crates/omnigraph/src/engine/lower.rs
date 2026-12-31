@@ -246,6 +246,7 @@ impl<'a> Lowering<'a> {
                     property: ranked.property.clone(),
                     vector: vector.clone(),
                     k: rung.map_or(k, |rung| rung.k),
+                    ties: self.boundary_ties(spec.binding.as_deref(), ranked),
                 });
                 mode.ann_probe_budget = match rung {
                     Some(rung) => rung.maximum,
@@ -265,6 +266,32 @@ impl<'a> Lowering<'a> {
             }
         }
         Ok(mode)
+    }
+
+    /// Who chooses between the rows tied at the last place of `binding`'s
+    /// `nearest` window: the scan where the binding's id decides next (the
+    /// query's `Sort` holds no key between, or no `Sort` orders the ranked
+    /// rows because a fusion or an aggregate takes the window whole), and the
+    /// `Sort` above otherwise.
+    fn boundary_ties(&self, binding: Option<&str>, ranked: &RankedAccess) -> BoundaryTies {
+        let sorted_by_more = self.plan.live().any(|(_, node)| {
+            matches!(node, PhysicalNode::Sort { order_by, tiebreak, .. }
+            if order_by.len() > 1
+                || tiebreak.first().is_some_and(|key| {
+                    key.property.as_deref() != Some(IDENTITY_MEMBER)
+                        || Some(key.binding.as_str()) != binding
+                }))
+        });
+        let window_is_the_input = ranked.scope != RankScope::Order
+            || self
+                .plan
+                .live()
+                .any(|(_, node)| matches!(node, PhysicalNode::Aggregate { .. }));
+        if sorted_by_more && !window_is_the_input {
+            BoundaryTies::Keep
+        } else {
+            BoundaryTies::CutById
+        }
     }
 
     /// The type, binding and projection a scan of `spec` reads, the part of

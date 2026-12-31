@@ -77,6 +77,7 @@ pub struct Bounds {
 }
 
 pub const PASS_RESOLVE: &str = PassId::Resolve.name();
+pub const PASS_JOIN_ORDER: &str = PassId::JoinOrder.name();
 pub const PASS_PREDICATE_PUSHDOWN: &str = PassId::PredicatePushdown.name();
 pub const PASS_AGGREGATE_PUSHDOWN: &str = PassId::AggregatePushdown.name();
 pub const PASS_PROJECTION_PUSHDOWN: &str = PassId::ProjectionPushdown.name();
@@ -1491,6 +1492,7 @@ pub(crate) fn rewrite_with(
     for pass in PassId::of_stage(PassStage::Rewrite) {
         let applied = match pass {
             PassId::Resolve => true,
+            PassId::JoinOrder => query && crate::join_order::reorder_chains(plan, source)?,
             PassId::PredicatePushdown => {
                 if query {
                     place_query_filters(plan, source, tracer)
@@ -1562,6 +1564,7 @@ pub(crate) fn physical_plan_with(
             | PassId::AccessPath
             | PassId::AntiJoinStrategy => break,
             PassId::Resolve
+            | PassId::JoinOrder
             | PassId::PredicatePushdown
             | PassId::AggregatePushdown
             | PassId::ProjectionPushdown
@@ -1633,6 +1636,7 @@ pub(crate) fn physical_plan_with(
             PassId::FragmentScope
             | PassId::AddressShortCircuit
             | PassId::Resolve
+            | PassId::JoinOrder
             | PassId::PredicatePushdown
             | PassId::AggregatePushdown
             | PassId::ProjectionPushdown

@@ -1,0 +1,66 @@
+# issue: none
+# notes: Forty writes on `équipe/correctif` cross two checkpoints and a thirty-second position. A cold read, a cold
+# notes: write, a second cold read and a delete all find the branch's log under its encoded name.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: s3-compatible
+    seeds: [0]
+
+--- schema
+node Person {
+    name: String @key
+    age: I32
+}
+
+--- seed
+{"type":"Person","data":{"name":"alice","age":0}}
+
+--- mutate
+branch create "équipe/correctif"
+--- expect ok
+
+--- loop $i 1 41
+--- mutate branch: équipe/correctif
+query add($name: String, $age: I32) { insert Person { name: $name, age: $age } }
+--- params
+{"name": "p${i}", "age": ${i}}
+--- expect affected: nodes=1 edges=0
+--- endloop
+
+--- restart
+
+--- query branch: équipe/correctif
+query cold_count() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 41}
+--- expect shape
+n: I64
+
+--- mutate branch: équipe/correctif
+query cold_write() { insert Person { name: "after", age: 100 } }
+--- expect affected: nodes=1 edges=0
+
+--- restart
+
+--- query branch: équipe/correctif
+query cold_count_again() { match { $p: Person } return { count($p) as n } }
+--- expect unordered
+{"n": 42}
+--- expect shape
+n: I64
+
+--- mutate
+branch delete "équipe/correctif"
+--- expect ok
+
+--- query
+branch list
+--- expect unordered
+{"name": "main"}
+--- expect shape
+name: String

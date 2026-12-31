@@ -1691,7 +1691,8 @@ fn charge_evidence(
     Ok(true)
 }
 
-/// Whether the root at `uri` holds an entry of the graph log; `None` for a
+/// Whether the root at `uri` holds an entry of the graph log, in a branch's
+/// directory or, by the layout of one log a graph, beside those; `None` for a
 /// root that is not a local directory, which no listing here answers for.
 fn holds_log_entries(option: &str, uri: &str) -> Result<Option<bool>, String> {
     use omnigraph::storage::{LocalRoot, StorageKind, storage_kind_for_uri};
@@ -1713,13 +1714,22 @@ fn holds_log_entries(option: &str, uri: &str) -> Result<Option<bool>, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(false)),
         Err(e) => return Err(unread(e)),
     };
-    for entry in listing {
-        let name = entry.map_err(unread)?.file_name();
-        if name
-            .to_str()
+    let numbered = |name: std::ffi::OsString| {
+        name.to_str()
             .is_some_and(|name| name.parse::<u64>().is_ok())
-        {
+    };
+    for child in listing {
+        let child = child.map_err(unread)?;
+        if numbered(child.file_name()) {
             return Ok(Some(true));
+        }
+        if !child.file_type().map_err(unread)?.is_dir() {
+            continue;
+        }
+        for entry in std::fs::read_dir(child.path()).map_err(unread)? {
+            if numbered(entry.map_err(unread)?.file_name()) {
+                return Ok(Some(true));
+            }
         }
     }
     Ok(Some(false))

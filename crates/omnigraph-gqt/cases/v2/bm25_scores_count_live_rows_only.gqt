@@ -1,0 +1,103 @@
+# issue: none
+# notes: A BM25 score counts the live rows only (contract E7). `d` holds both query words and is the
+# notes: longest text, so while the index counted it after its delete, every other score stayed at the
+# notes: value computed over five rows, through `optimize` too. The scores after the delete are those a
+# notes: full-text index built over the four remaining rows gives. The reinserted `d` lands beside the
+# notes: index and brings the first scores back. A text made of stop words adds no document.
+# red_on: 4e3eade6; after the delete `b` keeps the score 0.8285012.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    text: String @index
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"a","text":"graph engines are quick"}}
+{"type":"Doc","data":{"slug":"b","text":"graph graph"}}
+{"type":"Doc","data":{"slug":"c","text":"databases"}}
+{"type":"Doc","data":{"slug":"d","text":"databases store many long rows of graph data for people"}}
+{"type":"Doc","data":{"slug":"e","text":"databases databases"}}
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.8285012}
+{"d.slug":"e","score":0.8285012}
+{"d.slug":"c","score":0.7499082}
+{"d.slug":"d","score":0.668052}
+{"d.slug":"a","score":0.55313927}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- mutate
+query del() { delete Doc where slug = "d" }
+--- expect affected: nodes=1 edges=0
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.9530774}
+{"d.slug":"e","score":0.9530774}
+{"d.slug":"c","score":0.87138504}
+{"d.slug":"a","score":0.57544297}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- optimize
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.9530774}
+{"d.slug":"e","score":0.9530774}
+{"d.slug":"c","score":0.87138504}
+{"d.slug":"a","score":0.57544297}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- mutate
+query add() { insert Doc { slug: "d", text: "databases store many long rows of graph data for people" } }
+--- expect affected: nodes=1 edges=0
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.8285012}
+{"d.slug":"e","score":0.8285012}
+{"d.slug":"c","score":0.7499082}
+{"d.slug":"d","score":0.668052}
+{"d.slug":"a","score":0.55313927}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- mutate
+query stops() { insert Doc { slug: "f", text: "the of" } }
+--- expect affected: nodes=1 edges=0
+
+--- query
+query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases") as score } order { bm25($d.text, "graph databases") } }
+--- expect ordered
+{"d.slug":"b","score":0.8285012}
+{"d.slug":"e","score":0.8285012}
+{"d.slug":"c","score":0.7499082}
+{"d.slug":"d","score":0.668052}
+{"d.slug":"a","score":0.55313927}
+
+--- expect shape
+d.slug: String
+score: F32

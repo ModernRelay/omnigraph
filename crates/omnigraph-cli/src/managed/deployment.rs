@@ -302,6 +302,7 @@ async fn wait(
             Ok(Ok(response)) => {
                 return Err(identity.retain(Failure {
                     body: response.body,
+                    auth_recovery: None,
                     response_status: Some(response.status),
                     exit: if response.status.is_client_error() {
                         2

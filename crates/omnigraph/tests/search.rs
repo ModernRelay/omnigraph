@@ -1004,6 +1004,155 @@ async fn issue_567_unfiltered_nearest_keeps_the_probe_cap() {
     );
 }
 
+/// `ann_nprobes = 0` searches every partition. The nearest doc is alone in the
+/// partition whose centroid is farthest from the query, and every other
+/// partition holds docs, so a search that stops at the first partitions that
+/// fill `limit` returns a full page without it. Four docs tie behind it, more
+/// than one row past `limit 2`, so that search widens its fetch once over the
+/// same index and the smallest id takes the place.
+///
+/// Rust test: no `.gqt` fixture trains an IVF index of several partitions.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_without_a_probe_cap_searches_every_partition() {
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+
+    const PARTITIONS: usize = 64;
+    const QUERIES: &str = r#"
+query plain($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 10
+}
+
+query tied($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 2
+}
+
+query fused($q: Vector(4)) {
+    match { $d: Doc }
+    return { $d.slug }
+    order { rrf(nearest($d.embedding, $q), nearest($d.embedding, $q)) }
+    limit 10
+}
+"#;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(
+        Omnigraph::init(
+            uri,
+            "node Doc {\n    slug: String @key\n    embedding: Vector(4) @index\n}\n",
+        )
+        .await
+        .unwrap(),
+    );
+    // Every centroid but the last is at distance 1 from the query and its docs
+    // at distance 10 and beyond; the last is at distance 3, its doc at 2.
+    let ring = |partition: usize| {
+        let angle = std::f32::consts::TAU * partition as f32 / (PARTITIONS - 1) as f32;
+        [angle.cos(), angle.sin()]
+    };
+    let mut lines = vec![
+        r#"{"type":"Doc","data":{"slug":"nearest","embedding":[0.0,0.0,0.0,2.0]}}"#.to_string(),
+    ];
+    for slug in ["tie_d", "tie_b", "tie_a", "tie_c"] {
+        lines.push(format!(
+            r#"{{"type":"Doc","data":{{"slug":"{slug}","embedding":[0.0,0.0,0.0,-4.0]}}}}"#
+        ));
+    }
+    let mut centroids = Vec::with_capacity(PARTITIONS * 4);
+    for partition in 0..PARTITIONS - 1 {
+        let [x, y] = ring(partition);
+        centroids.extend([x, y, 0.0, 0.0]);
+        for copy in 0..4 {
+            let radius = 10.0 + copy as f32 + partition as f32 / 100.0;
+            lines.push(format!(
+                r#"{{"type":"Doc","data":{{"slug":"p{partition:02}_{copy}","embedding":[{},{},0.0,0.0]}}}}"#,
+                x * radius,
+                y * radius
+            ));
+        }
+    }
+    centroids.extend([0.0, 0.0, 0.0, 3.0]);
+    db.load_jsonl(&lines.join("\n"), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+    let centroids = arrow_array::FixedSizeListArray::try_new(
+        std::sync::Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Float32,
+            true,
+        )),
+        4,
+        std::sync::Arc::new(arrow_array::Float32Array::from(centroids)),
+        None,
+    )
+    .unwrap();
+    publish_foreign_vector_index(
+        &db,
+        uri,
+        "node:Doc",
+        "embedding",
+        &lance::index::vector::VectorIndexParams::with_ivf_flat_params(
+            lance_linalg::distance::MetricType::L2,
+            lance_index::vector::ivf::IvfBuildParams::try_with_centroids(
+                PARTITIONS,
+                std::sync::Arc::new(centroids),
+            )
+            .unwrap(),
+        ),
+    )
+    .await;
+
+    for (nprobes, name, scans) in [
+        ("0", "plain", 1),
+        ("0", "fused", 2),
+        ("0", "tied", 2),
+        ("20", "plain", 1),
+    ] {
+        let session = with_setting(&db, "ann_nprobes", nprobes);
+        let probes = QueryIoProbes::default();
+        let result = with_query_io_probes(probes.clone(), async {
+            query_main(
+                &session,
+                QUERIES,
+                name,
+                &vector_param("$q", &[0.0, 0.0, 0.0, 0.0]),
+            )
+            .await
+        })
+        .await
+        .unwrap();
+        let slugs = result_slugs(&result);
+        let searched = probes.ann_rung_partitions_searched.lock().unwrap().clone();
+        let context = format!("ann_nprobes = {nprobes}, {name}: searched {searched:?}, {slugs:?}");
+        if name == "tied" {
+            assert_eq!(slugs, ["nearest", "tie_a"], "{context}");
+        } else {
+            assert_eq!(slugs.len(), 10, "{context}");
+        }
+        let uncapped = nprobes == "0";
+        assert_eq!(slugs[0] == "nearest", uncapped, "{context}");
+        assert_eq!(result.ranking().unwrap().exhaustive, uncapped, "{context}");
+        let partitions = if uncapped { PARTITIONS as u64 } else { 20 };
+        assert_eq!(searched, vec![partitions; scans], "{context}");
+        assert_eq!(
+            probes
+                .ann_rescans
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "{context}"
+        );
+    }
+}
+
 /// Follow-up to #591 (issue #567): the gate's `id IN` list admits fewer rows
 /// than `k`, so the engine answers from ONE flat exact kNN over the admitted
 /// rows (`use_index(false)`) instead of the IVF plan.
@@ -1681,6 +1830,53 @@ async fn issue_567_proven_empty_eligible_set_runs_no_scan_and_no_overfetch() {
         0,
         "no probe budget was recorded: Lance never ran"
     );
+}
+
+/// The flat fallback scores all five candidates. The window keeps four and
+/// an anti-join removes one, so the fifth must remain available for a retry.
+#[cfg(feature = "failpoints")]
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn nearest_flat_boundary_rescan_still_needs_postfilter_repair() {
+    use omnigraph::instrumentation::{QueryIoProbes, with_query_io_probes};
+    use std::sync::atomic::Ordering::Relaxed;
+    let dir = tempfile::tempdir().unwrap();
+    let db = issue_567_partitioned_docs(dir.path().to_str().unwrap(), 32).await;
+    let source = r#"
+query anti($q: Vector(4)) {
+    match {
+        $d: Doc { far: true }
+        not { $d far $t  $t.slug = "n06001" }
+    }
+    return { $d.slug }
+    order { nearest($d.embedding, $q) }
+    limit 4
+}
+"#;
+    // The second search ties the two farthest candidates. Reading past that
+    // tie can return a short fetch with more candidates than the window holds.
+    for (point, expected) in [
+        (
+            ISSUE_567_FAR_QUERY,
+            ["n15000", "n04000", "n02000", "n00000"],
+        ),
+        (
+            [7_500.0, 0.0, 0.0, 0.0],
+            ["n04000", "n02000", "n00000", "n15000"],
+        ),
+    ] {
+        let q = vector_param("$q", &point);
+        let probes = QueryIoProbes::default();
+        let result = with_query_io_probes(probes.clone(), async {
+            query_main(&db, source, "anti", &q).await
+        })
+        .await
+        .unwrap();
+        assert_eq!(result_slugs(&result), expected);
+        assert!(result.ranking().unwrap().exhaustive);
+        assert_eq!(probes.ann_flat_rescans.load(Relaxed), 1);
+        assert_eq!(probes.ann_overfetches.load(Relaxed), 1);
+    }
 }
 
 /// Follow-up to #591 (issue #567): an aggregate over a traversal-constrained
@@ -3108,4 +3304,239 @@ async fn nearest_stays_exact_over_a_quantized_index_issue_1297() {
         );
     }
     assert!(result.ranking().unwrap().exhaustive);
+}
+
+// ─── BM25 statistics over live rows ────────────────────────────────────────
+
+const LIVE_CORPUS_SCHEMA: &str = r#"
+node Doc {
+    slug: String @key
+    text: String? @index
+    n: I64
+}
+node Tag {
+    slug: String @key
+}
+edge Tagged: Doc -> Tag
+"#;
+
+const LIVE_CORPUS_QUERIES: &str = r#"
+query plain($q: String) {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query compared($q: String) {
+    match { $d: Doc $d.n >= 3 }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query searched($q: String) {
+    match { $d: Doc search($d.text, "alpha") }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query fuzzed($q: String) {
+    match { $d: Doc fuzzy($d.text, "alpho", 1) }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query scoped($q: String) {
+    match {
+        $t: Tag { slug: "even" }
+        $d tagged $t
+    }
+    return { $d.slug, bm25($d.text, $q) as score }
+    order { bm25($d.text, $q) }
+}
+query fused($q: String) {
+    match { $d: Doc }
+    return { $d.slug, rrf(bm25($d.text, $q), bm25($d.text, "delta gamma")) as score }
+    order { rrf(bm25($d.text, $q), bm25($d.text, "delta gamma")) }
+    limit 100
+}
+"#;
+
+const LIVE_CORPUS_MUTATIONS: &str = r#"
+query add($slug: String, $text: String) { insert Doc { slug: $slug, text: $text, n: 9 } }
+query rewrite($slug: String, $text: String) { update Doc set { text: $text } where slug = $slug }
+query clear($slug: String, $none: String?) { update Doc set { text: $none } where slug = $slug }
+query renumber($slug: String) { update Doc set { n: 40 } where slug = $slug }
+query drop($slug: String) { delete Doc where slug = $slug }
+query drop_most() { delete Doc where n < 5 }
+"#;
+
+/// Text `at` of a small vocabulary: 0 to 39 words, some of them stop words,
+/// capitalized or inflected, so documents differ in length and term counts.
+fn live_corpus_text(at: usize) -> String {
+    const WORDS: [&str; 12] = [
+        "alpha", "Beta", "gammas", "delta", "the", "running", "epsilon", "of", "beta", "alphas",
+        "zeta", "Delta",
+    ];
+    let mut state = at.wrapping_mul(2_654_435_761) ^ 0x9e37;
+    (0..at * 7 % 40)
+        .map(|_| {
+            state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345) & 0x7fff_ffff;
+            WORDS[(state >> 16) % WORDS.len()]
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A BM25 score is a function of the live rows (contract `E7`): after every
+/// kind of write and after `optimize`, the scores on `main` are, bit for bit,
+/// those of a branch whose full-text index was just rebuilt from the same
+/// rows. Every form that ranks by `bm25` is compared, and the document that
+/// is left out of the statistics differs per step: deleted, moved to a new
+/// fragment, patched in place, set to null, compacted away.
+#[tokio::test]
+#[serial]
+async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
+    use omnigraph::instrumentation::{QueryMemoryProbes, with_query_memory_probes};
+    type Mutation = (&'static str, &'static [(&'static str, &'static str)]);
+
+    let mut data = String::from("{\"type\":\"Tag\",\"data\":{\"slug\":\"even\"}}\n");
+    for at in 0..60 {
+        let text = match at {
+            7 => "null".to_string(),
+            8 => "\"the of\"".to_string(),
+            _ => format!("{:?}", live_corpus_text(at)),
+        };
+        data.push_str(&format!(
+            "{{\"type\":\"Doc\",\"data\":{{\"slug\":\"d{at:02}\",\"text\":{text},\"n\":{}}}}}\n",
+            at % 7
+        ));
+        if at % 2 == 0 {
+            data.push_str(&format!(
+                "{{\"edge\":\"Tagged\",\"from\":\"d{at:02}\",\"to\":\"even\"}}\n"
+            ));
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(Omnigraph::init(uri, LIVE_CORPUS_SCHEMA).await.unwrap());
+    db.load_jsonl(&data, LoadMode::Overwrite).await.unwrap();
+    db.ensure_indices_as(None).await.unwrap();
+
+    async fn answers(db: &Session, branch: &str) -> Vec<(String, arrow_array::RecordBatch)> {
+        // Terms repeat once analyzed ("Alphas" and "alpha" are one stem), and a
+        // query may name thousands of words no document holds.
+        let many = format!(
+            "Alphas alpha BETA beta delta {} running Running",
+            (0..2_000)
+                .map(|at| format!("absent{at}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut out = Vec::new();
+        for name in ["plain", "compared", "searched", "fuzzed", "scoped", "fused"] {
+            for text in [
+                "alpha",
+                "delta beta",
+                "zeta alpha beta delta running epsilon gamma",
+                "beta beta alpha the unknown",
+                many.as_str(),
+            ] {
+                let result = query_branch(
+                    db,
+                    branch,
+                    LIVE_CORPUS_QUERIES,
+                    name,
+                    &params(&[("$q", text)]),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{name} {text:.40} on {branch}: {error}"));
+                let rows = result.concat_batches().unwrap();
+                assert!(rows.num_rows() > 0, "{name} {branch}: {text:.40}");
+                out.push((format!("{name} {text:.40}"), rows));
+            }
+        }
+        out
+    }
+
+    let steps: [(&str, &[Mutation]); 9] = [
+        ("indexed", &[]),
+        (
+            "deleted",
+            &[("drop", &[("$slug", "d05")]), ("drop", &[("$slug", "d39")])],
+        ),
+        (
+            "appended",
+            &[
+                (
+                    "add",
+                    &[("$slug", "e1"), ("$text", "alpha beta beta delta")],
+                ),
+                ("add", &[("$slug", "e2"), ("$text", "the of")]),
+            ],
+        ),
+        (
+            "rewritten",
+            &[
+                (
+                    "rewrite",
+                    &[("$slug", "d11"), ("$text", "gamma zeta alpha")],
+                ),
+                ("rewrite", &[("$slug", "e1"), ("$text", "running delta")]),
+                ("clear", &[("$slug", "d17")]),
+            ],
+        ),
+        ("renumbered", &[("renumber", &[("$slug", "d23")])]),
+        ("optimized", &[]),
+        (
+            "deleted again",
+            &[("drop", &[("$slug", "e1")]), ("drop", &[("$slug", "d11")])],
+        ),
+        ("optimized", &[]),
+        ("mostly deleted", &[("drop_most", &[])]),
+    ];
+    let mut checked = Vec::new();
+    for (at, (state, mutations)) in steps.iter().enumerate() {
+        for (name, values) in *mutations {
+            mutate_main(&db, LIVE_CORPUS_MUTATIONS, name, &params(values))
+                .await
+                .unwrap();
+        }
+        if *state == "optimized" {
+            db.optimize_as(None, Default::default()).await.unwrap();
+        }
+        let probes = QueryMemoryProbes::default();
+        with_query_memory_probes(
+            probes.clone(),
+            query_main(
+                &db,
+                LIVE_CORPUS_QUERIES,
+                "plain",
+                &params(&[("$q", "alpha")]),
+            ),
+        )
+        .await
+        .unwrap();
+        checked.extend(
+            probes
+                .execution_metrics()
+                .iter()
+                .filter_map(|metric| metric.values.get("bm25_rows_checked").copied()),
+        );
+        let branch = format!("rebuilt-{at}");
+        db.branch_create(&branch).await.unwrap();
+        db.rebuild_full_text_indices_on_as(&branch, None)
+            .await
+            .unwrap();
+        for ((query, main), (_, rebuilt)) in answers(&db, "main")
+            .await
+            .into_iter()
+            .zip(answers(&db, &branch).await)
+        {
+            assert_eq!(
+                main.columns(),
+                rebuilt.columns(),
+                "{state} (step {at}): {query}"
+            );
+        }
+    }
+    // The manifest proves the first state. Later the rows looked up are the
+    // ids outside the index's live rows (64 assigned by the end), or its live
+    // rows once those are fewer.
+    assert_eq!(checked, [0, 2, 4, 6, 7, 7, 7, 7, 15]);
 }

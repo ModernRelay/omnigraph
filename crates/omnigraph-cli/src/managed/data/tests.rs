@@ -2471,3 +2471,135 @@ async fn workload_near_expiry_renews_once_only_before_native_issuance() {
         cp.assert_complete();
     }
 }
+
+#[tokio::test]
+async fn managed_change_pages_deliver_complete_large_images_and_check_the_envelope() {
+    use crate::client::DiffSidesArg;
+    use crate::output::{ChangeFeedJsonStream, CommitChangesJsonStream, DiffJsonStream};
+    const MAX: usize = 8 * 1024 * 1024;
+    for route in ["commit", "feed", "diff", "branch"] {
+        let feed = route == "feed";
+        let sides = match route {
+            "diff" => Some(DiffSidesArg::Between {
+                from: "old",
+                to: "new",
+            }),
+            "branch" => Some(DiffSidesArg::Branch {
+                source: "source",
+                target: "target",
+            }),
+            _ => None,
+        };
+        let image = |c: char| {
+            json!({"properties":{
+                "body":format!("base64:{}",c.to_string().repeat(4*1024*1024+4)),
+                "empty":"base64:", "other":null
+            }})
+        };
+        let block = json!({
+            "cause":{"graph_commit_id":"new","authored_branch":"main","authored_at":1},
+            "changes":[{
+                "kind":"node","type":{"name":"Document","id":"1"},"id":"one",
+                "op":"update","before":image('A'),"after":image('B')
+            }]
+        });
+        let page = if feed {
+            json!({"blocks":[block],"cursor":"next","caught_up":true})
+        } else if sides.is_some() {
+            let mut page =
+                json!({"from_commit_id":"old","to_commit_id":"new","changes":block["changes"]});
+            if route == "branch" {
+                page["base_commit_id"] = json!("old");
+            }
+            page
+        } else {
+            block
+        };
+        let wire = serde_json::to_vec(&page).unwrap();
+        assert!(wire.len() > MAX);
+        let mut short = wire.clone();
+        short.pop();
+        let server = IntentApiFixture::graph(vec![
+            IntentReply {
+                status: 200,
+                headers: vec![],
+                body: wire,
+            },
+            IntentReply {
+                status: 200,
+                headers: vec![],
+                body: short,
+            },
+            IntentReply {
+                status: 200,
+                headers: vec![],
+                body: vec![b' '; MAX + 1],
+            },
+        ]);
+        crate::operator_routing::test_transport_scope(&[&server.origin], async {
+            let client = GraphClient::managed(
+                &server.origin,
+                "knowledge",
+                crate::credential_sources::test_credential(&server.origin, DATA_TOKEN),
+            )
+            .unwrap();
+            let filter = crate::client::ChangeFilterArgs {
+                kinds: &[],
+                types: &[],
+                ops: &[],
+            };
+            let limits = crate::client::ChangePageLimits {
+                limit: Some(1),
+                max_spool_bytes: 8 * 1024 * 1024 + 8,
+            };
+            for ok in [true, false, false] {
+                let bytes = if feed {
+                    let response = client
+                        .poll_changes_page(
+                            Some("main"),
+                            Some("previous"),
+                            None,
+                            None,
+                            limits,
+                            &filter,
+                            &[],
+                        )
+                        .await;
+                    if !ok {
+                        assert!(response.is_err());
+                        continue;
+                    }
+                    let received = response.unwrap();
+                    assert_eq!(received.checkpoint(), (Some("next"), Some(true)));
+                    let mut output = ChangeFeedJsonStream::new(Vec::new());
+                    output.write_page(&received).unwrap();
+                    let (cursor, caught_up) = received.checkpoint();
+                    output.finish(cursor, caught_up).unwrap()
+                } else if let Some(sides) = sides {
+                    let response = client.diff_page(sides, None, limits, &filter).await;
+                    if !ok {
+                        assert!(response.is_err());
+                        continue;
+                    }
+                    let mut output = DiffJsonStream::new(Vec::new());
+                    output.write_page(&response.unwrap()).unwrap();
+                    output.finish().unwrap()
+                } else {
+                    let response = client
+                        .commit_changes_page("new", None, limits, &filter, &[])
+                        .await;
+                    if !ok {
+                        assert!(response.is_err());
+                        continue;
+                    }
+                    let mut output = CommitChangesJsonStream::new(Vec::new());
+                    output.write_page(&response.unwrap()).unwrap();
+                    output.finish().unwrap()
+                };
+                assert!(serde_json::from_slice::<serde_json::Value>(&bytes).unwrap() == page);
+            }
+        })
+        .await;
+        server.assert_complete();
+    }
+}

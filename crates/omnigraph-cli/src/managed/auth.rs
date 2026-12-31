@@ -1,5 +1,7 @@
 //! Managed human credentials never share the legacy named-server token file.
-use super::{Api, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic};
+use super::{
+    Api, AuthRecovery, Failure, Method, Result, Value, canonical_origin, json, write_diagnostic,
+};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -231,6 +233,14 @@ fn keyring_failure_preserves_refusal_type_and_redacts_backend_payload() {
     assert_eq!(failure.body["secure_store"]["operation"], "read");
     assert_eq!(failure.body["secure_store"]["category"], "invalid_encoding");
     assert!(!failure.body.to_string().contains("synthetic-secret"));
+    let graph = crate::command_outcome::Failure::classify(failure.into(), Default::default());
+    let document = serde_json::to_value(graph).unwrap();
+    assert_eq!(document["type"], "keychain_unavailable");
+    assert_eq!(
+        document["managed_details"]["secure_store"]["category"],
+        "invalid_encoding"
+    );
+    assert!(!document.to_string().contains("synthetic-secret"));
 }
 
 #[cfg(all(test, target_os = "macos"))]
@@ -330,10 +340,12 @@ fn validate_token(token: &str) -> Result<()> {
 }
 
 fn login_required() -> Failure {
-    Failure::refused(
+    let mut failure = Failure::refused(
         "login_required",
-        "sign in with login --profile NAME before continuing",
-    )
+        "sign in with omnigraph login --profile NAME before continuing",
+    );
+    failure.auth_recovery = Some(AuthRecovery::Login);
+    failure
 }
 
 fn automation(origin: &str, token: Option<String>, api: Option<String>) -> Result<Option<String>> {
@@ -878,6 +890,27 @@ pub(crate) struct LoginReceipt {
     pub(crate) created_session: bool,
 }
 
+impl LoginReceipt {
+    pub(crate) fn write_registration(
+        &self,
+        name: &str,
+        route: &str,
+        json: bool,
+        stdout: &mut dyn Write,
+    ) -> color_eyre::Result<()> {
+        let organization = &self.body["data"]["account_id"];
+        if !json {
+            let details = super::session_details(&self.body).ok_or_else(Failure::protocol)?;
+            write!(stdout, "Registered profile {name} on {route}\n{details}")?;
+            return Ok(());
+        }
+        crate::output::write_json(
+            &serde_json::json!({"registered":name,"profile":name,"organization_id":organization}),
+            stdout,
+        )
+    }
+}
+
 #[cfg(test)]
 async fn login_with(
     store: &dyn Store,
@@ -960,9 +993,17 @@ async fn login_validated(
     let lifetime = seconds(device.expires_in, 1, 600)?;
     let mut interval = seconds(device.interval.unwrap_or(5.0), 5, 600)?;
     let deadline = started + Duration::from_secs(lifetime);
+    let instruction = if device.verification_uri_complete.is_some() {
+        "If prompted, enter code"
+    } else {
+        "Enter code"
+    };
     write_diagnostic(
         stderr,
-        format_args!("Open {uri}\nEnter code: {}\n", device.user_code),
+        format_args!(
+            "Open {uri}\n{instruction} {}\nWaiting for approval...\n",
+            device.user_code
+        ),
     )?;
     loop {
         let next = Instant::now() + Duration::from_secs(interval);

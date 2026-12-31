@@ -85,6 +85,7 @@ lance-namespace = { workspace = true }
 lance-namespace-impls = { workspace = true }
 lance-select = { workspace = true }
 lance-table = { workspace = true }
+lance-table-runtime = { workspace = true }
 lance-tokenizer = { workspace = true }
 libc = "0.2"
 libm = "=0.2.16"

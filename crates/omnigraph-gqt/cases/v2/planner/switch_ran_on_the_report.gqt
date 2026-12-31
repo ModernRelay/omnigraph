@@ -8,7 +8,10 @@
 # notes: which the cost rule reaches only when it underestimates the build
 # notes: (omnigraph/tests/integration/engine_v2_memory.rs owns that route);
 # notes: a `--- pin` of `hash_join` under a small `query_memory_bytes` reaches
-# notes: it too, and run_time_choices_in_the_profile claims it there.
+# notes: it too, and run_time_choices_in_the_profile claims it there. The
+# notes: destination filter is an inequality: it gives the planner no bound
+# notes: on Doc, so the chain starts at Source as written and the join is
+# notes: over `$d`.
 # red_on: 2026-09-22, task 0226 PR C tree (branch v2-plan-lower-trait before PR D): `ran` was not a claim the grammar knew, the report carried a bool per attempt and no node declared a fallback.
 
 --- runner
@@ -53,7 +56,7 @@ query open_links() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
     }
     return { $s.slug, $d.slug }
     order { $s.slug, $d.slug }

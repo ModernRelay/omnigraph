@@ -499,6 +499,12 @@ impl std::fmt::Debug for ReadPin {
 }
 
 impl ReadCapture {
+    /// Later snapshots of the same poll must register with this gate,
+    /// including when every other handle on this root has been dropped.
+    pub(crate) fn manager(&self) -> Arc<WriteQueueManager> {
+        Arc::clone(&self.manager)
+    }
+
     pub(crate) fn pin(&self, snapshot: &Arc<omnigraph_catalog::Snapshot>) -> Arc<ReadPin> {
         let pin = Arc::new(ReadPin(Arc::clone(&self.manager)));
         // Each Arc allocation has a unique address through the end of Drop.

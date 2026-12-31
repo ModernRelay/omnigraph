@@ -7,6 +7,8 @@
 # notes: root scan: the build side is a root scan, so it conjoins them too.
 # notes: The final root scan intersects an indexed ID filter, a scalar predicate and two
 # notes: text searches after an append. Both indexed hits and the uncovered hit must survive.
+# notes: The traversal steps filter the destination by an inequality and a negated list
+# notes: membership: neither gives the planner a bound on Doc, so the chain starts at Source as written.
 
 --- runner
 timeout_ms: 10000
@@ -52,7 +54,7 @@ query open_needles() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
     }
     return { $s.slug, $d.slug }
@@ -78,13 +80,13 @@ query member_needles($states: [String]) {
     match {
         $s: Source
         $s links $d
-        $d.state in $states
+        not ($d.state in $states)
         search($d.body, "needle")
     }
     return { $s.slug, $d.slug }
 }
 --- params
-{"states":["open"]}
+{"states":["closed"]}
 --- expect unordered
 {"s.slug":"s1","d.slug":"a"}
 {"s.slug":"s2","d.slug":"a"}
@@ -133,7 +135,7 @@ query open_needle_beacons() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
         search($d.body, "needle")
         match_text($d.summary, "beacon")
     }
