@@ -2330,7 +2330,7 @@ async fn gather_offset_candidate_ids(
             .take(&chunk, 1, None)
             .await
             .map_err(OmniError::storage)?
-            .buffered(1);
+            .buffered(8);
         let mut returned = 0;
         while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
             let addresses = batch
@@ -2533,20 +2533,35 @@ async fn plan_lineage_merge(
         }
     }
 
-    let base = match base_entry {
-        Some(_) => Some(open_merge_input(base_snapshot, table_key).await?),
-        None => None,
-    };
-    let source = match source_entry {
-        Some(_) => Some(open_merge_input(source_snapshot, table_key).await?),
-        None => None,
-    };
     // A target that pins the base's exact state, as in an adopt, adds no candidates.
     let target_is_base = same_manifest_state(base_entry, target_entry);
-    let target = match target_entry {
-        Some(_) if target_is_base => base.clone(),
-        Some(_) => Some(open_merge_input(target_snapshot, table_key).await?),
-        None => None,
+    let (base, source, opened_target) = tokio::try_join!(
+        async {
+            if base_entry.is_some() {
+                open_merge_input(base_snapshot, table_key).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if source_entry.is_some() {
+                open_merge_input(source_snapshot, table_key).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+        async {
+            if !target_is_base && target_entry.is_some() {
+                open_merge_input(target_snapshot, table_key).await.map(Some)
+            } else {
+                Ok(None)
+            }
+        },
+    )?;
+    let target = if target_is_base {
+        base.clone()
+    } else {
+        opened_target
     };
 
     for (dataset, entry) in [
@@ -2602,27 +2617,62 @@ async fn plan_lineage_merge(
     let discovery_started = std::time::Instant::now();
     let mut candidate_ids = std::collections::BTreeSet::new();
     let mut retained_bytes = 0u64;
-    let mut source_scope = LineageSideScope::default();
-    let mut target_scope = LineageSideScope::default();
-    let within_budget = lineage_side_candidates(
-        base.as_ref(),
-        source.as_ref(),
-        &mut candidate_ids,
-        &mut retained_bytes,
-        catalog.system_columns.id,
-        &mut source_scope,
-    )
-    .await?
-        && (target_is_base
-            || lineage_side_candidates(
+    let (within_budget, source_scope, target_scope) = if target_is_base {
+        let mut source_scope = LineageSideScope::default();
+        let within_budget = lineage_side_candidates(
+            base.as_ref(),
+            source.as_ref(),
+            &mut candidate_ids,
+            &mut retained_bytes,
+            catalog.system_columns.id,
+            &mut source_scope,
+        )
+        .await?;
+        (within_budget, source_scope, LineageSideScope::default())
+    } else {
+        let mut source_candidates = std::collections::BTreeSet::new();
+        let mut source_bytes = 0u64;
+        let mut source_scope = LineageSideScope::default();
+        let mut target_candidates = std::collections::BTreeSet::new();
+        let mut target_bytes = 0u64;
+        let mut target_scope = LineageSideScope::default();
+        let (source_ok, target_ok) = tokio::try_join!(
+            lineage_side_candidates(
+                base.as_ref(),
+                source.as_ref(),
+                &mut source_candidates,
+                &mut source_bytes,
+                catalog.system_columns.id,
+                &mut source_scope,
+            ),
+            lineage_side_candidates(
                 base.as_ref(),
                 target.as_ref(),
-                &mut candidate_ids,
-                &mut retained_bytes,
+                &mut target_candidates,
+                &mut target_bytes,
                 catalog.system_columns.id,
                 &mut target_scope,
-            )
-            .await?);
+            ),
+        )?;
+        let mut within_budget = source_ok && target_ok;
+        if within_budget {
+            candidate_ids = source_candidates;
+            retained_bytes = source_bytes;
+            for id in target_candidates {
+                if !retain_candidate_id(
+                    &id,
+                    &mut candidate_ids,
+                    &mut retained_bytes,
+                    LINEAGE_CANDIDATE_MAX_BYTES,
+                )? {
+                    crate::instrumentation::record_lineage_candidate_budget_fallback();
+                    within_budget = false;
+                    break;
+                }
+            }
+        }
+        (within_budget, source_scope, target_scope)
+    };
     if !within_budget {
         tracing::debug!(
             table_key,
@@ -5486,6 +5536,7 @@ impl Omnigraph {
         let mut blob_pure_insert_histories: HashMap<String, ProvenPureInsertAdopt> = HashMap::new();
         let materializer = self.blob_materializer();
 
+        let mut non_blob_adopt_keys: Vec<&String> = Vec::new();
         for table_key in &ordered_table_keys {
             let base_entry = base_snapshot.dataset(table_key);
             let source_entry = source_snapshot.dataset(table_key);
@@ -5504,25 +5555,7 @@ impl Omnigraph {
             let has_blob = schema_has_blob(&schema_for_table_key(catalog, table_key)?)?;
             if !has_blob {
                 if same_manifest_state(base_entry, target_entry) {
-                    match classify_adopt(
-                        self,
-                        catalog,
-                        base_snapshot,
-                        source_snapshot,
-                        target_snapshot,
-                        table_key,
-                        target_active.as_deref(),
-                        &empty_external_preflight,
-                        write_budget,
-                        lineage,
-                    )
-                    .await?
-                    {
-                        Some(candidate) => {
-                            candidates.insert(table_key.clone(), candidate);
-                        }
-                        None => fenced_but_unpublished_table_keys.push(table_key.clone()),
-                    }
+                    non_blob_adopt_keys.push(table_key);
                 } else {
                     let table_walk_timing = crate::instrumentation::start_merge_timing(
                         crate::instrumentation::MergeTimingPhase::TableWalk,
@@ -5613,6 +5646,40 @@ impl Omnigraph {
                     catalog.system_columns.id,
                 )
                 .await?;
+            }
+        }
+        if !non_blob_adopt_keys.is_empty() {
+            let adopt_results: Vec<(&String, Option<CandidateTableState>)> =
+                futures::stream::iter(non_blob_adopt_keys.into_iter().map(|table_key| {
+                    let target_active = target_active.as_deref();
+                    let empty_external_preflight = &empty_external_preflight;
+                    async move {
+                        let classified = classify_adopt(
+                            self,
+                            catalog,
+                            base_snapshot,
+                            source_snapshot,
+                            target_snapshot,
+                            table_key,
+                            target_active,
+                            empty_external_preflight,
+                            write_budget,
+                            lineage,
+                        )
+                        .await?;
+                        Ok::<_, OmniError>((table_key, classified))
+                    }
+                }))
+                .buffered(8)
+                .try_collect::<Vec<_>>()
+                .await?;
+            for (table_key, classified) in adopt_results {
+                match classified {
+                    Some(candidate) => {
+                        candidates.insert(table_key.clone(), candidate);
+                    }
+                    None => fenced_but_unpublished_table_keys.push(table_key.clone()),
+                }
             }
         }
         if !conflicts.is_empty() {
@@ -5921,6 +5988,7 @@ impl Omnigraph {
         merge_lineage.merged_parent = Some(merged_parent);
 
         let mut prepared_existing_targets = HashMap::new();
+        let mut tables_to_prepare = Vec::new();
         for table_key in &ordered_table_keys {
             let Some(candidate) = candidates.get(table_key) else {
                 continue;
@@ -5942,13 +6010,24 @@ impl Omnigraph {
                 CandidateTableState::RewriteMerged(_)
                 | CandidateTableState::AdoptWithDelta(_)
                 | CandidateTableState::AdoptPureInserts(_) => {
-                    prepared_existing_targets.insert(
-                        table_key.clone(),
-                        prepare_existing_merge_target(self, target_txn, table_key).await?,
-                    );
                     plan_merge_chain_length(table_key, candidate)?;
+                    tables_to_prepare.push(table_key);
                 }
                 CandidateTableState::AdoptSourceState { .. } => {}
+            }
+        }
+        if !tables_to_prepare.is_empty() {
+            let prepared_list: Vec<(&String, PreparedExistingMergeTarget)> =
+                futures::stream::iter(tables_to_prepare.into_iter().map(|table_key| async move {
+                    let prepared =
+                        prepare_existing_merge_target(self, target_txn, table_key).await?;
+                    Ok::<_, OmniError>((table_key, prepared))
+                }))
+                .buffered(8)
+                .try_collect::<Vec<_>>()
+                .await?;
+            for (table_key, prepared) in prepared_list {
+                prepared_existing_targets.insert(table_key.clone(), prepared);
             }
         }
 
