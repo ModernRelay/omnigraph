@@ -14,14 +14,14 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
 };
 use omnigraph_compiler::catalog::Catalog;
-use omnigraph_compiler::ir::{IRExpr, ParamMap};
+use omnigraph_compiler::ir::ParamMap;
 
 use super::shape::{Breaker, Source, Streaming, work};
 use super::{conform, external};
 use crate::db::Snapshot;
 use crate::engine::planned_scans::PlannedScans;
 use crate::engine::scan::{execute_node_scan, prefix_batch, scan_output_schema};
-use crate::engine::search::{NeededColumns, ScanReport, ScanReports, SearchMode};
+use crate::engine::search::{NeededColumns, ScanFilters, ScanReport, ScanReports, SearchMode};
 use crate::error::Result;
 
 mod input;
@@ -67,7 +67,7 @@ pub(crate) struct ScanExec {
     source: ScanSource,
     type_name: String,
     binding: String,
-    filters: Vec<IRExpr>,
+    filters: Arc<ScanFilters>,
     projection: Option<NeededColumns>,
     params: Arc<ParamMap>,
     snapshot: Snapshot,
@@ -108,7 +108,7 @@ impl ScanExec {
         source: ScanSource,
         type_name: String,
         binding: String,
-        filters: Vec<IRExpr>,
+        filters: Arc<ScanFilters>,
         projection: Option<NeededColumns>,
         params: Arc<ParamMap>,
         snapshot: Snapshot,
@@ -129,7 +129,6 @@ impl ScanExec {
                     &type_name,
                     &binding,
                     &filters,
-                    &params,
                     &catalog,
                     mode,
                     projection.as_ref(),
@@ -164,7 +163,7 @@ impl fmt::Debug for ScanExec {
         f.debug_struct("ScanExec")
             .field("type_name", &self.type_name)
             .field("binding", &self.binding)
-            .field("filters", &self.filters)
+            .field("filters", &self.filters.expressions())
             .finish_non_exhaustive()
     }
 }
@@ -172,8 +171,9 @@ impl fmt::Debug for ScanExec {
 impl DisplayAs for ScanExec {
     fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "ScanExec: ${}: {}", self.binding, self.type_name)?;
-        if !self.filters.is_empty() {
-            let filters: Vec<String> = self.filters.iter().map(ToString::to_string).collect();
+        let filters = self.filters.expressions();
+        if !filters.is_empty() {
+            let filters: Vec<String> = filters.iter().map(ToString::to_string).collect();
             write!(f, ", filters=[{}]", filters.join(", "))?;
         }
         if let Some(NeededColumns(columns)) = &self.projection {
@@ -234,7 +234,7 @@ impl ExecutionPlan for ScanExec {
                 ScanSource::Dependent { input },
                 self.type_name.clone(),
                 self.binding.clone(),
-                self.filters.clone(),
+                Arc::clone(&self.filters),
                 self.projection.clone(),
                 Arc::clone(&self.params),
                 self.snapshot.clone(),
@@ -270,7 +270,7 @@ impl ExecutionPlan for ScanExec {
         let schema: SchemaRef = self.schema();
         let type_name = self.type_name.clone();
         let binding = self.binding.clone();
-        let filters = self.filters.clone();
+        let filters = Arc::clone(&self.filters);
         let projection = self.projection.clone();
         let params = Arc::clone(&self.params);
         let snapshot = self.snapshot.clone();

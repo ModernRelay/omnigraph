@@ -1,0 +1,232 @@
+# issue: none
+# red_on: f57abf60; every `fuzzy` on a traversal's destination failed with `unsupported expression in filter`.
+# notes: `fuzzy` on the far end of an edge is pushed to the destination's scan and keeps the rows
+# notes: whose own text matches, as `search` and `match_text` do: a destination reached from two
+# notes: sources twice, a null text never, beside scalar and exact full-text conjuncts, under a `not`
+# notes: block, with one parameter on both ends, and beside a `bm25` order. Each row-returning
+# notes: traversal runs on both access paths of its destination, a hash join and an id lookup. A
+# notes: query that reads the other end is not the destination's own predicate and stays refused.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Source {
+    slug: String @key
+    name: String? @index
+}
+node Doc {
+    slug: String @key
+    body: String? @index
+    summary: String @index
+    state: String
+}
+edge Links: Source -> Doc
+
+--- seed
+{"type":"Source","data":{"slug":"p","name":"alpha"}}
+{"type":"Source","data":{"slug":"q","name":null}}
+{"type":"Source","data":{"slug":"r","name":"omega"}}
+{"type":"Doc","data":{"slug":"d0","body":"alpha","summary":"beacon","state":"open"}}
+{"type":"Doc","data":{"slug":"d1","body":"alpha alpha","summary":"beacon","state":"closed"}}
+{"type":"Doc","data":{"slug":"d2","body":"omega","summary":"beacon","state":"open"}}
+{"type":"Doc","data":{"slug":"d3","body":null,"summary":"beacon","state":"open"}}
+{"type":"Doc","data":{"slug":"d4","body":"alpha","summary":"beacon","state":"open"}}
+{"edge":"Links","from":"p","to":"d0","data":{}}
+{"edge":"Links","from":"p","to":"d1","data":{}}
+{"edge":"Links","from":"p","to":"d2","data":{}}
+{"edge":"Links","from":"p","to":"d3","data":{}}
+{"edge":"Links","from":"r","to":"d0","data":{}}
+
+
+--- foreach $path hash_join id_lookup
+
+--- query
+query one_edit($q: String) {
+    match { $s: Source { slug: "p" } $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+}
+--- params
+{"q":"ALPHE"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+scan Doc as $d: filter reads [d.body]
+
+--- query
+query zero_edits($q: String) {
+    match { $s: Source { slug: "p" } $s links $d fuzzy($d.body, $q, 0) }
+    return { $d.slug }
+}
+--- params
+{"q":"ALPHE"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- query
+query every_source_keeps_its_pairs($q: String) {
+    match { $s: Source $s links $d fuzzy($d.body, $q, 1) }
+    return { $s.slug, $d.slug }
+}
+--- params
+{"q":"alpha"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"s.slug":"p","d.slug":"d0"}
+{"s.slug":"p","d.slug":"d1"}
+{"s.slug":"r","d.slug":"d0"}
+
+--- expect shape
+s.slug: String
+d.slug: String
+
+--- query
+query a_destination_reached_twice($q: String) {
+    match { $s: Source $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+}
+--- params
+{"q":"alpha"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query beside_scalar_and_exact_conjuncts($q: String) {
+    match {
+        $s: Source { slug: "p" }
+        $s links $d
+        $d: Doc { state: "open" }
+        fuzzy($d.body, $q, 1)
+        match_text($d.summary, "beacon")
+    }
+    return { $d.slug }
+}
+--- params
+{"q":"alphe"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+
+--- expect shape
+d.slug: String
+
+--- expect plan
+scan Doc as $d: filter reads [d.body, d.state, d.summary]
+
+--- query
+query no_destination($q: String) {
+    match { $s: Source { slug: "q" } $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+}
+--- params
+{"q":"alpha"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+
+--- expect shape
+d.slug: String
+
+--- query
+query sources_without_a_match($q: String) {
+    match { $s: Source not { $s links $d fuzzy($d.body, $q, 1) } }
+    return { $s.slug }
+}
+--- params
+{"q":"alpha"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"s.slug":"q"}
+
+--- expect shape
+s.slug: String
+
+--- query
+query one_parameter_on_both_ends($q: String) {
+    match { $s: Source fuzzy($s.name, $q, 1) $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+}
+--- params
+{"q":"alphe"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query exact_membership($q: String) {
+    match { $s: Source { slug: "p" } $s links $d search($d.body, $q) }
+    return { $d.slug }
+}
+--- params
+{"q":"alpha"}
+--- pin
+access_path $d: ${path}
+
+--- expect unordered
+{"d.slug":"d0"}
+{"d.slug":"d1"}
+
+--- expect shape
+d.slug: String
+
+--- endloop
+
+--- query
+query beside_a_bm25_order($q: String) {
+    match { $s: Source { slug: "p" } $s links $d fuzzy($d.body, $q, 1) }
+    return { $d.slug }
+    order { bm25($d.body, $q) desc }
+    limit 5
+}
+--- params
+{"q":"alpha"}
+--- expect ordered
+{"d.slug":"d1"}
+{"d.slug":"d0"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query a_query_read_from_the_source() {
+    match { $s: Source $s links $d fuzzy($d.body, $s.name, 1) }
+    return { $d.slug }
+}
+--- expect error: unsupported expression in filter

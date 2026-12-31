@@ -23,7 +23,7 @@ use datafusion::physical_plan::{
 };
 use futures::future::BoxFuture;
 use omnigraph_compiler::catalog::Catalog;
-use omnigraph_compiler::ir::{IRExpr, ParamMap};
+use omnigraph_compiler::ir::ParamMap;
 use omnigraph_planner::AccessPath;
 
 use super::key_groups::KeyGroups;
@@ -33,7 +33,7 @@ use super::shape::{BatchSender, CollectedSide, Flow, Streamed, Streaming, work};
 use super::{Choices, RunChoice, ScanExec, Switch, SwitchSite, external};
 use crate::db::Snapshot;
 use crate::engine::scan::hconcat_batches;
-use crate::engine::search::NeededColumns;
+use crate::engine::search::{NeededColumns, ScanFilters};
 use crate::error::{OmniError, Result};
 
 /// The refusal name the pool reports when an output batch does not fit.
@@ -46,7 +46,7 @@ const OUTPUT: &str = "hash join output";
 pub(crate) struct LookupSpec {
     pub(crate) type_name: String,
     pub(crate) binding: String,
-    pub(crate) filters: Vec<IRExpr>,
+    pub(crate) filters: Arc<ScanFilters>,
     pub(crate) projection: Option<NeededColumns>,
     pub(crate) params: Arc<ParamMap>,
     pub(crate) snapshot: Snapshot,

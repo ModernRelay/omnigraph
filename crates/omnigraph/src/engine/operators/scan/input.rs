@@ -12,7 +12,7 @@ use crate::engine::scan::{
     ScanColumns, SearchColumns, add_null_blob_columns, conjoin_fts_queries, hconcat_batches,
     id_in_list_expr, ir_expr_to_df_expr,
 };
-use crate::engine::search::{SearchFilter, search_filter};
+use crate::engine::search::{ScanFilters, SearchFilter, is_search_filter};
 use crate::error::OmniError;
 use arrow_array::{Array, RecordBatch, StringArray, UInt32Array};
 use arrow_schema::{Schema, SchemaRef};
@@ -67,7 +67,7 @@ impl ScanExec {
             spec: Arc::new(LookupSpec {
                 type_name: self.type_name.clone(),
                 binding: self.binding.clone(),
-                filters: self.filters.clone(),
+                filters: Arc::clone(&self.filters),
                 projection: self.projection.clone(),
                 params: Arc::clone(&self.params),
                 snapshot: self.snapshot.clone(),
@@ -166,7 +166,7 @@ async fn read_candidates(
     candidates: &RecordBatch,
     type_name: &str,
     binding: &str,
-    filters: &[IRExpr],
+    filters: &ScanFilters,
     projection: Option<&NeededColumns>,
     params: &ParamMap,
     snapshot: &Snapshot,
@@ -256,7 +256,7 @@ async fn hydrate_nodes(
     catalog: &Catalog,
     type_name: &str,
     ids: &[String],
-    dst_filters: &[IRExpr],
+    filters: &ScanFilters,
     projection: Option<&NeededColumns>,
     params: &ParamMap,
     memory: &WorkMemory,
@@ -281,6 +281,7 @@ async fn hydrate_nodes(
         };
     }
 
+    let dst_filters = filters.expressions();
     let table_key = format!("node:{}", type_name);
     let ds = snapshot.open_lance_dataset(&table_key).await?;
     let contract_covers = snapshot.contract_covers(&table_key);
@@ -309,21 +310,24 @@ async fn hydrate_nodes(
         .string(ids.iter().map(String::len).sum())
         .map_err(|error| memory.error(error))?;
     let mut filter_expr = id_in_list_expr(ids, catalog.system_columns.id);
-    let mut queries = Vec::new();
-    for filter in dst_filters {
-        if let Some(answer) = search_filter(filter, params)? {
-            match answer {
-                SearchFilter::Index(query) => queries.push(query),
-                SearchFilter::Row(predicate) => filter_expr = filter_expr.and(predicate),
-            }
-        } else if let Some(expr) = ir_expr_to_df_expr(filter, params, Some(&node_type.arrow_schema))
-        {
+    for filter in dst_filters
+        .iter()
+        .filter(|filter| !is_search_filter(filter))
+    {
+        if let Some(expr) = ir_expr_to_df_expr(filter, params, Some(&node_type.arrow_schema)) {
             crate::instrumentation::record_pushed_filter_exprs(1);
             filter_expr = filter_expr.and(expr);
         } else {
             return Err(OmniError::manifest_internal(format!(
                 "destination scan received unsupported predicate: {filter}"
             )));
+        }
+    }
+    let mut queries = Vec::new();
+    for (_, answer) in filters.searches() {
+        match answer {
+            SearchFilter::Index(query) => queries.push(query.clone()),
+            SearchFilter::Row(predicate) => filter_expr = filter_expr.and(predicate.clone()),
         }
     }
     let fts = conjoin_fts_queries(queries);

@@ -71,6 +71,11 @@ pub(super) struct Lowering<'a> {
     pub(super) load: Option<&'a LoadFacts>,
     /// The Lance plans planning built, for the lowered scans to take.
     pub(super) planned: &'a PlannedScans,
+    /// Each scan's resolved filters, by the address of its `ScanSpec` in
+    /// `plan`: a far scan, a hash join's build and fallback, and an anti
+    /// join's outer scan and kept rows read one spec, and every pass of one
+    /// run lowers it again, but its search conjuncts are answered once.
+    scan_filters: Mutex<HashMap<usize, Arc<ScanFilters>>>,
 }
 
 pub(super) struct Lowered {
@@ -124,6 +129,7 @@ impl<'a> Lowering<'a> {
             catalog: context.catalog,
             load: context.load,
             planned: &context.planned,
+            scan_filters: Mutex::default(),
         }
     }
 
@@ -328,11 +334,7 @@ impl<'a> Lowering<'a> {
         Ok(LookupSpec {
             type_name,
             binding,
-            filters: spec
-                .filter
-                .as_ref()
-                .map(Predicate::gq_filters)
-                .unwrap_or_default(),
+            filters: self.scan_filters(spec)?,
             projection,
             params: Arc::clone(self.params()),
             snapshot: self
@@ -340,6 +342,31 @@ impl<'a> Lowering<'a> {
                 .clone(),
             catalog: Arc::clone(self.catalog),
         })
+    }
+
+    /// `spec`'s pushed conjuncts with their search answers, resolved the first
+    /// time this lowering reads `spec`.
+    fn scan_filters(&self, spec: &ScanSpec) -> Result<Arc<ScanFilters>> {
+        let key = std::ptr::from_ref(spec).addr();
+        if let Some(filters) = self
+            .scan_filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+        {
+            return Ok(Arc::clone(filters));
+        }
+        let expressions = spec
+            .filter
+            .as_ref()
+            .map(Predicate::gq_filters)
+            .unwrap_or_default();
+        let filters = Arc::new(ScanFilters::resolve(expressions, self.params())?);
+        self.scan_filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key, Arc::clone(&filters));
+        Ok(filters)
     }
 
     fn scan(&self, mut source: ScanSource, spec: &ScanSpec) -> Result<ScanExec> {
