@@ -3,7 +3,7 @@
 //! (`GraphIndexHandle`, `EmbeddingResolver`) the doors build.
 
 use datafusion::physical_plan::SendableRecordBatchStream;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use omnigraph_compiler::traversal::{EDGE_TYPE_COLUMN, EdgeMember, common_edge_properties};
 use omnigraph_planner::{ExpandCostInputs, ExpandMode, choose_expand_mode, should_switch_to_csr};
 
@@ -530,26 +530,30 @@ pub(super) async fn prepare_selected_edges(
     memory
         .entries::<PreparedEdge>(step.members().len())
         .map_err(|error| memory.error(error))?;
-    let mut prepared = Vec::with_capacity(step.members().len());
-    for member in step.members() {
-        let table = format!("edge:{}", member.edge_type);
-        let dataset = env.snapshot.open_lance_dataset(&table).await?;
-        super::typed_value::check_stored_schema(
-            &dataset,
-            &env.catalog.edge_types[&member.edge_type].arrow_schema,
-            &table,
-            env.snapshot.contract_covers(&table),
-            [
-                env.catalog.system_columns.src,
-                env.catalog.system_columns.dst,
-            ],
-        )?;
-        prepared.push(PreparedEdge {
-            dataset,
-            probes: endpoint_probes(member.direction, env.catalog.system_columns),
-        });
-    }
-    Ok(prepared)
+    let system_columns = env.catalog.system_columns;
+    let futs: Vec<_> = step
+        .members()
+        .iter()
+        .map(|member| async move {
+            let table = format!("edge:{}", member.edge_type);
+            let dataset = env.snapshot.open_lance_dataset(&table).await?;
+            super::typed_value::check_stored_schema(
+                &dataset,
+                &env.catalog.edge_types[&member.edge_type].arrow_schema,
+                &table,
+                env.snapshot.contract_covers(&table),
+                [system_columns.src, system_columns.dst],
+            )?;
+            Ok(PreparedEdge {
+                dataset,
+                probes: endpoint_probes(member.direction, system_columns),
+            })
+        })
+        .collect();
+    futures::stream::iter(futs)
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await
 }
 
 /// Emit topology pairs for one Budgeted source window or a drained legacy input.
@@ -1514,19 +1518,25 @@ where
                         .to_string()
                 })
                 .collect();
-            for (dataset, probes) in &src.datasets {
-                scan_neighbor_map(
-                    dataset,
-                    probes,
-                    &union_keys,
-                    src.pushdown,
-                    &mut src.interner,
-                    &mut src.neighbor_map,
-                    &hop_memory,
-                    memory,
-                )
-                .await?;
-            }
+            let probes: Vec<_> = src
+                .datasets
+                .iter()
+                .flat_map(|(dataset, probes)| {
+                    probes
+                        .iter()
+                        .map(move |&orientation| (dataset, orientation))
+                })
+                .collect();
+            scan_neighbor_probes(
+                probes,
+                &union_keys,
+                src.pushdown,
+                &mut src.interner,
+                &mut src.neighbor_map,
+                &hop_memory,
+                memory,
+            )
+            .await?;
         }
 
         for (i, frontier) in frontiers.iter_mut().enumerate() {
@@ -1764,35 +1774,90 @@ pub(super) async fn scan_neighbor_map(
     hop_memory: &WorkMemory,
     memory: &WorkMemory,
 ) -> Result<()> {
+    let probes: Vec<_> = probes
+        .iter()
+        .map(|&orientation| (edge_ds, orientation))
+        .collect();
+    scan_neighbor_probes(
+        probes,
+        keys,
+        pushdown,
+        interner,
+        neighbor_map,
+        hop_memory,
+        memory,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_neighbor_probes(
+    probes: Vec<(&Dataset, EndpointColumns)>,
+    keys: &[String],
+    pushdown: Option<bool>,
+    interner: &mut crate::graph_index::TypeIndex,
+    neighbor_map: &mut HashMap<u32, Vec<u32>>,
+    hop_memory: &WorkMemory,
+    memory: &WorkMemory,
+) -> Result<()> {
     if keys.is_empty() {
         return Ok(());
     }
-    for &orientation in probes {
-        let EndpointColumns {
-            key: key_col,
-            opposite: opp_col,
-        } = orientation;
-        let mut stream =
-            scan_edges_stream(edge_ds, orientation, &[], keys, pushdown, hop_memory).await?;
-        while let Some(batch) = stream.next().await {
-            let batch = batch.map_err(|error| memory.error(error))?;
-            let batch_memory = hop_memory
-                .child("expand probe batch")
+    let futs: Vec<_> = probes
+        .into_iter()
+        .map(|(edge_ds, orientation)| async move {
+            let EndpointColumns {
+                key: key_col,
+                opposite: opp_col,
+            } = orientation;
+            let probe_memory = hop_memory
+                .child("expand probe")
                 .map_err(|error| memory.error(error))?;
-            batch_memory
-                .hold(&batch)
-                .map_err(|error| memory.error(error))?;
-            let keys = utf8_column(&batch, key_col)?;
-            let opposites = utf8_column(&batch, opp_col)?;
-            for r in 0..batch.num_rows() {
-                let k = intern(interner, keys.value(r), memory)?;
-                let o = intern(interner, opposites.value(r), memory)?;
-                hop_memory
-                    .entries::<(u32, Vec<u32>, u32)>(1)
+            let mut local_interner = crate::graph_index::TypeIndex::new();
+            let mut local_edges: Vec<(u32, u32)> = Vec::new();
+            let mut stream =
+                scan_edges_stream(edge_ds, orientation, &[], keys, pushdown, hop_memory).await?;
+            while let Some(batch) = stream.next().await {
+                let batch = batch.map_err(|error| memory.error(error))?;
+                let batch_memory = probe_memory
+                    .child("expand probe batch")
                     .map_err(|error| memory.error(error))?;
-                neighbor_map.entry(k).or_default().push(o);
+                batch_memory
+                    .hold(&batch)
+                    .map_err(|error| memory.error(error))?;
+                let keys = utf8_column(&batch, key_col)?;
+                let opposites = utf8_column(&batch, opp_col)?;
+                probe_memory
+                    .entries::<(u32, u32)>(batch.num_rows())
+                    .map_err(|error| memory.error(error))?;
+                for r in 0..batch.num_rows() {
+                    let k = intern(&mut local_interner, keys.value(r), &probe_memory)?;
+                    let o = intern(&mut local_interner, opposites.value(r), &probe_memory)?;
+                    local_edges.push((k, o));
+                }
             }
+            Ok::<_, OmniError>((local_interner, local_edges, probe_memory))
+        })
+        .collect();
+    let results = futures::stream::iter(futs)
+        .buffered(8)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    for (local_interner, local_edges, probe_memory) in results {
+        let mut id_map = Vec::with_capacity(local_interner.len());
+        for id in local_interner.ids() {
+            id_map.push(intern(interner, id, memory)?);
         }
+        hop_memory
+            .entries::<(u32, Vec<u32>, u32)>(local_edges.len())
+            .map_err(|error| memory.error(error))?;
+        for (lk, lo) in local_edges {
+            let k = id_map[lk as usize];
+            let o = id_map[lo as usize];
+            neighbor_map.entry(k).or_default().push(o);
+        }
+        drop(probe_memory);
     }
     Ok(())
 }
