@@ -838,7 +838,9 @@ impl MutationStaging {
                         .unwrap_or_default();
                     let removal = match removal {
                         None => None,
-                        Some(removal) => Some(stage_removal(db, &table_key, &path, removal).await?),
+                        Some(removal) => {
+                            Some(Box::pin(stage_removal(db, &table_key, &path, removal)).await?)
+                        }
                     };
                     let entry = stage_pending_table(
                         db,
