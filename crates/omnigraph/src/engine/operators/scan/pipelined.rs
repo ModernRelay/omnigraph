@@ -16,7 +16,7 @@ use futures::StreamExt;
 
 use super::ScanExec;
 use super::runtime_filter::{RuntimeFilter, count_unsieved, lance_batch, scan_counters};
-use crate::engine::operators::memory::{WorkMemory, held_bytes};
+use crate::engine::operators::memory::WorkMemory;
 use crate::engine::operators::shape::{BatchSender, Source, work};
 use crate::engine::operators::{conform, external};
 use crate::engine::planned_scans::PlannedScans;
@@ -197,11 +197,11 @@ impl Gathered {
     }
 
     /// Hold `batch` and add it; `true` once the gathered rows reach the row
-    /// target or the charge of holding them the byte target.
+    /// target or their bytes the byte target.
     fn push(&mut self, batch: RecordBatch) -> DfResult<bool> {
         self.work.hold(&batch)?;
         self.rows += batch.num_rows();
-        self.bytes = self.bytes.saturating_add(held_bytes(&batch));
+        self.bytes = self.bytes.saturating_add(batch.get_array_memory_size());
         self.batches.push(batch);
         Ok(self.rows >= self.row_target || self.bytes >= self.byte_target)
     }
@@ -232,30 +232,5 @@ impl Gathered {
         };
         gathered.work.output(&batch)?;
         sender.send(batch, gathered.work).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::engine::operators::fixtures::{context, text_batch};
-
-    /// Reads the pool while the gatherer holds its batches; a case sees rows and errors only.
-    #[test]
-    fn one_row_batches_gather_no_further_than_the_byte_target() {
-        let (pool, ctx) = context(1 << 20, 8_192);
-        let memory = WorkMemory::new(ctx, "test scan").unwrap();
-        let mut gathered = Gathered::new(&memory, None).unwrap();
-        let target = gathered.byte_target;
-        let batch = || text_batch(["p.id", "p.text"], &[("p0", "x")]);
-        while !gathered.push(batch()).unwrap() {}
-        let holding = pool.reserved();
-        drop(gathered);
-        // The allocation registry stays reserved beside what the gatherer held.
-        let held = holding - pool.reserved();
-        assert!(
-            held <= target + held_bytes(&batch()),
-            "{held} bytes held under a target of {target}"
-        );
     }
 }

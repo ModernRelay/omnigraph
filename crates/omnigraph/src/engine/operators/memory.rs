@@ -213,8 +213,8 @@ fn handle_bytes(buffers: usize) -> usize {
 }
 
 /// What [`WorkMemory::hold`] charges for `batch` when nothing else holds its
-/// buffers. An operator that gathers batches up to a byte target measures them
-/// by this: in a batch of a few rows the handles outweigh the values.
+/// buffers: in a batch of a few rows the handles outweigh the values. The pair
+/// buffer measures the kept batches it holds by this.
 pub(in crate::engine) fn held_bytes(batch: &RecordBatch) -> usize {
     batch_bytes(batch).saturating_add(handle_bytes(buffer_count(batch)))
 }
