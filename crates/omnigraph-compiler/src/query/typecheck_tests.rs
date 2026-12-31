@@ -1643,7 +1643,7 @@ node Note { slug: String @key body: String embedding: Vector(2)? @embed(body) }
         assert!(
             err.contains(&format!(
                 "T12: {mode} for `Doc` must provide non-nullable property `embedding`"
-            )) && err.contains("assigning its @embed source `body` does not provide it"),
+            )) && err.contains("its @embed source `body` does not provide it"),
             "{err}"
         );
     }
@@ -1672,10 +1672,15 @@ insert Doc {
     )
     .unwrap();
     let err = typecheck_query_decl(&catalog, qf.single_decl()).unwrap_err();
-    let msg = err.to_string();
-    assert!(msg.contains("T12"));
-    assert!(msg.contains("embedding"));
-    assert!(msg.contains("body"));
+    // The message is the same whether or not the source is assigned, so it
+    // cannot speak of an assignment this statement never made.
+    assert!(
+        err.to_string().ends_with(
+            "T12: insert for `Doc` must provide non-nullable property `embedding`; \
+             its @embed source `body` does not provide it"
+        ),
+        "{err}"
+    );
 }
 
 #[test]

@@ -1374,15 +1374,10 @@ fn check_insert_properties(
         if insert.mode == InsertMode::Upsert && !key.is_some_and(|members| members.contains(name)) {
             continue;
         }
-        // No write embeds, so an assigned source never provides its vector.
+        // No write embeds, so the source never provides its vector, assigned or not.
         let hint = embeds
             .and_then(|sources| sources.get(name))
-            .map(|embed| {
-                format!(
-                    "; assigning its @embed source `{}` does not provide it",
-                    embed.source
-                )
-            })
+            .map(|embed| format!("; its @embed source `{}` does not provide it", embed.source))
             .unwrap_or_default();
         return Err(CompilerError::typed(
             T12,
