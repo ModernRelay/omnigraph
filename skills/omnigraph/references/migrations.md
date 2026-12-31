@@ -43,6 +43,34 @@ no in-place conversion, including offline conversion.
 Follow the [rebuild and cutover guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md).
 Never edit version fields or mix binaries against one root.
 
+## Stored queries the new release refuses
+
+A server type-checks every applied stored query when it starts. One refused
+query quarantines its whole graph: requests answer `503` and `GET /graphs`
+reports `blocked`, while healthy graphs serve. With `--require-all-graphs`, or
+with no healthy graph, the server exits and keeps the cluster lock. Check
+before switching the server:
+
+1. Run the new CLI's `omnigraph queries validate --target <cluster-root>`. It
+   reads the applied queries and schemas, not source files, and needs the
+   storage root, not a server target. It only reads: it takes no lock and
+   writes nothing, so it can run on a root the earlier server serves. It
+   exits 1 and names each refused query with its code; `--json` carries the
+   diagnostic.
+2. Correct the bundle. Check it with the new CLI's `cluster validate --config`.
+3. Deploy the correction with a release that accepts it. Where the earlier
+   release accepts it, deploy through the running server with that release's
+   CLI: a required `@embed` vector assigned from a parameter (`T12`) is such a
+   correction. Otherwise stop the earlier server and apply to the cluster root
+   with the new CLI: a `node:` or `edge:` prefix (`T62`) is such a correction.
+4. Validate again. Start the new server when no query is refused.
+
+A new server that already runs with a graph blocked takes the corrected
+bundle through `cluster apply` and needs no restart. After a failed start,
+transfer the held lock by the documented ownership procedure before any apply
+or start. See the
+[upgrade guide](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/operations/upgrade.md#stored-queries-a-new-release-refuses).
+
 ## Earlier changes in the 0.14 HTTP API
 
 Regenerate SDKs from the current OpenAPI document: graph operation IDs lose

@@ -45,16 +45,9 @@ could not reach the edges.
 
 Only a schema that declares one name as both a node type and an edge type is
 affected. The two spellings do not overlap: an earlier release does not parse
-the prefix, and this one refuses the bare name. Change the queries in the same
-step as the binaries:
+the prefix, and this one refuses the bare name. So no earlier release accepts
+the corrected query, and it is deployed in the same step as the binaries.
 
-1. With the new CLI, run `omnigraph queries validate --target <cluster-root>`.
-   It type-checks every applied stored query and reports each bare shared name
-   as `T62`; `--json` carries the diagnostic. Check other `.gq` files with
-   `omnigraph lint`.
-2. Write `node:Name` or `edge:Name` in each reported statement.
-3. Apply the changed queries and start the new server together.
-
-A graph whose stored queries still hold a bare shared name is quarantined when
-the new server starts. Startup fails when no healthy graph remains or
-`--require-all-graphs` is set.
+Follow [stored queries a new release refuses](../operations/upgrade.md#stored-queries-a-new-release-refuses).
+Its check reports each bare shared name as `T62`. Write `node:Name` or
+`edge:Name` in each reported statement.

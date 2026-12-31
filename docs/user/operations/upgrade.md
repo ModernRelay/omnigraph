@@ -44,6 +44,46 @@ user properties. Replace `NodeType::key_property()` with
 `kind: Option<MutationKind>`, the `node:` or `edge:` a statement wrote; set
 `None` for a bare name.
 
+## Stored queries a new release refuses
+
+A release can refuse a query that an earlier release accepted. The sections
+after this one name each case. A server type-checks every applied stored query
+when it starts. One refused query quarantines its whole graph: reads and the
+graph's other queries answer `503` and `GET /graphs` reports it `blocked`,
+while healthy graphs serve. The server does not start when no graph is healthy
+or `--require-all-graphs` is set ([readiness](../deployment.md#binary)).
+
+`omnigraph queries validate` makes the same check, so correct the queries
+before you start the new server:
+
+1. With the new CLI, run `omnigraph queries validate --target <cluster-root>`.
+   It reads the queries and schemas the cluster has applied, not your source
+   files, and reports each refused query with its code; `--json` carries the
+   diagnostic. It needs the cluster's storage root, not a server address. It
+   takes no lock and writes nothing, so it can run while the earlier server
+   serves.
+2. Correct each reported query in the bundle. With the new CLI, check the
+   bundle with `omnigraph cluster validate --config <bundle>` and other `.gq`
+   files with `omnigraph lint`.
+3. Deploy the corrected bundle with a release that accepts it. Where the
+   earlier release accepts the correction, deploy it through the server that
+   is running, with that release's CLI. Otherwise stop the earlier server and
+   apply the bundle to the cluster root with the new CLI
+   ([direct deployment](../clusters/index.md#direct-deployments-and-conversion)).
+4. Run step 1 again. Start the new server when it reports no refused query.
+
+If the new server already runs with a graph blocked, apply the corrected
+bundle to it ([deploy without restarting](../clusters/index.md#deploy-without-restarting));
+the graph becomes ready without a restart. `cluster plan` through that server
+is refused until then. If the new server exited at startup over a refused
+query, the cluster's lock stays held. Transfer ownership as
+[writer topology](../deployment.md#writer-topology) describes before you apply
+the correction or start a server of either release.
+
+A cluster this release cannot open refuses step 1. It moves by
+[cluster cutover](#cluster-cutover), where step 2 checks the bundle before its
+first apply.
+
 ## Mutations on a shared type name
 
 A mutation that names a type both a node type and an edge type declare must
@@ -56,11 +96,10 @@ new CLI before you start the new server: see
 
 An `insert` or `replace` that assigns the source of a required `@embed` vector
 but not the vector is refused with `T12`. Earlier releases accepted the query and
-refused every run of it with `missing required property`. A graph that stores
-one is quarantined when the new server starts. Startup fails when no healthy
-graph remains or `--require-all-graphs` is set. With the new CLI, run
-`omnigraph queries validate --target <cluster-root>` before you start the new
-server. Then assign the vector from a parameter, or remove the query.
+refused every run of it with `missing required property`. Assign the vector
+from a parameter, or remove the query. Earlier releases accept the corrected
+query, so deploy it before you switch binaries: follow
+[stored queries a new release refuses](#stored-queries-a-new-release-refuses).
 
 ## Rust storage API
 

@@ -46,6 +46,9 @@ omnigraph queries list --target prod --graph dev --json # a server's GET /graphs
   edits. Registry drift or duplicate names quarantine the affected graph by
   default while healthy graphs serve; startup is fatal when no healthy graph
   remains or `--require-all-graphs` is set.
+  Run the new CLI's `queries validate` before a server upgrade: a query the
+  new release refuses quarantines its graph the same way
+  ([`migrations.md`](migrations.md#stored-queries-the-new-release-refuses)).
 - At a local cluster root (`--target LOCAL_PATH`), both commands accept
   `--graph` to select one applied graph and fail on an unknown graph.
   `queries list` returns an empty list for a graph with no queries.
