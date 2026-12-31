@@ -396,20 +396,29 @@ impl ScanTuning<'_> {
     /// Ranks by squared L2, the metric `nearest` promises. Without an explicit metric,
     /// Lance ranks by the metric of whatever vector index covers the column. With one,
     /// it searches an index of another metric flat (`Scanner::create_plan`).
+    ///
+    /// `probe_cap` bounds the partitions searched per index delta; `None` searches every
+    /// one. Leaving Lance's maximum unset would not: it still stops after an adaptive
+    /// first set of partitions once they fill `limit`. Full effort makes every partition
+    /// part of that first set.
     pub(crate) fn nearest(
         &mut self,
         column: &str,
         query: &dyn Array,
         limit: usize,
+        probe_cap: Option<usize>,
     ) -> std::result::Result<&mut Self, lance::Error> {
         self.scanner.nearest(column, query, limit)?;
         self.scanner.distance_metric(MetricType::L2);
+        match probe_cap {
+            Some(maximum) => {
+                self.scanner.maximum_nprobes(maximum);
+            }
+            None => {
+                self.scanner.search_effort(1.0)?;
+            }
+        }
         Ok(self)
-    }
-
-    pub(crate) fn maximum_nprobes(&mut self, n: usize) -> &mut Self {
-        self.scanner.maximum_nprobes(n);
-        self
     }
 
     /// `false` makes `nearest` a flat exact kNN over the rows the filter admits. No

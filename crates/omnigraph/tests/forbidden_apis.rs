@@ -253,7 +253,7 @@ write_surfaces! {
     "db/omnigraph.rs" => WriteProtocol::Composed("read-write admission + owned local-root create-if-absent capability probe") => ["open", "open_with_storage", "open_with_io_scope", "open_clone"],
     "exec/mutation.rs" => MUTATION_V9 => ["mutate", "mutate_with_receipt", "mutate_as", "mutate_as_with_receipt", "mutate_as_with_expected_head", "mutate_as_with_expected_head_receipt", "mutate_as_with_optional_branch_receipt"],
     "exec/mutation.rs" => WriteProtocol::Composed("optional branch create, then Mutation v9") => ["mutate_as_with_base_receipt"],
-    "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "clear_blob_at_as"],
+    "exec/blob_write.rs" => MUTATION_V9 => ["put_blob_at_as", "put_blob_body_at_as", "clear_blob_at_as"],
     "loader/mod.rs" => LOAD_V9 => ["load_jsonl", "load_jsonl_file", "load", "load_with_receipt", "load_file", "load_graph_batch"],
     "loader/mod.rs" => WriteProtocol::Composed("optional branch create, then Load v9") => ["load_as", "load_as_with_receipt", "load_file_as", "load_file_as_with_receipt", "load_graph_batch_as", "load_graph_batch_as_with_receipt", "load_with_options_as", "load_graph_batch_with_options_as"],
     "loader/mod.rs" => WriteProtocol::Composed("external object read under the Blob policy, then Load v9 on an existing branch") => ["load_csv_as_with_receipt"],
@@ -326,6 +326,7 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("db/omnigraph.rs", "sync_branch"),
     ("db/omnigraph.rs", "resolve_snapshot"),
     ("db/omnigraph.rs", "diff_page"),
+    ("db/omnigraph.rs", "prepare_diff_page"),
     ("db/omnigraph.rs", "merge_base"),
     ("db/omnigraph.rs", "diff_page_readable"),
     ("exec/merge.rs", "branch_merge_dry_run"),
@@ -333,7 +334,9 @@ const READ_ONLY_SURFACES: &[(&str, &str)] = &[
     ("exec/mutation.rs", "mutation_claim_branch"),
     ("session.rs", "branch_read"),
     ("db/omnigraph.rs", "commit_changes_page"),
+    ("db/omnigraph.rs", "prepare_commit_changes"),
     ("db/omnigraph.rs", "poll_change_feed"),
+    ("db/omnigraph.rs", "prepare_change_feed"),
     ("db/omnigraph.rs", "diff_page_under"),
     ("db/omnigraph.rs", "diff_page_readable_under"),
     ("db/omnigraph.rs", "commit_changes_page_under"),
@@ -1247,6 +1250,8 @@ durable_calls! {
     // A delete cascade plans its edge-table reads from the edge table's index
     // coverage (`validate::RemovalEdgeReads`); read-only metadata access.
     ("exec/mutation.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
+    // The snapshot a Lance search node already holds, for the node's copy.
+    ("engine/live_statistics.rs", ".dataset()", 1, WriteProtocol::ReadOnlyAccess),
     // Commit-change enumeration: pinned parent/child handles for the ordered
     // merge's typed row comparison. Read-only by construction — the enumerator
     // stages no transaction and publishes nothing.
@@ -1255,7 +1260,7 @@ durable_calls! {
     // Candidate-pruning emitter: pinned parent/child handles for the O(delta)
     // candidate scan + parent before-image probe and the full-merge fallback.
     // Read-only — it stages and publishes nothing.
-    ("changes/candidate_scan.rs", ".dataset()", 6, WriteProtocol::ReadOnlyAccess),
+    ("changes/candidate_scan.rs", ".dataset()", 5, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".dataset()", 21, WriteProtocol::ReadOnlyAccess),
     ("db/omnigraph/collector.rs", ".put(", 1, WriteProtocol::Composed("a store's clock for the orphan rule, read by a sweep only (a plan takes an advisory clock and writes nothing): one fixed object per store, `_omnigraph/collector_clock` beside `main`'s `__manifest` (or beside a table location on another store), overwritten when the run first needs that store's time and read back for the time the store gives it; outside every table's own files, so nothing collects, reconciles or ages it, and no reader reads its content")),
     ("db/omnigraph/collector.rs", ".delete(", 1, WriteProtocol::Composed("detached-only sweep through the table's own Lance store: unretained manifests (links before tips), then dead staging manifests, then their files. A stopped pass leaves unreferenced files subject to the orphan age")),
@@ -4761,12 +4766,9 @@ fn lance_ordering_stays_behind_bounded_scan_executor() {
     );
 }
 
-/// Pins the per-file call counts of Lance's Blob selection APIs, of
-/// `with_io_buffer_size_bytes`, and of `managed_blob_payloads`, the one batched
-/// managed read, in the production sources of the engine crate and the
-/// `GUARDED_CRATES`. A bulk Blob reader calls the helper and adds its row here;
-/// a second raw `read_blobs` call, or `take_blobs` and one `BlobFile::read` per
-/// row, fails.
+/// Keep both managed selections centralized. TableStore batches whole
+/// values. ManagedFile checks one batch of lazy handles for large values
+/// and for the single-cell facade. No additional Lance call sites.
 #[test]
 fn lance_batched_blob_read_call_counts_are_pinned() {
     let src = engine_src_root();
@@ -4805,9 +4807,7 @@ fn lance_batched_blob_read_call_counts_are_pinned() {
             ("take_blobs", "blob.rs".to_string(), 1),
             ("with_io_buffer_size_bytes", "table_store.rs".to_string(), 1),
         ],
-        "the per-file call counts of the Blob read APIs changed: a bulk Blob \
-         read goes through managed_blob_payloads, and only the single-cell \
-         read facade keeps take_blobs"
+        "bulk payloads use managed_blob_payloads and lazy selections use ManagedFile::select"
     );
 }
 

@@ -44,8 +44,9 @@ where
 pub(crate) mod catalogue;
 mod dispatch;
 
+pub(crate) use dispatch::ReadDispatch;
 use dispatch::{
-    CommitControlOutcome, Door, ReadDispatch, branch_read_body, classify, commit_control_body,
+    CommitControlOutcome, Door, branch_read_body, classify, commit_control_body,
     commit_write_at_read_door, control_write_at_read_door, explain_at_write_door,
     load_at_read_door, read_at_write_door, refuse_empty_file, refuse_explain,
     refuse_process_settings, refuse_statement_envelope, refuse_wrong_door, run_branch_statement,
@@ -1000,6 +1001,8 @@ pub(crate) fn access_body(
     Ok(output)
 }
 
+const STREAM_BUSY: &str = "All response streams are busy";
+
 #[utoipa::path(
     post,
     path = "/query",
@@ -1013,6 +1016,7 @@ pub(crate) fn access_body(
         (status = 409, description = "A full-text index requires explicit rebuilding (full_text_index_rebuild_required) or has no segment at the snapshot (full_text_index_required), neither cleared by retrying; or the branch was deleted (`branch_deleted`) or is not ready (`branch_not_ready`)", body = ErrorOutput),
         (status = 410, description = "A completed cleanup release excludes a historical snapshot needed by the branch operation (snapshot_released)", body = ErrorOutput),
         (status = 424, description = "A load explain could not probe an allowed external source", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
     ),
     security(("bearer_token" = [])),
@@ -1053,22 +1057,20 @@ pub(crate) async fn server_query(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     ApiJson(request): ApiJson<QueryRequest>,
-) -> std::result::Result<Json<ReadOutput>, ApiError> {
+) -> std::result::Result<ReadDispatch, ApiError> {
     let session = state.session(&handle, request.settings.as_ref())?;
-    let output = run_query(
+    run_query(
         handle,
         session,
         actor.as_ref().map(|Extension(actor)| actor),
-        Door::Query,
+        &state,
         &request.query,
         request.name.as_deref(),
         request.params.as_ref(),
         request.branch,
         request.snapshot,
     )
-    .await?
-    .into_read_output()?;
-    Ok(Json(output))
+    .await
 }
 
 /// A result the JSON writer refuses to render answers 500 (ADR 0051), never 400.
@@ -1262,8 +1264,9 @@ pub(crate) async fn server_blob_head(
 ///
 /// The cell's old value is never read; the entity's other cells are carried
 /// unchanged. Authorization of `change` on the branch runs before the body is
-/// read. Once admitted the write is owned by the server: a disconnect loses
-/// only the response, never cancels or replays the write.
+/// read. The server reserves the declared length or the full put limit.
+/// An incomplete upload has no effect. Once the body is complete the
+/// server can finish the write even if the client disconnects.
 pub(crate) async fn server_blob_put(
     State(state): State<AppState>,
     Extension(handle): Extension<GraphRequest>,
@@ -1293,52 +1296,45 @@ pub(crate) async fn server_blob_put(
             "a Blob put requires Content-Type: application/octet-stream",
         ));
     }
-    let declared = match request.headers().get(CONTENT_LENGTH) {
-        None => None,
-        Some(value) => Some(
-            value
-                .to_str()
-                .ok()
-                .and_then(|value| value.parse::<u64>().ok())
-                .ok_or_else(|| ApiError::bad_request("invalid Content-Length"))?,
-        ),
-    };
-    let limit = state.blob_put_limit();
-    if let Some(declared) = declared.filter(|declared| *declared > limit) {
-        return Err(blob_put_too_large(limit, declared));
-    }
-
+    let size = request
+        .extensions()
+        .get::<ingress::BlobBodySize>()
+        .ok_or_else(|| ApiError::internal("missing Blob body size"))?;
+    let declared = size.declared()?;
     let deadline = request
         .extensions()
         .get::<ingress::BodyDeadline>()
         .copied()
         .ok_or_else(|| ApiError::internal("missing request body deadline"))?;
-    let bytes = tokio::time::timeout_at(
-        deadline.0,
-        collect_blob_put_body(request.into_body(), declared, limit),
-    )
-    .await
-    .map_err(|_| ingress::body_timeout())??;
-    ingress
-        .shrink(bytes.len() as u64)
-        .map_err(ApiError::from_workload_reject)?;
     let actor_arc = actor
         .map(|actor| Arc::clone(&actor.actor_id))
         .unwrap_or_else(|| Arc::<str>::from("anonymous"));
+    // Admit before the first body byte, charging the most the body may
+    // hold: its declared length, else the limit.
     let admission = state
         .workload
-        .try_admit(&actor_arc, bytes.len() as u64)
+        .try_admit(&actor_arc, size.reservation())
         .map_err(ApiError::from_workload_reject)?;
 
     let session = state.session(&handle, None)?;
     let selector = BlobSelectorOutput::from(&query);
     let cell = blob_write_cell(query);
     let actor_id = actor.map(|actor| actor.actor_id.to_string());
+    // The body streams into the engine inside the owned write, read only as
+    // the engine pulls it. A disconnect, a deadline or a length mismatch
+    // while it arrives fails the write before any effect; once the body is
+    // complete, the server owns the write through settlement.
+    let (chunks, transport) = ingress::RawBodyChunks::new(request.into_body(), declared, deadline);
+    let body = omnigraph::BlobBody::from_stream(declared, chunks);
     let output = owned_write(&state, admission, ingress, handle.clone(), async move {
         let outcome = session
-            .put_blob_at_as(&branch, cell, bytes, precondition, actor_id.as_deref())
+            .put_blob_body_at_as(&branch, cell, body, precondition, actor_id.as_deref())
             .await
-            .map_err(ApiError::from_omni)?;
+            .map_err(|error| {
+                transport
+                    .take()
+                    .unwrap_or_else(|| ApiError::from_omni(error))
+            })?;
         Ok(api::blob_write_output(selector, branch, &outcome, actor_id))
     })
     .await?;
@@ -1461,46 +1457,7 @@ fn blob_write_cell(query: BlobWriteQuery) -> omnigraph::BlobCell {
     }
 }
 
-/// The same resource, limit and message the engine reports for an oversized embedded
-/// put.
-fn blob_put_too_large(limit: u64, actual: u64) -> ApiError {
-    ApiError::from_omni(OmniError::resource_limit(
-        omnigraph::BLOB_WRITE_PAYLOAD_RESOURCE,
-        limit,
-        actual,
-    ))
-}
-
-/// `declared` is already checked against `limit`, so it can size the buffer. The engine
-/// adopts the buffer without a copy.
-async fn collect_blob_put_body(
-    body: Body,
-    declared: Option<u64>,
-    limit: u64,
-) -> std::result::Result<Bytes, ApiError> {
-    let capacity = declared.map_or(Ok(0), usize::try_from).map_err(|_| {
-        ApiError::bad_request("Content-Length does not fit in this platform's memory")
-    })?;
-    let mut data = Vec::with_capacity(capacity);
-    let mut body = body.into_data_stream();
-    while let Some(chunk) = body.next().await {
-        let chunk = chunk.map_err(|err| {
-            ApiError::bad_request(format!("failed to read Blob request body: {err}"))
-        })?;
-        let actual = data.len().saturating_add(chunk.len()) as u64;
-        if actual > limit {
-            return Err(blob_put_too_large(limit, actual));
-        }
-        data.extend_from_slice(&chunk);
-    }
-    if declared.is_some_and(|declared| declared != data.len() as u64) {
-        return Err(ApiError::bad_request(
-            "Blob request body length does not match its Content-Length",
-        ));
-    }
-    Ok(Bytes::from(data))
-}
-
+/// A write receipt with its `ETag` header when the cell holds a managed value.
 fn blob_write_response(output: BlobWriteOutput) -> std::result::Result<Response, ApiError> {
     let mut headers = HeaderMap::new();
     if let Some(etag) = output.etag.as_deref() {
@@ -1593,7 +1550,8 @@ fn redact_blob_api_error(
         (status = 401, description = "Unauthorized", body = ErrorOutput),
         (status = 403, description = "Forbidden", body = ErrorOutput),
         (status = 409, description = "Export authority conflict", body = ErrorOutput),
-        (status = 413, description = "Export cut or transport capacity exhausted", body = ErrorOutput),
+        (status = 413, description = "Export cut exceeds a resource limit", body = ErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = ErrorOutput),
         (status = 415, description = "Request body must use application/json", body = ErrorOutput),
         (status = 404, description = "Branch not found", body = ErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) before a successful response", body = ErrorOutput),
@@ -1627,11 +1585,7 @@ pub(crate) async fn server_export(
     )?;
     // Reserve the response transport before the cut, so that clients waiting for
     // process memory never hold graph authority. Both finish before the 200 headers.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let cut = handle
         .engine
         .capture_served_export_cut(&branch, &request.type_names)
@@ -2000,14 +1954,13 @@ async fn unattached_child_target(
     Ok(target)
 }
 
-/// The backend of `/query` and of a stored read. Unlike [`run_mutate`] it takes no
-/// [`AppState`]: a read has no per-actor admission, and the server's read observers
-/// bound it.
+/// The backend of a direct or stored read. Only a deferred change page
+/// needs a reservation from the streaming transport.
 pub(crate) async fn run_query(
     handle: GraphRequest,
     session: Session,
     actor: Option<&AuthenticatedActor>,
-    door: Door,
+    state: &AppState,
     query: &str,
     name: Option<&str>,
     params_json: Option<&Value>,
@@ -2020,7 +1973,7 @@ pub(crate) async fn run_query(
     let queries = match file.body {
         FileBody::Queries(queries) => queries,
         FileBody::Branch(stmt) => {
-            refuse_wrong_door(door, &stmt)?;
+            refuse_wrong_door(Door::Query, &stmt)?;
             refuse_statement_envelope(
                 branch.is_some() || snapshot.is_some(),
                 false,
@@ -2028,12 +1981,12 @@ pub(crate) async fn run_query(
                 false,
             )?;
             return match stmt {
-                BranchStmt::List => Ok(ReadDispatch::BranchList(
-                    branch_list_body(&handle, actor).await?,
+                BranchStmt::List => ReadDispatch::rows(api::branch_list_read_output(
+                    &branch_list_body(&handle, actor).await?,
                 )),
-                BranchStmt::Read(read) => Ok(ReadDispatch::BranchRead(
-                    branch_read_body(&handle, &session, actor, read).await?,
-                )),
+                BranchStmt::Read(read) => {
+                    branch_read_body(state, &handle, &session, actor, read).await
+                }
                 BranchStmt::Write(write) => Err(control_write_at_read_door(&write)),
             };
         }
@@ -2064,15 +2017,15 @@ pub(crate) async fn run_query(
             )?;
             authorize_scope_free_read(&handle, actor)?;
             let session = session_with_prefix(&session, &file.settings)?;
-            return Ok(ReadDispatch::Show(session.show(id)));
+            return ReadDispatch::rows(api::show_read_output(&session.show(id)));
         }
         body @ FileBody::Explain(_) => {
-            refuse_explain(door)?;
+            refuse_explain(Door::Query)?;
             body.into_read_declarations()
                 .map_err(ApiError::bad_request)?
         }
         FileBody::ExplainLoad(stmt) => {
-            refuse_explain(door)?;
+            refuse_explain(Door::Query)?;
             refuse_statement_envelope(
                 snapshot.is_some(),
                 false,
@@ -2095,12 +2048,12 @@ pub(crate) async fn run_query(
                 .explain_load(target.clone(), &stmt)
                 .await
                 .map_err(ApiError::from_omni)?;
-            return Ok(ReadDispatch::Rows {
-                query_name: stmt.statement_name().to_string(),
-                target,
+            return ReadDispatch::rows(api::read_output(
+                stmt.statement_name().to_string(),
+                &target,
                 result,
                 graph_commit_id,
-            });
+            ));
         }
     };
     let target = resolve_authorized_read_target(&handle, actor, branch, snapshot).await?;
@@ -2120,12 +2073,12 @@ pub(crate) async fn run_query(
         .query_with_head(target.clone(), query, &selected_name, &params)
         .await
         .map_err(ApiError::from_omni)?;
-    Ok(ReadDispatch::Rows {
-        query_name: selected_name,
-        target,
+    ReadDispatch::rows(api::read_output(
+        selected_name,
+        &target,
         result,
         graph_commit_id,
-    })
+    ))
 }
 
 /// The read target of a request that names a branch or a snapshot, after the `read`
@@ -2527,11 +2480,11 @@ async fn invoke_stored_query(
                 "a base branch applies only to stored mutations; drop `from`",
             ));
         }
-        let output = run_query(
+        let ReadDispatch::Rows(output) = run_query(
             handle,
             session,
             actor_ref,
-            Door::Query,
+            &state,
             &source,
             Some(&query_name),
             req.params.as_ref(),
@@ -2539,7 +2492,12 @@ async fn invoke_stored_query(
             req.snapshot,
         )
         .await?
-        .into_read_output()?;
+        else {
+            // A named read cannot be a standalone branch statement.
+            return Err(ApiError::internal(
+                "stored query returned a branch diff page",
+            ));
+        };
         Ok(Json(InvokeStoredQueryOutput::Read(output)))
     }
 }
@@ -4592,6 +4550,7 @@ pub(crate) fn parse_change_query(
         (status = 409, description = "Commit cannot be entity-diffed (parentless commit or schema boundary); see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Required retained history is no longer readable; see change_feed_gap and capture a new baseline", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4609,7 +4568,7 @@ pub(crate) async fn server_commit_changes(
     actor: Option<Extension<AuthenticatedActor>>,
     ApiPath(CommitPath { commit_id }): ApiPath<CommitPath>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::CommitChangesOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), COMMIT_CHANGES_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     // Unlike `server_commit_show`, this answer carries entity images, so `read` is
@@ -4642,7 +4601,7 @@ pub(crate) async fn server_commit_changes(
     }
     let scope = api::change_scope(&params.kinds, &params.types, &params.ops);
     let page = db
-        .commit_changes_page_under(
+        .prepare_commit_changes(
             &commit_id,
             &scope,
             params.page_token.as_deref(),
@@ -4652,7 +4611,54 @@ pub(crate) async fn server_commit_changes(
         )
         .await
         .map_err(change_route_error)?;
-    Ok(Json(api::commit_changes_output(&page)))
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::commit_changes_output(&page)).into_response());
+    }
+    stream_changes(&state, "commit_changes", move |tx| async move {
+        api::write_commit_changes(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
+}
+
+// Reserve queue space only for pages that still need object reads.
+// Selection has released the capture gate, so a slow reader retains
+// only its selected images through this bounded wait.
+async fn stream_changes<Fut>(
+    state: &AppState,
+    stream: &'static str,
+    write: impl FnOnce(export_transport::ExportSender) -> Fut,
+) -> std::result::Result<Response, ApiError>
+where
+    Fut: std::future::Future<Output = omnigraph::error::Result<()>> + Send + 'static,
+{
+    let lease = state.export_transport.reserve().await?;
+    let body = export_transport::json_page(lease, stream, write)
+        .await
+        .map_err(change_route_error)?;
+    Ok(([(CONTENT_TYPE, "application/json")], body).into_response())
+}
+
+async fn serve_diff(
+    state: AppState,
+    page: omnigraph::changes::PreparedDiff,
+) -> std::result::Result<Response, ApiError> {
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::diff_output(&page)).into_response());
+    }
+    stream_changes(&state, "diff", move |tx| async move {
+        api::write_diff(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
 }
 
 fn validate_change_http_limit(limit: Option<usize>) -> std::result::Result<(), ApiError> {
@@ -4700,6 +4706,7 @@ fn required_diff_param(value: Option<String>, name: &str) -> std::result::Result
         (status = 409, description = "The two sides cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for an endpoint is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4717,7 +4724,7 @@ pub(crate) async fn server_diff(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::DiffOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), DIFF_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let from = required_diff_param(params.from, "from")?;
@@ -4733,7 +4740,7 @@ pub(crate) async fn server_diff(
         state.change_lineage(),
     )
     .await?;
-    Ok(Json(api::diff_output(&page)))
+    serve_diff(state, page).await
 }
 
 /// One page of the net change between two read targets. The engine checks `read` on the
@@ -4750,7 +4757,7 @@ pub(crate) async fn two_point_diff_page(
     page_token: Option<String>,
     max_changes: Option<usize>,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     readable_diff_page(
         handle,
         actor,
@@ -4771,14 +4778,14 @@ async fn readable_diff_page(
     actor: Option<&AuthenticatedActor>,
     request: omnigraph::changes::GraphDiffRequest,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     let policy = handle.policy.as_deref();
     let mut failure = None;
     let page = handle
         .engine
-        .diff_page_readable_under(
+        .prepare_diff_page(
             &request,
-            &mut |branch| read_decision(actor, policy, &mut failure, branch),
+            Some(&mut |branch| read_decision(actor, policy, &mut failure, branch)),
             lineage,
         )
         .await;
@@ -4845,6 +4852,7 @@ pub(crate) fn authorize_branch_reads(
         (status = 409, description = "The base and the source head cross a schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Retained history for the base is no longer readable; see change_feed_gap", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -4860,7 +4868,7 @@ pub(crate) async fn server_branch_diff(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::DiffOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), BRANCH_DIFF_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let source = required_diff_param(params.source, "source")?;
@@ -4875,7 +4883,7 @@ pub(crate) async fn server_branch_diff(
         state.change_lineage(),
     )
     .await?;
-    Ok(Json(api::diff_output(&page)))
+    serve_diff(state, page).await
 }
 
 /// `read` is checked on both branches before any lineage is read. A continuation can
@@ -4891,7 +4899,7 @@ pub(crate) async fn branch_diff_page(
     page_token: Option<String>,
     max_changes: Option<usize>,
     lineage: ChangeLineage,
-) -> std::result::Result<omnigraph::changes::GraphDiffPage, ApiError> {
+) -> std::result::Result<omnigraph::changes::PreparedDiff, ApiError> {
     let source = requested_branch(Some(source))?;
     let target = requested_branch(target)?;
     authorize_branch_reads(actor, handle.policy.as_deref(), [&source, &target])?;
@@ -5093,6 +5101,7 @@ fn parse_change_feed_start(
         (status = 409, description = "The feed crossed an unprovable schema boundary; see change_diff_refusal", body = api::ChangeErrorOutput),
         (status = 410, description = "Feed gap: required history was reclaimed; reset via the baseline handshake", body = api::ChangeErrorOutput),
         (status = 413, description = "Requested limit exceeds the public change ceiling", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while reading changes", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required before changes can be read", body = api::ChangeErrorOutput),
     ),
@@ -5110,7 +5119,7 @@ pub(crate) async fn server_changes_feed(
     Extension(handle): Extension<GraphRequest>,
     actor: Option<Extension<AuthenticatedActor>>,
     axum::extract::RawQuery(raw): axum::extract::RawQuery,
-) -> std::result::Result<Json<api::ChangeFeedOutput>, ApiError> {
+) -> std::result::Result<Response, ApiError> {
     let params = parse_change_query(raw.as_deref(), CHANGE_FEED_PARAMS)?;
     validate_change_http_limit(params.limit)?;
     let branch = requested_branch(params.branch.as_deref())?;
@@ -5149,7 +5158,7 @@ pub(crate) async fn server_changes_feed(
     let mut failure = None;
     let page = handle
         .engine
-        .poll_change_feed_readable_under(
+        .prepare_change_feed(
             omnigraph::changes::ChangeFeedRequest {
                 branch: Some(branch.clone()),
                 position,
@@ -5178,7 +5187,18 @@ pub(crate) async fn server_changes_feed(
         OmniError::Policy(message) => ApiError::forbidden(message),
         other => change_route_error(other),
     })?;
-    Ok(Json(api::change_feed_output(&page)))
+    if !page.has_deferred_images() {
+        let page = page.collect().await.map_err(change_route_error)?;
+        return Ok(Json(api::change_feed_output(&page)).into_response());
+    }
+    stream_changes(&state, "change_feed", move |tx| async move {
+        api::write_change_feed(page, move |chunk| {
+            let sender = tx.clone();
+            async move { sender.send_chunk(chunk).await }
+        })
+        .await
+    })
+    .await
 }
 
 #[utoipa::path(
@@ -5192,7 +5212,8 @@ pub(crate) async fn server_changes_feed(
         (status = 401, description = "Unauthorized", body = api::ChangeErrorOutput),
         (status = 403, description = "Forbidden", body = api::ChangeErrorOutput),
         (status = 404, description = "Branch not found", body = api::ChangeErrorOutput),
-        (status = 413, description = "Baseline cut or transport capacity exhausted", body = api::ChangeErrorOutput),
+        (status = 413, description = "Baseline cut exceeds a resource limit", body = api::ChangeErrorOutput),
+        (status = 429, description = STREAM_BUSY, body = api::ChangeErrorOutput),
         (status = 500, description = "Internal failure (code `internal`) while capturing the baseline", body = api::ChangeErrorOutput),
         (status = 503, description = "Recovery required", body = api::ChangeErrorOutput),
     ),
@@ -5224,11 +5245,7 @@ pub(crate) async fn server_changes_baseline(
         },
     )?;
     // Transport first, then the cut, as in `server_export`.
-    let queue_lease = state
-        .export_transport
-        .reserve()
-        .await
-        .map_err(ApiError::from_omni)?;
+    let queue_lease = state.export_transport.reserve().await?;
     let scope = api::change_scope(&request.kind, &request.r#type, &request.op);
     let (handshake, cut) = handle
         .engine

@@ -2445,24 +2445,52 @@ async fn blob_put_reevaluates_its_precondition_and_recarries_the_row_after_a_com
     );
     drop(rendezvous);
 
-    // An unconditional put parked while another put replaces the preview and
-    // an update replaces the note: its retry carries both.
+    // Park a one-shot body after staging. Both the old preview and the
+    // replacement content need sidecars. Collect just the expired staging
+    // while the committed row changes under the writer.
+    db.put_blob_at_as(
+        "main",
+        readme("preview"),
+        Bytes::from(vec![b'p'; 120 * 1024]),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let uri = table_uri(&db, "Document").await;
+    let data = std::path::Path::new(&uri).join("data");
+    let before = helpers::files_under(&data);
+    let payload = Bytes::from([vec![b'a'; 60 * 1024], vec![b'b'; 60 * 1024]].concat());
+    let body = omnigraph::BlobBody::from_stream(
+        None,
+        futures::stream::iter([
+            Ok(payload.slice(..60 * 1024)),
+            Ok(payload.slice(60 * 1024..)),
+        ]),
+    );
     let rendezvous =
         helpers::failpoint::Rendezvous::park_first(&catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE);
     let writer = {
         let db = Arc::clone(&db);
         tokio::spawn(async move {
-            db.put_blob_at_as(
-                "main",
-                readme("content"),
-                Bytes::from_static(b"fresh"),
-                None,
-                None,
-            )
-            .await
+            db.put_blob_body_at_as("main", readme("content"), body, None, None)
+                .await
         })
     };
     rendezvous.wait_until_reached().await;
+    let staged = &helpers::files_under(&data) - &before;
+    let sidecars: Vec<_> = staged
+        .iter()
+        .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+        .collect();
+    for path in &sidecars {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap();
+    }
     db.put_blob_at_as(
         "main",
         readme("preview"),
@@ -2473,14 +2501,26 @@ async fn blob_put_reevaluates_its_precondition_and_recarries_the_row_after_a_com
     .await
     .unwrap();
     set_readme_note(&db, "n2").await;
+    let cleanup = db.cleanup_as(keep_one_at_any_age(), None).await;
+    let collected = !sidecars.is_empty() && sidecars.iter().all(|path| !path.exists());
+    let competing_commits = main_commit_count(&db).await;
     rendezvous.release();
-    let BlobWriteOutcome::Managed { etag, .. } = writer.await.unwrap().unwrap() else {
+    let outcome = writer.await.unwrap();
+    assert!(!rendezvous.timed_out());
+    assert!(cleanup.unwrap().iter().all(|row| row.error.is_none()));
+    assert!(
+        collected,
+        "cleanup must remove the first attempt's sidecars"
+    );
+    let BlobWriteOutcome::Managed { etag, .. } = outcome.unwrap() else {
         panic!("a put stores a managed value");
     };
+    let db = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+    assert_eq!(main_commit_count(&db).await, competing_commits + 1);
     assert_eq!(etag, blob_etag(&db, "main", readme("content")).await);
     assert_eq!(
         read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("content")).await,
-        b"fresh"
+        payload.as_ref()
     );
     assert_eq!(
         read_managed_blob_bytes(&db, ReadTarget::branch("main"), readme("preview")).await,
@@ -8602,56 +8642,89 @@ async fn overwrite_during_read(db: &Session, park: &helpers::failpoint::Rendezvo
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn cleanup_keeps_an_expired_proposal_through_the_last_blob_range_issue_958() {
+    use base64::Engine as _;
     let _scenario = FailScenario::setup();
-    let dir = tempfile::tempdir().unwrap();
-    let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
-    let documents = table_uri(&db, "Document").await;
-    let proposal = db
+    // Keep both storage layouts under the same read pin. The last range
+    // follows cleanup even when it comes from a separate payload file.
+    for prefix in [0, 40 * 1024] {
+        let mut payload = b"abc".repeat(prefix);
+        payload.extend_from_slice(b"Old");
+        let value = format!(
+            "base64:{}",
+            base64::engine::general_purpose::STANDARD.encode(&payload)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+        let documents = table_uri(&db, "Document").await;
+        let data = std::path::Path::new(&documents).join("data");
+        let before = helpers::files_under(&data);
+        let proposal = db
         .mutate_with_receipt(
             "main",
             r#"query propose($c: Blob) as commit { insert Document { title: "draft", content: $c } }"#,
             "propose",
-            &params(&[("$c", "base64:T2xk")]),
+            &params(&[("$c", &value)]),
         )
         .await
         .unwrap()
         .commit
         .unwrap();
-    let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
-    let pin = db
-        .snapshot_of(target.clone())
-        .await
-        .unwrap()
-        .open_dataset("node:Document")
-        .await
-        .unwrap()
-        .published_dataset_version();
-    let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
-    let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
-    let captured = target.clone();
-    let read = tokio::spawn(async move {
-        reader
-            .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+        let added = &helpers::files_under(&data) - &before;
+        let sidecars: Vec<_> = added
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+            .collect();
+        assert_eq!(sidecars.len(), usize::from(prefix != 0));
+        let target = ReadTarget::snapshot(SnapshotId::new(proposal.graph_commit_id));
+        let pin = db
+            .snapshot_of(target.clone())
             .await
-    });
-    overwrite_during_read(&db, &park).await;
+            .unwrap()
+            .open_dataset("node:Document")
+            .await
+            .unwrap()
+            .published_dataset_version();
+        let reader = Omnigraph::open_read_only(db.uri()).await.unwrap();
+        let park = helpers::failpoint::Rendezvous::park_first(&catalog::BLOB_READ_POST_CAPTURE);
+        let captured = target.clone();
+        let read = tokio::spawn(async move {
+            reader
+                .read_blob_at(captured, node_blob_cell("Document", "draft", "content"))
+                .await
+        });
+        overwrite_during_read(&db, &park).await;
 
-    // Drop the resolved snapshot and the graph handle. The managed reader
-    // alone must keep the proposal's files until its caller is done.
-    let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
-        panic!("expected managed Blob content");
-    };
-    let expired = db.snapshot_of(target).await.unwrap_err();
-    assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
-    collect_unretained_versions(&db).await;
-    assert_eq!(
-        reader.read_range(0..reader.len()).await.unwrap().as_ref(),
-        b"Old"
-    );
-    assert!(detached_versions(&documents).await.contains(&pin));
-    drop(reader);
-    collect_unretained_versions(&db).await;
-    assert!(!detached_versions(&documents).await.contains(&pin));
+        // Drop the resolved snapshot and the graph handle. The managed reader
+        // alone must keep the proposal's files until its caller is done.
+        let BlobContent::Managed { reader, .. } = read.await.unwrap().unwrap().content else {
+            panic!("expected managed Blob content");
+        };
+        let expired = db.snapshot_of(target).await.unwrap_err();
+        assert_eq!(manifest_kind(&expired), Some(ManifestErrorKind::NotFound));
+        assert_eq!(reader.len(), payload.len() as u64);
+        let tail = reader.len() - 3;
+        if tail > 0 {
+            assert_eq!(
+                reader.read_range(0..tail).await.unwrap().as_ref(),
+                &payload[..payload.len() - 3]
+            );
+        }
+        collect_unretained_versions(&db).await;
+        assert!(sidecars.iter().all(|p| p.exists()));
+        assert_eq!(
+            reader
+                .read_range(tail..reader.len())
+                .await
+                .unwrap()
+                .as_ref(),
+            b"Old"
+        );
+        assert!(detached_versions(&documents).await.contains(&pin));
+        drop(reader);
+        collect_unretained_versions(&db).await;
+        assert!(!detached_versions(&documents).await.contains(&pin));
+        assert!(sidecars.iter().all(|p| !p.exists()));
+    }
 }
 
 // contract: E1, read+reclaim
@@ -8821,6 +8894,90 @@ async fn load_aba_markers(db: &Session) -> String {
         last = Some(receipt.commit.graph_commit_id);
     }
     last.expect("two markers were loaded")
+}
+
+/// Table opening and byte comparison can take much longer than
+/// resolving a pair of snapshots. A sweep must protect this pair while
+/// making progress on the rest of the graph.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn change_feed_releases_capture_before_opening_blob_images() {
+    use omnigraph::changes::{
+        ChangeFeedContinuation, ChangeFeedPosition, ChangeFeedRequest, ChangeFeedStart,
+    };
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let control = helpers::session(
+        Omnigraph::init(
+            uri,
+            r#"
+node Document {
+    title: String @key
+    payload: Blob?
+}
+"#,
+        )
+        .await
+        .unwrap(),
+    );
+    let row = |value: &str| {
+        format!(r#"{{"type":"Document","data":{{"title":"doc","payload":"base64:{value}"}}}}"#)
+    };
+    control
+        .load("main", &row("QQ=="), LoadMode::Replace)
+        .await
+        .unwrap();
+    let update = control
+        .load_with_receipt("main", &row("Qg=="), LoadMode::Replace)
+        .await
+        .unwrap()
+        .commit;
+    let reader = helpers::session(Omnigraph::open(uri).await.unwrap());
+    let request = ChangeFeedRequest {
+        branch: None,
+        position: ChangeFeedPosition::Start(ChangeFeedStart::AfterCommit(
+            update.parent_commit_id.unwrap(),
+        )),
+        scope: Default::default(),
+        max_changes: None,
+        max_bytes: None,
+        max_commits: None,
+    };
+    let rendezvous =
+        helpers::failpoint::Rendezvous::park_first(&catalog::CHANGE_FEED_PRE_TABLE_OPEN);
+    let poll = tokio::spawn(async move { reader.poll_change_feed(request).await });
+    rendezvous.wait_until_reached().await;
+    let swept = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        control
+            .load("main", &row("Qw=="), LoadMode::Replace)
+            .await?;
+        control.cleanup_as(keep_one_at_any_age(), None).await
+    })
+    .await;
+    rendezvous.release();
+    let result = poll.await.unwrap();
+    swept.expect("feed selection blocked cleanup").unwrap();
+    let page = result.unwrap();
+    assert!(matches!(
+        page.continuation,
+        ChangeFeedContinuation::AtBlockBoundary {
+            caught_up: true,
+            ..
+        }
+    ));
+    assert_eq!(page.blocks.len(), 1);
+    assert_eq!(page.blocks[0].cause.graph_commit_id, update.graph_commit_id);
+    let changes = &page.blocks[0].changes;
+    assert_eq!(changes.len(), 1);
+    assert_eq!(
+        changes[0].before.as_ref().unwrap().properties["payload"],
+        "base64:QQ=="
+    );
+    assert_eq!(
+        changes[0].after.as_ref().unwrap().properties["payload"],
+        "base64:Qg=="
+    );
 }
 
 /// The feed re-proves each commit's manifest head (`commit_snapshot`), but then
@@ -12272,15 +12429,7 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
     assert!(!hold.timed_out(), "the hold was released, not timed out");
     let error =
         outcome.expect_err("a write whose staged file cleanup collected must refuse, not publish");
-    assert!(
-        format!("{error:?}").contains("StagedObjectExpired"),
-        "the refusal is the typed staged-object conflict: {error:?}"
-    );
-    assert_eq!(
-        error.completion_evidence(),
-        Some(CompletionEvidence::Unpublished),
-        "the refusal says nothing was published: {error:?}"
-    );
+    assert_staged_object_expired(error, &staged[0], false);
 
     let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
     assert_eq!(
@@ -12298,6 +12447,135 @@ async fn a_write_whose_staged_file_cleanup_collected_is_refused_issue_1619() {
         rows_before,
         "the head's pin still opens and reads every file it names"
     );
+}
+
+fn assert_staged_object_expired(error: OmniError, path: &std::path::Path, present: bool) {
+    use omnigraph::error::ManifestConflictDetails;
+
+    let (cause, evidence) = error.into_completion_evidence();
+    assert_eq!(evidence, Some(CompletionEvidence::Unpublished));
+    let OmniError::Manifest(ref conflict) = cause else {
+        panic!("expected a staged object conflict, got {cause:?}");
+    };
+    assert_eq!(conflict.kind, ManifestErrorKind::Conflict);
+    let Some(ManifestConflictDetails::StagedObjectExpired(expiry)) = &conflict.details else {
+        panic!("expected staged object expiry, got {conflict:?}");
+    };
+    assert!(path.ends_with(&expiry.object), "{path:?} vs {expiry:?}");
+    assert_eq!(expiry.written_at.is_some(), present);
+}
+
+/// Cleanup can collect both the data file and the sidecar whose descriptors
+/// it holds. A truncated sidecar must cover the second packed range too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn invalid_blob_sidecar_prevents_publication_issue_1619() {
+    let _scenario = FailScenario::setup();
+    enum State {
+        Expired,
+        Collected,
+        CollectedWithParent,
+        Truncated,
+    }
+    for state in [
+        State::Expired,
+        State::Collected,
+        State::CollectedWithParent,
+        State::Truncated,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_blob_write_graph(dir.path().to_str().unwrap()).await;
+        let uri = table_uri(&db, "Document").await;
+        let data = std::path::Path::new(&uri).join("data");
+        let before = helpers::files_under(&data);
+        let head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        let pin = pinned_version(&db, "main", "node:Document").await;
+        let (guard, hold) = catalog::MUTATION_POST_STAGE_PRE_EFFECT_GATE.hold();
+        let writer = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+        let write = tokio::spawn(async move {
+            let row = BLOB_WRITE_SEED.replace("SGVsbG8=", &"YWJj".repeat(40 * 1024));
+            let other = row.replace("readme", "other");
+            writer
+                .load_jsonl(&format!("{row}\n{other}"), LoadMode::Overwrite)
+                .await
+        });
+        let reached = hold.clone();
+        tokio::task::spawn_blocking(move || reached.wait_until_reached())
+            .await
+            .unwrap();
+        let staged = &helpers::files_under(&data) - &before;
+        let sidecars: Vec<_> = staged
+            .iter()
+            .filter(|p| p.extension().is_some_and(|ext| ext == "blob"))
+            .collect();
+        assert_eq!(sidecars.len(), 1);
+        let path = sidecars[0];
+        let parent = staged
+            .iter()
+            .find(|p| p.extension().is_some_and(|ext| ext == "lance"))
+            .unwrap();
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        if matches!(state, State::Truncated) {
+            let size = file.metadata().unwrap().len();
+            assert!(size >= 2 * 120 * 1024);
+            file.set_len(size - 1).unwrap();
+        } else {
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+            if matches!(state, State::CollectedWithParent) {
+                std::fs::File::options()
+                    .write(true)
+                    .open(parent)
+                    .unwrap()
+                    .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                    .unwrap();
+            }
+            let report = db.cleanup_plan(keep_one()).await.unwrap();
+            let plan = main_plan(&report, "node:Document");
+            let relative = path.strip_prefix(&uri).unwrap().to_str().unwrap();
+            assert!(plan.orphan_paths.contains(relative));
+            if matches!(state, State::Collected | State::CollectedWithParent) {
+                db.cleanup_as(keep_one(), None).await.unwrap();
+                assert!(!path.exists());
+                assert_eq!(parent.exists(), matches!(state, State::Collected));
+            } else {
+                assert!(!std::fs::read(path).unwrap().is_empty());
+            }
+        }
+        drop(file);
+        hold.release();
+        let result = write.await.unwrap();
+        drop(guard);
+        assert!(!hold.timed_out());
+        let error = result.expect_err("invalid sidecar must prevent publication");
+        match state {
+            State::Truncated => {
+                assert_eq!(
+                    error.completion_evidence(),
+                    Some(CompletionEvidence::Unpublished)
+                );
+                assert!(
+                    error
+                        .to_string()
+                        .contains("staged Blob range exceeds sidecar size"),
+                    "{error:?}"
+                );
+            }
+            State::CollectedWithParent => assert_staged_object_expired(error, parent, false),
+            State::Collected => assert_staged_object_expired(error, path, false),
+            State::Expired => assert_staged_object_expired(error, path, true),
+        }
+        let reader = helpers::session(Omnigraph::open(db.uri()).await.unwrap());
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "main").await.unwrap(),
+            head
+        );
+        assert_eq!(pinned_version(&reader, "main", "node:Document").await, pin);
+        assert_eq!(
+            read_managed_blob_bytes(&reader, ReadTarget::branch("main"), readme("content")).await,
+            b"Hello"
+        );
+    }
 }
 
 /// The report-only plan writes nothing to the graph's storage, so read access

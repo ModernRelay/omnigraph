@@ -1,5 +1,5 @@
 # issue: none
-# notes: Dense traversal with no index-building header: the destination is read once as the build side of a HashJoin, a root scan of Doc with a pushed filter and no index facts, so it records access sequential, never id_lookup.
+# notes: Dense traversal with no index-building header: the destination is read once as the build side of a HashJoin, a root scan of Doc with a pushed filter and no index facts, so it records access sequential, never id_lookup. The filter is an inequality: it gives the planner no bound on Doc, so the chain starts at Source as written.
 
 --- runner
 timeout_ms: 10000
@@ -43,7 +43,7 @@ query open_links() {
     match {
         $s: Source
         $s links $d
-        $d: Doc { state: "open" }
+        $d.state != "closed"
     }
     return { $s.slug, $d.slug }
 }
