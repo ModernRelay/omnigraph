@@ -821,11 +821,11 @@ fn envelope_of(fixture: &Fixture, query: &str) -> ReplayEnvelope {
 /// identity and lets the traversal bind it; version 2 kept the scan and took
 /// only a scan as a node's read. The fixture is the envelope a version 2
 /// writer (`aa017ec28194c63413a16ead006d9394a52d08d1`) saved for `END_COUNT`
-/// on this schema, unedited: it differs from a current envelope in its rules
-/// version alone, and it asks for the query again by that version, before
-/// its plan is read, instead of being taken under this version's checks.
-/// The plan this version saves for the same query has no such scan and
-/// reloads.
+/// on this schema, unedited. Its plan holds the scan, and of its versions
+/// only the rules version differs from the current ones: it asks for the
+/// query again by that version, before its plan is read, instead of being
+/// taken under this version's checks. The plan this version saves for the
+/// same query has no such scan and reloads.
 #[test]
 fn an_envelope_saved_under_the_earlier_rules_asks_for_the_query_again() {
     let earlier: &[u8] = include_bytes!("fixtures/rules_v2_traversal_end.replay.json");
