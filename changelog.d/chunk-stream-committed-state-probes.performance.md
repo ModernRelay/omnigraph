@@ -1,0 +1,1 @@
+- Validation existence probes chunk keys at 8,192 per filter, stream batches instead of collecting all results, and match uncovered fragments in memory.
