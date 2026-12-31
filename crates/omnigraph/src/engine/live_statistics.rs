@@ -67,7 +67,7 @@ enum Scope {
 }
 
 impl LiveStatistics {
-    /// `None` when the stored statistics are proven to count live rows only.
+    /// `None` when no indexed statistics need correction.
     async fn of(ds: &Dataset, column: &str, text: &str) -> Result<Option<Self>> {
         // An overlay can replace indexed text without moving or deleting a row.
         // Graph writes currently rewrite rows or whole columns.
@@ -84,12 +84,18 @@ impl LiveStatistics {
                 "cannot prove BM25 statistics for overlaid column '{column}'"
             )));
         }
-        let indices = load_segments(ds, column, DocumentGranularity::Row)
+        let Some(indices) = load_segments(ds, column, DocumentGranularity::Row)
             .await
             .map_err(OmniError::storage)?
-            .ok_or_else(|| {
-                OmniError::manifest_internal(format!("no row full-text index for '{column}'"))
-            })?;
+        else {
+            // A newly created table can have neither fragments nor a declaration.
+            if ds.manifest().fragments.is_empty() {
+                return Ok(None);
+            }
+            return Err(OmniError::manifest_internal(format!(
+                "no row full-text index for '{column}'"
+            )));
+        };
         let dataset = Arc::new(ds.clone());
         let mut segments = Vec::new();
         let mut proven = true;
@@ -160,9 +166,6 @@ impl LiveStatistics {
 
     /// `plan` scoring with these statistics as the index's part of the corpus.
     fn apply(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        if plan.is::<EmptyExec>() {
-            return Ok(plan);
-        }
         self.bind(plan, Scope::Scan)
             .map(|bound| bound.data)
             .map_err(OmniError::datafusion_internal)
@@ -181,6 +184,11 @@ impl LiveStatistics {
                 node.name()
             ))
         };
+        // Lance can project or take columns above an empty scan. An empty
+        // arm of a shared corpus cannot publish or consume statistics.
+        if matches!(scope, Scope::Scan) && node.is::<EmptyExec>() {
+            return Ok(Transformed::no(node));
+        }
         if let Some(indexed) = node.downcast_ref::<MatchQueryExec>() {
             return match scope {
                 Scope::Scan if !indexed.has_shared_scorer() => {
@@ -341,6 +349,16 @@ mod tests {
         let schema = Arc::new(arrow_schema::Schema::empty());
         let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
         assert!(statistics.apply(empty.clone()).is_ok());
+        let projected = datafusion::physical_plan::projection::ProjectionExec::try_new(
+            [(
+                datafusion::physical_expr::expressions::lit(1_i32),
+                "value".to_owned(),
+            )],
+            empty.clone(),
+        )
+        .unwrap();
+        assert!(statistics.apply(Arc::new(projected)).is_ok());
+        assert!(statistics.bind(empty.clone(), Scope::Arm).is_err());
         let mixed =
             UnionExec::try_new(vec![empty, Arc::new(PlaceholderRowExec::new(schema))]).unwrap();
         assert!(statistics.apply(mixed).is_err());

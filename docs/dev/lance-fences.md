@@ -178,8 +178,11 @@ given and shares the sum with the indexed search.
 
 Use Lance's `load_segments` for the row index. A second index on the same
 field describes the same documents. Counting both inflates the corpus.
-A corrected plan must lead to an empty result, one indexed match, or a
-shared corpus with one flat producer and one indexed consumer. Lance's
+A new table without fragments may lack a segment. Once it has fragments,
+a missing row index fails closed. A unary chain can end at an empty scan
+even when Lance projects columns above it. The other supported shapes
+are one indexed match or a shared corpus with one flat producer and one
+indexed consumer. An empty branch cannot fill either role. Lance's
 `SharedFtsScorerExec::binding` checks their association. The adapter rejects
 extra output branches. It also refuses data overlays on the ranked field
 because they can replace a text without moving or deleting its row.
@@ -189,7 +192,7 @@ format. Drop this fence when Lance scores from live rows.
 
 **Owners:** `engine/live_statistics.rs` unit tests,
 `search.rs::bm25_scores_do_not_change_when_the_index_is_rebuilt`,
-`cases/v2/bm25_scores_count_live_rows_only.gqt`, `omnigraph-dst` storage-cost
+`cases/v2/bm25_scores_count_live_rows_only.gqt`, `cases/v2/bm25_over_empty_corpus.gqt`, `omnigraph-dst` storage-cost
 rows `RankedTextIntact` and `RankedTextAfterDelete`
 
 ### Full-text analyzer
