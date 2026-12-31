@@ -21,18 +21,19 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
+use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::union::UnionExec;
 use lance::Dataset;
+use lance::index::DatasetIndexInternalExt;
 use lance::index::prefilter::DatasetPreFilter;
-use lance::index::{DatasetIndexExt, DatasetIndexInternalExt};
-use lance::io::exec::fts::{FlatMatchQueryExec, MatchQueryExec};
+use lance::index::scalar::load_segments;
+use lance::io::exec::fts::{FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::inverted::query::collect_query_tokens;
-use lance_index::scalar::inverted::{InvertedIndex, MemBM25Scorer};
+use lance_index::scalar::inverted::{DocumentGranularity, InvertedIndex, MemBM25Scorer};
 use lance_select::{RowAddrTreeMap, RowSetOps};
-use omnigraph_core::dataset_index::is_full_text_index;
 
 use super::{OmniError, Result};
 
@@ -58,21 +59,42 @@ struct LiveStatistics {
     rows_checked: u64,
 }
 
+#[derive(Clone, Copy)]
+enum Scope {
+    Scan,
+    Corpus,
+    Arm,
+}
+
 impl LiveStatistics {
     /// `None` when the stored statistics are proven to count live rows only.
     async fn of(ds: &Dataset, column: &str, text: &str) -> Result<Option<Self>> {
-        let Some(field) = ds.schema().field(column).map(|field| field.id) else {
-            return Ok(None);
-        };
-        let indices = ds.load_indices().await.map_err(OmniError::storage)?;
+        // An overlay can replace indexed text without moving or deleting a row.
+        // Graph writes currently rewrite rows or whole columns.
+        let field = ds.schema().field(column).ok_or_else(|| {
+            OmniError::manifest_internal(format!("missing BM25 column '{column}'"))
+        })?;
+        if ds.manifest().fragments.iter().any(|fragment| {
+            fragment
+                .overlays
+                .iter()
+                .any(|overlay| overlay.data_file.fields.contains(&field.id))
+        }) {
+            return Err(OmniError::manifest_internal(format!(
+                "cannot prove BM25 statistics for overlaid column '{column}'"
+            )));
+        }
+        let indices = load_segments(ds, column, DocumentGranularity::Row)
+            .await
+            .map_err(OmniError::storage)?
+            .ok_or_else(|| {
+                OmniError::manifest_internal(format!("no row full-text index for '{column}'"))
+            })?;
         let dataset = Arc::new(ds.clone());
         let mut segments = Vec::new();
         let mut proven = true;
-        for segment in indices
-            .iter()
-            .filter(|index| is_full_text_index(index) && index.fields.contains(&field))
-        {
-            let covered = segment.fragment_bitmap.clone().ok_or_else(|| {
+        for segment in indices {
+            let covered = segment.fragment_bitmap.ok_or_else(|| {
                 OmniError::manifest_internal(format!(
                     "full-text index '{}' does not report the fragments it covers",
                     segment.name
@@ -138,40 +160,70 @@ impl LiveStatistics {
 
     /// `plan` scoring with these statistics as the index's part of the corpus.
     fn apply(&self, plan: Arc<dyn ExecutionPlan>) -> Result<Arc<dyn ExecutionPlan>> {
-        let mut scored = false;
-        let plan = plan
-            .transform_down(|node| {
-                let rebuilt: Arc<dyn ExecutionPlan> =
-                    if let Some(flat) = node.downcast_ref::<FlatMatchQueryExec>() {
-                        // Adds the rows it reads and publishes the sum to the
-                        // indexed search. `with_limit` is the node's one public
-                        // copy that keeps that link, and a flat search ignores
-                        // the limit.
-                        let limit = flat.params().limit.unwrap_or(usize::MAX);
-                        Arc::new(
-                            flat.with_limit(limit)
-                                .with_base_scorer(Arc::clone(&self.scorer)),
-                        )
-                    } else if let Some(indexed) = node.downcast_ref::<MatchQueryExec>() {
-                        if indexed.has_shared_scorer() {
-                            return Ok(Transformed::no(node));
-                        }
-                        Arc::new(self.rescored(indexed))
-                    } else {
-                        scored |= node.is::<EmptyExec>();
-                        return Ok(Transformed::no(node));
-                    };
-                scored = true;
-                Ok(Transformed::new(rebuilt, true, TreeNodeRecursion::Jump))
-            })
-            .map_err(OmniError::datafusion)?
-            .data;
-        if !scored {
-            return Err(OmniError::manifest_internal(
-                "a BM25 plan holds no full-text search to give the live statistics to",
-            ));
+        if plan.is::<EmptyExec>() {
+            return Ok(plan);
         }
-        Ok(plan)
+        self.bind(plan, Scope::Scan)
+            .map(|bound| bound.data)
+            .map_err(OmniError::datafusion_internal)
+    }
+
+    // Only the shared corpus may fork. Stop at the scoring leaves: their
+    // children supply candidates or documents and can branch independently.
+    fn bind(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        scope: Scope,
+    ) -> datafusion::common::Result<Transformed<Arc<dyn ExecutionPlan>>> {
+        let unsupported = || {
+            datafusion::error::DataFusionError::Internal(format!(
+                "unsupported BM25 scoring plan at {}",
+                node.name()
+            ))
+        };
+        if let Some(indexed) = node.downcast_ref::<MatchQueryExec>() {
+            return match scope {
+                Scope::Scan if !indexed.has_shared_scorer() => {
+                    Ok(Transformed::yes(Arc::new(self.rescored(indexed))))
+                }
+                Scope::Arm
+                    if indexed.has_shared_scorer()
+                        && indexed.base_scorer().is_none()
+                        && indexed.prepared_query().is_none() =>
+                {
+                    Ok(Transformed::no(node))
+                }
+                _ => Err(unsupported()),
+            };
+        }
+        if let Some(flat) = node.downcast_ref::<FlatMatchQueryExec>() {
+            if !matches!(scope, Scope::Arm) || !flat.has_shared_scorer() {
+                return Err(unsupported());
+            }
+            // The only public copy retaining the scorer link. Flat execution
+            // ignores the limit and publishes the sum before filtering.
+            let limit = flat.params().limit.unwrap_or(usize::MAX);
+            return Ok(Transformed::yes(Arc::new(
+                flat.with_limit(limit)
+                    .with_base_scorer(Arc::clone(&self.scorer)),
+            )));
+        }
+        let next = if let Some(owner) = node.downcast_ref::<SharedFtsScorerExec>() {
+            if !matches!(scope, Scope::Scan) {
+                return Err(unsupported());
+            }
+            // Lance checks that exactly one producer and one consumer share
+            // this owner's scorer by identity, independent of branch order.
+            owner.binding()?;
+            Scope::Corpus
+        } else {
+            match (scope, node.children().len()) {
+                (Scope::Corpus, 2) if node.is::<UnionExec>() => Scope::Arm,
+                (_, 1) => scope,
+                _ => return Err(unsupported()),
+            }
+        };
+        node.map_children(|child| self.bind(child, next))
     }
 
     /// The copy `MatchQueryExec` documents, with this scorer.
@@ -277,7 +329,95 @@ async fn segment_statistics(
 
 #[cfg(test)]
 mod tests {
-    use super::distinct_terms;
+    use super::*;
+    use datafusion::physical_plan::placeholder_row::PlaceholderRowExec;
+
+    #[test]
+    fn empty_branch_does_not_certify_other_outputs() {
+        let statistics = LiveStatistics {
+            scorer: Arc::new(MemBM25Scorer::new(0, 0, HashMap::new())),
+            rows_checked: 0,
+        };
+        let schema = Arc::new(arrow_schema::Schema::empty());
+        let empty: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(schema.clone()));
+        assert!(statistics.apply(empty.clone()).is_ok());
+        let mixed =
+            UnionExec::try_new(vec![empty, Arc::new(PlaceholderRowExec::new(schema))]).unwrap();
+        assert!(statistics.apply(mixed).is_err());
+    }
+
+    // A graph rebuild replaces all segments. Use Lance directly to force an
+    // append-only delta and a competing logical index over the same field.
+    #[tokio::test]
+    async fn counts_only_the_selected_indexes_live_documents() {
+        use arrow_array::{RecordBatch, RecordBatchIterator, StringArray};
+        use lance::dataset::{WriteMode, WriteParams};
+        use lance::index::DatasetIndexExt;
+        use lance_index::{IndexType, optimize::OptimizeOptions};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().join("docs.lance");
+        let write = |mode, texts: Vec<&'static str>| {
+            let batch = RecordBatch::try_from_iter([(
+                "text",
+                Arc::new(StringArray::from(texts)) as arrow_array::ArrayRef,
+            )])
+            .unwrap();
+            let schema = batch.schema();
+            // forbidden-api-allow: isolated Lance fixture with competing indexes that graph publication excludes.
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                uri.to_str().unwrap(),
+                Some(WriteParams {
+                    mode,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+        };
+        let mut ds = write(WriteMode::Create, vec!["alpha alpha", "beta", "gamma"])
+            .await
+            .unwrap();
+        for name in ["first", "second"] {
+            ds.create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &omnigraph_core::fts_compat::index_params(),
+                true,
+            )
+            .await
+            .unwrap();
+        }
+        let mut ds = write(WriteMode::Append, vec!["alpha beta", "the of"])
+            .await
+            .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        ds.delete("text = 'beta'").await.unwrap();
+        let selected = load_segments(&ds, "text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            ds.load_indices()
+                .await
+                .unwrap()
+                .iter()
+                .filter(|i| i.fields == selected[0].fields)
+                .count(),
+            4
+        );
+        let stats = LiveStatistics::of(&ds, "text", "alpha beta")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((stats.scorer.num_docs, stats.scorer.total_tokens), (3, 5));
+        assert_eq!(stats.scorer.token_docs["alpha"], 2);
+        assert_eq!(stats.scorer.token_docs["beta"], 1);
+    }
 
     #[test]
     fn distinct_terms_keep_the_first_appearance_of_each() {
