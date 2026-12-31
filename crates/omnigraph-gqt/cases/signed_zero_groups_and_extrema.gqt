@@ -3,6 +3,7 @@
 # notes: contract: read:10. Grouping, `distinct`, `min` and `max` take the value order that `=` and `order` use, where -0.0 is below 0.0.
 # notes: The two teams store their zeros in opposite orders, so an answer that keeps the first zero is wrong for one of them.
 # notes: A row comparison reads -0.0 and 0.0 as equal, so the extrema are compared inside the query.
+# notes: A list key has no float key of its own: only the steps where a list is the one key fail, by their row counts, if a list's zeros fold.
 
 --- runner
 timeout_ms: 10000
@@ -72,6 +73,33 @@ query distinct_lists() {
 --- expect shape
 p.list: [F64]?
 p.wide: F64?
+
+--- query
+query distinct_lists_alone() {
+    match { $p: P $p.list is not null }
+    return distinct { $p.list }
+}
+
+--- expect unordered
+{"p.list":[-0.0]}
+{"p.list":[0.0]}
+
+--- expect shape
+p.list: [F64]?
+
+--- query
+query group_by_a_list_alone() {
+    match { $p: P $p.list is not null }
+    return { $p.list as list, count($p) as rows }
+}
+
+--- expect unordered
+{"list":[-0.0],"rows":2}
+{"list":[0.0],"rows":2}
+
+--- expect shape
+list: [F64]?
+rows: I64
 
 --- query
 query group_key_keeps_its_sign() {

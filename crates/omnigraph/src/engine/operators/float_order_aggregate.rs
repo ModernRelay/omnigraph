@@ -75,7 +75,9 @@ fn no_place(data_type: &DataType) -> DataFusionError {
 /// The integer type of `data_type`'s places, `None` for a type DataFusion
 /// already groups and compares in GQ's order. A list's floats need no key:
 /// DataFusion compares a nested group key by its row encoding, which is the
-/// total order.
+/// total order, and replaces `-0.0` in a top-level float column only. The
+/// list-only steps of `signed_zero_groups_and_extrema.gqt` fail if that
+/// changes.
 fn place_type(data_type: &DataType) -> Option<DataType> {
     match data_type {
         DataType::Float32 => Some(DataType::Int32),

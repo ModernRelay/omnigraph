@@ -213,7 +213,12 @@ version must be regenerated before replay. The replay envelope around a plan
 carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
 when a field of the envelope changes meaning, a field of the plan it nests
 under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
-version asks for the query again.
+version asks for the query again. The envelope also carries
+`SEMANTICS_VERSION`, which moves when the same recorded plan would answer
+with other rows on the same snapshot; the constant's comment says what each
+move changed. Replay reads the three versions before the plan and before the
+target's pins, and refuses on the number alone, so a move refuses every
+envelope saved before it, also one of a query the change cannot reach.
 
 ### Expand path selection
 

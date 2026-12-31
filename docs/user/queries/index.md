@@ -66,7 +66,7 @@ Numeric comparisons use the property's type for exactly representable literals
 and a common numeric type otherwise. Parameters keep their declared types.
 An `F32` property storing `0.1` differs from the `F64` literal `0.1`, while `0.5`
 compares exactly. Signed integers and `U64` compare without losing precision.
-GQ orders `-0.0` below `0.0`, unequal, also in grouping, `distinct`, `min` and `max`. Integer zero equals
+GQ orders `-0.0` below `0.0` and finds them unequal; grouping, `distinct`, `min` and `max` do the same, also for a float inside a list. Integer zero equals
 `0.0`, so `delete P where n = -0.0` leaves an integer zero in place.
 For integer properties, `x in [a, b]` and `[a, b] contains x` compare each numeric
 literal as in `x = a or x = b`. Thus `$p.n in [9007199254740993, 0.5]` skips
@@ -204,7 +204,7 @@ its alias or expression (`$p.name` gives `p.name`); duplicates are refused (`T25
 Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`; `avg`
 uses a floating-point accumulator. `min` and `max` accept numeric, `String`,
 `Bool`, `Date`, or `DateTime` columns and keep their type (false before true,
-dates chronologically). With no matches, an aggregate-only return gives one row
+dates chronologically). Aggregates skip nulls, so `min` and `max` are null only when every value is; rows whose group value is null form one group. With no matches, an aggregate-only return gives one row
 (`count` 0, the rest null); a return that also projects a group value gives no rows.
 
 A bare node returns one object with `@id` and every property except `Blob` and
