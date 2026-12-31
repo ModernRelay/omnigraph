@@ -309,6 +309,13 @@ mod tests {
             ("rules_version", u32::MAX),
             ("semantics_version", u32::MAX),
             ("replay_version", 1),
+            // Rules 2 kept the scan of every traversal end and took only a
+            // scan as the read of a node binding.
+            ("rules_version", 2),
+            // Rules 3 and 4 name catalogues that builds outside this tree
+            // wrote; neither is this one.
+            ("rules_version", 3),
+            ("rules_version", 4),
             // A v2 plan may have rounded a list member before narrowing (#1650).
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.
