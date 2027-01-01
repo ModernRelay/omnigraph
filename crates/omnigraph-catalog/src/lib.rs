@@ -1228,29 +1228,66 @@ impl CollectorBranch {
     }
 
     /// The manifests of the listed `versions`, in the order given, as many at once as
-    /// the store's I/O parallelism allows (8 on a local store, 64 on object storage). A
-    /// manifest whose body names another version than its path is refused:
-    /// `checkout_version` does not compare them, and a caller keyed by the body's
-    /// number would lose the listed version.
+    /// the store's I/O parallelism allows (8 on a local store, 64 on object storage).
+    /// Reads each listed location directly via `list_manifest_locations` + `read_manifest`
+    /// with its recorded size (one GET, zero HEADs, #1095), falling back to
+    /// `open_exact_manifest_version` if a requested version is absent from the listing.
+    /// A manifest whose body names another version than its path is refused.
     pub async fn read_versions(&self, versions: &[u64]) -> Result<Vec<lance::dataset::Version>> {
         use futures::{StreamExt, TryStreamExt};
-        let concurrency = self
+        if versions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self
             .dataset
             .object_store(None)
             .await
-            .map_err(OmniError::storage)?
-            .io_parallelism();
+            .map_err(OmniError::storage)?;
+        let concurrency = store.io_parallelism().max(1);
+        let listed: HashMap<u64, lance_table::io::commit::ManifestLocation> = self
+            .dataset
+            .commit_handler()
+            .list_manifest_locations(&self.dataset.branch_location().path, &store, false)
+            .map_ok(|location| (location.version, location))
+            .try_collect()
+            .await
+            .map_err(OmniError::storage)?;
         futures::stream::iter(versions.iter().copied())
-            .map(|version| async move {
-                let dataset = retention::open_exact_manifest_version(
-                    &self.dataset,
-                    self.dataset.manifest().branch.as_deref(),
-                    version,
-                )
-                .await?;
-                Ok(dataset.version())
+            .map(|version| {
+                let store = store.clone();
+                let location = listed.get(&version).cloned();
+                async move {
+                    let Some(location) = location else {
+                        let dataset = retention::open_exact_manifest_version(
+                            &self.dataset,
+                            self.dataset.manifest().branch.as_deref(),
+                            version,
+                        )
+                        .await?;
+                        return Ok(dataset.version());
+                    };
+                    let manifest = lance_table::io::manifest::read_manifest(
+                        &store,
+                        &location.path,
+                        location.size,
+                    )
+                    .await
+                    .map_err(OmniError::storage)?;
+                    lance_table::feature_flags::ensure_can_read_manifest(&manifest)
+                        .map_err(OmniError::storage)?;
+                    if manifest.version != version {
+                        return Err(OmniError::manifest_internal(format!(
+                            "__manifest version {version} holds a manifest of version {}",
+                            manifest.version
+                        )));
+                    }
+                    migrations::guard_metadata(&manifest.schema.metadata)?;
+                    let mut out = lance::dataset::Version::from(&manifest);
+                    out.manifest_size = location.size;
+                    Ok(out)
+                }
             })
-            .buffered(concurrency.max(1))
+            .buffered(concurrency)
             .try_collect()
             .await
     }

@@ -790,9 +790,11 @@ the manifests it retains and those of the selected merge bases, which
 `retained_merge_bases` pins even when the policy prunes them. `--older-than`
 retains every `__manifest` version newer than the cutoff. It reads the commit
 time of each version that the newest-N, HEAD and branch-base rule leaves
-undecided through `Dataset::checkout_version` (a HEAD and a GET each), as many
-at once as the store's `io_parallelism` allows, and no other: Lance stamps a
-manifest with its writer's clock, so the times are not monotonic in the version.
+undecided via `CommitHandler::list_manifest_locations` and
+`lance_table::io::manifest::read_manifest` with the listed size (one GET and
+zero HEADs each), as many at once as the store's `io_parallelism` allows, and
+no other: Lance stamps a manifest with its writer's clock, so the times are not
+monotonic in the version.
 Each is classified under its listed number, and a body naming another version is
 refused. A manifest the run reads must decode or the plan fails; one it prunes
 unread is not checked, since its pins are not roots either way.

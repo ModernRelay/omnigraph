@@ -1,0 +1,1 @@
+- Read undecided `__manifest` versions in `CollectorBranch::read_versions` via `list_manifest_locations` and sized `read_manifest` (one `GET`, zero `HEAD`s per version) (#1095).
