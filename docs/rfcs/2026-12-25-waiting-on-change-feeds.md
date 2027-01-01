@@ -7,7 +7,7 @@ implementation: not-started
 authors:
   - MR Engineering
 created: 2026-12-25
-updated: 2026-12-31
+updated: 2027-01-01
 discussion: null
 supersedes: []
 superseded_by: []
@@ -25,7 +25,7 @@ blocked_on:
 
 A consumer installs state once and then reads what changed. Propose `changes baseline` and `changes read`. Both produce a durable cursor at completion. Waiting changes when a read returns. It creates no subscription and requires no new recovery procedure. A connector can already install a baseline and continue by cursor over [today's polling interface](../user/branching/changes.md). The guarded query handoff and server wait need transport changes.
 
-Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:1–2, read:5–7, read:11–12, write:2–3 and write:5–7. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. This draft proposes semantics for conditions over changed entities. The served language and durable write identity (G7) remain open. Keep G14 open for unordered limits and D10 for groups tied on their sort keys. No storage format or shipped behavior changes in this draft.
+Contract ([the contract](../dev/contract.md)). Targets E1–E7, read:1–2, read:5–7, read:11–12, write:2–3, write:5–7, read+reclaim and reclaim:1. A waiting read selects its answer at the final successful probe within the request. This needs an explicit timing rule alongside head at start in Definitions. It covers progress under existing filters. Waiting for a matching change in read:8 and G10 still requires a client loop. This draft proposes semantics for conditions over changed entities. The served language and durable write identity (G7) remain open. Keep G14 open for unordered limits and D10 for groups tied on their sort keys. No storage format or shipped behavior changes in this draft.
 
 ## Motivation
 
@@ -120,11 +120,13 @@ Represent the outcomes as a union in the SDK and a discriminated-by-presence `on
 
 A unique mark in history can prove the write landed. To prove absence, establish that the attempt can no longer land and check every commit since the last known head on the original graph and branch lifetime. The mark must be one that any successful execution would leave. [Native recovery](https://github.com/ModernRelay/omnigraph/pull/1840) would exclude late arrival from earlier admissions once the branch is settled. A filtered or incomplete result, a recreated branch or a possible no-op can leave the outcome unknown. Never resend a write on an empty poll alone. Request identity remains open (G7).
 
-An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect the accepted page through its final batch. The next page can encounter reclamation. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
+An idle waiter holds no snapshot. On wake, admit a new physical read under the same request policy and check retention again. Protect each admitted block through the last use of its inputs. Cleanup can take effect before the next block, even on the same page. A cursor, a continuation and a sleeping waiter confer no retention rights. Under [today’s cleanup rules](../user/operations/maintenance.md), drain external readers and prevent new reads during cleanup, including wakeups that could begin another page. Preserve read+reclaim as the target and G13 as the process limitation.
 
-**Retained changes.** Keep the evidence needed to verify both endpoints of [each retained interval](#historical-branch-checks-after-a-flush). After opening the tables, verify each named endpoint against the captured branch lifetime. An unexpected failure to verify a retained endpoint must stop the poll without advancing progress. It proves neither release nor catch-up.
+**Retained changes.** After the branch checks, admit a block by checking its first parent and child against one [completed release](2026-11-26-graph-writes-through-one-log.md#cleanup-authority). Protect both inputs before allowing a concurrent sweep to proceed. Apply the same test to a resumed partial block and to an empty change. A preparation preserves the previous decision. If the accepted catalog shows no completed release yet, cleanup excludes nothing. If the reader cannot establish that state or recover a referenced decision, fail the poll without returning progress. If either endpoint was released, return the completed prefix with its cursor, or a gap if the block is first. Apply this rule at every admission. Reuse the decision only while it is [known to remain current](#when-a-released-change-still-reads).
 
-**Cost of a poll (E5).** `max_commits` bounds the forward walk for delivery. Budget [capturing the cut](#what-an-empty-poll-reads) separately, including branch resolution, history reads and the first-parent index. Count this work on the first check and each recheck against the same deadline. Reuse a cut only after establishing that its complete accepted incarnation still applies. When a branch advances, reuse first-parent links only within the same graph and branch lifetime after proving how the new cut joins them. Check retention again before delivery. Budget retained state across waiters. Charge key selection, decoded images, retained batches and speculative reads to the active poll. [Combine lookups](#recovering-the-previous-image) only within the authorized range, commit limit and remaining work and memory budgets. Prefetch never advances a continuation. On exhaustion refuse the operation. An unfinished search proves neither absence nor catch-up.
+Keep the evidence needed to verify both endpoints of [each retained interval](#historical-branch-checks-after-a-flush). After opening the tables, verify each named endpoint against the captured branch lifetime. An unexpected failure to verify a retained endpoint must stop the poll without advancing progress. It proves neither release nor catch-up.
+
+**Cost of a poll (E5).** `max_commits` bounds the forward walk for delivery. Budget [capturing the cut](#what-an-empty-poll-reads) separately, including branch resolution, history reads and the first-parent index. Count this work on the first check and each recheck against the same deadline. Reuse a cut only after establishing that its complete accepted incarnation still applies. When a branch advances, reuse first-parent links only within the same graph and branch lifetime after proving how the new cut joins them. Budget the retention check and acquisition of both pins at each block admission. Finish an admitted block under its existing protection. Budget retained state across waiters. Charge key selection, decoded images, retained batches and speculative reads to the active poll. [Combine lookups](#recovering-the-previous-image) only within the authorized range, commit limit and remaining work and memory budgets. Prefetch never advances a continuation. On exhaustion refuse the operation. An unfinished search proves neither absence nor catch-up.
 
 ### Wait admission and cancellation
 
@@ -474,6 +476,32 @@ Use the [two-spill prototype](2026-11-26-graph-writes-through-one-log.md#linked-
 
 All three selectors agreed on the boundary. The 1,782 successful reads returned the expected parent, child, rows, final cursor and catch-up flag. Each resumed page finished exactly the original pair of rows. All 5,154 gaps named the correct next commit and returned the input cursor only for a cursor request. These are immediate engine reads on local files. Repeat across wait, wakeup and transport pagination before enabling the proposed interface.
 
+#### When a released change still reads
+
+**read:5, read+reclaim, reclaim:1, G13.** On the manifest chain keep the newest three of 18 inserts. Incidental file retention changes what [today's poll](../../crates/omnigraph/src/changes/feed.rs) can return. An open stream protected the files for commit 1 and another protected commit 2. A new poll after 1 returned 2 even though the [completed decision](../../crates/omnigraph-catalog/src/cleanup_release.rs) excluded both and a fork at either refused. Finish the second stream and sweep again. The same cursor now reported a gap at 2. Both streams finished with the exact original rows. [The WAL trials](2026-11-26-graph-writes-through-one-log.md#what-survives-a-release) use the same build.
+
+**No open readers.** Publish twelve empty loads after a nonempty seed. Each advances the graph commit and leaves all 64 rows in place. Keep three commits and restart. Every one of the twelve blocks still read. With an insert at each step except 2, 5, 8 and 11, the engine returned blocks 2, 5, 8, 11 and 12. Only 11 and 12 still had both endpoints. A cursor and an explicit start agreed on main and on a named branch, unfiltered, filtered to edges or filtered to deletes. Checking the completed decision first returned just 11 and 12 in both workloads. This matters even for a consumer that would receive zero rows.
+
+**Cleanup between blocks.** Append three rows per commit. Hold the seed and commits 1, 2, 3 and 15 open. Pause a poll after it admits and completes block 1, finish cleanup and ask for the rest. Separately try each of the 18 changes from a saved cursor, an explicit start and a token after its first row. Repeat on both branches. The three selectors agreed at every position.
+
+| Prototype admission rule | Blocks delivered on a fresh one-block request | Last block in the paused poll | Decision loads for 18 uninterrupted blocks / across cleanup |
+|---|---|---:|---:|
+| Open the files | 1–3, 16–18 | 3 | 0 / 0 |
+| Check each child | 16–18 | 1 | 18 / 2 |
+| Check both endpoints against the poll’s initial decision | 17–18 | 3 | 1 / 1 |
+| Reload for each pair | 17–18 | 1 | 18 / 2 |
+| Reuse until a local sweep takes exclusive access | 17–18 | 1 | 1 / 2 |
+
+The last variant replaced a process-local marker under the [existing sweep gate](../../crates/omnigraph/src/db/write_queue.rs). Each admission checked it under the shared gate before pinning its inputs. The counts measure calls to load the decision. A call can require several storage requests. The test used immediate engine polls on local files. It leaves served waits and cross-process exclusion open.
+
+**Cleanup during admission.** Stop a poll for block 2 after checking the decision and before acquiring either pin. The collector's request for exclusive access waited. After the poll pinned both snapshots and released the shared gate, the sweep ran before the poll read the rows. Both snapshots survived. A fresh poll from the same cursor already got a gap at 2. The admitted poll returned the three rows, or the remaining two on a page token, with a cursor after 2. It stopped before 3.
+
+Cancel before pinning and the first sweep removes both old pins. Cancel after pinning, or finish normally, and the next sweep removes them. All eight schedules agreed on main and a named branch. The shared gate only needs to cover the decision and pin acquisition here. The pins must outlive the gate.
+
+**Can an older change survive below the floor?** Keep the newest three of 18 commits and create two real forks. With forks at 2 and 3, the collector retained both bases. The prototype admitted changes 3, 17 and 18. Move the second fork to 4 in a fresh run. Both forks still exported their exact rows, but only 17 and 18 were readable as changes. Change 4 needed the released parent at 3. A single low watermark would lose the first case. Treating the interval between retained bases as readable would invent the missing history in the second.
+
+The other writer exited before cleanup. On main and a named branch, try all 18 positions by cursor, explicit start and partial page token. Check with a reader holding 1, after it finished all 67 rows and a second sweep ran, and after restart. All 648 starts agreed with the completed decision for the two endpoints. The reader's pin never made change 2 eligible.
+
 ### Destination measurements
 
 A local CLI experiment with Omnigraph 0.18.1 on macOS arm64 compared three existing paths. Each run began with a fresh keyed type containing a string and an integer. Each published one insert, one delete and the updates shown. All 72 runs checked every final row and one complete target block with the expected ids, operations and values. Times are median milliseconds from the first write command through target publication. They include CLI startup, branch creation and staging where applicable. Input materialization, journal I/O, source reads, verification and branch deletion are excluded.
@@ -565,3 +593,4 @@ The standalone adapter exercises baseline translation and explicit selectors ove
 - 2026-12-30. Test [complete rows and keyed patches](#loading-the-after-images) with an explicit null, a missing property, a delete and a replay. A repeated load can publish an empty change block.
 - 2026-12-30. Check the [observed branch lifetime](#capturing-the-query-and-resuming-its-feed) for a destination write. A replacement can refuse an old cursor while accepting a write conditioned on the original commit.
 - 2026-12-31. Require a total order for a reproducible [limited projection](#when-the-first-row-changes-without-a-commit). Even with an explicit sort by count, a change of plan can select a different tied group while the cursor stays put.
+- 2027-01-01. Check the completed release at [each block admission](#when-a-released-change-still-reads). A pinned file can outlive the right to start another read of the change.
