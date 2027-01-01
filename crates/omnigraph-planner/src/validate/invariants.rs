@@ -344,9 +344,10 @@ impl Requirements {
         Ok(())
     }
 
-    /// Every written binding is read with its type (a node by a scan or a
-    /// pushed-down count, an edge by the traversal naming it); every written
-    /// traversal runs once, in either orientation, and no other traversal runs.
+    /// Every written binding is read with its type (a node by a scan, a
+    /// pushed-down count or the traversal that ends on it, an edge by the
+    /// traversal naming it); every written traversal runs once, in either
+    /// orientation, and no other traversal runs.
     fn check_bindings(&self, plan: &PhysicalPlan, nodes: &[NodeId]) -> Result<(), ValidationError> {
         for (name, bound) in &self.bindings {
             let found = nodes.iter().any(|id| match (plan.node(*id), bound) {
@@ -358,6 +359,18 @@ impl Requirements {
                 ) => {
                     spec.binding.as_deref() == Some(name.as_str())
                         && spec.table.node_type_name() == Some(type_name.as_str())
+                }
+                // A traversal binds its destination by identity, of the type
+                // every edge it follows ends on, when the query reads nothing
+                // more of it (`projection_pushdown` then drops its scan). A
+                // binding the query reads a column of needs the scan.
+                (
+                    Some(PhysicalNode::Expand { dst, dst_type, .. }),
+                    BoundVariable::Node { type_name },
+                ) => {
+                    dst == name
+                        && dst_type == type_name
+                        && !self.read_beyond_identity.contains(name)
                 }
                 (
                     Some(PhysicalNode::Expand {

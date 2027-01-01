@@ -158,7 +158,10 @@ multi-hop fan-out is:
   downstream `Limit` that stops reading cancels the producer (the `Expand` row
   of [the operator table](#v2-plan-lowering-one-node-one-operator));
 - narrow rows: `projection_pushdown` reads only the columns the tree uses
-  before destination rows are repeated per edge, and `late_materialization`
+  before destination rows are repeated per edge, and drops a traversal end's
+  dependent scan when nothing reads more of that binding than its id
+  ([reading a traversal's destination](#reading-a-traversals-destination));
+  `late_materialization`
   moves return-only columns to a `HydrateColumns` node above a root `Limit` in
   a plan without an `Aggregate` ([filters and pushdown](#filters-and-pushdown));
 - set semantics: an unbound traversal returns each endpoint pair once, and
@@ -213,7 +216,13 @@ version must be regenerated before replay. The replay envelope around a plan
 carries its own version, `REPLAY_VERSION` (`validate/replay.rs`). It moves
 when a field of the envelope changes meaning, a field of the plan it nests
 under an unchanged `BOUND_PLAN_VERSION` among them, and an envelope of another
-version asks for the query again.
+version asks for the query again. The envelope also records `RULES_VERSION`,
+the catalogue of checks and rewrite rules its plan was accepted under. It
+moves when a rewrite or a check changes which plans acceptance takes for one
+query, with no change to the envelope's fields: a reader of another version
+then asks for the query again before it decodes the plan, instead of calling
+a plan it cannot judge invalid evidence. `SEMANTICS_VERSION` moves when one
+recorded plan would evaluate to other rows.
 
 ### Expand path selection
 
@@ -473,9 +482,10 @@ tie-break);
 the projected node object's members (never a `Blob` or `Vector` column) for
 a bare `$var` or a binding nothing references, the fail-open of #564 and
 #704; every property an expression or a pushed filter names, a `Vector`
-column included when one names it; `count($var)` demands the identity alone. An unused expansion destination
-keeps only identity and key columns. Hydration passes this projection to Lance
-before duplicating destination rows per edge.
+column included when one names it; `count($var)` demands the identity alone. An expansion destination
+read for a property keeps identity, key and the named columns, and hydration passes this projection to Lance
+before duplicating destination rows per edge. One read for nothing but its
+id has no scan ([reading a traversal's destination](#reading-a-traversals-destination)).
 Limits remain above destination hydration and filtering; no expansion cap
 can discard candidates before those operators decide which rows survive.
 
@@ -543,7 +553,50 @@ by `engine/scan.rs`, `engine/graph.rs`, `engine/expr.rs` and
 | `Limit` (`Page` in explain JSON) | `LimitExec`: passes batches and cuts the last one at the bound; a limit of zero executes nothing below it | omnigraph |
 | `Aggregate` | `AggregateExec` (`Single`) with the group keys and aggregate arguments as `GqProjectionExpr`s over the wide batch (the compiler stores `AggSignature`, the planner selects `AggregateSpec`, and lowering executes it; integer `sum` uses a `Decimal128(38,0)` accumulator and converts the total once to `Float64`; `avg` and floating-point `sum` use `Float64`); `count($v)` counts the identity column; DataFusion emits group keys before aggregate leaves. An upper `Projection` computes the public results from those columns; without one, `run_plan` restores return order through `lower::in_order` | DataFusion |
 
-A traversal's destination is reached one of two ways, chosen when the
+### Reading a traversal's destination
+
+`projection_pushdown` drops the dependent scan of an `Expand`'s destination
+(`elide_endpoint_scans`) when the tree reads no column of that binding but
+its id (`count($m)`, `$m.@id`, a sort or tie-break on it, a further hop from
+it, a block's key) and the scan carries no pushed filter, fragment scope or
+access path. The `Expand` already emits `<binding>.<id>`, the column the scan
+would have produced. The scan is an inner join on that id, and it would keep
+every row once: every edge's end exists at the snapshot the edge is read
+from, under an id its table holds once, and is of the end's type (contract
+`E3`, `write:6`, `merge:3`; every write route derives its endpoint and
+retained-edge checks from the schema in `omnigraph_compiler::ir::checks_for`,
+and a write prepared before another moved the head prepares again). So the
+rows, their multiplicity and their order are the `Expand`'s. The rule reads
+the plan's own demand and no statistic, so it holds for either direction, a
+selection, a hop range and a block's inner tree alike. A property, a whole
+node, or a pushed filter of the end keeps its scan: a filter on the end's id
+that `predicate_pushdown` placed on the scan keeps it too. With no scan the
+read asks for no property of the end, so at an earlier commit it answers
+across a rename of the end's type or key since (`read:3`); a scan that stays
+projects the key and refuses there when the key was renamed.
+
+What follows from a plan with no scan of a binding: plan acceptance takes
+the `Expand` as that binding's read when its `dst` and `dst_type` are the
+binding's and no expression of the query, in any scope, reads more of the
+binding than its id (`Requirements::read_beyond_identity`, derived from the
+lowering, never from the plan), so a saved or edited plan that drops the scan
+of an end the query reads is still refused (`binding identity`); a block's
+key-set tree is built without the
+scan and never roots at such a binding (`key_set.rs`); the bulk CSR degree
+check reads the `Expand` directly (`bulk_row_count`); and no `access_path`
+decision is made or recorded for the binding, so a pin naming it is not
+taken. Nothing here answers a projected count from the CSR degree: the
+`Expand` still reads the edge rows.
+
+The rewrite and the changed check are rules version 5 (`RULES_VERSION`). A
+version 2 reader takes only a scan as a node binding's read, so it would call
+a plan without the scan invalid evidence; a version 5 reader would take a
+version 2 plan under checks it was not accepted by. Each therefore refuses
+the other's envelope as replan-required. The envelope's fields, the bound
+plan's shape and what a given plan evaluates to are unchanged, so
+`REPLAY_VERSION`, `BOUND_PLAN_VERSION` and `SEMANTICS_VERSION` stay.
+
+A traversal's destination that keeps its scan is reached one of two ways, chosen when the
 planner lowers a `TableScan` with an input (pass `access_path`). `id_lookup`
 is a dependent `Scan` (`id_restriction=input`; explain prints `access:
 id_lookup`): `ScanExec` over its input, one Lance read per slice of at most
@@ -1141,7 +1194,9 @@ aggregate return, `validate/returns.rs` checks a `Projection` directly above
 types, and each aggregate operand reached through an `AliasRef` must match
 the typed lowering. Ambiguous or unused intermediate columns are refused.
 The declaration supplies only which return items and order key are the
-written score calls. The checks: binding identity and traversal
+written score calls. The checks: binding identity (a node by its scan, or by
+the traversal that ends on it when the query reads only its id,
+[reading a traversal's destination](#reading-a-traversals-destination)) and traversal
 identity (endpoints, edge selection, direction, endpoint types, hop bounds),
 search identity and its declared approximation, eligibility in both
 directions (every lowered conjunct is tested, checked per `rrf` arm since

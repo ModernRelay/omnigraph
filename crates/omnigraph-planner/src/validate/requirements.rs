@@ -21,6 +21,8 @@ use omnigraph_compiler::types::ExprType;
 
 use super::budget::Budget;
 use super::{AcceptInput, ValidationError};
+use crate::logical::IDENTITY_MEMBER;
+use crate::optimizer::reads_of_expr;
 use crate::physical::RankKind;
 
 /// The canonical id of a node keyed by one String property, as every write
@@ -144,6 +146,10 @@ pub struct Requirements {
     pub(crate) limit: Option<u64>,
     /// Whether the rows are groups: an aggregate return or `return distinct`.
     pub(crate) aggregate: bool,
+    /// The bindings some expression of the query, in any scope, reads more
+    /// of than their identity: a property other than the id, or the whole
+    /// node. A traversal binds its end without a scan only outside this set.
+    pub(crate) read_beyond_identity: HashSet<String>,
 }
 
 impl Requirements {
@@ -301,6 +307,7 @@ impl Requirements {
             .as_ref()
             .and(decl.order_clause.first())
             .map(|key| key.expr.clone());
+        let read_beyond_identity = read_beyond_identity(input, budget)?;
         Ok(Self {
             bindings: types
                 .bindings()
@@ -322,8 +329,61 @@ impl Requirements {
             ordered: !ir.order_by.is_empty(),
             limit: ir.limit,
             aggregate: grouped,
+            read_beyond_identity,
         })
     }
+}
+
+/// The bindings the query's expressions read beyond their identity, over the
+/// whole lowering: every filter of every scope (a block's inner pipeline and
+/// aggregate argument included), the return items and the order keys.
+fn read_beyond_identity(
+    input: &AcceptInput<'_>,
+    budget: &mut Budget,
+) -> Result<HashSet<String>, ValidationError> {
+    let ir = input.ir;
+    let mut reads = Vec::new();
+    let mut pending: Vec<&IROp> = ir.pipeline.iter().collect();
+    while let Some(op) = pending.pop() {
+        budget.visit(1)?;
+        match op {
+            IROp::NodeScan { filters, .. } => {
+                for filter in filters {
+                    reads_of_expr(filter, &mut reads);
+                }
+            }
+            IROp::Filter(filter) => reads_of_expr(filter, &mut reads),
+            IROp::Expand { dst_filters, .. } => {
+                for filter in dst_filters {
+                    reads_of_expr(filter, &mut reads);
+                }
+            }
+            IROp::AntiJoin {
+                inner, predicate, ..
+            } => {
+                if let Some(argument) = predicate.left.arg() {
+                    reads_of_expr(argument, &mut reads);
+                }
+                pending.extend(inner);
+            }
+        }
+    }
+    for projection in &ir.return_exprs {
+        reads_of_expr(&projection.expr, &mut reads);
+    }
+    for key in &ir.order_by {
+        reads_of_expr(&key.expr, &mut reads);
+    }
+    let id = input.catalog.system_columns.id;
+    Ok(reads
+        .into_iter()
+        .filter(|read| {
+            read.property
+                .as_deref()
+                .is_none_or(|property| property != IDENTITY_MEMBER && property != id)
+        })
+        .map(|read| read.binding)
+        .collect())
 }
 
 /// Whether `derived` is the identity equality the key narrowing adds to a

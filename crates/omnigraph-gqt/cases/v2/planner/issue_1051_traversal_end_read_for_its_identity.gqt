@@ -1,0 +1,414 @@
+# issue: 1051
+# red_on: 2026-12-31, main aa017ec2: rows pass; every plan read the end's table (Scan(input_ids) or HashJoin after Expand)
+# notes: A traversal's end that nothing reads more of than its identity has no scan: the Expand
+# notes: carries its id, and every edge's end exists at the snapshot it is read from. Counts keep
+# notes: the traversal's multiplicity (one row per endpoint pair, per edge row under an edge
+# notes: binding), in either direction, over a self-loop, a hop range, a selection and a cycle,
+# notes: on a branch and at an earlier commit. A property, a whole node or a pushed filter of the
+# notes: end keeps its scan, and a count of a property still skips its nulls.
+# notes: Store requests: cases/issue_1051_traversal_end_count_reads_no_end_table.gqt.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Person {
+    slug: String @key
+}
+node Artifact {
+    slug: String @key
+    state: String
+    note: String?
+}
+edge Mentions: Artifact -> Person
+edge Cites: Artifact -> Artifact
+edge Reviews: Artifact -> Artifact
+edge Knows: Person -> Person
+
+--- seed
+{"type":"Person","data":{"slug":"hub"}}
+{"type":"Person","data":{"slug":"other"}}
+{"type":"Person","data":{"slug":"lonely"}}
+{"type":"Artifact","data":{"slug":"a1","state":"open","note":"first"}}
+{"type":"Artifact","data":{"slug":"a2","state":"open"}}
+{"type":"Artifact","data":{"slug":"a3","state":"closed"}}
+{"type":"Artifact","data":{"slug":"a4","state":"open"}}
+{"edge":"Mentions","from":"a1","to":"hub"}
+{"edge":"Mentions","from":"a1","to":"hub"}
+{"edge":"Mentions","from":"a2","to":"hub"}
+{"edge":"Mentions","from":"a3","to":"hub"}
+{"edge":"Mentions","from":"a4","to":"other"}
+{"edge":"Cites","from":"a1","to":"a2"}
+{"edge":"Cites","from":"a2","to":"a3"}
+{"edge":"Cites","from":"a3","to":"a1"}
+{"edge":"Knows","from":"hub","to":"hub"}
+{"edge":"Knows","from":"hub","to":"other"}
+{"edge":"Knows","from":"other","to":"hub"}
+{"edge":"Knows","from":"other","to":"lonely"}
+{"edge":"Reviews","from":"a1","to":"a2"}
+{"edge":"Reviews","from":"a1","to":"a3"}
+
+--- query
+query inbound_pairs() {
+    match { $n: Person { slug: "hub" } $m mentions $n }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+pass projection_pushdown
+
+--- query
+query inbound_edge_rows() {
+    match { $n: Person { slug: "hub" } $m $e:mentions $n }
+    return { count($e.@id) as edges, count($m) as ends }
+}
+--- expect unordered
+{"edges":4,"ends":4}
+--- expect shape
+edges: I64
+ends: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query outbound_pairs() {
+    match { $a: Artifact { slug: "a1" } $a mentions $p }
+    return { count($p) as n }
+}
+--- expect unordered
+{"n":1}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query outbound_edge_rows() {
+    match { $a: Artifact { slug: "a1" } $a $e:mentions $p }
+    return { count($p) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query no_edges() {
+    match { $n: Person { slug: "lonely" } $m mentions $n }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":0}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query per_source() {
+    match { $n: Person $m mentions $n }
+    return { $n.slug, count($m) as n }
+}
+--- expect unordered
+{"n.slug":"hub","n":3}
+{"n.slug":"other","n":1}
+--- expect shape
+n.slug: String
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query self_loop() {
+    match { $n: Person { slug: "hub" } $n knows $m }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query either_direction() {
+    match { $n: Person { slug: "hub" } $n $e:<knows> $m }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query hop_range() {
+    match { $n: Person { slug: "hub" } $n knows{1,2} $m }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan => Expand
+pipeline 1: Expand => Aggregate after 0
+
+--- query
+query cycle_back_to_the_start() {
+    match {
+        $a: Person { slug: "hub" }
+        $a knows $b
+        $b knows $a
+    }
+    return { count($b) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand -> Expand -> Filter => Aggregate
+
+--- query
+query alternation_pairs() {
+    match { $a: Artifact { slug: "a1" } $a (cites | reviews) $c }
+    return { count($c) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query alternation_edge_rows() {
+    match { $a: Artifact { slug: "a1" } $a $e:(cites | reviews) $c }
+    return { count($c) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query wildcard_pairs() {
+    match {
+        $a: Artifact { slug: "a1" }
+        $c: Artifact
+        $a * $c
+    }
+    return { count($c) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query end_ids() {
+    match { $n: Person { slug: "hub" } $m mentions $n }
+    return { $m.@id as id }
+    order { $m.@id asc }
+    limit 2
+}
+--- expect ordered
+{"id":"a1"}
+{"id":"a2"}
+--- expect shape
+id: String
+--- expect plan
+pipeline 0: Scan -> Expand -> Projection => Sort
+
+--- query
+query distinct_end_ids() {
+    match { $n: Person { slug: "hub" } $m $e:mentions $n }
+    return distinct { $m.@id as id }
+}
+--- expect unordered
+{"id":"a1"}
+{"id":"a2"}
+{"id":"a3"}
+--- expect shape
+id: String
+
+--- query
+query through_an_unread_middle() {
+    match {
+        $n: Person { slug: "hub" }
+        $m mentions $n
+        $m cites $c
+    }
+    return { count($c) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand -> Expand => Aggregate
+
+--- query
+query count_block() {
+    match { $n: Person count { $m mentions $n } >= 3 }
+    return { $n.slug }
+}
+--- expect unordered
+{"n.slug":"hub"}
+--- expect shape
+n.slug: String
+--- expect plan
+pipeline 0: OuterReference -> Expand => AntiJoin(inner)
+
+--- query
+query filtered_end_keeps_its_scan() {
+    match {
+        $n: Person { slug: "hub" }
+        $m mentions $n
+        $m: Artifact { state: "open" }
+    }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":2}
+--- expect shape
+n: I64
+--- expect plan
+scan Artifact as $m: columns [__id, slug, state]
+scan Artifact as $m: filter reads [m.state]
+
+--- query
+query end_property_keeps_its_scan() {
+    match { $n: Person { slug: "hub" } $m mentions $n }
+    return { $m.slug }
+    order { $m.slug }
+}
+--- expect ordered
+{"m.slug":"a1"}
+{"m.slug":"a2"}
+{"m.slug":"a3"}
+--- expect shape
+m.slug: String
+--- expect plan
+scan Artifact as $m: columns [__id, slug]
+
+--- query
+query end_property_count_skips_nulls() {
+    match { $n: Person { slug: "hub" } $m $e:mentions $n }
+    return { count($m) as ends, count($m.note) as notes }
+}
+--- expect unordered
+{"ends":4,"notes":2}
+--- expect shape
+ends: I64
+notes: I64
+--- expect plan
+scan Artifact as $m: columns [__id, slug, note]
+
+--- query
+query whole_end_keeps_its_scan() {
+    match { $n: Person { slug: "other" } $m mentions $n }
+    return { $m }
+}
+--- expect unordered
+{"m":{"@id":"a4","slug":"a4","state":"open"}}
+--- expect shape
+m: Artifact
+--- expect plan
+scan Artifact as $m: columns [__id, slug, state, note]
+
+--- mutate
+query edge_to_a_missing_node() { insert Mentions { from: "ghost", to: "hub" } }
+--- expect error: 'ghost' not found in Artifact
+
+--- mutate
+query edge_from_a_missing_node() { insert Mentions { from: "a1", to: "ghost" } }
+--- expect error: 'ghost' not found in Person
+
+--- mutate
+query one_more() {
+    insert Artifact { slug: "a5", state: "open" }
+    insert Mentions { from: "a5", to: "hub" }
+}
+--- expect affected: nodes=1 edges=1
+--- bind commit $five
+
+--- mutate
+query drop_a2() { delete Artifact where slug = "a2" }
+--- expect affected: nodes=1 edges=4
+
+--- query
+query after_the_delete() {
+    match { $n: Person { slug: "hub" } $m mentions $n }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":3}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query snapshot: $five
+query before_the_delete() {
+    match { $n: Person { slug: "hub" } $m mentions $n }
+    return { count($m) as n }
+}
+--- expect unordered
+{"n":4}
+--- expect shape
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- mutate branch: side from: main
+query one_more_on_the_side() {
+    insert Artifact { slug: "s1", state: "open" }
+    insert Mentions { from: "s1", to: "hub" }
+    insert Mentions { from: "s1", to: "lonely" }
+}
+--- expect affected: nodes=1 edges=2
+
+--- query branch: side
+query on_the_branch() {
+    match { $n: Person $m mentions $n }
+    return { $n.slug, count($m) as n }
+}
+--- expect unordered
+{"n.slug":"hub","n":4}
+{"n.slug":"other","n":1}
+{"n.slug":"lonely","n":1}
+--- expect shape
+n.slug: String
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate
+
+--- query
+query on_main_beside_the_branch() {
+    match { $n: Person $m mentions $n }
+    return { $n.slug, count($m) as n }
+}
+--- expect unordered
+{"n.slug":"hub","n":3}
+{"n.slug":"other","n":1}
+--- expect shape
+n.slug: String
+n: I64
+--- expect plan
+pipeline 0: Scan -> Expand => Aggregate

@@ -506,6 +506,11 @@ query likes_nothing() {
     match { $p: Person not { $p likes $d } }
     return { $p.name }
 }
+query count_liked() {
+    match { $p: Person $p likes $d }
+    return { $p.name, count($d) as n }
+    order { $p.name }
+}
 query none_ordered() {
     match { $p: Person }
     return { $p.name }
@@ -828,6 +833,62 @@ async fn a_hash_join_traversal_replays_with_its_switches() {
     assert!(
         rows.iter().all(|row| row["attempts"][0]["drained"] == true),
         "a fully consumed run drains every operator: {rows:#?}"
+    );
+}
+
+/// A traversal end the query reads only for its identity has no scan in the
+/// saved plan, and that plan replays to the run's rows; a property of the end
+/// keeps its scan and replays too. Such a plan is valid only under the rules
+/// version that drops the scan: an envelope carrying the version of the
+/// writers that kept it asks for the query again instead of reaching
+/// acceptance.
+#[tokio::test]
+async fn a_traversal_end_read_for_its_identity_replays_without_its_scan_issue_1051() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = people(&dir).await;
+    let scans_of_the_end = |plan: &omnigraph_planner::BoundPlan| {
+        plan.plan
+            .live()
+            .filter(|(_, node)| {
+                matches!(node, PhysicalNode::Scan { spec, .. } if spec.binding.as_deref() == Some("d"))
+            })
+            .count()
+    };
+    let Replayed {
+        result,
+        plan,
+        envelope,
+        ..
+    } = replayed(&db, PEOPLE_QUERIES, "count_liked", &ParamMap::new()).await;
+    assert_eq!(
+        result,
+        [
+            serde_json::json!({"p.name": "ann", "n": 2}),
+            serde_json::json!({"p.name": "bob", "n": 1}),
+        ]
+    );
+    assert_eq!(scans_of_the_end(&plan), 0, "{:#?}", plan.plan);
+
+    let titles = replayed(&db, PEOPLE_QUERIES, "liked", &ParamMap::new()).await;
+    assert_eq!(titles.result.len(), 3);
+    assert_eq!(scans_of_the_end(&titles.plan), 1, "{:#?}", titles.plan.plan);
+
+    let mut earlier: Value = serde_json::from_slice(&envelope).unwrap();
+    assert_eq!(earlier["rules_version"], 5);
+    earlier["rules_version"] = serde_json::json!(2);
+    let error = db
+        .replay_bound_plan(
+            ReadTarget::branch("main"),
+            &serde_json::to_vec(&earlier).unwrap(),
+        )
+        .await
+        .err()
+        .expect("rules version 2 must ask for the query again");
+    assert!(
+        matches!(&error, OmniError::Manifest(manifest) if manifest.kind == ManifestErrorKind::Conflict)
+            && error.to_string().contains("rules_version")
+            && error.to_string().contains("Please resubmit the query"),
+        "{error}"
     );
 }
 

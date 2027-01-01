@@ -15,7 +15,7 @@ use super::*;
 use crate::fixture_bounds::BOUNDS;
 use crate::logical::{ColumnRef, IDENTITY_MEMBER};
 use crate::operation::TableRef;
-use crate::physical::{PhysicalNode, PhysicalPlan};
+use crate::physical::{PhysicalNode, PhysicalPlan, ScanInput};
 use crate::source::{MemorySource, NodeTypeSpec};
 
 #[path = "../../../omnigraph-formats/tests/specimen/mod.rs"]
@@ -725,6 +725,149 @@ fn a_scan_of_another_binding_fails_binding_identity() {
     }
     let (check, _) = fixture.refused(plan);
     assert_eq!(check, "binding identity");
+}
+
+/// A count of a traversal's end, which reads its identity alone.
+const END_COUNT: &str =
+    "query q() { match { $d: Doc { slug: \"a\" } $e cites $d } return { count($e) as n } }";
+
+/// A read of a property of a traversal's end.
+const END_TITLES: &str = "query q() { match { $d: Doc $d cites $e } return { $d.slug, $e.title } }";
+
+/// A traversal's end the query reads only for its identity has no scan: the
+/// `Expand` that ends on it binds it, and one ending on another type does not.
+#[test]
+fn an_end_read_for_its_identity_is_bound_by_its_traversal() {
+    let fixture = Fixture::new(
+        "query q() { match { $d: Doc $d cites $e } return { $d.slug, count($e) as n } }",
+        &[],
+    );
+    let plan = fixture.plan();
+    assert!(
+        node_ids(&plan, |node| {
+            matches!(node, PhysicalNode::Scan { spec, .. } if spec.binding.as_deref() == Some("e"))
+        })
+        .is_empty(),
+        "the end has no scan"
+    );
+    fixture
+        .accept(plan.clone())
+        .expect("the traversal binds its end");
+    let mut plan = plan;
+    for id in node_ids(&plan, |node| matches!(node, PhysicalNode::Expand { .. })) {
+        if let Some(PhysicalNode::Expand { dst_type, .. }) = plan.node_mut(id) {
+            *dst_type = "Other".to_string();
+        }
+    }
+    let (check, detail) = fixture.refused(plan);
+    assert_eq!(check, "binding identity", "{detail}");
+}
+
+/// A plan edited to drop the scan of an end the query reads a property of is
+/// refused: the traversal binds an end only for its identity.
+#[test]
+fn a_dropped_scan_of_a_read_end_is_refused() {
+    let fixture = Fixture::new(END_TITLES, &[]);
+    let mut plan = fixture.plan();
+    let scans = node_ids(&plan, |node| {
+        matches!(node, PhysicalNode::Scan { source: ScanInput::Dependent { .. }, spec, .. }
+            if spec.binding.as_deref() == Some("e"))
+    });
+    let [scan] = scans[..] else {
+        panic!("the fixture reads `$e` by one dependent scan: {scans:?}");
+    };
+    let Some(PhysicalNode::Scan {
+        source: ScanInput::Dependent { input },
+        ..
+    }) = plan.node(scan)
+    else {
+        unreachable!()
+    };
+    let expand = *input;
+    let saved = envelope_of(&fixture, END_TITLES);
+    plan.splice_out(scan, expand);
+    let (check, detail) = fixture.refused(plan.clone());
+    assert_eq!(check, "binding identity", "{detail}");
+
+    // The same edit arriving at the replay door under the current versions:
+    // the envelope decodes, and acceptance calls its plan invalid evidence.
+    // Only an envelope of another version asks for the query again.
+    let mut edited = saved;
+    edited.plan.plan = plan;
+    let decoded = decode_replay(&edited.to_bytes(), ValidationLimits::DEFAULT).unwrap();
+    let refusal = accept_replay(decoded, &fixture.input()).unwrap_err();
+    assert!(
+        matches!(&refusal, ReplayRefusal::InvalidEvidence { reason } if reason.contains("binding identity")),
+        "{refusal:?}"
+    );
+}
+
+/// The envelope of `query`'s accepted plan on `fixture`, as a run saves it.
+fn envelope_of(fixture: &Fixture, query: &str) -> ReplayEnvelope {
+    let accepted = fixture.accept(fixture.plan()).unwrap().bind(ValueTable {
+        params: Arc::new(fixture.params.clone()),
+        ..ValueTable::default()
+    });
+    ReplayEnvelope::new(
+        query,
+        "q",
+        accepted.bound().clone(),
+        accepted.evidence(),
+        catalog_digest(&fixture.catalog),
+    )
+}
+
+/// Rules version 5 drops the scan of a traversal end read only for its
+/// identity and lets the traversal bind it; version 2 kept the scan and took
+/// only a scan as a node's read. The fixture is the envelope a version 2
+/// writer (`aa017ec28194c63413a16ead006d9394a52d08d1`) saved for `END_COUNT`
+/// on this schema, unedited. Its plan holds the scan, and of its versions
+/// only the rules version differs from the current ones: it asks for the
+/// query again by that version, before its plan is read, instead of being
+/// taken under this version's checks. The plan this version saves for the
+/// same query has no such scan and reloads.
+#[test]
+fn an_envelope_saved_under_the_earlier_rules_asks_for_the_query_again() {
+    let earlier: &[u8] = include_bytes!("fixtures/rules_v2_traversal_end.replay.json");
+    let saved: serde_json::Value = serde_json::from_slice(earlier).unwrap();
+    assert_eq!(saved["query"]["source"], END_COUNT);
+    assert_eq!(saved["rules_version"], 2);
+    assert_eq!(saved["replay_version"], REPLAY_VERSION);
+    assert_eq!(saved["semantics_version"], SEMANTICS_VERSION);
+    assert_eq!(
+        saved["plan"]["bound_plan_version"],
+        crate::bound::BOUND_PLAN_VERSION
+    );
+    let saved_scans_of_the_end = saved["plan"]["body"]["plan"]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|slot| slot["node"] == "Scan" && slot["spec"]["binding"] == "e")
+        .count();
+    assert_eq!(saved_scans_of_the_end, 1, "the earlier plan scans the end");
+    assert_eq!(
+        decode_replay(earlier, ValidationLimits::DEFAULT).unwrap_err(),
+        ReplayRefusal::ReplanRequired {
+            reason: "rules_version plan.rules version 2 is unsupported for replay. \
+                     This operation reads 5. Please resubmit the query"
+                .to_string()
+        }
+    );
+
+    let fixture = Fixture::new(END_COUNT, &[]);
+    assert!(
+        node_ids(&fixture.plan(), |node| {
+            matches!(node, PhysicalNode::Scan { spec, .. } if spec.binding.as_deref() == Some("e"))
+        })
+        .is_empty(),
+        "the current plan has no scan of the end"
+    );
+    let current = envelope_of(&fixture, END_COUNT);
+    assert_eq!(current.rules_version, 5);
+    let decoded = decode_replay(&current.to_bytes(), ValidationLimits::DEFAULT).unwrap();
+    assert_eq!(decoded, current);
+    let replayed = accept_replay(decoded, &fixture.input()).unwrap();
+    assert_eq!(replayed.bound(), &current.plan);
 }
 
 #[test]

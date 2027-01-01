@@ -234,7 +234,7 @@ location = 'Nested("plan.replay")'
 locator = 'Json("rules_version")'
 lifetime = 'Immutable'
 width = 'u32'
-readers.2 = ["replay"]
+readers.5 = ["replay"]
 
 ["plan.semantics"]
 location = 'Nested("plan.replay")'

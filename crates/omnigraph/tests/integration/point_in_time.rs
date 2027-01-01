@@ -608,6 +608,232 @@ async fn historical_query_binds_properties_by_identity_not_name() {
     );
 }
 
+/// A traversal's end that a query reads only for its identity has no scan of
+/// the end's table, so the query asks for no property of it. At an earlier
+/// commit such a read answers through a rename of the end's type and of its
+/// key since: the edges and their ends are bound by identity, and the counts
+/// are that commit's. A read of the renamed key still refuses, and the end's
+/// own properties still come from its table at the head.
+#[tokio::test]
+async fn historical_traversal_end_read_for_its_identity_answers_across_renames_issue_1051() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(
+        Omnigraph::init(
+            uri,
+            "node Person { name: String @key }\n\
+             node Artifact {\n    slug: String @key\n    note: String?\n}\n\
+             edge Mentions: Artifact -> Person\n",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load(
+        "main",
+        concat!(
+            r#"{"type":"Person","data":{"name":"hub"}}"#,
+            "\n",
+            r#"{"type":"Artifact","data":{"slug":"a1","note":"first"}}"#,
+            "\n",
+            r#"{"type":"Artifact","data":{"slug":"a2"}}"#,
+            "\n",
+            r#"{"type":"Artifact","data":{"slug":"a3","note":"third"}}"#,
+            "\n",
+            r#"{"edge":"Mentions","from":"a1","to":"hub"}"#,
+            "\n",
+            r#"{"edge":"Mentions","from":"a1","to":"hub"}"#,
+            "\n",
+            r#"{"edge":"Mentions","from":"a2","to":"hub"}"#,
+            "\n",
+            r#"{"edge":"Mentions","from":"a3","to":"hub"}"#,
+        ),
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+    let before = version_main(&db).await.unwrap();
+    let before_snapshot = db.resolve_snapshot("main").await.unwrap();
+
+    let deleted = mutate_main(
+        &db,
+        "query drop() { delete Artifact where slug = \"a3\" }",
+        "drop",
+        &ParamMap::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((deleted.affected_nodes, deleted.affected_edges), (1, 1));
+    assert!(
+        db.apply_schema(
+            "node Person { name: String @key }\n\
+             node Document @rename_from(\"Artifact\") {\n    \
+                 code: String @key @rename_from(\"slug\")\n    note: String?\n}\n\
+             edge Mentions: Document -> Person\n",
+        )
+        .await
+        .unwrap()
+        .applied
+    );
+
+    const ENDS: &str = "query q() { match { $n: Person { name: \"hub\" } $m mentions $n } return { count($m) as n } }";
+    const EDGE_ROWS: &str = "query q() { match { $n: Person { name: \"hub\" } $m $e:mentions $n } \
+         return { count($m) as n } }";
+    const IDS: &str = "query q() { match { $n: Person { name: \"hub\" } $m mentions $n } \
+         return { $m.@id as id } order { $m.@id asc } }";
+    const NOTES: &str = "query q() { match { $n: Person { name: \"hub\" } $m mentions $n } \
+         return { count($m.note) as n } }";
+    const KEYS: &str = "query q() { match { $n: Person { name: \"hub\" } $m mentions $n } \
+         return { $m.code } order { $m.code asc } }";
+    let rows = |result: omnigraph_compiler::result::QueryResult| result.to_rust_json().unwrap();
+
+    // The head, under the renamed type and key: two ends, one of them twice.
+    for (source, expected) in [
+        (ENDS, serde_json::json!([{"n": 2}])),
+        (EDGE_ROWS, serde_json::json!([{"n": 3}])),
+        (IDS, serde_json::json!([{"id": "a1"}, {"id": "a2"}])),
+        // `a2` holds no note: a count of the property skips its null.
+        (NOTES, serde_json::json!([{"n": 1}])),
+        (
+            KEYS,
+            serde_json::json!([{"m.code": "a1"}, {"m.code": "a2"}]),
+        ),
+    ] {
+        let live = query_main(&db, source, "q", &ParamMap::new())
+            .await
+            .unwrap();
+        assert_eq!(rows(live), expected, "{source}");
+    }
+
+    // The earlier commit, through today's names: three ends, `a3` among them.
+    for (source, expected) in [
+        (ENDS, serde_json::json!([{"n": 3}])),
+        (EDGE_ROWS, serde_json::json!([{"n": 4}])),
+        (
+            IDS,
+            serde_json::json!([{"id": "a1"}, {"id": "a2"}, {"id": "a3"}]),
+        ),
+    ] {
+        let at_version = db
+            .run_query_at(before, source, "q", &ParamMap::new())
+            .await
+            .unwrap();
+        assert_eq!(rows(at_version), expected, "{source}");
+        let at_snapshot = db
+            .query(
+                ReadTarget::Snapshot(before_snapshot.clone()),
+                source,
+                "q",
+                &ParamMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows(at_snapshot), expected, "{source}");
+    }
+    let renamed_key = db
+        .run_query_at(before, KEYS, "q", &ParamMap::new())
+        .await
+        .expect_err("a read of the renamed key asks for a property across its rename");
+    assert!(
+        matches!(
+            renamed_key,
+            OmniError::Manifest(ref error)
+                if error.kind == ManifestErrorKind::BadRequest
+                    && error.message
+                        == "property 'code' of node type 'Document' is named 'slug' at this \
+                            snapshot; a historical query cannot read a property across a rename"
+        ),
+        "{renamed_key:?}"
+    );
+}
+
+/// An edge type's end is one node type by identity for the edge type's whole
+/// life, which is what lets a traversal stand for its end. A schema apply
+/// cannot point the edge at another type under the old name, and a type and
+/// its edge created again are new lifetimes: the head counts their edges
+/// alone, and a read at the earlier commit refuses instead of counting the
+/// earlier lifetime's edges toward ids the new node table also holds.
+#[tokio::test]
+async fn traversal_end_read_for_its_identity_never_adopts_another_lifetime_issue_1051() {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    const SCHEMA: &str = "node Person { name: String @key }\n\
+         node Artifact { slug: String @key }\n\
+         edge Mentions: Artifact -> Person\n";
+    let db = session(Omnigraph::init(uri, SCHEMA).await.unwrap());
+    db.load(
+        "main",
+        concat!(
+            r#"{"type":"Person","data":{"name":"hub"}}"#,
+            "\n",
+            r#"{"type":"Artifact","data":{"slug":"a1"}}"#,
+            "\n",
+            r#"{"edge":"Mentions","from":"a1","to":"hub"}"#,
+        ),
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+    let before = version_main(&db).await.unwrap();
+    const ENDS: &str = "query q() { match { $n: Person { name: \"hub\" } $m mentions $n } return { count($m) as n } }";
+    let ends = |result: omnigraph_compiler::result::QueryResult| result.to_rust_json().unwrap();
+
+    assert!(
+        db.apply_schema(
+            "node Person { name: String @key }\n\
+             node Paper @rename_from(\"Artifact\") { slug: String @key }\n\
+             edge Mentions: Paper -> Person\n",
+        )
+        .await
+        .unwrap()
+        .applied
+    );
+    let repointed = db
+        .apply_schema(
+            "node Person { name: String @key }\n\
+             node Paper { slug: String @key }\n\
+             node Artifact { slug: String @key }\n\
+             edge Mentions: Artifact -> Person\n",
+        )
+        .await
+        .expect_err("an edge keeps the end type it was created with");
+    assert!(
+        repointed
+            .to_string()
+            .contains("changing edge endpoints on 'Mentions' is not supported"),
+        "{repointed}"
+    );
+    let renamed = query_main(&db, ENDS, "q", &ParamMap::new()).await.unwrap();
+    assert_eq!(ends(renamed), serde_json::json!([{"n": 1}]));
+
+    assert!(
+        db.apply_schema("node Person { name: String @key }\n")
+            .await
+            .unwrap()
+            .applied
+    );
+    assert!(db.apply_schema(SCHEMA).await.unwrap().applied);
+    // The new `Artifact` holds the id the earlier lifetime's edge ended on.
+    db.load(
+        "main",
+        r#"{"type":"Artifact","data":{"slug":"a1"}}"#,
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+    let recreated = query_main(&db, ENDS, "q", &ParamMap::new()).await.unwrap();
+    assert_eq!(ends(recreated), serde_json::json!([{"n": 0}]));
+    let earlier_lifetime = db
+        .run_query_at(before, ENDS, "q", &ParamMap::new())
+        .await
+        .expect_err("an edge type created again must not adopt the earlier lifetime's rows");
+    assert!(
+        earlier_lifetime
+            .to_string()
+            .contains("edge type 'Mentions' does not exist at this snapshot"),
+        "{earlier_lifetime}"
+    );
+}
+
 #[tokio::test]
 async fn run_query_at_traversal_uses_historical_graph_index() {
     let dir = tempfile::tempdir().unwrap();
