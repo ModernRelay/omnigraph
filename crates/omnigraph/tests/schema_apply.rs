@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use omnigraph::db::{
     MergeOutcome, Omnigraph, PreparedSchemaApply, PreparedSchemaSettlement, ReadTarget,
-    SchemaApplyReconciliation, SchemaApplySettlement, SchemaNonPublicationProof,
+    SchemaApplyReconciliation, SchemaApplySettlement, SchemaNonPublicationProof, SnapshotId,
 };
 use omnigraph::error::{ManifestErrorKind, OmniError};
 use omnigraph::loader::LoadMode;
@@ -4761,4 +4761,134 @@ async fn issue_721_edge_property_promotes_to_required() {
     )
     .await
     .expect_err("an edge without why is refused");
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn issue_1493_historical_read_allows_promoted_required_property_with_zero_nulls() {
+    let v1 = "node Doc {\n    slug: String @key\n    title: String?\n}\n\
+              edge Cites: Doc -> Doc {\n    note: String?\n}\n";
+    let v2 = "node Doc {\n    slug: String @key\n    title: String\n}\n\
+              edge Cites: Doc -> Doc {\n    note: String\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, v1).await.unwrap());
+    db.load_jsonl(
+        "{\"type\":\"Doc\",\"data\":{\"slug\":\"a\",\"title\":\"Alpha\"}}\n\
+         {\"type\":\"Doc\",\"data\":{\"slug\":\"b\",\"title\":\"Beta\"}}\n\
+         {\"edge\":\"Cites\",\"from\":\"a\",\"to\":\"b\",\"data\":{\"note\":\"ok\"}}",
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let pre_promote = db
+        .list_commits(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|commit| commit.parent_commit_id.is_some())
+        .expect("commit after genesis")
+        .graph_commit_id;
+
+    let applied = db.apply_schema(v2).await.unwrap();
+    assert!(applied.supported && applied.applied);
+
+    let target = ReadTarget::Snapshot(SnapshotId::new(pre_promote));
+    let queries = r#"
+        query doc_title() {
+            match { $d: Doc }
+            return { $d.slug, $d.title }
+        }
+        query doc_whole() {
+            match { $d: Doc }
+            return { $d }
+        }
+        query edge_note() {
+            match { $a: Doc $b: Doc $a $e:cites $b }
+            return { $a.slug, $e.note, $b.slug }
+        }
+    "#;
+    assert_eq!(
+        db.query(target.clone(), queries, "doc_title", &params(&[]))
+            .await
+            .expect("historical read of non-null promoted property succeeds")
+            .num_rows(),
+        2
+    );
+    assert_eq!(
+        db.query(target.clone(), queries, "doc_whole", &params(&[]))
+            .await
+            .expect("historical whole-node read succeeds when promoted column has no nulls")
+            .num_rows(),
+        2
+    );
+    assert_eq!(
+        db.query(target, queries, "edge_note", &params(&[]))
+            .await
+            .expect("historical read of non-null promoted edge property succeeds")
+            .num_rows(),
+        1
+    );
+}
+
+#[tokio::test]
+#[cfg_attr(feature = "failpoints", serial_test::parallel)]
+async fn issue_1493_historical_read_refuses_null_in_promoted_property_with_manifest_error() {
+    let v1 = "node Doc {\n    slug: String @key\n    title: String?\n}\n";
+    let v2 = "node Doc {\n    slug: String @key\n    title: String\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = helpers::session(Omnigraph::init(uri, v1).await.unwrap());
+    db.load_jsonl(
+        "{\"type\":\"Doc\",\"data\":{\"slug\":\"a\"}}",
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let null_commit = db
+        .list_commits(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|commit| commit.parent_commit_id.is_some())
+        .expect("commit after genesis")
+        .graph_commit_id;
+
+    db.load_jsonl(
+        "{\"type\":\"Doc\",\"data\":{\"slug\":\"a\",\"title\":\"Backfilled\"}}",
+        LoadMode::Replace,
+    )
+    .await
+    .unwrap();
+    let applied = db.apply_schema(v2).await.unwrap();
+    assert!(applied.supported && applied.applied);
+
+    let target = ReadTarget::Snapshot(SnapshotId::new(null_commit));
+    let queries = r#"
+        query doc_title() {
+            match { $d: Doc }
+            return { $d.slug, $d.title }
+        }
+        query doc_slug_only() {
+            match { $d: Doc }
+            return { $d.slug }
+        }
+    "#;
+    assert_eq!(
+        db.query(target.clone(), queries, "doc_slug_only", &params(&[]))
+            .await
+            .expect("historical read of non-promoted columns succeeds even when title is null")
+            .num_rows(),
+        1
+    );
+    let err = db
+        .query(target, queries, "doc_title", &params(&[]))
+        .await
+        .expect_err("historical read of promoted column with null rows must fail");
+    assert!(
+        matches!(err, OmniError::Manifest { .. }),
+        "expected typed OmniError::Manifest, got: {err:?}"
+    );
+    let msg = err.to_string();
+    assert!(msg.contains("Doc") && msg.contains("title"), "{msg}");
 }

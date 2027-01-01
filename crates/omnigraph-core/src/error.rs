@@ -278,6 +278,15 @@ pub fn unwitnessed_graph_property_at_snapshot(table_key: &str, property: &str) -
     )
 }
 
+/// The pinned historical table version stores a now-required property as
+/// nullable and holds at least one null row.
+pub fn nullable_graph_property_at_snapshot(table_key: &str, property: &str) -> String {
+    format!(
+        "property '{property}' of {} is required now but nullable with null values at this snapshot",
+        graph_type_subject(table_key)
+    )
+}
+
 fn format_key_conflict(type_key: &str) -> String {
     format!("{} already has this id", graph_type_subject(type_key))
 }

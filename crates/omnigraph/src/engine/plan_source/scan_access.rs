@@ -46,7 +46,8 @@ pub(super) async fn index_split(source: &QuerySource<'_>, spec: &ScanSpec) -> Re
         source.params.shared(),
         source.catalog,
         columns.as_ref(),
-    )?;
+    )
+    .await?;
     let batch = lance_batch(batch_bytes_for_limit(source.memory_limit));
     let (plan, filter) = read.plan_inspected(batch, &source.planned).await?;
     inspect(&plan, &dataset, filter).await

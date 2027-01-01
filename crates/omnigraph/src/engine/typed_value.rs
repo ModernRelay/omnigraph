@@ -404,7 +404,7 @@ pub(super) fn check_output_schema(actual: &Schema, declared: &Schema, hidden: bo
 /// and a consumed property must be the declared property lifetime
 /// ([`stored_field`]); `contract_covers` is the view's
 /// `Snapshot::contract_covers` for `table`.
-pub(crate) fn check_stored_schema<'a>(
+pub(crate) async fn check_stored_schema<'a>(
     dataset: &Dataset,
     declared: &Schema,
     table: &str,
@@ -412,7 +412,8 @@ pub(crate) fn check_stored_schema<'a>(
     consumed: impl IntoIterator<Item = &'a str>,
 ) -> Result<()> {
     let stored = Schema::from(dataset.schema());
-    check_stored_fields(&stored, declared, table, contract_covers, consumed)
+    let promoted = check_stored_fields(&stored, declared, table, contract_covers, consumed)?;
+    ensure_promoted_columns_non_null(dataset, table, &promoted).await
 }
 
 fn check_stored_fields<'a>(
@@ -421,15 +422,14 @@ fn check_stored_fields<'a>(
     table: &str,
     contract_covers: bool,
     consumed: impl IntoIterator<Item = &'a str>,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut promoted = Vec::new();
     for name in consumed {
         let expected = declared.field_with_name(name).map_err(|_| {
             OmniError::manifest_internal(format!("consumed {table}.{name} has no declared field"))
         })?;
         let actual = stored_field(stored, expected, table, contract_covers)?;
-        if actual.data_type() != expected.data_type()
-            || actual.is_nullable() != expected.is_nullable()
-        {
+        if actual.data_type() != expected.data_type() {
             return Err(OmniError::manifest_internal(format!(
                 "stored {table}.{} has {:?}, nullable {}; declared {:?}, nullable {}",
                 expected.name(),
@@ -438,6 +438,51 @@ fn check_stored_fields<'a>(
                 expected.data_type(),
                 expected.is_nullable()
             )));
+        }
+        if actual.is_nullable() != expected.is_nullable() {
+            if !contract_covers && actual.is_nullable() && !expected.is_nullable() {
+                let col = expected.name().to_string();
+                if !promoted.contains(&col) {
+                    promoted.push(col);
+                }
+            } else {
+                return Err(OmniError::manifest_internal(format!(
+                    "stored {table}.{} has {:?}, nullable {}; declared {:?}, nullable {}",
+                    expected.name(),
+                    actual.data_type(),
+                    actual.is_nullable(),
+                    expected.data_type(),
+                    expected.is_nullable()
+                )));
+            }
+        }
+    }
+    Ok(promoted)
+}
+
+async fn ensure_promoted_columns_non_null(
+    dataset: &Dataset,
+    table: &str,
+    promoted: &[String],
+) -> Result<()> {
+    if promoted.is_empty() {
+        return Ok(());
+    }
+    use futures::TryStreamExt as _;
+    let refs: Vec<&str> = promoted.iter().map(String::as_str).collect();
+    let mut scanner = dataset.scan();
+    scanner.project(&refs).map_err(OmniError::storage)?;
+    let mut stream = scanner
+        .try_into_stream()
+        .await
+        .map_err(OmniError::storage)?;
+    while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+        for (idx, name) in promoted.iter().enumerate() {
+            if batch.column(idx).null_count() > 0 {
+                return Err(OmniError::manifest(
+                    omnigraph_core::error::nullable_graph_property_at_snapshot(table, name),
+                ));
+            }
         }
     }
     Ok(())
@@ -502,7 +547,7 @@ fn stored_field<'s>(
 
 /// A pushed filter consumes physical columns directly, so validate its stored
 /// leaf declarations against the opened dataset before pushdown can hide them.
-pub(super) fn check_scan_leaves(
+pub(super) async fn check_scan_leaves(
     dataset: &Dataset,
     declared: &Schema,
     table: &str,
@@ -510,6 +555,7 @@ pub(super) fn check_scan_leaves(
     filters: &[IRExpr],
 ) -> Result<()> {
     let stored = Schema::from(dataset.schema());
+    let mut promoted = Vec::new();
     for filter in filters {
         let mut result = Ok(());
         filter.visit_leaves(|leaf| {
@@ -529,19 +575,29 @@ pub(super) fn check_scan_leaves(
                         "pushed property carries a node type",
                     ));
                 };
-                if Some(actual.data_type()) != ty.to_arrow().as_ref()
-                    || actual.is_nullable() != *nullable
-                {
+                if Some(actual.data_type()) != ty.to_arrow().as_ref() {
                     return Err(OmniError::manifest_internal(format!(
                         "pushed property {property} disagrees with opened dataset field"
                     )));
+                }
+                if actual.is_nullable() != *nullable {
+                    if !contract_covers && actual.is_nullable() && !*nullable {
+                        let col = expected.name().to_string();
+                        if !promoted.contains(&col) {
+                            promoted.push(col);
+                        }
+                    } else {
+                        return Err(OmniError::manifest_internal(format!(
+                            "pushed property {property} disagrees with opened dataset field"
+                        )));
+                    }
                 }
                 Ok(())
             })();
         });
         result?;
     }
-    Ok(())
+    ensure_promoted_columns_non_null(dataset, table, &promoted).await
 }
 
 /// Replayed values must fit every stored leaf that consumes them, even when a
@@ -1117,7 +1173,11 @@ mod tests {
             );
         }
         let widened = Schema::new(vec![Field::new("title", DataType::Utf8, true)]);
-        assert!(check_stored_fields(&widened, &declared, "node:Doc", false, ["title"]).is_err());
+        assert_eq!(
+            check_stored_fields(&widened, &declared, "node:Doc", false, ["title"]).unwrap(),
+            vec!["title".to_string()]
+        );
+        assert!(check_stored_fields(&widened, &declared, "node:Doc", true, ["title"]).is_err());
     }
 
     /// A property resolves by its stable property id. A version the accepted
@@ -1198,7 +1258,11 @@ mod tests {
                 check_stored_fields(stored, &declared, "node:Account", covers, ["amount"])
             };
             assert!(check(&declared).is_ok());
-            assert!(check(&widened).is_err());
+            if covers {
+                assert!(check(&widened).is_err());
+            } else {
+                assert_eq!(check(&widened).unwrap(), vec!["amount".to_string()]);
+            }
             assert!(check(&changed).is_err());
         }
         assert!(check_output_schema(&widened, &declared, false).is_ok());
