@@ -604,8 +604,11 @@ impl GraphCoordinator {
     }
 
     /// Create `name` from the `__manifest` version this coordinator holds and
-    /// return the commit the new branch starts at: that version's head.
-    pub(crate) async fn branch_create(&mut self, name: &str) -> Result<String> {
+    /// return its starting commit and the new branch's identifier.
+    pub(crate) async fn branch_create(
+        &mut self,
+        name: &str,
+    ) -> Result<(String, lance::dataset::refs::BranchIdentifier)> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
 
@@ -613,10 +616,11 @@ impl GraphCoordinator {
         // it in two physical phases (shallow clone, then BranchContents); the
         // manifest coordinator classifies/reclaims a clone-only zombie before
         // a bounded retry. No graph-lineage branch is created or rolled back.
-        self.manifest
+        let identifier = self
+            .manifest
             .create_branch(&branch, self.storage.binding().as_ref())
             .await?;
-        Ok(self.manifest.head().graph_commit_id.clone())
+        Ok((self.manifest.head().graph_commit_id.clone(), identifier))
     }
 
     /// Create `name` at the published commit `record` names, which this
@@ -626,7 +630,7 @@ impl GraphCoordinator {
         &mut self,
         name: &str,
         record: &HistoryRecord,
-    ) -> Result<()> {
+    ) -> Result<lance::dataset::refs::BranchIdentifier> {
         let branch = normalize_branch_name(name)?
             .ok_or_else(|| OmniError::manifest("cannot create branch 'main'".to_string()))?;
         self.manifest

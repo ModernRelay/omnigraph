@@ -37,14 +37,18 @@ omnigraph mutate add_person --query queries.gq --target ./graph.omni \
   branch's own head. So one request shape serves every write: the first names
   the commit read on the base, each later one names the commit the write
   before it returned.
-- The answer carries `base_branch` and `branch_created`. The create and the
-  write are two steps: a write that fails after the create leaves the branch
-  (CLI exit `2`), with `effects: partial` for a typed refusal and `unknown`
-  for any other failure.
-- Without `--if-commit` nothing is compared: a retry writes twice. Name the
-  head on every write that names a base.
-- Under a policy, naming a base needs `branch_create` from the base to the
-  branch, whether or not the branch exists.
+- If another writer creates the branch first, the mutation can use it
+  subject to the same head checks. The answer carries `base_branch` and
+  `branch_created`.
+- When `mutate --from` or `load --from` creates a branch, the command can
+  write only to that branch. A replacement at the same commit still counts
+  as a different branch. A typed refusal after creation gives CLI exit `2`
+  and `effects: partial` even if the branch is gone. An uncertain outcome
+  gives `effects: unknown`. Inspect the target before retrying.
+- Without `--if-commit`, a retry can repeat a mutation. Name the head on
+  every mutation that names a base.
+- Under a policy, a mutation naming a base needs `branch_create` from the
+  base to the branch, whether or not the branch exists.
 - `--from` is refused on a statement, on a read query, on a mutation declared
   `as commit` or `as unattached branch`, on a stored read, and when it names
   its own branch. Beside `--branch main` it is ignored.

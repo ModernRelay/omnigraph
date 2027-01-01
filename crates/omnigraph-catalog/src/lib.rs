@@ -3099,7 +3099,8 @@ impl ManifestCoordinator {
             .await
     }
 
-    /// Create the logical branch `name` as a fresh native incarnation, `{name}.{ulid}`.
+    /// Create the logical branch `name` as a fresh native incarnation, `{name}.{ulid}`,
+    /// and return the identifier from the registration that won.
     ///
     /// The binding is the captured storage destination of the handle
     /// creating the branch, if any; the native create reaches only that destination.
@@ -3108,7 +3109,7 @@ impl ManifestCoordinator {
         &mut self,
         name: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
-    ) -> Result<()> {
+    ) -> Result<lance::dataset::refs::BranchIdentifier> {
         crate::branch_names::ensure_new_branch_name(name).map_err(OmniError::before_effect)?;
         let version = self.version();
         let source = self.dataset.clone();
@@ -3136,7 +3137,7 @@ impl ManifestCoordinator {
         version: u64,
         graph_commit_id: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
-    ) -> Result<()> {
+    ) -> Result<lance::dataset::refs::BranchIdentifier> {
         crate::branch_names::ensure_new_branch_name(name).map_err(OmniError::before_effect)?;
         let dataset = if version == self.version() {
             self.dataset.clone()
@@ -3182,7 +3183,7 @@ impl ManifestCoordinator {
         fork: ForkPoint,
         name: &str,
         binding: Option<&crate::storage::CapturedStorageBinding>,
-    ) -> Result<()> {
+    ) -> Result<lance::dataset::refs::BranchIdentifier> {
         let source_native = source.manifest().branch.clone();
         let source_logical = self
             .active_branch
@@ -3258,7 +3259,8 @@ impl ManifestCoordinator {
             .await
             .map_err(OmniError::storage)?;
         fail(&BRANCH_CREATE_POST_TREE)?;
-        self.refuse_if_row_retired(&native, name).await
+        self.refuse_if_row_retired(&native, name).await?;
+        Ok(row.identifier)
     }
 
     /// Refuse when a delete overtook the row. The tree is left to

@@ -20,9 +20,9 @@
 //! delete, an overwrite load, a Blob put) touches depends on the branch
 //! incarnation and the accepted schema it was compiled against, so such an
 //! attempt that sees either differ from the first attempt's returns
-//! `ReadSetChanged` instead ([`WriteAttempt::admit`]). A write that only adds
-//! or upserts rows by key goes on, onto a branch created again under its name
-//! or a schema an apply accepted meanwhile.
+//! `ReadSetChanged` instead ([`WriteAttempt::admit`]). Inserts, replacements
+//! and appends can cross that change. When the request created its target,
+//! every attempt must match the branch it registered, even the first.
 //!
 //! The next attempt prepares with the branch's writer gates held, from its
 //! capture through its publication ([`WriteAttempt`]). Every publisher on the
@@ -48,17 +48,17 @@
 use super::omnigraph::{Omnigraph, WriteTxn};
 use super::write_queue::{self, BranchWriteGates};
 use crate::error::{OmniError, Result};
+use lance::dataset::refs::BranchIdentifier;
 
 /// How many times a write prepares again before its `ReadSetChanged` is the
 /// caller's.
 const MAX_PRE_EFFECT_REPREPARES: usize = 32;
 
-/// What the first attempt of a write was compiled against, which every later
-/// attempt must still see: the native branch incarnation and the accepted
-/// schema.
+/// The branch and accepted schema a write that selects rows must keep
+/// across attempts.
 #[derive(PartialEq, Eq)]
 struct AttemptIdentity {
-    branch_identifier: lance::dataset::refs::BranchIdentifier,
+    branch_identifier: BranchIdentifier,
     schema_ir_hash: String,
     schema_identity_domain: String,
     schema_identity_version: u32,
@@ -74,18 +74,23 @@ impl AttemptIdentity {
         }
     }
 
-    /// The first member in which `self`, a later attempt's identity, differs
-    /// from `first`, as the `ReadSetChanged` the caller receives.
-    fn changed_since(&self, first: &Self, branch: Option<&str>) -> Option<OmniError> {
-        let identifier = |identifier: &lance::dataset::refs::BranchIdentifier| {
-            serde_json::to_string(identifier).ok()
-        };
-        if self.branch_identifier != first.branch_identifier {
-            return Some(OmniError::manifest_read_set_changed(
+    fn branch_changed_since(
+        &self,
+        expected: &BranchIdentifier,
+        branch: Option<&str>,
+    ) -> Option<OmniError> {
+        (&self.branch_identifier != expected).then(|| {
+            OmniError::manifest_read_set_changed(
                 format!("branch_identifier:{}", branch.unwrap_or("main")),
-                identifier(&first.branch_identifier),
-                identifier(&self.branch_identifier),
-            ));
+                serde_json::to_string(expected).ok(),
+                serde_json::to_string(&self.branch_identifier).ok(),
+            )
+        })
+    }
+
+    fn changed_since(&self, first: &Self, branch: Option<&str>) -> Option<OmniError> {
+        if let Some(changed) = self.branch_changed_since(&first.branch_identifier, branch) {
+            return Some(changed);
         }
         if self.schema_ir_hash != first.schema_ir_hash {
             return Some(OmniError::manifest_read_set_changed(
@@ -112,12 +117,12 @@ impl AttemptIdentity {
     }
 }
 
-/// What one attempt of a write carries: the writer gates it prepared under,
-/// if any, the identity of the write's first attempt, whether this attempt
-/// was admitted, and whether its admission found that identity changed.
+/// The registration and first capture survive a retry. Each new attempt
+/// must admit its own capture before it can commit.
 #[derive(Default)]
 pub(crate) struct WriteAttempt {
     gates: Option<BranchWriteGates>,
+    created_branch: Option<BranchIdentifier>,
     first: Option<AttemptIdentity>,
     admitted: bool,
     identity_changed: bool,
@@ -141,8 +146,9 @@ impl WriteAttempt {
         Ok(self.gates.take())
     }
 
-    /// Admit the authority this attempt captured. The first attempt records
-    /// its branch incarnation and accepted schema. A later attempt of a write
+    /// Admit the authority this attempt captured. A write that created its
+    /// branch must still see that registration on every attempt. The first
+    /// attempt records its branch and schema. A later attempt of a write
     /// that `selects_rows` and sees either differ returns `ReadSetChanged`
     /// for the member that did: the rows its request selects are no longer
     /// the rows it was compiled to select.
@@ -158,18 +164,24 @@ impl WriteAttempt {
             ));
         }
         let identity = AttemptIdentity::of(txn);
-        match &self.first {
-            None => self.first = Some(identity),
-            Some(_) if !selects_rows => {}
-            Some(first) => {
-                if let Some(changed) = identity.changed_since(first, txn.branch.as_deref()) {
-                    // An earlier attempt may have staged detached effects,
-                    // so this refusal claims no proof that nothing was.
-                    self.identity_changed = true;
-                    return Err(changed.without_pre_effect_evidence());
-                }
-            }
+        let branch = txn.branch.as_deref();
+        let changed = match &self.first {
+            Some(first) if selects_rows => identity.changed_since(first, branch),
+            _ => self
+                .created_branch
+                .as_ref()
+                .and_then(|created| identity.branch_changed_since(created, branch)),
+        };
+        if let Some(changed) = changed {
+            self.identity_changed = true;
+            return Err(if self.first.is_none() {
+                changed.before_effect()
+            } else {
+                // An earlier attempt may have staged detached effects.
+                changed.without_pre_effect_evidence()
+            });
         }
+        self.first.get_or_insert(identity);
         self.admitted = true;
         Ok(())
     }
@@ -188,13 +200,21 @@ pub(crate) struct PreEffectReprepares<'a> {
 impl<'a> PreEffectReprepares<'a> {
     /// A write of `what` on `branch` starts. Main is one gate whether the
     /// caller names it or not.
-    pub(crate) fn begin(db: &'a Omnigraph, branch: Option<&'a str>, what: &'static str) -> Self {
+    pub(crate) fn begin(
+        db: &'a Omnigraph,
+        branch: Option<&'a str>,
+        created_branch: Option<BranchIdentifier>,
+        what: &'static str,
+    ) -> Self {
         Self {
             db,
             branch: branch.filter(|name| *name != "main"),
             what,
             attempt: 0,
-            current: WriteAttempt::default(),
+            current: WriteAttempt {
+                created_branch,
+                ..WriteAttempt::default()
+            },
         }
     }
 
@@ -210,9 +230,8 @@ impl<'a> PreEffectReprepares<'a> {
     }
 
     /// Whether `error` from an attempt sends the write back to prepare
-    /// again: a `ReadSetChanged` within the bound. One that
-    /// [`WriteAttempt::admit`] raised is not: the write's identity changed,
-    /// and only the first attempt could have recorded it.
+    /// again. A `ReadSetChanged` from [`WriteAttempt::admit`] is terminal.
+    /// Preparing again cannot restore the branch or schema the request needs.
     pub(crate) fn may_prepare_again(&self, error: &OmniError) -> bool {
         error.is_read_set_changed()
             && self.attempt < MAX_PRE_EFFECT_REPREPARES
@@ -232,19 +251,14 @@ impl<'a> PreEffectReprepares<'a> {
         crate::instrumentation::record_mutation_reprepare();
         // The last attempt's gates, if it never reached `commit_all`, go
         // first: the gates are not reentrant.
-        let first = self.current.first.take();
-        self.current = WriteAttempt::default();
+        self.current.gates = None;
+        self.current.admitted = false;
         let gates = self
             .db
             .write_queue()
             .acquire_branch_write_gates(self.branch)
             .await?;
-        self.current = WriteAttempt {
-            gates: Some(gates),
-            first,
-            admitted: false,
-            identity_changed: false,
-        };
+        self.current.gates = Some(gates);
         self.db.refresh_coordinator_only().await
     }
 }

@@ -217,7 +217,7 @@ omnigraph load --data f.jsonl --mode replace --target ./graph.omni
 - `Date` is `"YYYY-MM-DD"`; `DateTime` is ISO 8601 to the millisecond.
 - `load --check` validates without writing. For remote checks, upgrade the CLI
   and server together. Never fall back to a write route if the check fails.
-- `load --from main --branch review/x` forks a review branch and loads into it.
+- `load --from main --branch review/x` creates `review/x` if missing, then loads into it.
   CSV loads are a `load csv` statement run with `mutate`.
 
 More: `references/data.md`.
@@ -258,8 +258,8 @@ omnigraph branch delete review/x --target ./graph.omni
 - Reads and writes take `--branch`; merging leaves the branch in place until
   deleted.
 - `load` and `mutate` take `--from <base>` to create a missing `--branch`
-  with the write, so a task that never writes creates no branch
-  (`references/changes.md`).
+  before writing. If someone deletes that branch, the write cannot land on
+  a replacement. Check the target before retrying (`references/changes.md`).
 - History: `omnigraph commit list --target ./graph.omni --json` lists commits
   newest first; `omnigraph query … --snapshot <graph_commit_id>` reads the graph
   as of one. `omnigraph diff` compares two branches or commits.
@@ -301,7 +301,7 @@ JSONL, is never returned by `return { $n }`, and is read and written with
 1. **Lint before commit** — `omnigraph lint --schema schema.pg --query queries/foo.gq` validates both sides against each other. No running repo required.
 2. **Plan before apply** — never run `schema apply` without a successful `schema plan` first. Apply is destructive; plan is free. (Cluster mode has the same rule with different verbs: `cluster plan` before `cluster apply` — the plan embeds the engine's real migration steps.)
 3. **Branches are for data; apply is for schema** — review bulk data loads on a feature branch then merge. Schema changes go straight to `main`: in cluster mode edit the `.pg` and run `cluster apply` (a server target deploys without restart; a direct root target requires stopped serving; a direct `schema apply` **refuses** a cluster-managed graph); for the managed service commit, `cluster push --target managed`, `cluster plan --target managed --rev <rev>`, then `cluster apply --target managed --plan <preview-id>`; `schema plan`/`apply` is for a non-cluster store.
-4. **Pick the right write command** — `mutate` for edits (typechecked, parameterized); `load` for bulk JSONL, local **or** remote, with a **required** `--mode` (`upsert` partial · `replace` whole row · `append` strict-insert · `overwrite` replaces only the node/edge types represented in the batch). `load --from <base>` forks a review branch in one shot; bare `load` needs an existing target branch.
+4. **Pick the right write command** — `mutate` for edits (typechecked, parameterized); `load` for bulk JSONL, local **or** remote, with a **required** `--mode` (`upsert` partial · `replace` whole row · `append` strict-insert · `overwrite` replaces only the node/edge types represented in the batch). A missing target branch needs `--from <base>`.
 5. **Parameterize everything** — never string-interpolate values into `.gq` bodies or `--params`. Declare `$var: Type` and pass via `--params`.
 6. **Expose agent reads as aliases** — aliases decouple a read operation name
    from its stored-query implementation. Aliases are read-only; invoke a served

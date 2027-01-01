@@ -375,7 +375,7 @@ and where a wait is long today is in `D7` and `D8`.
 | `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
 | `read+reclaim` | Cleanup has already reclaimed the version the read needs. An admitted read keeps its captured data through completion, including later ranges and batches from the same reader |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
-| `write+branch` | The write lands after its branch was deleted |
+| `write+branch` | The branch is deleted before the write publishes. A load or mutation that created the branch can write only to that branch, even if another takes its name at the same commit |
 | `write+maintain` | A write lands on the branch before an `index build` finishes: the build is refused |
 | `write+reclaim` | `main` moved before `cleanup` began: the `cleanup` is refused |
 | `schema+branch` | Another branch is live: the apply is refused `D6` |
@@ -503,7 +503,7 @@ Full rules: [queries](../user/queries/index.md),
    applies under the first sentence.
    *Named:* compare-and-set on the branch head [K17, ch. 7]: the caller's
    read and write become one transaction, or no data is written. A write
-   refused after it created its branch leaves that branch `D14`.
+   refused after it created its branch does not undo the creation `D14`.
 4. `write:4` A revert publishes the inverse of one commit or one merge as a
    new commit, and leaves every other change in place. It is refused where a
    later commit depends on what it would undo `G8`.

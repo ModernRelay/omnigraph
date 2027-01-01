@@ -190,7 +190,7 @@ impl Omnigraph {
         write_budget: WriteBudget,
     ) -> Result<BlobWriteOutcome> {
         let mut reprepares =
-            crate::db::reprepare::PreEffectReprepares::begin(self, requested, "Blob write");
+            crate::db::reprepare::PreEffectReprepares::begin(self, requested, None, "Blob write");
         loop {
             let first_attempt = reprepares.is_first();
             let result = crate::db::write_queue::preparing(self.write_blob_cell_attempt(
