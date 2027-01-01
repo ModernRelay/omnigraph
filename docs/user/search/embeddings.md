@@ -35,6 +35,10 @@ The default OpenRouter model is `openai/text-embedding-3-large`. The direct
 OpenAI default is `text-embedding-3-large`; Gemini defaults to
 `gemini-embedding-2`.
 
+For OpenAI-compatible responses, an explicit `index` of `0` selects the vector.
+If no result has that index, the first result can omit its `index`. Both forms
+use the same vector validation.
+
 ## Outbound requests
 
 Apart from its storage, embedding is the only outbound request the server

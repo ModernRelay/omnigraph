@@ -1,0 +1,1 @@
+- OpenAI-compatible embedding responses can omit the first result's `index`. Explicit indexes and vector validation still apply.
