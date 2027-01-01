@@ -1,0 +1,1 @@
+- Bound and share Lance data-plane session caches by cgroup/host memory (`OMNIGRAPH_MEMORY_BYTES`, `OMNIGRAPH_LANCE_INDEX_CACHE_BYTES`, `OMNIGRAPH_LANCE_METADATA_CACHE_BYTES`) (#702).

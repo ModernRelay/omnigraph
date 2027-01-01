@@ -1,8 +1,200 @@
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 
 use lance::dataset::{DEFAULT_INDEX_CACHE_SIZE, DEFAULT_METADATA_CACHE_SIZE};
 use lance::io::ObjectStoreRegistry;
-use lance::session::Session;
+use lance::session::{CacheSpec, Session, SessionCacheDiagnostics};
+use lance_core::cache::{
+    CacheBackend, CacheBackendDiagnostics, QuickCacheBackend, QuickCacheShardPolicy,
+};
+
+const FALLBACK_PROCESS_MEMORY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
+
+/// Environment variable overriding the detected process memory limit (in bytes)
+/// used to size the shared Lance data-plane caches.
+pub const OMNIGRAPH_MEMORY_BYTES_ENV: &str = "OMNIGRAPH_MEMORY_BYTES";
+
+/// Environment variable overriding the shared Lance data-plane index cache
+/// capacity (in bytes; `0` disables caching).
+pub const OMNIGRAPH_LANCE_INDEX_CACHE_BYTES_ENV: &str = "OMNIGRAPH_LANCE_INDEX_CACHE_BYTES";
+
+/// Environment variable overriding the shared Lance data-plane metadata cache
+/// capacity (in bytes; `0` disables caching).
+pub const OMNIGRAPH_LANCE_METADATA_CACHE_BYTES_ENV: &str = "OMNIGRAPH_LANCE_METADATA_CACHE_BYTES";
+
+/// Resolved byte budgets for the process-wide shared Lance data-plane caches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataCacheBudgets {
+    pub process_memory_bytes: u64,
+    pub index_cache_bytes: usize,
+    pub metadata_cache_bytes: usize,
+}
+
+/// Constant-cost occupancy and capacity snapshot for the process-wide shared
+/// Lance data-plane caches.
+#[derive(Debug, Clone)]
+pub struct DataCacheDiagnostics {
+    pub budgets: DataCacheBudgets,
+    pub index: CacheBackendDiagnostics,
+    pub metadata: CacheBackendDiagnostics,
+}
+
+struct SharedDataCaches {
+    budgets: DataCacheBudgets,
+    index_cache: Arc<dyn CacheBackend>,
+    metadata_cache: Arc<dyn CacheBackend>,
+}
+
+static SHARED_DATA_CACHES: LazyLock<SharedDataCaches> = LazyLock::new(|| {
+    let budgets = resolve_data_cache_budgets();
+    tracing::info!(
+        process_memory_bytes = budgets.process_memory_bytes,
+        index_cache_bytes = budgets.index_cache_bytes,
+        metadata_cache_bytes = budgets.metadata_cache_bytes,
+        "initialized shared Lance data-plane session caches"
+    );
+    SharedDataCaches {
+        budgets,
+        index_cache: Arc::new(QuickCacheBackend::with_shard_policy(
+            budgets.index_cache_bytes,
+            QuickCacheShardPolicy::Single,
+        )),
+        metadata_cache: Arc::new(QuickCacheBackend::with_shard_policy(
+            budgets.metadata_cache_bytes,
+            QuickCacheShardPolicy::Recommended,
+        )),
+    }
+});
+
+/// Configured and detected byte budgets for the shared Lance data-plane caches.
+pub fn data_session_cache_budgets() -> DataCacheBudgets {
+    SHARED_DATA_CACHES.budgets
+}
+
+/// Constant-cost occupancy and activity snapshot for the shared Lance
+/// data-plane caches.
+pub fn data_session_cache_diagnostics() -> DataCacheDiagnostics {
+    let snapshot = Session::with_cache_backends(
+        CacheSpec::Backend(Arc::clone(&SHARED_DATA_CACHES.index_cache)),
+        CacheSpec::Backend(Arc::clone(&SHARED_DATA_CACHES.metadata_cache)),
+        Arc::clone(&STORE_REGISTRY),
+    )
+    .cache_diagnostics();
+    diagnostics_from_session(SHARED_DATA_CACHES.budgets, snapshot)
+}
+
+fn diagnostics_from_session(
+    budgets: DataCacheBudgets,
+    snapshot: SessionCacheDiagnostics,
+) -> DataCacheDiagnostics {
+    DataCacheDiagnostics {
+        budgets,
+        index: snapshot.index.backend,
+        metadata: snapshot.metadata.backend,
+    }
+}
+
+fn resolve_data_cache_budgets() -> DataCacheBudgets {
+    resolve_data_cache_budgets_with(
+        |name| std::env::var(name).ok(),
+        |path| std::fs::read_to_string(path).ok(),
+    )
+}
+
+fn resolve_data_cache_budgets_with(
+    env_var: impl Fn(&str) -> Option<String>,
+    read_file: impl Fn(&Path) -> Option<String>,
+) -> DataCacheBudgets {
+    let process_memory_bytes = detect_process_memory_bytes_with(&env_var, &read_file);
+    let default_index =
+        usize::try_from((process_memory_bytes / 5).min(DEFAULT_INDEX_CACHE_SIZE as u64))
+            .unwrap_or(DEFAULT_INDEX_CACHE_SIZE);
+    let default_metadata =
+        usize::try_from((process_memory_bytes / 20).min(DEFAULT_METADATA_CACHE_SIZE as u64))
+            .unwrap_or(DEFAULT_METADATA_CACHE_SIZE);
+
+    let index_cache_bytes = parse_optional_usize_env(
+        OMNIGRAPH_LANCE_INDEX_CACHE_BYTES_ENV,
+        env_var(OMNIGRAPH_LANCE_INDEX_CACHE_BYTES_ENV),
+    )
+    .unwrap_or(default_index);
+    let metadata_cache_bytes = parse_optional_usize_env(
+        OMNIGRAPH_LANCE_METADATA_CACHE_BYTES_ENV,
+        env_var(OMNIGRAPH_LANCE_METADATA_CACHE_BYTES_ENV),
+    )
+    .unwrap_or(default_metadata);
+
+    DataCacheBudgets {
+        process_memory_bytes,
+        index_cache_bytes,
+        metadata_cache_bytes,
+    }
+}
+
+fn detect_process_memory_bytes_with(
+    env_var: impl Fn(&str) -> Option<String>,
+    read_file: impl Fn(&Path) -> Option<String>,
+) -> u64 {
+    if let Some(raw) = env_var(OMNIGRAPH_MEMORY_BYTES_ENV) {
+        match raw.trim().parse::<u64>() {
+            Ok(bytes) if bytes > 0 => return bytes,
+            _ => tracing::warn!(
+                env = OMNIGRAPH_MEMORY_BYTES_ENV,
+                value = %raw,
+                "ignoring invalid memory budget override; falling back to OS detection"
+            ),
+        }
+    }
+
+    let cgroup_v2 = read_file(Path::new("/sys/fs/cgroup/memory.max"))
+        .and_then(|raw| parse_cgroup_limit(&raw, u64::MAX / 2));
+    let cgroup_v1 = read_file(Path::new("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .and_then(|raw| parse_cgroup_limit(&raw, CGROUP_V1_UNLIMITED_THRESHOLD));
+    let meminfo = read_file(Path::new("/proc/meminfo")).and_then(|raw| parse_meminfo_total(&raw));
+
+    [cgroup_v2, cgroup_v1, meminfo]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(FALLBACK_PROCESS_MEMORY_BYTES)
+}
+
+fn parse_cgroup_limit(raw: &str, unlimited_threshold: u64) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    let bytes = trimmed.parse::<u64>().ok()?;
+    (bytes > 0 && bytes < unlimited_threshold).then_some(bytes)
+}
+
+fn parse_meminfo_total(raw: &str) -> Option<u64> {
+    for line in raw.lines() {
+        let Some(rest) = line.strip_prefix("MemTotal:") else {
+            continue;
+        };
+        let kb_str = rest.split_whitespace().next()?;
+        let kb = kb_str.parse::<u64>().ok()?;
+        return kb.checked_mul(1024).filter(|&b| b > 0);
+    }
+    None
+}
+
+fn parse_optional_usize_env(name: &str, value: Option<String>) -> Option<usize> {
+    let raw = value?;
+    match raw.trim().parse::<usize>() {
+        Ok(bytes) => Some(bytes),
+        Err(_) => {
+            tracing::warn!(
+                env = name,
+                value = %raw,
+                "ignoring invalid cache byte override; falling back to default"
+            );
+            None
+        }
+    }
+}
 
 /// Process-wide Lance object-store registry.
 ///
@@ -18,7 +210,9 @@ static STORE_REGISTRY: LazyLock<Arc<ObjectStoreRegistry>> = LazyLock::new(|| {
 
 /// The split Lance access context for one graph handle.
 ///
-/// Data tables use a graph-scoped cached session. Control-plane metadata uses a
+/// Data tables use a per-handle `Session` backed by one process-wide bounded
+/// index and metadata cache pool so multi-graph servers do not multiply cache
+/// ceilings by the number of open graphs. Control-plane metadata uses a
 /// zero-cache session. Both share the same object-store registry/client pool.
 #[derive(Clone)]
 pub struct LanceAccessContext {
@@ -59,9 +253,9 @@ impl LanceAccessContext {
 
     fn with_registry(registry: Arc<ObjectStoreRegistry>) -> Self {
         Self {
-            data_session: Arc::new(Session::new(
-                DEFAULT_INDEX_CACHE_SIZE,
-                DEFAULT_METADATA_CACHE_SIZE,
+            data_session: Arc::new(Session::with_cache_backends(
+                CacheSpec::Backend(Arc::clone(&SHARED_DATA_CACHES.index_cache)),
+                CacheSpec::Backend(Arc::clone(&SHARED_DATA_CACHES.metadata_cache)),
                 Arc::clone(&registry),
             )),
             control_session: Arc::new(Session::new(0, 0, registry)),
@@ -481,5 +675,119 @@ mod tests {
             &first_data.store_registry(),
             &second_data.store_registry()
         ));
+    }
+
+    #[test]
+    fn detect_process_memory_prefers_env_then_cgroup_v2_v1_then_meminfo() {
+        let mib = 1024 * 1024;
+        // Explicit OMNIGRAPH_MEMORY_BYTES wins over cgroup/meminfo.
+        let from_env = detect_process_memory_bytes_with(
+            |name| (name == OMNIGRAPH_MEMORY_BYTES_ENV).then(|| (512 * mib).to_string()),
+            |_| Some("2684354560\n".to_string()),
+        );
+        assert_eq!(from_env, 512 * mib);
+
+        // Cgroup v2 limit smaller than MemTotal wins when env is unset.
+        let from_cgroup_v2 = detect_process_memory_bytes_with(
+            |_| None,
+            |path| match path.to_str() {
+                Some("/sys/fs/cgroup/memory.max") => Some("2684354560\n".to_string()),
+                Some("/proc/meminfo") => Some("MemTotal:       32768000 kB\n".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(from_cgroup_v2, 2684354560);
+
+        // Cgroup v2 "max" falls through to MemTotal.
+        let from_meminfo = detect_process_memory_bytes_with(
+            |_| None,
+            |path| match path.to_str() {
+                Some("/sys/fs/cgroup/memory.max") => Some("max\n".to_string()),
+                Some("/proc/meminfo") => Some("MemTotal:       1048576 kB\n".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(from_meminfo, 1024 * mib);
+
+        // Cgroup v1 unlimited sentinel is ignored in favor of MemTotal.
+        let from_v1_sentinel = detect_process_memory_bytes_with(
+            |_| None,
+            |path| match path.to_str() {
+                Some("/sys/fs/cgroup/memory/memory.limit_in_bytes") => {
+                    Some("9223372036854771712\n".to_string())
+                }
+                Some("/proc/meminfo") => Some("MemTotal:       2097152 kB\n".to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(from_v1_sentinel, 2048 * mib);
+
+        // Missing files fall back to FALLBACK_PROCESS_MEMORY_BYTES.
+        let fallback = detect_process_memory_bytes_with(|_| None, |_| None);
+        assert_eq!(fallback, FALLBACK_PROCESS_MEMORY_BYTES);
+    }
+
+    #[test]
+    fn resolve_data_cache_budgets_scales_from_memory_and_honors_overrides() {
+        let mib = 1024 * 1024;
+        // 2.5 GiB container -> 512 MiB index + 128 MiB metadata.
+        let container = resolve_data_cache_budgets_with(
+            |_| None,
+            |path| match path.to_str() {
+                Some("/sys/fs/cgroup/memory.max") => Some((2560 * mib).to_string()),
+                _ => None,
+            },
+        );
+        assert_eq!(container.process_memory_bytes, 2560 * mib);
+        assert_eq!(container.index_cache_bytes, 512 * mib as usize);
+        assert_eq!(container.metadata_cache_bytes, 128 * mib as usize);
+
+        // Large host is capped at Lance's per-tier defaults.
+        let large_host = resolve_data_cache_budgets_with(
+            |name| (name == OMNIGRAPH_MEMORY_BYTES_ENV).then(|| (64 * 1024 * mib).to_string()),
+            |_| None,
+        );
+        assert_eq!(large_host.index_cache_bytes, DEFAULT_INDEX_CACHE_SIZE);
+        assert_eq!(large_host.metadata_cache_bytes, DEFAULT_METADATA_CACHE_SIZE);
+
+        // Explicit per-tier overrides (including 0) take precedence.
+        let overridden = resolve_data_cache_budgets_with(
+            |name| match name {
+                OMNIGRAPH_LANCE_INDEX_CACHE_BYTES_ENV => Some("0".to_string()),
+                OMNIGRAPH_LANCE_METADATA_CACHE_BYTES_ENV => Some("16777216".to_string()),
+                _ => None,
+            },
+            |_| None,
+        );
+        assert_eq!(overridden.index_cache_bytes, 0);
+        assert_eq!(overridden.metadata_cache_bytes, 16 * 1024 * 1024);
+    }
+
+    #[test]
+    fn multiple_lance_access_contexts_share_the_same_bounded_cache_backends_issue_702() {
+        let first =
+            LanceAccessContext::with_io_scope(Some(omnigraph_storage::StorageIoScope::new()));
+        let second =
+            LanceAccessContext::with_io_scope(Some(omnigraph_storage::StorageIoScope::new()));
+
+        let first_diag = first.data_session().cache_diagnostics();
+        let second_diag = second.data_session().cache_diagnostics();
+        let shared = data_session_cache_diagnostics();
+
+        assert_eq!(first_diag.index.backend.pool_id, shared.index.pool_id);
+        assert_eq!(second_diag.index.backend.pool_id, shared.index.pool_id);
+        assert_eq!(first_diag.metadata.backend.pool_id, shared.metadata.pool_id);
+        assert_eq!(
+            second_diag.metadata.backend.pool_id,
+            shared.metadata.pool_id
+        );
+        assert_eq!(
+            shared.index.capacity_bytes,
+            Some(shared.budgets.index_cache_bytes as u64)
+        );
+        assert_eq!(
+            shared.metadata.capacity_bytes,
+            Some(shared.budgets.metadata_cache_bytes as u64)
+        );
     }
 }

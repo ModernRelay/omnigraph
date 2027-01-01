@@ -141,7 +141,11 @@ warn and use the default; zero capacity refuses the corresponding lane.
 | `OMNIGRAPH_READ_INGRESS_INFLIGHT_MAX` | 64 | Read/MCP requests with bodies retained by collection, execution or responses |
 | `OMNIGRAPH_READ_INGRESS_BYTES_MAX` | 67108864 (64 MiB) | Reserved/retained read/MCP body bytes |
 | `OMNIGRAPH_BODY_TIMEOUT_SECONDS` | 30 | Time allowed to collect one complete request body |
+| `OMNIGRAPH_MEMORY_BYTES` | Detected cgroup or `/proc/meminfo` (else 2 GiB) | Process memory budget for shared Lance data caches |
+| `OMNIGRAPH_LANCE_INDEX_CACHE_BYTES` | 20% of budget (cap 6 GiB) | Shared Lance index cache across all graphs (`0` disables) |
+| `OMNIGRAPH_LANCE_METADATA_CACHE_BYTES` | 5% of budget (cap 1 GiB) | Shared Lance metadata cache across all graphs (`0` disables) |
 
+All graph handles in a process share the single Lance index and metadata cache pools above.
 The default ingress allowances total 320 MiB across the independent lanes;
 configure both byte limits when setting an instance's input budget.
 Body timeouts above 86400 seconds also warn and use the 30-second default.
@@ -157,12 +161,7 @@ ends at complete collection and cannot cancel admitted execution. Input limits d
 not bound process RSS or all engine memory and I/O. Size instances for graph,
 workload and concurrency as well as request bytes.
 
-The server allows 128 read-response observers and, independently, 64 write-response
-observers. Executing reads, pending results, bodies, yielded bytes and their server
-producers retain the slot until their final owner releases it. Bodyless reads
-consume only a read observer; slow reads cannot exhaust write-body or write-response
-capacity. Status routes bypass
-ordinary admission so they remain callable during saturation.
+The server allows 128 read-response observers and 64 write-response observers. Executing reads, pending results, bodies, yielded bytes and their server producers retain the slot until their final owner releases it. Bodyless reads consume only a read observer; slow reads cannot exhaust write-body or write-response capacity. Status routes bypass ordinary admission so they remain callable during saturation.
 
 Exports, change baselines and change pages with deferred Blob reads share
 eight 256 KiB reservations per process (2 MiB). Other pages need no reservation.
