@@ -268,8 +268,10 @@ CAS and accepted schema through `graph_read.rs`, without taking writer admission
 This is an observation, not a reclamation lease or a fence against later changes.
 Dropping a guard or returning from writable work, including success, retains its
 persisted lock unless the owner releases it explicitly as described here. A refusal before either control stamp is submitted can release the exact lock
-after a completed read-only preflight. A settings refusal after the stamps
-requires the normal checked release of a settled, exclusively held admission. Recovery
+after a completed read-only preflight. After both stamps and snapshot capture,
+an ordinary settings or listener refusal before graph opens uses the checked
+release of a settled, exclusively held serving admission. A bootstrap handoff
+retains its claim on refusal. Recovery
 of an accepted invocation retains admission even when its current preparation
 refuses. Other explicit release requires qualified terminal graph and control
 I/O; generic server drain does not establish that proof. A direct deployment
@@ -405,8 +407,8 @@ Local Lance uses its object-store file provider so direct file writes cannot
 bypass the scope. Embedded defaults and Azure serving clients are unchanged; the
 automatic scoped shutdown path applies only to local and S3 roots.
 
-Only unique admission, successful startup and no unsettled key permit final
-release. Original adapters remain permanently closed; a private single-attempt
+Once graph opens start, final release requires unique admission, successful
+startup and no unsettled key. Original adapters remain permanently closed; a private single-attempt
 client performs only exact-owner lock release under the same shutdown deadline.
 S3 release CAS writes a unique version-2 released marker at the existing key;
 ordinary acquisition CAS replaces it with a fresh held owner. Lost release

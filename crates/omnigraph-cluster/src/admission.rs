@@ -88,6 +88,7 @@ struct AdmissionOwner {
     schema_contracts: BTreeMap<String, SchemaContractDigest>,
     serving_deployment: Option<crate::DeploymentResult>,
     purpose: ClusterAdmissionPurpose,
+    bootstrap_handoff: bool,
     stamp: AdmissionStamp,
     ledger_id: String,
     operation_budget: Mutex<StampBudget>,
@@ -127,6 +128,7 @@ impl ClusterAdmission {
             operation_budget: Mutex::default(),
             serving_deployment,
             purpose,
+            bootstrap_handoff: true,
         })))
     }
 
@@ -492,6 +494,17 @@ impl ClusterAdmission {
         }
     }
 
+    /// Finish a completed serving refusal after both stamps have settled,
+    /// before starting any graph open or child owner. Keep the bootstrap
+    /// claim even on refusal. Its provenance travels with every handle.
+    pub async fn settle_startup_refusal(self) -> Result<(), Diagnostic> {
+        self.validate_serving()?;
+        if self.owner().bootstrap_handoff {
+            return Ok(());
+        }
+        self.release_after_settlement().await
+    }
+
     /// Explicitly release a uniquely owned admission.
     ///
     /// With a tracked storage scope this method proves storage settlement
@@ -848,6 +861,7 @@ pub(crate) async fn acquire_with_store_checked(
         ledger_id: state.ledger_id.expect("validated ledger"),
         operation_budget: Mutex::default(),
         purpose,
+        bootstrap_handoff: false,
     })));
     if admission.owner().purpose == ClusterAdmissionPurpose::Serve {
         admission.stamp_for_startup().await?;
@@ -1186,6 +1200,8 @@ mod tests {
                 .code,
             "cluster_admission_purpose_mismatch"
         );
+        let error = owner.clone().settle_startup_refusal().await.unwrap_err();
+        assert_eq!(error.code, "cluster_admission_purpose_mismatch");
         owner.release_after_settlement().await.unwrap();
         assert!(!dir.path().join("__cluster/lock.json").exists());
         let next = acquire_cluster_admission(root, ClusterAdmissionPurpose::Serve)
@@ -1196,6 +1212,8 @@ mod tests {
             .expected_serving_schema_contract(graph.to_str().unwrap())
             .unwrap();
         assert_eq!(expected.source_hash, "c".repeat(64));
+        let error = next.clone().settle_startup_refusal().await.unwrap_err();
+        assert_eq!(error.code, "cluster_admission_in_use");
         // The admitted contract is metadata. Even an absent manifest does not
         // prevent its capture; graph-open errors belong to per-graph startup.
         assert!(!graph.join("__manifest").exists());

@@ -670,11 +670,12 @@ pub fn spawn_server_with_cluster_base_env(
 
 /// What the server prints when `args` make it refuse to start. Panics when
 /// it starts, or when it has not exited within the deadline.
-pub fn server_start_refusal(args: &[&str]) -> String {
+pub fn server_start_refusal(args: &[&str], bind: &str, envs: &[(&str, &str)]) -> String {
     let stderr_log = NamedTempFile::new().unwrap();
     let mut child = server_process()
         .args(args)
-        .args(["--bind", "127.0.0.1:0"])
+        .args(["--bind", bind])
+        .envs(envs.iter().copied())
         .stdout(Stdio::piped())
         .stderr(Stdio::from(stderr_log.reopen().unwrap()))
         .spawn()

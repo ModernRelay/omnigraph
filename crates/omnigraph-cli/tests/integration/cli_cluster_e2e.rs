@@ -764,6 +764,52 @@ fn cluster_e2e_apply_schema_query_and_noop_each_have_exact_receipts() {
 }
 
 #[test]
+fn cluster_e2e_refused_start_allows_a_corrected_restart_issue_1724() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    write_cluster_config_fixture(root);
+    apply_cluster_fixture(root);
+    let uri = format!("file://{}", root.display());
+    let args = ["--cluster", &uri];
+    let tokens = (
+        "OMNIGRAPH_SERVER_BEARER_TOKENS_JSON",
+        r#"{"act-cluster-test":"secret"}"#,
+    );
+    let lock = root.join("__cluster/lock.json");
+    let ledger = root.join("__cluster/state.json");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = occupied.local_addr().unwrap();
+    let in_use = std::net::TcpListener::bind(addr).unwrap_err().to_string();
+    let refused = server_start_refusal(&args, &addr.to_string(), &[tokens]);
+    assert!(refused.contains(&in_use), "{refused}");
+    assert!(!lock.exists(), "failed bind retained the lock: {refused}");
+    drop(occupied);
+
+    for name in [
+        tokens.0,
+        "OMNIGRAPH_OPERATION_ROUTES",
+        "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS",
+    ] {
+        let prior = fs::read(&ledger).unwrap();
+        let refused = server_start_refusal(&args, "127.0.0.1:0", &[tokens, (name, "invalid")]);
+        assert!(refused.contains(name), "{refused}");
+        assert!(!lock.exists(), "{name} retained the lock: {refused}");
+        if name == "OMNIGRAPH_SHUTDOWN_GRACE_SECONDS" {
+            assert_eq!(fs::read(&ledger).unwrap(), prior, "refuse before admission");
+        }
+    }
+    let _server = spawn_server_with_cluster_env(root, &[tokens]);
+    let held = fs::read(&lock).unwrap();
+    let refused = server_start_refusal(&args, "127.0.0.1:0", &[tokens]);
+    assert!(refused.contains("state_lock_held"), "{refused}");
+    assert_eq!(
+        fs::read(lock).unwrap(),
+        held,
+        "the live server still owns the lock"
+    );
+}
+
+#[test]
 fn cluster_e2e_force_unlock_unblocks_apply() {
     let temp = tempdir().unwrap();
     write_cluster_config_fixture(temp.path());
@@ -1247,7 +1293,7 @@ fn cluster_e2e_server_on_a_clone_root_serves_its_base_and_takes_no_deployment() 
         ),
     ];
     for (args, needle) in refusals {
-        let refusal = server_start_refusal(args);
+        let refusal = server_start_refusal(args, "127.0.0.1:0", &[]);
         assert!(refusal.contains(needle), "{args:?}: {refusal}");
     }
     assert!(

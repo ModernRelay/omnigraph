@@ -38,21 +38,18 @@ pub(crate) async fn load_cluster_settings(
         snapshot,
     ) {
         Ok(config) => config,
-        Err(error) => return Err(release_settings_refusal(error, admission).await),
+        Err(error) => return Err(finish_startup_refusal(error, admission).await),
     };
     config.cluster_admission = admission;
     Ok(config)
 }
 
-/// Both control stamps have settled and settings validation has ended before
-/// any graph open or child owner. Use the checked release, which also verifies
-/// exclusive ownership and storage settlement. Cancellation retains the lock.
-async fn release_settings_refusal(
+pub(super) async fn finish_startup_refusal(
     error: color_eyre::Report,
     admission: Option<omnigraph_cluster::ClusterAdmission>,
 ) -> color_eyre::Report {
     if let Some(admission) = admission {
-        if let Err(release) = admission.release_after_settlement().await {
+        if let Err(release) = admission.settle_startup_refusal().await {
             return eyre!(
                 "{error}; settled admission release failed: [{}] {}",
                 release.code,
@@ -373,7 +370,6 @@ pub async fn load_server_settings_with_identity_trust(
         cli_require_all_graphs,
         bound,
         (data_trust_path, oidc_trust_path),
-        SettingsRefusal::ReleaseSettledAdmission,
     )
     .await
 }
@@ -404,7 +400,6 @@ pub async fn load_server_settings_with_bootstrap_handoff(
         cli_require_all_graphs,
         bound,
         (data_trust_path, oidc_trust_path),
-        SettingsRefusal::RetainClaimedAdmission,
     )
     .await
 }
@@ -435,11 +430,6 @@ fn read_bootstrap_handoff(path: &Path) -> Result<omnigraph_cluster::BootstrapSer
     serde_json::from_slice(&bytes).wrap_err("invalid bootstrap handoff receipt JSON")
 }
 
-enum SettingsRefusal {
-    ReleaseSettledAdmission,
-    RetainClaimedAdmission,
-}
-
 async fn settings_from_admitted(
     cluster_dir: &Path,
     cli_bind: Option<String>,
@@ -447,7 +437,6 @@ async fn settings_from_admitted(
     cli_require_all_graphs: bool,
     bound: omnigraph_cluster::AdmittedServingSnapshot,
     (data_trust_path, oidc_trust_path): (Option<&Path>, Option<&Path>),
-    refusal: SettingsRefusal,
 ) -> Result<ManagedServerConfig> {
     let canonical_root = bound.canonical_root().to_string();
     let (snapshot, _, admission) = bound.into_parts();
@@ -469,16 +458,7 @@ async fn settings_from_admitted(
     })();
     let (mut config, trust, oidc_trust) = match validated {
         Ok(validated) => validated,
-        Err(error) => {
-            return Err(match refusal {
-                SettingsRefusal::ReleaseSettledAdmission => {
-                    release_settings_refusal(error, admission).await
-                }
-                // Even a completed settings refusal must retain a claimed lock:
-                // delayed bootstrap attempts rely on this object never vanishing.
-                SettingsRefusal::RetainClaimedAdmission => error,
-            });
-        }
+        Err(error) => return Err(finish_startup_refusal(error, admission).await),
     };
     config.cluster_admission = admission;
     Ok(ManagedServerConfig {
@@ -1713,7 +1693,7 @@ mod tests {
                 .unwrap();
         }
 
-        let config =
+        let mut config =
             super::load_server_settings(Some(&dir.path().to_path_buf()), None, true, false)
                 .await
                 .unwrap();
@@ -1729,7 +1709,7 @@ mod tests {
             Vec::new(),
             server_policy.as_ref(),
             config_path,
-            config.cluster_admission,
+            &mut config.cluster_admission,
         )
         .await
         .unwrap();
