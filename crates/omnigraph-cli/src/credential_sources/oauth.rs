@@ -1,4 +1,5 @@
 //! One noninteractive OAuth client-credentials exchange at an explicit endpoint.
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -106,6 +107,24 @@ pub(crate) async fn acquire_client_credentials(
     exchange_client_credentials(request, endpoint, client_id, &secret, scope).await
 }
 
+fn http_client() -> Result<&'static reqwest::Client> {
+    static CLIENT: OnceLock<std::result::Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .tls_built_in_webpki_certs(false)
+                .tls_built_in_native_certs(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|_| CredentialError::ClientCredentialsUnavailable)
+}
+
 /// The exchange for a client secret already read, so a caller that checked
 /// the value it read exchanges exactly that value.
 pub(crate) async fn exchange_client_credentials(
@@ -119,15 +138,7 @@ pub(crate) async fn exchange_client_credentials(
     if request.purpose() != Purpose::Control {
         return Err(CredentialError::InvalidBinding);
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .tls_built_in_webpki_certs(false)
-        .tls_built_in_native_certs(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| CredentialError::ClientCredentialsUnavailable)?;
+    let client = http_client()?;
     let mut form = vec![
         ("grant_type", "client_credentials"),
         ("client_id", client_id),
