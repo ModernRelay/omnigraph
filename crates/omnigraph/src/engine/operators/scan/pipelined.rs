@@ -47,7 +47,7 @@ impl ScanExec {
         let declared: SchemaRef = self.schema();
         let type_name = self.type_name.clone();
         let binding = self.binding.clone();
-        let filters = self.filters.clone();
+        let filters = Arc::clone(&self.filters);
         let projection = self.projection.clone();
         let params = Arc::clone(&self.params);
         let snapshot = self.snapshot.clone();

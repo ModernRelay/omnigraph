@@ -200,9 +200,11 @@ block: `not { search($d.title, $q) }`.
 of one query term, so `"pubic"` finds `"public"`. Both sides go through the
 index's analyzer: case costs no edit, and edits are counted on the stem
 (`"Introduction"` is stored as `introduct`). Two swapped letters are two edits.
-Use 1 or 2; a count near a term's length matches almost anything. `fuzzy` reads
+Use 1 or 2. A count near a term's length matches almost anything. `fuzzy` reads
 the text of every row the other filters keep instead of searching the index, so
-scope it on a large type. At most 256 distinct query terms.
+scope it on a large type. It works on either end of a traversal and keeps the
+same rows whichever end is read first. Each `fuzzy` call takes at most 256
+distinct query terms, and more are refused even when no row reaches the call.
 
 ## The Key Pattern: Scope First, Rank Second
 

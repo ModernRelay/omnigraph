@@ -71,6 +71,11 @@ pub(super) struct Lowering<'a> {
     pub(super) load: Option<&'a LoadFacts>,
     /// The Lance plans planning built, for the lowered scans to take.
     pub(super) planned: &'a PlannedScans,
+    /// Each scan node's resolved filters. A far scan, a hash join's build and
+    /// fallback, and an anti join's outer scan and kept rows read one node,
+    /// and every pass of one run lowers it again, but its search conjuncts
+    /// are answered once.
+    scan_filters: Mutex<HashMap<NodeId, Arc<ScanFilters>>>,
 }
 
 pub(super) struct Lowered {
@@ -124,6 +129,7 @@ impl<'a> Lowering<'a> {
             catalog: context.catalog,
             load: context.load,
             planned: &context.planned,
+            scan_filters: Mutex::default(),
         }
     }
 
@@ -154,7 +160,6 @@ impl<'a> Lowering<'a> {
     ) -> Result<Option<Vec<String>>> {
         let PhysicalNode::Scan {
             source: ScanInput::Table,
-            spec,
             ranked: None,
             ..
         } = self.node(node)?
@@ -168,8 +173,8 @@ impl<'a> Lowering<'a> {
             report: Arc::new(Mutex::new(ScanReports::default())),
             node,
         };
-        let id_column = self.lookup(spec)?.id_column();
-        let scan: Plan = Arc::new(self.scan(source, spec)?);
+        let id_column = self.lookup(node)?.id_column();
+        let scan: Plan = Arc::new(self.scan(node, source)?);
         let mut stream = scan
             .execute(0, ctx.task_ctx())
             .map_err(|error| ctx.classify(error))?;
@@ -317,9 +322,20 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    /// What a scan of `spec` reads: the destination type, the binding, the
+    /// The spec of the scan node `id`.
+    fn scan_spec(&self, id: NodeId) -> Result<&'a ScanSpec> {
+        match self.node(id)? {
+            PhysicalNode::Scan { spec, .. } => Ok(spec),
+            _ => Err(OmniError::manifest_internal(format!(
+                "physical node {id} is not a scan"
+            ))),
+        }
+    }
+
+    /// What the scan node `id` reads: the destination type, the binding, the
     /// pushed filters and the projection, on either side of a hash join too.
-    fn lookup(&self, spec: &ScanSpec) -> Result<LookupSpec> {
+    fn lookup(&self, id: NodeId) -> Result<LookupSpec> {
+        let spec = self.scan_spec(id)?;
         let ScanColumnsSpec {
             type_name,
             binding,
@@ -328,11 +344,7 @@ impl<'a> Lowering<'a> {
         Ok(LookupSpec {
             type_name,
             binding,
-            filters: spec
-                .filter
-                .as_ref()
-                .map(Predicate::gq_filters)
-                .unwrap_or_default(),
+            filters: self.scan_filters(id)?,
             projection,
             params: Arc::clone(self.params()),
             snapshot: self
@@ -342,14 +354,37 @@ impl<'a> Lowering<'a> {
         })
     }
 
-    fn scan(&self, mut source: ScanSource, spec: &ScanSpec) -> Result<ScanExec> {
+    /// The scan node `id`'s pushed conjuncts with their search answers,
+    /// resolved the first time this lowering reads the node. Resolution only
+    /// analyzes constants, so it runs under the lock and never awaits.
+    fn scan_filters(&self, id: NodeId) -> Result<Arc<ScanFilters>> {
+        let mut resolved = self
+            .scan_filters
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(filters) = resolved.get(&id) {
+            return Ok(Arc::clone(filters));
+        }
+        let expressions = self
+            .scan_spec(id)?
+            .filter
+            .as_ref()
+            .map(Predicate::gq_filters)
+            .unwrap_or_default();
+        let filters = Arc::new(ScanFilters::resolve(expressions, self.params())?);
+        resolved.insert(id, Arc::clone(&filters));
+        Ok(filters)
+    }
+
+    fn scan(&self, id: NodeId, mut source: ScanSource) -> Result<ScanExec> {
+        let spec = self.scan_spec(id)?;
         if let ScanSource::Table { mode, .. } = &mut source {
             mode.scalar_index = spec
                 .access
                 .as_ref()
                 .and_then(|access| access.use_scalar_index());
         }
-        let lookup = self.lookup(spec)?;
+        let lookup = self.lookup(id)?;
         ScanExec::try_new(
             source,
             lookup.type_name,
@@ -744,7 +779,7 @@ impl Lower for Walk<'_, '_> {
                 .into());
             }
         };
-        let mut scan = self.lowering.scan(source, spec)?;
+        let mut scan = self.lowering.scan(id, source)?;
         if let Some(rows) = self.lowering.limit_over_scan(id) {
             scan = scan.with_gather_rows(rows);
         }
@@ -762,7 +797,10 @@ impl Lower for Walk<'_, '_> {
         probe: Plan,
         build: Plan,
     ) -> Lowers<Plan> {
-        let lookup = self.lowering.lookup(fields.spec)?;
+        let PhysicalNode::HashJoin { build: scan, .. } = self.lowering.node(id)? else {
+            return Err(Self::not_a_pipeline_node("HashJoin"));
+        };
+        let lookup = self.lowering.lookup(*scan)?;
         if lookup.binding != fields.binding {
             return Err(OmniError::manifest_internal(format!(
                 "hash join {id} joins `${}` over a scan of `${}`",
@@ -967,7 +1005,7 @@ impl Lower for Walk<'_, '_> {
             Some(_) => {
                 let outer_scan = outer_scan_of(self.lowering.plan, *outer_id, outer_var);
                 let spec = outer_scan
-                    .map(|spec| self.lowering.lookup(spec))
+                    .map(|_| self.lowering.lookup(*outer_id))
                     .transpose()?;
                 let table_rows = outer_scan.and_then(|spec| {
                     self.lowering

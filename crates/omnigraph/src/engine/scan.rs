@@ -137,7 +137,7 @@ impl<'n> NodeRead<'n> {
 
     pub(super) async fn resolve(
         type_name: &str,
-        filters: &[IRExpr],
+        filters: &ScanFilters,
         params: &ParamMap,
         snapshot: &Snapshot,
         catalog: &'n Catalog,
@@ -155,14 +155,14 @@ impl<'n> NodeRead<'n> {
             node_type,
             &table_key,
             snapshot.contract_covers(&table_key),
-            filters,
+            filters.expressions(),
             catalog,
             search_mode,
             &read_columns,
         )?;
 
         let mut filter_expr =
-            build_lance_filter_expr(filters, params, Some(&node_type.arrow_schema));
+            build_lance_filter_expr(filters.expressions(), params, Some(&node_type.arrow_schema));
 
         if let Some(eligible_ids) = search_mode.eligible_ids() {
             let in_list = id_in_list_expr(eligible_ids, catalog.system_columns.id);
@@ -174,17 +174,16 @@ impl<'n> NodeRead<'n> {
 
         let ranking = search_mode.bm25.as_ref();
         let mut hoisted_fts_queries: Vec<FullTextSearchQuery> = Vec::new();
-        for filter in filters {
-            let query = match search_filter(filter, params)? {
-                Some(SearchFilter::Index(query)) => query,
-                Some(SearchFilter::Row(predicate)) => {
+        for (filter, answer) in filters.searches() {
+            let query = match answer {
+                SearchFilter::Index(query) => query.clone(),
+                SearchFilter::Row(predicate) => {
                     filter_expr = Some(match filter_expr {
-                        Some(expr) => expr.and(predicate),
-                        None => predicate,
+                        Some(expr) => expr.and(predicate.clone()),
+                        None => predicate.clone(),
                     });
                     continue;
                 }
-                None => continue,
             };
             let ranked_matches_only = match ranking {
                 Some(target) => {
@@ -389,7 +388,7 @@ impl<'n> NodeRead<'n> {
 pub(super) async fn execute_node_scan(
     type_name: &str,
     variable: &str,
-    filters: &[IRExpr],
+    filters: &ScanFilters,
     params: &ParamMap,
     snapshot: &Snapshot,
     catalog: &Catalog,
@@ -1083,8 +1082,7 @@ impl<'n> ScanColumns<'n> {
 pub(super) fn scan_output_schema(
     type_name: &str,
     variable: &str,
-    filters: &[IRExpr],
-    params: &ParamMap,
+    filters: &ScanFilters,
     catalog: &Catalog,
     search_mode: &SearchMode,
     binding_columns: Option<&NeededColumns>,
@@ -1093,10 +1091,10 @@ pub(super) fn scan_output_schema(
         .query_node_type(type_name)
         .ok_or_else(|| OmniError::manifest(format!("unknown node type '{}'", type_name)))?;
     let nearest = search_mode.nearest.is_some();
-    let mut scores_fts = search_mode.bm25.is_some();
-    for filter in filters {
-        scores_fts |= matches!(search_filter(filter, params)?, Some(SearchFilter::Index(_)));
-    }
+    let scores_fts = search_mode.bm25.is_some()
+        || filters
+            .searches()
+            .any(|(_, answer)| matches!(answer, SearchFilter::Index(_)));
     let columns = ScanColumns::new(
         node_type,
         SearchColumns {

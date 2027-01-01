@@ -364,8 +364,9 @@ A query shape the planner refuses (`UnsupportedQuery`) produces the same
 
 Filter placement is a planner decision, the `predicate_pushdown` pass
 on a query plan (`place_query_filters`, per scope: the top-level tree and
-each correlated block's inner tree on its own): a search filter moves to the scan of
-its field's binding; a scalar filter on exactly one binding that
+each correlated block's inner tree on its own): a search filter that reads
+only its field's binding moves to that binding's scan, the dependent scan of an
+expansion destination included; a scalar filter on exactly one binding that
 `QuerySource::filter_pushable` accepts moves to that binding's scan
 (`ScanSpec.filter`, a `Predicate::Gq` carrying the `IRFilter`), including
 the dependent scan that hydrates an expansion destination; a
@@ -385,7 +386,12 @@ analyzes the query and the value with the parameters every full-text index is
 built with (`fts_compat::index_params`) and compares terms by bounded edit
 distance. It adds no score column and never reads postings, so its matches do
 not depend on index coverage, and beside a `bm25` order it only decides
-eligibility.
+eligibility. Lowering answers each scan's search conjuncts once per scan node
+per run (`ScanFilters::resolve`), before any row reaches the scan. A call its
+predicate refuses, such as a `fuzzy` call with more than 256 distinct terms, is
+refused whichever access path reads the scan and whether or not a row reaches
+it. The table read, each id slice of a dependent scan or a hash join's
+fallback, an anti join's kept rows and every probe rung reuse the answers.
 
 String-built SQL is retained only at explicitly documented compatibility
 seams. The camel-case regression and its two-parser boundary are recorded in

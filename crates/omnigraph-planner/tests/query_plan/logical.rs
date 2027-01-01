@@ -162,7 +162,7 @@ fn rank_fuse_targets_read_the_node_object_in_both_arms() {
 }
 
 #[test]
-fn dependent_scan_pushes_exact_search_membership_but_keeps_fuzzy_and_correlations() {
+fn dependent_scan_pushes_search_predicates_of_its_binding_but_keeps_correlations() {
     let query = Box::new(IRExpr::Param(
         "q".to_string(),
         value_type(ScalarType::String, false),
@@ -191,12 +191,21 @@ fn dependent_scan_pushes_exact_search_membership_but_keeps_fuzzy_and_correlation
                 max_edits: None,
                 ty: value_type(ScalarType::Bool, false),
             },
-            false,
+            true,
         ),
         (
             IRExpr::Search {
                 field: Box::new(prop("b", "text")),
                 query: Box::new(prop("a", "probe")),
+                ty: value_type(ScalarType::Bool, false),
+            },
+            false,
+        ),
+        (
+            IRExpr::Fuzzy {
+                field: Box::new(prop("b", "text")),
+                query: Box::new(prop("a", "probe")),
+                max_edits: None,
                 ty: value_type(ScalarType::Bool, false),
             },
             false,

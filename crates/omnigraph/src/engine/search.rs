@@ -855,10 +855,48 @@ pub(crate) enum SearchFilter {
     Row(datafusion::prelude::Expr),
 }
 
+/// A scan's pushed conjuncts, each search conjunct answered once when the scan
+/// is lowered: a query its predicate refuses (more than 256 distinct `fuzzy`
+/// terms) is refused before any row reaches the scan, whichever access path
+/// reads it, and every batch, id slice and probe rung reuses the answers.
+pub(crate) struct ScanFilters {
+    /// As the plan pushed them, search conjuncts included: what the opened
+    /// table is checked against and the scalar filter is lowered from.
+    expressions: Vec<IRExpr>,
+    /// The answer of each search conjunct, by its ordinal in `expressions`,
+    /// in order. Only `resolve` builds it, beside the expressions it reads.
+    searches: Vec<(usize, SearchFilter)>,
+}
+
+impl ScanFilters {
+    pub(crate) fn resolve(expressions: Vec<IRExpr>, params: &ParamMap) -> Result<Self> {
+        let mut searches = Vec::new();
+        for (ordinal, expression) in expressions.iter().enumerate() {
+            if let Some(answer) = search_filter(expression, params)? {
+                searches.push((ordinal, answer));
+            }
+        }
+        Ok(Self {
+            expressions,
+            searches,
+        })
+    }
+
+    pub(crate) fn expressions(&self) -> &[IRExpr] {
+        &self.expressions
+    }
+
+    pub(crate) fn searches(&self) -> impl Iterator<Item = (&IRExpr, &SearchFilter)> {
+        self.searches
+            .iter()
+            .map(|(ordinal, answer)| (&self.expressions[*ordinal], answer))
+    }
+}
+
 /// The answer to a scan's search conjunct; `None` for every other conjunct. A
 /// search call in any other comparison, or one whose property or query text
 /// does not resolve, is refused by the root and dependent scans alike.
-pub(crate) fn search_filter(filter: &IRExpr, params: &ParamMap) -> Result<Option<SearchFilter>> {
+fn search_filter(filter: &IRExpr, params: &ParamMap) -> Result<Option<SearchFilter>> {
     let Some(call) = search_call(filter) else {
         return Ok(None);
     };
@@ -1515,15 +1553,13 @@ mod ann_probe_budget_tests {
 
 #[cfg(test)]
 mod typed_search_value_tests {
-    use super::{NearestQuery, SearchFilter, resolve_nearest_query, resolve_rrf_k, search_filter};
-    use crate::engine::scan::{
-        build_search_filter, resolve_to_int, resolve_to_string, scan_output_schema,
+    use super::{
+        NearestQuery, ScanFilters, SearchFilter, resolve_nearest_query, resolve_rrf_k,
+        search_filter,
     };
-    use crate::engine::search::SearchMode;
-    use omnigraph_compiler::catalog::build_catalog;
+    use crate::engine::scan::{build_search_filter, resolve_to_int, resolve_to_string};
     use omnigraph_compiler::ir::{IRExpr, ParamMap};
     use omnigraph_compiler::query::ast::{CompOp, Literal};
-    use omnigraph_compiler::schema::parser::parse_schema;
     use omnigraph_compiler::types::{ExprType, PropType, ScalarType};
 
     fn scalar(kind: ScalarType, nullable: bool) -> ExprType {
@@ -1597,8 +1633,6 @@ mod typed_search_value_tests {
 
     #[test]
     fn supplied_invalid_search_options_refuse_before_empty_scan_execution() {
-        let catalog =
-            build_catalog(&parse_schema("node Doc { text: String @index }").unwrap()).unwrap();
         let params = ParamMap::new();
         for option in [
             IRExpr::Literal(Literal::Null, scalar(ScalarType::I64, true)),
@@ -1618,18 +1652,7 @@ mod typed_search_value_tests {
                 IRExpr::Literal(Literal::Bool(true), scalar(ScalarType::Bool, false)),
             );
             assert!(search_filter(&filter, &params).is_err());
-            assert!(
-                scan_output_schema(
-                    "Doc",
-                    "d",
-                    &[filter],
-                    &params,
-                    &catalog,
-                    &SearchMode::default(),
-                    None
-                )
-                .is_err()
-            );
+            assert!(ScanFilters::resolve(vec![filter], &params).is_err());
         }
         let zero = IRExpr::Literal(Literal::Integer(0), scalar(ScalarType::I64, false));
         assert!(resolve_rrf_k(Some(&zero), &params).is_err());

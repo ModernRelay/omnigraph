@@ -1984,9 +1984,9 @@ fn coalesce_filters(plan: &mut LogicalPlan, filters: &[LogicalId]) {
     }
 }
 
-/// Where one conjunct of a scope goes, if anywhere: a search conjunct to the
-/// scan of its field's binding (exact membership on dependent scans too), a
-/// scalar conjunct on one binding to the read that can evaluate it.
+/// Where one conjunct of a scope goes, if anywhere: a search conjunct that
+/// reads only its field's binding to that binding's scan, table or dependent,
+/// a scalar conjunct on one binding to the read that can evaluate it.
 fn placement_target(
     filter: &IRExpr,
     scans: &HashMap<String, LogicalId>,
@@ -2002,11 +2002,10 @@ fn placement_target(
         if reads.iter().any(|read| read.binding != *variable) {
             return None;
         }
-        return scans.get(variable).copied().or_else(|| {
-            dependent_scan_filter_pushable(filter, variable, source)
-                .then(|| dependent_scans.get(variable).copied())
-                .flatten()
-        });
+        return scans
+            .get(variable)
+            .or_else(|| dependent_scans.get(variable))
+            .copied();
     }
     let mut reads = Vec::new();
     reads_of_expr(filter, &mut reads);
@@ -2132,24 +2131,6 @@ fn searched_side_right(
         (right, left)
     } else {
         (left, right)
-    }
-}
-
-/// A dependent scan evaluates one-binding scalar predicates and exact text
-/// membership. Fuzzy and ranked retrieval retain their existing execution
-/// contract; a dependent read must not create a top-k window per input batch.
-fn dependent_scan_filter_pushable(filter: &IRExpr, binding: &str, source: &dyn PlanSource) -> bool {
-    let mut reads = Vec::new();
-    reads_of_expr(filter, &mut reads);
-    if reads.iter().any(|read| read.binding != binding) {
-        return false;
-    }
-    match filter.comparison_parts().map(|(left, _, _)| left) {
-        Some(IRExpr::Search { field, .. } | IRExpr::MatchText { field, .. }) => {
-            matches!(field.as_ref(), IRExpr::PropAccess { variable, .. } if variable == binding)
-        }
-        Some(IRExpr::Fuzzy { .. }) => false,
-        _ => source.filter_pushable(filter),
     }
 }
 
