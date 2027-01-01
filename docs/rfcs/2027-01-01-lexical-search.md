@@ -21,13 +21,14 @@ blocked_on: []
 Define a lexical read by its field, snapshot, query text and operation.
 The same definition applies to an indexed row, a newly written row and a
 row moved by compaction. Any query language can express the operation.
-The first definition preserves the English analysis, matching and scoring
-that GQ 2 uses today.
+Use the GQ 2 English analyzer and BM25 formula. Analyzed terms determine
+which rows match. BM25 ranks those rows. A rounding error that drops a
+match is a defect in the implementation.
 
 Adopt one rule for upgrades. A dependency may replace the implementation
-when it preserves that definition. A change in which documents match or
-how they score needs a separately reviewed change of meaning. Rebuilding
-postings alone cannot authorize it.
+when it preserves that definition. Review corrections to released answers
+explicitly. A different definition of matching or scoring needs its own
+decision. Rebuilding postings alone cannot authorize it.
 
 [Contract](../dev/contract.md#citing): keeps E1, E5, E7, read:1, read:3, read:4, read:11.
 This leaves the choice of query language in `D25` open.
@@ -81,6 +82,9 @@ choice from the caller.
 
 Keep the refusals in [ADR 0047](../adr/0047-search-plan-truth.md) and
 [ADR 0043](../adr/0043-full-text-index-compatibility.md).
+Check argument limits even if a traversal will yield no candidates. A
+plan that proves its input empty can omit a scan. A scan that does run
+must verify every selected segment before relying on it.
 
 | Condition | Outcome |
 |---|---|
@@ -119,11 +123,12 @@ following order of operations.
 3. Lowercase, stem in English, remove English stop words, then fold to
    ASCII with the audited mapping.
 
-The exact splitter, Unicode tables, stemmer, stop list and folding table
-matter. The [recorded terms](../../crates/omnigraph-core/fixtures/fts_analyzer_terms.json)
-are examples. The dependency audit and source review cover changes beyond
-the examples. An upgrade must exercise document and query paths for the
-writer, the reopened reader and the fuzzy predicate.
+Audit the splitter, Unicode tables, stemmer, stop list and folding table.
+Include `std::char::UNICODE_VERSION`. A compiler update can change
+alphanumeric classification and lowercasing with an unchanged lockfile.
+Compare those operations across Unicode scalar values when the tables
+change. Exercise both documents and queries on the writer, the reopened
+reader and the fuzzy predicate.
 
 ### Membership
 
@@ -133,6 +138,10 @@ edits this is equality of analyzed terms. At a positive budget count
 insertions, deletions and substitutions of Unicode scalar values, one
 each. A swap of adjacent distinct characters costs two. Adding unrelated
 vocabulary cannot remove a match.
+
+For an exact match, at least one query term has positive frequency in the
+document. Use that same condition for `search`, `match_text` and eligibility
+for `bm25`. A rounded score of zero cannot disprove a match.
 
 A fuzzy call can discard repeated query terms after analysis. Validate
 its limit of 256 distinct terms once per call before reading candidates,
@@ -163,10 +172,17 @@ score(d)  = sum of part(t,d) for every occurrence of t in the query
 
 With no documents or no matching term there is no score to compute.
 Look up each document frequency once if convenient. Retain each query
-occurrence when scoring. The result is the same `F32` used for projection
-and ordering. Other explicit order keys and binding identities settle
-ties before the limit. Each lexical arm in a fused ranking uses this
-corpus. Fusion and the vector candidate window remain separate decisions.
+occurrence when scoring. Each matching document has a positive, finite
+score. Each lexical arm in a fused ranking uses this corpus. Fusion and
+the vector candidate window remain separate decisions.
+
+Order ungrouped rows by the projected `F32` score, highest first. Break
+exact ties by the remaining order keys and then the binding identities
+before applying the limit. For aggregates and `return distinct`, follow
+[ADR 0047](../adr/0047-search-plan-truth.md). Search selects the input
+rows. The remaining order keys, if present, order groups with the group
+keys as tie breakers. Without those order keys, groups have no specified
+order.
 
 ### Where the implementation may vary
 
@@ -184,6 +200,12 @@ prove them current. Otherwise obtain live statistics for the requested
 terms and account for the rows outside the segments exactly once.
 The [live statistics code](../../crates/omnigraph/src/engine/live_statistics.rs)
 already binds the correction to the plan that consumes it.
+
+Membership can stream matching row IDs. Ranking can skip a block only
+when a conservative bound proves that none of its eligible rows can
+change the result. In particular, a score equal to the current cutoff
+can still win on another key. When the scorer changes, verify that the
+bounds in existing segments still hold before using them to skip work.
 
 Keep the [row predicate](../../crates/omnigraph-core/src/fts_fuzzy.rs)
 for fuzzy membership. It spends work on eligible text rather than on
@@ -234,9 +256,14 @@ still applies. Rebuilding a branch leaves earlier snapshots alone.
 A snapshot with incompatible evidence may refuse full-text reads. A
 branch created from it inherits that condition.
 
-For a proposed dependency change, first read stores written by the
-released binary. Check rebuilt stores in both directions, including
-subsequent writes, historical reads and collection. A new writer can
+To claim a transparent upgrade, first read certified indexes written by
+the release, before any rebuild. Compare the ordered terms, matches,
+projected scores and results on a clean full index, after an uncovered
+append and at a retained commit. Refusing incompatible evidence protects
+the read but rules out a transparent upgrade.
+
+Check rebuilt stores in both directions. Include subsequent writes,
+historical reads and collection. A new writer can
 produce a store an older binary cannot update. Qualify downgrade against
 a disposable copy. Where it fails, require a tested restore and a plan
 for changes since the backup before enabling that writer.
@@ -280,16 +307,53 @@ operations and a reference independent of the production evaluator.
 | Check | Pass condition |
 |---|---|
 | [Analyzer examples](../../crates/omnigraph-core/src/fts_fuzzy.rs) | Exact ordered term arrays for every input on both sides of every path. Keep repeats and byte-boundary cases. |
-| [Search owner](../../crates/omnigraph/tests/search.rs) | Use recorded terms as input to independent membership, edit-distance and scoring calculations. Check that the fixtures actually produced empty, partial and full coverage. |
+| [Search owner](../../crates/omnigraph/tests/search.rs) | Use recorded terms as input to independent membership, edit-distance and scoring calculations. Verify empty and partial coverage. Exercise full coverage both with and without a deletion mask. |
 | [Live corpus](../../crates/omnigraph-gqt/cases/v2/bm25_scores_count_live_rows_only.gqt) | After delete, optimize and reinsert, check the ordered rows and projected scores. Include a limit that exposes a change in term multiplicity. |
 | [Compatibility owner](../../crates/omnigraph-core/src/fts_compat.rs) | Reject missing, stale and inconsistent proof. A refused rewrite must leave the accepted head readable. |
 
-Compare identities and order exactly. Account for rounding when checking
-the formula against higher precision. Require bit-for-bit score agreement
-between physical plans on identical input, as the existing rebuilt-branch
-test does. Check the same result after append, replacement, deletion,
-compaction and reopen. Check failing controls with one input changed at
-a time.
+Compare the higher precision formula by document identity, allowing for
+rounding. Check ordering separately using the actual projected scores.
+For a fixed query and snapshot within one build, require identical rows,
+order where specified and score bits across physical plans. Across
+builds, review changes in returned scores, order and the row at the
+limit, even when both scores pass the formula check. Exercise append,
+replacement, deletion, compaction and reopen. Check the effective posting
+block size and length encoding against the formula on long documents.
+
+### Can a common term disappear?
+
+In a local Omnigraph 0.19.0 graph every document contained only `fox`.
+At 8,388,607 documents a lookup for `fox` restricted to one key found
+the row. After one append, `search`, `match_text` and `bm25` missed
+both the original and appended rows when queried individually.
+Zero-edit `fuzzy` still found each. Rebuilding left the discrepancy intact.
+
+At `N = df = 2²³`, the [Lance 15 calculation](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/scorer.rs#L237-L240)
+rounds the argument of the logarithm to one. The result is zero and the
+[flat scan](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/index/flat_search.rs#L1110-L1119)
+discards the match. The correct weight is about `5.96e-8`. Subtract counts
+before converting to floating point and use `ln_1p` on the ratio in the
+reference. Test counts on both sides of this boundary, including a term
+absent from one document. Check a filtered lookup and an unfiltered
+top result with both partial and full coverage.
+
+### Can a formula check miss a different winner?
+
+Take `a` with text `fox olive pear pear` and `b` with `fox fox olive pear`.
+Both have the same mathematical score for `fox olive pear`. The release
+returned `b` first with 0.6153354, then `a` with 0.61533535. The two
+scores are adjacent `F32` values. For `pear olive fox`, `a` won instead.
+For each query, all tested plans agreed at limits one and two. Sorting
+the higher precision reference would impose a tie on the first query
+and predict the wrong winner.
+
+### Can the compiler change a match?
+
+With the same lockfile, Rust 1.97.1 (Unicode 17) split `fox\u{0558}pear`
+into `fox` and `pear`. Rust 1.100.0 (Unicode 18) treated U+0558 as
+alphanumeric and emitted one term. Only the first sequence contains
+the exact term `fox`. Both builds reproduced all 136 original
+[examples](../../crates/omnigraph-core/fixtures/fts_analyzer_terms.json).
 
 ### Can a replacement recover the existing terms?
 
@@ -361,16 +425,19 @@ and verify its own identity. An analyzer generation alone cannot do that.
 
 1. Keep GQ 2 and Lance 15. Land the term examples and the independent
    reference checks. Neither changes a stored value or a caller's result.
-2. Apply the same checks to each candidate. Preserve the released fixtures.
-   A discrepancy blocks the candidate while the existing reader and writer
-   remain usable.
-3. Review any substrate change separately with the old and new store
+2. Correct the common-term failure separately. Verify the recovered rows,
+   positive scores and pruning bounds on existing and rebuilt indexes.
+   Report any changed scores and winners on ordinary corpora.
+3. Apply the same checks to each candidate. Preserve the released fixtures.
+   An unexplained discrepancy blocks the candidate.
+4. Review any substrate change separately with the old and new store
    matrix, proof for replacement segments and a rollback exercise.
    Acceptance of this contract alone enables no new writer.
 
 ## Unresolved questions
 
-None for the existing English behavior. Additional analyzers, alternate
+Which candidate preserves the English analyzer and proves the required
+scoring bounds on existing segments? Additional analyzers, alternate
 scorers and search without any certified segment need separate decisions.
 
 ## Decision log
