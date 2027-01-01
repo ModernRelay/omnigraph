@@ -231,14 +231,14 @@ order keys must be projected values or aliases, including property keys
 
 For ordinary returns, explicit order is total: entity ids break ties only when
 they can change the visible order, and no id is read when every projection is a
-key. Ascending puts nulls first, descending last. `nearest(...)` requires a limit.
+key. Ascending puts nulls first, descending last. `nearest` and `rrf` require a limit.
 On ungrouped, non-DISTINCT rows, property and system-field order keys need not be projected;
 other keys, except the leading search function, must be return aliases or
 expressions written in return (`T42`), like `count($d)` after `return { count($d) as deals }`.
 
 For ordinary returns, `nearest` sorts by ascending distance and `bm25` and `rrf` by descending score.
 Search can rank [any binding in a traversal](../search/index.md#ranking-a-traversal-reached-binding) regardless of declaration order.
-[Both `rrf` arms](../search/index.md#hybrid-ranking) must rank the same variable.
+Both `rrf` arms must rank the same variable. [Changing the limit can change the winner](../search/index.md#hybrid-ranking).
 The search function leads, followed by other keys and the identity tiebreak.
 [Projected scores](../search/index.md) must repeat the leading function (`T33`).
 Rank expressions under aggregates (`T32`) and search predicates in return (`T35`) are refused.

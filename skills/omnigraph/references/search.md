@@ -135,6 +135,11 @@ different properties. Ranking two variables raises `T59` if a traversal
 connects them and `T21` otherwise. Other variables can still appear in
 traversals and cross products. Run separate queries for independent rankings.
 
+For a preview, request the largest result set you need once and show its
+first rows. Changing `limit` can change the winner because each `nearest`
+arm contributes up to that many candidates while `bm25` ranks every match.
+The optional `rrf` argument `k` controls scoring.
+
 ### Projecting scores
 
 Repeat the leading order expression to return its score:
