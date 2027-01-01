@@ -266,7 +266,7 @@ the engine builds its stream through, the one the planner's cut names, so the
 printed pipelines are the executed ones. Saved physical
 plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
 versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
-(`Executed::replay_envelope`) carries `replay_version: 2`; another version is refused, and running the query again yields a new one.
+(`Executed::replay_envelope`) carries `replay_version: 2` and `semantics_version: 7`; an envelope with another value of either is refused whatever query it holds, and running the query again yields a new one.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 
@@ -306,8 +306,8 @@ row per [cost decision](cost-decisions.md#in-the-profile) the run made again fro
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`
 and `result` types, `accumulator`, and `overflow` conversion. A type's `?` marks
-declared nullability. Integer `sum` uses `exact_integer` and `round_to_nearest`;
-floating-point `sum` and `avg` use `float64`.
+declared nullability. Integer `sum` and `avg` use `exact_integer` and
+`round_to_nearest`; floating-point `sum` and `avg` use `float64`.
 
 Aggregate, Projection and MetadataCount also print `columns`, an ordered list
 such as `["total: F64?", "person: Person"]`. Names match executed result columns;

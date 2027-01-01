@@ -324,8 +324,10 @@ distinct non-null values; `distinct` under another aggregate is refused
 before `order`/`limit` (with aggregates: `T56`). A comparison in `return`
 needs an alias (`T43`): `$p.age > 30 as adult`, or over aggregates
 `count($f) > 0 as any`.
-Return-clause integer `sum` accumulates exactly in 128 bits and rounds the total
-once to `F64`; `avg` uses a floating-point accumulator.
+Integer `sum` accumulates exactly in 128 bits and rounds the total once to
+`F64`; integer `avg` divides that exact total by the count of non-null values
+and rounds once, in `return` and in a block. Float `sum` and `avg` accumulate
+in `F64`.
 
 - `min`/`max` accept numeric, String, Bool (`false` before `true`), Date, and
   DateTime values and return the column's own type; lists, vectors, and Blobs

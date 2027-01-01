@@ -28,7 +28,7 @@ independently.
 | A client or SDK | Upgrade the CLI, server and HTTP client together. The [HTTP contract](#wire-compatibility) moves from `0.14` to `1`. Regenerate clients from [OpenAPI](../../openapi.json). Use the [validation routes](../user/mutations/load-check-and-report.md#check-a-load-without-writing) for load checks and send [stored query intent](../user/operations/server.md#invoke-a-stored-query) even without parameters. |
 | CLI integration tests | Settle outstanding operations with the original CLI. For v1 credential bindings, use a [fresh operator home](../user/cli/targets.md#upgrade-from-the-old-format) and restore authentication. Keep the original home intact. |
 | Importers or storage fixtures | Specify a [write mode](../user/mutations/index.md#insert-and-update-identity) on loads and checks. Exercise a fresh 0.18.1 v20 graph and rejection of a v19 graph produced by `upgrade`. Check the [storage matrix](#storage-upgrade-support-matrix) before opening a root. |
-| Query tooling | Regenerate [saved plans and replay envelopes](../user/queries/explain.md#profile). Check bound plan version 12, replay version 2 and explain version 9 separately. |
+| Query tooling | Regenerate [saved plans and replay envelopes](../user/queries/explain.md#profile). Check bound plan version 12, replay version 2, semantics version 7 and explain version 9 separately. |
 
 ## Internal formats
 

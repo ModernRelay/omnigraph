@@ -1205,10 +1205,14 @@ impl Lower for Walk<'_, '_> {
                     })?;
                     let udaf = match (func, spec.accumulator) {
                         (AggFunc::Count, Accumulator::Count) => count_udaf(),
-                        (AggFunc::Sum, Accumulator::ExactInteger) => {
+                        (AggFunc::Sum | AggFunc::Avg, Accumulator::ExactInteger) => {
                             argument = Arc::new(CastExpr::new(argument, EXACT_CARRIER, None));
                             Arc::new(datafusion::logical_expr::AggregateUDF::from(
-                                ExactIntegerUdaf::new(result.clone()),
+                                if *func == AggFunc::Sum {
+                                    ExactIntegerUdaf::sum(result.clone())
+                                } else {
+                                    ExactIntegerUdaf::mean(result.clone())
+                                },
                             ))
                         }
                         (AggFunc::Sum | AggFunc::Avg, Accumulator::Float64) => {
@@ -1228,10 +1232,7 @@ impl Lower for Walk<'_, '_> {
                             | Accumulator::Extremum,
                         )
                         | (AggFunc::Sum, Accumulator::Count | Accumulator::Extremum)
-                        | (
-                            AggFunc::Avg,
-                            Accumulator::Count | Accumulator::ExactInteger | Accumulator::Extremum,
-                        )
+                        | (AggFunc::Avg, Accumulator::Count | Accumulator::Extremum)
                         | (
                             AggFunc::Min | AggFunc::Max,
                             Accumulator::Count | Accumulator::ExactInteger | Accumulator::Float64,
