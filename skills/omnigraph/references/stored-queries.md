@@ -76,8 +76,9 @@ Unknown fields, URL parameters and undeclared names inside `params`
 return `400`. Omit a nullable parameter to bind null.
 Branch/snapshot access stays enforced by the inner `read`/`change`
 gate (`invoke_query` itself is graph-scoped, not branch-scoped). The
-conditional form is `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`; see
-[`remote-ops.md`](remote-ops.md).
+conditional form is `POST /graphs/{graph_id}/queries/{query_name}/if-graph-commit`
+(or `/queries/{query_name}/strict/if-graph-commit` to reject unknown top-level
+fields); see [`remote-ops.md`](remote-ops.md).
 
 Stored reads share the [query result contract](queries.md#system-fields-and-result-values):
 system identities use `@id`, bare node projections return objects, null fields

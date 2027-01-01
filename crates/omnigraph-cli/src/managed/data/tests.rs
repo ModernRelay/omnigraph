@@ -1249,7 +1249,7 @@ crate::operator_routing::test_transport_scope(&[&cp_origin], async {
         [
             "/graphs/knowledge/query",
             "/graphs/knowledge/mutate/if-graph-commit",
-            "/graphs/knowledge/queries/q"
+            "/graphs/knowledge/queries/q/strict"
         ]
     );
     for request in &requests {

@@ -1,0 +1,1 @@
+- Fail-closed stored-query routes (`/queries/{name}/strict`) reject unknown body and `params` keys with HTTP 400 while `/queries/{name}` stays additive.
