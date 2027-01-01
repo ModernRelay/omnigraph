@@ -132,11 +132,11 @@ an internal error.
 | `P003` | The traversal work limit is outside `1..=9223372036854775807`, or a plan records it twice. |
 | `P004` | An edge alternation or wildcard traversal was asked to run in CSR traversal mode; it runs in `auto` or `indexed` mode. |
 
-`P001` and `P005` are withdrawn. A search order ranks the binding it names
-whatever the `match` block declares first, so a ranking on a binding a
-traversal reaches is no longer refused, and an `rrf()` whose arms rank two
-bindings one traversal connects is the type error `T59`
-([Search](../search/index.md#ranking-a-traversal-reached-binding)).
+`P001` and `P005` are withdrawn. A search order can rank a binding reached
+by a traversal regardless of declaration order. When the arms of `rrf()`
+rank different variables, the type checker reports `T59` if a traversal
+connects them and `T21` otherwise.
+[Rank the same variable in both arms](../search/index.md#hybrid-ranking).
 
 ## Keyed writes
 

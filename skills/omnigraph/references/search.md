@@ -130,6 +130,11 @@ query hybrid($vq: Vector(1536), $tq: String) {
 }
 ```
 
+Both `rrf()` arms must rank the same variable (`$d` above) but can use
+different properties. Ranking two variables raises `T59` if a traversal
+connects them and `T21` otherwise. Other variables can still appear in
+traversals and cross products. Run separate queries for independent rankings.
+
 ### Projecting scores
 
 Repeat the leading order expression to return its score:
@@ -146,7 +151,7 @@ query scored_titles($q: String) {
 `nearest(...) as distance` works the same way and returns squared L2
 distance, and `rrf(...) as score` returns the fused score as `F64`. Without an
 alias, the result column is `d._score`, `d._distance`, or `d._rrf` (named after
-the first arm's binding). A different expression, or one without the matching
+the ranked binding). A different expression, or one without the matching
 leading order key, is refused (`T33`), including a `nearest`/`bm25` that
 appears only as an `rrf` arm. Ranks under aggregates (`T32`) and full-text
 predicates (`T35`) cannot be projected.
@@ -233,8 +238,7 @@ keeps the rows it reaches.
 The ranked binding starts the traversal whichever binding `match` declares
 first, and whether or not it is declared: with `$a: InformationArtifact { … }`
 first, then `$c partOfArtifact $a`, ranked on `$c`, the query ranks `Chunk`
-and keeps the chunks the traversal reaches. An `rrf` whose two arms rank two
-bindings one traversal connects is refused at type checking (`T59`).
+and keeps the chunks the traversal reaches.
 
 A standalone `nearest` ordering widens an underfilled candidate set, finally
 using an exact scan if needed to fill the limit with available survivors.

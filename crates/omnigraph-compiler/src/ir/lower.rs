@@ -142,13 +142,13 @@ pub fn lower_query(catalog: &Catalog, query: &CheckedReadQuery) -> Result<QueryI
     let ranked = query
         .orders
         .first()
-        .map(|order| order.expr.ranked_variables())
-        .unwrap_or_default();
+        .and_then(|order| order.expr.score_column())
+        .map(|(variable, _)| variable);
 
     lower_clauses(
         catalog,
         &query.scope,
-        &ranked,
+        ranked,
         &mut pipeline,
         &mut bound_vars,
         &HashSet::new(),
@@ -337,12 +337,12 @@ fn lower_single_mutation(catalog: &Catalog, op: &CheckedMutationOp) -> Result<Mu
     }
 }
 
-/// `ranked` names the bindings the query's leading order key ranks; a
+/// `ranked` names the binding the query's leading order key ranks; a
 /// correlated block has no order and passes none.
 fn lower_clauses(
     catalog: &Catalog,
     scope: &CheckedScope,
-    ranked: &[&str],
+    ranked: Option<&str>,
     pipeline: &mut Vec<IROp>,
     bound_vars: &mut HashSet<String>,
     outer_physical_names: &HashSet<String>,
@@ -410,19 +410,16 @@ fn lower_clauses(
     // A ranked node binding no declaration introduces, keyed by the
     // component binding whose place in declaration order its NodeScan takes
     // (`None`: a component with no declared binding, scanned after the rest).
-    let mut ranked_scans: Vec<(Option<&str>, &str, &str)> = Vec::new();
-    let ranked_nodes: Vec<(&str, &str)> = ranked
-        .iter()
-        .filter_map(|var| match scope.bindings.get(*var) {
-            Some(BoundVariable::Node { type_name }) => Some((*var, type_name.as_str())),
-            Some(BoundVariable::Edge { .. }) | None => None,
-        })
-        .collect();
+    let mut ranked_scan = None;
+    let ranked_node = ranked.and_then(|var| match scope.bindings.get(var) {
+        Some(BoundVariable::Node { type_name }) => Some((var, type_name.as_str())),
+        Some(BoundVariable::Edge { .. }) | None => None,
+    });
 
     let starts = bindings
         .iter()
         .map(|binding| binding.variable.as_str())
-        .chain(ranked_nodes.iter().map(|(var, _)| *var));
+        .chain(ranked_node.map(|(var, _)| var));
     for start in starts {
         if component_visited.contains(start) {
             continue;
@@ -456,25 +453,16 @@ fn lower_clauses(
             .copied()
             .filter(|var| !bound_vars.contains(*var))
             .collect();
-        let ranked_here: Vec<(&str, &str)> = ranked_nodes
-            .iter()
-            .copied()
+        let root = match ranked_node
             .filter(|(var, _)| component_vars.contains(var) && !bound_vars.contains(*var))
-            .collect();
-        let root = match ranked_here[..] {
-            [] => scan_root(&inner_bindings, reaches_outer, &searched),
-            [(var, type_name)] => {
+        {
+            None => scan_root(&inner_bindings, reaches_outer, &searched),
+            Some((var, type_name)) => {
                 let declared = inner_bindings.iter().position(|binding| *binding == var);
                 if declared.is_none() {
-                    ranked_scans.push((component_bindings.first().copied(), var, type_name));
+                    ranked_scan = Some((component_bindings.first().copied(), var, type_name));
                 }
                 declared
-            }
-            _ => {
-                return Err(CompilerError::Plan(format!(
-                    "the leading order key ranks {} bindings one traversal connects; the type checker refuses that rrf()",
-                    ranked_here.len()
-                )));
             }
         };
         for (index, var) in inner_bindings.into_iter().enumerate() {
@@ -494,14 +482,13 @@ fn lower_clauses(
 
     // Lower bindings into NodeScan ops (skip deferred ones)
     for binding in &bindings {
-        ranked_scans.retain(|&(anchor, variable, type_name)| {
-            if anchor != Some(binding.variable.as_str()) {
-                return true;
-            }
+        if let Some((Some(anchor), variable, type_name)) = ranked_scan
+            && anchor == binding.variable
+        {
             pipeline.push(ranked_root_scan(variable, type_name));
             bound_vars.insert(variable.to_string());
-            false
-        });
+            ranked_scan = None;
+        }
         let binding_filters = build_binding_filters(binding, &ctx)?;
 
         // A variable the outer pattern already bound (a negation's inner
@@ -533,8 +520,8 @@ fn lower_clauses(
         });
         bound_vars.insert(binding.variable.clone());
     }
-    // The ranked roots of components no declared binding belongs to.
-    for (_, variable, type_name) in ranked_scans {
+    // A ranked component with no declared binding.
+    if let Some((_, variable, type_name)) = ranked_scan {
         pipeline.push(ranked_root_scan(variable, type_name));
         bound_vars.insert(variable.to_string());
     }
@@ -724,7 +711,7 @@ fn lower_clauses(
         lower_clauses(
             catalog,
             &block.inner,
-            &[],
+            None,
             &mut inner_pipeline,
             &mut inner_bound,
             &physical_names,

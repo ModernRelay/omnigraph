@@ -1694,32 +1694,6 @@ fn key_set_trees(
 
 /// The nodes of the pipeline under `root` that constrain its rows: every
 /// node reachable from `root` without entering an `AntiJoin`'s inner tree.
-/// Whether a traversal of the top-level pipeline under `root` connects
-/// bindings `a` and `b`, through any chain of `Expand`s.
-fn traversal_connects(plan: &PhysicalPlan, root: NodeId, a: &str, b: &str) -> bool {
-    let edges: Vec<(&str, &str)> = top_level(plan, root)
-        .into_iter()
-        .filter_map(|id| match plan.node(id) {
-            Some(PhysicalNode::Expand { src, dst, .. }) => Some((src.as_str(), dst.as_str())),
-            _ => None,
-        })
-        .collect();
-    let mut reached = vec![a];
-    let mut grew = true;
-    while grew {
-        grew = false;
-        for (src, dst) in &edges {
-            for (from, to) in [(src, dst), (dst, src)] {
-                if reached.contains(from) && !reached.contains(to) {
-                    reached.push(to);
-                    grew = true;
-                }
-            }
-        }
-    }
-    reached.contains(&b)
-}
-
 fn top_level(plan: &PhysicalPlan, root: NodeId) -> Vec<NodeId> {
     let mut nodes = Vec::new();
     let mut pending = vec![root];
@@ -3650,27 +3624,18 @@ impl Lowering<'_> {
                 row_tiebreak,
                 ..
             } => {
+                let [primary_arm, secondary_arm] = arms.as_ref();
+                if primary_arm.binding != secondary_arm.binding {
+                    return Err(PlanError::Internal(format!(
+                        "`rrf()` ranks `${}` and `${}`; the type checker requires one binding",
+                        primary_arm.binding, secondary_arm.binding
+                    )));
+                }
                 let primary = self.lower(*input)?;
                 let secondary = self.physical.duplicate(primary).ok_or_else(|| {
                     PlanError::Internal("the rrf arm subtree has a tombstone".to_string())
                 })?;
                 let limit = limit.and_then(|limit| usize::try_from(limit).ok());
-                let [primary_arm, secondary_arm] = arms.as_ref();
-                if primary_arm.binding != secondary_arm.binding
-                    && traversal_connects(
-                        &self.physical,
-                        primary,
-                        &primary_arm.binding,
-                        &secondary_arm.binding,
-                    )
-                {
-                    // The type checker refuses these arms (`T59`): one
-                    // traversal cannot start at both ranked bindings.
-                    return Err(PlanError::Internal(format!(
-                        "`rrf()` ranks `${}` and `${}`, which one traversal connects; the type checker refuses those arms",
-                        primary_arm.binding, secondary_arm.binding
-                    )));
-                }
                 let mut lowered_arms = Vec::with_capacity(2);
                 let mut bm25_scans = Vec::new();
                 let mut primary_scan = None;
@@ -3711,18 +3676,13 @@ impl Lowering<'_> {
                         kind: arm.kind,
                     });
                 }
-                let feeds = if primary_arm.binding == secondary_arm.binding {
-                    bm25_scans
-                } else {
-                    Vec::new()
-                };
                 let primary_scan = primary_scan
                     .ok_or_else(|| PlanError::Internal("an rrf has two arms".to_string()))?;
                 let prefilter = self.prefilter(
                     &top_level(&self.physical, primary),
                     &primary_arm.binding,
                     primary_scan,
-                    feeds,
+                    bm25_scans,
                     EmptyEligible::Postfilter,
                 )?;
                 let [primary_arm, secondary_arm] = <[RankArm; 2]>::try_from(lowered_arms)

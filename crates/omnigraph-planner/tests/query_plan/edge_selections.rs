@@ -186,7 +186,7 @@ fn rank_fuse_row_keys_cover_both_arms_without_correlated_locals_issue_659() {
     query.order_by = vec![IROrdering {
         expr: IRExpr::Rrf {
             primary: Box::new(arm("a")),
-            secondary: Box::new(arm("b")),
+            secondary: Box::new(arm("a")),
             k: None,
             ty: value_type(ScalarType::F64, false),
         },
@@ -203,7 +203,7 @@ fn rank_fuse_row_keys_cover_both_arms_without_correlated_locals_issue_659() {
                 arms, row_tiebreak, ..
             } => {
                 assert_eq!(arms[0].binding, "a");
-                assert_eq!(arms[1].binding, "b");
+                assert_eq!(arms[1].binding, "a");
                 assert_eq!(tiebreak_text(row_tiebreak), ["$b.@id"]);
                 Some((id, arms[1].input))
             }
