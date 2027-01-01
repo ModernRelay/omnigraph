@@ -2,26 +2,118 @@ pub(crate) mod persist;
 
 use std::collections::HashMap;
 
-use arrow_array::StringArray;
+use arrow_array::{Array, StringArray};
 use futures::TryStreamExt;
+use hashbrown::HashTable;
 use omnigraph_compiler::SystemColumns;
 
 use crate::db::Snapshot;
 use crate::error::{OmniError, Result};
 
-/// Dense u32 mapping for a single node type: String ID ↔ dense index.
+fn check_total_id_bytes(total_bytes: usize) -> Result<()> {
+    if total_bytes > i32::MAX as usize {
+        return Err(OmniError::manifest_internal(format!(
+            "graph index dictionary holds {total_bytes} bytes, exceeding StringArray 2 GiB offset limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Immutable dense `u32` mapping for a single node type: `StringArray` + `HashTable<u32>`.
 #[derive(Debug, Clone)]
 pub struct TypeIndex {
-    id_to_dense: HashMap<String, u32>,
-    dense_to_id: Vec<String>,
+    ids: StringArray,
+    table: HashTable<u32>,
+    hasher: ahash::RandomState,
 }
 
 impl TypeIndex {
-    pub(crate) fn new() -> Self {
-        Self {
-            id_to_dense: HashMap::new(),
-            dense_to_id: Vec::new(),
+    pub fn to_dense(&self, id: &str) -> Option<u32> {
+        let hash = self.hasher.hash_one(id);
+        self.table
+            .find(hash, |&dense| self.ids.value(dense as usize) == id)
+            .copied()
+    }
+
+    pub fn to_id(&self, dense: u32) -> Option<&str> {
+        (dense as usize)
+            .lt(&self.ids.len())
+            .then(|| self.ids.value(dense as usize))
+    }
+
+    // The size of the dense id space, consumed as a CSR row width; emptiness is
+    // not a meaningful question for it.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    /// The dense-ordered id dictionary as an Arrow `StringArray`.
+    pub(crate) fn ids_array(&self) -> &StringArray {
+        &self.ids
+    }
+
+    /// Heap bytes retained by the contiguous UTF-8 dictionary and lookup table.
+    pub fn memory_bytes(&self) -> usize {
+        self.ids.get_array_memory_size() + self.table.allocation_size()
+    }
+
+    /// Rebuild from an Arrow `StringArray` dictionary (persisted-artifact load).
+    /// Duplicate ids would silently alias two dense slots, so they are refused.
+    pub(crate) fn from_string_array(ids: StringArray) -> Result<Self> {
+        if ids.null_count() > 0 {
+            return Err(OmniError::manifest(
+                "graph index dictionary cannot contain null ids".to_string(),
+            ));
         }
+        if ids.len() > u32::MAX as usize {
+            return Err(OmniError::manifest_internal(format!(
+                "graph index dictionary holds {} ids, exceeding u32 dense limit",
+                ids.len()
+            )));
+        }
+        let hasher = ahash::RandomState::new();
+        let mut table = HashTable::with_capacity(ids.len());
+        for dense in 0..ids.len() {
+            let id = ids.value(dense);
+            let hash = hasher.hash_one(id);
+            if table
+                .find(hash, |&existing| ids.value(existing as usize) == id)
+                .is_some()
+            {
+                return Err(OmniError::manifest(format!(
+                    "graph index dictionary holds duplicate id '{id}'"
+                )));
+            }
+            table.insert_unique(hash, dense as u32, |&existing| {
+                hasher.hash_one(ids.value(existing as usize))
+            });
+        }
+        Ok(Self { ids, table, hasher })
+    }
+
+    /// Rebuild from a dense-ordered dictionary (persisted-artifact load or cold build).
+    /// Duplicate ids would silently alias two dense slots, so they are refused.
+    pub(crate) fn from_ids(ids: Vec<String>) -> Result<Self> {
+        let total_bytes = ids
+            .iter()
+            .try_fold(0usize, |acc, id| acc.checked_add(id.len()))
+            .unwrap_or(usize::MAX);
+        check_total_id_bytes(total_bytes)?;
+        Self::from_string_array(StringArray::from(ids))
+    }
+}
+
+/// Growing dense `u32` interner for cold CSR builds and indexed-start walks.
+#[derive(Debug, Clone, Default)]
+pub struct TypeInterner {
+    id_to_dense: ahash::AHashMap<String, u32>,
+    dense_to_id: Vec<String>,
+}
+
+impl TypeInterner {
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
     pub(crate) fn get_or_insert(&mut self, id: &str) -> u32 {
@@ -39,36 +131,21 @@ impl TypeIndex {
     }
 
     pub fn to_id(&self, dense: u32) -> Option<&str> {
-        self.dense_to_id.get(dense as usize).map(|s| s.as_str())
+        self.dense_to_id.get(dense as usize).map(String::as_str)
     }
 
-    // The size of the dense id space, consumed as a CSR row width; emptiness is
-    // not a meaningful question for it.
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.dense_to_id.len()
     }
 
-    /// The dense-ordered id dictionary (index `i` holds the id of dense `i`).
     pub(crate) fn ids(&self) -> &[String] {
         &self.dense_to_id
     }
 
-    /// Rebuild from a dense-ordered dictionary (persisted-artifact load).
-    /// Duplicate ids would silently alias two dense slots, so they are refused.
-    pub(crate) fn from_ids(ids: Vec<String>) -> Result<Self> {
-        let mut id_to_dense = HashMap::with_capacity(ids.len());
-        for (dense, id) in ids.iter().enumerate() {
-            if id_to_dense.insert(id.clone(), dense as u32).is_some() {
-                return Err(OmniError::manifest(format!(
-                    "graph index dictionary holds duplicate id '{id}'"
-                )));
-            }
-        }
-        Ok(Self {
-            id_to_dense,
-            dense_to_id: ids,
-        })
+    pub(crate) fn into_type_index(self) -> Result<TypeIndex> {
+        drop(self.id_to_dense);
+        TypeIndex::from_ids(self.dense_to_id)
     }
 }
 
@@ -207,11 +284,11 @@ impl GraphIndex {
         // `(table_key, version, table_branch, e_tag)` so a lazy-fork branch reuses
         // main's built index. If you read node tables, schema, or other state here,
         // add it to that key or the cache will serve a stale index.
-        let mut type_indices: HashMap<String, TypeIndex> = HashMap::new();
+        let mut interners: HashMap<String, TypeInterner> = HashMap::new();
         let mut csr = HashMap::new();
         let mut csc = HashMap::new();
 
-        // Phase 1: Scan all edges, build TypeIndices and collect edge pairs
+        // Phase 1: Scan all edges, build TypeInterners and collect edge pairs
         let mut edge_pairs: HashMap<String, Vec<(u32, u32)>> = HashMap::new();
 
         let mut __dst_e1: Vec<_> = edge_types.iter().collect();
@@ -232,36 +309,32 @@ impl GraphIndex {
                 .await
                 .map_err(OmniError::storage)?;
 
-            type_indices
-                .entry(from_type.clone())
-                .or_insert_with(TypeIndex::new);
-            type_indices
-                .entry(to_type.clone())
-                .or_insert_with(TypeIndex::new);
+            interners.entry(from_type.clone()).or_default();
+            interners.entry(to_type.clone()).or_default();
 
             let mut edges: Vec<(u32, u32)> = Vec::new();
             while let Some(batch) = batches.try_next().await.map_err(OmniError::storage)? {
-                let from_before = type_indices[from_type].len();
-                let to_before = type_indices[to_type].len();
+                let from_before = interners[from_type].len();
+                let to_before = interners[to_type].len();
                 let srcs = string_column(&batch, system_columns.src)?;
                 let dsts = string_column(&batch, system_columns.dst)?;
 
                 for i in 0..batch.num_rows() {
-                    let src_dense = type_indices
+                    let src_dense = interners
                         .get_mut(from_type)
                         .unwrap()
                         .get_or_insert(srcs.value(i));
-                    let dst_dense = type_indices
+                    let dst_dense = interners
                         .get_mut(to_type)
                         .unwrap()
                         .get_or_insert(dsts.value(i));
                     edges.push((src_dense, dst_dense));
                 }
                 if let Some(count) = count.as_deref_mut() {
-                    count.add_ids(from_type, &type_indices[from_type].ids()[from_before..]);
+                    count.add_ids(from_type, &interners[from_type].ids()[from_before..]);
                     // A type on both ends of the edge has one dictionary.
                     if to_type != from_type {
-                        count.add_ids(to_type, &type_indices[to_type].ids()[to_before..]);
+                        count.add_ids(to_type, &interners[to_type].ids()[to_before..]);
                     }
                     count.add_edges(batch.num_rows() as u64);
                     if count.passed() {
@@ -271,6 +344,11 @@ impl GraphIndex {
             }
             edge_pairs.insert(edge_name.clone(), edges);
         }
+
+        let type_indices: HashMap<String, TypeIndex> = interners
+            .into_iter()
+            .map(|(name, interner)| Ok((name, interner.into_type_index()?)))
+            .collect::<Result<_>>()?;
 
         // Phase 2: Build CSR/CSC using final TypeIndex sizes
         let mut __dst_e2: Vec<_> = edge_types.iter().collect();
@@ -407,10 +485,11 @@ mod tests {
 
     #[test]
     fn type_index_round_trip() {
-        let mut idx = TypeIndex::new();
-        let a = idx.get_or_insert("Alice");
-        let b = idx.get_or_insert("Bob");
-        let c = idx.get_or_insert("Charlie");
+        let mut interner = TypeInterner::new();
+        let a = interner.get_or_insert("Alice");
+        let b = interner.get_or_insert("Bob");
+        let c = interner.get_or_insert("Charlie");
+        let idx = interner.into_type_index().unwrap();
 
         assert_eq!(idx.to_dense("Alice"), Some(a));
         assert_eq!(idx.to_dense("Bob"), Some(b));
@@ -424,7 +503,7 @@ mod tests {
 
     #[test]
     fn type_index_idempotent_insert() {
-        let mut idx = TypeIndex::new();
+        let mut idx = TypeInterner::new();
         let a1 = idx.get_or_insert("Alice");
         let a2 = idx.get_or_insert("Alice");
         assert_eq!(a1, a2);
@@ -433,9 +512,16 @@ mod tests {
 
     #[test]
     fn type_index_unknown_returns_none() {
-        let idx = TypeIndex::new();
+        let idx = TypeIndex::from_ids(Vec::new()).unwrap();
         assert_eq!(idx.to_dense("unknown"), None);
         assert_eq!(idx.to_id(999), None);
+    }
+
+    #[test]
+    fn type_index_rejects_oversized_string_buffer() {
+        assert!(check_total_id_bytes(i32::MAX as usize).is_ok());
+        let err = check_total_id_bytes((i32::MAX as usize) + 1).unwrap_err();
+        assert!(err.to_string().contains("2 GiB"), "{err}");
     }
 
     #[test]

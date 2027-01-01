@@ -57,6 +57,7 @@
 
 use std::collections::HashMap;
 
+use arrow_array::Array;
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
@@ -274,9 +275,10 @@ fn serialize(index: &GraphIndex, tables: Vec<TableStamp>) -> Result<Vec<u8>> {
     let mut dicts = Vec::with_capacity(type_names.len());
     for name in &type_names {
         push_prelude(&mut payload, SECTION_DICT, name, None);
-        let ids = types[*name].ids();
+        let ids = types[*name].ids_array();
         let before = payload.len();
-        for id in ids {
+        for i in 0..ids.len() {
+            let id = ids.value(i);
             payload.extend_from_slice(&(id.len() as u32).to_le_bytes());
             payload.extend_from_slice(id.as_bytes());
         }
@@ -484,14 +486,14 @@ fn decode_body(header: &Header, payload: &[u8]) -> Result<GraphIndex> {
             )));
         }
         let section = take(payload, &mut cursor, dict.len)?;
+        super::check_total_id_bytes(section.len())?;
         // Every id costs at least its 4-byte length prefix, so the section
         // bounds the possible id count regardless of what `count` claims.
         let capacity_ceiling = section.len() / 4;
-        let mut ids = Vec::with_capacity(
-            usize::try_from(dict.count)
-                .unwrap_or(0)
-                .min(capacity_ceiling),
-        );
+        let cap = usize::try_from(dict.count)
+            .unwrap_or(0)
+            .min(capacity_ceiling);
+        let mut builder = arrow_array::builder::StringBuilder::with_capacity(cap, section.len());
         let mut d = 0usize;
         while d < section.len() {
             let end = d
@@ -511,16 +513,17 @@ fn decode_body(header: &Header, payload: &[u8]) -> Result<GraphIndex> {
             let id = std::str::from_utf8(&section[d..id_end]).map_err(|_| {
                 OmniError::manifest("graph index artifact dictionary id is not UTF-8".to_string())
             })?;
-            ids.push(id.to_string());
+            builder.append_value(id);
             d = id_end;
         }
+        let ids = builder.finish();
         if ids.len() as u64 != dict.count {
             return Err(OmniError::manifest(format!(
                 "graph index artifact dictionary '{}' count mismatch",
                 dict.type_name
             )));
         }
-        type_indices.insert(dict.type_name.clone(), TypeIndex::from_ids(ids)?);
+        type_indices.insert(dict.type_name.clone(), TypeIndex::from_string_array(ids)?);
     }
 
     let dict_len = |type_name: &str| -> Result<usize> {
@@ -885,7 +888,9 @@ mod tests {
             ("Person".to_string(), "Person".to_string()),
         );
         let mut count = ArtifactCount::new(widest, u64::MAX, &edge_types);
-        count.add_ids("Person", index.parts().0["Person"].ids());
+        let ids = index.parts().0["Person"].ids_array();
+        let owned: Vec<String> = (0..ids.len()).map(|i| ids.value(i).to_string()).collect();
+        count.add_ids("Person", &owned);
         count.add_edges(edges);
         assert!(actual <= count.counted(), "{actual} vs {}", count.counted());
         // Exact apart from the header's count and length digits.
@@ -940,7 +945,10 @@ mod tests {
 
         let decoded = decode_body(&header, payload).unwrap();
         verify_stamped_adjacencies(&header, &decoded).unwrap();
-        assert_eq!(decoded.type_index("Person").unwrap().ids(), ["a", "b", "c"]);
+        assert_eq!(
+            decoded.type_index("Person").unwrap().ids_array(),
+            &arrow_array::StringArray::from(vec!["a", "b", "c"])
+        );
         assert_eq!(decoded.csr("Knows").unwrap().neighbors(0), [1, 2]);
         assert_eq!(decoded.csc("Knows").unwrap().neighbors(2), [1, 0]);
 
@@ -1164,14 +1172,37 @@ mod tests {
             }
         }
         assert_eq!(
-            index.type_index("Person").unwrap().ids(),
-            decoded.type_index("Person").unwrap().ids(),
+            index.type_index("Person").unwrap().ids_array(),
+            decoded.type_index("Person").unwrap().ids_array(),
         );
     }
 
     #[test]
     fn duplicate_dictionary_ids_are_refused() {
         assert!(TypeIndex::from_ids(vec!["a".into(), "a".into()]).is_err());
+    }
+
+    #[test]
+    fn loading_a_dictionary_holds_each_id_once_issue_1337() {
+        let count = 100_000usize;
+        let ids: Vec<String> = (0..count)
+            .map(|i| format!("00000000-0000-4000-8000-{i:012x}"))
+            .collect();
+        let mut type_indices = HashMap::new();
+        type_indices.insert("Doc".to_string(), TypeIndex::from_ids(ids).unwrap());
+        let index = GraphIndex::from_parts(type_indices, HashMap::new(), HashMap::new()).unwrap();
+        let bytes = serialize(&index, Vec::new()).unwrap();
+        let header_len = u64::from_le_bytes(bytes[12..20].try_into().unwrap()) as usize;
+        let header: Header = serde_json::from_slice(&bytes[20..20 + header_len]).unwrap();
+        let decoded = decode_body(&header, &bytes[20 + header_len..]).unwrap();
+        let doc = decoded.type_index("Doc").unwrap();
+        assert_eq!(doc.len(), count);
+        let bytes_per_id = doc.memory_bytes() as f64 / count as f64;
+        assert!(
+            bytes_per_id <= 56.0,
+            "expected <= 56 B/ID, got {bytes_per_id:.2} B/ID ({} bytes)",
+            doc.memory_bytes()
+        );
     }
 
     #[test]
