@@ -435,31 +435,6 @@ impl TypedExpr {
         }
     }
 
-    /// The bindings a leading ranking key ranks: the variable of `nearest`
-    /// or `bm25`, and both arms' variables (once each) for `rrf()`. Empty for
-    /// any other key.
-    pub(crate) fn ranked_variables(&self) -> Vec<&str> {
-        match self {
-            Self::Nearest { variable, .. } => vec![variable.as_str()],
-            Self::Bm25 { field, .. } => match field.as_ref() {
-                Self::PropAccess { variable, .. } => vec![variable.as_str()],
-                _ => Vec::new(),
-            },
-            Self::Rrf {
-                primary, secondary, ..
-            } => {
-                let mut variables = primary.ranked_variables();
-                for variable in secondary.ranked_variables() {
-                    if !variables.contains(&variable) {
-                        variables.push(variable);
-                    }
-                }
-                variables
-            }
-            _ => Vec::new(),
-        }
-    }
-
     /// The variable a `search`, `fuzzy` or `match_text` call reads, anywhere
     /// in the expression.
     pub(crate) fn text_search_subject(&self) -> Option<&str> {
@@ -936,7 +911,7 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
     }
 
     if let (Some(leading), Some(source)) = (orders.first(), query.order_clause.first()) {
-        refuse_rrf_over_one_component(&leading.expr, &source.expr, &clauses)?;
+        check_rrf_target(&leading.expr, &source.expr, &clauses)?;
     }
 
     let has_standalone_nearest = query
@@ -1005,20 +980,51 @@ fn typecheck_read_query(catalog: &Catalog, query: &QueryDecl) -> Result<CheckedR
     })
 }
 
-/// T59: a leading `rrf()` whose arms rank two bindings one traversal
-/// connects. The ranked binding roots its component's scan, and one scan
-/// cannot start at both.
-fn refuse_rrf_over_one_component(
-    leading: &TypedExpr,
-    source: &Expr,
-    clauses: &[CheckedClause],
-) -> Result<()> {
-    let TypedExpr::Rrf { .. } = leading else {
+/// Fusion assigns one score per entity of one binding. A projected score
+/// must repeat this leading key (T33).
+fn check_rrf_target(leading: &TypedExpr, source: &Expr, clauses: &[CheckedClause]) -> Result<()> {
+    let TypedExpr::Rrf {
+        primary, secondary, ..
+    } = leading
+    else {
         return Ok(());
     };
-    let [first, second] = leading.ranked_variables()[..] else {
-        return Ok(());
+    let (Some((first, _)), Some((second, _))) = (primary.score_column(), secondary.score_column())
+    else {
+        return Err(CompilerError::query(
+            QueryDiagnostic::typecheck(
+                T21,
+                "both `rrf()` arms must rank properties of one variable",
+            )
+            .with_expression(source.to_string())
+            .with_fix("name the property to rank in each arm"),
+        ));
     };
+    if first == second {
+        return Ok(());
+    }
+    // T59 specifically identifies targets connected by a traversal. Preserve
+    // that published diagnostic without making connectivity an admission rule.
+    let diagnostic = if traversal_connects(clauses, first, second) {
+        QueryDiagnostic::typecheck(
+            T59,
+            format!(
+                "`rrf()` ranks `${first}` and `${second}`, which one traversal connects; a ranking starts the traversal at the binding it ranks, and one traversal cannot start at both"
+            ),
+        )
+    } else {
+        QueryDiagnostic::typecheck(
+            T21,
+            format!("`rrf()` ranks `${first}` and `${second}`, but both arms must rank the same variable"),
+        )
+        .with_fix("rank the same variable in both arms or run separate queries")
+    };
+    Err(CompilerError::query(
+        diagnostic.with_expression(source.to_string()),
+    ))
+}
+
+fn traversal_connects(clauses: &[CheckedClause], first: &str, second: &str) -> bool {
     let mut adjacent: HashMap<&str, Vec<&str>> = HashMap::new();
     for clause in clauses {
         if let CheckedClause::Traversal(traversal) = clause {
@@ -1038,18 +1044,7 @@ fn refuse_rrf_over_one_component(
             }
         }
     }
-    if !reached.contains(second) {
-        return Ok(());
-    }
-    Err(CompilerError::query(
-        QueryDiagnostic::typecheck(
-            T59,
-            format!(
-                "`rrf()` ranks `${first}` and `${second}`, which one traversal connects; a ranking starts the traversal at the binding it ranks, and one traversal cannot start at both"
-            ),
-        )
-        .with_expression(source.to_string()),
-    ))
+    reached.contains(second)
 }
 
 /// T42 (RFC 2026-09-24-shared-expression-model): a property key has a hidden column only on ungrouped rows;

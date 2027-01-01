@@ -1060,12 +1060,10 @@ limit 5
     assert!(parse.is_err());
 }
 
-/// T59: the ranked binding roots its component's scan, so `rrf()` arms that
-/// rank two bindings one traversal connects, directly or over several hops,
-/// are refused; arms on one binding, or on bindings no top-level traversal
-/// joins (an anonymous endpoint and a negation join nothing), are admitted.
+/// T59 identifies a traversal connecting the two ranked bindings. Independent
+/// targets are also invalid operands (T21), even when they have the same type.
 #[test]
-fn rrf_arms_on_two_bindings_one_traversal_connects_issue_789() {
+fn rrf_arms_rank_one_binding_issue_789() {
     let catalog = build_catalog(
         &parse_schema(
             "node Doc { text: String @index  embedding: Vector(2) @index }\nedge Cites: Doc -> Doc",
@@ -1108,14 +1106,30 @@ fn rrf_arms_on_two_bindings_one_traversal_connects_issue_789() {
             "{pattern}: no pattern serves both arms"
         );
     }
-    for (pattern, first, second) in [
-        ("$a: Doc  $a cites $b", "b", "b"),
-        ("$a: Doc  $b: Doc", "a", "b"),
-        ("$a: Doc  $b: Doc  $a cites $_  $_ cites $b", "a", "b"),
-        ("$a: Doc  $b: Doc  not { $a cites $b }", "a", "b"),
+    for pattern in [
+        "$a: Doc  $b: Doc",
+        "$a: Doc  $b: Doc  $a cites $_  $_ cites $b",
+        "$a: Doc  $b: Doc  not { $a cites $b }",
     ] {
-        check(pattern, first, second).unwrap_or_else(|err| panic!("{pattern}: {err}"));
+        let err = check(pattern, "a", "b").unwrap_err();
+        let diagnostic = err.diagnostic().expect("a typecheck diagnostic");
+        assert_eq!(diagnostic.code.as_str(), "T21", "{pattern}: {err}");
+        assert_eq!(
+            diagnostic.fix.as_deref(),
+            Some("rank the same variable in both arms or run separate queries"),
+            "{pattern}: {err}"
+        );
+        assert_eq!(
+            diagnostic
+                .stage
+                .as_ref()
+                .and_then(|stage| stage.expression.as_deref()),
+            Some("rrf(nearest($a.embedding, $v), bm25($b.text, $q))"),
+            "{pattern}"
+        );
+        check(pattern, "a", "a").unwrap_or_else(|err| panic!("{pattern}: {err}"));
     }
+    check("$a: Doc  $a cites $b", "b", "b").unwrap();
 }
 
 #[test]

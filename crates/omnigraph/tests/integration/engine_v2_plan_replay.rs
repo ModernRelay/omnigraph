@@ -1332,6 +1332,23 @@ async fn a_fusion_replays() {
         "the fusion's gate records one verdict, then its nearest arm its probe attempts: {search:#?}"
     );
 
+    // Replay rechecks the source, including targets that an earlier compiler
+    // admitted. A valid plan in the envelope cannot bypass that check.
+    let mut edited = omnigraph_planner::decode_replay(&envelope, Default::default()).unwrap();
+    edited.query.source = r#"query fused($t: String, $q: Vector(4)) {
+        match { $d: Doc $e: Doc }
+        return { $d.slug }
+        order { rrf(nearest($d.embedding, $q), bm25($e.text, $t)) }
+        limit 3
+    }"#
+    .to_string();
+    let refused = db
+        .replay_bound_plan("main", &edited.to_bytes())
+        .await
+        .err()
+        .expect("replay must refuse two fusion targets");
+    assert_eq!(refused.diagnostic().unwrap().code.as_str(), "T21");
+
     // A predicate the query never wrote, placed above the fusion rather than
     // in an arm, is refused at the replay door instead of dropping rows.
     let mut forged = plan.clone();

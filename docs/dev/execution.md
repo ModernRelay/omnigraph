@@ -450,7 +450,7 @@ lowering is one-to-one except for ranking: a logical `Nearest` or
 `Scan` (no node of its own) and the score key the physical `Sort` leads with,
 and a logical `RankFuse` becomes a physical `RankFuse` over two copies of the
 pipeline subtree, one per arm, each with its own ranked `Scan`; the fusion
-appends the fused score as `<primary binding>._rrf` (`F64`) and the physical
+appends the fused score as `<binding>._rrf` (`F64`) and the physical
 `Sort` above leads with it, then the remaining keys, then the binding ids,
 so `Limit` cuts rows and never fused entities (ADR 0047 §Total order). Before planning, the engine reads destination dataset file sizes
 from pinned Lance manifests for the hash-join byte estimate. If the row ratio
@@ -1211,17 +1211,16 @@ every recorded coverage again from the pinned dataset.
 
 `nearest`, text search/BM25, and reciprocal-rank fusion are first-class
 execution concepts. Rank and score remain columns through downstream
-operations; traversal or projection must not silently discard them. RRF
-executes its sources independently against the same graph snapshot and fuses
-their ordered results.
+operations. Traversal and projection must preserve them. RRF runs both arms
+independently against the same graph snapshot and fuses their rankings by
+entity id. If the arms rank different bindings, the type checker reports
+`T59` if a traversal connects them and `T21` otherwise.
 
-A ranking is always a root scan. Lowering roots the traversal component that
-holds the ranked binding (both arms' binding for an `rrf()`) at that binding,
-whatever the declaration order; a ranked binding only a traversal introduces
-gets a `NodeScan` of its checked type. The type checker refuses an `rrf()`
-whose arms rank two bindings one traversal connects (`T59`). The planner's
-`rank` therefore treats a ranked dependent scan, a hash join's build side, or
-fusion arms one traversal connects as a lowering defect, an internal error.
+A ranking is always a root scan. Lowering roots the traversal component at
+the ranked binding regardless of declaration order. A ranked binding introduced
+only by a traversal gets a `NodeScan` of its checked type. The planner treats
+a ranked dependent scan, a ranked hash join build side or different bindings
+in the two fusion arms as a lowering defect.
 
 BM25 scans have no candidate cap. The final ordering applies the score,
 secondary keys and every binding's identity before the query limit; a full

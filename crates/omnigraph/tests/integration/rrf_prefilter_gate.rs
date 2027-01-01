@@ -568,9 +568,8 @@ async fn antijoin_only_shape_falls_back() {
     );
 }
 
-/// The Shape fence's remaining rows: arms on different variables and a
-/// traversal-free rrf scan record the Shape reason under force_prefilter. A
-/// ranked traversal destination is no longer one: it roots its component.
+/// Different targets must fail before the gate even under a forced plan.
+/// With one target but no traversal the gate still reports a shape fallback.
 #[tokio::test]
 #[serial]
 async fn shape_fence_covers_all_fallback_rows() {
@@ -578,21 +577,20 @@ async fn shape_fence_covers_all_fallback_rows() {
     let db = init_gate_db(&dir).await;
     let text_params = params(&[("$q1", "needle"), ("$q2", "sharp")]);
 
-    for query_name in ["different_var_arms", "no_traversal"] {
-        let (_, verdicts, _) = run_forced(&db, "force_prefilter", query_name, &text_params).await;
-        assert_eq!(verdicts.len(), 1, "{query_name}: one verdict per rrf run");
-        assert_eq!(
-            verdicts[0].plan,
-            RrfGatePlan::Postfilter,
-            "{query_name}: must not prefilter"
-        );
-        assert_eq!(
-            verdicts[0].fallback,
-            Some(RrfGateFallback::Shape),
-            "{query_name}: must fall back with the shape reason: {:?}",
-            verdicts[0]
-        );
-    }
+    let probes = QueryIoProbes::default();
+    let forced = with_setting(&db, "rrf_plan", "force_prefilter");
+    let refused = with_query_io_probes(probes.clone(), async {
+        query_main(&forced, GATE_QUERIES, "different_var_arms", &text_params).await
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(refused.diagnostic().unwrap().code.as_str(), "T21");
+    assert!(probes.rrf_gate_verdicts.lock().unwrap().is_empty());
+
+    let (_, verdicts, _) = run_forced(&db, "force_prefilter", "no_traversal", &text_params).await;
+    assert_eq!(verdicts.len(), 1);
+    assert_eq!(verdicts[0].plan, RrfGatePlan::Postfilter);
+    assert_eq!(verdicts[0].fallback, Some(RrfGateFallback::Shape));
 }
 
 /// Threshold boundary: 2 eligible of 20 is EXACTLY the default 0.10 ratio.

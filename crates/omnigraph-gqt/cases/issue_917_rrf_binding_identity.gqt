@@ -1,0 +1,101 @@
+# issue: 917
+# red_on: ac87934a, step 2 returned (d000, d000) even though only d005 matched the second arm. Steps 3 and 4 gave Arrow column type errors.
+# notes: Both arms rank one binding. Other bindings may still contribute rows.
+# notes: A search parameter may share its name with a traversal binding.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    text: String @index
+    embedding: Vector(4) @index
+}
+
+edge Knows: Doc -> Doc {
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"d000","embedding":[0.0,0.0,0.0,0.0],"text":"needle needle needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d001","embedding":[1.0,0.0,0.0,0.0],"text":"needle needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d002","embedding":[2.0,0.0,0.0,0.0],"text":"needle needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d003","embedding":[3.0,0.0,0.0,0.0],"text":"needle needle needle filler"}}
+{"type":"Doc","data":{"slug":"d004","embedding":[4.0,0.0,0.0,0.0],"text":"needle needle filler"}}
+{"type":"Doc","data":{"slug":"d005","embedding":[5.0,0.0,0.0,0.0],"text":"needle filler"}}
+{"edge":"Knows","id":"e002_0","from":"d002","to":"d003","data":{}}
+{"edge":"Knows","id":"e004_0","from":"d004","to":"d005","data":{}}
+
+--- query
+set engine = v2;
+query fused_v2($q: Vector(4), $t: String) {
+    match {
+        $d: Doc
+        $d knows $t
+    }
+    return { $d.slug }
+    order { rrf(nearest($d.embedding, $q), bm25($d.text, $t)) }
+    limit 1
+}
+
+--- params
+{"q": [-0.3, 0.0, 0.0, 0.0], "t": "needle"}
+
+--- expect unordered
+{"d.slug":"d002"}
+
+--- expect shape
+d.slug: String
+
+--- query
+query two_text_targets() {
+    match { $d: Doc $e: Doc }
+    return { $d.slug, $e.slug }
+    order { rrf(bm25($d.text, "needle"), bm25($e.slug, "d005")) }
+    limit 1
+}
+--- expect error: type error: T21: `rrf()` ranks `$d` and `$e`
+
+--- query
+query swapped_targets() {
+    match { $d: Doc $e: Doc }
+    return { $d.slug, $e.slug }
+    order { rrf(bm25($e.slug, "d005"), bm25($d.text, "needle")) }
+    limit 1
+}
+--- expect error: type error: T21: `rrf()` ranks `$e` and `$d`
+
+--- query
+query two_hybrid_targets() {
+    match { $d: Doc $e: Doc }
+    return { $d.slug, $e.slug }
+    order { rrf(nearest($d.embedding, [0.0, 0.0, 0.0, 0.0]), bm25($e.text, "needle")) }
+    limit 1
+}
+--- expect error: type error: T21: `rrf()` ranks `$d` and `$e`
+
+--- query
+query missing_target() {
+    match { $d: Doc }
+    return { $d.slug }
+    order { rrf(bm25($d.text, "needle"), bm25("constant", "needle")) }
+    limit 1
+}
+--- expect error: type error: T21: both `rrf()` arms must rank properties of one variable
+
+--- query
+query shared_target() {
+    match { $d: Doc $e: Doc }
+    return { $d.slug, $e.slug }
+    order { rrf(bm25($d.text, "needle"), bm25($d.slug, "d005")), $e.slug }
+    limit 2
+}
+--- expect ordered
+{"d.slug":"d005","e.slug":"d000"}
+{"d.slug":"d005","e.slug":"d001"}
+--- expect shape
+d.slug: String
+e.slug: String

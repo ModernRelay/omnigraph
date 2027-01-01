@@ -419,7 +419,8 @@ the guide has the full rules and this page keeps the promise.
    whether it searched everything (`exhaustive`); only a result that is not
    exhaustive can miss a nearer row. Its distance is exact, so it compares
    across commits. A full-text search is refused when the property is not
-   yet searchable `D25`.
+   yet searchable `D25`. Both arms of `rrf()` must rank the same variable
+   so each ranked entity has one fused score.
 5. `read:5` The change feed follows a branch's first-parent history in order
    from a cursor the caller holds and never skips a commit. This includes
    history inherited at a fork. A merge commit carries what it merged,
