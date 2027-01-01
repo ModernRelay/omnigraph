@@ -44,7 +44,7 @@ Each listed version has [captured writer output](specimens) and a test in the ow
 | `plan.bound` | `omnigraph-planner` | Artifact `saved bound plan` | JSON `bound_plan_version` | Immutable | 12 |
 | `plan.replay` | `omnigraph-planner` | Artifact `replay envelope` | JSON `replay_version` | Immutable | 2 |
 | `plan.rules` | `omnigraph-planner` | Nested `plan.replay` | JSON `rules_version` | Immutable | 2 |
-| `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 7 |
+| `plan.semantics` | `omnigraph-planner` | Nested `plan.replay` | JSON `semantics_version` | Immutable | 8 |
 
 ## Operations
 
@@ -154,5 +154,5 @@ A dash means the operation does no such I/O.
 | `plan.replay` | save | — | 2 |
 | `plan.rules` | replay | 2 | — |
 | `plan.rules` | save | — | 2 |
-| `plan.semantics` | replay | 7 | — |
-| `plan.semantics` | save | — | 7 |
+| `plan.semantics` | replay | 8 | — |
+| `plan.semantics` | save | — | 8 |

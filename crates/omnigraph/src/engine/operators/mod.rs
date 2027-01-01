@@ -54,6 +54,7 @@ mod expand_stream;
 mod filter;
 #[cfg(test)]
 mod fixtures;
+mod float_order_aggregate;
 mod fragment_sink;
 mod hash_join;
 mod hydrate;
@@ -84,6 +85,7 @@ pub(super) use expand::{
     ExpandExec, ExpandExecution, ExpandStep, GraphEnv, NamedExpand, validate_expand_structure,
 };
 pub(super) use filter::FilterExec;
+pub(super) use float_order_aggregate::{FloatOrderAggregateExec, FloatOrderKey};
 pub(super) use fragment_sink::LanceFragmentSink;
 pub(super) use hash_join::{HashJoinExec, LookupSpec};
 pub(super) use hydrate::HydrateExec;

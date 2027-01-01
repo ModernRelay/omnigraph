@@ -652,6 +652,11 @@ fn rows_of(result: &omnigraph_compiler::result::QueryResult) -> Vec<Value> {
     }
 }
 
+/// The rows as the JSON text a caller receives, which spells the sign of a zero.
+fn rows_text(result: &omnigraph_compiler::result::QueryResult) -> String {
+    String::from_utf8(result.to_json_bytes().unwrap()).unwrap()
+}
+
 fn report_rows(report: &impl serde::Serialize) -> Vec<Value> {
     serde_json::to_value(report).unwrap()["rows"]
         .as_array()
@@ -777,6 +782,8 @@ async fn replayed(db: &Session, source: &str, name: &str, params: &ParamMap) -> 
             .await
             .unwrap();
         assert_eq!(rows_of(&replay.result), result);
+        // Value equality reads `-0.0` and `0.0` as equal; the text does not.
+        assert_eq!(rows_text(&replay.result), rows_text(&run.result));
         assert_eq!(
             replay.result.ranking(),
             run.result.ranking(),
@@ -2378,6 +2385,136 @@ query sides_whose_mean_is_a_third() {
     let Replayed { result, .. } =
         replayed(&db, SOURCE, "sides_whose_mean_is_a_third", &ParamMap::new()).await;
     assert_eq!(result, vec![serde_json::json!({"s.name": "left"})]);
+}
+
+const ZEROS_SCHEMA: &str = r#"
+node P {
+    slug: String @key
+    team: String
+    wide: F64?
+    narrow: F32?
+}
+"#;
+
+/// Teams `a` and `b` store their zeros in opposite orders.
+const ZEROS_SEED: &[&str] = &[
+    r#"{"type":"P","data":{"slug":"a1","team":"a","wide":-0.0,"narrow":-0.0}}"#,
+    r#"{"type":"P","data":{"slug":"a2","team":"a","wide":0.0,"narrow":0.0}}"#,
+    r#"{"type":"P","data":{"slug":"b1","team":"b","wide":0.0,"narrow":0.0}}"#,
+    r#"{"type":"P","data":{"slug":"b2","team":"b","wide":-0.0,"narrow":-0.0}}"#,
+];
+
+const ZEROS_QUERIES: &str = r#"
+query grouped() {
+    match { $p: P }
+    return { $p.wide as wide, count($p) as rows }
+    order { wide }
+}
+query distinct_keys() {
+    match { $p: P }
+    return distinct { $p.wide }
+    order { $p.wide }
+}
+query extrema() {
+    match { $p: P }
+    return { $p.team as team, min($p.wide) as low, max($p.narrow) as high }
+    order { team }
+}
+query block() {
+    match {
+        $p: P
+        $p.slug in ["a1", "b1"]
+        min($q.wide) { $q: P $q.team = $p.team } < 0.0
+    }
+    return { $p.team }
+    order { $p.team }
+}
+"#;
+
+/// Semantics version 4 grouped both signs of zero under one key and kept a
+/// group's first zero as its extremum. The envelopes and rows under
+/// `fixtures/replay-semantics-4/` are what a version 4 writer saved for these
+/// queries over this seed (its README names the writer). Each is refused on
+/// its version, before its plan or the target's pins are read, also when the
+/// plan is unreadable. The query run again answers with other rows, and its
+/// own envelope replays to them.
+#[tokio::test]
+async fn a_semantics_4_envelope_asks_for_the_query_again_and_the_new_run_replays() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = session(
+        Omnigraph::init(dir.path().to_str().unwrap(), ZEROS_SCHEMA)
+            .await
+            .unwrap(),
+    );
+    db.load_jsonl(&ZEROS_SEED.join("\n"), LoadMode::Overwrite)
+        .await
+        .unwrap();
+    let saved =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/replay-semantics-4");
+    for (name, now) in [
+        (
+            "grouped",
+            r#"[{"wide":-0.0,"rows":2},{"wide":0.0,"rows":2}]"#,
+        ),
+        ("distinct_keys", r#"[{"p.wide":-0.0},{"p.wide":0.0}]"#),
+        (
+            "extrema",
+            r#"[{"team":"a","low":-0.0,"high":0.0},{"team":"b","low":-0.0,"high":0.0}]"#,
+        ),
+        ("block", r#"[{"p.team":"a"},{"p.team":"b"}]"#),
+    ] {
+        let envelope = std::fs::read(saved.join(format!("{name}.envelope.json"))).unwrap();
+        let header: Value = serde_json::from_slice(&envelope).unwrap();
+        assert_eq!(header["semantics_version"], 4, "{name}");
+        assert_eq!(header["query"]["source"], ZEROS_QUERIES, "{name}");
+        assert_eq!(header["query"]["name"], name);
+        for (case, envelope) in [
+            ("as saved", envelope.clone()),
+            (
+                "with an unreadable plan",
+                with_plan(&envelope, serde_json::json!("not a plan")),
+            ),
+        ] {
+            let error = match db
+                .replay_bound_plan(ReadTarget::branch("main"), &envelope)
+                .await
+            {
+                Err(error) => error,
+                Ok(replay) => panic!(
+                    "{name} {case}: a semantics 4 envelope must not replay; it returned {}",
+                    rows_text(&replay.result)
+                ),
+            };
+            assert!(
+                matches!(&error, OmniError::Manifest(manifest)
+                    if manifest.kind == ManifestErrorKind::Conflict)
+                    && error.to_string().contains("plan.semantics version 4")
+                    && error.to_string().contains("resubmit the query"),
+                "{name} {case}: {error}"
+            );
+        }
+        let formerly = std::fs::read_to_string(saved.join(format!("{name}.rows.json"))).unwrap();
+        let run = db
+            .query_inspected(
+                ReadTarget::branch("main"),
+                ZEROS_QUERIES,
+                name,
+                &ParamMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows_text(&run.result), now, "{name}");
+        assert_ne!(
+            formerly, now,
+            "{name}: the saved plan answered as the query run again does"
+        );
+        let Replayed { envelope, .. } = replayed(&db, ZEROS_QUERIES, name, &ParamMap::new()).await;
+        let rerun: Value = serde_json::from_slice(&envelope).unwrap();
+        assert_ne!(
+            rerun["semantics_version"], header["semantics_version"],
+            "{name}: rows that differ are saved under another semantics version"
+        );
+    }
 }
 
 /// A replay re-establishes the full-text coverage its plan records from the

@@ -66,7 +66,7 @@ Numeric comparisons use the property's type for exactly representable literals
 and a common numeric type otherwise. Parameters keep their declared types.
 An `F32` property storing `0.1` differs from the `F64` literal `0.1`, while `0.5`
 compares exactly. Signed integers and `U64` compare without losing precision.
-GQ orders `-0.0` below `0.0` and treats them as unequal. Integer zero equals
+GQ orders `-0.0` below `0.0` and treats them as unequal in comparisons, grouping, `distinct`, `min` and `max`. Integer zero equals
 `0.0`, so `delete P where n = -0.0` leaves an integer zero in place.
 For integer properties, `x in [a, b]` and `[a, b] contains x` compare each numeric
 literal as in `x = a or x = b`. Thus `$p.n in [9007199254740993, 0.5]` skips
@@ -121,7 +121,7 @@ range, and rounds the total once to `F64` before comparison. For example,
 `sum(...) { ... } > 9007199254740992`.
 
 As in `return`, integer `avg` divides that exact total by the count of non-null
-values and rounds the quotient once to `F64`: those same two values average
+values and rounds the quotient once to `F64`. Those same two values average
 `0.5`. Floating-point `avg` sums in `F64` before dividing. `min` and `max` retain
 the column's declared type, including the full `U64` range; comparing a `U64`
 extremum with an `I64` parameter preserves both integer ranges. Row count and
@@ -201,11 +201,11 @@ Return expressions include variables, properties, literals, `now()`, and the
 aggregates `count`, `sum`, `avg`, `min`, and `max`. Each gives one column named by
 its alias or expression (`$p.name` gives `p.name`); duplicates are refused (`T25`).
 
-Integer `sum` accumulates exactly in 128 bits and rounds once to `F64`; integer `avg` divides that
-total by the count and rounds once, in any row order. Float `sum` and `avg` accumulate in `F64`.
-`min` and `max` accept numeric, `String`, `Bool`, `Date`, or `DateTime` columns and keep their
-type (false before true, dates chronologically). With no matches, an aggregate-only return gives
-one row (`count` 0, the rest null); a return that also projects a group value gives no rows.
+Integer `sum` rounds an exact 128-bit total once to `F64`. Integer `avg` divides that total by the non-null count before rounding.
+Float `sum` and `avg` accumulate in `F64`. `min` and `max` keep their input type and accept numbers, `String`, `Bool`, `Date`, and `DateTime`
+(false before true, dates chronologically). Aggregates skip nulls. Null keys form one group.
+With no matches, an aggregate-only return gives one row (`count` 0, the rest null).
+A return that also projects a group value gives no rows.
 
 A bare node returns one object with `@id` and every property except `Blob` and
 `Vector`: `$p` produces column `p`; project a property for one field. `count($p)`

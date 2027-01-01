@@ -209,7 +209,7 @@ physical tree lowered to operators, every read operator omnigraph's own
 (`ScanExec`, `ExpandExec`, `HashJoinExec`, `FilterExec`, `ProjectionExec`,
 `SortExec`, `LimitExec`, `HydrateExec`, `CrossJoinExec`, `ContainsJoinExec`,
 `AntiJoinMaskExec`, `RankFuseExec`,
-`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec`, one
+`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec` (inside `FloatOrderAggregateExec` for a float group key, `min` or `max`), one
 row per operator with `depth` from
 its nesting and `detail` the operator's own text (a filter's predicate, a
 sort's keys, a scan's columns; `AntiJoinMaskExec` serves every correlated
@@ -266,7 +266,10 @@ the engine builds its stream through, the one the planner's cut names, so the
 printed pipelines are the executed ones. Saved physical
 plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
 versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
-(`Executed::replay_envelope`) carries `replay_version: 2` and `semantics_version: 7`; an envelope with another value of either is refused whatever query it holds, and running the query again yields a new one.
+(`Executed::replay_envelope`) carries `replay_version: 2`, `rules_version: 2` and
+`semantics_version: 8`. Replay checks all three before it reads the plan.
+A version mismatch returns a conflict. Run each query again to replace its
+envelope, even if it uses neither integer averages nor signed zeros.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 
