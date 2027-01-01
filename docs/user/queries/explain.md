@@ -263,13 +263,10 @@ the input's rows per source in `ceiling`; version 8 added the `DeltaSource` node
 pipeline `id` and `depends_on`, with `source`, `operators` and `sink` as objects whose `id` joins the
 `physical_plan` node ids; an operator's emission is set by the shape wrapper
 the engine builds its stream through, the one the planner's cut names, so the
-printed pipelines are the executed ones. Saved physical
-plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
-versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
-(`Executed::replay_envelope`) carries `replay_version: 2`, `rules_version: 2` and
-`semantics_version: 8`. Replay checks all three before it reads the plan.
-A version mismatch returns a conflict. Run each query again to replace its
-envelope, even if it uses neither integer averages nor signed zeros.
+printed pipelines are the executed ones. Saved plans require `bound_plan_version: 12` with `plan` and `values` in `body`.
+Missing or incompatible versions require regeneration even for plans without traversals.
+`Executed::replay_envelope` requires `replay_version: 2`, `rules_version: 2` and `semantics_version: 8`.
+A mismatch returns a conflict before replay reads the plan. Run each query again to replace its envelope.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 
