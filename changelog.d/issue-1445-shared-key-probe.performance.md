@@ -1,0 +1,1 @@
+Route `@card` source-count probes, committed edge-id lookups, and strict-insert/upsert id probes through `KeyProbeReads` so uncovered fragments are scanned once and matched in memory instead of receiving per-fragment copies of up to 8,192 probed keys (#1445).
