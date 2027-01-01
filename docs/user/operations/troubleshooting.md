@@ -218,8 +218,9 @@ From then on, every publication to the branch, which is how a mutation, a
 load, a merge into the branch and a schema apply land, is refused unless the
 writing process holds the branch's current epoch. A process whose own claim
 another process has since replaced is refused like one that never claimed.
-The owner serves reads of a held branch its handle is bound to from its own
-last publication, without checking the branch first. So a replaced owner can
+While a publication is pending on a claimed branch, reads check storage.
+Once the owner knows the latest version, it can serve reads from its own
+view without checking storage again. So a replaced owner can
 keep answering reads from before the claim until a write of its own is refused.
 The refusal is HTTP 409, `code: "writer_fenced"` and
 `writer_fenced: { "held": …, "read": …, "current": … }`: `current` is the

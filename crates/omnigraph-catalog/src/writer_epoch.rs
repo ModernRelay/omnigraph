@@ -9,10 +9,9 @@
 //! the engine's write queues because the check runs in the publisher, a crate
 //! below the engine.
 //!
-//! The entry also records the `__manifest` version of the process's last
-//! publication on the branch. No other process's publication can land on a
-//! held branch, so a handle whose view is at or above that version reads it
-//! without a probe; `docs/dev/writes.md` lists what the fence does not cover.
+//! A held version can replace a freshness probe only when every local put
+//! has answered and the head is known. A put may be visible to a reader
+//! before the store answers it. See `docs/dev/writes.md` for the fence's scope.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,21 +37,52 @@ impl HolderKey {
     }
 }
 
-/// What a process holds for one branch: the epoch of the last claim it landed
-/// there, the native ref that claim was published on, and the `__manifest`
-/// version of its last publication there, `None` once an attempt was withdrawn.
+/// The highest confirmed version only advances within a claim. A withdrawal
+/// removes permission to use it without erasing that high-water mark.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HeldEpoch {
     epoch: u64,
     admission: Option<u64>,
     native: Option<String>,
     claim_order: u64,
-    landed: Option<u64>,
+    landed: u64,
+    pending: usize,
+    withdrawn: bool,
 }
 
 impl HeldEpoch {
     fn matches(&self, native: Option<&str>, admission: Option<u64>) -> bool {
         self.admission == admission && self.native.as_deref() == native
+    }
+}
+
+/// One put on a captured claim. Dropping the future before a definite
+/// answer leaves the head unknown, even when another put answers later.
+#[must_use]
+pub(crate) struct PendingPublication<'a> {
+    holders: &'a WriterEpochHolders,
+    key: &'a HolderKey,
+    order: u64,
+    landed: Option<u64>,
+}
+
+impl PendingPublication<'_> {
+    pub(crate) fn confirm(mut self, version: u64) {
+        self.landed = Some(version);
+    }
+}
+
+impl Drop for PendingPublication<'_> {
+    fn drop(&mut self) {
+        if let Some(entry) = self.holders.lock().get_mut(self.key)
+            && entry.claim_order == self.order
+        {
+            entry.pending -= 1;
+            match self.landed {
+                Some(version) => entry.landed = entry.landed.max(version),
+                None => entry.withdrawn = true,
+            }
+        }
     }
 }
 
@@ -113,15 +143,39 @@ impl WriterEpochHolders {
             .map(|entry| entry.claim_order)
     }
 
-    /// A dropped publish withdraws only the claim it captured. Reclaiming the
-    /// same native branch in the same admission also issues a new claim order.
-    pub(crate) fn settle_claim_version(&self, key: &HolderKey, order: u64, version: Option<u64>) {
+    /// Only a put started after all earlier puts answered can restore
+    /// confidence after a withdrawal. Overlapping answers can arrive in
+    /// either order, and one failure invalidates the entire group.
+    pub(crate) fn begin_publication<'a>(
+        &'a self,
+        key: &'a HolderKey,
+        order: u64,
+    ) -> Option<PendingPublication<'a>> {
+        let mut held = self.lock();
+        let entry = held
+            .get_mut(key)
+            .filter(|entry| entry.claim_order == order)?;
+        if entry.pending == 0 {
+            entry.withdrawn = false;
+        }
+        entry.pending += 1;
+        Some(PendingPublication {
+            holders: self,
+            key,
+            order,
+            landed: None,
+        })
+    }
+
+    /// Reclaiming the same native branch in the same admission also issues
+    /// a new claim order. A dropped publish may withdraw only its own.
+    pub(crate) fn withdraw_claim_version(&self, key: &HolderKey, order: u64) {
         if let Some(entry) = self
             .lock()
             .get_mut(key)
             .filter(|entry| entry.claim_order == order)
         {
-            entry.landed = version.map(|version| entry.landed.unwrap_or(0).max(version));
+            entry.withdrawn = true;
         }
     }
 
@@ -163,7 +217,9 @@ impl WriterEpochHolders {
                 admission,
                 native: native.map(str::to_owned),
                 claim_order,
-                landed: Some(version),
+                landed: version,
+                pending: 0,
+                withdrawn: false,
             },
         );
     }
@@ -179,7 +235,7 @@ impl WriterEpochHolders {
             .get_mut(key)
             .filter(|entry| entry.matches(native, admission))
         {
-            entry.landed = None;
+            entry.withdrawn = true;
         }
     }
 
@@ -191,8 +247,10 @@ impl WriterEpochHolders {
     ) -> Option<u64> {
         self.lock()
             .get(key)
-            .filter(|entry| entry.matches(native, admission))?
-            .landed
+            .filter(|entry| {
+                entry.matches(native, admission) && entry.pending == 0 && !entry.withdrawn
+            })
+            .map(|entry| entry.landed)
     }
 
     /// Withdraw only the matching incarnation and admission. A fencing

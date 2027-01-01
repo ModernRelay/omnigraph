@@ -318,12 +318,11 @@ gates for single-writer ownership.
   its storage round trips on a clone and installs the result with one
   pointer swap, refused when the installed state already supersedes it
   (`Omnigraph::install_coordinator`). A read and a write sharing one handle
-  and branch (for example, the server's requests on `main`) do not wait for each other; a read that starts while a publish is in flight binds the
-  installed state and sees the publish once it is installed. While the
-  process holds the branch's [writer epoch](writes.md#writer-epoch) with its
-  last publication there on record, a read of the handle's bound branch takes
-  the installed state at or above that publication with no probe of the
-  branch's head.
+  and branch do not wait for each other. A read probes the head while a
+  publication is in flight, since a commit can be visible before the writer
+  receives its reply. Once the holder of the branch's
+  [writer epoch](writes.md#writer-epoch) knows the latest version, a read
+  on that bound branch uses an installed state at or above it with no probe.
 - Write preparation may overlap. Durable effects are ordered by the shared
   schema, branch, and sorted-table gates, then fenced again by persisted
   authority and Lance transaction identity.

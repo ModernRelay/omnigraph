@@ -438,9 +438,8 @@ impl GraphCoordinator {
         self.manifest.probe_latest_incarnation().await
     }
 
-    /// Whether the head this coordinator holds is the branch's latest: no
-    /// request while this process holds the branch, whose head no other
-    /// process can move, and the probe otherwise.
+    /// Use a settled writer claim to check the installed head locally.
+    /// While a put is pending only storage can answer.
     pub(crate) async fn head_is_current(&self) -> Result<bool> {
         if let Some(landed) = self.manifest.held_writer_version() {
             return Ok(self.manifest.version() >= landed);

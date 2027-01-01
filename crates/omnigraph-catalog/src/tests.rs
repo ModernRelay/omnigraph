@@ -13070,6 +13070,37 @@ fn v17_a_holder_counts_only_on_the_native_ref_of_its_claim() {
     assert!(holders.holds_nothing());
 }
 
+// contract: read:2
+/// A late reply can finish a group of successful puts in either order.
+/// A missing reply makes the head unknown until a subsequent put lands.
+#[test]
+fn v17_overlapping_publications_only_confirm_a_settled_head_issue_1782() {
+    use super::writer_epoch::{HolderKey, WriterEpochHolders};
+    let holders = WriterEpochHolders::default();
+    let key = HolderKey::resolve("/graphs/a", None).unwrap();
+    let order = holders.next_claim_order();
+    holders.record_claim(&key, None, None, 1, 7, order, None);
+    let start = || holders.begin_publication(&key, order).unwrap();
+    let head = || holders.landed_version(&key, None, None);
+    for (first, last) in [(8, 9), (11, 10)] {
+        let a = start();
+        assert_eq!(head(), None);
+        let b = start();
+        a.confirm(first);
+        assert_eq!(head(), None);
+        b.confirm(last);
+        assert_eq!(head(), Some(first.max(last)));
+    }
+    let late = start();
+    drop(start());
+    let overlapping = start();
+    late.confirm(12);
+    overlapping.confirm(13);
+    assert_eq!(head(), None, "a late success cannot undo a withdrawal");
+    start().confirm(14);
+    assert_eq!(head(), Some(14));
+}
+
 /// What the probe skip compares: the version of the process's last landed
 /// publication on its claim's native ref, the claim included, through any of
 /// its publishers. A failed or dropped attempt withdraws it until one lands.
@@ -13853,6 +13884,7 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
     let first_order = holders
         .claim_order_for(&key, None, first.admission, Some(1))
         .unwrap();
+    let delayed = holders.begin_publication(&key, first_order).unwrap();
     let second_claim = next
         .claim_writer_epoch_interleaved(&main, async {
             // An old publish wins the very version the new claim was about to take.
@@ -13918,8 +13950,9 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
     }
     assert_eq!(next.held_writer_version(None), Some(version));
     holders.record_claim(&key, None, first.admission, 1, before, first_order, None);
-    holders.settle_claim_version(&key, first_order, Some(version + 20));
-    holders.settle_claim_version(&key, first_order, None);
+    delayed.confirm(version + 20);
+    holders.withdraw_claim_version(&key, first_order);
+    assert!(holders.begin_publication(&key, first_order).is_none());
     assert_eq!(next.held_writer_version(None), Some(version));
     assert_eq!(first.held_writer_version(None), None);
     let landed = publish_a_commit(&next, None).await.unwrap();
@@ -13931,6 +13964,7 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
     let old_order = holders
         .claim_order_for(&key, None, next.admission, Some(2))
         .unwrap();
+    let delayed = holders.begin_publication(&key, old_order).unwrap();
     let mut other_process = publisher_in(uri, None, &Arc::default());
     other_process.admission = next.admission;
     assert_eq!(
@@ -13952,9 +13986,9 @@ async fn managed_claim_is_bound_to_the_admission_and_incarnation_issue_1528() {
     .unwrap_err();
     holders.release_fenced(&key, None, next.admission, older_load, Some(old_order));
     assert_eq!(next.held_writer_version(None), Some(current));
-    holders.settle_claim_version(&key, old_order, Some(current + 1));
+    delayed.confirm(current + 1);
     assert_eq!(next.held_writer_version(None), Some(current));
-    holders.settle_claim_version(&key, old_order, None);
+    holders.withdraw_claim_version(&key, old_order);
     assert_eq!(next.held_writer_version(None), Some(current));
 
     let accepted = publish_a_commit(&next, None)

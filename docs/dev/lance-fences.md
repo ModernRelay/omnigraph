@@ -990,7 +990,8 @@ the named-branch probe's identifier read catches); a reclamation of old
 absent `v` (a removed `__manifest` answers "not found" for every name), a gap of
 more than two versions, a detached handle or any error falls back to the
 listing, which reports a removed `__manifest` as `NotFound`. A process that
-holds the branch's writer epoch skips the probe on its handle's bound branch, so
+holds the branch's writer epoch skips the probe on its handle's bound branch
+while its publications have settled and its head is known, so
 nothing there catches another process's delete of that branch until a publish of
 the holder loads it ([writes](writes.md#writer-epoch)).
 

@@ -449,9 +449,8 @@ pub trait ManifestBatchPublisher: Send + Sync {
         Ok(())
     }
 
-    /// The `__manifest` version of this process's last publication on the
-    /// bound branch's native ref `native`, while it holds the branch and no
-    /// publish attempt has failed or been dropped since; `None` otherwise.
+    /// The latest confirmed version on this claim, or `None` if a put is
+    /// pending, the record has been withdrawn or the process holds no claim.
     fn held_writer_version(&self, _native: Option<&str>) -> Option<u64> {
         None
     }
@@ -744,7 +743,7 @@ impl HeldVersion<'_> {
     fn loaded(&mut self, native: Option<&str>, epoch: u64) -> Option<u64> {
         let claim = self.publisher.captured_claim_order(native, Some(epoch));
         if self.native.as_deref() != native {
-            self.settle(None);
+            self.withdraw();
             self.native = native.map(str::to_owned);
         } else if self.claim_order != claim {
             // These rows may predate the current claim. The fencing check
@@ -754,16 +753,14 @@ impl HeldVersion<'_> {
         claim
     }
 
-    fn settle(&mut self, version: Option<u64>) {
+    fn withdraw(&mut self) {
         if let Some(order) = self.claim_order.take() {
             let key = self
                 .publisher
                 .holder_key
                 .get()
                 .expect("captured claim has a key");
-            self.publisher
-                .holders
-                .settle_claim_version(key, order, version);
+            self.publisher.holders.withdraw_claim_version(key, order);
         }
     }
 
@@ -774,7 +771,7 @@ impl HeldVersion<'_> {
 
 impl Drop for HeldVersion<'_> {
     fn drop(&mut self) {
-        self.settle(None);
+        self.withdraw();
     }
 }
 
@@ -2522,6 +2519,29 @@ impl GraphNamespacePublisher {
         })
     }
 
+    /// A put can become visible anywhere inside the commit point. Keep
+    /// readers probing until all puts on this claim have settled. A new
+    /// claim replaces the holder, and a tombstone ends the chain, so
+    /// neither confirms a new head for this claim.
+    async fn commit_on_claim(&self, order: Option<u64>, record: Record<'_>) -> Result<Committed> {
+        let pending = match order {
+            Some(order) => self.holders.begin_publication(self.holder_key()?, order),
+            None => None,
+        };
+        let advances = match &record {
+            Record::Publication(_) => true,
+            Record::Row { intent, .. } => intent.assertion() == EpochAssertion::Publish,
+            Record::Claim { .. } => false,
+            #[cfg(any(test, feature = "dst"))]
+            Record::BranchStart { .. } => false,
+        };
+        let committed = self.commit.commit(record).await?;
+        if advances && let (Some(pending), Committed::Landed(landed)) = (pending, &committed) {
+            pending.confirm(landed.number);
+        }
+        Ok(committed)
+    }
+
     async fn publish_attempts(
         &self,
         changes: &[ManifestChange],
@@ -2562,11 +2582,6 @@ impl GraphNamespacePublisher {
                 number: current,
             } = loaded;
             let native_branch = dataset.manifest().branch.clone();
-            let read_epoch =
-                WriterEpochRow::resolved(writer_epoch.as_ref(), native_branch.as_deref());
-            // Carry the claim these rows proved across the precondition read.
-            // Another claim can land before that read returns.
-            let loaded_claim = held.loaded(native_branch.as_deref(), read_epoch);
             self.refuse_tombstoned_chain(&branch_rows)?;
 
             self.assert_writer_epoch(
@@ -2575,6 +2590,11 @@ impl GraphNamespacePublisher {
                 EpochAssertion::Publish,
                 before_load,
             )?;
+            // Capture after the epoch check. The claim that allowed it to
+            // pass may have been recorded while this attempt was loading.
+            let read_epoch =
+                WriterEpochRow::resolved(writer_epoch.as_ref(), native_branch.as_deref());
+            let loaded_claim = held.loaded(native_branch.as_deref(), read_epoch);
             self.check_publish_precondition(&dataset, main.as_ref(), &head, precondition, current)?;
 
             held.claim_order = loaded_claim;
@@ -2751,17 +2771,19 @@ impl GraphNamespacePublisher {
             let cold = next.registry.cold_push();
 
             let (landed, number) = match self
-                .commit
-                .commit(Record::Publication(&Publication {
-                    dataset: &dataset,
-                    next: &next,
-                    number: new_manifest_version,
-                    cold: cold.as_ref(),
-                    #[cfg(any(test, feature = "dst"))]
-                    seen_contract,
-                    retry_left: attempt < PUBLISHER_RETRY_BUDGET,
-                    has_lineage: lineage.is_some(),
-                }))
+                .commit_on_claim(
+                    held.claim_order,
+                    Record::Publication(&Publication {
+                        dataset: &dataset,
+                        next: &next,
+                        number: new_manifest_version,
+                        cold: cold.as_ref(),
+                        #[cfg(any(test, feature = "dst"))]
+                        seen_contract,
+                        retry_left: attempt < PUBLISHER_RETRY_BUDGET,
+                        has_lineage: lineage.is_some(),
+                    }),
+                )
                 .await?
             {
                 Committed::Landed(landed) => (landed.dataset, landed.number),
@@ -2778,7 +2800,7 @@ impl GraphNamespacePublisher {
                 }
             };
             known_state.version = number;
-            held.settle(Some(number));
+            held.keep();
             return Ok(PublishOutcome {
                 dataset: landed,
                 number,
@@ -2933,22 +2955,22 @@ impl GraphNamespacePublisher {
         let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
         let cold = rows.registry.cold_push();
-        if let Some(order) = self.captured_claim_order(native.as_deref(), None)
-            && order < claim.local_order
-        {
-            self.holders.settle_claim_version(key, order, None);
-        }
+        let prior = self
+            .captured_claim_order(native.as_deref(), None)
+            .filter(|order| *order < claim.local_order);
         let Controlled {
             dataset: landed,
             number,
         } = match self
-            .commit
-            .commit(Record::Claim {
-                claim,
-                dataset,
-                rows: &rows,
-                cold: cold.as_ref(),
-            })
+            .commit_on_claim(
+                prior,
+                Record::Claim {
+                    claim,
+                    dataset,
+                    rows: &rows,
+                    cold: cold.as_ref(),
+                },
+            )
             .await?
         {
             Committed::Landed(controlled) => *controlled,
@@ -3375,35 +3397,27 @@ impl GraphNamespacePublisher {
         entries: Vec<(String, String)>,
         mut known_state: ManifestState,
     ) -> Result<PublishOutcome> {
-        let key = self.holder_key()?;
         let native = dataset.manifest().branch.clone();
         let epoch = WriterEpochRow::resolved(rows.writer_epoch.as_ref(), native.as_deref());
         let claim = self.captured_claim_order(native.as_deref(), Some(epoch));
-        if let Some(order) = claim {
-            self.holders.settle_claim_version(key, order, None);
-        }
         let Controlled {
             dataset: landed,
             number,
         } = self
-            .commit
-            .commit(Record::Row {
-                intent,
-                dataset,
-                rows: &mut rows,
-                entries: &entries,
-            })
+            .commit_on_claim(
+                claim,
+                Record::Row {
+                    intent,
+                    dataset,
+                    rows: &mut rows,
+                    entries: &entries,
+                },
+            )
             .await
             .and_then(Committed::landed)
             .inspect_err(|_| self.forget_commit_point())?;
         known_state.branch_rows = Arc::clone(&rows.branch_rows);
         known_state.version = number;
-        if let Some(order) = claim
-            && intent.assertion() == EpochAssertion::Publish
-        {
-            self.holders
-                .settle_claim_version(key, order, Some(known_state.version));
-        }
         Ok(Self::control_fact_outcome(landed, rows, known_state))
     }
 

@@ -4723,8 +4723,8 @@ fn branch_write_cost_rows(replay: &str) -> String {
     )
 }
 
-/// The first claim of `main` on a reopened handle, the managed owner's held
-/// status, and the cost of refusing cleanup on a different handle.
+/// The first claim of `main`, a read before its writer receives the reply,
+/// the managed owner's held status and a cleanup refusal on a different handle.
 fn writer_claim_cost_rows(replay: &str) -> String {
     struct WriterClaimCost {
         admission: Option<u64>,
@@ -4832,14 +4832,40 @@ fn writer_claim_cost_rows(replay: &str) -> String {
                     .await
                     .unwrap();
                 omnigraph_dst::cost::set_label("_writer_claim_verify");
+            } else {
+                use omnigraph_dst::lance_faults::{
+                    PublicationFault, PublicationFaultMode, PublicationTarget,
+                    set_publication_fault,
+                };
+                let before = db.resolve_snapshot("main").await.unwrap();
+                let (send, mut receive) = tokio::sync::mpsc::channel(1);
+                set_publication_fault(Some(PublicationFault::new(
+                    PublicationTarget::ManifestVersion,
+                    PublicationFaultMode::Hold(send),
+                    1,
+                )));
+                let params = mixed_params(&[("$name", "Delayed")], &[("$age", 2)]);
+                let write = db.mutate("main", MUTATION_QUERIES, "insert_person", &params);
+                tokio::pin!(write);
+                let (_, put) = tokio::select! {
+                    result = &mut write => panic!("expected a pending manifest put, got {result:?}"),
+                    held = receive.recv() => held.unwrap(),
+                };
+                set_publication_fault(None);
+                // Apply the put but keep the writer waiting for its answer.
+                put.await.unwrap();
+                omnigraph_dst::cost::set_label("SnapshotBeforeWriterReply");
+                let visible = db.resolve_snapshot("main").await.unwrap();
+                omnigraph_dst::cost::set_label("_writer_claim_verify");
+                assert_ne!(visible, before);
             }
         }
     }
 
-    let mut rows = labeled_cost_rows(
+    let mut rows = labeled_cost_rows_of(
         format!("shared-memory://dst-writer-claim-cost-{replay}"),
         &WriterClaimCost { admission: None },
-        "WriterClaim",
+        &["WriterClaim", "SnapshotBeforeWriterReply"],
     );
     rows.push_str(&measured_cost_rows(
         format!("shared-memory://dst-managed-claim-cost-{replay}"),
