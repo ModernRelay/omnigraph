@@ -39,8 +39,14 @@ pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
 /// The compiler and operator semantics a plan was built under. A plan
 /// records its expressions, not their meaning: a change to what a recorded
 /// plan evaluates to on the same snapshot bumps it, so an old plan is refused
-/// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
+/// as replan-required instead of replaying to other rows. The refusal reads
+/// the version alone, so it covers every envelope of the old version, also
+/// one whose query the change cannot reach. Version 6: a group key,
+/// `distinct`, `min` and `max` hold `-0.0` apart from `0.0` and below it;
+/// under version 4 the two were one key and an extremum of both was the one
+/// stored first. A change takes a number that no build has written, an
+/// unmerged one included, so 5 is skipped here.
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V6;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -313,6 +319,10 @@ mod tests {
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.
             ("semantics_version", 3),
+            // A v4 aggregate grouped both signs of zero and kept the first as an extremum.
+            ("semantics_version", 4),
+            // No build on this history wrote 5; another build's envelope is not this one's.
+            ("semantics_version", 5),
         ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
             value[field] = serde_json::json!(unsupported);

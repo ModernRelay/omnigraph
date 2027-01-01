@@ -1,0 +1,1 @@
+- Grouping and `return distinct` keep `-0.0` and `0.0` apart, as `=` does, and `min` and `max` order them. They returned one zero for both, and an extremum could depend on the order rows are stored.

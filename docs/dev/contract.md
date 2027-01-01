@@ -454,8 +454,16 @@ the guide has the full rules and this page keeps the promise.
 
 10. `read:10` A comparison with null is neither true nor false, and a filter
     keeps only the rows that are true. Null sorts first ascending and last
-    descending. `distinct` and grouping treat nulls as equal. An aggregate
-    skips nulls; over no rows `count` is 0 and every other aggregate is
+    descending. For `distinct` and grouping, null is one key, and a list
+    with no items is another. Two values that are not null are one key
+    exactly when `=` finds them equal. `=` does not compare lists or
+    vectors: two of them are one key when they have the same length and
+    their items are one key at each position. An aggregate skips nulls.
+    `min` and `max` are the first and the last of the values it keeps in an
+    ascending `order`, so neither is null while one value is not. For
+    floats, `-0.0` is unequal to `0.0` and below it, as an item of a list
+    or vector also. Where an aggregate keeps no value, because there are no
+    rows or every value is null, `count` is 0 and every other aggregate is
     null `D25`.
 11. `read:11` A read at a named commit returns the same rows every time,
     whatever maintenance ran in between `G14`. Two values come from outside

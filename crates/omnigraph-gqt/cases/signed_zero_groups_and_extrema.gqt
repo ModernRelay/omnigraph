@@ -1,0 +1,177 @@
+# issue: none
+# red_on: 6d2d2de0 returns one zero from `return distinct` and a group key, and each group's first zero as both its min and its max.
+# notes: contract: read:10. Grouping, `distinct`, `min` and `max` take the value order that `=` and `order` use, where -0.0 is below 0.0.
+# notes: The two teams store their zeros in opposite orders, so an answer that keeps the first zero is wrong for one of them.
+# notes: A row comparison reads -0.0 and 0.0 as equal, so the extrema are compared inside the query.
+# notes: A list key has no float key of its own: only the steps where a list is the one key fail, by their row counts, if a list's zeros fold.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [42]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node P {
+    slug: String @key
+    team: String
+    wide: F64?
+    narrow: F32?
+    list: [F64]?
+}
+
+--- seed
+{"type":"P","data":{"slug":"a1","team":"a","wide":-0.0,"narrow":-0.0,"list":[-0.0]}}
+{"type":"P","data":{"slug":"a2","team":"a","wide":0.0,"narrow":0.0,"list":[0.0]}}
+{"type":"P","data":{"slug":"b1","team":"b","wide":0.0,"narrow":0.0,"list":[0.0]}}
+{"type":"P","data":{"slug":"b2","team":"b","wide":-0.0,"narrow":-0.0,"list":[-0.0]}}
+{"type":"P","data":{"slug":"c1","team":"c"}}
+
+--- query
+query distinct_wide() {
+    match { $p: P }
+    return distinct { $p.wide }
+}
+
+--- expect unordered
+{"p.wide":-0.0}
+{"p.wide":0.0}
+{}
+
+--- expect shape
+p.wide: F64?
+
+--- query
+query distinct_narrow_beside_another_key() {
+    match { $p: P $p.team = "a" }
+    return distinct { $p.team, $p.narrow }
+}
+
+--- expect unordered
+{"p.team":"a","p.narrow":-0.0}
+{"p.team":"a","p.narrow":0.0}
+
+--- expect shape
+p.team: String
+p.narrow: F32?
+
+--- query
+query distinct_lists() {
+    match { $p: P $p.list is not null }
+    return distinct { $p.list, $p.wide }
+}
+
+--- expect unordered
+{"p.list":[-0.0],"p.wide":-0.0}
+{"p.list":[0.0],"p.wide":0.0}
+
+--- expect shape
+p.list: [F64]?
+p.wide: F64?
+
+--- query
+query distinct_lists_alone() {
+    match { $p: P $p.list is not null }
+    return distinct { $p.list }
+}
+
+--- expect unordered
+{"p.list":[-0.0]}
+{"p.list":[0.0]}
+
+--- expect shape
+p.list: [F64]?
+
+--- query
+query group_by_a_list_alone() {
+    match { $p: P $p.list is not null }
+    return { $p.list as list, count($p) as rows }
+}
+
+--- expect unordered
+{"list":[-0.0],"rows":2}
+{"list":[0.0],"rows":2}
+
+--- expect shape
+list: [F64]?
+rows: I64
+
+--- query
+query group_key_keeps_its_sign() {
+    match { $p: P }
+    return { $p.wide as wide, count($p) as rows, count(distinct $p.narrow) as narrow, max($p.narrow) < 0.0 as below_zero }
+}
+
+--- expect unordered
+{"wide":0.0,"rows":2,"narrow":1,"below_zero":false}
+{"wide":-0.0,"rows":2,"narrow":1,"below_zero":true}
+{"rows":1,"narrow":0}
+
+--- expect shape
+wide: F64?
+rows: I64
+narrow: I64
+below_zero: Bool?
+
+--- query
+query extrema_of_a_group() {
+    match { $p: P }
+    return {
+        $p.team as team,
+        count(distinct $p.wide) as zeros,
+        min($p.wide) < 0.0 as wide_min_below,
+        max($p.wide) = 0.0 as wide_max_zero,
+        min($p.narrow) < 0.0 as narrow_min_below,
+        max($p.narrow) = 0.0 as narrow_max_zero
+    }
+}
+
+--- expect unordered
+{"team":"a","zeros":2,"wide_min_below":true,"wide_max_zero":true,"narrow_min_below":true,"narrow_max_zero":true}
+{"team":"b","zeros":2,"wide_min_below":true,"wide_max_zero":true,"narrow_min_below":true,"narrow_max_zero":true}
+{"team":"c","zeros":0}
+
+--- expect shape
+team: String
+zeros: I64
+wide_min_below: Bool?
+wide_max_zero: Bool?
+narrow_min_below: Bool?
+narrow_max_zero: Bool?
+
+--- query
+query extrema_of_the_whole_read() {
+    match { $p: P }
+    return { min($p.wide) < 0.0 as min_below, max($p.wide) = 0.0 as max_zero, count(distinct $p.wide) as zeros }
+}
+
+--- expect unordered
+{"min_below":true,"max_zero":true,"zeros":2}
+
+--- expect shape
+min_below: Bool?
+max_zero: Bool?
+zeros: I64
+
+--- query
+query extrema_of_a_block() {
+    match {
+        $p: P
+        $p.slug in ["a1", "b1"]
+        min($q.wide) { $q: P $q.team = $p.team } < 0.0
+        max($q.narrow) { $q: P $q.team = $p.team } = 0.0
+    }
+    return { $p.team }
+}
+
+--- expect unordered
+{"p.team":"a"}
+{"p.team":"b"}
+
+--- expect shape
+p.team: String
