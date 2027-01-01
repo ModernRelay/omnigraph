@@ -143,8 +143,12 @@ source lookup and poll keeps its own 10-second bound.
 
 To resume waiting, repeat `plan` with the same `--rev` and
 `--idempotency-key` printed by the first invocation. The original preview's
-deadline does not change. A `failed` or `expired` preview requires a fresh
-plan with a new key; its `failure_code` explains the terminal outcome.
+deadline does not change. If native preflight refused the original preview, the
+CLI reads its diagnostics once under your current permissions. The terminal
+shows up to 32 diagnostics. Use `--json` for the complete returned
+`data.failure_detail` or `data.details_withheld` when access is restricted.
+For an expired intent, the CLI displays the reason supplied by the service. To start a fresh plan
+after a failure or expiry, use a new idempotency key.
 
 `push` uploads only `cluster.yaml`, referenced schemas, stored queries and
 policy files. Query-directory declarations discover immediate `.gq` files;
