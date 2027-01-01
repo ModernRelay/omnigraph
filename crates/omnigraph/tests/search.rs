@@ -3640,12 +3640,12 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
     }
     seed.push_str(r#"{"type":"Doc","data":{"slug":"absent","text":null,"n":0}}"#);
 
-    let n = docs.len() as f64;
-    let mean = docs.values().map(|doc| doc.len()).sum::<usize>() as f64 / n;
+    let n = docs.len();
+    let mean = docs.values().map(|doc| doc.len()).sum::<usize>() as f64 / n as f64;
     let mut cases = Vec::new();
     for (text, query) in &fixture.cases {
         let mut hits: [Vec<&str>; 3] = Default::default();
-        let mut ranked = Vec::new();
+        let mut scores = BTreeMap::new();
         for (slug, doc) in &docs {
             let edits = doc
                 .iter()
@@ -3663,15 +3663,15 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
             let score = query
                 .iter()
                 .map(|term| {
-                    let df = docs.values().filter(|d| d.contains(term)).count() as f64;
+                    let df = docs.values().filter(|d| d.contains(term)).count();
                     let tf = doc.iter().filter(|t| *t == term).count() as f64;
-                    ((n + 1.0) / (df + 0.5)).ln() * 2.2 * tf / (tf + norm)
+                    let idf = (((n - df) as f64 + 0.5) / (df as f64 + 0.5)).ln_1p();
+                    idf * 2.2 * tf / (tf + norm)
                 })
                 .sum::<f64>();
-            ranked.push((slug.as_str(), score));
+            scores.insert(slug.as_str(), score);
         }
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
-        cases.push((text, hits, ranked));
+        cases.push((text, hits, scores));
     }
 
     let dir = tempfile::tempdir().unwrap();
@@ -3680,10 +3680,12 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
     db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
 
     let mut scanned = Vec::new();
-    for state in [
-        IndexState::Missing,
-        IndexState::Lagging,
-        IndexState::Current,
+    // Full coverage with a deletion file still needs a live-row mask.
+    for (state, has_deletions) in [
+        (IndexState::Missing, false),
+        (IndexState::Current, false),
+        (IndexState::Lagging, true),
+        (IndexState::Current, true),
     ] {
         if state == IndexState::Lagging {
             // Train on an older value, then restore the document outside the
@@ -3699,7 +3701,9 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
             mutate_main(&db, LIVE_CORPUS_MUTATIONS, "rewrite", &rewrite("not once"))
                 .await
                 .unwrap();
-            db.ensure_indices_as(None).await.unwrap();
+            db.rebuild_full_text_indices_on_as("main", None)
+                .await
+                .unwrap();
             mutate_main(&db, LIVE_CORPUS_MUTATIONS, "rewrite", &rewrite(original))
                 .await
                 .unwrap();
@@ -3721,8 +3725,18 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
         assert_eq!(covered == 0, state == IndexState::Missing, "{index:?}");
         assert_eq!(covered == total, state == IndexState::Current, "{index:?}");
 
-        for (i, (text, hits, ranked)) in cases.iter().enumerate() {
-            let context = format!("{state:?} {text:?}");
+        let dataset = open_pinned_dataset_for_test(&db, "main", "node:Doc").await;
+        assert_eq!(
+            dataset
+                .manifest()
+                .fragments
+                .iter()
+                .any(|f| f.deletion_file.is_some()),
+            has_deletions,
+            "{index:?}"
+        );
+        for (i, (text, hits, expected_scores)) in cases.iter().enumerate() {
+            let context = format!("{state:?} deletions={has_deletions} {text:?}");
             let args = params(&[("$q", text)]);
             let matches = query_main(&db, LIVE_CORPUS_QUERIES, "matching", &args)
                 .await
@@ -3748,17 +3762,28 @@ async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
                 assert_eq!(batch.columns(), scanned[i], "bm25 {context}");
                 continue;
             }
+            assert_eq!(first_column_sorted(&result), hits[0], "bm25 {context}");
             let slugs = batch.column(0).as_string::<i32>();
             let scores = batch.column(1).as_primitive::<Float32Type>();
-            assert_eq!(batch.num_rows(), ranked.len(), "bm25 {context}");
             assert_eq!(scores.null_count(), 0);
-            for (at, &(slug, expected)) in ranked.iter().enumerate() {
-                assert_eq!(slugs.value(at), slug, "bm25 rank {at} {context}");
-                let actual = f64::from(scores.value(at));
+            for at in 0..batch.num_rows() {
+                let slug = slugs.value(at);
+                let expected = expected_scores[slug];
+                let score = scores.value(at);
+                let actual = f64::from(score);
                 assert!(
                     (actual - expected).abs() <= expected * 2e-6,
                     "bm25 {slug} {context}: {actual} != {expected}"
                 );
+                // Adjacent F32 scores can tie in the reference. Only an exact
+                // tie in the returned scores lets the document key decide.
+                if at > 0 {
+                    let prev = scores.value(at - 1);
+                    assert!(
+                        prev > score || (prev == score && slugs.value(at - 1) < slug),
+                        "bm25 rank {at} {context}"
+                    );
+                }
             }
             scanned.push(batch.columns().to_vec());
         }

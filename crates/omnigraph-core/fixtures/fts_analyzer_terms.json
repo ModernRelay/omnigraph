@@ -3,6 +3,7 @@
   "cases": [
     ["Hello WORLD hello World", ["hello", "world", "hello", "world"]],
     ["MiXeD CaSe tExT", ["mix", "case", "text"]],
+    ["fox\u0558pear", ["fox", "pear"]],
     ["\u00c9COLE \u00c9cole \u00e9cole", ["ecole", "ecole", "ecole"]],
     ["\u0130stanbul ISTANBUL", ["i\u0307stanbul", "istanbul"]],
     ["STRASSE Stra\u00dfe stra\u00dfe", ["strass", "strasse", "strasse"]],

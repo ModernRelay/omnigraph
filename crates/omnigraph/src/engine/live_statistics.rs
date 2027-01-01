@@ -407,12 +407,25 @@ mod tests {
             .await
             .unwrap();
         }
+        assert!(
+            LiveStatistics::of(&ds, "text", "alpha beta")
+                .await
+                .unwrap()
+                .is_none(),
+            "one segment covers all live rows without deletions"
+        );
         let mut ds = write(WriteMode::Append, vec!["alpha beta", "the of"])
             .await
             .unwrap();
         ds.optimize_indices(&OptimizeOptions::append())
             .await
             .unwrap();
+        let stats = LiveStatistics::of(&ds, "text", "alpha beta")
+            .await
+            .unwrap()
+            .expect("each segment covers only its own fragments");
+        assert_eq!((stats.scorer.num_docs, stats.scorer.total_tokens), (4, 6));
+        assert_eq!(stats.scorer.token_docs["beta"], 2);
         ds.delete("text = 'beta'").await.unwrap();
         let selected = load_segments(&ds, "text", DocumentGranularity::Row)
             .await
