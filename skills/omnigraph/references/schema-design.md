@@ -1,622 +1,145 @@
 # Schema Design
 
-Omnigraph schemas are ontologies. This page is the one home for designing
-them: the classic criteria, a design flow, and the principles that matter once
-many agents read and write the same graph. For syntax, decorators and
-evolution mechanics, see [`schema.md`](schema.md).
-
 ## In short
 
-Omnigraph schemas are ontologies, and when many agents share one graph the
-schema is their coordinate system: it decides where a fact goes, what a stored
-value means, and which paths agents reason along. Design for **convergence**:
-two agents given the same input should write the same graph and read the same
-meaning back. Decide conservatively what to model; once modeled, constrain
-precisely, because changing a commitment later is a rebuild (adding
-`@key`/`@range`/`@check`, an edge `@unique` or a required edge to an existing
-type, raising an edge's `@card` minimum or lowering its maximum, removing a
-constraint from a property that stays, and `T` → `T?` are refused; `@index`
-additions, nullable additions, enum widening, widening a `@card` range,
-renames, drops, `T?` → `T` and a node `@unique` apply in place, the last two
-only when the stored rows already satisfy them).
-
-In short: Gruber's five criteria (clarity · coherence · extendibility · minimal
-encoding bias · minimal commitment) · neither too loose (one meaning, many
-encodings) nor too tight (a meaning with no encoding): tight where agents must
-converge, open at declared extension points · write the questions as `.gq`
-first ·
-design identity first (`@key`, keyed edges, find before create) · kinds are
-types, roles are edges · put a fact on what determines it · keep attribution,
-justification, confidence and time on separate axes · provenance is structural
-(`Claim` → fact, `Actor`, `Source`), never a free-text `source` field · layer
-extracted and synthesized knowledge over raw spans, with lineage back to them,
-keyed per fact (span + extractor + statement digest) · store decisions, compute
-derived facts · narrow types and closed vocabularies · constraints in the
-schema; rules it cannot express as `GraphPolicy` nodes agents lint the graph
-against, including an orphan check per required link (`@card` counts a node
-only when a write touches it) · compose around shared identities (modules add
-facets, never modify the core) with one idiom per concern across modules ·
-optimize
-retrieval: links for recall, specific edges, filters and answer-sized units for
-precision · write names, `@description` and `@instruction` for a reader without
-context and keep them consistent with formal constraints · never repurpose a
-field · measure convergence with independent writers, blind readers and
-two-order merges · audit and evaluate schemas across fidelity, integrity,
-consistency, composability, evolvability and economy (E01–E12). Full text with
-Omnigraph mappings: [`references/schema-design.md`](schema-design.md).
+Work backwards from the decisions people and agents make. Which facts must
+they record, which answers must they recover, and which changes must merge?
+Two writers can return the same answer and still create conflicting links.
 
 ## Contents
 
-- [Foundations: Gruber's five criteria](#foundations-grubers-five-criteria)
-- [Too loose, too tight](#too-loose-too-tight)
-- [Design flow](#design-flow)
-- [Designing for many agents](#designing-for-many-agents)
-  1. [Design identity first](#1-design-identity-first)
-  2. [Kinds are types; roles are edges](#2-kinds-are-types-roles-are-edges)
-  3. [Put a fact on what determines it](#3-put-a-fact-on-what-determines-it)
-  4. [Keep independent questions on independent axes](#4-keep-independent-questions-on-independent-axes)
-  5. [Make provenance structural](#5-make-provenance-structural)
-  6. [Layer derived knowledge over raw sources](#6-layer-derived-knowledge-over-raw-sources)
-  7. [Store what was observed or decided; compute the rest](#7-store-what-was-observed-or-decided-compute-the-rest)
-  8. [Use narrow types and close vocabularies](#8-use-narrow-types-and-close-vocabularies)
-  9. [Enforce meaning, and keep the rules in the graph](#9-enforce-meaning-and-keep-the-rules-in-the-graph)
-  10. [Compose around a shared core, from general primitives](#10-compose-around-a-shared-core-from-general-primitives)
-  11. [Optimize for retrieval: recall and precision](#11-optimize-for-retrieval-recall-and-precision)
-  12. [Let independence decide granularity](#12-let-independence-decide-granularity)
-  13. [Write the schema for a reader without context](#13-write-the-schema-for-a-reader-without-context)
-  14. [Keep meanings stable over time](#14-keep-meanings-stable-over-time)
-  15. [Measure convergence](#15-measure-convergence)
-- [Auditing and evaluating a schema](#auditing-and-evaluating-a-schema)
+[Design flow](#design-flow) · [Modeling decisions](#designing-for-many-agents) ·
+[Worked schema](#10-compose-around-a-shared-core-from-general-primitives) ·
+[Evaluation](#auditing-and-evaluating-a-schema) · [Syntax and migrations](schema.md)
 
 ## Foundations: Gruber's five criteria
 
-The canonical criteria from Gruber's *Toward Principles for the Design of
-Ontologies Used for Knowledge Sharing* (Int. J. Human-Computer Studies
-43:907–928) apply directly to `.pg` files.
+Apply Gruber's *Toward Principles for the Design of Ontologies Used for
+Knowledge Sharing* to each proposed distinction.
 
-1. **Clarity**: definitions communicate intended meaning unambiguously,
-   independent of social or computational context. In Omnigraph: precise type
-   names, narrow enums over `String`, `@check`/`@range` for stated invariants.
-   A reviewer should understand the domain from the schema alone.
-2. **Coherence**: inferences the schema sanctions are consistent with the
-   domain. Gruber's trap: defining quantity as a `(magnitude, unit)` pair makes
-   `6 feet ≠ 2 yards` even though they describe the same length. In Omnigraph:
-   watch for `@card`, `@unique` and edge directionality that let the schema
-   distinguish things the domain treats as equal.
-3. **Extendibility**: the schema supports specialization without revising
-   existing definitions. In Omnigraph: interfaces for shared shape, enums left
-   open where the domain genuinely admits more, identifiers modelled through
-   mappings rather than units or formats baked into the entity.
-4. **Minimal encoding bias**: choices made for notation or implementation
-   convenience do not leak into the model. In Omnigraph: don't type dates as
-   `String` because a source API returns strings; separate a conceptual entity
-   (a publication date, a person) from its surface encoding (a year integer, a
-   name string) when both matter.
-5. **Minimal ontological commitment**: make as few claims about the world as
-   the use case requires. In Omnigraph: no required properties, closed enums or
-   `@card(1..1)` "in case". Changing a commitment later is a rebuild, not an
-   in-place `schema apply`: adding `@key`/`@range`/`@check`, an edge `@unique` or a
-   required edge to an existing type, raising a `@card` minimum or lowering
-   its maximum, removing a constraint from a property that stays, and `T` →
-   `T?` are refused; `@index` additions, nullable additions, enum widening,
-   widening a `@card` range, renames and drops apply in place, and `T?` → `T`
-   and a node `@unique` only when the stored rows already satisfy them.
-
-The criteria trade off: Clarity wants tight definitions, Minimal Commitment
-wants weak ones. Gruber's resolution is to decide conservatively what to model
-and, having decided a distinction is worth making, give it the tightest
-possible definition.
+| Criterion | Review question |
+|---|---|
+| Clarity | Can a new writer tell when to create a deal? |
+| Coherence | Do USD 5 and 500 US cents yield the same amount? |
+| Extendibility | Can billing join sales without redefining a customer? |
+| Minimal encoding bias | Would the model survive a change in the source file format? |
+| Minimal ontological commitment | What evidence justifies requiring exactly one customer? |
 
 ## Too loose, too tight
 
-A schema fails in two opposite ways:
-
-- **Too loose**: the same meaning can be written in more than one valid way.
-  Independent writers produce different graphs, duplicates accumulate, and a
-  query finds only what happened to be written its way.
-- **Too tight**: some meaning cannot be written at all. Writers force it into
-  the nearest shape, park it in a note, or drop it, and the loss is silent.
-
-The goal is both properties at once: everything that matters can be
-expressed, and there is exactly one way to express it.
-
-These are not two ends of one slider. A missing category makes an enum too
-tight and, at the same time, turns its most generic value into a dumping
-ground. A property placed on the wrong node blocks what should be expressible
-and invites parallel workarounds. Adding or removing constraints fixes
-neither; putting the distinction where it lives fixes both. The lever is where
-constraints sit, not how many there are: tight on identity, kinds, roles and
-shared vocabulary, which writers must converge on; open at declared extension
-points where the domain genuinely varies, with a review path for extending
-them.
-
-**Example:** `status: String` is too loose: agents write "closed", "Closed",
-"done" and "won" for one state. An enum with no `paused` value is too tight:
-agents file paused deals as `lost`, and the error is silent. The fix for both
-is the same enum with the missing value added.
-
-Measure the two failures separately. Looseness shows up as disagreement
-between independent writers given the same input. Tightness shows up as
-content they report they could not express, or both forced into the same
-awkward shape (see [principle 15](#15-measure-convergence)).
-
-**In Omnigraph:** only some loosening applies in place (enum widening,
-nullable additions, widening a `@card` range, drops); `T` → `T?` and removing
-a constraint from a property that stays are refused like tightening, and both
-are rebuilds. Loose data written in the meantime must be reconciled first. When
-many agents write, lean tight where convergence matters, and add each
-constraint knowing it cannot be removed in place.
+Key customers by name and you merge namesakes and split aliases. Require a
+customer for every inquiry and you lose anonymous inquiries. Look for both
+failures in real inputs. Writers may disagree on one fact or unanimously
+misrepresent a fact they cannot express.
 
 ## Design flow
 
-1. Write the questions the graph must answer as `.gq` queries first.
-2. Entities, and the stable key of each.
-3. Layers: which types are raw spans, extracted facts and synthesized
-   conclusions, and how each links to what it came from.
-4. Relationships worth their own edge, named for their meaning.
-5. Enum candidates, narrow types, and which properties are truly required.
-6. Uniqueness, bounds and cardinality.
-7. Search needs: which text gets `@embed`, which properties get `@index`.
-8. Provenance: who asserts what, from which source.
-9. Rules the schema cannot express, as `GraphPolicy` nodes (principle 9),
-   including an orphan check for every required link.
-10. Shared shape into interfaces.
-11. An evolution plan: what may change in place and what would be a rebuild.
-
-Lint the queries against the schema after each step.
+1. Collect real inputs, decisions and failure cases. For each job, name who
+   reads, writes and resolves disputes, what the graph owns and what another
+   system can correct.
+2. Write questions, expected answers, supporting evidence and cases where the
+   answer must remain unknown. Keep these independent of the schema.
+3. Sketch the smallest `.pg` schema and lint the `.gq` queries against it.
+   Trace a duplicate, a correction and two concurrent edits. Identify where
+   each rule runs.
+4. Compare against a simpler design on held-out cases. Keep a distinction
+   when removing it loses a required answer, admits an invalid change or
+   raises the cost of doing the work.
 
 ## Designing for many agents
 
-When many agents read and write one graph, the schema stops being
-documentation and becomes the coordination layer. It does three jobs a
-human-facing schema never had to do:
-
-- **An address**: where a fact goes, so two agents that observe the same thing
-  write it to the same place.
-- **A contract**: what a stored value means, so an agent reading it understands
-  what the writer meant.
-- **A substrate**: the paths along which agents reason, so a question becomes a
-  traversal instead of a fresh search.
-
-People repair ambiguity with judgment; agents do not, and every ambiguity
-multiplies by the number of writers. The design goal that follows is
-**convergence**: independent agents given the same input should produce the
-same graph and read the same meaning back. Every free choice at write time is
-a coordination cost later; every relation not stored is a reasoning cost later.
-
 ### 1. Design identity first
 
-Identity is the coordinate system. Two agents meet at a fact only if they give
-it the same address, and most coordination failures are identity failures:
-duplicates that split what is known about one thing, or merges that fuse two
-things.
-
-- Derive identity from the thing itself (a natural key, or a key built from
-  what the thing is), never from who wrote it, when, or an internal row id.
-- Identity survives a rename and does not survive drop-and-recreate.
-- Entities and statements both need a *find before create* step. Statements are
-  harder: the same proposition arrives in different words.
-
-**In Omnigraph:** use `@key` on a semantic slug or a composite `@key(a, b)`;
-give edges `@key(@src, @dst[, prop])` to make repeated edits address the same pair,
-and load partial records with `--mode upsert`. Put an `@embed` vector on text that
-agents must deduplicate, populate it with `omnigraph embed`, and have writers
-run a `nearest(...)` lookup before inserting. Use `@rename_from` so a rename
-keeps identity and history.
-
-**Example:**
-
-```pg
-node Customer {
-    slug: String @key            // derived from the legal entity: "acme-gmbh", never a writer's UUID
-    name: String
-    name_embedding: Vector(3072)? @embed("name")   // writers run nearest() on it before inserting
-}
-edge Attended: Person -> Meeting { @key(@src, @dst) }   // use upsert for repeated attendance records
-```
+Define when two records describe the same entity. Scope external identifiers
+with `@key(issuer, external_id)` and map aliases to one entity. Look up exact
+IDs before creating it. Use names and [search](search.md) to propose matches.
+Keep uncertain candidates separate until evidence settles them.
 
 ### 2. Kinds are types; roles are edges
 
-Kinds rarely change; roles change constantly. A customer becomes a partner, a
-hypothesis becomes a refuted claim. Typing a role (`Objection`, `Evidence`,
-`FormerCustomer`) forces re-typing, and re-typing breaks identity. Give a thing
-its own node type only when at least one holds:
-
-- it means something different (true or false versus not, evidence versus
-  illustration, a document versus a proposition);
-- it has its own identity and lifecycle, referenced from many places;
-- a check you care about is wrong without it.
-
-Model meaning, not tables: a relationship is an edge, not a join table or a
-foreign-key string, and ORM habits (a `type` column, a generic `Entity` node)
-hide the domain from every reader.
-
-**In Omnigraph:** express roles as typed edges (`AttacksClaim`, `CustomerOf`)
-and let queries find nodes by the edges they have.
-
-**Example:** a former customer is not a kind of organization; it is an
-organization whose customer relationship ended.
-
-```pg
-// avoid: node FormerCustomer { ... }
-edge CustomerOf: Organization -> Organization {
-    since: Date
-    until: Date?        // set when the relationship ends; no re-typing
-}
-```
+An `Organization` can be both a buyer and a supplier. Represent each role
+through its relationship to a transaction. Give a relationship its own node
+when other facts must refer to it, such as a dispute about an assignment.
 
 ### 3. Put a fact on what determines it
 
-This is normalization applied to meaning: a property belongs on the smallest
-set of things that determines its value. Confidence depends on who holds a
-claim, so when many parties hold one claim it belongs on the holder-to-claim
-relation, not on the claim. A price depends on the contract and the date, not
-only on the product. A misplaced fact produces contradictions, and many
-concurrent writers multiply them.
-
-**In Omnigraph:** edges carry properties, so a relationship-dependent fact goes
-on the edge: `edge Holds: Party -> Claim { stance: enum(accepts, rejects),
-strength: enum(weak, moderate, strong)?, as_of: Date? }`. When the relationship
-itself has several participants, a lifecycle, or must be pointed at, promote it
-to a node.
-
-**Example:** a unit price depends on the contract, not only on the product.
-
-```pg
-// avoid: node Product { price: F64 }
-edge Prices: Contract -> Product {
-    unit_price: F64
-    valid_from: Date
-}
-```
+The forecast belongs on the deal, the billed total on the invoice. If one
+invoice covers several deals, put each allocation on the invoice–deal edge.
+A shared customer cannot establish which deals an invoice covers.
 
 ### 4. Keep independent questions on independent axes
 
-Identity, content, who said it, why to believe it, how sure and for whom, when
-it was true, when it was recorded, and who may see it can each change without
-the others. Fold two into one field or edge and changing one silently changes
-the other.
+A deal can be won and disputed. Store stage and dispute separately. Distinguish
+when a fact held, when someone observed it and when the graph recorded it.
 
-**In Omnigraph:** give each axis its own edge or property: a `StatedIn` edge
-to a `Source` for attribution, separate edges or nodes for justification, and
-explicit `Date`/`DateTime` properties for valid time and observation/source
-time. Commit time is informational only (backfills bunch commit times, and
-historical `--snapshot` reads refuse properties added, renamed or dropped since
-that commit), so model domain history explicitly when past answers must survive
-backfills and schema evolution. Because `Date` requires full calendar dates,
-pair partial dates with an explicit `date_precision: enum(year, month, day)`
-property rather than inventing `-01-01`. Do not overload one enum such as
-`relation: enum(asserts, supports)` to mean both "who says it" and "why believe
-it".
-
-**Example:**
-
-```pg
-// avoid: edge Cites: Assertion -> Document { relation: enum(says_so, supports) }
-edge StatedIn: Assertion -> Document { quote: String? }   // who says it
-edge Supports: Assertion -> Assertion                     // why believe it
-```
+A `Date` needs a whole day. For partial dates use `year: I32`, `month: I32?`
+and `day: I32?`. Store `2025-02` as `(2025, 2, null)` and derive precision
+from the parts. Beyond numeric ranges, validate at intake that a day has a
+month and the date exists.
 
 ### 5. Make provenance structural
 
-When a graph is canonical truth across agents, every assertion must answer
-*who said it, when, based on what evidence*. This is the guarantee Gruber's
-criteria don't cover: his agents shared vocabulary; ours must also share
-attribution. Without it, agents cannot reconcile contradictory assertions,
-retract facts when a source is discredited, replay the graph at a past point,
-or tell high-evidence facts from speculation.
-
-Represent assertions, not only truth. Agents are fallible writers: the graph
-must be able to say that someone claimed X, from some source, and that someone
-else disputes it. Contradictions must be representable rather than resolved by
-the last write, and changes superseded and kept rather than overwritten.
-
-**In Omnigraph:** model provenance as a `Claim` node linked by typed edges to
-the asserted fact, an `Actor` and a `Source`. A `Claim` records one actor's
-assertion, so scalar facts such as `asserted_at: DateTime` and an optional
-`confidence: F64` belong on it; properties cannot be node-typed. Never stash
-provenance in a free-text `source: String` or a metadata dump: structural
-provenance is queryable and migratable, free-form provenance is neither. Link
-replacements with a `Supersedes` edge, propose changes that need judgment on a
-branch and merge them after review, and use `commit list` and `snapshot` to
-trace a wrong fact to the write that introduced it.
-
-**Example:**
-
-```pg
-node Claim {
-    slug: String @key
-    statement: String
-    asserted_at: DateTime
-    confidence: F64?
-}
-edge ClaimAbout: Claim -> Customer
-edge AssertedBy: Claim -> Actor
-edge FromSource: Claim -> Source
-edge Supersedes: Claim -> Claim   // the newer claim points at the one it replaces
-```
+If readers must defend an answer, link each assertion to its subject, author
+and exact passage in a source revision. Key a report by its source occurrence.
+A retry keeps that identity. A second witness to the same event adds evidence.
 
 ### 6. Layer derived knowledge over raw sources
 
-People curate a model; agents grow one. An agent-maintained graph is closer to
-an index than to a catalogue: agents continuously read raw material
-(transcripts, documents, messages, tickets) and write structured knowledge on
-top of it, and every later agent reads both. Design the layers explicitly:
-
-- **Raw**: what was captured, kept as captured and never rewritten by
-  interpretation, split into addressable spans (a transcript segment, a
-  document chunk) so later layers can point at exactly what they came from.
-- **Extracted**: entities, events and assertions an agent pulled out of the
-  raw layer, each linked to the span it came from and to the extractor that
-  produced it (model and prompt version).
-- **Synthesized**: conclusions, summaries and judgments built from extracted
-  facts, linked to what they rest on.
-
-Lineage makes enrichment compound and stay correctable. A better model
-re-extracts from the same spans; a discredited span takes down everything
-built on it; and an answer can be traced from a conclusion down to the words
-that support it. The layers also differ in what may be rebuilt. Raw material
-and human decisions are primary and are never regenerated. Machine extractions
-are materialized derivations: stored because they are expensive, but
-reproducible from raw plus the extractor, so key them deterministically and
-re-runs stay idempotent.
-
-The key must identify each fact, not the extraction. One span often yields
-several facts, and span plus extractor gives them all one address: a load that
-carries two of them fails on the duplicate key, and separate loads keep only
-the last. Build the key from the span, the extractor and the fact itself, such
-as a digest of the normalized statement. Prefer a digest to the fact's position
-in the extractor's output, which shifts when the output order does. A re-run
-that words a fact differently still gets a new key; the find-before-create
-lookup of [principle 1](#1-design-identity-first) catches it.
-
-**In Omnigraph:** model raw spans as nodes (`TranscriptSegment`, `Chunk`) keyed
-on their source and position; give extracted nodes an edge to their span and
-an `extracted_by` property; link synthesized nodes to what they derive from.
-Drive enrichment from `omnigraph changes poll`, and run a re-extraction on a
-branch so its effect can be reviewed before it replaces the old layer. Declare
-the lineage edges `@card(1..)` and write each extracted node in the same load as
-its lineage edge, which `@card` then requires; run an orphan check for each on
-the branch before merging, for nodes older versions wrote without it
-([principle 9](#9-enforce-meaning-and-keep-the-rules-in-the-graph)).
-
-**Example:**
-
-```pg
-node TranscriptSegment {                    // raw: kept as captured
-    slug: String @key                       // transcript slug + position
-    text: String
-    start_ms: I64
-}
-node Assertion {                            // extracted
-    slug: String @key                       // span + extractor + statement digest: one key per fact
-    statement: String
-    extracted_by: String                    // model and prompt version
-    embedding: Vector(3072)? @embed("statement")
-}
-edge ExtractedFrom: Assertion -> TranscriptSegment @card(1..)   // plus the orphan check below
-node Conclusion {                           // synthesized
-    slug: String @key
-    statement: String
-}
-edge DerivedFrom: Conclusion -> Assertion @card(1..)
-```
-
-Two facts from segment `call-0412-s17` get the keys
-`call-0412-s17:extract-v3:7f515a68` and `call-0412-s17:extract-v3:fabd835a`,
-so both survive, and a repeat run writes the same two keys and adds nothing.
-The orphan check returns every assertion that lacks its span; `DerivedFrom`
-needs the same query for conclusions:
-
-```gq
-// GraphPolicy pol-assertion-has-span, check_query: assertions_without_span
-query assertions_without_span() {
-    match {
-        $a: Assertion
-        not { $a extractedFrom $s }
-    }
-    return { $a.slug }
-}
-```
+Keep source revisions addressable. Link extracted assertions to their inputs
+and extractor version. Record which assertions supported a decision so a
+correction can flag affected decisions without rewriting what reviewers saw.
 
 ### 7. Store what was observed or decided; compute the rest
 
-Derived facts stored as data drift out of sync the moment anyone writes, and
-with many writers that is constantly. Whether a claim is contested, how many
-sources support it, a rollup, a status that follows from other facts: these are
-queries. A stored copy that can be recomputed is a second source of truth.
-
-**In Omnigraph:** keep derived views as stored queries and aliases, and have
-agents follow `omnigraph changes poll` to refresh anything they cache. Store a
-status only when it records a decision someone made (retracted, approved), not
-a condition the graph already implies.
-
-**Example:** store `retracted_at` because someone decided it; compute how
-well supported an assertion is instead of storing a `support_count`.
-
-```gq
-query support_count($slug: String) {
-    match {
-        $a: Assertion { slug: $slug }
-        $s supports $a
-    }
-    return { count($s) as supporting }
-}
-```
+Sum invoices by currency at read time. Preserve an approved total with its
+inputs and approval date if a later correction must leave it reproducible.
 
 ### 8. Use narrow types and close vocabularies
 
-A closed vocabulary with crisp, testable definitions makes agents agree; free
-text guarantees they will not. Use the narrowest type that fits: `Date` over
-`String` for dates, `enum` over `String` for states. Keep a visible catch-all
-in open-ended enums and watch it: when the default bucket fills up, a category
-is missing. Decide optionality deliberately: `T?` ↔ `T` later is a rebuild in either direction,
-and a new required property needs a backfill plan (see
-[`schema.md`](schema.md#required-properties-need-a-backfill-plan)).
-
-**In Omnigraph:** describe each enum value, and remember that enum widening
-applies in place while removing a value does not. Count usage per value (an
-aggregate over the enum property; grouping is implicit) to spot a swelling
-catch-all. Route agent-proposed vocabulary or schema changes through `schema
-plan` (or `cluster plan`) and a human-approved apply.
-
-**Example:**
-
-```pg
-node Deal {
-    slug: String @key
-    stage: enum(prospecting, discovery, pilot, contract, won, lost, other)   // `other` is the visible catch-all
-    close_date: Date?                                                         // Date, not String
-}
-```
-
-```gq
-query stage_mix() {
-    match { $d: Deal }
-    return { $d.stage, count($d) as deals }   // a growing `other` means a stage is missing
-}
-```
+Use integer cents for USD and EUR, with currency explicit. Close an enum when
+writers can classify the cases reliably. Inspect records grouped under `other`
+before adding a value. High frequency alone tells you little about their meaning.
 
 ### 9. Enforce meaning, and keep the rules in the graph
 
-The schema is the contract: every invariant the schema can express belongs in
-it, not in application code. Meaning that is not checked drifts. Rules the
-schema cannot express ("a reason has exactly one target", "no circular
-support", "an observation used as evidence has a source", "our claims avoid
-rejected terms") belong in the graph as data, where every agent can read them,
-not in a document agents never see.
-
-When agents share a graph whose rules go beyond what the schema can express,
-give it a `GraphPolicy` node type. Rules become versioned, reviewable data that
-changes without redeploying anything, and agents can validate or lint the graph
-against them. The engine does not run these checks: reading the policies and
-running their queries is each writer's job, and every check query is one more
-query to maintain.
-
-```pg
-node GraphPolicy
-    @instruction("A rule this graph must satisfy. Read active policies before writing; lint the graph against them and fix what breaks.")
-{
-    slug: String @key
-    name: String
-    statement: String @description("The rule, and how to fix a break")
-    rationale: String?
-    severity: enum(error, warning, info) @index
-    check_query: String? @description("Stored query that returns breaks, when the rule is mechanical")
-    status: enum(active, draft, retired) @index
-}
-```
-
-Agents use it in three ways:
-
-- **Before writing**, read the active policies, so writes conform from the
-  start.
-- **To lint**, run each policy's `check_query` for mechanical rules (usually a
-  `not { ... }` negation that returns the rows that break it), and apply the
-  `statement` with judgment for rules a query cannot express.
-- **To fix**, correct small breaks directly and propose larger ones on a branch
-  for review.
-
-`GraphPolicy` governs what the graph must satisfy. It is separate from the
-server's Cedar policy, which governs who may perform which actions (see
-[`server-policy.md`](server-policy.md)). Cedar scopes grants to the graph and
-branch class (`any`, `protected`, or `unprotected`), never to node types,
-properties or rows—so fact- or type-level confidentiality requires separate
-graphs or protected branches, never a `visibility` property. Likewise,
-`invoke_query` still requires `change` for a stored mutation, which also
-authorizes ad-hoc `mutate` and `load`; when cross-entity invariants must be
-gated before landing on `main`, keep writers on unprotected branches and have a
-reviewer validate an unpublished merge proposal (`branch merge --as-commit`,
-queried by `--snapshot`, then `commit publish`).
-
-**In Omnigraph:** use `@key`, `@unique`, `@card`, `@range` and `@check` for
-structure (`@range` and `@check` apply to nodes only, not edges), `GraphPolicy`
-nodes for everything else, and a stored query per mechanical rule.
-
-`@card` counts a source node's edges whenever a write inserts or updates the
-node or adds, moves or removes one of its edges, so a non-zero minimum such as
-`@card(1..)` makes a required link arrive with its node, in one mutation or one
-load, and schema apply refuses a new required link from an existing node type.
-It does not count a node until a write touches it, so nodes older versions
-wrote without the link can sit below the minimum, and a traversal along that
-link silently misses them. Give every required link an orphan check, the same `not { ... }`
-shape as the example below ([principle 6](#6-layer-derived-knowledge-over-raw-sources)
-shows one for extraction lineage).
-
-**Example:** "every strategic customer has an owner" is conditional
-cardinality, which `@card` cannot express, so it becomes a policy with a check
-query:
-
-```gq
-// GraphPolicy pol-strategic-has-owner, check_query: strategic_without_owner
-query strategic_without_owner() {
-    match {
-        $c: Customer { tier: "strategic" }
-        not { $c accountOwner $p }
-    }
-    return { $c.slug }
-}
-```
+- **Structure.** Use [constraints](schema.md#decorators-quick-reference) for
+  keys, uniqueness and cardinality. `@range` and `@check` apply only to nodes.
+  Write a source and its required links atomically. Audit pre-existing rows
+  from the source side because untouched rows can lack a required link.
+- **Domain rules.** A `GraphPolicy` node can document a rule, its owner and
+  a query returning violations. Storing a rule does not enforce it. Check
+  aggregate limits on the proposed result. Two branches can each respect a
+  spending cap and exceed it together.
+- **Access.** [Cedar](server-policy.md#declare-and-test-policy) grants actions
+  by graph and branch class. A stored mutation needs `invoke_query` and
+  `change`. The latter also permits ad hoc mutations and loads. For sensitive
+  data, check read and export grants, both ends of forks and merges, and
+  existing copies. Protection alone offers no privacy. Use separate graphs
+  with distinct grants when readers need different access to individual facts.
+- **Approval.** `branch merge --as-commit` is voluntary. The same `branch_merge`
+  grant permits a direct merge. For mandatory review, restrict all ways to
+  change the destination, including `change`, `branch_merge` and `commit_publish`.
+  Have a trusted service run the accepted checks on the proposed `--snapshot`
+  and publish only that commit. If the target moves, propose and check again.
 
 ### 10. Compose around a shared core, from general primitives
 
-A small core of shared identities (people, organizations, products, places)
-with domain modules attached lets each domain own its part while everything
-meets on the same entities. A new module should attach without changing the
-existing ones. Outside vocabularies and frameworks enter as mappings and
-views, not as new core types. Two ontologies compose when they share
-identities, not when they share a top-level taxonomy.
-
-Modules add to the core and never modify it. When sales and support each need
-their own view of a customer, each attaches its own facet node or edge rather
-than widening the shared `Customer` type, so the core stays small and stable
-and a module can be added or removed without touching the others.
-
-Compose relations the same way: a few general primitives that combine express
-new kinds of statement without multiplying special-purpose types. Keep **one
-idiom per concern** across modules—a schema can be locally valid and still
-break convergence when one module models roles as edges and another as node
-types, one sibling uses `slug` and another `invoice_code`, or one stores
-`amount_dollars: F64` and another `amount_cents: I64`. Agents generalize by
-analogy from the types they read. The operational test is **predictability**:
-after reading two types in the schema, an agent should be able to predict the
-key convention, edge voice and direction (`AuthoredBy`, `AssertedBy`, not mixed
-active and passive), canonical units (Gruber's Coherence), property suffixes
-(`*_at`, `*_ms`, `*_embedding`, `*_ref`) and provenance pattern of the third.
-
-**In Omnigraph:** keep core entity types and their keys stable and attach
-module-specific types by edges to them. Plan around three `.pg` boundaries:
-edges require one concrete `FromNode -> ToNode` node pair (no union or
-interface endpoints, so a relation targeting two node types uses two typed
-edges or a shared node type); `interface` shares property declarations only
-(no polymorphic queries yet, and changing `implements`, renaming or dropping an
-interface is refused in place); and all node types in a graph share one
-namespace (check for colliding names such as two `Revision` types when
-composing modules). Reference other graphs by slug (for example an
-`atlas_ref: String?` property) rather than copying their nodes. Hold every
-sibling family to one key convention, one unit per dimension, one edge voice
-and one provenance shape; when a domain genuinely needs a different pattern,
-generalize the shared idiom or isolate it explicitly rather than adding a
-second way to do the same thing.
-
-**Example:** modules attach facets around a shared core, and sibling commercial
-types follow one idiom while keeping the fields that distinguish their kinds.
+Sales, billing and support share one organization registry. Each module owns
+its records and attaches them to that core. Here each record has one fixed
+counterparty. The registry supplies the same stable slug to all three writers.
 
 ```pg
-// core, shared by every module
-node Person { slug: String @key }
 node Organization { slug: String @key }
-// sales module
-node Deal {
+
+node Deal @instruction("One opportunity per sales ID, even across meetings.") {
     slug: String @key
     stage: enum(prospecting, pilot, won, lost, other)
     currency: enum(USD, EUR)
-    amount_cents: I64
+    amount_cents: I64 @description("Forecast in cents")
     @range(amount_cents, 0..)
 }
-edge DealWith: Deal -> Organization @card(1..1)
-// billing module: same key, unit, currency and range idiom as Deal
-// (avoid mixing invoice_code, amount_dollars: F64, or free-text source: String)
+edge DealWith: Deal -> Organization @card(1..1) { @key(@src, @dst) }
+
 node Invoice {
     slug: String @key
     issued_on: Date
@@ -624,203 +147,114 @@ node Invoice {
     amount_cents: I64
     @range(amount_cents, 0..)
 }
-edge BilledTo: Invoice -> Organization @card(1..1)
-// support module: a facet node, not new properties on Organization
+edge BilledTo: Invoice -> Organization @card(1..1) { @key(@src, @dst) }
+
 node SupportProfile {
     slug: String @key
     sla: enum(standard, priority)
 }
-edge ProfileOf: SupportProfile -> Organization @card(1..1)
+edge ProfileOf: SupportProfile -> Organization @card(1..1) { @key(@src, @dst) }
 ```
+
+`@card(1..1)` requires one outgoing link per record. The
+[edge key](schema.md#edge-constraints-go-inside-a-body-block) gives identical
+links the same ID across branches. Generated IDs can make a pair count twice
+on merge. Two different customers for the same deal must still conflict.
+
+- For repeated events between the same endpoints, include a stable event ID
+  in the key. Strict `insert` rejects duplicates. Keyed `upsert` edits supplied
+  fields. Check source revisions before replay and protect edits based on a
+  read with [`--if-commit`](changes.md#read-and-write-positions).
+- For a mutable assignment, changing an endpoint changes the pair key.
+  With exactly one link required, deleting first violates the minimum and
+  inserting first violates the maximum. For reassignment, writers can agree on
+  a stable JSONL `id` such as `customer:d1` on an unkeyed edge and send the
+  full row to [`load --mode replace`](data.md#--mode-semantics). Give revisions
+  their own identities if history matters.
+
+Node type names share one namespace. Edges require concrete endpoint types.
+[Interfaces](schema.md#interfaces) share properties only. Keep key conventions,
+units and edge directions predictable across similar records.
 
 ### 11. Optimize for retrieval: recall and precision
 
-Agents answer from what they retrieve, and many agent failures are retrieval
-failures: they reason well over what they find but miss what they do not.
-Design for both halves of retrieval.
-
-- **Recall**: store as links the relationships an agent would otherwise search
-  for, so that from any node an agent sees everything that bears on it: the
-  assertions about it, the evidence behind them, the objections against them.
-  A link written once turns recall into enumeration, and the agent can tell
-  when it has everything. Where a link must exist, check that it does, so a
-  missing link is a visible gap instead of a silent miss: a traversal never
-  returns a node whose link is missing, and nothing in its result shows the
-  omission.
-- **Precision**: specific edge types and filterable properties (time, status,
-  source kind, confidence) let an agent take exactly the part of a
-  neighbourhood it needs; a generic `RelatedTo` edge or a hub node returns
-  everything and therefore nothing. Make retrievable units the size of an
-  answer (a claim, a segment), not a whole document.
-- **Together**: traverse to scope the candidate set completely, then rank
-  inside it.
-
-If an important question needs text search over the whole graph or a long
-chain of inference, a relation is missing. Test retrieval like any other
-requirement: a set of questions with known answers, scored for what an agent
-found and what it missed. Search is a schema decision too: decide up front
-which text is embedded and which properties are indexed.
-
-**In Omnigraph:** write the questions first as `.gq` queries and lint them
-against the schema. Declare links that must exist with `@card(1..)`, which
-refuses a node written without them, and give each an orphan check for nodes
-older versions wrote without them ([principle 9](#9-enforce-meaning-and-keep-the-rules-in-the-graph)).
-Scope with traversal and filters, then rank with `nearest`, `bm25` or `rrf`
-inside the scoped set (see [`search.md`](search.md)), and put `@embed` on the
-unit you want back, not on a whole document.
-
-**Example:** scope completely by traversal, then rank inside the scope.
+Traverse known links, then filter or rank. Check both missed and irrelevant
+results. To find missing links, start at the records a traversal would omit.
 
 ```gq
-query customer_evidence($slug: String, $q: String) {
+query deals_without_customer() {
     match {
-        $c: Customer { slug: $slug }
-        $a: Assertion
-        $a about $c
+        $d:Deal
+        not { $d dealWith $org }
     }
-    return { $a.statement }
-    order { nearest($a.embedding, $q) }
-    limit 10
+    return { $d.slug }
 }
 ```
 
 ### 12. Let independence decide granularity
 
-Split a node when its parts can be true, false, disputed, updated or cited
-independently; otherwise keep it whole. Too coarse, and agents cannot point at
-the part they mean—and because Omnigraph merges branches entity-by-entity, two
-agents updating different properties on one coarse node trigger a
-`divergent_update` conflict. Too fine, and every write becomes a modelling
-decision on which agents diverge.
-
-**In Omnigraph:** a value that is disputed, cited or updated independently
-becomes a node with its own key; a value that only ever changes with its
-parent stays a property.
-
-**Example:** when clauses are negotiated, cited or disputed one by one,
-`Contract.terms: String` becomes `node Clause { kind: enum(...), text: String }`
-linked to its contract; `Contract.signed_at` stays a property, because it
-never changes on its own.
+[Merge](data.md#merge-conflicts) compares whole entities. Concurrent edits to
+different fields on one node can conflict. Split independently owned facts
+when avoiding those conflicts justifies the extra joins and validation.
 
 ### 13. Write the schema for a reader without context
 
-An agent reads the schema as instructions, and a human reviewer should
-understand the domain from it alone. One word should mean one thing,
-descriptions should say when to use a type or value and when not to (never
-merely restating the identifier or leaving key fields undocumented), and
-nothing should rely on context the reader does not have. An ambiguous name is
-interpreted differently by each agent, and nothing reconciles them.
-
-Keep informal descriptions and formal constraints internally consistent:
-`@instruction` and `@description` must agree with `@key`, `@unique`, `@card`,
-`@range`, `@check`, `enum` and `GraphPolicy`. When prose and constraints drift,
-agents follow the prose and collide with the engine. Never leave a rule only in
-prose when `.pg` can enforce it, and never imply in `@instruction` that a
-`GraphPolicy` or stored mutation is engine-enforced when raw `load` or ad-hoc
-`mutate` can bypass it.
-
-**In Omnigraph:** put `@description("...")` on properties and
-`@instruction("...")` on node and edge types; agents see them in
-`schema show`. Name edges for their meaning (`AuthoredBy`, not `RelatedTo`),
-and keep enums explicit and keys obvious.
-
-**Example:**
-
-```pg
-node Deal
-    @instruction("One sales opportunity with one customer. Create it when the customer shows buying intent; never one per meeting.")
-{
-    slug: String @key
-    stage: enum(prospecting, discovery, pilot, won, lost, other) @description("Pipeline stage; `other` only when no stage fits, with a note")
-}
-edge OwnedBy: Deal -> Person   // named for its meaning; never RelatedTo
-```
+Use `@description` for meaning and units, `@instruction` for choices a writer
+could reasonably get wrong. Check both against enforced rules. Give a new
+writer two examples and ask them to classify a third without coaching.
 
 ### 14. Keep meanings stable over time
 
-Never repurpose a field: deprecate it and add a new one, because agents built
-against the old meaning keep writing it. A meaning that shifts silently
-corrupts every agent and every stored record that relied on it. Migrations are
-intentional: rename rather than drop and re-add.
+Rename with `@rename_from` to preserve identity. Give booked revenue a new
+field if the old one means forecast. Model required history explicitly.
+Backfills can share a commit time. A `--snapshot` read uses today's schema
+and refuses properties added, renamed, dropped or recreated after that commit.
 
-**In Omnigraph:** rename with `@rename_from`, add replacements as new nullable
-properties, backfill, then drop the old property with a planned `schema
-apply` (see [`schema.md`](schema.md#rename-dont-replace)).
-
-**Example:** `Deal.value` held forecasts and later booked revenue. Split
-the meaning instead of repurposing the field.
-
-```pg
-node Deal {
-    slug: String @key
-    forecast_value: F64? @rename_from("value")
-    booked_value: F64?
-}
-```
+For a new required field, add it as nullable, backfill, then promote it.
+Run [`schema plan` and `schema apply`](schema.md#evolution-schema-planapply)
+for each step on a populated, disposable graph's `main`. Rerun old and new
+reads. A supported plan can still fail on live nulls. Changing an existing
+key or relaxing `T` to `T?` requires a rebuild.
 
 ### 15. Measure convergence
 
-Looseness is measurable, so measure it before committing. Give two independent
-agents the same input and compare what they write—and what a blind reader
-(given no writer reasoning) recovers from each graph. Agreement shows where the
-schema is crisp; disagreement points to the fix:
+Give independent writers across models the same inputs and frozen starting
+state on separate disposable graphs. Hide peers' work and expected answers.
+Report three results separately.
 
-| Symptom | Missing |
-|---|---|
-| One value absorbs most writes | a category |
-| Agents choose consistently but differently | a rule |
-| Both agree on the wrong answer | a distinction, key rule, or constraint (high agreement is not accuracy) |
-| Both force the same content into an awkward shape | a type |
-| Writers report content they cannot express | an extension point, or a property on the wrong node |
-
-Separate **semantic accuracy** (against an independent oracle and a verified
-reference graph), **canonical structural agreement** (under predeclared
-equivalence rules that preserve identity and evidence multiplicity), and
-**operational merge convergence**. Test independent writers on **separate
-disposable graphs**—Cedar branch scopes (`any`, `protected`, `unprotected`) do
-not isolate sibling unprotected branches from each other—then test merges in
-both orders from an untouched base (`base → A → B` and `base → B → A`) across
-identical reports, independent corroboration, and genuine contradictions (some
-conflicts should surface rather than silently overwrite).
-
-**In Omnigraph:** run each writer against its own scratch graph initialized
-from the same base, run blind-reader and reference queries against each output,
-and replay both onto sibling branches of a fresh base to verify merge behavior
-in both orders.
-
-**Example:** two agents extract the same twenty transcripts onto isolated
-scratch graphs `enc-a` and `enc-b`. Where they disagree on `stage`, write a
-rule; if both send paused deals to `other`, add a `paused` value; if both
-squeeze clauses into a note, add a `Clause` type; if both agree on a wrong
-holder because two namesakes collided on `name`, fix the key.
+1. **Accuracy.** Run fixed queries and have blind readers answer from each
+   output and a verified reference graph. Score against independently defined
+   answers and evidence. Report completed and correct tasks over all attempts.
+2. **Agreement.** Per task, compare every pair of completed graphs under
+   declared equivalences that preserve identity and witness counts. Report
+   agreeing pairs over eligible pairs. Zero pairs means unmeasured. If two
+   writers finish only the same one of ten tasks, they can agree on 1/1
+   pair with just 2/20 attempts completed.
+3. **Merge.** Replay each pair of writes on sibling branches. Reset to the
+   original base for each merge order. Expect one fact for a duplicate, two
+   witnesses for corroboration and a visible dispute or refusal for conflict.
 
 ## Auditing and evaluating a schema
 
-Before extending, merging or adopting a schema—or when comparing candidate
-designs—evaluate it against the workload it must serve rather than by taste.
-Start from an **independent oracle** (required answers, witnesses, legal
-transitions, and permitted equivalences), keep the candidate's interpretation
-queries frozen and charged to its cost, and check **prose vs. constraints**
-(every `@instruction` and `@description` agrees with `.pg` constraints and
-`GraphPolicy` without overstating enforcement).
+Freeze required answers, allowed changes, permissions, equivalences and
+budgets before comparing candidates. Freeze each candidate's queries and
+adapters before revealing held-out cases. Run destructive tests in isolation.
 
-| Dimension | Minimal failure witness | Tests to run |
+| Dimension | Test | What to verify |
 |---|---|---|
-| **Fidelity** | Two distinct histories collapse into one state, or a justified answer or witness cannot be recovered | **E01 Competency questions:** query persisted state for independently specified answers, witnesses, and required unknowns (separate unknown, absent, disputed, and false).<br>**E02 Distinction preservation:** pair worlds differing by one meaningful fact (one entity with aliases vs. two namesakes, ownership vs. custody, repeated event vs. duplicate report, partial dates) and require distinct answers.<br>**Real-dataset capture:** ingest messy, held-out records from the domain and audit what valid facts are refused, silently coerced, or dumped into `other`/`notes`. |
-| **Integrity** | A prohibited state is reachable through an allowed path, or a valid boundary is refused | **E03 Invalid states:** fire invalid mutations and valid boundary controls through *every* write door, including raw `omnigraph load` and ad-hoc `mutate -e`; record the actual enforcement layer (`.pg` constraint, `--as-commit` review gate, `GraphPolicy` lint, or external adapter).<br>**E04 Transitions:** exercise transfer, deletion, retry, reassignment, split, merge, and concurrent branch edits—including cross-entity rules (such as an aggregate cap across two individually valid branches) that entity-level merge does not check. |
-| **Consistency** | Independent actors given equivalent inputs write incompatible facts or misread each other | **E05 Multi-agent agreement:** run independent writers on separate disposable graphs, blind readers against writer and reference graphs, and two-order merges from an untouched base (`base → A → B` and `base → B → A`) ([principle 15](#15-measure-convergence)). Report semantic accuracy, permitted equivalence, structural agreement, and merge convergence separately.<br>**E06 Transformation invariance:** replay reports, reorder independent events, partition batches, and paraphrase inputs; verify equivalent answers and preserved evidence multiplicity (watch strict `insert` vs. `upsert` and endpoint-only edge keys collapsing distinct reports). |
-| **Composability** | Modules or primitives work alone but collide, duplicate identity, or fail joint queries together | **E07 Primitive combination:** compose repeated and nested relationships and verify closure without ad-hoc special cases.<br>**E08 Module integration:** test modules `A` and `B` alone, then `A+B`, `B+A`, and three-way combinations; require existing answers to hold *and* genuinely new joint queries to work without node-namespace collisions or duplicate identity authorities. Check sibling idiom predictability ([principle 10](#10-compose-around-a-shared-core-from-general-primitives)). |
-| **Evolvability** | A requirement change or correction loses history or forces avoidable rebuilds | **E09 Unseen requirements:** freeze the schema and reveal new requirements one at a time (e.g. single owner → multiple holders → fractional → temporal → disputed); run `omnigraph schema plan` to separate direct in-place changes, multi-step in-place paths (`T?` → backfill → `T`), and true rebuilds (`@key`, `T` → `T?`, tightening `@card`, adding `@range`/`@check` or edge `@unique`).<br>**E10 Historical preservation:** reconstruct earlier answers after corrections, replays, and schema changes; separate valid time, observation time, and commit time, and check whether property renames or drops break required `--snapshot` reads ([principle 4](#4-keep-independent-questions-on-independent-axes), [principle 14](#14-keep-meanings-stable-over-time)). |
-| **Economy** | A primitive, constraint, or instruction adds complexity without earning its keep | **E11 Ablation:** remove or merge one type, property, constraint, or `@instruction` and rerun with negative controls; account for any complexity pushed into queries or adapters. Never collapse two distinct kinds merely because they share the same scalar properties.<br>**E12 Total cost:** compare schema size, query complexity, adapter and interpretation code, tokens, retries, migrations, and human reconciliation against a competent generic baseline. |
+| Fidelity | E01 Answers | Recover answers and evidence from messy records. Distinguish false, unknown, absent, disputed and inaccessible where required. |
+| | E02 Distinctions | Change one fact, such as custody versus ownership. The affected answer must change. |
+| Integrity | E03 Boundaries | Check permissions by role. Try valid and invalid writes through every path, including direct mutations and loads. Record what rejects each violation. |
+| | E04 Transitions | Transfer, delete and merge concurrent edits. Check aggregate limits and verify refusals leave the target unchanged. |
+| Consistency | E05 Writers | [Measure convergence](#15-measure-convergence) across agents and models, including failed attempts. |
+| | E06 Replay | Paraphrase, retry, reorder independent inputs and vary legal batches. Preserve answers and witnesses. Splitting a required write tests E03. |
+| Composability | E07 Relations | Repeat and nest relationships. Can you correct a correction? Check valid combinations and forbidden ones. |
+| | E08 Modules | Test modules alone, in both orders and with a third. Preserve prior answers, grants and IDs. Verify a new join, such as won deals with priority support. |
+| Evolvability | E09 Extensions | Reveal one new requirement at a time. Plan, apply and read back each change. Count backfills and rebuilds. |
+| | E10 History | Reconstruct earlier answers after corrections, replays and migrations. Verify required snapshot reads. |
+| Economy | E11 Removal | Remove one element or instruction and rerun positive and negative cases. What breaks or becomes harder? |
+| | E12 Cost | Compare against a simple working baseline. Count schema, query and adapter complexity, tokens, retries, migrations and human review. |
 
-**Decision rules:**
-
-- **Do not average away hard vetoes:** silent identity loss, accepted corrupt
-  state on an authoritative path, or an unsatisfied confidentiality requirement
-  disqualifies a candidate under that workload.
-- **Verify enforcement honestly:** a passing adapter or prompt does not prove
-  the schema enforces a rule; always test raw `load` and ad-hoc `mutate`, and
-  separate "never exists on any branch" from "never reaches `main`."
-- **Keep a Pareto front:** among candidates that pass the hard gates, compare
-  fidelity, convergence, evolvability, and total cost (including adapter and
-  reconciliation work) explicitly rather than collapsing them to one score.
+Reject candidates that fail a hard requirement. Mark untested requirements
+unverified. Among designs that pass within budget, prefer the simplest and
+state what it trades away.
