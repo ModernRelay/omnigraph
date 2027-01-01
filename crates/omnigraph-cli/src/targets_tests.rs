@@ -152,6 +152,36 @@ async fn anonymous_loopback_and_store_status_do_not_acquire_credentials() {
     }
 }
 
+#[test]
+fn owner_binding_refuses_a_rename_that_lands_after_its_capture_check() {
+    use crate::operator_routing::{
+        OWNER_IDS_AFTER_CAPTURE_CHECK, Rename, registration_auth, rename,
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    std::fs::write(&path, "version: 1\nprofiles:\n  work:\n    api: https://api.example/prefix\n    organization_id: org_test\n    auth: {provider: omnigraph}\ndefaults: {profile: work}\n").unwrap();
+    let stale = InvocationConfig::at(Some(directory.path().to_owned()), None);
+    registration_auth(&stale, "work", "https://api.example/prefix").unwrap();
+    let dir = directory.path().to_owned();
+    OWNER_IDS_AFTER_CAPTURE_CHECK.with(|h| {
+        *h.borrow_mut() = Some(Box::new(move || {
+            let fresh = InvocationConfig::at(Some(dir), None);
+            rename(&fresh, Rename::Profile, "work", "renamed").unwrap();
+        }))
+    });
+    let raced = registration_auth(&stale, "work", "https://api.example/prefix");
+    let bindings: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(stale.auth_state_path().unwrap()).unwrap()).unwrap();
+    let error = raced.expect_err("a stale invocation must not bind a renamed-away profile");
+    assert!(
+        error
+            .to_string()
+            .contains("configuration changed after invocation capture")
+    );
+    assert!(bindings["owners"].get("profile:work").is_none());
+    assert!(bindings["owners"].get("profile:renamed").is_some());
+}
+
 #[tokio::test]
 async fn supported_owner_and_profile_renames_preserve_custody_and_references() {
     use crate::operator_routing::{Rename, registration_auth, rename};
@@ -531,4 +561,49 @@ fn config_edit_lock_excludes_another_handle_and_releases_on_drop() {
     assert!(super::ConfigEditLock::acquire(&path).is_err());
     drop(successor);
     assert!(super::ConfigEditLock::acquire(&path).is_ok());
+}
+
+#[test]
+fn config_edit_lock_shared_allows_concurrent_readers_and_timeout_returns_retry_code_issue_1166() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.yaml");
+    let first_shared = super::ConfigEditLock::acquire_shared(&path).unwrap();
+    let second_shared = super::ConfigEditLock::acquire_shared(&path).unwrap();
+    let exclusive_err = super::ConfigEditLock::acquire_with(
+        &path,
+        super::ConfigLockMode::Exclusive,
+        std::time::Duration::from_millis(50),
+    )
+    .err()
+    .unwrap();
+    let refusal = exclusive_err
+        .downcast_ref::<crate::helpers::CodedRefusal>()
+        .expect("timeout should return CodedRefusal");
+    assert_eq!(
+        refusal.code,
+        omnigraph_api_types::ErrorCode::ConfigurationBusy
+    );
+    assert_eq!(
+        refusal.code.action(),
+        omnigraph_api_types::DispositionAction::Retry
+    );
+    drop(first_shared);
+    drop(second_shared);
+
+    let exclusive = super::ConfigEditLock::acquire_exclusive(&path).unwrap();
+    let shared_err = super::ConfigEditLock::acquire_with(
+        &path,
+        super::ConfigLockMode::Shared,
+        std::time::Duration::from_millis(50),
+    )
+    .err()
+    .unwrap();
+    let refusal = shared_err
+        .downcast_ref::<crate::helpers::CodedRefusal>()
+        .expect("shared timeout should return CodedRefusal");
+    assert_eq!(
+        refusal.code,
+        omnigraph_api_types::ErrorCode::ConfigurationBusy
+    );
+    drop(exclusive);
 }
