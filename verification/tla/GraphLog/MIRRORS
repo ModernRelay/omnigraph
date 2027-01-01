@@ -1,0 +1,5 @@
+# GraphLog.tla describes a design, the RFC "Graph writes through one log".
+# No code implements it yet, so the RFC is the one file it mirrors: a change
+# to the RFC runs the model (tla.yml). List the implementing files here when
+# they exist.
+docs/rfcs/2026-11-26-graph-writes-through-one-log.md

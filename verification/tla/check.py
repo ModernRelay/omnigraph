@@ -30,7 +30,10 @@ Rules checked besides the expected results:
    to mirrored code runs the models. The lists are read strictly: an entry
    is `- "path"`, and a `!` exclusion or any other form is refused.
 3. One fault model. A model that EXTENDS ObjectStore links to the one copy.
-4. Promises. The comment above every property a configuration checks cites
+4. One reduction. A configuration has a VIEW or a SYMMETRY, not both: the two
+   checkers count different numbers of distinct states with both (README.md).
+5. Promises. The comment above every property a configuration checks (or, for
+   a one-line definition, above the run of one-line definitions it is in) cites
    the contract statement it holds (`\\* contract: E4, write:3 (G2).` and
    then the prose), or `\\* contract: none.` and the reason. The list holds
    contract addresses and nothing else. Every address a module cites is one
@@ -181,6 +184,8 @@ class Config:
         # The properties this configuration checks.
         self.properties, self.temporal = [], []
         self.sections = sections(text)
+        keywords = {keyword for keyword, _ in self.sections}
+        self.view, self.symmetry = "VIEW" in keywords, "SYMMETRY" in keywords
         for keyword, tokens in self.sections:
             if keyword in CHECKED:
                 self.properties += tokens
@@ -199,6 +204,9 @@ class Config:
         if self.tlc_skip is not None and self.skip == "manual":
             return ["`ci: manual` and `tlc: skip` together: no run would check it "
                     "(TLC is the one checker of a manual configuration in CI)"]
+        if self.view and self.symmetry:
+            return ["VIEW and SYMMETRY together: everystate and TLC count different numbers of "
+                    "distinct states (README.md, Two checkers); use one of them"]
         return self.unreasoned
 
     def run(self):
@@ -223,13 +231,14 @@ class Config:
         those, to find which property a liveness failure (which TLC does not name) belongs to."""
         directory = os.path.dirname(self.path)
         with tempfile.TemporaryDirectory() as scratch:
-            path = self.path
-            if properties is not None:
-                # Written from the sections, not the lines: a section may span lines or share one.
-                path = os.path.join(scratch, "one.cfg")
-                keep = [" ".join([keyword, *tokens]) for keyword, tokens in self.sections
-                        if keyword not in CHECKED]
-                open(path, "w").write("\n".join(keep + [f"PROPERTY {p}" for p in properties]) + "\n")
+            # Written from the sections, not the lines: a section may span lines or share one.
+            # TLC 1.7.4 does not read `ALIAS` in a configuration, which only shapes the printed
+            # counterexample, so the copy it reads has no `ALIAS` section.
+            path = os.path.join(scratch, "tlc.cfg")
+            keep = [" ".join([keyword, *tokens]) for keyword, tokens in self.sections
+                    if keyword != "ALIAS" and (properties is None or keyword not in CHECKED)]
+            extra = [] if properties is None else [f"PROPERTY {p}" for p in properties]
+            open(path, "w").write("\n".join(keep + extra) + "\n")
             command = ["java", *os.environ.get("TLC_JAVA_OPTS", TLC_JAVA_OPTS).split(),
                        "-cp", jar, "tlc2.TLC", "-metadir", os.path.join(scratch, "states"),
                        "-config", path]
@@ -357,7 +366,10 @@ def compare(config, es, tlc):
     elif es["kind"] == "ok" and not config.simulate:
         # Exhaustive and passing: both visited every reachable state. (A failing run stops at its
         # first violation, so its counts depend on the search order and are not compared.)
-        for field in ("distinct", "generated"):
+        # With a VIEW, the state that stands for a class of equal views is the first one reached,
+        # and its number of successors is not the same in each class member: the number of generated
+        # states depends on the order of the search, the number of distinct states does not.
+        for field in ("distinct",) if config.view else ("distinct", "generated"):
             if es.get(field) is None or es.get(field) != tlc.get(field):
                 found.append(f"{field} states: everystate {es.get(field)}, TLC {tlc.get(field)}")
     return found
@@ -504,6 +516,18 @@ def promises(model, directory, configs):
         if at is None:
             found.append(f"{model}: {name} is checked and {model}.tla does not define it")
             continue
+        # One comment may stand above a run of one-line definitions (a table of probes). A
+        # definition is one line when its LETs close on it and the next line of code starts a
+        # definition or is a separator: only inside an open LET can `Name ==` continue one.
+        def one_line(i):
+            if not re.match(r"\w+(\(.*\))?\s*==.*\S", lines[i]):
+                return False
+            if len(re.findall(r"\bLET\b", lines[i])) != len(re.findall(r"\bIN\b", lines[i])):
+                return False
+            rest = [line for line in lines[i + 1:] if line.strip()]
+            return not rest or bool(re.match(r"\w+(\(.*\))?\s*==|[-=]{4}", rest[0]))
+        while one_line(at) and at > 0 and one_line(at - 1):
+            at -= 1
         comment = []
         while at > 0 and notes[at - 1].startswith("\\*"):
             at -= 1
