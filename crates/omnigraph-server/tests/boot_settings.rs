@@ -4173,7 +4173,14 @@ rules:
         before
     );
 
-    // Park an already admitted invocation before it reaches the engine.
+    // A pending read is interruptible. A response already handed to the
+    // transport must still hold the old graph through the drain.
+    let delivered = app
+        .clone()
+        .oneshot(get_request("/graphs/knowledge/snapshot", "operator-token"))
+        .await
+        .unwrap();
+    assert_eq!(delivered.status(), StatusCode::OK);
     let removed_peer = applied_graph_path(temp.path(), "peer");
     let removed_knowledge = applied_graph_path(temp.path(), "knowledge");
     let (polled, body_polled) = tokio::sync::oneshot::channel();
@@ -4244,9 +4251,14 @@ rules:
     assert_eq!(code, StatusCode::OK, "{observed}");
     assert_eq!(observed, preparing);
     assert!(observed.get("status").is_none());
-    release.send(()).unwrap();
-    let (code, old_result) = invocation.await.unwrap();
-    assert_eq!(code, StatusCode::OK, "{old_result}");
+    let (code, interrupted) = tokio::time::timeout(Duration::from_secs(2), invocation)
+        .await
+        .expect("drain must interrupt a pending read without waiting for its body")
+        .unwrap();
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE, "{interrupted}");
+    assert_eq!(interrupted["code"], "graph_unavailable", "{interrupted}");
+    assert!(release.send(()).is_err());
+    drop(delivered);
     let completed = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let (observed, active, in_progress) = status(&app, Some(&id)).await;
@@ -4552,27 +4564,16 @@ rules:
         ledger_before
     );
 
-    let (polled, body_polled) = tokio::sync::oneshot::channel();
-    let (release, body_released) = tokio::sync::oneshot::channel();
-    let held_body = Body::from_stream(futures::stream::once(async move {
-        polled.send(()).unwrap();
-        body_released.await.unwrap();
-        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(
-            br#"{"query":"query peers() { match { $p: Peer } return { $p.name } }"}"#,
-        ))
-    }));
     let request = Request::post("/graphs/peer/query")
         .header(HTTP_API_CONTRACT_HEADER, HTTP_API_CONTRACT)
         .header("authorization", "Bearer operator-token")
         .header("content-type", "application/json")
-        .body(held_body)
+        .body(Body::from(
+            r#"{"query":"query peers() { match { $p: Peer } return { $p.name } }"}"#,
+        ))
         .unwrap();
-    let request_app = app.clone();
-    let invocation = tokio::spawn(async move { json_response(&request_app, request).await });
-    tokio::time::timeout(Duration::from_secs(10), body_polled)
-        .await
-        .unwrap()
-        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
     let request = submit(&delete_id, &candidate, "operator-token");
     let deletion_app = app.clone();
     let observer = tokio::spawn(async move { json_response(&deletion_app, request).await });
@@ -4608,9 +4609,7 @@ rules:
     );
     observer.abort();
     let _ = observer.await;
-    release.send(()).unwrap();
-    let (code, body) = invocation.await.unwrap();
-    assert_eq!(code, StatusCode::OK, "{body}");
+    drop(response);
     let deleted = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let (observed, active, in_progress) = status(&app, Some(&delete_id)).await;

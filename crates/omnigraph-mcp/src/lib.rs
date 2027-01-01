@@ -55,8 +55,8 @@ const WRITE_DEADLINE: Duration = READ_DEADLINE;
 #[cfg(test)]
 const COMMON_CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// An observation of work already retained by the host. Dropping it must not
-/// cancel that work or release its reservations before execution completes.
+/// An observation of work retained by the host. Dropping it can interrupt
+/// a read. A tool that can write must finish even after observation ends.
 pub type Pending<T> = Pin<Box<dyn Future<Output = Result<T, HostError>> + Send + 'static>>;
 
 /// Missing trusted context in an SDK request. The host checks the actor first,
@@ -86,8 +86,8 @@ pub enum ProtocolError {
 /// The narrow connection to the embedding server's existing request runtime.
 ///
 /// `start_*` must synchronously start owned work before returning its response
-/// future. Execution must retain the admitted context and `permit` until it
-/// finishes, even after MCP cancellation, timeout or disconnect. Implementations
+/// future. The host retains the admitted context and `permit` through completion
+/// or read cancellation, including any worker cleanup. Implementations
 /// reuse their existing graph, policy and write handlers rather than opening
 /// storage or acquiring another admission lease.
 pub trait Host: Clone + Send + Sync + 'static {
@@ -225,7 +225,8 @@ impl From<AdmissionError> for Refusal {
     }
 }
 
-/// Bound the caller's wait, never the lifetime of the host's owned work.
+/// Dropping the observation ends the wait. The host owns read cancellation
+/// and the independent lifetime of admitted writes.
 async fn observe<T, C>(pending: Pending<T>, cancelled: C, deadline: Duration) -> Result<T, Refusal>
 where
     C: Future<Output = ()>,

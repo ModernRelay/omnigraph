@@ -737,8 +737,9 @@ future, closes new root registrations and joins these children before returning
 success, an error or the original panic payload. This includes a panic when
 dropping the completed execution future; successive search passes share the
 same scope. Dropping an embedded caller closes registration while surviving
-children retain their leases. HTTP/MCP read execution stays owned after caller
-disconnect or response timeout, allowing this join to finish.
+children retain their leases. A cancelled HTTP or MCP read drops its execution
+future, signalling producer cancellation. The owning task waits for registered
+workers of interrupted queries before releasing the graph and capacity.
 After closure a root registration (`QueryWorkScope::register`, which
 `WorkMemory::blocking` takes) is refused; a live child adds workers only through
 its own lease (`QueryWorkLease::child`, `WorkMemory::blocking_owned`).
@@ -752,7 +753,8 @@ and a cancelled worker stops at its next cooperative `memory.check()`.
 operator and the hash-join build loop run without a check, so a cancelled
 worker inside one of them finishes that stretch first. An aborted blocking job
 that is still queued holds its lease until the blocking pool dequeues it.
-The `/query` route has no route timeout. No benchmark or timing test
+The [HTTP read deadline](../user/deployment.md#admission-limits) stops the
+handler and allows cleanup to finish. No benchmark or timing test
 measures the latency this wait adds to a query that errors or stops early.
 
 Custom operators

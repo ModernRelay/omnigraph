@@ -252,8 +252,8 @@ impl Host for ServerHost {
 }
 
 /// Register before returning the observation future: a caller can cancel or
-/// expire without ever polling that future. Execution retains every reservation
-/// until its owned work settles, including graph selection after cancellation.
+/// expire without ever polling that future. Only read tools and resources
+/// can stop before completion, including on a deployment of their graph.
 fn start_owned<T, F>(
     context: Admitted,
     permit: OwnedSemaphorePermit,
@@ -264,9 +264,20 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, ApiError>> + Send + 'static,
 {
-    let read = context
-        .observer
-        .spawn_read((context.input, permit, context.graph), operation);
+    // Keep both cancellation polls small on a server worker's 2 MiB stack.
+    let operation = Box::pin(operation);
+    let graph = context.graph.clone();
+    let read = context.observer.spawn_observed(
+        (context.input, permit, context.graph),
+        write,
+        async move {
+            tokio::select! {
+                biased;
+                error = graph.deployment_drain(), if !write => Err(error),
+                result = operation => result,
+            }
+        },
+    );
     Box::pin(async move {
         read.result()
             .await
@@ -1087,11 +1098,7 @@ impl ServerHost {
             Some(&actor),
             grant,
         )?;
-        if graph.set(handle.clone()).is_err() {
-            return Err(ApiError::internal(
-                "MCP request selected its graph more than once",
-            ));
-        }
+        graph.set(handle.clone())?;
         Ok((handle, actor))
     }
 }
@@ -1407,12 +1414,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancelled_or_expired_mcp_read_retains_capacity_until_execution_finishes() {
+    async fn mcp_observation_loss_interrupts_only_reads_issue_1744() {
         tokio::time::timeout(Duration::from_secs(10), async {
             use crate::operations::OperationRuntime;
             use crate::workload::{WorkloadController, WorkloadSnapshot};
 
-            for cancelled in [false, true] {
+            enum End {
+                Cancel,
+                Timeout,
+                Deploy,
+            }
+            for (write, end) in [
+                (true, End::Cancel),
+                (true, End::Timeout),
+                (false, End::Cancel),
+                (false, End::Timeout),
+                (false, End::Deploy),
+            ] {
                 let workload = WorkloadController::with_defaults();
                 let operations = OperationRuntime::with_read_limit(2);
                 let temp = tempfile::TempDir::new().unwrap();
@@ -1443,7 +1461,7 @@ mod tests {
                         graph,
                     },
                     slots.clone().try_acquire_owned().unwrap(),
-                    false,
+                    write,
                     async move {
                         // Graph resolution can happen after MCP cancellation
                         // has already returned its error to the HTTP task.
@@ -1460,25 +1478,55 @@ mod tests {
                         bounded_result(&json!({"finished": true}))
                     },
                 );
-                // The protocol crate owns cancellation/deadline replies. The
-                // adapter must retain work even if observation is never polled.
-                if cancelled {
-                    drop(response);
-                } else {
-                    assert!(
+                // A selected read must release a held graph. A write must
+                // run even when its waiter is lost before graph selection.
+                let start = async move {
+                    select.send(()).unwrap();
+                    started.await.unwrap();
+                };
+                tokio::pin!(start);
+                if !write {
+                    start.as_mut().await;
+                }
+                let deploy = || {
+                    service
+                        .state
+                        .routing
+                        .registry
+                        .prepare_deployment_transition(
+                            &operations,
+                            std::slice::from_ref(&key),
+                            tokio::time::Instant::now() + Duration::from_secs(2),
+                        )
+                        .unwrap()
+                        .close()
+                        .unwrap()
+                };
+                match end {
+                    End::Cancel => drop(response),
+                    End::Timeout => assert!(
                         tokio::time::timeout(Duration::ZERO, response)
                             .await
                             .is_err()
-                    );
+                    ),
+                    End::Deploy => {
+                        let transition = deploy();
+                        let Err(error) = response.await else {
+                            panic!("draining a graph must interrupt an active MCP read");
+                        };
+                        assert_eq!(error_body(error)["error"]["code"], "graph_unavailable");
+                        transition.wait_requests().await.unwrap();
+                    }
                 }
-                select.send(()).unwrap();
-                started.await.unwrap();
-                let transition = service
-                    .state
-                    .prepare_same_view(&key, tokio::time::Instant::now() + Duration::from_secs(2))
-                    .unwrap()
-                    .close()
-                    .unwrap();
+                if !write {
+                    assert!(operations.wait_logical_owners().await);
+                    assert!(release.send(()).is_err());
+                    assert_eq!(slots.available_permits(), 1);
+                    assert_eq!(workload.snapshot(), WorkloadSnapshot::default());
+                    continue;
+                }
+                start.await;
+                let transition = deploy();
                 let settled = transition.wait_requests();
                 tokio::pin!(settled);
                 assert!(futures::poll!(&mut settled).is_pending());

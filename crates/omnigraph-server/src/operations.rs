@@ -505,23 +505,36 @@ pub struct ReadObserver {
 }
 
 impl ReadObserver {
-    /// Transfer an already admitted read to a process task. Losing the result
-    /// waiter cannot drop its engine future or release its input reservation.
-    /// Descendants of this observer may finish after admission closes; no new
-    /// observer or queue entry is acquired here. Native tails outside the
-    /// engine future remain outside this logical ownership boundary.
-    ///
-    /// The task serves a request, or a part of one such as an MCP tool call,
-    /// so it keeps its own record of the writes that request submits, and an
-    /// error leaving it carries that record to the waiter. The caller's engine
-    /// io probes, a test's, cross with it: a Tokio task local does not.
     pub(crate) fn spawn_read<T, R, F>(self, reservation: R, operation: F) -> OwnedReadResponse<T>
     where
         T: Send + 'static,
         R: Send + 'static,
         F: Future<Output = Result<T, ApiError>> + Send + 'static,
     {
-        let (sender, receiver) = oneshot::channel();
+        self.spawn_observed(reservation, false, operation)
+    }
+
+    /// An admitted read keeps its owner until the task drops the operation,
+    /// even when its waiter goes away. A write-capable MCP tool uses the same
+    /// observation lane but must finish even if it has yet to select a graph
+    /// and submit its owned write.
+    ///
+    /// The task serves a request, or a part of one such as an MCP tool call,
+    /// so it keeps its own record of the writes that request submits, and an
+    /// error leaving it carries that record to the waiter. The caller's engine
+    /// io probes, a test's, cross with it: a Tokio task local does not.
+    pub(crate) fn spawn_observed<T, R, F>(
+        self,
+        reservation: R,
+        write: bool,
+        operation: F,
+    ) -> OwnedReadResponse<T>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        F: Future<Output = Result<T, ApiError>> + Send + 'static,
+    {
+        let (mut sender, receiver) = oneshot::channel();
         let response_observer = self.clone();
         let callers_probes = omnigraph::instrumentation::capture_query_io_probes();
         spawn_operation("read", async move {
@@ -535,16 +548,23 @@ impl ReadObserver {
                     None => operation.await,
                 }
             };
-            let result = scope_request(async move {
-                // Catch completed future Drop panics too.
-                #[allow(clippy::redundant_async_block)]
-                let result = AssertUnwindSafe(async move { operation.await })
-                    .catch_unwind()
-                    .await
-                    .unwrap_or_else(|_| Err(ApiError::internal("owned read panicked")));
+            let request = scope_request(async {
+                // Catch both completion and cancellation Drop panics.
+                let result = AssertUnwindSafe(async {
+                    tokio::select! {
+                        biased;
+                        () = sender.closed(), if !write => {
+                            Err(ApiError::new(crate::api::ErrorCode::Cancelled, "read cancelled"))
+                        }
+                        result = operation => result,
+                    }
+                })
+                .catch_unwind()
+                .await
+                .unwrap_or_else(|_| Err(ApiError::internal("owned read panicked")));
                 result.map_err(ApiError::with_request_facts)
-            })
-            .await;
+            });
+            let result = omnigraph::with_query_worker_drain(request).await;
             crate::telemetry::operation_finished("read", result.is_ok(), false);
             // No result history: an absent waiter drops the result here.
             let _ = sender.send(result);
@@ -909,8 +929,8 @@ mod tests {
                             Ok::<_, ApiError>(())
                         })
                     };
-                    drop(response);
                     assert_eq!(observed.await.unwrap(), Some(expected));
+                    drop(response);
                     assert!(runtime.wait_logical_owners().await);
                 });
         });

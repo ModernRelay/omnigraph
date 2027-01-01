@@ -11,8 +11,9 @@ use axum::response::Response;
 use futures::Stream;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::time::Instant;
 
 use crate::operations::ReadObserver;
@@ -27,7 +28,39 @@ pub(crate) struct BodyDeadline(pub(crate) Instant);
 
 /// MCP selects its graph after HTTP body collection. The response and owned
 /// producer retain the same slot even when selection happens after disconnect.
-pub(crate) type McpGraphRequest = Arc<OnceLock<GraphRequest>>;
+#[derive(Clone, Default)]
+pub(crate) struct McpGraphRequest(tokio::sync::watch::Sender<Option<GraphRequest>>);
+
+impl McpGraphRequest {
+    pub(crate) fn set(&self, graph: GraphRequest) -> Result<(), ApiError> {
+        if self.0.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(graph);
+            true
+        }) {
+            Ok(())
+        } else {
+            Err(ApiError::internal(
+                "MCP request selected its graph more than once",
+            ))
+        }
+    }
+
+    pub(crate) async fn deployment_drain(&self) -> ApiError {
+        let mut selected = self.0.subscribe();
+        let graph = selected
+            .wait_for(Option::is_some)
+            .await
+            .expect("the MCP graph sender is still held")
+            .clone()
+            .expect("waited for graph selection");
+        graph.deployment_drain().await
+    }
+}
+
+const READ_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub(crate) fn body_timeout() -> ApiError {
     ApiError::new(
@@ -165,6 +198,32 @@ pub(crate) async fn admit(
         .or_else(|| matched.as_str().strip_prefix(crate::CATALOGUE_ROUTE_PREFIX))
         .unwrap_or(matched.as_str());
     let class = classify(&mut parts, route).await?;
+    let read_graph = match class {
+        AdmissionClass::Read => parts.extensions.get::<GraphRequest>().cloned(),
+        AdmissionClass::Write => None,
+    };
+    let serve = dispatch(state, class, route, parts, body, next);
+    // Include a slow request body in the drain. MCP selects its graph
+    // later, when the host also knows whether the tool can write.
+    if let Some(graph) = read_graph {
+        tokio::select! {
+            biased;
+            error = graph.deployment_drain() => Err(error),
+            response = serve => response,
+        }
+    } else {
+        serve.await
+    }
+}
+
+async fn dispatch(
+    state: &AppState,
+    class: AdmissionClass,
+    route: &str,
+    mut parts: Parts,
+    body: Body,
+    next: Next,
+) -> Result<Response, ApiError> {
     let graph = parts.extensions.get::<GraphRequest>().cloned();
     let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
     // Only raw NDJSON and Blob writes take URL selectors. A JSON handler
@@ -266,7 +325,9 @@ pub(crate) async fn admit(
             let response_input = lease.clone();
             let response_graph = graph.clone();
             let response_mcp_graph = mcp_graph.clone();
-            observer
+            // MCP's typed call has its own deadline and write disposition.
+            let mcp = mcp_graph.is_some();
+            let read = observer
                 .spawn_read((lease, graph, mcp_graph), async move {
                     Ok(observe_response(
                         next.run(request).await,
@@ -276,8 +337,18 @@ pub(crate) async fn admit(
                         response_mcp_graph,
                     ))
                 })
-                .result()
+                .result();
+            if mcp {
+                return read.await;
+            }
+            tokio::time::timeout(READ_TIMEOUT, read)
                 .await
+                .map_err(|_| {
+                    ApiError::new(
+                        crate::api::ErrorCode::ServiceUnavailable,
+                        "read handler deadline exceeded",
+                    )
+                })?
         }
         // Effectful handlers register through the owned-write boundary once
         // their typed input, actor and operation reservations are captured.
@@ -488,7 +559,6 @@ mod tests {
     use futures::StreamExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
     use tower::ServiceExt;
 
     use crate::operations::OperationRuntime;
@@ -547,7 +617,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn disconnected_read_keeps_handler_input_and_shutdown_ownership() {
+    async fn disconnected_read_releases_handler_input_and_shutdown_ownership_issue_1744() {
         tokio::time::timeout(Duration::from_secs(2), async {
             let entered = Arc::new(tokio::sync::Notify::new());
             let release = Arc::new(tokio::sync::Notify::new());
@@ -580,8 +650,6 @@ mod tests {
                 ),
             );
             entered.notified().await;
-            caller.abort();
-            assert!(caller.await.unwrap_err().is_cancelled());
             assert_eq!(state.operations.snapshot().active_reads, 1);
             assert_eq!(state.workload.snapshot().read_ingress_bytes, 11);
             assert_eq!(state.workload.snapshot().read_ingress_count, 1);
@@ -594,13 +662,100 @@ mod tests {
             let shutdown = state.operations.wait_logical_owners();
             tokio::pin!(shutdown);
             assert!(futures::poll!(&mut shutdown).is_pending());
-            release.notify_one();
+            caller.abort();
+            assert!(caller.await.unwrap_err().is_cancelled());
             assert!(shutdown.await);
-            assert_eq!(completed.load(Ordering::SeqCst), 1);
+            assert_eq!(completed.load(Ordering::SeqCst), 0);
             assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
         })
         .await
         .expect("disconnected read did not settle");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn read_handler_has_a_deadline_after_body_collection_issue_1744() {
+        let (app, state, _) = router_with_read(
+            WorkloadLimits::default(),
+            post(std::future::pending::<StatusCode>),
+        );
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(1900),
+            app.oneshot(Request::post("/query").body(Body::from("input")).unwrap()),
+        )
+        .await
+        .expect("the server must answer before the public route gives up")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(started.elapsed() >= Duration::from_secs(1800));
+        assert!(state.operations.wait_logical_owners().await);
+        assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
+    }
+
+    #[tokio::test]
+    async fn deployment_interrupts_read_before_response_issue_1744() {
+        use crate::registry::RegistryCapture;
+        use crate::{GraphId, GraphKey};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let uri = temp.path().join("graph").to_string_lossy().into_owned();
+        let engine = omnigraph::db::Omnigraph::init(&uri, "node Person { name: String @key }\n")
+            .await
+            .unwrap();
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (app, state, _) = router_with_read(
+            WorkloadLimits::default(),
+            post({
+                let entered = Arc::clone(&entered);
+                move || async move {
+                    entered.notify_one();
+                    std::future::pending::<StatusCode>().await
+                }
+            }),
+        );
+        let key = GraphKey::cluster(GraphId::try_from("default").unwrap());
+        let registry =
+            AppState::new_single(uri, engine, Vec::new(), None, (*state.workload).clone())
+                .routing
+                .registry
+                .clone();
+        let RegistryCapture::Ready(graph) = registry.capture(&state.operations, &key).unwrap()
+        else {
+            panic!("fixture graph must be available");
+        };
+        let mut request = Request::post("/query").body(Body::from("input")).unwrap();
+        request.extensions_mut().insert(graph.clone());
+        let caller = tokio::spawn(app.oneshot(request));
+        entered.notified().await;
+        let transition = registry
+            .prepare_deployment_transition(
+                &state.operations,
+                std::slice::from_ref(&key),
+                Instant::now() + Duration::from_secs(2),
+            )
+            .unwrap()
+            .close()
+            .unwrap();
+        // A captured request that first polls after close sees the same drain.
+        assert!(futures::poll!(Box::pin(graph.deployment_drain())).is_ready());
+        drop(graph);
+        transition.wait_requests().await.unwrap();
+        let response = caller.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(error["code"], "graph_unavailable");
+        assert_eq!(error["disposition"]["effects"], "none");
+        transition.abort_before_effects().unwrap();
+        let RegistryCapture::Ready(fresh) = registry.capture(&state.operations, &key).unwrap()
+        else {
+            panic!("pre-effect refusal must reopen the graph");
+        };
+        assert!(futures::poll!(Box::pin(fresh.deployment_drain())).is_pending());
+        assert!(state.operations.wait_logical_owners().await);
+        assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
     }
 
     #[tokio::test]

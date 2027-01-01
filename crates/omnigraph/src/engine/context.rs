@@ -3,6 +3,7 @@
 //! Graph breakers refuse reservations beyond the pool's budget; DataFusion
 //! sorts and aggregates may spill, zstd-compressed, within the scratch quota.
 
+use std::cell::RefCell;
 use std::fmt;
 use std::future::Future;
 use std::num::{NonZero, NonZeroU64};
@@ -73,6 +74,27 @@ pub(in crate::engine) struct QueryWorkLease(Arc<QueryWorkState>);
 #[derive(Clone)]
 pub(in crate::engine) struct QueryWorkSettlement(Arc<QueryWorkState>);
 
+tokio::task_local! {
+    /// A cancelled caller can drop a query while a blocking poll is still
+    /// running. Keep only settlement observers, never the query itself.
+    static INTERRUPTED_QUERIES: RefCell<Vec<QueryWorkSettlement>>;
+}
+
+/// Run a request owner through cleanup of any query it interrupts. Put the
+/// cancellation and panic boundaries inside `request` and await this future to
+/// completion. Only registered graph workers are covered, not native I/O.
+pub async fn with_query_worker_drain<F: Future>(request: F) -> F::Output {
+    INTERRUPTED_QUERIES
+        .scope(RefCell::default(), async move {
+            let output = request.await;
+            for workers in INTERRUPTED_QUERIES.with(RefCell::take) {
+                workers.wait().await;
+            }
+            output
+        })
+        .await
+}
+
 impl QueryWorkScope {
     pub(in crate::engine) fn register(&self) -> DfResult<QueryWorkLease> {
         let mut state = locked(&self.0.state);
@@ -88,9 +110,14 @@ impl QueryWorkScope {
         Ok(QueryWorkLease(Arc::clone(&self.0)))
     }
 
-    fn close(&self) {
-        locked(&self.0.state).closed = true;
+    /// After closure only live workers can add descendants.
+    fn close(&self) -> bool {
+        let mut state = locked(&self.0.state);
+        state.closed = true;
+        let active = state.active != 0;
+        drop(state);
         self.0.changed.notify_waiters();
+        active
     }
 
     /// Admit work again once a run settled: `run_owned` closes the scope
@@ -299,7 +326,11 @@ impl QueryContext {
 
 impl Drop for QueryContext {
     fn drop(&mut self) {
-        self.work.close();
+        if self.work.close() {
+            let _ = INTERRUPTED_QUERIES.try_with(|pending| {
+                pending.borrow_mut().push(self.work.settlement());
+            });
+        }
     }
 }
 

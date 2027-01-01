@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use omnigraph::db::{Omnigraph, SchemaContractDigest};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::time::Instant;
 
 use crate::ApiError;
@@ -108,10 +108,17 @@ impl ServingView {
             .map_err(|_| ApiError::too_many_requests("graph request ownership exhausted"))?;
         Ok(GraphRequest(Arc::new(RequestLifetime {
             view: Arc::clone(self),
+            // Subscribe under the same registry boundary as the capture. A
+            // deployment that closes before the first poll is still observed.
+            drain: self.requests.drain.subscribe(),
             // Fields drop in declaration order: bindings go before returning
             // the last logical ownership count.
             _release: RequestRelease(Arc::clone(&self.requests)),
         })))
+    }
+
+    pub(crate) fn interrupt_reads(&self) {
+        self.requests.drain.send_replace(());
     }
 
     pub(crate) async fn wait_requests(
@@ -166,10 +173,14 @@ impl fmt::Debug for ServingView {
 struct EpochRequests {
     active: AtomicUsize,
     changed: Notify,
+    // Reopening after a pre-effect abort retains this counter. New captures
+    // subscribe at the current version, past any previous interruption.
+    drain: watch::Sender<()>,
 }
 
 struct RequestLifetime {
     view: Arc<ServingView>,
+    drain: watch::Receiver<()>,
     _release: RequestRelease,
 }
 
@@ -188,6 +199,14 @@ impl Drop for RequestRelease {
 pub struct GraphRequest(Arc<RequestLifetime>);
 
 impl GraphRequest {
+    pub(crate) async fn deployment_drain(&self) -> ApiError {
+        let _ = self.0.drain.clone().changed().await;
+        ApiError::new(
+            crate::api::ErrorCode::GraphUnavailable,
+            "graph is draining for deployment",
+        )
+    }
+
     pub fn epoch(&self) -> ServingEpoch {
         self.0.view.epoch()
     }
@@ -254,6 +273,7 @@ impl From<ApiError> for ServingTransitionError {
 /// One bounded deployment candidate retains its affected predecessor views.
 /// Arc identity fences stale tickets without a second persistent identity.
 pub(crate) struct TransitionRecord {
+    pub(crate) deployment: bool,
     pub(crate) predecessors: Vec<Arc<ServingView>>,
     pub(crate) unavailable: Vec<Arc<BlockedGraph>>,
     pub(crate) recovering: std::collections::HashSet<GraphKey>,

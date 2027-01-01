@@ -898,8 +898,12 @@ mod tests {
             .expect("producer must reach its charged checkpoint");
             assert!(probes.active_blocking_work() > 0);
             assert!(probes.reserved_bytes() >= 4_096);
-            drop(stream);
-            drop(context);
+            let drain = crate::with_query_worker_drain(async move {
+                drop(stream);
+                drop(context);
+            });
+            tokio::pin!(drain);
+            assert!(futures::poll!(drain.as_mut()).is_pending());
             let observer = settlement.clone();
             let waiter = tokio::spawn(async move { observer.wait().await });
             tokio::task::yield_now().await;
@@ -909,6 +913,9 @@ mod tests {
             assert!(probes.active_blocking_work() > 0);
             assert!(probes.reserved_bytes() >= 4_096);
             pause.release();
+            tokio::time::timeout(Duration::from_secs(3), drain)
+                .await
+                .expect("an interrupted request must settle after worker cleanup");
             tokio::time::timeout(Duration::from_secs(3), settlement.wait())
                 .await
                 .expect("cancelling a settlement observer must not release the worker");

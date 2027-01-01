@@ -70,6 +70,7 @@ pub use blob::{
     ExternalBlobRef, RangedExternalBlob, StorageRootConflict,
 };
 pub use changes::EntityKind;
+pub use engine::with_query_worker_drain;
 pub use exec::blob_body::{BlobBody, BoundedBlobBody};
 pub use omnigraph_compiler::settings;
 pub use session::Session;

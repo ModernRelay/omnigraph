@@ -215,7 +215,7 @@ pub(crate) fn describe_contract(doc: &mut utoipa::openapi::OpenApi) {
                     ),
                     (
                         "503",
-                        "graph_unavailable for a known graph that is not served, or service_unavailable when server operation admission is closed; honor Retry-After, and reconcile any earlier write before retrying",
+                        "graph_unavailable when a known graph is unavailable or a deployment interrupts a read. service_unavailable when admission is closed or a read handler reaches its deadline. Honor Retry-After and reconcile any earlier write before retrying",
                     ),
                     (
                         "408",
