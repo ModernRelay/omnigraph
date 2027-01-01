@@ -49,21 +49,26 @@ omnigraph mutate add_person --query queries.gq --target ./graph.omni \
   the mutation.
 - **A branch that exists is written as it is.** `--from` is not read, and
   `--if-commit` compares the branch's own head, as without `--from`.
+  If another writer wins the race to create a missing branch, the mutation
+  can use that branch. In this race, `--if-commit` checks the base first.
 - **One request shape serves every write.** The first write names the commit
   read on the base. Each later write names the commit the write before it
   returned, or the commit it named when that write returned none.
-- **The create and the write are two steps.** The answer's `branch_created`
-  says whether this command created the branch, and `base_branch` echoes
-  `--from`. If the write fails after the create, the branch stays and the CLI
-  exits 2. A typed refusal, such as a key conflict, reports
-  `effects: partial`: the mutation wrote nothing, and the same command then
-  runs on that branch. Any other failure reports `effects: unknown`: read the
-  branch first. A mutation that matches no entities still creates the branch,
-  and so does one that fails its type check, which runs on the branch.
-- **Without `--if-commit` there is no check.** A missing branch is created at
-  the base's current head, a retry writes twice, and a write to a branch that
-  someone deleted creates it again with that one write. Name the head on every
-  write that names a base.
+- **Creation and writing are separate steps.** For both `mutate --from` and
+  `load --from`, `base_branch` echoes `--from` and `branch_created` says
+  whether this command created the branch. If someone deletes that new
+  branch before the write publishes, the write fails even if a replacement
+  has the same head. A mismatch with `--if-commit` fails first. Otherwise
+  a replacement gives a `conflict` with `read_set_conflict` details. Check
+  the current branch before retrying.
+- **A failed write does not undo creation.** After creation the CLI exits 2
+  on failure. A typed refusal reports `effects: partial` because the branch
+  was created but no data was written. An uncertain outcome reports
+  `effects: unknown`. A mutation can create a branch even if it matches no
+  entities or fails its type check.
+- **Without `--if-commit` the mutation accepts a new head.** A missing branch
+  starts at the base's current head. A new request can create a deleted branch
+  again or repeat a write. Name the head on every mutation that names a base.
 - **Naming a base needs the grant to create.** Under a policy, the command
   needs `branch_create` from the base to the branch beside `change`, whether
   or not the branch exists. Without the grant, leave `--from` off: on a branch
@@ -95,9 +100,8 @@ takes it as an argument. The rules are the ones above:
   `precondition_failure.branch`, and nothing is created.
 - A mutation's answer carries `base_branch` and `branch_created`. A
   statement's answer carries neither.
-- A typed refusal after the create reports `effects: partial`: the branch
-  exists and the mutation wrote nothing. Any other failure after it reports
-  `effects: unknown`.
+- A typed refusal after creation reports `effects: partial` even if someone
+  has since deleted the branch. An uncertain outcome reports `effects: unknown`.
 - The server asks `change` and `branch_create` before it admits the request.
 - `from` on a statement, on a read query, on a mutation declared `as commit`
   or `as unattached branch`, on a stored read, or equal to a `branch` other

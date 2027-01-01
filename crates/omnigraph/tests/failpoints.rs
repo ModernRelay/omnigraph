@@ -3514,6 +3514,109 @@ async fn a_branch_deleted_after_a_mutation_created_it_is_not_created_again() {
     assert_eq!(db.branch_list().await.unwrap(), vec!["main".to_string()]);
 }
 
+// contract: write+branch
+/// The replacement can have the very head the creator named. Also replace
+/// the branch after staging, so an insert or append has to prepare again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_first_write_stays_on_the_branch_it_created() {
+    use catalog::{
+        LOAD_POST_BRANCH_CREATE_PRE_STAGE as AFTER_LOAD_FORK,
+        MUTATION_POST_BRANCH_CREATE_PRE_STAGE as AFTER_MUTATION_FORK,
+        MUTATION_POST_STAGE_PRE_EFFECT_GATE as AFTER_STAGE,
+    };
+
+    #[derive(Debug, Clone, Copy)]
+    enum Write {
+        Insert,
+        ConditionalInsert,
+        Load(LoadMode),
+    }
+
+    for (write, seam, recreate) in [
+        (Write::Insert, &AFTER_MUTATION_FORK, true),
+        (Write::ConditionalInsert, &AFTER_MUTATION_FORK, true),
+        (Write::Load(LoadMode::Overwrite), &AFTER_LOAD_FORK, true),
+        (Write::Load(LoadMode::Append), &AFTER_LOAD_FORK, true),
+        (Write::Load(LoadMode::Upsert), &AFTER_LOAD_FORK, true),
+        (Write::Load(LoadMode::Replace), &AFTER_LOAD_FORK, true),
+        (Write::Insert, &AFTER_STAGE, true),
+        (Write::ConditionalInsert, &AFTER_STAGE, true),
+        (Write::Load(LoadMode::Overwrite), &AFTER_STAGE, true),
+        (Write::Load(LoadMode::Append), &AFTER_STAGE, true),
+        (Write::Insert, &AFTER_STAGE, false),
+        (Write::Load(LoadMode::Append), &AFTER_STAGE, false),
+    ] {
+        let _scenario = FailScenario::setup();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(init_and_load(&dir).await);
+        let main_head = branch_head_commit_id(dir.path(), "main").await.unwrap();
+        let rendezvous = helpers::failpoint::Rendezvous::park_first(seam);
+        let creator = {
+            let db = Arc::clone(&db);
+            let expected = matches!(write, Write::ConditionalInsert).then_some(main_head);
+            tokio::spawn(async move {
+                match write {
+                    Write::Insert | Write::ConditionalInsert => {
+                        insert_on_review_from_main(&db, "creator", expected.as_deref())
+                            .await
+                            .map(|receipt| receipt.branch_created)
+                    }
+                    Write::Load(mode) => {
+                        let data = match mode {
+                            LoadMode::Overwrite => helpers::TEST_DATA,
+                            _ => r#"{"type":"Person","data":{"name":"creator","age":30}}"#,
+                        };
+                        db.load_as("review", Some("main"), data, mode, None)
+                            .await
+                            .map(|result| result.branch_created)
+                    }
+                }
+            })
+        };
+        rendezvous.wait_until_reached().await;
+        if recreate {
+            db.branch_delete("review").await.unwrap();
+            db.branch_create("review").await.unwrap();
+        }
+        if !matches!(write, Write::ConditionalInsert) {
+            insert_on_review_from_main(&db, "peer", None).await.unwrap();
+        }
+        let head = branch_head_commit_id(dir.path(), "review").await.unwrap();
+        rendezvous.release();
+
+        let result = creator.await.unwrap();
+        assert!(!rendezvous.timed_out());
+        if !recreate {
+            assert!(result.expect("a new head on the same branch is allowed"));
+            for name in ["creator", "peer"] {
+                assert_eq!(person_ages_on(&db, "review", name).await, vec![30]);
+            }
+            continue;
+        }
+        assert_eq!(
+            branch_head_commit_id(dir.path(), "review").await.unwrap(),
+            head,
+            "{write:?} at {} changed the replacement: {result:?}",
+            seam.name(),
+        );
+        let error = result.expect_err("the created branch is gone");
+        let (cause, evidence) = error.into_completion_evidence();
+        assert_eq!(
+            evidence,
+            Some(CompletionEvidence::PartlyPublished {
+                step_unpublished: seam.name() != AFTER_STAGE.name(),
+            }),
+            "{write:?} at {}",
+            seam.name(),
+        );
+        assert_refused_before_effects(cause, "branch_identifier:review");
+        if !matches!(write, Write::ConditionalInsert) {
+            assert_eq!(person_ages_on(&db, "review", "peer").await, vec![30]);
+        }
+    }
+}
+
 /// A branch deleted under a mutation that had opened it is not created again
 /// from the mutation's base: only the first open of a request can find the
 /// branch missing with no effect behind it.

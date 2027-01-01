@@ -462,7 +462,9 @@ then a terminal `PreconditionFailed`. A later attempt of a write that selects
 existing rows (an upsert, an update, a delete, an overwrite load or a Blob write) that sees
 a branch incarnation or accepted schema other than its first attempt saw
 returns `ReadSetChanged` for that member (`WriteAttempt::admit`): the request
-no longer means what it meant. Inserts, replacements and append loads can retry. The next attempt holds the branch's writer
+no longer means what it meant. Inserts, replacements and append loads can
+retry across a branch change unless the request itself created the branch.
+The next attempt holds the branch's writer
 gates, the shared schema permit and the branch gate, from its
 capture through its publication (`db::reprepare::PreEffectReprepares`, the
 one owner of the mutation, load and Blob write loops). Every publisher on the
@@ -485,12 +487,11 @@ A mutation that names a base composes two protocols
 (`Session::mutate_as_with_base_receipt`): an optional branch create, then the
 mutation. The create cannot run inside an attempt, which takes no gate, so it
 runs between two: when the first attempt's open reports the branch missing
-before any effect, the entry point creates the branch under the create's own
-gates and starts the attempts again, once. A later attempt's open carries no
-such mark, so a branch deleted under a request that had opened it is not
-created again. With a named head the create
-compares the base's effective head under those gates
-(`Omnigraph::branch_create_from_expected_head_as`) and refuses a mismatch
+before any effect, `Omnigraph::branch_create_from_head_as` creates the branch
+under its own gates and the mutation starts the attempts again, once. A later
+attempt's open carries no such mark, so a branch deleted under a request that
+had opened it is not created again. With a named head the create compares
+the base's effective head under those gates and refuses a mismatch
 before any effect, so within one writing process the branch starts at the
 commit the caller named. The comparison holds the schema gate's exclusive
 side, so a first write refused for a moved base makes the process's other
@@ -498,12 +499,17 @@ writers wait once, as a branch create does. A create that loses the name to
 another creator is not an error: the attempts run on the branch that exists.
 The comparison comes before the name, so a base that also moved answers
 first. The mutation is lowered inside an attempt, on its branch, so one that
-does not typecheck is refused after the create. Every failure after
-a create that registered the branch is marked as following an earlier
-publication (`OmniError::after_earlier_publication`), as a load's is after
-its fork. The open, not a look at the branch list, decides whether the branch
-exists, so a write whose branch exists reads nothing more than one without a
-base.
+does not typecheck is refused after the create. The open decides whether
+the branch exists, so a mutation whose branch exists reads nothing more
+than one without a base.
+
+When a mutation or load creates its branch, every write attempt checks the
+branch identifier from that registration, including the first open after
+creation. This also covers inserts, replacements and append loads. A new
+branch can have the same name and head. If the head check passes, a different
+identifier still refuses the write with `ReadSetChanged`. Every failure after
+the create carries evidence of the earlier publication
+(`OmniError::after_earlier_publication`).
 
 The gated attempt costs other writers more than its own branch. Writers on the
 branch wait for its one preparation. The shared schema permit it holds also

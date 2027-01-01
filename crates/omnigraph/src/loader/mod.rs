@@ -15,6 +15,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, SchemaRef};
 use base64::Engine;
+use futures::FutureExt;
 use lance::blob::BlobArrayBuilder;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, NodeType};
@@ -471,7 +472,8 @@ impl Session {
     /// Load JSONL data onto `branch`.
     ///
     /// Only an explicit `base` can fork a missing target. An existing
-    /// target keeps its own history regardless of the requested base.
+    /// target keeps its own history regardless of the requested base. If
+    /// the load creates its target, it cannot write to a replacement.
     pub async fn load_as(
         &self,
         branch: &str,
@@ -687,15 +689,16 @@ impl Omnigraph {
     ) -> Result<LoadOutcome> {
         // Engine-layer policy gate. Scope is
         // `Branch(branch)` to match the HTTP-layer Change convention.
-        // When a fork happens below, `branch_create_from_as` additionally
+        // When a fork happens below, `branch_create_from_head_as` additionally
         // checks `BranchCreate` — both authorities are genuinely needed
         // for "load into a fresh branch", so the layered check is
         // correct, not redundant.
         self.enforce_load_change(branch, actor_id)?;
         let (requested, base_branch) = Self::normalize_load_scope(branch, base)?;
-        // Keep the full load state machine off the stack of every public
-        // wrapper and its callers; policy and scope checks precede allocation.
-        Box::pin(self.load_as_inner(
+        // Erase the load future after authorization. This keeps the full
+        // load off callers' stacks and their Send checks within rustc's
+        // default recursion limit.
+        self.load_as_inner(
             requested,
             base_branch,
             data,
@@ -707,7 +710,8 @@ impl Omnigraph {
             history_release_bytes,
             write_budget,
             query_memory_bytes,
-        ))
+        )
+        .boxed()
         .await
     }
 
@@ -732,7 +736,7 @@ impl Omnigraph {
         // performs no additional contract reads.
         // Fork-if-missing only when a base branch was explicitly given.
         // `requested == None` is `main`, which always exists.
-        let mut branch_created = false;
+        let mut created_branch = None;
         let mut read_branch = requested.as_deref();
         if let (Some(target), Some(base_name)) = (requested.as_deref(), base_branch.as_deref())
             && self.load_destination_missing(target).await?
@@ -743,13 +747,10 @@ impl Omnigraph {
                 self.enforce_branch_create_from(base_name, target, actor_id)?;
                 read_branch = Some(base_name);
             } else {
-                self.branch_create_from_as(
-                    crate::db::ReadTarget::branch(base_name),
-                    target,
-                    actor_id,
-                )
-                .await?;
-                branch_created = true;
+                created_branch = Some(
+                    self.branch_create_from_head_as(base_name, None, target, actor_id)
+                        .await?,
+                );
                 // The implicit fork is durable before the load stages its rows.
                 fail(&LOAD_POST_BRANCH_CREATE_PRE_STAGE)
                     .map_err(OmniError::after_earlier_publication)?;
@@ -758,29 +759,31 @@ impl Omnigraph {
         // Direct-to-target writes: no Run state machine, no `__run__` staging
         // branch. Cross-table OCC is enforced by the publisher's
         // `expected_table_versions` CAS inside the load attempt.
-        let mut outcome = self
-            .load_direct_on_branch(
-                read_branch,
-                data,
-                mode,
-                actor_id,
-                input_shape,
-                options,
-                stage_write_concurrency,
-                history_release_bytes,
-                write_budget,
-                query_memory_bytes,
-            )
-            .await
-            .map_err(|error| {
-                // The fork published on its own, so every failure of the rows
-                // follows it.
-                if branch_created {
-                    error.after_earlier_publication()
-                } else {
-                    error
-                }
-            })?;
+        let branch_created = created_branch.is_some();
+        let mut outcome = load_jsonl_data(
+            self,
+            read_branch,
+            created_branch,
+            data,
+            mode,
+            actor_id,
+            input_shape,
+            options,
+            stage_write_concurrency,
+            history_release_bytes,
+            write_budget,
+            query_memory_bytes,
+        )
+        .await
+        .map_err(|error| {
+            // The fork published on its own, so every failure of the rows
+            // follows it.
+            if branch_created {
+                error.after_earlier_publication()
+            } else {
+                error
+            }
+        })?;
         {
             let result = outcome.result_mut();
             result.branch = requested.unwrap_or_else(|| "main".to_string());
@@ -906,40 +909,10 @@ pub fn check_load_source_len(len: u64, limit: u64) -> Result<()> {
     Ok(())
 }
 
-impl Omnigraph {
-    async fn load_direct_on_branch(
-        &self,
-        branch: Option<&str>,
-        data: &str,
-        mode: LoadMode,
-        actor_id: Option<&str>,
-        input_shape: LoadInputShape<'_>,
-        options: LoadOptions,
-        stage_write_concurrency: usize,
-        history_release_bytes: HistoryReleaseBytes,
-        write_budget: WriteBudget,
-        query_memory_bytes: u64,
-    ) -> Result<LoadOutcome> {
-        load_jsonl_data(
-            self,
-            branch,
-            data,
-            mode,
-            actor_id,
-            input_shape,
-            options,
-            stage_write_concurrency,
-            history_release_bytes,
-            write_budget,
-            query_memory_bytes,
-        )
-        .await
-    }
-}
-
 async fn load_jsonl_data(
     db: &Omnigraph,
     branch: Option<&str>,
+    created_branch: Option<lance::dataset::refs::BranchIdentifier>,
     data: &str,
     mode: LoadMode,
     actor_id: Option<&str>,
@@ -969,7 +942,8 @@ async fn load_jsonl_data(
             LoadAttemptInput::Csv(request, &csv_input, handle)
         }
     };
-    let mut reprepares = crate::db::reprepare::PreEffectReprepares::begin(db, branch, "load");
+    let mut reprepares =
+        crate::db::reprepare::PreEffectReprepares::begin(db, branch, created_branch, "load");
     loop {
         let replay = BufReader::new(Cursor::new(data.as_bytes()));
         let first_attempt = reprepares.is_first();

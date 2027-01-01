@@ -1097,6 +1097,7 @@ impl Session {
         let settings = self.effective(query_source)?;
         self.mutate_with_current_actor(
             &branch,
+            None,
             query_source,
             query_name,
             params,
@@ -1121,8 +1122,8 @@ impl Session {
     /// precondition on the new branch.
     ///
     /// The create and the write are two steps. The create runs at most once,
-    /// between two attempts, and a failure after it leaves the branch and
-    /// reports the earlier publication.
+    /// between two attempts. The mutation can then write only to the branch
+    /// it created. A failure reports the creation and does not undo it.
     ///
     /// # Errors
     ///
@@ -1159,9 +1160,10 @@ impl Session {
         let base = Omnigraph::normalize_branch_name(base)?.unwrap_or_else(|| "main".to_string());
         let target = Omnigraph::normalize_branch_name(&branch)?;
         let settings = self.effective(query_source)?;
-        let attempts = || {
+        let attempts = |created_branch| {
             self.mutate_with_current_actor(
                 &branch,
+                created_branch,
                 query_source,
                 query_name,
                 params,
@@ -1174,7 +1176,7 @@ impl Session {
             )
         };
         let Some(target) = target else {
-            let mut receipt = attempts().await?;
+            let mut receipt = attempts(None).await?;
             receipt.base_branch = Some(base);
             return Ok(receipt);
         };
@@ -1183,32 +1185,22 @@ impl Session {
         }
         self.enforce_branch_create_from(&base, &target, actor_id)?;
         let mut branch_created = false;
-        let outcome = match attempts().await {
+        let outcome = match attempts(None).await {
             Err(error) if missing_before_effect(&error, &target) => {
-                let created = match expected_head {
-                    Some(expected) => {
-                        self.branch_create_from_expected_head_as(&base, expected, &target, actor_id)
-                            .await
-                    }
-                    None => {
-                        self.branch_create_from_as(
-                            crate::db::ReadTarget::branch(&base),
-                            &target,
-                            actor_id,
-                        )
-                        .await
-                    }
-                };
-                match created {
-                    Ok(_) => {
-                        branch_created = true;
+                let identifier = match self
+                    .branch_create_from_head_as(&base, expected_head, &target, actor_id)
+                    .await
+                {
+                    Ok(identifier) => {
                         fail(&MUTATION_POST_BRANCH_CREATE_PRE_STAGE)
                             .map_err(OmniError::after_earlier_publication)?;
+                        Some(identifier)
                     }
-                    Err(error) if lost_the_name_to_another_creator(&error, &target) => {}
+                    Err(error) if lost_the_name_to_another_creator(&error, &target) => None,
                     Err(error) => return Err(error),
-                }
-                attempts().await.map_err(|error| {
+                };
+                branch_created = identifier.is_some();
+                attempts(identifier).await.map_err(|error| {
                     if branch_created {
                         error.after_earlier_publication()
                     } else {
@@ -1462,6 +1454,7 @@ impl Omnigraph {
     async fn mutate_with_current_actor(
         &self,
         branch: &str,
+        created_branch: Option<lance::dataset::refs::BranchIdentifier>,
         query_source: &str,
         query_name: &str,
         params: &ParamMap,
@@ -1475,8 +1468,12 @@ impl Omnigraph {
         // Resolve request-scoped values such as now() once so a safe
         // pre-effect retry does not change the logical input.
         let resolved_params = enrich_mutation_params(params)?;
-        let mut reprepares =
-            crate::db::reprepare::PreEffectReprepares::begin(self, Some(branch), "mutation");
+        let mut reprepares = crate::db::reprepare::PreEffectReprepares::begin(
+            self,
+            Some(branch),
+            created_branch,
+            "mutation",
+        );
         loop {
             let first_attempt = reprepares.is_first();
             let result = crate::db::write_queue::preparing(self.mutate_one_attempt(

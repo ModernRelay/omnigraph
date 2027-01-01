@@ -1,5 +1,4 @@
-- `mutate --from <base>` (HTTP, MCP: `from`) creates a missing branch with its
-  first write, beside `--if-commit` only while the base is at that commit. See
-  [lazy branch creation][lazy-branch].
+- `mutate --from <base>` (HTTP and MCP `from`) [creates a missing branch][lazy-branch]
+  before writing. With `--if-commit`, the base must still be at that commit.
 
 [lazy-branch]: ../docs/user/mutations/conditional.md#create-the-branch-with-the-first-write

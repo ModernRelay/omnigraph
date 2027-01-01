@@ -3999,42 +3999,38 @@ impl Omnigraph {
         };
         // Boxed: this keeps the capture and the start proof out of every caller's
         // frame.
-        Box::pin(self.branch_create_from_impl(start, name)).await
+        let (created, _) = Box::pin(self.branch_create_from_impl(start, name)).await?;
+        Ok(created)
     }
 
-    /// [`Self::branch_create_from_as`] at the head of branch `from`, only
-    /// while that head is `expected_head`, the commit a read of `from`
-    /// returns. The create's gates hold `from` still between the comparison
-    /// and the registration, so within one writing process the new branch
-    /// starts at that commit.
+    /// The first write needs the identifier from registration. A lookup by
+    /// name after these gates drop could already find a replacement branch.
     ///
     /// # Errors
     ///
     /// [`OmniError::PreconditionFailed`] naming `from`, before any effect,
     /// when its head is another commit.
-    pub(crate) async fn branch_create_from_expected_head_as(
+    pub(crate) async fn branch_create_from_head_as(
         &self,
         from: &str,
-        expected_head: &str,
+        expected_head: Option<&str>,
         name: &str,
         actor: Option<&str>,
-    ) -> Result<BranchCreated> {
+    ) -> Result<lance::dataset::refs::BranchIdentifier> {
         self.enforce_branch_create_from(from, name, actor)?;
-        Box::pin(self.branch_create_from_impl(
-            CreateStart::Head {
-                branch: from.to_string(),
-                expected_head: Some(expected_head.to_string()),
-            },
-            name,
-        ))
-        .await
+        let start = CreateStart::Head {
+            branch: from.to_string(),
+            expected_head: expected_head.map(str::to_owned),
+        };
+        let (_, identifier) = Box::pin(self.branch_create_from_impl(start, name)).await?;
+        Ok(identifier)
     }
 
     async fn branch_create_from_impl(
         &self,
         start: CreateStart,
         name: &str,
-    ) -> Result<BranchCreated> {
+    ) -> Result<(BranchCreated, lance::dataset::refs::BranchIdentifier)> {
         // A commit start clones the branch that wrote the commit, where its version
         // lives.
         let branch = match &start {
@@ -4109,11 +4105,11 @@ impl Omnigraph {
             .await
             .map_err(OmniError::before_effect)?;
         let installed = self.coordinator.load_full();
-        let created = match (start, start_record) {
-            (CreateStart::Head { branch: from, .. }, _) => BranchCreated {
-                from_commit_id: source_coord.branch_create(&target_branch).await?,
-                from,
-            },
+        let (from, from_commit_id, identifier) = match (start, start_record) {
+            (CreateStart::Head { branch: from, .. }, _) => {
+                let (commit, identifier) = source_coord.branch_create(&target_branch).await?;
+                (from, commit, identifier)
+            }
             (CreateStart::Commit(commit), Some(record)) => {
                 let point =
                     super::manifest::cleanup_release::ReleaseSnapshot::from_lineage(&record.commit)
@@ -4132,13 +4128,14 @@ impl Omnigraph {
                         .map_err(OmniError::before_effect)?;
                     return Err(error.before_effect());
                 }
-                source_coord
+                let identifier = source_coord
                     .branch_create_at(&target_branch, &record)
                     .await?;
-                BranchCreated {
-                    from: commit.graph_branch.unwrap_or_else(|| "main".to_string()),
-                    from_commit_id: commit.graph_commit_id,
-                }
+                (
+                    commit.graph_branch.unwrap_or_else(|| "main".to_string()),
+                    commit.graph_commit_id,
+                    identifier,
+                )
             }
             (CreateStart::Commit(_), None) => {
                 unreachable!("a commit start captures the commit's record with its source")
@@ -4147,7 +4144,13 @@ impl Omnigraph {
         if installed.current_branch().is_none() && source_coord.current_branch().is_none() {
             self.install_coordinator(source_coord, &installed);
         }
-        Ok(created)
+        Ok((
+            BranchCreated {
+                from,
+                from_commit_id,
+            },
+            identifier,
+        ))
     }
 
     /// The branch that wrote `commit`, and the commit's record read from it, captured

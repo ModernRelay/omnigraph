@@ -230,7 +230,9 @@ omnigraph branch merge staging-2026-04-14 --into main --delete-branch --target $
 ### Fork a branch in one shot with `--from`
 
 - Bare `load` operates on an existing branch (default `main`).
-- `load --from main --branch <name>` forks `<name>` from `main`, loads onto it, and leaves it for review — the whole review-branch flow in one command.
+- `load --from main --branch <name>` forks `<name>` from `main` if missing,
+  then loads into it. If that fork is deleted before the load publishes,
+  [check the branch before retrying](changes.md#a-branch-created-by-its-first-write).
 
 Use `--from` for anything you want reviewed before it touches `main`.
 

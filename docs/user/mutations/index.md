@@ -138,7 +138,7 @@ To migrate a `merge` load or old keyed `insert`, use `replace` for the previous 
 Review stored mutations too. JSONL determines omissions per record. CSV treats an absent column as omitted and an empty field as null.
 A load rejects duplicate declared keys. Use successive statements in a mutation to edit a key twice. For repeated explicit IDs of unkeyed edges, `replace` keeps the last record.
 
-One load publishes at most one commit. `--branch <name> --from <base>` creates a missing review branch first.
+One load publishes at most one commit. `--branch <name> --from <base>` [creates a missing branch first](conditional.md#create-the-branch-with-the-first-write).
 Upgrade the CLI and server before using [`--check` remotely](load-check-and-report.md#check-a-load-without-writing).
 The 0.18.0 and 0.18.1 CLIs can publish the batch on servers older than 0.18.0.
 
