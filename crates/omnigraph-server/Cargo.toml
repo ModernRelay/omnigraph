@@ -65,7 +65,6 @@ prost = "0.14"
 omnigraph = { package = "omnigraph-engine", path = "../omnigraph", features = ["failpoints"] }
 omnigraph-cluster = { path = "../omnigraph-cluster", version = "0.19.0", features = ["test-util", "failpoints"] }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["test-util"] }
 tower = { workspace = true }
 serial_test = "3"
 rsa = "0.9"

@@ -179,10 +179,19 @@ impl BlobBodySize {
     }
 }
 
-pub(crate) async fn admit(
+pub(crate) fn admit(
     state: &AppState,
     request: Request,
     next: Next,
+) -> impl Future<Output = Result<Response, ApiError>> {
+    admit_with_read_timeout(state, request, next, READ_TIMEOUT)
+}
+
+async fn admit_with_read_timeout(
+    state: &AppState,
+    request: Request,
+    next: Next,
+    read_timeout: Duration,
 ) -> Result<Response, ApiError> {
     let (mut parts, body) = request.into_parts();
     // Match the registered route, not parameter values such as a stored query
@@ -202,7 +211,7 @@ pub(crate) async fn admit(
         AdmissionClass::Read => parts.extensions.get::<GraphRequest>().cloned(),
         AdmissionClass::Write => None,
     };
-    let serve = dispatch(state, class, route, parts, body, next);
+    let serve = dispatch(state, class, route, parts, body, next, read_timeout);
     // Include a slow request body in the drain. MCP selects its graph
     // later, when the host also knows whether the tool can write.
     if let Some(graph) = read_graph {
@@ -223,6 +232,7 @@ async fn dispatch(
     mut parts: Parts,
     body: Body,
     next: Next,
+    read_timeout: Duration,
 ) -> Result<Response, ApiError> {
     let graph = parts.extensions.get::<GraphRequest>().cloned();
     let ndjson = matches!(route, "/load/ndjson" | "/load/ndjson/check");
@@ -341,7 +351,7 @@ async fn dispatch(
             if mcp {
                 return read.await;
             }
-            tokio::time::timeout(READ_TIMEOUT, read)
+            tokio::time::timeout(read_timeout, read)
                 .await
                 .map_err(|_| {
                     ApiError::new(
@@ -565,11 +575,12 @@ mod tests {
     use crate::workload::{WorkloadController, WorkloadLimits, WorkloadSnapshot};
 
     fn router(limits: WorkloadLimits) -> (Router, AppState, Arc<AtomicUsize>) {
-        router_with_read(limits, post(|| async { "read response" }))
+        router_with_read(limits, READ_TIMEOUT, post(|| async { "read response" }))
     }
 
     fn router_with_read(
         limits: WorkloadLimits,
+        read_timeout: Duration,
         read: MethodRouter,
     ) -> (Router, AppState, Arc<AtomicUsize>) {
         // Admission itself needs no graph fixture: an independent handler
@@ -600,8 +611,8 @@ mod tests {
             )
             .layer(middleware::from_fn_with_state(
                 state.clone(),
-                |State(state): State<AppState>, request: Request, next: Next| async move {
-                    admit(&state, request, next).await
+                move |State(state): State<AppState>, request: Request, next: Next| async move {
+                    admit_with_read_timeout(&state, request, next, read_timeout).await
                 },
             ));
         (app, state, entered)
@@ -624,6 +635,7 @@ mod tests {
             let completed = Arc::new(AtomicUsize::new(0));
             let (app, state, _) = router_with_read(
                 WorkloadLimits::default(),
+                READ_TIMEOUT,
                 post({
                     let entered = Arc::clone(&entered);
                     let release = Arc::clone(&release);
@@ -672,22 +684,33 @@ mod tests {
         .expect("disconnected read did not settle");
     }
 
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn read_handler_has_a_deadline_after_body_collection_issue_1744() {
+        assert_eq!(READ_TIMEOUT, Duration::from_secs(1800));
+        let timeout = Duration::from_millis(20);
         let (app, state, _) = router_with_read(
             WorkloadLimits::default(),
+            timeout,
             post(std::future::pending::<StatusCode>),
         );
-        let started = Instant::now();
+        // Collection outlasts the handler budget. The handler must still
+        // get its full interval after the last input byte arrives.
+        let (sent, delivered) = tokio::sync::oneshot::channel();
+        let body = Body::from_stream(futures::stream::once(async move {
+            tokio::time::sleep(timeout * 2).await;
+            sent.send(Instant::now()).unwrap();
+            Ok::<_, std::io::Error>(Bytes::from_static(b"input"))
+        }));
         let response = tokio::time::timeout(
-            Duration::from_secs(1900),
-            app.oneshot(Request::post("/query").body(Body::from("input")).unwrap()),
+            Duration::from_secs(3),
+            app.oneshot(Request::post("/query").body(body).unwrap()),
         )
         .await
-        .expect("the server must answer before the public route gives up")
+        .expect("the handler deadline must interrupt the pending read")
         .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(started.elapsed() >= Duration::from_secs(1800));
+        assert_eq!(error_code(response).await, "service_unavailable");
+        assert!(delivered.await.unwrap().elapsed() >= timeout);
         assert!(state.operations.wait_logical_owners().await);
         assert_eq!(state.workload.snapshot(), WorkloadSnapshot::default());
     }
@@ -705,6 +728,7 @@ mod tests {
         let entered = Arc::new(tokio::sync::Notify::new());
         let (app, state, _) = router_with_read(
             WorkloadLimits::default(),
+            READ_TIMEOUT,
             post({
                 let entered = Arc::clone(&entered);
                 move || async move {
