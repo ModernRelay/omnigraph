@@ -3,6 +3,7 @@
 //! precede the same-domain comparison used by ordinary expressions.
 
 use std::cmp::Ordering;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 use arrow_array::{
@@ -16,6 +17,7 @@ use omnigraph_compiler::types::{AggSignature, ExprType};
 use omnigraph_planner::{Accumulator, AggregateSpec, plan_block_aggregate};
 
 use crate::engine::constant::evaluate_constant_array;
+use crate::engine::exact_aggregate::exact_mean;
 use crate::engine::expr::compare_arrays;
 use crate::engine::typed_value::{cast_block_array, check_array_type};
 use crate::error::{OmniError, Result};
@@ -51,6 +53,15 @@ impl Number {
             Self::Float(value) => value,
         }))
     }
+
+    /// The total over `count` values. An exact total divides exactly and
+    /// rounds once; a float total divides in `F64`, as it accumulated.
+    fn mean(self, count: NonZeroU64) -> ScalarValue {
+        ScalarValue::Float64(Some(match self {
+            Self::Exact(total) => exact_mean(total, count),
+            Self::Float(total) => total / count.get() as f64,
+        }))
+    }
 }
 
 /// One outer row's running value; `count` needs only the separate count.
@@ -65,7 +76,9 @@ impl ValueAccumulator {
     fn for_spec(func: AggFunc, spec: AggregateSpec) -> Result<Option<Self>> {
         Ok(match (func, spec.accumulator) {
             (AggFunc::Count, Accumulator::Count) => None,
-            (AggFunc::Sum, Accumulator::ExactInteger) => Some(Self::Sum(Number::Exact(0))),
+            (AggFunc::Sum | AggFunc::Avg, Accumulator::ExactInteger) => {
+                Some(Self::Sum(Number::Exact(0)))
+            }
             (AggFunc::Sum | AggFunc::Avg, Accumulator::Float64) => {
                 Some(Self::Sum(Number::Float(0.0)))
             }
@@ -76,10 +89,7 @@ impl ValueAccumulator {
                 Accumulator::ExactInteger | Accumulator::Float64 | Accumulator::Extremum,
             )
             | (AggFunc::Sum, Accumulator::Count | Accumulator::Extremum)
-            | (
-                AggFunc::Avg,
-                Accumulator::Count | Accumulator::ExactInteger | Accumulator::Extremum,
-            )
+            | (AggFunc::Avg, Accumulator::Count | Accumulator::Extremum)
             | (
                 AggFunc::Min | AggFunc::Max,
                 Accumulator::Count | Accumulator::ExactInteger | Accumulator::Float64,
@@ -128,11 +138,12 @@ fn fold_extremum(
     {
         return Ok(());
     }
+    // `total_cmp` is the order of `=` and `order`, -0.0 below 0.0.
     let ordering = extremum
         .as_ref()
         .and_then(|current| match (current, &value) {
-            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => a.partial_cmp(b),
-            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => a.partial_cmp(b),
+            (ScalarValue::Float32(Some(a)), ScalarValue::Float32(Some(b))) => Some(a.total_cmp(b)),
+            (ScalarValue::Float64(Some(a)), ScalarValue::Float64(Some(b))) => Some(a.total_cmp(b)),
             _ => current.partial_cmp(&value),
         });
     if extremum.is_none() || ordering == Some(replace) {
@@ -391,14 +402,11 @@ impl SubqueryAggregate {
                 BlockAggregateExpr::Aggregate {
                     func: AggFunc::Avg, ..
                 },
-                Some(ValueAccumulator::Sum(Number::Float(sum))),
-            ) => {
-                if count == 0 {
-                    null()?
-                } else {
-                    ScalarValue::Float64(Some(sum / count as f64))
-                }
-            }
+                Some(ValueAccumulator::Sum(sum)),
+            ) => match NonZeroU64::new(count) {
+                None => null()?,
+                Some(count) => sum.mean(count),
+            },
             (
                 BlockAggregateExpr::Aggregate {
                     func: AggFunc::Min, ..
@@ -583,6 +591,79 @@ mod tests {
             total.aggregate(0).unwrap(),
             ScalarValue::Float64(Some(9_007_199_254_740_992.0))
         );
+
+        // A mean divides that exact total once: the rows' order, a null
+        // among them and the `F64` rounding of each value change nothing.
+        let mean = |kind, values: ArrayRef| {
+            let predicate = column_predicate(
+                AggFunc::Avg,
+                kind,
+                IRExpr::Literal(Literal::Float(0.5), scalar(ScalarType::F64, false)),
+            );
+            let mut aggregate = aggregate(&predicate, 2);
+            aggregate
+                .absorb(&UInt32Array::from(vec![0; values.len()]), Some(&values))
+                .unwrap();
+            assert_eq!(aggregate.aggregate(1).unwrap(), ScalarValue::Float64(None));
+            let ScalarValue::Float64(mean) = aggregate.aggregate(0).unwrap() else {
+                panic!("a mean is F64");
+            };
+            (mean, aggregate.keep_mask().unwrap())
+        };
+        for values in [
+            vec![
+                Some(9_007_199_254_740_993),
+                None,
+                Some(-9_007_199_254_740_992),
+            ],
+            vec![
+                Some(-9_007_199_254_740_992),
+                Some(9_007_199_254_740_993),
+                None,
+            ],
+        ] {
+            assert_eq!(
+                mean(ScalarType::I64, Arc::new(Int64Array::from(values))),
+                (Some(0.5), BooleanArray::from(vec![true, false]))
+            );
+        }
+        for values in [
+            vec![9_007_199_254_740_992, 1, 1],
+            vec![1, 1, 9_007_199_254_740_992],
+        ] {
+            let (mean, _) = mean(ScalarType::I64, Arc::new(Int64Array::from(values)));
+            assert_eq!(mean, Some(3_002_399_751_580_331.5));
+        }
+        // The cancelling pair and a zero total one over three rows.
+        for values in [
+            vec![9_007_199_254_740_993, -9_007_199_254_740_992, 0],
+            vec![0, -9_007_199_254_740_992, 9_007_199_254_740_993],
+        ] {
+            let (mean, _) = mean(ScalarType::I64, Arc::new(Int64Array::from(values)));
+            assert_eq!(mean.map(f64::to_bits), Some(0x3fd5_5555_5555_5555));
+        }
+        // Three equal values average that value; their total rounds below it.
+        let (equal, _) = mean(
+            ScalarType::I64,
+            Arc::new(Int64Array::from(vec![6_004_799_503_160_662; 3])),
+        );
+        assert_eq!(equal, Some(6_004_799_503_160_662.0));
+        let (unsigned, _) = mean(
+            ScalarType::U64,
+            Arc::new(UInt64Array::from(vec![(1 << 63) + 1025, (1 << 63) + 3073])),
+        );
+        assert_eq!(unsigned, Some(((1_u64 << 63) + 2048) as f64));
+        let (none, kept) = mean(
+            ScalarType::I64,
+            Arc::new(Int64Array::from(vec![None::<i64>])),
+        );
+        assert_eq!((none, kept), (None, BooleanArray::from(vec![false, false])));
+        // A float mean still divides its `F64` total.
+        let (float, _) = mean(
+            ScalarType::F64,
+            Arc::new(Float64Array::from(vec![0.5, 0.25])),
+        );
+        assert_eq!(float, Some(0.375));
     }
 
     /// GQT cannot inspect the intermediate extremum Arrow type.
@@ -642,8 +723,8 @@ mod tests {
 
     /// GQT cannot seed non-finite values or inspect signed-zero accumulator bits.
     #[test]
-    fn extrema_skip_nan_and_preserve_first_signed_zero() {
-        for func in [AggFunc::Min, AggFunc::Max] {
+    fn extrema_skip_nan_and_order_signed_zeros() {
+        for (func, extremum) in [(AggFunc::Min, -0.0_f32), (AggFunc::Max, 0.0)] {
             let predicate = column_predicate(
                 func,
                 ScalarType::F32,
@@ -658,7 +739,7 @@ mod tests {
             let ScalarValue::Float32(Some(value)) = aggregate.aggregate(0).unwrap() else {
                 panic!("extremum must preserve its F32 type");
             };
-            assert_eq!(value.to_bits(), (-0.0_f32).to_bits());
+            assert_eq!(value.to_bits(), extremum.to_bits());
             assert_eq!(aggregate.aggregate(1).unwrap(), ScalarValue::Float32(None));
         }
     }

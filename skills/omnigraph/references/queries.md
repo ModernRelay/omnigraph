@@ -324,8 +324,10 @@ distinct non-null values; `distinct` under another aggregate is refused
 before `order`/`limit` (with aggregates: `T56`). A comparison in `return`
 needs an alias (`T43`): `$p.age > 30 as adult`, or over aggregates
 `count($f) > 0 as any`.
-Return-clause integer `sum` accumulates exactly in 128 bits and rounds the total
-once to `F64`; `avg` uses a floating-point accumulator.
+Integer `sum` accumulates exactly in 128 bits and rounds the total once to
+`F64`; integer `avg` divides that exact total by the count of non-null values
+and rounds once, in `return` and in a block. Float `sum` and `avg` accumulate
+in `F64`.
 
 - `min`/`max` accept numeric, String, Bool (`false` before `true`), Date, and
   DateTime values and return the column's own type; lists, vectors, and Blobs
@@ -334,6 +336,8 @@ once to `F64`; `avg` uses a floating-point accumulator.
   `count($f)` is fine.
 - An all-aggregate query over zero rows returns one row: `count` is 0 and the
   other aggregates are null, so JSON omits their keys.
+- Aggregates skip nulls: `min`/`max` are null only when every value is null.
+  Rows whose group value is null form one group.
 - An unaliased aggregate takes its argument's column name, so
   `return { $a.name, count($a.name) }` collides (`T25`). Alias aggregates.
 
@@ -357,8 +361,9 @@ parameter or literal, one query instead of one per candidate; the right side
 must be a compatible list. For integer properties, membership in a numeric
 literal list compares each member as `=` would, including in a mutation
 `where`. Use `[I64]` or `[U64]` parameters to pass exact 64-bit integers.
-GQ comparisons and membership distinguish `-0.0` from `0.0`. The former sorts
-lower. Integer zero matches only the positive zero.
+GQ comparisons, membership, grouping, `distinct`, `min` and `max` distinguish
+`-0.0` from `0.0`, also inside a list. The former sorts lower. Integer zero
+matches only the positive zero.
 
 ```gq
 match {

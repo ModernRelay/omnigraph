@@ -29,6 +29,6 @@ formats! {
         V2 = 2 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
     semantics("plan.semantics", "omnigraph-planner", Nested("plan.replay"), Json("semantics_version"), Immutable) {
-        V4 = 4 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
+        V8 = 8 => ["replay"], ["save"], [Synthetic("versions_are_checked_before_the_body"), Specimen];
     }
 }

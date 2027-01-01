@@ -39,8 +39,10 @@ pub const RULES_VERSION: u32 = omnigraph_formats::engine::rules::V2;
 /// The compiler and operator semantics a plan was built under. A plan
 /// records its expressions, not their meaning: a change to what a recorded
 /// plan evaluates to on the same snapshot bumps it, so an old plan is refused
-/// as replan-required instead of replaying to other rows.
-pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V4;
+/// as replan-required. Version 8 combines signed-zero grouping and extrema
+/// with exact integer averages. Separate writers used 6 and 7 respectively,
+/// so neither describes the combined behavior.
+pub const SEMANTICS_VERSION: u32 = omnigraph_formats::engine::semantics::V8;
 
 /// The query a saved plan came from: its source and declaration name. Its
 /// parameter values are the plan's own bound values.
@@ -162,6 +164,30 @@ impl From<ValidationError> for ReplayRefusal {
     }
 }
 
+fn unsupported_version(field: &str, error: omnigraph_formats::Refusal) -> ReplayRefusal {
+    ReplayRefusal::ReplanRequired {
+        reason: format!("{field} {error}. Please resubmit the query"),
+    }
+}
+
+fn admit_replay_version(version: u32) -> Result<(), ReplayRefusal> {
+    replay::FORMAT
+        .admit(Purpose("replay"), version)
+        .map_err(|e| unsupported_version("replay_version", e))?;
+    Ok(())
+}
+
+fn admit_rule_versions(rules_version: u32, semantics_version: u32) -> Result<(), ReplayRefusal> {
+    let purpose = Purpose("replay");
+    rules::FORMAT
+        .admit(purpose, rules_version)
+        .map_err(|e| unsupported_version("rules_version", e))?;
+    semantics::FORMAT
+        .admit(purpose, semantics_version)
+        .map_err(|e| unsupported_version("semantics_version", e))?;
+    Ok(())
+}
+
 /// Decode `bytes` as a replay envelope: its length within the evidence byte
 /// limit first, then its versions, then the rest.
 pub fn decode_replay(
@@ -173,23 +199,12 @@ pub fn decode_replay(
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("the bytes carry no replay envelope header: {error}"),
         })?;
-    let refuse = |field: &str, error: omnigraph_formats::Refusal| ReplayRefusal::ReplanRequired {
-        reason: format!("{field} {error}. Please resubmit the query"),
-    };
-    let purpose = Purpose("replay");
-    replay::FORMAT
-        .admit(purpose, header.replay_version)
-        .map_err(|e| refuse("replay_version", e))?;
+    admit_replay_version(header.replay_version)?;
     let children: RuleHeader =
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("missing or malformed replay rules header ({error})"),
         })?;
-    rules::FORMAT
-        .admit(purpose, children.rules_version)
-        .map_err(|e| refuse("rules_version", e))?;
-    semantics::FORMAT
-        .admit(purpose, children.semantics_version)
-        .map_err(|e| refuse("semantics_version", e))?;
+    admit_rule_versions(children.rules_version, children.semantics_version)?;
     serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::InvalidEvidence {
         reason: format!("the replay envelope does not decode: {error}"),
     })
@@ -203,6 +218,9 @@ pub fn accept_replay(
     envelope: ReplayEnvelope,
     input: &AcceptInput<'_>,
 ) -> Result<AcceptedBoundPlan, ReplayRefusal> {
+    // A typed envelope may have been constructed or edited after decoding.
+    admit_replay_version(envelope.replay_version)?;
+    admit_rule_versions(envelope.rules_version, envelope.semantics_version)?;
     let catalog = catalog_digest(input.catalog);
     if catalog != envelope.catalog {
         return Err(ReplayRefusal::IncompatibleFacts {
@@ -313,6 +331,12 @@ mod tests {
             ("semantics_version", 2),
             // A v3 filter could match both signs of zero.
             ("semantics_version", 3),
+            // A v4 integer mean summed in `F64`.
+            ("semantics_version", 4),
+            // Independent builds used these versions.
+            ("semantics_version", 5),
+            ("semantics_version", 6),
+            ("semantics_version", 7),
         ] {
             let mut value = serde_json::to_value(envelope()).unwrap();
             value[field] = serde_json::json!(unsupported);

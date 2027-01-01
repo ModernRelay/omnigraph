@@ -3,7 +3,8 @@
 //! children are the node's inputs' operators. Relational nodes other than the
 //! aggregate use omnigraph's operators too, so every operator counts its polls
 //! and charges what it allocates; the aggregate is DataFusion's `AggregateExec`
-//! over GQ expressions. A scan's `RankedAccess` and the bound values
+//! over GQ expressions, inside a `FloatOrderAggregateExec` when a group key or
+//! an extremum is a float. A scan's `RankedAccess` and the bound values
 //! parameterize its `ScanExec`; the `Pass` says how this pass widens or
 //! prefilters it.
 
@@ -43,10 +44,11 @@ use super::adapters::{GqProjectionExpr, LoweringId, Projected};
 use super::exact_aggregate::{EXACT_CARRIER, ExactIntegerUdaf};
 use super::operators::{
     AntiJoinMaskExec, ArmOrder, CatalogueExec, Choices, ContainsJoinExec, CrossJoinExec,
-    CsvSourceExec, ExpandExec, ExpandExecution, ExpandStep, FilterExec, GraphEnv, HashJoinExec,
-    HydrateExec, KeptByKeys, LanceFragmentSink, LimitExec, LookupSpec, MetadataCountExec,
-    OuterReferenceExec, OuterSlot, PassChoices, ProjectionExec, RankFuseExec, RuntimeFilterSlot,
-    ScanExec, ScanSource, SortExec, SortKey, ValidateExec, fresh_tag_column, tagged_schema,
+    CsvSourceExec, ExpandExec, ExpandExecution, ExpandStep, FilterExec, FloatOrderAggregateExec,
+    FloatOrderKey, GraphEnv, HashJoinExec, HydrateExec, KeptByKeys, LanceFragmentSink, LimitExec,
+    LookupSpec, MetadataCountExec, OuterReferenceExec, OuterSlot, PassChoices, ProjectionExec,
+    RankFuseExec, RuntimeFilterSlot, ScanExec, ScanSource, SortExec, SortKey, ValidateExec,
+    fresh_tag_column, tagged_schema,
 };
 use super::*;
 use crate::loader::LoadMode;
@@ -1169,6 +1171,8 @@ impl Lower for Walk<'_, '_> {
         let input_schema = input.schema();
         let mut groups: Vec<(Arc<dyn PhysicalExpr>, String)> = Vec::new();
         let mut aggregates = Vec::new();
+        let mut keyed_groups = Vec::new();
+        let mut keyed_aggregates = Vec::new();
         if fields.return_exprs.len() != fields.aggregates.len() {
             return Err(OmniError::manifest_internal(
                 "aggregate specification count differs from return expressions",
@@ -1200,15 +1204,27 @@ impl Lower for Walk<'_, '_> {
                             .into());
                         }
                     }
-                    let result = signature.result.to_arrow().ok_or_else(|| {
+                    let mut result = signature.result.to_arrow().ok_or_else(|| {
                         OmniError::manifest_internal("aggregate result must be scalar")
                     })?;
+                    let key = matches!(func, AggFunc::Min | AggFunc::Max)
+                        .then(|| FloatOrderKey::of(&argument, &data_type))
+                        .flatten();
+                    keyed_aggregates.push(key.is_some());
+                    if let Some(key) = key {
+                        result = key.place_type().clone();
+                        argument = Arc::new(key);
+                    }
                     let udaf = match (func, spec.accumulator) {
                         (AggFunc::Count, Accumulator::Count) => count_udaf(),
-                        (AggFunc::Sum, Accumulator::ExactInteger) => {
+                        (AggFunc::Sum | AggFunc::Avg, Accumulator::ExactInteger) => {
                             argument = Arc::new(CastExpr::new(argument, EXACT_CARRIER, None));
                             Arc::new(datafusion::logical_expr::AggregateUDF::from(
-                                ExactIntegerUdaf::new(result.clone()),
+                                if *func == AggFunc::Sum {
+                                    ExactIntegerUdaf::sum(result.clone())
+                                } else {
+                                    ExactIntegerUdaf::mean(result.clone())
+                                },
                             ))
                         }
                         (AggFunc::Sum | AggFunc::Avg, Accumulator::Float64) => {
@@ -1228,10 +1244,7 @@ impl Lower for Walk<'_, '_> {
                             | Accumulator::Extremum,
                         )
                         | (AggFunc::Sum, Accumulator::Count | Accumulator::Extremum)
-                        | (
-                            AggFunc::Avg,
-                            Accumulator::Count | Accumulator::ExactInteger | Accumulator::Extremum,
-                        )
+                        | (AggFunc::Avg, Accumulator::Count | Accumulator::Extremum)
                         | (
                             AggFunc::Min | AggFunc::Max,
                             Accumulator::Count | Accumulator::ExactInteger | Accumulator::Float64,
@@ -1305,7 +1318,16 @@ impl Lower for Walk<'_, '_> {
                     None,
                 ) => {
                     let projected = Projected::Expression(proj.expr.clone(), proj.ty.clone());
-                    groups.push((self.lowering.projection(projected, &self.scope), name));
+                    let mut group = self.lowering.projection(projected, &self.scope);
+                    let data_type = group
+                        .data_type(&input_schema)
+                        .map_err(OmniError::datafusion)?;
+                    let key = FloatOrderKey::of(&group, &data_type);
+                    keyed_groups.push(key.is_some());
+                    if let Some(key) = key {
+                        group = Arc::new(key);
+                    }
+                    groups.push((group, name));
                 }
             }
         }
@@ -1319,7 +1341,14 @@ impl Lower for Walk<'_, '_> {
             input_schema,
         )
         .map_err(OmniError::datafusion)?;
-        self.built(id, aggregate)
+        // The aggregate emits its groups before its aggregates.
+        let keyed = [keyed_groups, keyed_aggregates].concat();
+        if !keyed.contains(&true) {
+            return self.built(id, aggregate);
+        }
+        let ordered = FloatOrderAggregateExec::try_new(Arc::new(aggregate), keyed)
+            .map_err(OmniError::datafusion)?;
+        self.built(id, ordered)
     }
 
     /// The node's keys over the columns its input carries (hidden under the

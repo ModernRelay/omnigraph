@@ -209,7 +209,7 @@ physical tree lowered to operators, every read operator omnigraph's own
 (`ScanExec`, `ExpandExec`, `HashJoinExec`, `FilterExec`, `ProjectionExec`,
 `SortExec`, `LimitExec`, `HydrateExec`, `CrossJoinExec`, `ContainsJoinExec`,
 `AntiJoinMaskExec`, `RankFuseExec`,
-`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec`, one
+`MetadataCountExec`) except the aggregate, DataFusion's `AggregateExec` (inside `FloatOrderAggregateExec` for a float group key, `min` or `max`), one
 row per operator with `depth` from
 its nesting and `detail` the operator's own text (a filter's predicate, a
 sort's keys, a scan's columns; `AntiJoinMaskExec` serves every correlated
@@ -263,10 +263,10 @@ the input's rows per source in `ceiling`; version 8 added the `DeltaSource` node
 pipeline `id` and `depends_on`, with `source`, `operators` and `sink` as objects whose `id` joins the
 `physical_plan` node ids; an operator's emission is set by the shape wrapper
 the engine builds its stream through, the one the planner's cut names, so the
-printed pipelines are the executed ones. Saved physical
-plans use a `bound_plan_version: 12` envelope whose `body` contains `plan` and `values`. Unversioned plans and other
-versions are refused with a regeneration instruction, including plans without traversal nodes. A replay envelope
-(`Executed::replay_envelope`) carries `replay_version: 2`; another version is refused, and running the query again yields a new one.
+printed pipelines are the executed ones. Saved plans require `bound_plan_version: 12` with `plan` and `values` in `body`.
+Missing or incompatible versions require regeneration even for plans without traversals.
+`Executed::replay_envelope` requires `replay_version: 2`, `rules_version: 2` and `semantics_version: 8`.
+A mismatch returns a conflict before replay reads the plan. Run each query again to replace its envelope.
 
 A nearest scan also reports `node` `ann_metrics` for each measured attempt:
 
@@ -306,8 +306,8 @@ row per [cost decision](cost-decisions.md#in-the-profile) the run made again fro
 An `Aggregate` node's `aggregates` array aligns with `exprs`, with `null` for
 group keys. Each aggregate records its result `column`, `func`, declared `input`
 and `result` types, `accumulator`, and `overflow` conversion. A type's `?` marks
-declared nullability. Integer `sum` uses `exact_integer` and `round_to_nearest`;
-floating-point `sum` and `avg` use `float64`.
+declared nullability. Integer `sum` and `avg` use `exact_integer` and
+`round_to_nearest`; floating-point `sum` and `avg` use `float64`.
 
 Aggregate, Projection and MetadataCount also print `columns`, an ordered list
 such as `["total: F64?", "person: Person"]`. Names match executed result columns;
