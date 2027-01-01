@@ -164,6 +164,30 @@ impl From<ValidationError> for ReplayRefusal {
     }
 }
 
+fn unsupported_version(field: &str, error: omnigraph_formats::Refusal) -> ReplayRefusal {
+    ReplayRefusal::ReplanRequired {
+        reason: format!("{field} {error}. Please resubmit the query"),
+    }
+}
+
+fn admit_replay_version(version: u32) -> Result<(), ReplayRefusal> {
+    replay::FORMAT
+        .admit(Purpose("replay"), version)
+        .map_err(|e| unsupported_version("replay_version", e))?;
+    Ok(())
+}
+
+fn admit_rule_versions(rules_version: u32, semantics_version: u32) -> Result<(), ReplayRefusal> {
+    let purpose = Purpose("replay");
+    rules::FORMAT
+        .admit(purpose, rules_version)
+        .map_err(|e| unsupported_version("rules_version", e))?;
+    semantics::FORMAT
+        .admit(purpose, semantics_version)
+        .map_err(|e| unsupported_version("semantics_version", e))?;
+    Ok(())
+}
+
 /// Decode `bytes` as a replay envelope: its length within the evidence byte
 /// limit first, then its versions, then the rest.
 pub fn decode_replay(
@@ -175,23 +199,12 @@ pub fn decode_replay(
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("the bytes carry no replay envelope header: {error}"),
         })?;
-    let refuse = |field: &str, error: omnigraph_formats::Refusal| ReplayRefusal::ReplanRequired {
-        reason: format!("{field} {error}. Please resubmit the query"),
-    };
-    let purpose = Purpose("replay");
-    replay::FORMAT
-        .admit(purpose, header.replay_version)
-        .map_err(|e| refuse("replay_version", e))?;
+    admit_replay_version(header.replay_version)?;
     let children: RuleHeader =
         serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::ReplanRequired {
             reason: format!("missing or malformed replay rules header ({error})"),
         })?;
-    rules::FORMAT
-        .admit(purpose, children.rules_version)
-        .map_err(|e| refuse("rules_version", e))?;
-    semantics::FORMAT
-        .admit(purpose, children.semantics_version)
-        .map_err(|e| refuse("semantics_version", e))?;
+    admit_rule_versions(children.rules_version, children.semantics_version)?;
     serde_json::from_slice(bytes).map_err(|error| ReplayRefusal::InvalidEvidence {
         reason: format!("the replay envelope does not decode: {error}"),
     })
@@ -205,6 +218,9 @@ pub fn accept_replay(
     envelope: ReplayEnvelope,
     input: &AcceptInput<'_>,
 ) -> Result<AcceptedBoundPlan, ReplayRefusal> {
+    // A typed envelope may have been constructed or edited after decoding.
+    admit_replay_version(envelope.replay_version)?;
+    admit_rule_versions(envelope.rules_version, envelope.semantics_version)?;
     let catalog = catalog_digest(input.catalog);
     if catalog != envelope.catalog {
         return Err(ReplayRefusal::IncompatibleFacts {

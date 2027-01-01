@@ -311,7 +311,28 @@ fn a_semantics_4_envelope_asks_for_the_query_again_whatever_its_plan() {
         params: Arc::new(fixture.params.clone()),
         ..ValueTable::default()
     });
-    let accepted = accept_replay(relabelled(filter), &fixture.input()).unwrap();
+    // A caller can deserialize an envelope directly. Even a plan that
+    // still matches the query must pass the same version checks.
+    let saved: ReplayEnvelope = serde_json::from_slice(filter).unwrap();
+    let current = relabelled(filter);
+    for envelope in [
+        saved,
+        ReplayEnvelope {
+            replay_version: u32::MAX,
+            ..current.clone()
+        },
+        ReplayEnvelope {
+            rules_version: u32::MAX,
+            ..current.clone()
+        },
+    ] {
+        let refusal = decode_replay(&envelope.to_bytes(), ValidationLimits::DEFAULT).unwrap_err();
+        assert_eq!(
+            accept_replay(envelope, &fixture.input()).unwrap_err(),
+            refusal
+        );
+    }
+    let accepted = accept_replay(current, &fixture.input()).unwrap();
     assert_eq!(accepted.bound(), fresh.bound());
 }
 
