@@ -63,8 +63,8 @@ impl ScanExec {
         shape: &Streaming,
     ) -> DfResult<SendableRecordBatchStream> {
         let memory = work(Arc::clone(&ctx), "ScanExec", &self.metrics)?;
-        let lookup = Lookup {
-            spec: Arc::new(LookupSpec {
+        let lookup = Lookup::new(
+            Arc::new(LookupSpec {
                 type_name: self.type_name.clone(),
                 binding: self.binding.clone(),
                 filters: Arc::clone(&self.filters),
@@ -73,8 +73,8 @@ impl ScanExec {
                 snapshot: self.snapshot.clone(),
                 catalog: Arc::clone(&self.catalog),
             }),
-            declared: self.schema(),
-        };
+            self.schema(),
+        );
         let input = Arc::clone(input);
         Ok(shape.produce(memory, &self.metrics, move || input.execute(0, ctx), lookup))
     }
@@ -87,9 +87,18 @@ impl ScanExec {
 pub(in crate::engine::operators) struct Lookup {
     pub(in crate::engine::operators) spec: Arc<LookupSpec>,
     pub(in crate::engine::operators) declared: SchemaRef,
+    dataset: tokio::sync::OnceCell<lance::Dataset>,
 }
 
 impl Lookup {
+    pub(in crate::engine::operators) fn new(spec: Arc<LookupSpec>, declared: SchemaRef) -> Self {
+        Self {
+            spec,
+            declared,
+            dataset: tokio::sync::OnceCell::new(),
+        }
+    }
+
     pub(in crate::engine::operators) async fn resolve(
         &self,
         batch: RecordBatch,
@@ -111,6 +120,7 @@ impl Lookup {
                 &self.spec.params,
                 &self.spec.snapshot,
                 &self.spec.catalog,
+                Some(&self.dataset),
                 &work,
             )
             .await
@@ -154,6 +164,7 @@ pub(in crate::engine::operators) async fn lookup_rows(
         &spec.filters,
         spec.projection.as_ref(),
         &spec.params,
+        None,
         memory,
     )
     .await?;
@@ -171,6 +182,7 @@ async fn read_candidates(
     params: &ParamMap,
     snapshot: &Snapshot,
     catalog: &Catalog,
+    cached_ds: Option<&tokio::sync::OnceCell<lance::Dataset>>,
     memory: &WorkMemory,
 ) -> Result<RecordBatch> {
     let id_name = format!("{binding}.{}", catalog.system_columns.id);
@@ -199,7 +211,7 @@ async fn read_candidates(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     let destination = hydrate_nodes(
-        snapshot, catalog, type_name, &unique, filters, projection, params, memory,
+        snapshot, catalog, type_name, &unique, filters, projection, params, cached_ds, memory,
     )
     .await?;
     memory
@@ -251,6 +263,37 @@ async fn read_candidates(
     hconcat_batches(&input, &prefix_batch(&destination, binding)?)
 }
 
+async fn open_and_check_node_dataset(
+    snapshot: &Snapshot,
+    catalog: &Catalog,
+    node_type: &omnigraph_compiler::catalog::NodeType,
+    table_key: &str,
+    columns: &ScanColumns<'_>,
+    dst_filters: &[IRExpr],
+) -> Result<lance::Dataset> {
+    let ds = snapshot.open_lance_dataset(table_key).await?;
+    let contract_covers = snapshot.contract_covers(table_key);
+    crate::engine::typed_value::check_stored_schema(
+        &ds,
+        &node_type.arrow_schema,
+        table_key,
+        contract_covers,
+        columns
+            .stored_columns()
+            .into_iter()
+            .chain([catalog.system_columns.id]),
+    )?;
+    crate::engine::typed_value::check_scan_leaves(
+        &ds,
+        &node_type.arrow_schema,
+        table_key,
+        contract_covers,
+        dst_filters,
+    )?;
+    Ok(ds)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn hydrate_nodes(
     snapshot: &Snapshot,
     catalog: &Catalog,
@@ -259,6 +302,7 @@ async fn hydrate_nodes(
     filters: &ScanFilters,
     projection: Option<&NeededColumns>,
     params: &ParamMap,
+    cached_ds: Option<&tokio::sync::OnceCell<lance::Dataset>>,
     memory: &WorkMemory,
 ) -> Result<RecordBatch> {
     let work = memory
@@ -283,25 +327,34 @@ async fn hydrate_nodes(
 
     let dst_filters = filters.expressions();
     let table_key = format!("node:{}", type_name);
-    let ds = snapshot.open_lance_dataset(&table_key).await?;
-    let contract_covers = snapshot.contract_covers(&table_key);
-    crate::engine::typed_value::check_stored_schema(
-        &ds,
-        &node_type.arrow_schema,
-        &table_key,
-        contract_covers,
-        columns
-            .stored_columns()
-            .into_iter()
-            .chain([catalog.system_columns.id]),
-    )?;
-    crate::engine::typed_value::check_scan_leaves(
-        &ds,
-        &node_type.arrow_schema,
-        &table_key,
-        contract_covers,
-        dst_filters,
-    )?;
+    let owned_ds;
+    let ds = match cached_ds {
+        Some(cell) => {
+            cell.get_or_try_init(|| {
+                open_and_check_node_dataset(
+                    snapshot,
+                    catalog,
+                    node_type,
+                    &table_key,
+                    &columns,
+                    dst_filters,
+                )
+            })
+            .await?
+        }
+        None => {
+            owned_ds = open_and_check_node_dataset(
+                snapshot,
+                catalog,
+                node_type,
+                &table_key,
+                &columns,
+                dst_filters,
+            )
+            .await?;
+            &owned_ds
+        }
+    };
 
     memory
         .entries::<datafusion::prelude::Expr>(ids.len())
@@ -333,7 +386,7 @@ async fn hydrate_nodes(
     let fts = conjoin_fts_queries(queries);
     let projection = columns.read_projection();
     let plan = crate::table_store::TableStore::scan_plan_with(
-        &ds,
+        ds,
         projection.as_deref(),
         None,
         false,
