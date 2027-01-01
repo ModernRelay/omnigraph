@@ -1070,18 +1070,36 @@ struct RetainedObject {
 }
 
 impl CollectorPathSnapshot {
+    fn probe_missing_objects(
+        &self,
+        concurrency: usize,
+    ) -> impl futures::Stream<Item = Result<Option<(String, String)>>> + '_ {
+        use futures::StreamExt;
+        futures::stream::iter(self.objects.iter().cloned())
+            .map(|object| async move {
+                let present = object
+                    .store
+                    .exists(&object.path)
+                    .await
+                    .map_err(OmniError::storage)?;
+                Ok::<_, OmniError>((!present).then(|| (object.location, object.path.to_string())))
+            })
+            .buffer_unordered(concurrency.max(1))
+    }
+
     /// Probe the exact captured object inventory without refreshing its roots
     /// or re-listing legacy index directories after deletion.
     pub async fn missing_paths(&self) -> Result<Vec<(String, String)>> {
+        use futures::StreamExt;
         let mut missing: BTreeSet<_> = self.missing_at_capture.iter().cloned().collect();
-        for object in &self.objects {
-            if !object
-                .store
-                .exists(&object.path)
-                .await
-                .map_err(OmniError::storage)?
-            {
-                missing.insert((object.location.clone(), object.path.to_string()));
+        let concurrency = self
+            .objects
+            .first()
+            .map_or(1, |object| object.store.io_parallelism().max(1));
+        let mut probes = self.probe_missing_objects(concurrency);
+        while let Some(probed) = probes.next().await {
+            if let Some(entry) = probed? {
+                missing.insert(entry);
             }
         }
         Ok(missing.into_iter().collect())
@@ -1099,18 +1117,9 @@ impl CollectorPathSnapshot {
         if let Some((location, _)) = self.missing_at_capture.first() {
             return Ok(Some(location.clone()));
         }
-        let mut probes = futures::stream::iter(self.objects.iter().cloned())
-            .map(|object| async move {
-                let present = object
-                    .store
-                    .exists(&object.path)
-                    .await
-                    .map_err(OmniError::storage)?;
-                Ok::<_, OmniError>((!present).then_some(object.location))
-            })
-            .buffer_unordered(concurrency.max(1));
+        let mut probes = self.probe_missing_objects(concurrency);
         while let Some(probed) = probes.next().await {
-            if let Some(location) = probed? {
+            if let Some((location, _)) = probed? {
                 return Ok(Some(location));
             }
         }
