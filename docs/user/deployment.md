@@ -82,12 +82,9 @@ an unknown graph, so it cannot use the response to discover them. A 503 does not
 registered server or managed target. `--json` preserves the full inventory
 fields. Minimal discovery remains IDs/names only.
 
-Admitted writes and reads with fully accepted request bodies retain capacity
-until execution finishes, even after client disconnect. Writes include optional
-source deletion after a merge. A lost response leaves the write's outcome
-uncertain; follow [failure outcome](operations/troubleshooting.md#failed-data-write-commands)
-before resubmitting. MCP cancellation and its 30-second response deadline stop
-waiting; the admitted read continues and retains its tool slot until completion.
+Admitted writes continue after disconnect or an MCP response deadline,
+including optional source deletion after a merge. A lost response leaves the
+outcome uncertain. Check [failure outcome](operations/troubleshooting.md#failed-data-write-commands) before resubmitting.
 
 SIGTERM closes operation admission and stops accepting connections. The server
 waits for entered graph opens, admitted writes, executing reads, read bodies and
@@ -152,17 +149,20 @@ allow 16 MiB plus 1 KiB for the request envelope; the captured bundle itself is
 limited to 16 MiB. MCP uses the read-body lane after authentication. Only registered
 bulk routes receive the larger limit; a stored query named `load` or `ingest` keeps the
 ordinary JSON limit. Stored-query admission uses the registry's typed read/write
-kind. Disconnect does not release capacity held by executing work; the body timeout
-ends at complete collection and cannot cancel admitted execution. Input limits do
-not bound process RSS or all engine memory and I/O. Size instances for graph,
-workload and concurrency as well as request bytes.
+kind. Input limits do not bound process RSS or all engine memory and I/O.
+Size instances for graph, workload and concurrency as well as request bytes.
+
+Before response delivery, disconnect cancels read-lane requests. Live deployments interrupt
+them on affected graphs with 503 (`graph_unavailable`). After the body timeout ends at
+collection, read handlers have 30 minutes before 503 (`service_unavailable`). MCP reads stop on
+cancellation or their 30-second deadline. Capacity stays charged through cleanup. Load checks
+and `/branches/merge` dry runs use the write lane and are outside these read limits.
 
 The server allows 128 read-response observers and, independently, 64 write-response
 observers. Executing reads, pending results, bodies, yielded bytes and their server
 producers retain the slot until their final owner releases it. Bodyless reads
-consume only a read observer; slow reads cannot exhaust write-body or write-response
-capacity. Status routes bypass
-ordinary admission so they remain callable during saturation.
+consume only a read observer. Slow reads cannot exhaust write-body or write-response
+capacity. Status routes bypass admission and remain callable during saturation.
 
 Exports, change baselines and change pages with deferred Blob reads share
 eight 256 KiB reservations per process (2 MiB). Other pages need no reservation.

@@ -307,8 +307,8 @@ fixture to the MCP crate.
 Per-graph serving transitions extend these owners: in-source `registry` tests
 own capture/close ordering, drain-only deployment deadlines, affected activation
 scope, schema identity and candidate bounds;
-`operations`, `ingress` and the server's MCP adapter own detached execution and
-output lifetimes.
+`operations`, `ingress` and the server's MCP adapter own read cancellation,
+deadlines, independent write execution and output lifetimes.
 `stored_queries` parks a request before engine capture, `data_routes` retains
 disconnected writes and stream bytes, and `boot_settings`/`mcp` check authorized
 availability. The same owners cover coherent schema/query batch activation; these assertions

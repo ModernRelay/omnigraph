@@ -535,7 +535,11 @@ The controller validates captured input, current authorization and the serving
 projection before closing admission, without opening affected graphs or acquiring
 their schema gates. It resolves required provider secrets and validates runtime
 bindings before effects. It reserves one batch transition, atomically closes affected graph
-admission and drains request descendants, including held response bytes. Full
+admission and interrupts reads on those graphs. A request subscribes to
+deployment closure when the registry captures its view. A pre-effect abort
+retains the predecessor's request count, and new requests subscribe after the
+previous closure. The drain still waits for worker cleanup, admitted writes and
+request descendants including held response bytes. Full
 engine preparation then uses the retained live handles. The drain deadline does
 not expire owned preparation, completion or activation; process shutdown remains
 authoritative. A removal cannot delete storage
@@ -635,10 +639,16 @@ inputs, trusted actor, Session and capacity reservations survive a lost response
 waiter. Merge and optional source deletion share one owner. Registration and
 permanent admission closure have one synchronous ordering boundary; shutdown
 waits for admitted writes and registered read bodies/server producers after HTTP
-connections finish. After bounded body collection, read handlers also run in
-owned tasks; losing the HTTP waiter leaves their engine future, read observer
-and input reservation alive. MCP tool execution retains its own concurrency
-permit after its caller cancels or reaches the response deadline. Completed
+connections finish. After bounded body collection, read handlers run in owned
+tasks. A lost waiter or the 30-minute read deadline cancels the handler. The
+task keeps the graph, observer and input reservations until registered graph
+workers settle. A deployment can interrupt a read even during body collection.
+The read boundary follows ingress classification. Load checks retain their
+owned load execution, and `/branches/merge` with `dry_run` uses the merge
+route's write admission lane. MCP selects its graph later. Its typed read tools and resources observe that
+graph's deployment closure and the protocol's cancellation or 30-second
+deadline. A tool that can write keeps its own execution and permit even if it
+loses its caller before selecting a graph. Completed
 results occupy one observed delivery slot until consumed or dropped. A known
 write retains its reservations in that slot: consuming it releases write
 capacity before the handler responds, while abandoning it destroys the output

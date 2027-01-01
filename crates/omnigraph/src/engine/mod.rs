@@ -64,6 +64,7 @@ pub(crate) use typed_value::{check_stored_schema, fill_declared_params, validate
 use bind::bind;
 pub(crate) use constant::evaluate_constant;
 use context::QueryContext;
+pub use context::with_query_worker_drain;
 pub(crate) use context::{LoadCharge, LoadMemory, LoadReuseReservation};
 pub(crate) use explain::{explain_document, explain_load_rows, explain_rows};
 pub(crate) use graph::{EmbeddingResolver, GraphIndexHandle};

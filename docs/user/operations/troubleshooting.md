@@ -40,7 +40,7 @@ The `ErrorCode` schema in `openapi.json` lists each code together with its HTTP 
 | 424 | An allowed external Blob source could not be read | Restore source availability or correct its URI/credentials |
 | 429 | Server or per-actor admission limit reached, including busy [response streams](../deployment.md#admission-limits) | Honor `Retry-After` and check the whole-command disposition below. Retry a refused change page from the same position |
 | 500 | Server or stored-data integrity failure | Check server logs; do not assume partial success. A Blob delivery, change-route or streamed-response failure logs its error class (`error_variant`, and `storage_kind` for a storage failure), never its storage path; see below |
-| 503 | Admission is closed, the server's OIDC identity snapshot has expired, or the graph is not served (`service_unavailable`, `graph_unavailable`, both with `Retry-After`), or a published schema change requires completion (`recovery_required`) | Inspect the structured error; generic 503 is not permission to repeat a write |
+| 503 | Admission is closed, the server's OIDC identity snapshot has expired, a read reached its deadline, a deployment interrupted a read, or the graph is unavailable (`service_unavailable`, `graph_unavailable`, both with `Retry-After`), or a published schema change requires completion (`recovery_required`) | Inspect the structured error; generic 503 is not permission to repeat a write |
 
 A `GET` or `HEAD /blob` 500 logs `error_kind="blob_pre_header_internal"` with a
 `stage`. `target` is a failure resolving a snapshot target for a policy-gated

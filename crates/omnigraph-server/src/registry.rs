@@ -431,7 +431,7 @@ impl GraphRegistry {
         operations: &OperationRuntime,
         keys: &[GraphKey],
         deadline: Instant,
-        recovery: bool,
+        deployment: bool,
     ) -> Result<PreparedTransition, ServingTransitionError> {
         operations.while_open(|| {
             let mut state = locked(&self.state);
@@ -458,16 +458,16 @@ impl GraphRegistry {
                 }
                 let predecessor = match state.snapshot.graphs.get(key) {
                     Some(GraphEntry::Ready(view)) => {
-                        if recovery && !view.contract_is_current() {
+                        if deployment && !view.contract_is_current() {
                             recovering.insert(key.clone());
                         }
                         Arc::clone(view)
                     }
-                    Some(GraphEntry::Blocked(graph)) if recovery => {
+                    Some(GraphEntry::Blocked(graph)) if deployment => {
                         unavailable.push(Arc::clone(graph));
                         continue;
                     }
-                    Some(GraphEntry::Transitioning(view)) if recovery => {
+                    Some(GraphEntry::Transitioning(view)) if deployment => {
                         recovering.insert(key.clone());
                         Arc::clone(view)
                     }
@@ -487,6 +487,7 @@ impl GraphRegistry {
                 predecessors.push(predecessor);
             }
             let record = Arc::new(TransitionRecord {
+                deployment,
                 predecessors,
                 unavailable,
                 recovering,
@@ -540,6 +541,13 @@ impl GraphRegistry {
         }
         state.snapshot = snapshot;
         state.candidate.as_mut().unwrap().closed = true;
+        // Signal under the capture boundary so a delayed closer cannot
+        // interrupt requests admitted after a pre-effect abort.
+        if record.deployment {
+            for predecessor in &record.predecessors {
+                predecessor.interrupt_reads();
+            }
+        }
         Ok(())
     }
 

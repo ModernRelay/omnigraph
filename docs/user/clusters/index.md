@@ -188,10 +188,10 @@ Policies, provider definitions and graph bindings, and external-Blob rules can
 change on existing graphs. Current permissions authorize the deployment; proposed
 permissions cannot authorize themselves. Provider changes do not re-embed stored
 vectors. Roots, format and credential/trust configuration stay fixed.
-A refusal before effects restores unchanged serving views, including after a
-drain timeout. That timeout bounds draining admitted requests; once drained,
-the server owns preparation, completion and activation through the existing
-shutdown boundary. There is one deployment protocol and no legacy execution fallback.
+Deployment interrupts pending reads on affected graphs and waits up to 300 seconds for
+worker cleanup, admitted writes and outstanding responses. A refusal before effects
+restores unchanged views. Once drained, the server owns preparation, completion and
+activation through shutdown. There is one deployment protocol, with no legacy fallback.
 
 Upgrade the CLI, server and cluster tools together. Finish outstanding deployments
 with the build that accepted their exact inputs before upgrading.

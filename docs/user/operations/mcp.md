@@ -340,9 +340,9 @@ passed its wait included, answers `outcome_unknown` with `effects: unknown`.
 | Wait for one write | 30 seconds; the write continues past it |
 | Concurrent tool executions | 16 |
 
-A cancelled or expired call stops the caller's wait. The execution keeps its
-input reservation and slot until it finishes, and there is no later result
-lookup. See [admission and shutdown](../deployment.md).
+Cancellation or expiry stops reads. Deployments can interrupt them with `graph_unavailable`.
+Admitted writes continue. [Capacity](../deployment.md#admission-limits) stays charged through
+worker cleanup or write completion. There is no later result lookup.
 
 ## Logs
 

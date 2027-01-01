@@ -103,6 +103,11 @@ header. Never fall back to the unconditional route after a refusal.
   from the same position. A write refused at admission did not start.
   The CLI marks this case with exit `75` and a `disposition` whose
   `action` is `retry`, only when no earlier step of the command took effect.
+- Before a response starts, HTTP queries stop on disconnect or after
+  30 minutes (`503 service_unavailable`). MCP reads have a 30-second deadline.
+  A deployment can interrupt reads of the affected graph (`503 graph_unavailable`).
+  Honor `Retry-After` and retry the read when the graph is ready. A lost write
+  response still requires reconciliation before any replay.
 - A managed NDJSON `load` automatically retries a native HTTP `408`
   `request_timeout` up to twice when the server confirms `effects: none`,
   `action: retry`. If uploads routinely exceed the server's 30-second default

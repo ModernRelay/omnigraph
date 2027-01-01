@@ -373,6 +373,7 @@ and where a wait is long today is in `D7` and `D8`.
 | Pair | One side is refused when |
 |---|---|
 | `read+schema`, `read+branch`, `read+maintain`, `read+reclaim` | An export, `fingerprint` or `changes baseline` and a schema apply, a branch create or delete, `optimize` or `cleanup` refuse each other. Only one of those three reads can run at a time on a root in one process `D7` |
+| `read+schema` | A live deployment can interrupt a served read on an affected graph before its response starts. The caller may retry once the graph is available |
 | `read+reclaim` | Cleanup has already reclaimed the version the read needs. An admitted read keeps its captured data through completion, including later ranges and batches from the same reader |
 | `write+schema` | The write selects rows and was prepared on the old schema `D8` |
 | `write+branch` | The branch is deleted before the write publishes. A load or mutation that created the branch can write only to that branch, even if another takes its name at the same commit |

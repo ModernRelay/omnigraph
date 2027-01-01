@@ -2939,12 +2939,12 @@ error_codes! {
     /// endpoint's concurrent tool calls. Nothing started; retry after
     /// `Retry-After`.
     TooManyRequests = "too_many_requests", [429];
-    /// Operation admission is closed, or a deployment observation raced an
-    /// owner change. Nothing started; retry after `Retry-After`, reconciling
-    /// any earlier write first.
+    /// Admission is closed, a read handler reached its deadline, or a
+    /// deployment observation raced an owner change. Retry after
+    /// `Retry-After`, reconciling any earlier write first.
     ServiceUnavailable = "service_unavailable", [503];
-    /// A known graph is not being served. The request did not start, so it
-    /// may be retried once the graph is served again.
+    /// A known graph is not being served or a deployment interrupted a read.
+    /// Retry once the graph is served again.
     GraphUnavailable = "graph_unavailable", [503];
     /// The server failed. An error before any write took no effect; see the
     /// server log.
