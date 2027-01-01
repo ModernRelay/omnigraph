@@ -1207,7 +1207,8 @@ durable_calls! {
     ("db/graph_coordinator.rs", ".commit_changes_with_intent_and_expected(", 1, WriteProtocol::Exact("publisher gateway")),
     ("db/graph_coordinator.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
     ("omnigraph-catalog/lib.rs", ".publish_with_precondition(", 1, WriteProtocol::Exact("lowest manifest publisher gateway")),
-    ("omnigraph-catalog/publisher.rs", ".commit(", 4, WriteProtocol::Exact("the commit point of a catalog implementation, handed one record where the first writer would write the next `__manifest` version: a publication in `publish_attempts`, a claim in `put_claim`, a row intent in `put_row`, and a branch's start in `branch_started` before the ref exists; the chain's commit point writes through `ChainCommit`'s registered version writes and the graph log's through its own registered put, so each implementation's put is the durable call")),
+    ("omnigraph-catalog/publisher.rs", ".commit_on_claim(", 3, WriteProtocol::Exact("a publication in `publish_attempts`, a claim in `put_claim` and a row intent in `put_row` all suspend the held read shortcut across the commit point")),
+    ("omnigraph-catalog/publisher.rs", ".commit(", 2, WriteProtocol::Exact("the commit point of a catalog implementation, handed one record in `commit_on_claim` or a branch's start in `branch_started` before the ref exists. The chain writes through `ChainCommit`'s registered version writes and the graph log through its own registered put")),
     ("omnigraph-catalog/graph_log/log.rs", ".put_opts(", 1, WriteProtocol::Composed("the log store: one create-only put of an entry at its position under the store's prefix, the graph's `__log/entries/`; the create is the one put-if-absent that arbitrates the position")),
     ("omnigraph-catalog/graph_log/log.rs", ".put(", 1, WriteProtocol::Composed("the log store's hint: the position of every thirty-second entry, written after that entry outside the entries' prefix, best effort and never the authority, where a cold reader starts its one listing")),
     ("omnigraph-catalog/unpublished.rs", ".commit_changes_with_lineage_and_precondition(", 1, WriteProtocol::Exact("publication of an unpublished commit: its recorded changes through the ordinary publisher under the captured authority, required to allocate the candidate's own id")),
@@ -1289,6 +1290,7 @@ const DURABLE_PRIMITIVES: &[&str] = &[
     "delete_sidecar(",
     "delete_sidecar_after_publish(",
     ".commit(",
+    ".commit_on_claim(",
     ".commit_staged_create_exact(",
     ".commit_staged_exact(",
     ".commit_staged_detached(",
@@ -4544,9 +4546,8 @@ fn branch_claim_is_the_only_writer_of_the_epoch_row_and_the_holder() {
     );
 }
 
-/// Each manifest put settles the claim captured for that attempt, once per
-/// answer of the commit point in `publish_attempts`; a late acknowledgement
-/// leaves a later claim alone; a claim's put is the chain commit point's.
+/// Every put on an existing branch passes through the same guard, including
+/// each retry. Only a fresh branch starts outside an existing claim.
 #[test]
 fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     let src = engine_src_root();
@@ -4560,12 +4561,15 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
         (
             count("merge_rows"),
             count("merge_config"),
-            count("settle"),
-            count("settle_claim_version")
+            count("commit"),
+            count("commit_on_claim"),
+            count("begin_publication"),
+            count("confirm"),
+            count("withdraw"),
+            count("withdraw_claim_version"),
         ),
-        (1, 1, 3, 4),
-        "{publisher}: every manifest put and held-version settlement needs an owner below; the \
-         loop settles once, on the number the commit point's answer names"
+        (1, 1, 2, 3, 1, 1, 2, 1),
+        "{publisher}: every manifest put and change of the held version needs an owner below"
     );
 
     let within = |function: &str, method: &str| {
@@ -4576,17 +4580,18 @@ fn a_held_head_moves_only_where_its_version_is_recorded_or_withdrawn() {
     for (function, method, expected) in [
         ("publish_with_precondition", "captured_claim_order", 1),
         ("publish_with_precondition", "publish_attempts", 1),
-        ("publish_attempts", "commit", 1),
-        ("publish_attempts", "settle", 1),
+        ("publish_attempts", "commit_on_claim", 1),
+        ("commit_on_claim", "begin_publication", 1),
+        ("commit_on_claim", "commit", 1),
+        ("commit_on_claim", "confirm", 1),
+        ("branch_started", "commit", 1),
         ("write_version", "merge_rows", 1),
-        ("loaded", "settle", 1),
-        ("drop", "settle", 1),
-        ("settle", "settle_claim_version", 1),
-        ("put_claim", "commit", 1),
-        ("put_claim", "settle_claim_version", 1),
-        ("put_row", "commit", 1),
+        ("loaded", "withdraw", 1),
+        ("drop", "withdraw", 1),
+        ("withdraw", "withdraw_claim_version", 1),
+        ("put_claim", "commit_on_claim", 1),
+        ("put_row", "commit_on_claim", 1),
         ("write_row", "merge_config", 1),
-        ("put_row", "settle_claim_version", 2), // withdrawal and landed return
     ] {
         assert_eq!(
             within(function, method),

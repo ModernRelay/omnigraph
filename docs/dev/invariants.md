@@ -222,9 +222,9 @@ different:
   Cleanup checks `main` before it sweeps. Individual deletes and the removal
   of a retired entry carry no epoch assertion, so a takeover can overlap the
   sweep. The configuration commit of `optimize` has no fence.
-  The process that holds its handle's bound branch
-  reads it, and opens and revalidates its writes on
-  it, with no head probe ([writes](writes.md#writer-epoch) lists the sites and
+  While the process holds its handle's bound branch and knows the latest
+  version, it reads it and opens and revalidates writes
+  with no head probe ([writes](writes.md#writer-epoch) lists the sites and
   the captures that still probe), so the reads of an owner another process
   replaced, or whose branch another process deleted, are stale until its next
   publish on the branch. One mutation-capable writer process per cluster

@@ -215,25 +215,29 @@ A claim replaces the entry its attempt saw before it loaded the branch,
 whatever the two epochs are, because its put landed on the rows that load
 read; an entry recorded while the claim ran stands when it is the newer one.
 
-A process that holds its handle's bound branch does not probe that branch's
-head at the sites below: no other process's publication can land on it, and
-the writers the fence does not cover are listed under the
-[support boundary](invariants.md#current-support-boundaries). The holder
-entry records the `__manifest` version of the process's last publication on
-the branch, the claim included. A handle whose installed view is at or above
-that version reads and writes from the installed head with no request; a
-handle below it, one that did not run that publication, reloads first, also
-with no probe. The sites are a read that targets the branch
+A process can skip a head probe on its handle's bound branch while it holds
+that branch's writer epoch and knows its latest version. The holder records
+the highest confirmed `__manifest` version on that claim. A handle at or
+above it uses the installed head. A handle below it reloads first. Neither
+needs a probe. The [support boundary](invariants.md#current-support-boundaries)
+lists writers outside the fence. The sites are a read that targets the branch
 (`ReadTarget::Branch`), `resolve_snapshot`, a write's open and its
 revalidation, which ask `GraphCoordinator::head_is_current`, its probe
 beside staging, which asks `held_head`, and a plain branch listing on a
 `main`-bound handle, which lists the held rows. A merge's authority capture and
 revalidation, a branch create's capture of its source and the change-feed
-poll still probe the bound branch. A publish attempt that returns an error,
-or whose future is dropped, withdraws the recorded version, and a claim
-withdraws it before its put: each may have landed, or met a head that moved,
-with no record of it. Every handle then probes as before until the process's
-next publication lands. A write that stages nothing reaches no publication,
+poll still probe the bound branch.
+
+The store can expose a new version before replying to its writer.
+`commit_on_claim` counts pending puts on the captured claim, including
+branch registrations and retirements. While any put is pending, readers
+probe storage. Replies can arrive out of order. If every put succeeds,
+the highest confirmed version stands for the head again. A failed or
+dropped publication withdraws that permission for all overlapping puts.
+Only a successful publication that starts after they finish can restore it.
+A late answer from a previous claim cannot change its successor.
+
+A write that stages nothing reaches no publication,
 so when its open took the recorded version for the head it probes once
 before it answers; a head that is neither its view nor the version on record
 now is prepared again on a fresh view. A held branch that is not the handle's

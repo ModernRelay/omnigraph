@@ -15186,6 +15186,69 @@ async fn branch_claim_refuses_a_non_holders_merge_into_the_branch() {
     assert!(!names.iter().any(|row| row == "never-merged"), "{names:?}");
 }
 
+// contract: read:2
+/// A branch retirement on main answers after a newer insert landed and a
+/// failed publish withdrew the local head. Its late answer cannot restore
+/// the older version as current.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_claim_late_retirement_cannot_hide_an_acknowledged_write_issue_1782() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.branch_create("feature").await.unwrap();
+    db.claim_branch_writer("main").await.unwrap();
+    let reader = helpers::session(Omnigraph::open(uri).await.unwrap());
+
+    let tombstone =
+        helpers::failpoint::Rendezvous::park_first(&catalog::BRANCH_DELETE_POST_TOMBSTONE);
+    let owner = Arc::clone(&db);
+    let delete = tokio::spawn(async move { owner.branch_delete("feature").await });
+    tombstone.wait_until_reached().await;
+    let retirement =
+        helpers::failpoint::Rendezvous::park_first(&catalog::PUBLISH_POST_MERGE_PRE_ACK);
+    tombstone.release();
+    retirement.wait_until_reached().await;
+    assert_eq!(people_named_on(&reader, "main", "peer").await.unwrap(), 0);
+    try_insert(&db, "main", "peer").await.unwrap();
+    {
+        let _fail = catalog::PUBLISH_PRE_MERGE.fail_always();
+        try_insert(&db, "main", "refused").await.unwrap_err();
+    }
+    retirement.release();
+    delete.await.unwrap().unwrap();
+    assert!(!tombstone.timed_out() && !retirement.timed_out());
+    let fresh = helpers::session(Omnigraph::open(uri).await.unwrap());
+    assert_eq!(people_named_on(&fresh, "main", "peer").await.unwrap(), 1);
+    assert_eq!(people_named_on(&reader, "main", "peer").await.unwrap(), 1);
+}
+
+// contract: read:2
+/// Commit listing already sees the landed write. A branch query must
+/// also see it before the store answers the publisher.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn branch_claim_query_follows_a_visible_commit_before_ack_issue_1783() {
+    let _scenario = FailScenario::setup();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(init_and_load(&dir).await);
+    db.claim_branch_writer("main").await.unwrap();
+    let before = main_commit_count(&db).await;
+    let parked = helpers::failpoint::Rendezvous::park_first(&catalog::PUBLISH_POST_MERGE_PRE_ACK);
+    let owner = Arc::clone(&db);
+    let write = tokio::spawn(async move { try_insert(&owner, "main", "peer").await });
+    parked.wait_until_reached().await;
+    let listed = main_commit_count(&db).await;
+    let visible = people_named_on(&db, "main", "peer").await.unwrap();
+    parked.release();
+    write.await.unwrap().unwrap();
+    assert!(!parked.timed_out());
+    assert_eq!(listed, before + 1);
+    assert_eq!(people_named_on(&db, "main", "peer").await.unwrap(), 1);
+    assert_eq!(visible, 1, "a read after commit listing went backwards");
+}
+
 /// Insert `name` on `main` and drop the write's future after its `__manifest`
 /// commit is durable and before the publisher records it: the acknowledgement
 /// is lost and the write is aborted while its read-back is parked.
@@ -15346,13 +15409,14 @@ async fn branch_claim_in_doubt_withdraws_the_version_a_replaced_owner_held() {
     assert_eq!(count_rows(&db, "node:Person").await, people + 2);
 }
 
-/// What a read of `feature` on `db` finds for the `Person` named `name`.
-async fn people_named_on_feature(
+/// What a read of `branch` on `db` finds for the `Person` named `name`.
+async fn people_named_on(
     db: &Session,
+    branch: &str,
     name: &str,
 ) -> std::result::Result<usize, OmniError> {
     db.query(
-        ReadTarget::branch("feature"),
+        ReadTarget::branch(branch),
         TEST_QUERIES,
         "get_person",
         &params(&[("$name", name)]),
@@ -15382,14 +15446,14 @@ async fn branch_claim_ends_when_its_process_deletes_the_branch() {
 
         let sibling = helpers::session(Omnigraph::open(&uri).await.unwrap());
         sibling.branch_delete("feature").await.unwrap();
-        let gone = people_named_on_feature(&db, "first-life").await;
+        let gone = people_named_on(&db, "feature", "first-life").await;
         assert!(
             matches!(gone, Err(OmniError::BranchNotFound { .. })),
             "claim={claim}: the bound handle read the deleted branch as {gone:?}"
         );
         sibling.branch_create("feature").await.unwrap();
         assert_eq!(
-            people_named_on_feature(&db, "first-life").await.unwrap(),
+            people_named_on(&db, "feature", "first-life").await.unwrap(),
             0,
             "claim={claim}: the branch created again holds no row of the deleted one"
         );
@@ -15419,20 +15483,23 @@ async fn branch_claim_owner_serves_a_bound_branch_deleted_under_it_until_its_nex
         };
         second_process(&uri, action, "feature").await.unwrap();
         assert_eq!(
-            people_named_on_feature(&db, "first-life").await.unwrap(),
+            people_named_on(&db, "feature", "first-life").await.unwrap(),
             1,
             "recreated={recreated}: the owner reads the deleted incarnation"
         );
 
         let wrote = try_insert(&db, "feature", "next-write").await;
-        let first_life = people_named_on_feature(&db, "first-life").await;
+        let first_life = people_named_on(&db, "feature", "first-life").await;
         if recreated {
             wrote.expect("the write lands on the branch created again, at epoch 0");
             assert!(
                 matches!(first_life, Ok(0)),
                 "the handle probes again after its write: {first_life:?}"
             );
-            assert_eq!(people_named_on_feature(&db, "next-write").await.unwrap(), 1);
+            assert_eq!(
+                people_named_on(&db, "feature", "next-write").await.unwrap(),
+                1
+            );
         } else {
             wrote.expect_err("the write finds the branch gone");
             assert!(

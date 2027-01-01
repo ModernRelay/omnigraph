@@ -404,9 +404,9 @@ the guide has the full rules and this page keeps the promise.
    read began, whichever process answers and however the caller learned of
    the commit. So a client's requests see its own writes and never go back
    in time. A client that needs a fixed view names a commit. Exception: a
-   process that claimed a branch reads it without checking the head, so once
-   another process replaces it its reads are stale, and a client can see an
-   older state than it saw before.
+   process that claimed a branch can skip checking the head while its own
+   publications are settled. After another process replaces that owner, a
+   client reading from the old owner can see an older state than it saw before.
    *Named:* recency, the real-time part of linearizability [HW90]. It
    implies the four session guarantees [TDP94] (read-your-writes, monotonic
    reads, monotonic writes, writes-follow-reads) with no session token.
