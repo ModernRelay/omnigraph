@@ -256,9 +256,8 @@ pub struct ServerConfig {
     /// in-flight requests drain, and at this deadline the process exits 2
     /// (ADR 0049). Resolved by [`resolve_shutdown_grace`]; default 25 s.
     pub shutdown_grace: std::time::Duration,
-    /// Root-wide stamped admission captured before the serving snapshot. It is
-    /// retained through startup and serving, including failed startup/shutdown;
-    /// dropping settings never removes the persisted lock.
+    /// Dropping settings never unlocks. An ordinary refusal before graph
+    /// startup can release this admission through the checked release path.
     pub cluster_admission: Option<omnigraph_cluster::ClusterAdmission>,
 }
 
@@ -815,12 +814,12 @@ impl AppState {
         // already been rejected — no second bail needed.
         let uri = normalize_root_uri(&uri.into()).wrap_err("normalize graph URI")?;
         let graph_id = graph_id.unwrap_or_else(|| uri.clone());
-        let admission = acquire_server_graph_admission(&uri).await?;
-        let expected = expected_server_schema_contract(admission.as_ref(), &uri)?;
         let policy_engine = match policy_file {
             Some(path) => Some(PolicyEngine::load_graph(path, &graph_id)?),
             None => None,
         };
+        let admission = acquire_server_graph_admission(&uri).await?;
+        let expected = expected_server_schema_contract(admission.as_ref(), &uri)?;
         let db = open_server_engine(&uri, admission.as_ref()).await?;
         verify_server_schema_contract(&db, expected.as_ref())?;
 
@@ -4295,8 +4294,113 @@ pub async fn serve_with_data_token_trust(config: ManagedServerConfig) -> Result<
     serve_config(config.config, config.trust, config.oidc_trust, config.mcp).await
 }
 
-async fn serve_config(
+/// Keep the original admission outside this future. A refusal drops all
+/// temporary copies before the caller can attempt an exact-owner release.
+async fn prepare_listener(
     config: ServerConfig,
+    admission: &mut Option<omnigraph_cluster::ClusterAdmission>,
+    has_identity_trust: bool,
+    draining: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(TcpListener, AppState, PendingStartup)> {
+    let token_source = resolve_token_source().await?;
+    info!(source = token_source.name(), "loaded bearer token source");
+    let tokens = token_source.load().await?;
+    let process_defaults = ProcessDefaults::from_env()
+        .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
+
+    // For runtime-state classification, "any policy configured" means
+    // either the top-level/single-mode policy file OR a server-level
+    // policy OR any per-graph policy file. Mirrors the
+    // `requires_bearer_auth` semantics on AppState.
+    let has_policy_configured = match &config.mode {
+        ServerConfigMode::Multi {
+            graphs,
+            server_policy,
+            catalogue_policy,
+            ..
+        } => {
+            server_policy.is_some()
+                || catalogue_policy.is_some()
+                || graphs.iter().any(|g| g.policy.is_some())
+        }
+    };
+    let runtime_state = classify_server_runtime_state(
+        !tokens.is_empty() || has_identity_trust,
+        has_policy_configured,
+        config.allow_unauthenticated,
+    )?;
+    match runtime_state {
+        ServerRuntimeState::Open => warn!(
+            "running with --unauthenticated: no bearer tokens, no policy file, all \
+             requests permitted. This is for local dev only — do not expose to a \
+             network you don't fully trust."
+        ),
+        ServerRuntimeState::DefaultDeny => warn!(
+            "bearer tokens are configured but no policy file is set — running in \
+             default-deny mode: every graph action is refused until a policy permits \
+             it. Declare required policy bundles when bootstrapping; this deployment \
+             class keeps existing policy bindings fixed."
+        ),
+        ServerRuntimeState::PolicyEnabled => {}
+    }
+    if config.allow_reads_without_policy {
+        warn!(
+            "OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY is set: every static bearer token \
+             may read every graph that has no applied policy. Tokens are not scoped \
+             to graphs; apply a policy to each graph instead."
+        );
+    }
+
+    let bind = config.bind;
+    let (state, prepared) = match config.mode {
+        ServerConfigMode::Multi {
+            graphs,
+            config_path,
+            server_policy,
+            catalogue_policy,
+        } => {
+            info!(
+                bind = %bind,
+                mode = "cluster",
+                graph_count = graphs.len(),
+                config = %config_path.display(),
+                "serving omnigraph"
+            );
+            let (state, prepared) = prepare_multi_graph_state(
+                graphs,
+                tokens,
+                server_policy.as_ref(),
+                config_path,
+                admission,
+            )
+            .await?;
+            state.set_catalogue_policy(load_catalogue_policy(catalogue_policy.as_ref())?);
+            (state, prepared)
+        }
+    };
+
+    let state = state
+        .with_boot_witness(config.witness, draining, config.shutdown_grace)
+        .with_process_defaults(process_defaults)
+        .with_operation_settings(
+            OperationSettings::from_env()
+                .map_err(|error| eyre!("operation setting refused at startup: {error}"))?,
+        )
+        .with_reads_without_policy(config.allow_reads_without_policy);
+    let listener = TcpListener::bind(&bind).await?;
+    let listen_addr = listener.local_addr()?;
+    {
+        let stdout = io::stdout();
+        let mut stdout = stdout.lock();
+        writeln!(stdout, "{LISTEN_ADDR_PREFIX}{listen_addr}")?;
+        stdout.flush()?;
+    }
+
+    Ok((listener, state, prepared))
+}
+
+async fn serve_config(
+    mut config: ServerConfig,
     data_token_trust: Option<data_tokens::DataTokenTrust>,
     oidc_identity_trust: Option<Arc<oidc_identity::OidcIdentityTrust>>,
     mcp: McpSettings,
@@ -4327,83 +4431,19 @@ async fn serve_config(
         });
     }
 
-    let token_source = resolve_token_source().await?;
-    info!(source = token_source.name(), "loaded bearer token source");
-    let tokens = token_source.load().await?;
-    let process_defaults = ProcessDefaults::from_env()
-        .map_err(|error| eyre!("session setting refused at startup: {error}"))?;
-
-    // For runtime-state classification, "any policy configured" means
-    // either the top-level/single-mode policy file OR a server-level
-    // policy OR any per-graph policy file. Mirrors the
-    // `requires_bearer_auth` semantics on AppState.
-    let has_policy_configured = match &config.mode {
-        ServerConfigMode::Multi {
-            graphs,
-            server_policy,
-            catalogue_policy,
-            ..
-        } => {
-            server_policy.is_some()
-                || catalogue_policy.is_some()
-                || graphs.iter().any(|g| g.policy.is_some())
-        }
+    let require_all_graphs = config.require_all_graphs;
+    let mut retained_admission = config.cluster_admission.take();
+    let (listener, state, prepared) = match prepare_listener(
+        config,
+        &mut retained_admission,
+        data_token_trust.is_some() || oidc_identity_trust.is_some(),
+        draining,
+    )
+    .await
+    {
+        Ok(ready) => ready,
+        Err(error) => return Err(finish_startup_refusal(error, retained_admission).await),
     };
-    let runtime_state = classify_server_runtime_state(
-        !tokens.is_empty() || data_token_trust.is_some() || oidc_identity_trust.is_some(),
-        has_policy_configured,
-        config.allow_unauthenticated,
-    )?;
-    match runtime_state {
-        ServerRuntimeState::Open => warn!(
-            "running with --unauthenticated: no bearer tokens, no policy file, all \
-             requests permitted. This is for local dev only — do not expose to a \
-             network you don't fully trust."
-        ),
-        ServerRuntimeState::DefaultDeny => warn!(
-            "bearer tokens are configured but no policy file is set — running in \
-             default-deny mode: every graph action is refused until a policy permits \
-             it. Declare required policy bundles when bootstrapping; this deployment \
-             class keeps existing policy bindings fixed."
-        ),
-        ServerRuntimeState::PolicyEnabled => {}
-    }
-    if config.allow_reads_without_policy {
-        warn!(
-            "OMNIGRAPH_ALLOW_READS_WITHOUT_POLICY is set: every static bearer token \
-             may read every graph that has no applied policy. Tokens are not scoped \
-             to graphs; apply a policy to each graph instead."
-        );
-    }
-
-    let bind = config.bind.clone();
-    let (state, prepared) = match config.mode {
-        ServerConfigMode::Multi {
-            graphs,
-            config_path,
-            server_policy,
-            catalogue_policy,
-        } => {
-            info!(
-                bind = %bind,
-                mode = "cluster",
-                graph_count = graphs.len(),
-                config = %config_path.display(),
-                "serving omnigraph"
-            );
-            let (state, prepared) = prepare_multi_graph_state(
-                graphs,
-                tokens,
-                server_policy.as_ref(),
-                config_path,
-                config.cluster_admission,
-            )
-            .await?;
-            state.set_catalogue_policy(load_catalogue_policy(catalogue_policy.as_ref())?);
-            (state, prepared)
-        }
-    };
-
     let state = match data_token_trust {
         Some(trust) => state.with_data_token_trust(trust),
         None => state,
@@ -4415,31 +4455,10 @@ async fn serve_config(
         }
         None => state,
     };
-    let listener = TcpListener::bind(&bind).await?;
-    let listen_addr = listener.local_addr()?;
-    {
-        let stdout = io::stdout();
-        let mut stdout = stdout.lock();
-        writeln!(stdout, "{LISTEN_ADDR_PREFIX}{listen_addr}")?;
-        stdout.flush()?;
-    }
-
     let state = state
         .with_operations(operations.clone())
-        .with_boot_witness(
-            config.witness.clone(),
-            Arc::clone(&draining),
-            shutdown_grace,
-        )
-        .with_process_defaults(process_defaults)
-        .with_mcp_settings(mcp)
-        .with_operation_settings(
-            OperationSettings::from_env()
-                .map_err(|error| eyre!("operation setting refused at startup: {error}"))?,
-        )
-        .with_reads_without_policy(config.allow_reads_without_policy);
+        .with_mcp_settings(mcp);
     deployment::initialize_boot_activation(&state);
-    let retained_admission = state.cluster_admission.clone();
     if let Some(admission) = retained_admission.as_ref() {
         // A fenced lease means a successor may take over the cluster: this
         // process stops writing and exits without releasing the lock. The
@@ -4462,7 +4481,7 @@ async fn serve_config(
     let startup_failed = Arc::clone(&listener_failed);
     let startup = tokio::spawn(async move {
         let result =
-            finish_graph_startup(startup_state.clone(), prepared, config.require_all_graphs).await;
+            finish_graph_startup(startup_state.clone(), prepared, require_all_graphs).await;
         if result.is_err() {
             startup_state.operations.close();
             startup_failed.notify_one();
@@ -4662,11 +4681,20 @@ async fn open_multi_graph_state_admitted(
     server_policy_source: Option<&PolicySource>,
     config_path: PathBuf,
     require_all_graphs: bool,
-    admission: Option<omnigraph_cluster::ClusterAdmission>,
+    mut admission: Option<omnigraph_cluster::ClusterAdmission>,
 ) -> Result<AppState> {
-    let (state, prepared) =
-        prepare_multi_graph_state(graphs, tokens, server_policy_source, config_path, admission)
-            .await?;
+    let (state, prepared) = match prepare_multi_graph_state(
+        graphs,
+        tokens,
+        server_policy_source,
+        config_path,
+        &mut admission,
+    )
+    .await
+    {
+        Ok(ready) => ready,
+        Err(error) => return Err(finish_startup_refusal(error, admission).await),
+    };
     let owner = state
         .operations
         .own_startup()
@@ -4691,7 +4719,7 @@ async fn prepare_multi_graph_state(
     tokens: Vec<(String, String)>,
     server_policy_source: Option<&PolicySource>,
     config_path: PathBuf,
-    admission: Option<omnigraph_cluster::ClusterAdmission>,
+    admission: &mut Option<omnigraph_cluster::ClusterAdmission>,
 ) -> Result<(AppState, PendingStartup)> {
     // Only the applied snapshot captured under a serving admission
     // carries deployment constraints. Later lock discovery does not bind
@@ -4704,9 +4732,8 @@ async fn prepare_multi_graph_state(
     if admission.is_none() || matches!(server_policy_source, Some(PolicySource::File(_))) {
         validate_embedded_policy(server_policy.as_ref())?;
     }
-    let mut admission = match admission {
-        Some(admission) => Some(admission),
-        None => omnigraph_cluster::acquire_serving_admission(&config_path.to_string_lossy())
+    if admission.is_none() {
+        *admission = omnigraph_cluster::acquire_serving_admission(&config_path.to_string_lossy())
             .await
             .map_err(|diagnostics| {
                 eyre!(
@@ -4717,13 +4744,13 @@ async fn prepare_multi_graph_state(
                         .collect::<Vec<_>>()
                         .join("; ")
                 )
-            })?,
-    };
+            })?;
+    }
     // Public construction helpers must not let a graph URI bypass the cluster
     // door, or move a captured lease to an unrelated graph/root.
     if admission.is_none() {
         for graph in &graphs {
-            admission = acquire_server_graph_admission(&graph.uri).await?;
+            *admission = acquire_server_graph_admission(&graph.uri).await?;
             if admission.is_some() {
                 break;
             }
@@ -4787,7 +4814,7 @@ async fn prepare_multi_graph_state(
         server_policy,
         workload,
         Some(config_path),
-        admission,
+        admission.clone(),
     )
     .map_err(|err| eyre!("multi-graph registry: {err}"))?;
     Ok((state, prepared))

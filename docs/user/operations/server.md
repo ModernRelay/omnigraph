@@ -11,20 +11,21 @@ server returns it from `GET /openapi.json`, which is not self-listed.
 
 ## Start a server
 
-From a local cluster bundle:
-
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
   omnigraph-server --cluster ./company-brain --bind 0.0.0.0:8080
 ```
 
-For object storage, replace `./company-brain` with the cluster root, for example
-`s3://company-data/omnigraph/company-brain`.
+For object storage, replace `./company-brain` with the cluster root, such as `s3://company-data/omnigraph/company-brain`.
 `--base URI` serves an empty root over another cluster root: [serve a graph shallow clone](shallow-clone-server.md).
 
 The default bind address is `127.0.0.1:8080`. `--require-all-graphs` makes any
 graph startup failure fatal. Otherwise failed graphs remain in the authorized
 inventory as blocked while healthy graphs serve; see [readiness](../deployment.md).
+
+Shutdown grace is checked before locking. An ordinary bind or settings refusal before graph opens
+releases the writer lock once ownership and settled writes are confirmed. Correct the error and restart.
+If release fails or graph opening has started, see [writer recovery](../deployment.md#writer-topology).
 
 An applied empty cluster creates no default graph and serves an empty inventory.
 `/readyz` reports its applied digest, ledger revision/CAS and zero graph counts.
@@ -38,9 +39,8 @@ start; see [cluster deployments](../clusters/index.md).
 An unapplied resource edit does not activate it, although changing or breaking
 the directory's config can change where boot looks for applied state.
 
-For first boot of a fresh, empty S3 cluster initialized by the library, use
-`--bootstrap-handoff FILE` with its exact receipt. This is a one-time ownership
-claim, not a restart or recovery path; see
+For first boot of a fresh, empty S3 cluster initialized by the library, use `--bootstrap-handoff FILE`
+with its exact receipt. This one-time claim survives startup failure and cannot be used for recovery. See
 [first boot from a bootstrap receipt](../clusters/index.md#first-boot-from-a-bootstrap-receipt).
 
 ### Logs

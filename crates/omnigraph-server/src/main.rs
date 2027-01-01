@@ -101,8 +101,8 @@ async fn main() -> Result<()> {
 
 async fn run(cli: Cli) -> Result<()> {
     let mcp = McpSettings::resolve(cli.mcp_allowed_hosts, cli.mcp_setup_url)?;
+    let shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
     if let Some(receipt_path) = cli.bootstrap_handoff.as_deref() {
-        let shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
         let settings = load_server_settings_with_bootstrap_handoff(
             cli.cluster.as_ref(),
             cli.bind,
@@ -128,7 +128,7 @@ async fn run(cli: Cli) -> Result<()> {
                 oidc.as_deref(),
             )
             .await?
-            .with_shutdown_grace(resolve_shutdown_grace(cli.shutdown_grace_seconds)?)
+            .with_shutdown_grace(shutdown_grace)
             .with_mcp_settings(mcp);
             serve_with_data_token_trust(settings).await
         }
@@ -154,7 +154,7 @@ async fn run(cli: Cli) -> Result<()> {
                     .await?
                 }
             };
-            settings.shutdown_grace = resolve_shutdown_grace(cli.shutdown_grace_seconds)?;
+            settings.shutdown_grace = shutdown_grace;
             serve_with_mcp_settings(settings, mcp).await
         }
     }

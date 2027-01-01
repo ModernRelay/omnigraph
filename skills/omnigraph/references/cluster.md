@@ -242,6 +242,9 @@ operator target file. Boot errors attributable to one graph quarantine that grap
 unless `--require-all-graphs` is set; global failures refuse startup. `/readyz`
 reports graph counts and `/graphs` requires `graph_list`. The bounded shutdown
 uses `--shutdown-grace-seconds` (default 25) and exits 2 if drain expires.
+After an ordinary bind or settings refusal before graph opens, correct the
+problem and restart if the server confirmed release or never took the lock.
+A failed bootstrap handoff retains its claim.
 
 See [clusters](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/clusters/index.md) for deployment and recovery,
 [cluster configuration](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/clusters/config.md) for configuration and limits, and

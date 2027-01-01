@@ -399,6 +399,12 @@ mod tests {
 
     #[tokio::test]
     async fn bootstrap_claim_preserves_exact_result_and_state_without_unlock() {
+        for refused in [false, true] {
+            assert_bootstrap_claim_retained(refused).await;
+        }
+    }
+
+    async fn assert_bootstrap_claim_retained(refused: bool) {
         let (_dir, bundle, store, adapter) = fixture();
         adapter
             .write_text(&format!("{ROOT}/application/opaque.json"), "opaque")
@@ -448,7 +454,11 @@ mod tests {
         assert_eq!(operations["admission_stamp"], expected["admission_stamp"]);
         let lock = bytes(&adapter, CLUSTER_LOCK_FILE).await;
         assert_ne!(lock, before);
-        drop(admission);
+        if refused {
+            admission.settle_startup_refusal().await.unwrap();
+        } else {
+            drop(admission);
+        }
         assert_eq!(bytes(&adapter, CLUSTER_LOCK_FILE).await, lock);
         assert!(claim_in_store(&store, &receipt).await.is_err());
         assert!(bootstrap_in_store(&store, &bundle, &owner()).await.is_err());
