@@ -7,6 +7,20 @@ response headers are available, not the duration of a streaming body. Unknown
 routes use `<unmatched>`; request URLs, query strings, headers and bodies are not
 included in these records.
 
+An HTTP 200 on `POST /mcp` can carry a failed tool result. Filter INFO logs
+for `event=mcp_tool_completed` to see each completed `tools/call` once,
+even when it runs several native operations. Check `mcp_tool`, `outcome`
+(`succeeded`, `failed` or `uncertain`) and `duration_ms`. With tracing enabled,
+use `trace_id` to find the HTTP request and its native operations.
+
+For a refusal, `error_type` gives the server error code. For example, a
+`query` denied by policy reports `forbidden`. The fields `mcp_effects` and
+`mcp_action` carry the server's disposition when available. An uncertain
+write can still finish. Reconcile its effects before retrying. An unrecognized
+tool appears as `unknown` with `unknown_tool`. The event omits caller-supplied
+names, arguments, results and error messages. Requests rejected before tool
+dispatch appear only in the HTTP diagnostics.
+
 To export traces, point the server at an OpenTelemetry collector:
 
 ```bash

@@ -42,7 +42,7 @@ use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 /// Wire-input bound reserved by the host before it collects an MCP body.
@@ -83,6 +83,30 @@ pub enum ProtocolError {
     InvalidResult,
 }
 
+/// Final protocol result, after applying the response size limit. A refusal
+/// borrows only the host's own error body. Successful payloads stay private.
+pub enum ToolOutcome<'a> {
+    Succeeded,
+    Refused(&'a Value),
+    UnknownTool,
+}
+
+impl<'a> ToolOutcome<'a> {
+    fn from_result(result: &'a CallToolResult) -> Self {
+        if result.is_error == Some(true) {
+            Self::Refused(
+                result
+                    .structured_content
+                    .as_ref()
+                    .and_then(|body| body.get("error"))
+                    .unwrap_or(&Value::Null),
+            )
+        } else {
+            Self::Succeeded
+        }
+    }
+}
+
 /// The narrow connection to the embedding server's existing request runtime.
 ///
 /// `start_*` must synchronously start owned work before returning its response
@@ -97,6 +121,9 @@ pub trait Host: Clone + Send + Sync + 'static {
     /// whose result cannot be delivered. The returned error must be bounded.
     fn error(&self, error: ProtocolError, write: bool) -> HostError;
     fn admit(&self, parts: Option<&Parts>) -> Result<Self::Context, AdmissionError>;
+    /// Observe one tool response, using its catalog name or the literal
+    /// `unknown`. This is not evidence that an owned write has finished.
+    fn tool_completed(&self, _name: &'static str, _elapsed: Duration, _outcome: ToolOutcome<'_>) {}
     fn start_tool(
         &self,
         context: Self::Context,
@@ -389,33 +416,39 @@ impl<H: Host> ServerHandler for GraphTools<H> {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
+        let started = Instant::now();
         let Some(spec) = spec(&request.name) else {
+            self.host
+                .tool_completed("unknown", started.elapsed(), ToolOutcome::UnknownTool);
             return Err(ErrorData::invalid_params("unknown MCP tool", None));
         };
         let write = spec.writes();
-        let admitted = match self.host.admit(context.extensions.get::<Parts>()) {
-            Ok(admitted) => admitted,
-            Err(refusal) => {
-                return Ok(self.refusal_result(Refusal::from(refusal), write).into());
+        let result = match self.host.admit(context.extensions.get::<Parts>()) {
+            Err(refusal) => Err(Refusal::from(refusal)),
+            Ok(admitted) => {
+                let request = ToolRequest::new(
+                    spec.name,
+                    Value::Object(request.arguments.unwrap_or_default()),
+                    write,
+                );
+                self.run_tool(
+                    admitted,
+                    request,
+                    context.ct.cancelled(),
+                    if write { WRITE_DEADLINE } else { READ_DEADLINE },
+                )
+                .await
             }
         };
-        let request = ToolRequest::new(
-            spec.name,
-            Value::Object(request.arguments.unwrap_or_default()),
-            write,
-        );
-        let result = self
-            .run_tool(
-                admitted,
-                request,
-                context.ct.cancelled(),
-                if write { WRITE_DEADLINE } else { READ_DEADLINE },
-            )
-            .await;
         let result = match result {
             Ok(output) => self.deliver(Answer::Output(output), write).0,
             Err(refusal) => self.refusal_result(refusal, write),
         };
+        self.host.tool_completed(
+            spec.name,
+            started.elapsed(),
+            ToolOutcome::from_result(&result),
+        );
         Ok(result.into())
     }
 

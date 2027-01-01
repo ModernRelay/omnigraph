@@ -220,6 +220,15 @@ impl Host for ServerHost {
         project_error(protocol_error(error, write))
     }
 
+    fn tool_completed(
+        &self,
+        name: &'static str,
+        elapsed: std::time::Duration,
+        outcome: omnigraph_mcp::ToolOutcome<'_>,
+    ) {
+        crate::telemetry::mcp_tool_completed(name, elapsed, outcome);
+    }
+
     fn start_tool(
         &self,
         context: Admitted,

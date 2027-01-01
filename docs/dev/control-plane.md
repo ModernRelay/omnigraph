@@ -8,6 +8,9 @@ Server telemetry is separate from deployment authority. The optional OTLP
 subscriber exports an explicit span allowlist with W3C request context; it
 does not export arbitrary dependency spans or protocol payloads. Owned reads
 and writes carry child spans through their existing process-owned futures.
+The MCP handler reports the final bounded tool result once. The server selects
+the catalog name and typed error fields for that event. A caller's wait can
+end before an owned write finishes, so the tool event preserves uncertainty.
 Exporter loss or shutdown does not alter native admission, publication, recovery
 or clean-exit evidence. JSON logs use the same restricted dependency-target
 filter as text logs. Configuration is in the
