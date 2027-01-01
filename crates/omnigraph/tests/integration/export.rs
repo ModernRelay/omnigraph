@@ -1753,3 +1753,46 @@ async fn export_jsonl_orders_rows_wider_than_the_sort_cap_issue_705() {
         WIDE_PAYLOAD_BYTES
     );
 }
+
+/// Branch create and delete only publish `__manifest` registrations and
+/// tombstones without deleting physical Lance files or versions, so they must
+/// not be refused with `stream_export_slots` while an export cut is held
+/// (#1355).
+#[tokio::test]
+async fn branch_create_and_delete_succeed_while_export_cut_is_held_issue_1355() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = helpers::session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Document { key: String @key\n  body: String }",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load_jsonl(
+        r#"{"type":"Document","data":{"key":"a","body":"alpha"}}"#,
+        LoadMode::Append,
+    )
+    .await
+    .unwrap();
+    let expected = db.export_jsonl("main", &[]).await.unwrap();
+
+    let cut = db.capture_served_export_cut("main", &[]).await.unwrap();
+
+    db.branch_create("b1").await.unwrap();
+    db.branch_create_from(ReadTarget::branch("main"), "b2")
+        .await
+        .unwrap();
+    db.branch_delete("b1").await.unwrap();
+    db.branch_delete("b2").await.unwrap();
+
+    let mut chunks = Vec::new();
+    let (_cut, result) = cut
+        .write_chunks(|chunk| {
+            chunks.push(chunk);
+            std::future::ready(Ok(()))
+        })
+        .await;
+    result.unwrap();
+    assert_eq!(chunks.concat(), expected.as_bytes());
+}

@@ -1,0 +1,1 @@
+- Allow branch create and delete operations while an export cut is in flight instead of refusing them with `stream_export_slots` (#1355).
