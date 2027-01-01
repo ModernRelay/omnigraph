@@ -52,13 +52,19 @@
 (*                row's admission may be newer than the claimer's          *)
 (*   "leaseOnly"  fencing by the lease alone: a claim and a publish are    *)
 (*                blind puts                                               *)
+(*   "observeLock"  main, recording the lock at each publication           *)
+(*   "preflight"    the same observation with an ownership check before  *)
+(*                  reading the predecessor                               *)
+(*   "checkLock"    the graph log proposal's extra ownership check after  *)
+(*                  reading the predecessor, with the same observation    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets, ObjectStore
 
 CONSTANTS Procs, Variant, MaxVer, MaxGen, MaxCrash, MaxRestart, MaxPub,
           MaxLate,      \* how many times a sender may stop waiting for a request that is still in flight
           SilenceOnly   \* liveness assumption: a takeover starts only when the holder is gone (its beats are silent)
-ASSUME Variant \in {"main", "noClaim", "noEpoch", "noStamp", "leaseOnly"}
+ASSUME Variant \in {"main", "noClaim", "noEpoch", "noStamp", "leaseOnly",
+                    "observeLock", "preflight", "checkLock"}
 
 VARIABLES
   store,                         \* the objects: lock.json, the ledger, one object per __manifest version
@@ -217,16 +223,27 @@ ClaimPut(p) ==
   /\ pc' = Upd(pc, p, "claiming")
   /\ UNCHANGED <<store, log, alive, adm, held, snap, tLock, ppc, crashes, restarts, inc, late, unheard, first>>
 
+\* Moving the proposed check before the read allows an earlier in-flight
+\* write to become this attempt's predecessor after the lock has changed.
+Preflight(p) ==
+  /\ Variant = "preflight" /\ alive[p] /\ pc[p] = "claimed" /\ ppc[p] = "idle"
+  /\ lockHolder = Me(p)
+  /\ ppc' = Upd(ppc, p, "ready")
+  /\ UNCHANGED <<store, net, log, alive, pc, adm, held, snap, tLock, wait, crashes, restarts, inc, late, unheard, first>>
+
 \* publish_attempts, step 1: load_publish_state reads the manifest head.
 PubRead(p) ==
-  /\ alive[p] /\ pc[p] = "claimed" /\ ppc[p] = "idle" /\ Len(log) < MaxPub
+  /\ alive[p] /\ pc[p] = "claimed" /\ Len(log) < MaxPub
+  /\ ppc[p] = (IF Variant = "preflight" THEN "ready" ELSE "idle")
   /\ snap' = Upd(snap, p, [ver |-> mver, ep |-> epochRow, ad |-> admRow]) /\ ppc' = Upd(ppc, p, "read")
   /\ UNCHANGED <<store, net, log, alive, pc, adm, held, tLock, wait, crashes, restarts, inc, late, unheard, first>>
 
-\* assert_writer_epoch + the admission check: pure, on the rows read.  A fenced holder is released.
+\* Only the proposed variant also reads the persisted lock after PubRead.
+\* Takeover can still land between this check and PubPut, or while the put is in flight.
 PubCheck(p) ==
   /\ alive[p] /\ ppc[p] = "read"
-  /\ IF Variant \in {"noEpoch", "leaseOnly"} \/ (held[p] = snap[p].ep /\ snap[p].ad <= adm[p])
+  /\ IF Variant \in {"noEpoch", "leaseOnly"}
+        \/ (held[p] = snap[p].ep /\ snap[p].ad <= adm[p] /\ (Variant = "checkLock" => lockHolder = Me(p)))
         THEN /\ ppc' = Upd(ppc, p, "checked") /\ held' = held
         ELSE /\ ppc' = Upd(ppc, p, "idle") /\ held' = Upd(held, p, 0)    \* WriterFenced / WriterAdmissionSuperseded
   /\ UNCHANGED <<store, net, log, alive, pc, adm, snap, tLock, wait, crashes, restarts, inc, late, unheard, first>>
@@ -263,6 +280,14 @@ Answer(p, r, ok) ==
   /\ first' = IF r.what[1] = "claim" /\ ok THEN Upd(first, p, {}) ELSE first
   /\ ppc' = IF IsPublish(r) THEN Upd(ppc, p, "idle") ELSE ppc
 
+\* Observe only in the handoff experiment so the other configurations retain their state spaces.
+\* Zero means the sender still held the lock. Each successful replacement increments lockVer.
+Publication(r) ==
+  IF Variant \in {"observeLock", "preflight", "checkLock"}
+  THEN [w |-> r.from, e |-> r.what[2], at |-> epochRow, v |-> r.name[2],
+        displaced |-> IF r.from = lockHolder THEN 0 ELSE lockVer]
+  ELSE [w |-> r.from, e |-> r.what[2], at |-> epochRow, v |-> r.name[2]]
+
 \* The environment: a request lands, now or much later.  The sender hears the answer only if it
 \* is the same incarnation and still waits for this request.
 Land(r) ==
@@ -270,7 +295,7 @@ Land(r) ==
   /\ LET ok == Lands(store, r)  p == r.from[1] IN
      /\ store' = Apply(store, r) /\ net' = net \ {r}
      /\ log' = IF ok /\ IsPublish(r)
-                 THEN Append(log, [w |-> r.from, e |-> r.what[2], at |-> epochRow, v |-> r.name[2]]) ELSE log
+                 THEN Append(log, Publication(r)) ELSE log
      /\ IF alive[p] /\ inc[p] = r.from[2] /\ r \in wait[p]
           THEN Answer(p, r, ok)
           ELSE UNCHANGED <<alive, pc, adm, held, ppc, first, wait>>
@@ -318,7 +343,8 @@ Restart(p) ==
 Next ==
   \/ \E p \in Procs :
        Acquire(p) \/ TakeoverRead(p) \/ Takeover(p) \/ Stamp(p) \/ StampReadBack(p) \/ Bind(p) \/ ClaimRead(p)
-       \/ ClaimPut(p) \/ PubRead(p) \/ PubCheck(p) \/ PubPut(p) \/ GiveUp(p) \/ Crash(p) \/ Fenced(p) \/ Restart(p)
+       \/ ClaimPut(p) \/ Preflight(p) \/ PubRead(p) \/ PubCheck(p) \/ PubPut(p)
+       \/ GiveUp(p) \/ Crash(p) \/ Fenced(p) \/ Restart(p)
   \/ \E r \in net : Land(r)
 
 \* Every step but Crash, GiveUp and the publish steps is weakly fair, and a request its sender
@@ -339,7 +365,8 @@ TypeOK ==
   /\ restarts \in 0..MaxRestart /\ late \in 0..MaxLate
   /\ \A p \in Procs : pc[p] \in {"idle", "watching", "acquiring", "locked", "stamping", "stampDoubt", "stamped",
                                  "bound", "claimRead", "claiming", "claimed"}
-                      /\ ppc[p] \in {"idle", "read", "checked", "putting"}
+                      /\ (ppc[p] \in {"idle", "read", "checked", "putting"}
+                           \/ (Variant = "preflight" /\ ppc[p] = "ready"))
                       /\ Cardinality(wait[p]) <= 1 /\ (alive[p] => wait[p] \subseteq net)
                       /\ Cardinality(first[p]) <= 1 /\ (first[p] # {} => pc[p] \in {"bound", "claimRead", "claiming"})
 
@@ -355,6 +382,16 @@ EpochMonotone == \A i, j \in 1..Len(log) : i < j => log[i].e <= log[j].e
 
 \* contract: E2, write:3.  No two publishes land on one manifest version.
 UniqueVersions == \A i, j \in 1..Len(log) : i # j => log[i].v # log[j].v
+
+\* contract: none.  A proposed bound on interference after lock replacement. Until the next
+\* replacement at most one ordinary publish by displaced owners can land. This says nothing
+\* about acquiring the lock, racing claims, elapsed time or the claimant hearing its answer.
+AtMostOneDisplacedPublish ==
+  \A i, j \in 1..Len(log) :
+    (i < j /\ log[i].displaced # 0) => log[i].displaced # log[j].displaced
+
+\* contract: none.  The zero bound must fail even with the fresh check.
+NoDisplacedPublish == \A i \in 1..Len(log) : log[i].displaced = 0
 
 \* contract: Boundary, Processes (G2).  Writers do not interleave: once another writer has
 \* published, an earlier writer never publishes again.  (A publish the predecessor lands before

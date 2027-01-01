@@ -11532,10 +11532,9 @@ async fn proposal_reader_reads_are_independent_of_the_unattached_population() {
     }
 }
 
-/// What [`ManifestRequestFault`] does to the publication requests of
-/// `__manifest`. Every other request passes through.
+/// What [`ManifestRequestFault`] does to a catalog publication request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ManifestFault {
+pub(super) enum ManifestFault {
     /// The `_transactions/*.txn` put fails before Lance sends the manifest:
     /// a file is planted where `__manifest/_transactions/` goes, because
     /// Lance writes a local transaction file past the object store.
@@ -11561,6 +11560,9 @@ enum ManifestFault {
     /// A store client has already retried an abandoned create: the reply
     /// forwarded for this first handler call is a conflict with that copy.
     InFlightConflict,
+    /// The store accepts the first copy. The client forwards only the
+    /// conditional failure of its own second copy.
+    AppliedBeforeConflict,
     /// A tag create succeeds after an internal retry, while an earlier copy
     /// remains pending. Its authority probe fails, and the test lands the
     /// earlier copy after the publisher has deleted the acknowledged tag.
@@ -11576,9 +11578,10 @@ type DeferredCreate = (
 );
 
 #[derive(Debug, Clone)]
-struct ManifestRequestFault {
+pub(super) struct ManifestRequestFault {
     fault: ManifestFault,
-    fired: Arc<std::sync::atomic::AtomicBool>,
+    only_log_entry: Option<(&'static str, u64)>,
+    pub(super) fired: Arc<std::sync::atomic::AtomicBool>,
     manifest_puts: Arc<std::sync::atomic::AtomicUsize>,
     deferred: Arc<std::sync::Mutex<Option<DeferredCreate>>>,
     /// Set once the injected create or read failure has healed.
@@ -11586,14 +11589,20 @@ struct ManifestRequestFault {
 }
 
 impl ManifestRequestFault {
-    fn new(fault: ManifestFault) -> Self {
+    pub(super) fn new(fault: ManifestFault) -> Self {
         Self {
             fault,
+            only_log_entry: None,
             fired: Arc::default(),
             manifest_puts: Arc::default(),
             deferred: Arc::default(),
             healed: Arc::default(),
         }
+    }
+
+    pub(super) fn at_log_entry(mut self, branch: &'static str, position: u64) -> Self {
+        self.only_log_entry = Some((branch, position));
+        self
     }
 
     fn candidate_probe_unavailable(&self) -> bool {
@@ -11602,7 +11611,7 @@ impl ManifestRequestFault {
     }
 
     /// Apply the held create now; returns whether one was held.
-    async fn land(&self) -> bool {
+    pub(super) async fn land(&self) -> bool {
         self.try_land()
             .await
             .map(|answer| answer.unwrap())
@@ -11691,11 +11700,27 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             && name.as_ref().ends_with(".manifest")
             && !name.as_ref().starts_with('d')
             && matches!(options.mode, object_store::PutMode::Create);
+        let log_create = matches!(parts.as_slice(), [.., root, entries, _, _]
+            if root.as_ref() == "__log" && entries.as_ref() == "entries")
+            && matches!(options.mode, object_store::PutMode::Create);
+        if let Some((branch, position)) = self.fault.only_log_entry
+            && (!log_create
+                || name.as_ref().parse() != Ok(position)
+                || crate::branch_names::logical_branch_name(directory.as_ref()) != branch)
+        {
+            return self.original.put_opts(location, payload, options).await;
+        }
         if numbered_manifest {
             self.fault.manifest_puts.fetch_add(1, Ordering::SeqCst);
         }
         let first = |hit: bool| hit && !self.fault.fired.swap(true, Ordering::SeqCst);
         match self.fault.fault {
+            ManifestFault::AppliedBeforeConflict if first(log_create) => {
+                self.original
+                    .put_opts(location, payload.clone(), options.clone())
+                    .await?;
+                self.original.put_opts(location, payload, options).await
+            }
             ManifestFault::CandidateTagReplay if first(candidate_tag) => {
                 // Model a remote client's internal retry: one copy is
                 // acknowledged, but the earlier identical request can still
@@ -11715,7 +11740,7 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
             ManifestFault::TransactionPut if first(transaction) => Err(ambiguous_store_error(
                 "<Code>SlowDown</Code><Message>Please reduce your request rate.</Message>",
             )),
-            ManifestFault::LostAcknowledgement if first(numbered_manifest) => {
+            ManifestFault::LostAcknowledgement if first(numbered_manifest || log_create) => {
                 self.original.put_opts(location, payload, options).await?;
                 Err(ambiguous_store_error("connection reset after the request"))
             }
@@ -11730,7 +11755,8 @@ impl object_store::ObjectStore for ManifestRequestFaultStore {
                 Err(ambiguous_store_error("503 Service Unavailable"))
             }
             ManifestFault::LandsAfterGiveUp | ManifestFault::InFlightConflict
-                if numbered_manifest && !self.fault.healed.load(Ordering::SeqCst) =>
+                if (numbered_manifest || log_create)
+                    && !self.fault.healed.load(Ordering::SeqCst) =>
             {
                 if first(true) {
                     *self.fault.deferred.lock().unwrap() = Some((
@@ -12165,7 +12191,10 @@ async fn unknown_publication_lands_before_the_next_publication_or_never_issue_10
 /// publisher session, so native filesystem shortcuts cannot bypass the read
 /// fault. The fixture and its verification still open the same files normally.
 #[derive(Debug)]
-struct FileObjectStoreProvider(Arc<dyn lance_io::object_store::ObjectStoreProvider>);
+struct FileObjectStoreProvider {
+    provider: Arc<dyn lance_io::object_store::ObjectStoreProvider>,
+    fault: Option<ManifestRequestFault>,
+}
 
 #[async_trait]
 impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
@@ -12176,11 +12205,18 @@ impl lance_io::object_store::ObjectStoreProvider for FileObjectStoreProvider {
     ) -> lance::Result<lance_io::object_store::ObjectStore> {
         let url =
             url::Url::parse(&url.as_str().replacen("file:", "file-object-store:", 1)).unwrap();
-        self.0.new_store(url, params).await
+        let mut store = self.provider.new_store(url, params).await?;
+        if let Some(fault) = &self.fault {
+            store.inner = Arc::new(ManifestRequestFaultStore {
+                original: store.inner,
+                fault: fault.clone(),
+            });
+        }
+        Ok(store)
     }
 
     fn extract_path(&self, url: &url::Url) -> lance::Result<object_store::path::Path> {
-        self.0.extract_path(url)
+        self.provider.extract_path(url)
     }
 }
 
@@ -12345,9 +12381,18 @@ async fn manifest_create_by_rename_survives_a_missing_final_head_issue_1067() {
 }
 
 fn file_object_store_session() -> Arc<lance::session::Session> {
+    file_session_with_fault(None)
+}
+
+pub(super) fn file_session_with_fault(
+    fault: Option<ManifestRequestFault>,
+) -> Arc<lance::session::Session> {
     let registry = lance::io::ObjectStoreRegistry::default();
     let provider = registry.get_provider("file-object-store").unwrap();
-    registry.insert("file", Arc::new(FileObjectStoreProvider(provider)));
+    registry.insert(
+        "file",
+        Arc::new(FileObjectStoreProvider { provider, fault }),
+    );
     Arc::new(lance::session::Session::new(0, 0, Arc::new(registry)))
 }
 

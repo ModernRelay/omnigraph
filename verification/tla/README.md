@@ -133,7 +133,7 @@ prints it. A difference is a finding: it is a bug in a checker, in a model
 that the checkers read differently, or in the comparison. It fails the run, and
 the cause is stated here, never hidden by loosening the comparison.
 
-Measured on the models of this directory, with the nightly job's four cores
+Measured before the handoff experiment, with the nightly job's four cores
 (`taskset -c 0-3`), TLA+ tools 1.7.4, everystate 0.4.6:
 
 - Every configuration that both checkers enumerate and that passes has the same
@@ -170,12 +170,18 @@ Measured on the models of this directory, with the nightly job's four cores
 
 `WriterFence`: each configuration's `CONSTANTS` line is the authority for
 its bounds. Most have two processes, one crash, one restart and one sender
-that stops waiting; `live`, `live_late`, `unfair`, the two `leaseOnly` ones
-and the two `sim` ones differ, as their rows say.
+that stops waiting. The four handoff configurations below allow no restart.
+They measure ordinary publications after a successful lock replacement and
+before the next replacement. They leave claims and lease acquisition outside
+that bound. See the [graph log proposal](../../docs/rfcs/2026-11-26-graph-writes-through-one-log.md#the-claim-the-fence-and-retention).
 
 | Configuration | Expect | What it shows |
 |---|---|---|
 | `main` | pass | safety with every write landing at any later time |
+| `checkLock` | pass | proposed check after reading the predecessor. At most one displaced publication can land. Both checkers visited 70,658 distinct states |
+| `checkLock_zero` | `NoDisplacedPublish` fails | even with the check a publish can land after the lock changes |
+| `observeLock` | `AtMostOneDisplacedPublish` fails | observing the lock at publication without checking ownership lets the old epoch holder publish repeatedly before its successor claims |
+| `preflight` | `AtMostOneDisplacedPublish` fails | checking before the read lets a late first publish become the predecessor of a second publish by the displaced holder |
 | `live` | pass | three processes, four restarts, no sender that stops waiting: some process is the epoch holder again, unless every process has stopped and no restart is left (`Progress`). Not a contract promise, and it does not show that a publish ends |
 | `live_late` | pass | two processes, four restarts and one sender that stops waiting: `Progress` again |
 | `sim` | pass | three processes, two restarts, 20,000 random behaviours. Three processes with a sender that stops waiting are not enumerated, for safety or for `Progress`: the safety run passed 45 GB and was stopped, and the `Progress` run did not fit in 64 GB (both measured before a lost lock create stopped ending the startup, and not measured again). Before the refusals of a retried claim and of a lost stamp were modelled, the `Progress` run had 3,242,297 states and passed |
