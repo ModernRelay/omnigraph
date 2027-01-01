@@ -52,7 +52,9 @@ pub fn plan_aggregate(func: AggFunc, signature: &AggSignature) -> Result<Aggrega
     }
     let (accumulator, overflow) = match func {
         AggFunc::Count => (Accumulator::Count, Overflow::Error),
-        AggFunc::Sum => match &signature.arg {
+        // A total and the mean it divides into share one accumulator, chosen
+        // by the argument's type.
+        AggFunc::Sum | AggFunc::Avg => match &signature.arg {
             ExprType::Value {
                 scalar: ScalarType::I32 | ScalarType::I64 | ScalarType::U32 | ScalarType::U64,
                 ..
@@ -73,10 +75,11 @@ pub fn plan_aggregate(func: AggFunc, signature: &AggSignature) -> Result<Aggrega
             }
             | ExprType::Node { .. }
             | ExprType::ExactInteger { .. } => {
-                return Err(PlanError::Internal("sum requires numeric input".into()));
+                return Err(PlanError::Internal(format!(
+                    "{func} requires numeric input"
+                )));
             }
         },
-        AggFunc::Avg => (Accumulator::Float64, Overflow::RoundToNearest),
         AggFunc::Min | AggFunc::Max => (Accumulator::Extremum, Overflow::Error),
     };
     Ok(AggregateSpec {

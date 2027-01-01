@@ -1,0 +1,241 @@
+# issue: none
+# notes: Integer avg divides the exact total by the count and rounds once to F64,
+# notes: so the mean is a function of the group's values and not of their row order.
+# notes: Each team name says what its members pin.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Team { name: String @key }
+node Member {
+    key: String @key
+    team: String
+    signed: I64?
+    unsigned: U64?
+    narrow: I32?
+    narrow_unsigned: U32?
+}
+edge InTeam: Member -> Team
+
+--- seed
+{"type":"Team","data":{"name":"cancel"}}
+{"type":"Member","data":{"key":"cancel_0","team":"cancel","signed":9007199254740993}}
+{"edge":"InTeam","from":"cancel_0","to":"cancel"}
+{"type":"Member","data":{"key":"cancel_1","team":"cancel","signed":-9007199254740992}}
+{"edge":"InTeam","from":"cancel_1","to":"cancel"}
+{"type":"Team","data":{"name":"cancel_then_zero"}}
+{"type":"Member","data":{"key":"cancel_then_zero_0","team":"cancel_then_zero","signed":9007199254740993}}
+{"edge":"InTeam","from":"cancel_then_zero_0","to":"cancel_then_zero"}
+{"type":"Member","data":{"key":"cancel_then_zero_1","team":"cancel_then_zero","signed":-9007199254740992}}
+{"edge":"InTeam","from":"cancel_then_zero_1","to":"cancel_then_zero"}
+{"type":"Member","data":{"key":"cancel_then_zero_2","team":"cancel_then_zero","signed":0}}
+{"edge":"InTeam","from":"cancel_then_zero_2","to":"cancel_then_zero"}
+{"type":"Team","data":{"name":"equal"}}
+{"type":"Member","data":{"key":"equal_0","team":"equal","signed":6004799503160662}}
+{"edge":"InTeam","from":"equal_0","to":"equal"}
+{"type":"Member","data":{"key":"equal_1","team":"equal","signed":6004799503160662}}
+{"edge":"InTeam","from":"equal_1","to":"equal"}
+{"type":"Member","data":{"key":"equal_2","team":"equal","signed":6004799503160662}}
+{"edge":"InTeam","from":"equal_2","to":"equal"}
+{"type":"Team","data":{"name":"small_first"}}
+{"type":"Member","data":{"key":"small_first_0","team":"small_first","signed":1}}
+{"edge":"InTeam","from":"small_first_0","to":"small_first"}
+{"type":"Member","data":{"key":"small_first_1","team":"small_first","signed":1}}
+{"edge":"InTeam","from":"small_first_1","to":"small_first"}
+{"type":"Member","data":{"key":"small_first_2","team":"small_first","signed":9007199254740992}}
+{"edge":"InTeam","from":"small_first_2","to":"small_first"}
+{"type":"Team","data":{"name":"large_first"}}
+{"type":"Member","data":{"key":"large_first_0","team":"large_first","signed":9007199254740992}}
+{"edge":"InTeam","from":"large_first_0","to":"large_first"}
+{"type":"Member","data":{"key":"large_first_1","team":"large_first","signed":1}}
+{"edge":"InTeam","from":"large_first_1","to":"large_first"}
+{"type":"Member","data":{"key":"large_first_2","team":"large_first","signed":1}}
+{"edge":"InTeam","from":"large_first_2","to":"large_first"}
+{"type":"Team","data":{"name":"tie_to_lower"}}
+{"type":"Member","data":{"key":"tie_to_lower_0","team":"tie_to_lower","signed":9007199254740992}}
+{"edge":"InTeam","from":"tie_to_lower_0","to":"tie_to_lower"}
+{"type":"Member","data":{"key":"tie_to_lower_1","team":"tie_to_lower","signed":9007199254740994}}
+{"edge":"InTeam","from":"tie_to_lower_1","to":"tie_to_lower"}
+{"type":"Team","data":{"name":"tie_to_upper"}}
+{"type":"Member","data":{"key":"tie_to_upper_0","team":"tie_to_upper","signed":9007199254740994}}
+{"edge":"InTeam","from":"tie_to_upper_0","to":"tie_to_upper"}
+{"type":"Member","data":{"key":"tie_to_upper_1","team":"tie_to_upper","signed":9007199254740996}}
+{"edge":"InTeam","from":"tie_to_upper_1","to":"tie_to_upper"}
+{"type":"Team","data":{"name":"tie_negative"}}
+{"type":"Member","data":{"key":"tie_negative_0","team":"tie_negative","signed":-9007199254740992}}
+{"edge":"InTeam","from":"tie_negative_0","to":"tie_negative"}
+{"type":"Member","data":{"key":"tie_negative_1","team":"tie_negative","signed":-9007199254740994}}
+{"edge":"InTeam","from":"tie_negative_1","to":"tie_negative"}
+{"type":"Team","data":{"name":"partly_null"}}
+{"type":"Member","data":{"key":"partly_null_0","team":"partly_null","narrow":2147483647,"narrow_unsigned":4294967295}}
+{"edge":"InTeam","from":"partly_null_0","to":"partly_null"}
+{"type":"Member","data":{"key":"partly_null_1","team":"partly_null","signed":3,"narrow":-2147483648,"narrow_unsigned":0}}
+{"edge":"InTeam","from":"partly_null_1","to":"partly_null"}
+{"type":"Member","data":{"key":"partly_null_2","team":"partly_null","signed":4}}
+{"edge":"InTeam","from":"partly_null_2","to":"partly_null"}
+{"type":"Team","data":{"name":"all_null"}}
+{"type":"Member","data":{"key":"all_null_0","team":"all_null"}}
+{"edge":"InTeam","from":"all_null_0","to":"all_null"}
+{"type":"Member","data":{"key":"all_null_1","team":"all_null"}}
+{"edge":"InTeam","from":"all_null_1","to":"all_null"}
+{"type":"Team","data":{"name":"above_i64"}}
+{"type":"Member","data":{"key":"above_i64_0","team":"above_i64","unsigned":9223372036854776833}}
+{"edge":"InTeam","from":"above_i64_0","to":"above_i64"}
+{"type":"Member","data":{"key":"above_i64_1","team":"above_i64","unsigned":9223372036854778881}}
+{"edge":"InTeam","from":"above_i64_1","to":"above_i64"}
+{"type":"Team","data":{"name":"empty"}}
+
+--- query
+query mean_by_team() {
+    match { $m: Member }
+    return { $m.team, avg($m.signed) as mean, count($m) as n }
+}
+--- expect unordered
+{"m.team":"cancel","mean":0.5,"n":2}
+{"m.team":"cancel_then_zero","mean":0.3333333333333333,"n":3}
+{"m.team":"equal","mean":6004799503160662.0,"n":3}
+{"m.team":"small_first","mean":3002399751580331.5,"n":3}
+{"m.team":"large_first","mean":3002399751580331.5,"n":3}
+{"m.team":"tie_to_lower","mean":9007199254740992.0,"n":2}
+{"m.team":"tie_to_upper","mean":9007199254740996.0,"n":2}
+{"m.team":"tie_negative","mean":-9007199254740992.0,"n":2}
+{"m.team":"partly_null","mean":3.5,"n":3}
+{"m.team":"all_null","n":2}
+{"m.team":"above_i64","n":2}
+--- expect shape
+m.team: String
+mean: F64?
+n: I64
+--- expect plan
+type $m.signed: I64?
+aggregate mean: avg(I64?) exact_integer round_to_nearest -> F64?
+aggregate n: count(Member) count error -> I64?
+result columns [m.team: String, mean: F64?, n: I64?]
+
+--- query
+query mean_of_each_integer_type() {
+    match { $m: Member }
+    return {
+        avg($m.unsigned) as wide,
+        avg($m.narrow) as narrow,
+        avg($m.narrow_unsigned) as narrow_unsigned
+    }
+}
+--- expect unordered
+{"wide":9223372036854777856.0,"narrow":-0.5,"narrow_unsigned":2147483647.5}
+--- expect shape
+wide: F64
+narrow: F64
+narrow_unsigned: F64
+--- expect plan
+aggregate wide: avg(U64?) exact_integer round_to_nearest -> F64?
+aggregate narrow: avg(I32?) exact_integer round_to_nearest -> F64?
+aggregate narrow_unsigned: avg(U32?) exact_integer round_to_nearest -> F64?
+
+--- query
+query mean_of_nobody() {
+    match { $m: Member $m.team = "nobody" }
+    return { count($m) as n, avg($m.signed) as mean }
+}
+--- expect unordered
+{"n":0}
+--- expect shape
+n: I64
+mean: F64?
+
+--- query
+query block_mean_divides_the_exact_total() {
+    match {
+        $t: Team
+        avg($m.signed) { $m inTeam $t } = 0.5
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"cancel"}
+--- expect shape
+team: String
+--- expect plan
+block aggregate avg($m.signed): avg(I64?) exact_integer round_to_nearest -> F64?
+type avg($m.signed): F64?
+no cast 0.5
+
+--- query
+query block_mean_of_a_total_of_one_over_three() {
+    match {
+        $t: Team
+        avg($m.signed) { $m inTeam $t } = 0.3333333333333333
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"cancel_then_zero"}
+--- expect shape
+team: String
+
+--- query
+query block_mean_of_equal_values_is_that_value() {
+    match {
+        $t: Team
+        avg($m.signed) { $m inTeam $t } = 6004799503160662.0
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"equal"}
+--- expect shape
+team: String
+
+--- query
+query block_mean_ignores_row_order() {
+    match {
+        $t: Team
+        avg($m.signed) { $m inTeam $t } = 3002399751580331.5
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"small_first"}
+{"team":"large_first"}
+--- expect shape
+team: String
+
+--- query
+query block_mean_above_the_i64_range() {
+    match {
+        $t: Team
+        avg($m.unsigned) { $m inTeam $t } = 9223372036854777856.0
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"above_i64"}
+--- expect shape
+team: String
+--- expect plan
+block aggregate avg($m.unsigned): avg(U64?) exact_integer round_to_nearest -> F64?
+
+--- query
+query block_mean_of_no_values_satisfies_nothing() {
+    match {
+        $t: Team
+        avg($m.signed) { $m inTeam $t } > -10000000000000000.0
+    }
+    return { $t.name as team }
+}
+--- expect unordered
+{"team":"cancel"}
+{"team":"cancel_then_zero"}
+{"team":"equal"}
+{"team":"small_first"}
+{"team":"large_first"}
+{"team":"tie_to_lower"}
+{"team":"tie_to_upper"}
+{"team":"tie_negative"}
+{"team":"partly_null"}
+--- expect shape
+team: String

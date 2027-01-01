@@ -884,12 +884,16 @@ fn block_bound(left: omnigraph_compiler::ir::BlockAggregateExpr, right: IRExpr) 
 }
 
 fn signed_sum_block() -> BoundPlan {
+    signed_block(omnigraph_compiler::query::ast::AggFunc::Sum)
+}
+
+/// `func` over a nullable `I64` argument: `sum` or `avg`.
+fn signed_block(func: omnigraph_compiler::query::ast::AggFunc) -> BoundPlan {
     use omnigraph_compiler::ir::BlockAggregateExpr;
-    use omnigraph_compiler::query::ast::AggFunc;
     let arg = value_type(ScalarType::I64, true);
     block_bound(
         BlockAggregateExpr::Aggregate {
-            func: AggFunc::Sum,
+            func,
             arg: Box::new(IRExpr::PropAccess {
                 variable: "c".into(),
                 property: "amount".into(),
@@ -1012,21 +1016,35 @@ fn saved_block_tree_preserves_spec_signature_and_both_cast_roots() {
 #[test]
 fn saved_blocks_refuse_spec_signature_and_cast_drift_before_reading_rows() {
     use omnigraph_compiler::ir::BlockAggregateExpr;
+    use omnigraph_compiler::query::ast::AggFunc;
     use omnigraph_planner::{Accumulator, AggregateSpec, Overflow};
-    for wrong in [
-        None,
-        Some(AggregateSpec {
-            accumulator: Accumulator::Float64,
-            overflow: Overflow::RoundToNearest,
-        }),
-        Some(AggregateSpec {
-            accumulator: Accumulator::ExactInteger,
-            overflow: Overflow::Error,
-        }),
-    ] {
-        let mut bound = signed_sum_block();
-        *block_parts(&mut bound).1 = wrong;
-        refuses_block_before_execution(&bound);
+    // An integer `sum` and `avg` both record the exact total; `float64` is
+    // what a plan saved before either did records.
+    for func in [AggFunc::Sum, AggFunc::Avg] {
+        let mut bound = signed_block(func);
+        assert_eq!(
+            *block_parts(&mut bound).1,
+            Some(AggregateSpec {
+                accumulator: Accumulator::ExactInteger,
+                overflow: Overflow::RoundToNearest,
+            }),
+            "{func}"
+        );
+        for wrong in [
+            None,
+            Some(AggregateSpec {
+                accumulator: Accumulator::Float64,
+                overflow: Overflow::RoundToNearest,
+            }),
+            Some(AggregateSpec {
+                accumulator: Accumulator::ExactInteger,
+                overflow: Overflow::Error,
+            }),
+        ] {
+            let mut bound = signed_block(func);
+            *block_parts(&mut bound).1 = wrong;
+            refuses_block_before_execution(&bound);
+        }
     }
     for argument in [true, false] {
         let mut bound = signed_sum_block();

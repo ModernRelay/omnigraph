@@ -250,6 +250,71 @@ fn stored_writer_specimens() {
     }
 }
 
+const MEAN: &str = r#"query q() {
+    match { $d: Doc }
+    return { avg($d.year) as mean }
+}"#;
+
+/// Two envelopes earlier binaries saved under semantics version 4, kept as
+/// they were written, over this module's schema with table versions 1:
+/// `MEAN` by main at aa017ec28194c63413a16ead006d9394a52d08d1, and
+/// `FILTERED` by 373d745aa4187bc0384d512dfe7498657ae4bdaf, the version's
+/// writer specimen until the version was retired.
+///
+/// Both ask for the query again at the header, before the plan is read. The
+/// version is what decides: relabelled as current, the mean's plan is what
+/// acceptance calls invalid evidence, since it records the `F64` accumulator
+/// an integer `avg` no longer has, and the filter's plan, which no change
+/// touched, is accepted whole. A changed number refuses that one too.
+#[test]
+fn a_semantics_4_envelope_asks_for_the_query_again_whatever_its_plan() {
+    let relabelled = |saved: &[u8]| {
+        let mut value: serde_json::Value = serde_json::from_slice(saved).unwrap();
+        assert_eq!(value["replay_version"], 2);
+        assert_eq!(value["rules_version"], 2);
+        assert_eq!(value["semantics_version"], 4);
+        assert_eq!(value["plan"]["bound_plan_version"], 12);
+        value["semantics_version"] = SEMANTICS_VERSION.into();
+        decode_replay(
+            &serde_json::to_vec(&value).unwrap(),
+            ValidationLimits::DEFAULT,
+        )
+        .unwrap()
+    };
+    let mean: &[u8] = include_bytes!("../../tests/fixtures/replay/semantics-v4-integer-mean.json");
+    let filter: &[u8] = include_bytes!("../../tests/fixtures/replay/semantics-v4-filtered.json");
+    for (bytes, source) in [(mean, MEAN), (filter, FILTERED)] {
+        let refusal = decode_replay(bytes, ValidationLimits::DEFAULT).unwrap_err();
+        assert!(
+            matches!(&refusal, ReplayRefusal::ReplanRequired { reason }
+                if reason.contains("semantics_version")
+                    && reason.contains("version 4")
+                    && reason.contains("resubmit the query")),
+            "{refusal:?}"
+        );
+        assert_eq!(relabelled(bytes).query.source, source);
+    }
+
+    let fixture = Fixture::new(MEAN, &[]);
+    let refusal = accept_replay(relabelled(mean), &fixture.input()).unwrap_err();
+    assert!(
+        matches!(&refusal, ReplayRefusal::InvalidEvidence { reason }
+            if reason.contains("aggregate spec") && reason.contains("Float64")),
+        "{refusal:?}"
+    );
+    fixture
+        .accept(fixture.plan())
+        .expect("the query planned again is accepted");
+
+    let fixture = filtered();
+    let fresh = fixture.accept(fixture.plan()).unwrap().bind(ValueTable {
+        params: Arc::new(fixture.params.clone()),
+        ..ValueTable::default()
+    });
+    let accepted = accept_replay(relabelled(filter), &fixture.input()).unwrap();
+    assert_eq!(accepted.bound(), fresh.bound());
+}
+
 #[test]
 fn the_planned_plans_are_accepted() {
     for fixture in [filtered(), ranked()] {

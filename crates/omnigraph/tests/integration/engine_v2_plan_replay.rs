@@ -525,6 +525,10 @@ query sum_ages() {
     match { $p: Person }
     return { sum($p.age) as total }
 }
+query mean_age() {
+    match { $p: Person }
+    return { avg($p.age) as total }
+}
 "#;
 
 const DOC_SCHEMA: &str = r#"
@@ -1580,54 +1584,58 @@ async fn the_skip_shapes_and_the_aggregate_replay() {
         replayed(&db, PEOPLE_QUERIES, "count_by_age", &ParamMap::new()).await;
     assert_eq!(result.len(), 3);
     assert!(rows.iter().any(|row| row["operator"] == "AggregateExec"));
-    let Replayed {
-        result,
-        plan,
-        envelope,
-        ..
-    } = replayed(&db, PEOPLE_QUERIES, "sum_ages", &ParamMap::new()).await;
-    assert_eq!(result, vec![serde_json::json!({"total": 120.0})]);
-    let explain = plan.plan.to_json();
-    assert_eq!(
-        explain["aggregates"][0],
-        serde_json::json!({
-            "column": "total", "func": "sum", "distinct": false, "input": "I64", "accumulator": "exact_integer",
-            "overflow": "round_to_nearest", "result": "F64?"
-        })
-    );
-    let encoded = serde_json::to_value(plan).unwrap();
-    for (label, replacement) in [
-        (
-            "wrong accumulator",
-            serde_json::json!([{"accumulator":"float64","overflow":"round_to_nearest"}]),
-        ),
-        (
-            "wrong overflow",
-            serde_json::json!([{"accumulator":"exact_integer","overflow":"error"}]),
-        ),
-        ("missing spec", serde_json::json!([null])),
-        ("missing slot", serde_json::json!([])),
-        ("extra slot", serde_json::json!([null, null])),
-    ] {
-        let mut altered = encoded.clone();
-        let node = altered["body"]["plan"]["slots"]
-            .as_array_mut()
-            .unwrap()
-            .iter_mut()
-            .find(|node| node["node"] == "Aggregate")
-            .unwrap();
-        node["aggregates"] = replacement;
-        let error = match db
-            .replay_bound_plan("main", &with_plan(&envelope, altered))
-            .await
-        {
-            Err(error) => error,
-            Ok(_) => panic!("{label}: malformed aggregate specification replayed"),
-        };
-        assert!(
-            error.to_string().contains("aggregate specification"),
-            "{label}: {error}"
+    // An integer `sum` and `avg` record the same exact accumulator; a saved
+    // plan that records another one for either is refused, never replayed.
+    for (query, func, value) in [("sum_ages", "sum", 120.0), ("mean_age", "avg", 40.0)] {
+        let Replayed {
+            result,
+            plan,
+            envelope,
+            ..
+        } = replayed(&db, PEOPLE_QUERIES, query, &ParamMap::new()).await;
+        assert_eq!(result, vec![serde_json::json!({"total": value})]);
+        let explain = plan.plan.to_json();
+        assert_eq!(
+            explain["aggregates"][0],
+            serde_json::json!({
+                "column": "total", "func": func, "distinct": false, "input": "I64", "accumulator": "exact_integer",
+                "overflow": "round_to_nearest", "result": "F64?"
+            })
         );
+        let encoded = serde_json::to_value(plan).unwrap();
+        for (label, replacement) in [
+            (
+                "wrong accumulator",
+                serde_json::json!([{"accumulator":"float64","overflow":"round_to_nearest"}]),
+            ),
+            (
+                "wrong overflow",
+                serde_json::json!([{"accumulator":"exact_integer","overflow":"error"}]),
+            ),
+            ("missing spec", serde_json::json!([null])),
+            ("missing slot", serde_json::json!([])),
+            ("extra slot", serde_json::json!([null, null])),
+        ] {
+            let mut altered = encoded.clone();
+            let node = altered["body"]["plan"]["slots"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|node| node["node"] == "Aggregate")
+                .unwrap();
+            node["aggregates"] = replacement;
+            let error = match db
+                .replay_bound_plan("main", &with_plan(&envelope, altered))
+                .await
+            {
+                Err(error) => error,
+                Ok(_) => panic!("{query}, {label}: malformed aggregate specification replayed"),
+            };
+            assert!(
+                error.to_string().contains("aggregate specification"),
+                "{query}, {label}: {error}"
+            );
+        }
     }
 }
 
@@ -2269,6 +2277,107 @@ async fn an_envelope_of_another_version_asks_for_the_query_again() {
             );
         }
     }
+    // Envelopes earlier binaries saved under semantics version 4, as written
+    // (the planner's `validate` tests name their writers): one whose integer
+    // `avg` the plan records in `F64`, one whose plan no change touched. The
+    // door asks for either query again before it reads the plan, whose table
+    // pins this graph does not hold.
+    for (name, saved) in [
+        (
+            "integer mean",
+            &include_bytes!(
+                "../../../omnigraph-planner/tests/fixtures/replay/semantics-v4-integer-mean.json"
+            )[..],
+        ),
+        (
+            "filter",
+            &include_bytes!(
+                "../../../omnigraph-planner/tests/fixtures/replay/semantics-v4-filtered.json"
+            )[..],
+        ),
+    ] {
+        let error = db
+            .replay_bound_plan(ReadTarget::branch("main"), saved)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name}: the replay must be refused"));
+        assert!(
+            matches!(&error, OmniError::Manifest(manifest)
+                if manifest.kind == omnigraph::error::ManifestErrorKind::Conflict)
+                && error
+                    .to_string()
+                    .contains("plan.semantics version 4 is unsupported for replay")
+                && error.to_string().contains("resubmit the query"),
+            "{name}: {error}"
+        );
+    }
+}
+
+/// An integer mean planned now replays to the rows of its run, ungrouped,
+/// grouped and in a block: the exact total of the three amounts is one,
+/// where a sum in `F64` is zero.
+#[tokio::test]
+async fn an_integer_mean_replays_to_its_exact_quotient() {
+    const SOURCE: &str = r#"query mean() {
+    match { $a: Amount }
+    return { avg($a.amount) as mean, count($a) as n }
+}
+query mean_by_side() {
+    match { $a: Amount }
+    return { $a.side, avg($a.amount) as mean }
+    order { $a.side }
+}
+query sides_whose_mean_is_a_third() {
+    match {
+        $s: Side
+        avg($a.amount) { $a onSide $s } = 0.3333333333333333
+    }
+    return { $s.name }
+}"#;
+    let dir = tempfile::tempdir().unwrap();
+    let db = session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            "node Side { name: String @key }\n\
+             node Amount { key: String @key side: String amount: I64? }\n\
+             edge OnSide: Amount -> Side",
+        )
+        .await
+        .unwrap(),
+    );
+    db.load_jsonl(
+        r#"{"type":"Side","data":{"name":"left"}}
+{"type":"Side","data":{"name":"right"}}
+{"type":"Amount","data":{"key":"a","side":"left","amount":9007199254740993}}
+{"type":"Amount","data":{"key":"b","side":"left","amount":-9007199254740992}}
+{"type":"Amount","data":{"key":"c","side":"left","amount":0}}
+{"type":"Amount","data":{"key":"d","side":"left"}}
+{"type":"Amount","data":{"key":"e","side":"right"}}
+{"edge":"OnSide","from":"a","to":"left"}
+{"edge":"OnSide","from":"b","to":"left"}
+{"edge":"OnSide","from":"c","to":"left"}
+{"edge":"OnSide","from":"d","to":"left"}
+{"edge":"OnSide","from":"e","to":"right"}"#,
+        LoadMode::Overwrite,
+    )
+    .await
+    .unwrap();
+    let db = with_setting(&db, "engine", "v2");
+    let third = 1.0 / 3.0;
+    let Replayed { result, .. } = replayed(&db, SOURCE, "mean", &ParamMap::new()).await;
+    assert_eq!(result, vec![serde_json::json!({"mean": third, "n": 5})]);
+    let Replayed { result, .. } = replayed(&db, SOURCE, "mean_by_side", &ParamMap::new()).await;
+    assert_eq!(
+        result,
+        vec![
+            serde_json::json!({"a.side": "left", "mean": third}),
+            // A side with no amount has no mean: a null cell has no key.
+            serde_json::json!({"a.side": "right"}),
+        ]
+    );
+    let Replayed { result, .. } =
+        replayed(&db, SOURCE, "sides_whose_mean_is_a_third", &ParamMap::new()).await;
+    assert_eq!(result, vec![serde_json::json!({"s.name": "left"})]);
 }
 
 /// A replay re-establishes the full-text coverage its plan records from the
