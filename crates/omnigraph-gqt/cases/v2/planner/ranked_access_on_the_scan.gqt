@@ -1,5 +1,7 @@
 # issue: none
 # notes: A search order is an access path of the ranked binding's scan: the physical Scan row carries `ranked` with the index, the candidates asked for and the scope, and an rrf() plans one scan per arm.
+# notes: From d002, nearest ranks d002, d000, d001. BM25 ranks d000, d001, d002.
+# notes: The first row of the three-row result gets a vector vote only in the wider window.
 # red_on: 2026-09-21, v2-plan-lower-trait working tree: every step failed `expect plan` with `the scan of Doc is not ranked`; ranking rode beside the plan in SearchMode, so no Scan row carried `ranked`.
 
 --- runner
@@ -18,7 +20,7 @@ node Doc {
 --- seed
 {"type":"Doc","data":{"slug":"d000","embedding":[0.0,0.0,0.0,0.0],"text":"needle needle needle needle filler"}}
 {"type":"Doc","data":{"slug":"d001","embedding":[1.0,0.0,0.0,0.0],"text":"needle needle needle filler"}}
-{"type":"Doc","data":{"slug":"d002","embedding":[2.0,0.0,0.0,0.0],"text":"needle needle filler"}}
+{"type":"Doc","data":{"slug":"d002","embedding":[0.0,2.0,0.0,0.0],"text":"needle needle filler"}}
 {"type":"Doc","data":{"slug":"d003","embedding":[3.0,0.0,0.0,0.0],"text":"needle filler"}}
 {"type":"Doc","data":{"slug":"d004","embedding":[4.0,0.0,0.0,0.0],"text":"filler"}}
 
@@ -92,6 +94,44 @@ query fused($q: Vector(4), $t: String) {
 {"d.slug":"d002"}
 --- expect shape
 d.slug: String
+--- expect plan
+scan Doc as $d: ranked nearest fetch 3 diagnostics present
+scan Doc as $d: ranked bm25
+
+--- query
+query narrow_window($q: Vector(4), $t: String) {
+    match { $d: Doc }
+    return { $d.slug, rrf(nearest($d.embedding, $q), bm25($d.text, $t)) as score }
+    order { rrf(nearest($d.embedding, $q), bm25($d.text, $t)) }
+    limit 1
+}
+--- params
+{"q": [0.0, 2.0, 0.0, 0.0], "t": "needle"}
+--- expect ordered
+{"d.slug":"d002","score":0.032266458495966696}
+--- expect shape
+d.slug: String
+score: F64
+--- expect plan
+scan Doc as $d: ranked nearest fetch 1 diagnostics present
+scan Doc as $d: ranked bm25
+
+--- query
+query wide_window($q: Vector(4), $t: String) {
+    match { $d: Doc }
+    return { $d.slug, rrf(nearest($d.embedding, $q), bm25($d.text, $t)) as score }
+    order { rrf(nearest($d.embedding, $q), bm25($d.text, $t)) }
+    limit 3
+}
+--- params
+{"q": [0.0, 2.0, 0.0, 0.0], "t": "needle"}
+--- expect ordered
+{"d.slug":"d000","score":0.03252247488101534}
+{"d.slug":"d002","score":0.032266458495966696}
+{"d.slug":"d001","score":0.03200204813108039}
+--- expect shape
+d.slug: String
+score: F64
 --- expect plan
 scan Doc as $d: ranked nearest fetch 3 diagnostics present
 scan Doc as $d: ranked bm25

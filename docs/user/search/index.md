@@ -22,8 +22,9 @@ from 1 to 4,294,967,295. A supplied null is an error, including a nullable
 parameter that was omitted from the parameter map. Query text and vectors
 must also be non-null; vector elements must convert to finite F32 values.
 
-Filters in the `match` block are applied before ranking, so `limit 10` means the
-top ten matches that satisfy the graph and property filters.
+The final ranking includes only rows that satisfy the `match` block.
+Inside [hybrid ranking](#hybrid-ranking), `limit` also determines how many
+vector candidates can contribute to a score.
 
 A `bm25()` ordering reads every match before applying the final limit. Each
 live text that yields at least one term on the ranked property contributes to
@@ -45,19 +46,10 @@ more than a tenth of the type keeps the full scan. Where the scope is a
 property of the ranked type itself, filter on it directly: the filter then
 sits inside the ranked scan and no traversal is needed.
 
-Full-text rankings inside `rrf()` are
-never bounded this way: each full-text arm scans every matching entity, and
-fusion ranks the entities that satisfy the graph and property filters, so
-bounding an arm could silently drop an entity's contribution and shift fused
-results. When a traversal constrains the ranked variable and the graph shows
-few entities could satisfy it, by its first hop and the destination's filter,
-the full-text arms instead rank only those
-entities (an unbounded, index-served prefilter — results are identical, the
-scan is just smaller); broad traversals keep the full scan. A `nearest()`
-ranking inside `rrf()` is inherently top-k, as vector
-search always is: an entity outside its window adds no vector contribution
-to its fused score, so a traversal that drops the window's top matches can
-shift fused ranks.
+Each full-text arm inside `rrf()` also ranks every matching entity. When a
+traversal's first hop and destination filter narrow the eligible set, the
+full-text arms can use the same prefilter without changing the result.
+Broad traversals keep the full scan.
 
 ## Vector search
 
@@ -207,6 +199,21 @@ different properties of `$d` to give each document one fused score. Ranking
 `$d` in one arm and `$e` in the other fails even if both are `Document`.
 The type checker reports `T59` if a traversal connects them and `T21` otherwise.
 Other variables can still appear in traversals and cross products.
+
+**Changing `limit` can change the winner.** In `rrf()`, each `nearest()`
+arm contributes up to `limit` candidates. Each `bm25()` arm ranks every
+text match. An entity earns `1 / (k + rank)` from each arm that includes
+it, with ranks starting at 1. The optional `k` controls how much each
+rank contributes to the score. It does not set the candidate count.
+
+Suppose BM25 ranks A, B, C and vector search ranks C, A, B. With `limit 1`,
+only C earns a vector contribution, so C wins. With `limit 3`, A earns
+both a first-place text score and a second-place vector score, so A wins.
+This can happen even with exhaustive vector search.
+
+To show a preview followed by more results, run the query once with the
+largest limit you need. Display the first rows of that result and keep
+the rest for later pages.
 
 Search results sort by score, including through multi-hop traversals, with
 secondary keys and the entity-id tie-break applied after the score. A fused
