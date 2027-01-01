@@ -3355,6 +3355,14 @@ query fused($q: String) {
     order { rrf(bm25($d.text, $q), bm25($d.text, "delta gamma")) }
     limit 100
 }
+query matching($q: String) {
+    match { $d: Doc search($d.text, $q) }
+    return { $d.slug }
+}
+query fuzzy_terms($q: String, $k: I64) {
+    match { $d: Doc fuzzy($d.text, $q, $k) }
+    return { $d.slug }
+}
 "#;
 
 const LIVE_CORPUS_MUTATIONS: &str = r#"
@@ -3575,5 +3583,184 @@ async fn bm25_scores_do_not_change_when_the_index_is_rebuilt() {
             db.optimize_as(None, Default::default()).await.unwrap();
         }
         compare(&db, steps.len() + at, &slug).await;
+    }
+}
+
+/// Rebuilding an index cannot catch a tokenizer or scoring change shared by
+/// both plans. Start from recorded terms and compute the answers independently.
+// contract: E7
+#[tokio::test]
+#[serial]
+async fn lexical_answers_follow_the_recorded_terms_across_index_coverage() {
+    use std::collections::BTreeMap;
+
+    use arrow_array::{cast::AsArray, types::Float32Type};
+    use omnigraph::db::IndexState;
+
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        cases: Vec<(String, Vec<String>)>,
+    }
+
+    // Full edit distance over scalar values, without the predicate's pruning.
+    fn distance(a: &str, b: &str) -> usize {
+        let b: Vec<_> = b.chars().collect();
+        let mut prev: Vec<_> = (0..=b.len()).collect();
+        for (i, c) in a.chars().enumerate() {
+            let mut row = vec![i + 1];
+            for (j, other) in b.iter().enumerate() {
+                let replace = prev[j] + usize::from(c != *other);
+                row.push(replace.min(row[j] + 1).min(prev[j + 1] + 1));
+            }
+            prev = row;
+        }
+        prev[b.len()]
+    }
+
+    // Every input is both a stored text and a query. A term can contain a
+    // space, and a term repeated in a query contributes once per occurrence.
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../omnigraph-core/fixtures/fts_analyzer_terms.json"
+    ))
+    .unwrap();
+    let slug = |at| format!("d{at}");
+    let mut docs = BTreeMap::new();
+    let mut seed = String::new();
+    for (at, (text, terms)) in fixture.cases.iter().enumerate() {
+        let slug = slug(at);
+        let row = serde_json::json!({
+            "type": "Doc",
+            "data": {"slug": slug, "text": text, "n": 0}
+        });
+        seed.push_str(&row.to_string());
+        seed.push('\n');
+        if !terms.is_empty() {
+            docs.insert(slug, terms);
+        }
+    }
+    seed.push_str(r#"{"type":"Doc","data":{"slug":"absent","text":null,"n":0}}"#);
+
+    let n = docs.len() as f64;
+    let mean = docs.values().map(|doc| doc.len()).sum::<usize>() as f64 / n;
+    let mut cases = Vec::new();
+    for (text, query) in &fixture.cases {
+        let mut hits: [Vec<&str>; 3] = Default::default();
+        let mut ranked = Vec::new();
+        for (slug, doc) in &docs {
+            let edits = doc
+                .iter()
+                .flat_map(|t| query.iter().map(move |q| distance(t, q)))
+                .min();
+            for (budget, matches) in hits.iter_mut().enumerate() {
+                if edits.is_some_and(|d| d <= budget) {
+                    matches.push(slug.as_str());
+                }
+            }
+            if edits != Some(0) {
+                continue;
+            }
+            let norm = 1.2 * (0.25 + 0.75 * doc.len() as f64 / mean);
+            let score = query
+                .iter()
+                .map(|term| {
+                    let df = docs.values().filter(|d| d.contains(term)).count() as f64;
+                    let tf = doc.iter().filter(|t| *t == term).count() as f64;
+                    ((n + 1.0) / (df + 0.5)).ln() * 2.2 * tf / (tf + norm)
+                })
+                .sum::<f64>();
+            ranked.push((slug.as_str(), score));
+        }
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        cases.push((text, hits, ranked));
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let db = session(Omnigraph::init(uri, LIVE_CORPUS_SCHEMA).await.unwrap());
+    db.load_jsonl(&seed, LoadMode::Overwrite).await.unwrap();
+
+    let mut scanned = Vec::new();
+    for state in [
+        IndexState::Missing,
+        IndexState::Lagging,
+        IndexState::Current,
+    ] {
+        if state == IndexState::Lagging {
+            // Train on an older value, then restore the document outside the
+            // index. The reader must ignore stale postings and statistics.
+            let original = "Hello WORLD hello World";
+            let at = fixture
+                .cases
+                .iter()
+                .position(|(text, _)| text == original)
+                .unwrap();
+            let key = slug(at);
+            let rewrite = |text| params(&[("$slug", &key), ("$text", text)]);
+            mutate_main(&db, LIVE_CORPUS_MUTATIONS, "rewrite", &rewrite("not once"))
+                .await
+                .unwrap();
+            db.ensure_indices_as(None).await.unwrap();
+            mutate_main(&db, LIVE_CORPUS_MUTATIONS, "rewrite", &rewrite(original))
+                .await
+                .unwrap();
+        } else if state == IndexState::Current {
+            db.rebuild_full_text_indices_on_as("main", None)
+                .await
+                .unwrap();
+        }
+        let report = db.index_status("main", None).await.unwrap();
+        let index = report
+            .indexes
+            .iter()
+            .find(|index| index.property == "text")
+            .unwrap();
+        assert_eq!(index.state, state, "{index:?}");
+        let total = fixture.cases.len() as u64 + 1;
+        let covered = index.entities_indexed.unwrap();
+        assert_eq!(covered + index.entities_unindexed.unwrap(), total);
+        assert_eq!(covered == 0, state == IndexState::Missing, "{index:?}");
+        assert_eq!(covered == total, state == IndexState::Current, "{index:?}");
+
+        for (i, (text, hits, ranked)) in cases.iter().enumerate() {
+            let context = format!("{state:?} {text:?}");
+            let args = params(&[("$q", text)]);
+            let matches = query_main(&db, LIVE_CORPUS_QUERIES, "matching", &args)
+                .await
+                .unwrap();
+            assert_eq!(first_column_sorted(&matches), hits[0], "search {context}");
+            for (budget, expected) in hits.iter().enumerate() {
+                let args = mixed_params(&[("$q", text)], &[("$k", budget as i64)]);
+                let found = query_main(&db, LIVE_CORPUS_QUERIES, "fuzzy_terms", &args)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    &first_column_sorted(&found),
+                    expected,
+                    "fuzzy {budget} {context}"
+                );
+            }
+            let result = query_main(&db, LIVE_CORPUS_QUERIES, "plain", &args)
+                .await
+                .unwrap();
+            let batch = result.concat_batches().unwrap();
+            // Allow F32 rounding against the formula, none between plans.
+            if state != IndexState::Missing {
+                assert_eq!(batch.columns(), scanned[i], "bm25 {context}");
+                continue;
+            }
+            let slugs = batch.column(0).as_string::<i32>();
+            let scores = batch.column(1).as_primitive::<Float32Type>();
+            assert_eq!(batch.num_rows(), ranked.len(), "bm25 {context}");
+            assert_eq!(scores.null_count(), 0);
+            for (at, &(slug, expected)) in ranked.iter().enumerate() {
+                assert_eq!(slugs.value(at), slug, "bm25 rank {at} {context}");
+                let actual = f64::from(scores.value(at));
+                assert!(
+                    (actual - expected).abs() <= expected * 2e-6,
+                    "bm25 {slug} {context}: {actual} != {expected}"
+                );
+            }
+            scanned.push(batch.columns().to_vec());
+        }
     }
 }
