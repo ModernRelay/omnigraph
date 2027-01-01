@@ -320,6 +320,7 @@ fn a_hash_join_lowers_its_probe_then_its_build_scan_then_itself() {
         build,
         binding: "d".to_string(),
         fallback: Some(omnigraph_planner::AccessPath::IdLookup),
+        stream_build: false,
     });
     plan.set_root(join);
 
@@ -347,6 +348,7 @@ fn a_hash_join_whose_build_is_not_a_table_scan_refuses_the_lowering() {
         build,
         binding: "d".to_string(),
         fallback: None,
+        stream_build: false,
     });
     plan.set_root(join);
 

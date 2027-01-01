@@ -1046,6 +1046,152 @@ async fn underestimated_hash_build_retries_id_lookup() {
     );
 }
 
+#[tokio::test]
+#[serial]
+async fn selective_anchor_fanout_reads_the_destination_once_issue_1432() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = session(
+        Omnigraph::init(
+            dir.path().to_str().unwrap(),
+            r#"
+            node Filing { accession: String @key }
+            node Holding { holding_id: String @key  note: String }
+            edge InFiling: Holding -> Filing { @key(@src, @dst) }
+            "#,
+        )
+        .await
+        .unwrap(),
+    );
+    let mut filings = Vec::with_capacity(16);
+    for f in 0..16usize {
+        filings.push(
+            serde_json::json!({
+                "type": "Filing",
+                "data": { "accession": format!("f{f:02}") }
+            })
+            .to_string(),
+        );
+    }
+    db.load_jsonl(&filings.join("\n"), LoadMode::Replace)
+        .await
+        .unwrap();
+    for chunk_start in (0..16_384usize).step_by(8_192) {
+        let mut batch = Vec::with_capacity(8_192);
+        for h in chunk_start..(chunk_start + 8_192) {
+            let mut x = (h as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBF58_476D_1CE4_E5B9;
+            let mut note = String::with_capacity(256);
+            for _ in 0..16 {
+                x ^= x >> 30;
+                x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                x ^= x >> 27;
+                note.push_str(&format!("{x:016x}"));
+            }
+            batch.push(
+                serde_json::json!({
+                    "type": "Holding",
+                    "data": { "holding_id": format!("h{h:05}"), "note": note }
+                })
+                .to_string(),
+            );
+        }
+        db.load_jsonl(&batch.join("\n"), LoadMode::Append)
+            .await
+            .unwrap();
+    }
+    for chunk_start in (0..16_384usize).step_by(8_192) {
+        let mut batch = Vec::with_capacity(8_192);
+        for h in chunk_start..(chunk_start + 8_192) {
+            let f = h % 16;
+            batch.push(
+                serde_json::json!({
+                    "edge": "InFiling",
+                    "from": format!("h{h:05}"),
+                    "to": format!("f{f:02}")
+                })
+                .to_string(),
+            );
+        }
+        db.load_jsonl(&batch.join("\n"), LoadMode::Append)
+            .await
+            .unwrap();
+    }
+    db.optimize_as(None, omnigraph::db::OptimizeRequest::default())
+        .await
+        .unwrap();
+
+    let v2 = with_setting(&db, "engine", "v2");
+    let query = r#"query holdings_for_filings() {
+        match {
+            $f: Filing
+            $f.accession < "f12"
+            $h inFiling $f
+            $h.note != ""
+        }
+        return { count($h) as n }
+    }"#;
+    let limit = 8 * MIB;
+    let explain = with_query_memory_limit(
+        limit,
+        v2.explain_query("main", query, "holdings_for_filings", &params(&[])),
+    )
+    .await
+    .unwrap();
+    let mut pending = vec![&explain["physical_plan"]];
+    let mut saw_stream_build = false;
+    while let Some(node) = pending.pop() {
+        assert_ne!(node["id_restriction"], "input", "{explain}");
+        if node["node"] == "HashJoin" {
+            assert_eq!(node["stream_build"], true, "{explain}");
+            assert!(node["fallback"].is_null(), "{explain}");
+            saw_stream_build = true;
+        }
+        pending.extend(node["inputs"].as_array().into_iter().flatten());
+    }
+    assert!(saw_stream_build, "{explain}");
+
+    let probes = QueryMemoryProbes::default();
+    let run = with_query_memory_probes(
+        probes.clone(),
+        with_query_memory_limit(
+            limit,
+            v2.query_inspected(
+                ReadTarget::branch("main"),
+                query,
+                "holdings_for_filings",
+                &params(&[]),
+            ),
+        ),
+    )
+    .await
+    .unwrap();
+    let batch = run.result.concat_batches().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(
+        batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .unwrap()
+            .value(0),
+        12_288
+    );
+    let report = serde_json::to_value(&run.report).unwrap();
+    let switches = report["switches"].as_array().unwrap();
+    assert!(
+        switches.iter().all(|c| c["switch"] != "build_refused"),
+        "must not fall back to per-slice id_lookup: {switches:?}"
+    );
+    let sides: Vec<&serde_json::Value> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["operator"] == "HashJoinExec")
+        .map(|row| &row["attempts"][0]["ran"])
+        .collect();
+    assert_eq!(sides, [&serde_json::json!("hash_join")]);
+    assert_released(&probes);
+}
+
 /// A source payload is repeated by fanout before an aggregate discards it.
 /// GQT cannot impose the pool that distinguishes bounded output batches.
 #[tokio::test]

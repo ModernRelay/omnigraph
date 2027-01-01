@@ -45,6 +45,7 @@ fn multi_input_samples(plan: &mut PhysicalPlan) -> Vec<PhysicalNode> {
             build: b,
             binding: "d".to_string(),
             fallback: None,
+            stream_build: false,
         },
         PhysicalNode::SortMergeJoin {
             left: c,

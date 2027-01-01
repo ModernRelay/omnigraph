@@ -248,6 +248,8 @@ pub enum NodeMirror {
         build: NodeId,
         binding: String,
         fallback: Option<AccessPath>,
+        #[serde(default)]
+        stream_build: bool,
     },
     HydrateByAddress {
         input: NodeId,
@@ -422,11 +424,13 @@ impl From<&PhysicalNode> for NodeMirror {
                 build,
                 binding,
                 fallback,
+                stream_build,
             } => Self::HashJoin {
                 probe: *probe,
                 build: *build,
                 binding: binding.clone(),
                 fallback: *fallback,
+                stream_build: *stream_build,
             },
             PhysicalNode::HydrateByAddress { input, side } => Self::HydrateByAddress {
                 input: *input,
@@ -670,11 +674,13 @@ impl TryFrom<NodeMirror> for PhysicalNode {
                 build,
                 binding,
                 fallback,
+                stream_build,
             } => Self::HashJoin {
                 probe,
                 build,
                 binding,
                 fallback,
+                stream_build,
             },
             NodeMirror::HydrateByAddress { input, side } => Self::HydrateByAddress { input, side },
             NodeMirror::HydrateColumns { input, bindings } => {

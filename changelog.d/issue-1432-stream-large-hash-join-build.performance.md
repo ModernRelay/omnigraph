@@ -1,0 +1,1 @@
+- Stream large `HashJoin` destination builds against chunked traversal keys (`stream_build`) instead of falling back to per-slice `id_lookup` scans.
