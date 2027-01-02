@@ -1,0 +1,199 @@
+# issue: 1430
+# red_on: 6d2d2de0
+# notes: An update that assigns the values its rows already hold publishes no commit and still counts
+# notes: the rows it matched. Every step under `if_commit: $seeded` passes only while no earlier one
+# notes: moved the head. Doc's unassigned Blob takes the column-patch path and Plain the whole-row one;
+# notes: two statements on one type read the rows earlier ones staged. A null equals a null, `-0.0`
+# notes: differs from `0.0`, and a list or vector differs in one element. An update that changes some of
+# notes: its rows publishes, and one that breaks a constraint is refused beside a row it leaves unchanged.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+  - target: omnigraph-engine-dst
+    storage: in-memory-object-store
+    seeds: [0]
+  - target: omnigraph-server
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    n: I32?
+    big: U64?
+    x: F64?
+    on: Bool?
+    day: Date?
+    at: DateTime?
+    tags: [String]?
+    counts: [I32]?
+    emb: Vector(3)?
+    note: String?
+    code: String? @unique
+    content: Blob?
+    @range(n, 0..100)
+}
+
+node Plain {
+    slug: String @key
+    n: I32?
+    x: F32?
+    tags: [String]?
+    emb: Vector(3)?
+    note: String?
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"d1","n":1,"big":9007199254740993,"x":0.0,"on":true,"day":"2024-01-02","at":"2024-01-02T03:04:05.678Z","tags":["a","b"],"counts":[1,2],"emb":[1.0,2.0,3.0],"code":"c1","content":"base64:AAEC"}}
+{"type":"Doc","data":{"slug":"d2","n":2,"code":"c2"}}
+{"type":"Plain","data":{"slug":"p1","n":1,"x":0.5,"tags":["a"],"emb":[1.0,2.0,3.0]}}
+
+--- mutate
+query seeded() {
+    insert Plain { slug: "p2", n: 2 }
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $seeded
+
+--- mutate if_commit: $seeded
+query same_scalars() {
+    update Doc set { n: 1, big: 9007199254740993, x: 0.0, on: true, day: date("2024-01-02"), at: datetime("2024-01-02T03:04:05.678Z") } where slug = "d1"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate if_commit: $seeded
+query same_lists_and_vector($none: String?) {
+    update Doc set { tags: ["a", "b"], counts: [1, 2], emb: [1.0, 2.0, 3.0], note: $none } where slug = "d1"
+}
+
+--- params
+{}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate if_commit: $seeded
+query same_whole_row($none: String?) {
+    update Plain set { n: 1, x: 0.5, tags: ["a"], emb: [1.0, 2.0, 3.0], note: $none } where slug = "p1"
+}
+
+--- params
+{}
+
+--- expect affected: nodes=1 edges=0
+
+--- mutate if_commit: $seeded
+query same_in_two_statements() {
+    update Doc set { n: 1 } where slug = "d1"
+    update Doc set { n: 2 } where slug = "d2"
+    update Plain set { n: 2 } where slug = "p2"
+}
+
+--- expect affected: nodes=3 edges=0
+
+--- mutate if_commit: $seeded
+query unique_beside_an_unchanged_row() {
+    update Doc set { code: "c1" } where n >= 1
+}
+
+--- expect error: unique
+
+--- mutate if_commit: $seeded
+query out_of_range() {
+    update Doc set { n: 101 } where slug = "d1"
+}
+
+--- expect error: range
+
+--- mutate if_commit: $seeded
+query negative_zero() {
+    update Doc set { x: -0.0 } where slug = "d1"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $zero
+
+--- mutate if_commit: $seeded
+query after_a_change() {
+    update Doc set { x: -0.0 } where slug = "d1"
+}
+
+--- expect error: precondition failed on branch 'main'
+
+--- mutate if_commit: $zero
+query some_rows_change() {
+    update Doc set { n: 1 } where n >= 1
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- bind commit $some
+
+--- mutate if_commit: $some
+query no_row_changes() {
+    update Doc set { n: 1 } where n >= 1
+}
+
+--- expect affected: nodes=2 edges=0
+
+--- mutate if_commit: $some
+query one_element() {
+    update Plain set { tags: ["b"], emb: [1.0, 2.0, 4.0] } where slug = "p1"
+}
+
+--- expect affected: nodes=1 edges=0
+
+--- bind commit $element
+
+--- mutate if_commit: $element
+query staged_then_unchanged() {
+    insert Plain { slug: "p3", n: 3 }
+    update Plain set { n: 3 } where slug = "p3"
+    update Plain set { n: 4 } where slug = "p1"
+    update Plain set { n: 4 } where slug = "p1"
+}
+
+--- expect affected: nodes=4 edges=0
+
+--- bind commit $staged
+
+--- query
+query docs() {
+    match { $d: Doc }
+    return { $d.slug, $d.n, $d.x, $d.tags, $d.emb, $d.code }
+}
+
+--- expect unordered
+{"d.slug": "d1", "d.n": 1, "d.x": 0.0, "d.tags": ["a", "b"], "d.emb": [1.0, 2.0, 3.0], "d.code": "c1"}
+{"d.slug": "d2", "d.n": 1, "d.code": "c2"}
+
+--- expect shape
+d.slug: String
+d.n: I32?
+d.x: F64?
+d.tags: [String]?
+d.emb: Vector(3)?
+d.code: String?
+
+--- query
+query plains() {
+    match { $p: Plain }
+    return { $p.slug, $p.n, $p.x, $p.tags, $p.emb }
+}
+
+--- expect unordered
+{"p.slug": "p1", "p.n": 4, "p.x": 0.5, "p.tags": ["b"], "p.emb": [1.0, 2.0, 4.0]}
+{"p.slug": "p2", "p.n": 2}
+{"p.slug": "p3", "p.n": 3}
+
+--- expect shape
+p.slug: String
+p.n: I32?
+p.x: F32?
+p.tags: [String]?
+p.emb: Vector(3)?

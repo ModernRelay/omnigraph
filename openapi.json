@@ -11203,7 +11203,7 @@
           "mutations"
         ],
         "summary": "Apply a GQ mutation to a branch (canonical mutation endpoint).",
-        "description": "Writes to the named `branch` (defaults to `main`). Mutations are atomic\nper call and produce a new commit. Returns counts of nodes and edges\naffected. **Destructive**: on success the branch is updated; rejected\nmutations may still acquire locks briefly. Returns 409 when the prepared\nwrite authority changes before effects.\n\nConditional callers use `POST /mutate/if-graph-commit`, which requires and\nvalidates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.\n\n`from` names the branch a missing `branch` is created from before the\nmutation runs on it. The create and the write are two steps: the answer's\n`branch_created` says whether this request created the branch. After the\ncreate a typed refusal reports `effects: partial` and any other failure\n`unknown`. A request that names `from` and a `branch` other than `main`\nneeds `branch_create` from it to `branch`, whether or not `branch` exists.\nWithout `from`, a missing `branch` is a 404, which for a mutation that\npublishes to its branch ends with a hint to pass `from`.\n\nPairs with `POST /query` (read-only).\n\nThe GQ statements `branch create`, `branch delete`, and `branch merge`\n(grammar: `BranchStmt` in `omnigraph-compiler`) are also served\nhere, with no `branch`, `name`, or `params`: each runs the handler body\nof its `/branches` route (same Cedar action, admission check, and errors,\nincluding the 409 of a conflicting merge) and answers a `ChangeOutput`\nwhose `outcome` names the effect. `branch list` and the branch control\nreads (`branch diff`, `branch merge-base`, `branch merge … dry run`) are\nrejected with 400; send them to `POST /query`.",
+        "description": "Writes to the named `branch` (defaults to `main`). A mutation is atomic\nper call and makes at most one graph content commit.\n\nThe counts are the nodes and edges its statements wrote, matched or\nremoved. An `update` counts every node it matched, including one that\nalready holds the assigned values.\n\n`commit` is the content commit the mutation made, or `null` when it made\nnone. For example, a mutation that only updates nodes to the values they\nalready hold, and assigns no Blob, makes none. So a count can be positive\nbeside `commit: null`. A commit does not mean that a value changed: an\n`upsert` of the stored values makes one, and so does an `update` that\nassigns a Blob.\n\n`commit.kind` says where the commit is. Only a `published` commit is on\nthe branch. A mutation declared `as commit` or `as unattached branch`\nmakes a commit on no branch.\n\n**Destructive**: a `published` commit moves the branch. Rejected\nmutations may still acquire locks briefly. Returns 409 when the prepared\nwrite authority changes before effects.\n\nConditional callers use `POST /mutate/if-graph-commit`, which requires and\nvalidates `Omnigraph-If-Graph-Commit`. This endpoint rejects that header.\n\n`from` names the branch a missing `branch` is created from before the\nmutation runs on it. The create and the write are two steps: the answer's\n`branch_created` says whether this request created the branch. A created\nbranch stays when the mutation then makes no commit, and the answer is\n`branch_created: true` beside `commit: null`. After the\ncreate a typed refusal reports `effects: partial` and any other failure\n`unknown`. A request that names `from` and a `branch` other than `main`\nneeds `branch_create` from it to `branch`, whether or not `branch` exists.\nWithout `from`, a missing `branch` is a 404, which for a mutation that\npublishes to its branch ends with a hint to pass `from`.\n\nPairs with `POST /query` (read-only).\n\nThe GQ statements `branch create`, `branch delete`, and `branch merge`\n(grammar: `BranchStmt` in `omnigraph-compiler`) are also served\nhere, with no `branch`, `name`, or `params`: each runs the handler body\nof its `/branches` route (same Cedar action, admission check, and errors,\nincluding the 409 of a conflicting merge) and answers a `ChangeOutput`\nwhose `outcome` names the effect. `branch list` and the branch control\nreads (`branch diff`, `branch merge-base`, `branch merge … dry run`) are\nrejected with 400; send them to `POST /query`.",
         "operationId": "mutate",
         "parameters": [
           {
@@ -16185,12 +16185,12 @@
           },
           "affected_edges": {
             "type": "integer",
-            "description": "Edges the mutation touched, under the `affected_nodes` rule.",
+            "description": "Edges the mutation's statements wrote or removed, including the edges\nof a deleted node, under the `affected_nodes` rule.",
             "minimum": 0
           },
           "affected_nodes": {
             "type": "integer",
-            "description": "Nodes the mutation touched. Not reported for a branch statement,\nwhich moves refs, not nodes or edges: `0` whenever `outcome` is present.",
+            "description": "Nodes the mutation's statements wrote, matched or removed. An `update`\ncounts every node it matched, including one that already held the\nassigned values. The count is not evidence of a changed value or of a\ncommit. Not reported for a branch statement, which moves refs, not\nnodes or edges: `0` whenever `outcome` is present.",
             "minimum": 0
           },
           "base_branch": {
@@ -16209,7 +16209,7 @@
               "boolean",
               "null"
             ],
-            "description": "Whether this mutation created `branch` from `base_branch` before it\nwrote. On a mutation's answer always, on a statement's answer never."
+            "description": "Whether this mutation created `branch` from `base_branch` before it\nwrote. It does not depend on `commit`: a mutation that creates the\nbranch and then makes no commit answers `true` beside `commit: null`.\nOn a mutation's answer always, on a statement's answer never."
           },
           "commit": {
             "oneOf": [
@@ -16218,7 +16218,7 @@
               },
               {
                 "$ref": "#/components/schemas/CommitOutput",
-                "description": "This write's own publication, including for a fast-forward merge.\nAlways present on the wire; `null` for branch creation, deletion, or\nan already-up-to-date merge, which publish no graph content commit."
+                "description": "This write's own graph content commit, including for a fast-forward\nmerge, or `null` when it made none. Always present on the wire.\n`kind` says where the commit is: `published` is on `branch`,\n`unpublished` (a write `as commit`) and `unattached` (a write\n`as unattached branch`) are on no branch.\n\nThe field answers one question: was a content commit made. It is\n`null`, for example, for a mutation that only updates nodes to the\nvalues they already hold and assigns no Blob, for a branch creation\nand for a `commit drop`. A commit does not mean that a value changed:\nan `upsert` of the values a node already holds makes one. A `null`\ndoes not mean that nothing happened: read `branch_created` and\n`outcome`."
               }
             ]
           },

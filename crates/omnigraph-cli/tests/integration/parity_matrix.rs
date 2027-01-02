@@ -1809,6 +1809,190 @@ fn parity_blob_put_and_clear_share_receipts_and_refusals() {
     assert_eq!(parse_stdout_json(&local)["disposition"]["effects"], "none");
 }
 
+/// A mutation's receipt on both arms, as JSON and as the human lines. Four
+/// facts stay apart: the counts are the nodes the statements matched or
+/// wrote, `commit` is the content commit the mutation made or `null`, the
+/// commit's kind says whether it is on the branch, and `branch_created` says
+/// whether the mutation created its branch. Which nodes an update leaves
+/// unchanged is decided in
+/// `issue_1430_unchanged_update_publishes_no_commit.gqt`.
+// contract: E4, write.changes
+#[test]
+fn parity_mutation_receipts_state_counts_and_publication_apart_issue_1430() {
+    const SET_NOTE: &str = "query q($title: String, $other: String, $note: String) { update Document set { note: $note } where title = $title or title = $other }";
+    const SET_CONTENT: &str = "query q($title: String, $c: Blob) { update Document set { content: $c } where title = $title }";
+    const PROPOSE_NOTE: &str = "query q($title: String, $note: String) as commit { update Document set { note: $note } where title = $title }";
+    const DETACH_NOTE: &str = "query q($title: String, $note: String) as unattached branch { update Document set { note: $note } where title = $title }";
+    const README_UNCHANGED: &str = r#"{"title":"readme","other":"readme","note":"managed"}"#;
+    const README_BYTES: &str = r#"{"title":"readme","c":"base64:AAECAwT/"}"#;
+    const PEER_NOTE: &str = r#"{"title":"peer","note":"proposed"}"#;
+
+    /// One mutation, run once for `--json` and once for the human lines. A row
+    /// that changes a value names a fresh one per run, and a row with `from`
+    /// names a fresh branch per run, created from `main`.
+    struct Row {
+        case: &'static str,
+        source: &'static str,
+        params: [&'static str; 2],
+        from: Option<[&'static str; 2]>,
+        matched: u64,
+        commit_kind: Option<&'static str>,
+    }
+    let row = |case, source, params, matched, commit_kind| Row {
+        case,
+        source,
+        params,
+        from: None,
+        matched,
+        commit_kind,
+    };
+    let rows = [
+        row(
+            "no node matches",
+            SET_NOTE,
+            [r#"{"title":"nobody","other":"nobody","note":"x"}"#; 2],
+            0,
+            None,
+        ),
+        row(
+            "the matched node already holds the value",
+            SET_NOTE,
+            [README_UNCHANGED; 2],
+            1,
+            None,
+        ),
+        Row {
+            from: Some(["created-json", "created-human"]),
+            ..row(
+                "the branch is created and no commit is made",
+                SET_NOTE,
+                [README_UNCHANGED; 2],
+                1,
+                None,
+            )
+        },
+        row(
+            "the matched node changes",
+            SET_NOTE,
+            [
+                r#"{"title":"peer","other":"peer","note":"first"}"#,
+                r#"{"title":"peer","other":"peer","note":"second"}"#,
+            ],
+            1,
+            Some("published"),
+        ),
+        row(
+            "one of two matched nodes changes",
+            SET_NOTE,
+            [
+                r#"{"title":"null","other":"peer","note":"null"}"#,
+                r#"{"title":"empty","other":"peer","note":"valid empty"}"#,
+            ],
+            2,
+            Some("published"),
+        ),
+        row(
+            "a Blob is assigned the bytes it holds",
+            SET_CONTENT,
+            [README_BYTES; 2],
+            1,
+            Some("published"),
+        ),
+        row(
+            "a proposal is a commit off the branch",
+            PROPOSE_NOTE,
+            [PEER_NOTE; 2],
+            1,
+            Some("unpublished"),
+        ),
+        row(
+            "an unattached write is a commit off the branch",
+            DETACH_NOTE,
+            [PEER_NOTE; 2],
+            1,
+            Some("unattached"),
+        ),
+    ];
+
+    let p = blob_write_parity();
+    for Row {
+        case,
+        source,
+        params,
+        from,
+        matched,
+        commit_kind,
+    } in rows
+    {
+        let args = |run: usize, json: bool| {
+            let mut args = vec!["mutate", "-e", source, "--params", params[run]];
+            if let Some(branches) = from {
+                args.extend(["--branch", branches[run], "--from", "main"]);
+            }
+            if json {
+                args.push("--json");
+            }
+            args
+        };
+
+        let (local, remote) = p.run(&args(0, true));
+        match commit_kind {
+            None => assert_parity(case, &local, &remote),
+            Some("published") => assert_write_parity(case, &local, &remote),
+            // Each arm holds its commit at a detached version of its own.
+            Some(_) => assert_eq!(local.status.code(), remote.status.code(), "{case}"),
+        }
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            let receipt = parse_stdout_json(output);
+            assert_eq!(receipt["affected_nodes"], matched, "{case}: {arm}");
+            assert_eq!(receipt["affected_edges"], 0, "{case}: {arm}");
+            assert_eq!(
+                receipt["commit"]["kind"],
+                commit_kind.map_or(serde_json::Value::Null, Into::into),
+                "{case}: {arm}: {receipt}"
+            );
+            assert_eq!(
+                receipt["branch_created"],
+                from.is_some(),
+                "{case}: {arm}: {receipt}"
+            );
+        }
+
+        let (local, remote) = p.run(&args(1, false));
+        let branch = from.map_or("main", |branches| branches[1]);
+        let mut expected = vec![format!("q on {branch}: affected nodes={matched}, edges=0")];
+        if from.is_some() {
+            expected.insert(0, format!("branch {branch} created from main"));
+        }
+        expected.push(format!("actor_id: {PARITY_ACTOR}"));
+        for (arm, output) in [("local", &local), ("remote", &remote)] {
+            assert!(output.status.success(), "{case}: {arm}: {output:?}");
+            let stdout = stdout_string(output);
+            let mut lines = stdout.lines().collect::<Vec<_>>();
+            assert_eq!(lines.len(), expected.len() + 1, "{case}: {arm}: {stdout:?}");
+            let commit = lines.remove(expected.len() - 1);
+            assert_eq!(lines, expected, "{case}: {arm}");
+            let suffix = match commit_kind {
+                None => {
+                    assert_eq!(commit, "commit: none", "{case}: {arm}");
+                    continue;
+                }
+                Some("published") => "",
+                Some("unpublished") => " (unpublished)",
+                Some(_) => " (unattached)",
+            };
+            let id = commit
+                .strip_prefix("commit: ")
+                .and_then(|commit| commit.strip_suffix(suffix))
+                .unwrap_or_else(|| panic!("{case}: {arm}: {stdout:?}"));
+            assert!(
+                !id.is_empty() && !id.contains(' ') && id != "none",
+                "{case}: {arm}: a commit prints its id and its kind when off the branch: {stdout:?}"
+            );
+        }
+    }
+}
+
 // ---- error parity: exit codes must match for shared failure cases ----
 
 #[test]

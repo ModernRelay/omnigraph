@@ -2993,7 +2993,8 @@ fn instrument_filtered_update_cost_over_per_commit_fragments() {
 /// pins the fallback: the estimate prefers rewriting a row that holds a wide
 /// vector, which fits the write budget as matched, but its 8 KiB title
 /// assignment takes it past the budget at staging, so the update reads the
-/// Blob, then stages the patch.
+/// Blob, then stages the patch. `UpdateUnchangedBlob1M` assigns the value the
+/// row already holds: it reads what the patch's scan reads and writes nothing.
 fn update_patch_cost_rows(replay: &str) -> String {
     const SCHEMA: &str = "node Doc {\n    slug: String @key\n    age: I32\n    score: I32?\n    content: Blob?\n    emb: Vector(8)?\n}\n";
     const WIDE_SCHEMA: &str = "node Doc {\n    slug: String @key\n    age: I32\n    title: String?\n    content: Blob?\n    emb: Vector(2048)?\n}\n";
@@ -3004,6 +3005,9 @@ query patch() {
 query rewrite() {
     update Doc set { score: 2 } where slug = "d1"
     update Doc set { score: 2 } where slug = "nobody"
+}
+query unchanged() {
+    update Doc set { age: 1 } where slug = "d1"
 }
 query widen($title: String) {
     update Doc set { title: $title } where slug = "d1"
@@ -3105,6 +3109,14 @@ query widen($title: String) {
         (SCHEMA, 8, 128 * 1024, "patch", None, "UpdatePatchBlob128K"),
         (SCHEMA, 8, 1024 * 1024, "patch", None, "UpdatePatchBlob1M"),
         (SCHEMA, 8, 1024 * 1024, "rewrite", None, "UpdateRowsBlob1M"),
+        (
+            SCHEMA,
+            8,
+            1024 * 1024,
+            "unchanged",
+            None,
+            "UpdateUnchangedBlob1M",
+        ),
         (
             WIDE_SCHEMA,
             2048,

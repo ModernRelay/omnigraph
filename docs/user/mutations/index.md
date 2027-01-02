@@ -58,7 +58,7 @@ Group inserts, upserts, replacements and updates in one mutation. Run deletes se
 
 All statements in a mutation publish together as one graph commit. A successful
 write returns its exact `graph_commit_id` and metadata in `commit` with `--json`.
-A successful mutation with no matches publishes nothing and returns `"commit": null`.
+A successful mutation that matches nothing, or whose updates assign only values their rows already hold, publishes nothing and returns `"commit": null`. An `update` that assigns a Blob, an `upsert`, a `replace` or a load publishes a commit even if it changes no value. The receipt keeps four facts apart. The affected counts are the rows the statements wrote, matched or removed, and an update counts every row it matched. `commit` is the content commit the mutation made, or `null`. The commit's `kind` says whether it is on the branch: a write [`as commit` or `as unattached branch`](../branching/index.md#unpublished-commits) makes a commit on no branch. `branch_created` says whether `--from` created the branch, which it can do beside `"commit": null`. Without `--json`, the CLI prints `<query> on <branch>: affected nodes=N, edges=M` and then `commit: none` or `commit: <id>`, with `(unpublished)` or `(unattached)` after the id of a commit on no branch.
 Loads use the same receipt.
 
 Separate commands publish separately. For an atomic rollout, stage commands on

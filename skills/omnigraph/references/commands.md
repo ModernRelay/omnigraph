@@ -627,7 +627,11 @@ do not offer `arrow`; for a whole branch use `export` (JSONL).
 
 Mutations do not take `--format`; use `--json`. Successful `mutate --json` and
 `load --json` include the exact published `commit` (`null` for a no-op
-mutation, a check or a load that rejected every record).
+mutation, a check or a load that rejected every record). Without `--json`,
+`mutate` prints `<query> on <branch>: affected nodes=N, edges=M` and a `commit:`
+line. The line is `commit: none`, or the commit id, followed by `(unpublished)`
+or `(unattached)` when the commit is on no branch. With `--from`, a
+`branch <name> created from <base>` line comes first when the branch was created.
 `load --json` prints the HTTP load report on direct, served and
 managed targets alike: `actor_id` is the write's actor and `base_branch` is `null`
 without `--from`; it carries no `uri`. `query --json` includes `graph_commit_id` when the read snapshot has

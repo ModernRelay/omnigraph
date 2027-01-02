@@ -460,6 +460,15 @@ fn data_file_path_for_field(
         })
 }
 
+/// Whether two non-Blob columns hold the same stored values: typed, offset-aware
+/// and validity-aware, with floats compared by their bits, so `-0.0` differs from
+/// `0.0` and null, `""` and `[]` stay distinct. An `update` decides by the same
+/// rule which rows it changes, so it publishes exactly when the change feed would
+/// report a change.
+pub(crate) fn values_equal(left: &dyn Array, right: &dyn Array) -> bool {
+    left.to_data() == right.to_data()
+}
+
 /// Typed structural row equality with an exact managed-Blob payload tie-break.
 ///
 /// Non-Blob user columns compare by Arrow logical equality on the two one-row
@@ -509,7 +518,7 @@ pub(crate) async fn rows_equal(
                 "schema-gated change row is missing column '{name}'"
             ))
         })?;
-        if column.to_data() != other.to_data() {
+        if !values_equal(column.as_ref(), other.as_ref()) {
             return Ok(false);
         }
     }

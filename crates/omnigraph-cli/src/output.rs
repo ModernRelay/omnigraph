@@ -1191,7 +1191,11 @@ pub(crate) fn write_blob_stat_human(output: &BlobStatOutput, writer: &mut dyn Wr
 }
 
 /// A branch statement's `ChangeOutput` prints the line its `branch` verb
-/// prints; a mutation's prints the affected counts.
+/// prints. A mutation's prints each fact of its receipt on its own line: the
+/// branch it created, the counts of the nodes and edges its statements matched
+/// or wrote, and the content commit it made, with its kind when that commit is
+/// off the branch. No line is derived from another. A count can be positive
+/// beside `commit: none`, and so can a created branch.
 pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) -> Result<()> {
     match &output.outcome {
         Some(BranchOutcomeOutput::Created {
@@ -1232,9 +1236,22 @@ pub(crate) fn write_change_human(output: &ChangeOutput, writer: &mut dyn Write) 
             }
             writeln!(
                 writer,
-                "changed {} via {}: {} nodes, {} edges",
-                output.branch, output.query_name, output.affected_nodes, output.affected_edges
+                "{} on {}: affected nodes={}, edges={}",
+                output.query_name, output.branch, output.affected_nodes, output.affected_edges
             )?;
+            match &output.commit {
+                Some(commit) => writeln!(
+                    writer,
+                    "commit: {}{}",
+                    commit.graph_commit_id,
+                    match commit.kind {
+                        CommitKind::Published => "",
+                        CommitKind::Unpublished => " (unpublished)",
+                        CommitKind::Unattached => " (unattached)",
+                    }
+                )?,
+                None => writeln!(writer, "commit: none")?,
+            }
         }
     }
     if let Some(actor_id) = &output.actor_id {
@@ -2931,6 +2948,95 @@ mod tests {
              kind: null\ncommit: none (the cell was already null)\n",
             |writer| super::write_blob_write_human(&output, writer),
         );
+    }
+
+    // contract: E4
+    #[test]
+    fn change_human_states_affected_counts_and_the_commit_apart_issue_1430() {
+        let commit = |kind| omnigraph_api_types::CommitOutput {
+            graph_commit_id: "c1".to_string(),
+            graph_branch: Some("work".to_string()),
+            graph_manifest_version: 2,
+            parent_commit_id: None,
+            merged_parent_commit_id: None,
+            actor_id: None,
+            created_at: 42,
+            published: kind == omnigraph_api_types::CommitKind::Published,
+            kind,
+            root_commit_id: None,
+        };
+        let mut output = omnigraph_api_types::ChangeOutput {
+            branch: "work".to_string(),
+            query_name: "set_age".to_string(),
+            affected_nodes: 1,
+            affected_edges: 0,
+            actor_id: None,
+            commit: None,
+            base_branch: Some(None),
+            branch_created: Some(false),
+            outcome: None,
+            executed: None,
+            indexes_not_current: None,
+            index_check_error: None,
+        };
+        // The count is the nodes an update matched. A matched node can
+        // already hold the assigned values, so no commit follows from it.
+        assert_human_format(
+            "set_age on work: affected nodes=1, edges=0\ncommit: none\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+        output.affected_nodes = 0;
+        assert_human_format(
+            "set_age on work: affected nodes=0, edges=0\ncommit: none\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+
+        // A mutation that names a base creates its branch first. The branch
+        // line does not depend on a commit.
+        output.affected_nodes = 1;
+        output.base_branch = Some(Some("main".to_string()));
+        output.branch_created = Some(true);
+        assert_human_format(
+            "branch work created from main\n\
+             set_age on work: affected nodes=1, edges=0\n\
+             commit: none\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+        output.commit = Some(commit(omnigraph_api_types::CommitKind::Published));
+        assert_human_format(
+            "branch work created from main\n\
+             set_age on work: affected nodes=1, edges=0\n\
+             commit: c1\n",
+            |writer| super::write_change_human(&output, writer),
+        );
+
+        // A commit is on the branch only when its kind is `published`.
+        output.affected_nodes = 2;
+        output.affected_edges = 3;
+        output.actor_id = Some("actor".to_string());
+        output.base_branch = Some(None);
+        output.branch_created = Some(false);
+        for (kind, line) in [
+            (omnigraph_api_types::CommitKind::Published, "commit: c1"),
+            (
+                omnigraph_api_types::CommitKind::Unpublished,
+                "commit: c1 (unpublished)",
+            ),
+            (
+                omnigraph_api_types::CommitKind::Unattached,
+                "commit: c1 (unattached)",
+            ),
+        ] {
+            output.commit = Some(commit(kind));
+            assert_human_format(
+                &format!(
+                    "set_age on work: affected nodes=2, edges=3\n\
+                     {line}\n\
+                     actor_id: actor\n"
+                ),
+                |writer| super::write_change_human(&output, writer),
+            );
+        }
     }
 
     #[test]
