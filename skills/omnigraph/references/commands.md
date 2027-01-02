@@ -462,7 +462,9 @@ omnigraph access --target production --branch main --json
 
 `access` reports the server-resolved actor and allowed graph actions; it is the
 identity check, with no separate `whoami` command. Direct targets use `--as`
-or no actor. JSON uses `protocol: 2` and `actor_id`, null without an actor;
+or no actor. For each named branch it also says whether the graph's policy
+protects it; protection alone grants or denies nothing.
+JSON uses `protocol: 2` and `actor_id`, null without an actor;
 update scripts that read protocol 1's `actor`. Managed targets use their issued resource identity. See
 [access scope and policy semantics](https://github.com/ModernRelay/omnigraph/blob/main/docs/user/cli/targets.md#what-you-may-do-at-a-target).
 

@@ -69,7 +69,7 @@ termination grace. Check rollout readiness with `GET /readyz`, not `/healthz`.
 | `/mcp` | MCP endpoint; see [MCP, OIDC sign-in and logs](#mcp-oidc-sign-in-and-logs) |
 | `/graphs/{graph_id}/schema` | Read the accepted schema |
 | `/graphs/{graph_id}/export` | Stream a branch snapshot |
-| `GET /graphs/{graph_id}/access` | The caller's actor and allowed actions (`?branch=`, `&target_branch=`); check before a write instead of learning from a 403 |
+| `GET /graphs/{graph_id}/access` | The caller's actor and allowed actions (`?branch=`, `&target_branch=`); check before a write instead of learning from a 403. `branch_protected` and `target_branch_protected` give each named branch's policy class; only `actions` says what you may do |
 
 Use only documented keys. Put `branch` in the body for JSON loads, mutations
 and stored queries, and in the URL for raw NDJSON loads. For a merge preview

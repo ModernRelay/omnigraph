@@ -703,7 +703,7 @@ impl PolicyEngine {
         {
             ensure_canonical_branch_name(branch)?;
         }
-        let class = |name: Option<&str>| name.map(|name| self.protected_branches.contains(name));
+        let class = |name: Option<&str>| name.map(|name| self.is_protected(name));
         Ok(
             match self.evaluate(
                 actor_id,
@@ -746,6 +746,13 @@ impl PolicyEngine {
                 }
             },
         )
+    }
+
+    /// Whether the policy protects `branch`: whether `protected_branches`
+    /// lists that exact name. This is the class every decision gives the name,
+    /// whoever asks and whether or not the branch exists.
+    pub fn is_protected(&self, branch: &str) -> bool {
+        self.protected_branches.contains(branch)
     }
 
     /// Whether `actor_id` holds any graph-scoped action on this graph, for
@@ -1847,6 +1854,34 @@ rules:
         .unwrap();
         let err = branch_scoped.validate().unwrap_err();
         assert!(err.to_string().contains("unsupported action"));
+    }
+
+    /// Issue #1473: a caller can learn whether the policy protects a branch.
+    /// The answer is the exact name's, whether or not the branch exists.
+    #[test]
+    fn is_protected_reports_the_listed_branches_issue_1473() {
+        let yaml = r#"
+version: 1
+groups:
+  team: [act-a]
+protected_branches: [main, release/1.2]
+rules:
+  - id: team-read
+    allow:
+      actors: { group: team }
+      actions: [read]
+      branch_scope: any
+"#;
+        let engine = PolicyEngine::load_graph_from_source(yaml, "graph").unwrap();
+        assert!(engine.is_protected("main"));
+        assert!(engine.is_protected("release/1.2"));
+        for name in ["release", "release/1.20", "Main", "feature"] {
+            assert!(!engine.is_protected(name), "{name}");
+        }
+
+        let unprotected = yaml.replace("protected_branches: [main, release/1.2]\n", "");
+        let engine = PolicyEngine::load_graph_from_source(&unprotected, "graph").unwrap();
+        assert!(!engine.is_protected("main"));
     }
 
     /// `may_act_on_graph` agrees with `authorize` over every branch class: a

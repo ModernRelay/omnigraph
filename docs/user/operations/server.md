@@ -236,7 +236,7 @@ describes sign-in, which resource identifier to choose, and the endpoint's tools
 | `/graphs/{graph_id}/snapshot`, `/commits` | Snapshot (`internal_schema_version`, `graph_manifest_version`, and the datasets of one captured graph version), history (paged with `limit` and `page_token`), per-commit changes, and the unpublished commits of a branch (`GET /commits?listing=unpublished`, `POST /commits/{commit_id}/publish`, `DELETE /commits/{commit_id}`) |
 | `/graphs/{graph_id}/changes`, `/diff` | Poll a branch feed, establish a baseline, or diff two points (branches or commit ids) |
 | `/graphs/{graph_id}/schema` | Show the accepted schema |
-| `GET /graphs/{graph_id}/access` | The caller's own actor and the actions its credential allows; see [Learn your access](policy.md#learn-your-access) |
+| `GET /graphs/{graph_id}/access` | The caller's own actor, the actions its credential allows and whether the policy protects the branches it names; see [Learn your access](policy.md#learn-your-access) |
 | `/graphs/{graph_id}/export` | Stream a branch snapshot as JSONL |
 | `/graphs/{graph_id}/operations` | Submit a [recorded](recorded-operations.md) optimize (`POST /operations/optimize`), look one up (`GET /operations/{operation_id}`) or cancel it (`POST /operations/{operation_id}/cancel`); off unless `OMNIGRAPH_OPERATION_ROUTES=true` |
 

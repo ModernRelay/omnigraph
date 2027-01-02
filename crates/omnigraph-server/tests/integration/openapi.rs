@@ -1186,6 +1186,21 @@ fn access_output_uses_actor_id() {
 }
 
 #[test]
+fn access_output_protection_is_optional() {
+    let doc = openapi_json();
+    let schema = &doc["components"]["schemas"]["AccessOutput"];
+    let required = schema["required"].as_array().unwrap();
+    for field in ["branch_protected", "target_branch_protected"] {
+        assert_eq!(
+            schema["properties"][field]["type"],
+            serde_json::json!(["boolean", "null"]),
+            "{field}"
+        );
+        assert!(!required.iter().any(|name| name == field), "{field}");
+    }
+}
+
+#[test]
 fn health_output_schema_has_expected_fields() {
     let doc = openapi_json();
     let schema = &doc["components"]["schemas"]["HealthOutput"];

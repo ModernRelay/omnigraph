@@ -124,7 +124,7 @@ const TOOLS: &[ToolSpec] = &[
         name: "access",
         title: "Your access",
         description: &[Text(
-            "Return what your credential may do on a graph: your `actor_id`, the actions allowed whatever the branch (`graph_wide`), and, for a `branch` you name, the actions allowed on it (`actions`). Name a `target_branch` too to learn whether you may create it from `branch` or merge `branch` into it. Check this before a write instead of learning from a refusal. Branches are judged by name and need not exist.",
+            "Return what your credential may do on a graph: your `actor_id`, the actions allowed whatever the branch (`graph_wide`), and, for a `branch` you name, the actions allowed on it (`actions`) and whether the graph's policy protects it (`branch_protected`). Name a `target_branch` too to learn whether you may create it from `branch` or merge `branch` into it. Check this before a write instead of learning from a refusal. Branches are judged by name and need not exist.",
         )],
         input: access_schema,
         output: Some(access_output_schema),
@@ -705,7 +705,9 @@ pub(super) fn access_output_schema() -> Value {
             "graph_id": {"type": "string"},
             "graph_wide": actions,
             "branch": {"type": ["string", "null"]},
+            "branch_protected": {"type": "boolean"},
             "target_branch": {"type": ["string", "null"]},
+            "target_branch_protected": {"type": "boolean"},
             "actions": actions,
         },
         "required": ["actor_id", "graph_id", "graph_wide", "branch", "target_branch", "actions"],
