@@ -1,0 +1,1 @@
+- A branch merge of a table with a Blob column that both branches changed reads only the changed rows, instead of every row of the table twice.

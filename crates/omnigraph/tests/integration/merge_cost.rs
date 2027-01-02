@@ -392,6 +392,144 @@ fn merge_lineage_setting_selects_the_completed_classifier() {
     });
 }
 
+/// A Blob table both sides changed classifies from lineage candidates like any
+/// other table. On `on`, neither the descriptor selection nor the staging reads
+/// the whole table (no full ordered cursor), `verify` runs both classifiers,
+/// and every mode merges the same rows and Blob bytes.
+#[test]
+fn three_way_blob_merge_reads_only_lineage_candidates_issue_1222() {
+    const BLOB_SCHEMA: &str =
+        "node Document {\n    title: String @key\n    content: Blob?\n    note: String?\n}\n";
+    const BLOB_MUTATIONS: &str = r#"
+query insert_doc($title: String, $content: Blob, $note: String) {
+    insert Document { title: $title, content: $content, note: $note }
+}
+
+query update_doc_note($title: String, $note: String) {
+    update Document set { note: $note } where title = $title
+}
+"#;
+    on_big_stack(|| async {
+        let mut merged_rows: Vec<(&str, Vec<String>)> = Vec::new();
+        // (mode, full walks, lineage classifications, full ordered-cursor scans)
+        for (mode, expected_walks, expected_lineage, expected_full_scans) in
+            [("off", 1, 0, 6), ("on", 0, 1, 0), ("verify", 1, 1, 6)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let uri = dir.path().to_str().unwrap();
+            let db = crate::helpers::session(
+                omnigraph::db::Omnigraph::init(uri, BLOB_SCHEMA)
+                    .await
+                    .unwrap(),
+            );
+            let db = with_setting(&db, "merge_lineage", mode);
+            let jsonl = (0..8)
+                .map(|i| {
+                    format!(
+                        "{{\"type\":\"Document\",\"data\":{{\"title\":\"doc-{i}\",\"content\":\"base64:RG9j\",\"note\":\"seed\"}}}}\n"
+                    )
+                })
+                .collect::<String>();
+            db.load("main", &jsonl, omnigraph::loader::LoadMode::Overwrite)
+                .await
+                .unwrap();
+            db.branch_create("feature").await.unwrap();
+            db.mutate(
+                "feature",
+                BLOB_MUTATIONS,
+                "insert_doc",
+                &crate::helpers::params(&[
+                    ("$title", "branch-doc"),
+                    ("$content", "base64:SGVsbG8="),
+                    ("$note", "branch insert"),
+                ]),
+            )
+            .await
+            .unwrap();
+            db.mutate(
+                "feature",
+                BLOB_MUTATIONS,
+                "update_doc_note",
+                &crate::helpers::params(&[("$title", "doc-1"), ("$note", "on feature")]),
+            )
+            .await
+            .unwrap();
+            db.mutate(
+                "main",
+                BLOB_MUTATIONS,
+                "update_doc_note",
+                &crate::helpers::params(&[("$title", "doc-2"), ("$note", "on main")]),
+            )
+            .await
+            .unwrap();
+
+            let probes = MergeWriteProbes::default();
+            let outcome =
+                with_merge_write_probes(probes.clone(), db.branch_merge("feature", "main"))
+                    .await
+                    .unwrap();
+            assert_eq!(
+                outcome.outcome,
+                MergeOutcome::Merged,
+                "merge_lineage = {mode}"
+            );
+            assert_eq!(
+                probes.completed_full_walk_classification_calls(),
+                expected_walks,
+                "merge_lineage = {mode}: completed full-walk classifications"
+            );
+            assert_eq!(
+                probes.completed_lineage_classification_calls(),
+                expected_lineage,
+                "merge_lineage = {mode}: completed lineage classifications"
+            );
+            assert_eq!(
+                probes.ordered_cursor_scan_calls(),
+                expected_full_scans,
+                "merge_lineage = {mode}: full ordered-cursor scans of the Blob table \
+                 (three per pass over base, source and target)"
+            );
+
+            assert_eq!(
+                crate::helpers::read_managed_blob_bytes(
+                    &db,
+                    omnigraph::db::ReadTarget::branch("main"),
+                    crate::helpers::node_blob_cell("Document", "branch-doc", "content"),
+                )
+                .await,
+                b"Hello",
+                "merge_lineage = {mode}: the inserted Blob payload"
+            );
+            let table = read_table_branch(&db, "main", "node:Document").await;
+            let titles = collect_column_strings(&table, "title");
+            let notes = collect_column_strings(&table, "note");
+            let mut rows: Vec<String> = titles
+                .iter()
+                .zip(notes.iter())
+                .map(|(title, note)| format!("{title}={note}"))
+                .collect();
+            rows.sort();
+            assert!(
+                rows.contains(&"doc-1=on feature".to_string()),
+                "{mode}: {rows:?}"
+            );
+            assert!(
+                rows.contains(&"doc-2=on main".to_string()),
+                "{mode}: {rows:?}"
+            );
+            assert_eq!(rows.len(), 9, "merge_lineage = {mode}: {rows:?}");
+            merged_rows.push((mode, rows));
+        }
+        for (mode, rows) in &merged_rows[1..] {
+            assert_eq!(
+                rows, &merged_rows[0].1,
+                "merge_lineage = {mode} must merge the same rows as {}",
+                merged_rows[0].0
+            );
+        }
+    });
+}
+
 /// After a three-way merge, main's pin does not descend from the base pin;
 /// merging main back must still take lineage discovery, not the walk (rows:
 /// `merge_back_after_three_way_merge.gqt`).
