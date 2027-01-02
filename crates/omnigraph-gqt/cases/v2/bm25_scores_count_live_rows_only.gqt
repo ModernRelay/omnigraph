@@ -4,6 +4,8 @@
 # notes: value computed over five rows, through `optimize` too. The scores after the delete are those a
 # notes: full-text index built over the four remaining rows gives. The reinserted `d` lands beside the
 # notes: index and brings the first scores back. A text made of stop words adds no document.
+# notes: After the delete, b and e tie. Adding "database" repeats the stem of "databases" in
+# notes: the query, doubles e's score and puts e first. Each live document still counts once.
 # red_on: 4e3eade6; after the delete `b` keeps the score 0.8285012.
 
 --- runner
@@ -49,6 +51,20 @@ query q() { match { $d: Doc } return { $d.slug, bm25($d.text, "graph databases")
 {"d.slug":"e","score":0.9530774}
 {"d.slug":"c","score":0.87138504}
 {"d.slug":"a","score":0.57544297}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- query
+query repeated() {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, "graph databases database") as score }
+    order { bm25($d.text, "graph databases database") }
+    limit 1
+}
+--- expect ordered
+{"d.slug":"e","score":1.9061548}
 
 --- expect shape
 d.slug: String

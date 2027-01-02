@@ -1,0 +1,48 @@
+# issue: none
+# notes: Both rows have the same mathematical score. On the released scorer their
+# notes: F32 scores differ by one representable step. Each query keeps the higher
+# notes: score at limit one, even when the document key would pick the other row.
+
+--- runner
+timeout_ms: 10000
+environments:
+  - target: omnigraph-engine
+    storage: local-filesystem
+
+--- schema
+node Doc {
+    slug: String @key
+    text: String @index
+}
+
+--- seed
+{"type":"Doc","data":{"slug":"a","text":"fox olive pear pear"}}
+{"type":"Doc","data":{"slug":"b","text":"fox fox olive pear"}}
+
+--- query
+query first() {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, "fox olive pear") as score }
+    order { bm25($d.text, "fox olive pear") }
+    limit 1
+}
+--- expect ordered
+{"d.slug":"b","score":0.6153354}
+
+--- expect shape
+d.slug: String
+score: F32
+
+--- query
+query reversed() {
+    match { $d: Doc }
+    return { $d.slug, bm25($d.text, "pear olive fox") as score }
+    order { bm25($d.text, "pear olive fox") }
+    limit 1
+}
+--- expect ordered
+{"d.slug":"a","score":0.6153354}
+
+--- expect shape
+d.slug: String
+score: F32

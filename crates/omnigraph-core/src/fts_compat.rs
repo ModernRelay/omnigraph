@@ -374,6 +374,12 @@ mod tests {
         let core: toml::Value = toml::from_str(include_str!("../Cargo.toml")).unwrap();
         let lock: toml::Value = toml::from_str(include_str!("../../../Cargo.lock")).unwrap();
         assert_eq!(ANALYZER_GENERATION, AUDITED_GENERATION);
+        // The splitter and lowercaser also depend on tables outside Cargo.lock.
+        assert_eq!(
+            std::char::UNICODE_VERSION,
+            (17, 0, 0),
+            "Rust Unicode tables need an analyzer audit"
+        );
         for &(name, version) in AUDITED_VERSIONS {
             let dependency = &workspace["workspace"]["dependencies"][name];
             let pin = dependency
