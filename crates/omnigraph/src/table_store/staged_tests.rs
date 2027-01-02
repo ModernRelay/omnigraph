@@ -4746,3 +4746,40 @@ async fn index_fold_skips_only_a_vector_column_that_cannot_train() {
         "{error}"
     );
 }
+
+#[tokio::test]
+async fn named_fork_is_absent_reads_single_ref_issue_1386() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let store = TableStore::new(root, test_session());
+    let uri = store.dataset_uri("tables/people.lance");
+
+    let mut ds = TableStore::write_dataset(&uri, person_batch(&[("alice", Some(30))]))
+        .await
+        .unwrap();
+    ds.create_branch("fork_a", 1u64, None).await.unwrap();
+
+    let mut entry = omnigraph_catalog::DatasetEntry {
+        identity: omnigraph_catalog::TableIdentity::new(1, 1).unwrap(),
+        type_key: "Person".to_string(),
+        dataset_path: "tables/people.lance".to_string(),
+        published_dataset_version: 1,
+        native_dataset_branch: None,
+        entity_count: 1,
+        version_metadata: omnigraph_core::metadata::TableVersionMetadata::from_dataset(
+            root,
+            "tables/people.lance",
+            &ds,
+        )
+        .unwrap(),
+        manifest_version: 1,
+    };
+
+    assert!(!store.named_fork_is_absent(&entry).await.unwrap());
+
+    entry.native_dataset_branch = Some("fork_a".to_string());
+    assert!(!store.named_fork_is_absent(&entry).await.unwrap());
+
+    entry.native_dataset_branch = Some("missing_fork".to_string());
+    assert!(store.named_fork_is_absent(&entry).await.unwrap());
+}
