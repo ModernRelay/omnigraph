@@ -8,7 +8,7 @@ authors:
   - Codex
 created: 2027-01-02
 updated: 2027-01-02
-discussion: null
+discussion: https://github.com/ModernRelay/omnigraph/pull/1879
 supersedes: []
 superseded_by: []
 blocked_on:
@@ -136,12 +136,11 @@ recompiles against the selected binding. Reject a saved plan with stale
 catalog identity. Advance the plan semantics version if its encoded
 meaning changes.
 
-Require a [schema feature](../adr/0040-system-column-namespace.md)
-for the new form, even if both options equal their defaults.
-Derive the required feature from the
-declaration. Reject unknown profiles, unsupported features and
-inconsistent metadata on open. Old schemas resolve by the original
-declaration rule, preserving their existing bytes and fingerprints.
+Derive a required [schema feature](../adr/0040-system-column-namespace.md)
+from the new form, even if both options equal their defaults. Reject
+unknown profiles, unsupported features and inconsistent metadata on
+open. Old schemas resolve by the original declaration rule, preserving
+their existing bytes and fingerprints.
 
 ### Prove the physical implementation
 
@@ -180,8 +179,8 @@ A long run in a profile that keeps all runs must never silently vanish.
    property. Report which indexes need replacement. Compare bindings
    by stable identity. Today's [check for newly indexed columns](../../crates/omnigraph/src/db/omnigraph/schema_apply.rs)
    compares column names, so it cannot detect a profile change on the
-   same column. Spelling out the
-   defaults requires the feature but preserves compatible postings.
+   same column. Spelling out the defaults requires the feature but
+   preserves compatible postings.
    [Cluster deployment](../dev/control-plane.md) checks the proposed
    stored queries against the new schema. Disable ranking only after
    removing or updating affected calls in the proposed bundle.
@@ -217,14 +216,16 @@ A long run in a profile that keeps all runs must never silently vanish.
 
 - **Keep one English profile.** Cheapest to maintain, but cannot provide
   unstemmed words and accent-insensitive names on different fields.
-- **Add a separate [`@analyzed` declaration](https://github.com/ModernRelay/omnigraph/pull/792).**
-  It could express analysis independently of index intent. In GQ 2
-  this would give a field two ways to request search and new rules for
-  resolving conflicting declarations.
-- **Take the entire [GQ 3 change](https://github.com/ModernRelay/omnigraph/pull/1316).**
-  It couples field selection to a different English default, the bare
-  `@index(fulltext)` reading and a distinct-query-term `bm25_v1`.
-  Each can change an existing answer independently.
+- **Add `@analyzed`.** The [original proposal](https://github.com/ModernRelay/omnigraph/pull/606)
+  and [its successor](https://github.com/ModernRelay/omnigraph/pull/792)
+  separated analysis from index intent. GQ 2 already accepts `@analyzed`
+  as metadata. Giving it search semantics could enable search in an
+  existing schema without the author's intent.
+- **Take the entire GQ 3 change.** The [language RFC](https://github.com/ModernRelay/omnigraph/pull/1302)
+  moved the choice onto `@index`. Its [implementation](https://github.com/ModernRelay/omnigraph/pull/1316)
+  couples field selection to a different English default, the bare
+  `@index(fulltext)` reading and a distinct-query-term `bm25_v1`. Each
+  can change an existing answer independently.
 - **Expose a list of filters or per-query overrides.** This would allow
   more combinations. Every combination needs a stable definition and
   compatible postings. The measured cases need only these fixed profiles.
@@ -254,9 +255,11 @@ prevalence in user data nor end-to-end index compatibility.
 A grammar probe compared the complete rule names and byte spans of
 606 schemas (290 distinct) from tracked `.pg` files and GQT schema
 sections at [the baseline](https://github.com/ModernRelay/omnigraph/commit/fbf685db2562c5ce1ad837b61ef3d56e76774235).
-All were unchanged with the named-option rule. The released CLI also
-bound `@index(fulltext)` to `fulltext` and refused a search on the
-preceding `title`. This tests syntax and the existing meaning only.
+All were unchanged with the named-option rule. Omnigraph 0.18.1 bound
+`@index(fulltext)` to `fulltext` and refused a search on the preceding
+`title`. With `title: String @analyzed` alone it accepted a projection
+but rejected `search` with `T27`. These checks cover the grammar and
+existing behavior only.
 
 Before enabling any profile, extend the existing test owners.
 
