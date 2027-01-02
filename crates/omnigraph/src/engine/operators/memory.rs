@@ -193,6 +193,32 @@ pub(in crate::engine) fn batch_bytes(batch: &RecordBatch) -> usize {
         .fold(0usize, usize::saturating_add)
 }
 
+/// The buffers, null bitmaps and child buffers of `batch`.
+fn buffer_count(batch: &RecordBatch) -> usize {
+    fn buffers(data: &ArrayData) -> usize {
+        data.buffers().len()
+            + usize::from(data.nulls().is_some())
+            + data.child_data().iter().map(buffers).sum::<usize>()
+    }
+    batch
+        .columns()
+        .iter()
+        .map(|column| buffers(&column.to_data()))
+        .sum()
+}
+
+/// The handle metadata a lease of `buffers` buffers charges.
+fn handle_bytes(buffers: usize) -> usize {
+    buffers.saturating_add(1).saturating_mul(64)
+}
+
+/// What [`WorkMemory::hold`] charges for `batch` when nothing else holds its
+/// buffers: in a batch of a few rows the handles outweigh the values. The pair
+/// buffer measures the kept batches it holds by this.
+pub(in crate::engine) fn held_bytes(batch: &RecordBatch) -> usize {
+    batch_bytes(batch).saturating_add(handle_bytes(buffer_count(batch)))
+}
+
 #[derive(Debug, Default)]
 pub(in crate::engine) struct BatchLease {
     _charges: Vec<Arc<BufferCharge>>,
@@ -264,17 +290,8 @@ impl QueryResources {
     }
 
     fn batch(&self, batch: &RecordBatch, share: Option<&LoadShare>) -> DfResult<BatchLease> {
-        fn buffers(data: &ArrayData) -> usize {
-            data.buffers().len()
-                + usize::from(data.nulls().is_some())
-                + data.child_data().iter().map(buffers).sum::<usize>()
-        }
-        let count: usize = batch
-            .columns()
-            .iter()
-            .map(|column| buffers(&column.to_data()))
-            .sum();
-        let metadata = self.handles(count.saturating_add(1).saturating_mul(64), share.is_some())?;
+        let count = buffer_count(batch);
+        let metadata = self.handles(handle_bytes(count), share.is_some())?;
         let mut leases = Vec::with_capacity(count);
         let mut registry = locked(&self.buffers);
         registry.sweep();

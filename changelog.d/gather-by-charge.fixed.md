@@ -1,0 +1,1 @@
+- A join without a shared edge whose filter keeps few pairs no longer runs out of `query_memory_bytes` on results that fit. It held each small batch of kept pairs at a fixed cost it did not count.
