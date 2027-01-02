@@ -1,0 +1,1 @@
+- Branch merge now discovers source and target lineage candidates, reads offset-take batches, classifies non-blob adopt tables, and opens existing target tables concurrently.
