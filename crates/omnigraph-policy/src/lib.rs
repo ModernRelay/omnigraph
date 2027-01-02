@@ -1856,6 +1856,34 @@ rules:
         assert!(err.to_string().contains("unsupported action"));
     }
 
+    /// Issue #1473: a caller can learn whether the policy protects a branch.
+    /// The answer is the exact name's, whether or not the branch exists.
+    #[test]
+    fn is_protected_reports_the_listed_branches_issue_1473() {
+        let yaml = r#"
+version: 1
+groups:
+  team: [act-a]
+protected_branches: [main, release/1.2]
+rules:
+  - id: team-read
+    allow:
+      actors: { group: team }
+      actions: [read]
+      branch_scope: any
+"#;
+        let engine = PolicyEngine::load_graph_from_source(yaml, "graph").unwrap();
+        assert!(engine.is_protected("main"));
+        assert!(engine.is_protected("release/1.2"));
+        for name in ["release", "release/1.20", "Main", "feature"] {
+            assert!(!engine.is_protected(name), "{name}");
+        }
+
+        let unprotected = yaml.replace("protected_branches: [main, release/1.2]\n", "");
+        let engine = PolicyEngine::load_graph_from_source(&unprotected, "graph").unwrap();
+        assert!(!engine.is_protected("main"));
+    }
+
     /// `may_act_on_graph` agrees with `authorize` over every branch class: a
     /// read scoped to unprotected branches is a grant even when `main` is
     /// protected, a grant scoped to protected branches is none while the
