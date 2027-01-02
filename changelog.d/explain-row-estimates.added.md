@@ -1,3 +1,5 @@
-- Each explain node carries `properties.estimate`, its row estimate with the `kind`, `rule` and `inputs` behind it; each `decisions` record its `margin`. See [row estimates][explain-row-estimates].
+- Each explain node shows the `kind`, `rule` and `inputs` behind its
+  [row estimate][explain-row-estimates] in `properties.estimate`. Each cost
+  decision records its `margin`.
 
 [explain-row-estimates]: ../docs/user/queries/cost-decisions.md#row-estimates

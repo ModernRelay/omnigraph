@@ -1,3 +1,5 @@
-- [`policy validate`][indirect-read-warning] warns when an actor could see otherwise inaccessible data through branch creation or merge. The warning leaves validation success unchanged.
+- [`policy validate`][indirect-read-warning] checks the applied policy for access
+  through a fork or merge. Warnings identify the actor, rules and groups that
+  permit the indirect read.
 
 [indirect-read-warning]: ../docs/user/operations/policy.md#validate-and-test

@@ -1,3 +1,4 @@
-- The [hybrid search guide][rrf-nearest-window] explains why changing `limit` can change the top result and how to show a consistent preview.
+- Changing `limit` can change the winner in [hybrid search][rrf-nearest-window].
+  For a consistent preview, run `rrf()` once with the largest limit you need and page through that result.
 
 [rrf-nearest-window]: ../docs/user/search/index.md#hybrid-ranking
