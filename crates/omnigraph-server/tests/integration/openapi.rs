@@ -1774,6 +1774,16 @@ fn snapshot_output_schema_has_expected_fields() {
     let props = schema["properties"].as_object().unwrap();
     assert!(props.contains_key("graph_branch"));
     assert!(props.contains_key("graph_manifest_version"));
+    assert_eq!(
+        props["graph_commit_id"]["type"],
+        serde_json::json!(["string", "null"])
+    );
+    assert!(
+        !schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("graph_commit_id"))
+    );
     assert!(props.contains_key("internal_schema_version"));
     assert!(props.contains_key("datasets"));
 }

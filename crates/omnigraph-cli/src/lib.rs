@@ -3,7 +3,7 @@
 use color_eyre::eyre::{Result, bail};
 use omnigraph_api_types::{
     BlobContentKindOutput, BlobStatOutput, BranchOutcomeOutput, ChangeOutput, CommitKind,
-    CommitOutput, ErrorOutput, LoadReportOutput, SchemaApplyOutput, SnapshotDatasetOutput,
+    CommitOutput, ErrorOutput, LoadReportOutput, SchemaApplyOutput, SnapshotOutput,
 };
 use omnigraph_cluster::{DiagnosticSeverity, PlanOutput, StateSyncOutput, ValidateOutput};
 use omnigraph_compiler::{

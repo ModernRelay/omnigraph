@@ -1,0 +1,1 @@
+- HTTP, CLI, and MCP snapshots report the graph commit their dataset versions and entity counts reflect.
