@@ -114,6 +114,14 @@ fn classify_object_store_error(error: &object_store::Error) -> StorageFailureKin
         .unwrap_or(StorageFailureKind::Unknown)
 }
 
+/// On the S3 LIST path in object_store 0.14, the body reader wraps HttpError
+/// directly. Request failures wrap RetryError and invalid listings wrap an XML error.
+fn transient_s3_list_body_error(error: &object_store::Error) -> bool {
+    matches!(error, object_store::Error::Generic { source, .. }
+        if source.source().is_some_and(|cause| cause.is::<object_store::client::HttpError>()))
+        && classify_object_store_error(error) == StorageFailureKind::Transient
+}
+
 /// The one bounded walk over typed error sources, shared with the engine's wrappers.
 #[doc(hidden)]
 pub fn find_storage_source_kind_with(
@@ -2284,18 +2292,22 @@ impl StorageAdapter for ObjectStorageAdapter {
 
     async fn exists(&self, uri: &str) -> Result<bool> {
         let location = self.object_path(uri)?;
-        match self.store.head(&location).await {
-            Ok(_) => Ok(true),
-            Err(err) if self.head_found_no_object(uri, &err) => {
-                let mut entries = self.store.list(Some(&location));
-                let has_prefix_entries = entries
-                    .try_next()
-                    .await
-                    .map_err(|err| storage_backend_error("exists", uri, err))?
-                    .is_some();
-                Ok(has_prefix_entries)
+        let mut can_retry_body = self.scope.is_some() && matches!(self.codec, UriCodec::S3 { .. });
+        loop {
+            match self.store.head(&location).await {
+                Ok(_) => return Ok(true),
+                Err(err) if self.head_found_no_object(uri, &err) => {}
+                Err(err) => return Err(storage_backend_error("exists", uri, err)),
             }
-            Err(err) => Err(storage_backend_error("exists", uri, err)),
+            match self.store.list(Some(&location)).try_next().await {
+                Ok(first) => return Ok(first.is_some()),
+                Err(err) if can_retry_body && transient_s3_list_body_error(&err) => {
+                    // LIST excludes the exact key, which may have appeared since HEAD.
+                    can_retry_body = false;
+                    tracing::warn!("retrying S3 existence check after an incomplete listing");
+                }
+                Err(err) => return Err(storage_backend_error("exists", uri, err)),
+            }
         }
     }
 
@@ -4352,6 +4364,98 @@ mod tests {
             body.len()
         )
         .into_bytes()
+    }
+
+    fn s3_prefix_probe(list_response: Vec<u8>) -> Vec<Exchange> {
+        vec![
+            ("HEAD", Some(object_response(404, None, 0, b""))),
+            ("GET", Some(list_response)),
+        ]
+    }
+
+    fn short_listing() -> Vec<u8> {
+        let mut response = empty_listing();
+        response.pop(); // EOF before the advertised Content-Length.
+        response
+    }
+
+    // contract: E4, E5
+    #[tokio::test]
+    async fn s3_exists_rechecks_the_key_and_prefix_after_a_short_list_body() {
+        let child = b"<ListBucketResult><IsTruncated>false</IsTruncated>\
+            <Contents><Key>root/__manifest/file</Key>\
+            <LastModified>2026-01-01T00:00:00Z</LastModified><Size>1</Size>\
+            </Contents></ListBucketResult>";
+        let nonempty = object_response(200, None, child.len(), child);
+        for (second_probe, expected) in [
+            (s3_prefix_probe(empty_listing()), false),
+            (
+                vec![("HEAD", Some(object_response(200, None, 0, b"")))],
+                true,
+            ),
+            (s3_prefix_probe(nonempty), true),
+        ] {
+            let mut script = s3_prefix_probe(short_listing());
+            script.extend(second_probe);
+            let count = script.len();
+            let (endpoint, server) = spawn_scripted_server(script);
+            let result = scoped_test_adapter(endpoint)
+                .exists("s3://test-bucket/root/__manifest")
+                .await
+                .expect("a complete probe answers");
+            assert_eq!(result, expected);
+            assert_eq!(server.await.expect("scripted server"), count);
+        }
+    }
+
+    // contract: E4, E5
+    #[tokio::test]
+    async fn s3_exists_stops_after_two_short_bodies_or_one_refusal_or_invalid_listing() {
+        let mut interrupted_twice = s3_prefix_probe(short_listing());
+        interrupted_twice.extend(s3_prefix_probe(short_listing()));
+        for mut script in [
+            interrupted_twice,
+            s3_prefix_probe(object_response(403, None, 0, b"")),
+            s3_prefix_probe(object_response(200, None, 4, b"<bad")),
+        ] {
+            // A spurious retry would consume the next caller's successful HEAD.
+            script.push(("HEAD", Some(object_response(200, None, 0, b""))));
+            let count = script.len();
+            let (endpoint, server) = spawn_scripted_server(script);
+            let adapter = scoped_test_adapter(endpoint);
+            let uri = "s3://test-bucket/root/__manifest";
+            adapter.exists(uri).await.expect_err("listing failed");
+            assert!(adapter.exists(uri).await.expect("next caller"));
+            assert_eq!(server.await.expect("scripted server"), count);
+        }
+    }
+
+    #[test]
+    fn s3_list_retry_requires_a_transient_body_error() {
+        use object_store::client::{HttpError, HttpErrorKind};
+
+        let failure = |depth, kind| {
+            generic(source_chain(
+                depth,
+                Box::new(HttpError::new(kind, OpaqueError)),
+            ))
+        };
+        assert!(transient_s3_list_body_error(&failure(
+            1,
+            HttpErrorKind::Timeout
+        )));
+        for kind in [
+            HttpErrorKind::Decode,
+            HttpErrorKind::Unknown,
+            HttpErrorKind::Request,
+        ] {
+            assert!(!transient_s3_list_body_error(&failure(1, kind)));
+        }
+        // An exhausted request has the extra RetryError wrapper.
+        assert!(!transient_s3_list_body_error(&failure(
+            2,
+            HttpErrorKind::Timeout
+        )));
     }
 
     /// The base is a simulated bucket and the root a scripted server. The root's key

@@ -403,6 +403,15 @@ seconds have passed it returns the error, and otherwise it sleeps (at most 15
 seconds) and sends the next attempt. A retry can therefore start after 180
 seconds, and the budget bounds neither when the last attempt starts nor how
 long the request takes.
+
+For S3, the transport retry loop ends when LIST returns headers. If a
+transient HTTP error interrupts the response body, the scoped control
+adapter repeats the `exists` check once. It starts with HEAD because LIST
+excludes the exact key. Each request keeps its own transport budget.
+A refusal, malformed listing or second interruption returns an error.
+Only a missing key followed by a complete empty listing proves absence.
+The check never replays bootstrap or a lock write.
+
 Local Lance uses its object-store file provider so direct file writes cannot
 bypass the scope. Embedded defaults and Azure serving clients are unchanged; the
 automatic scoped shutdown path applies only to local and S3 roots.
