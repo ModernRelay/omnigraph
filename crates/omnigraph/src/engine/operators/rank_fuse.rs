@@ -208,8 +208,10 @@ impl ExecutionPlan for RankFuseExec {
         Ok(self
             .shape
             .stream(memory, &self.metrics, move |reservation| async move {
-                let primary = drain_one(primary, &primary_schema, &reservation).await?;
-                let secondary = drain_one(secondary, &secondary_schema, &reservation).await?;
+                let (primary, secondary) = tokio::try_join!(
+                    drain_one(primary, &primary_schema, &reservation),
+                    drain_one(secondary, &secondary_schema, &reservation),
+                )?;
                 reservation
                     .blocking(move |reservation| async move {
                         let primary = ranked(
