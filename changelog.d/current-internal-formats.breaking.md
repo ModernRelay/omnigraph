@@ -1,3 +1,7 @@
-- Only graphs created fresh at v20 with schema IR 5 open. Omnigraph 0.18.1’s `upgrade` wrote v19. [Export and rebuild][current-formats-rebuild] each branch separately. Imports lose commit history and shared ancestry. Clusters require ledger 5. This release removes `upgrade`, `cluster upgrade-ledger` and `schema upgrade-system-columns`. Regenerate saved plans.
+- Graphs require format v20 and schema IR 5, and clusters also require ledger 5
+  and current deployment and operation records. For v19 and earlier,
+  [export each branch with the original build][current-formats-rebuild], then
+  import it with 0.19.0 into a separate graph without the original commits
+  or shared ancestry.
 
 [current-formats-rebuild]: ../docs/user/operations/upgrade.md

@@ -1,3 +1,4 @@
-- [Server queries][read-handler-cancellation] stop on disconnect, deadline or a live deployment of their graph before the response starts. Admitted writes continue.
+- Before a response starts, [server reads][read-handler-cancellation] stop on
+  disconnect, deadline or deployment to the affected graph. Admitted writes continue.
 
 [read-handler-cancellation]: ../docs/user/deployment.md#admission-limits

@@ -1,3 +1,5 @@
-- When [initializing a cluster][s3-list-first-boot], Omnigraph retries the storage check once if a timeout or dropped connection interrupts an S3 listing.
+- The [cluster initializer][s3-list-first-boot] rechecks a path once if a timeout
+  or dropped connection interrupts an S3 listing. If that check fails, it stops
+  and keeps any lock it acquired.
 
 [s3-list-first-boot]: ../docs/user/clusters/index.md#first-boot-from-a-bootstrap-receipt
