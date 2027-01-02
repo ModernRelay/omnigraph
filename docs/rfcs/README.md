@@ -199,3 +199,4 @@ then dated RFCs by date.
 | [2026-12-21](2026-12-21-large-managed-blobs.md) | Large managed Blobs | maintainer | draft | in-progress |
 | [2026-12-23](2026-12-23-lazy-branch-creation.md) | Lazy branch creation | maintainer | draft | in-progress |
 | [2026-12-23](2026-12-23-relocated-cluster-and-graph-roots.md) | Relocated cluster and graph roots | maintainer | accepted | in-progress |
+| [2027-01-01](2027-01-01-lexical-search.md) | Lexical search across index and dependency changes | maintainer | draft | not-started |
