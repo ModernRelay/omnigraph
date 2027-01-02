@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_schema::SchemaRef;
+use futures::{StreamExt, TryStreamExt};
 use lance::dataset::statistics::DatasetStatisticsExt;
 use lance::datatypes::Field;
 use lance_file::version::ConcreteFileVersion;
@@ -731,34 +732,39 @@ pub(crate) async fn replayed_coverage_holds(
     snapshot: &Snapshot,
 ) -> Result<()> {
     let refuse = |reason: String| replay_refused(ReplayRefusal::InvalidEvidence { reason });
-    for (key, recorded) in &plan.assumptions().full_text {
-        let Some((type_key, property)) = key.rsplit_once('.') else {
-            return Err(refuse(format!(
-                "the plan records full-text coverage under `{key}`, which names no table property"
-            )));
-        };
-        if !plan.assumptions().datasets.contains_key(type_key) {
-            return Err(refuse(format!(
-                "the plan records full-text coverage of `{key}` without pinning `{type_key}`"
-            )));
-        }
-        let actual = match snapshot.dataset(type_key) {
-            Some(_) => {
-                let dataset = snapshot.open_lance_dataset(type_key).await?;
-                FullTextCoverage::of_table(
-                    &indexes::gather(&dataset).await?,
-                    property,
-                    dataset.get_fragments().len(),
-                )
+    futures::stream::iter(&plan.assumptions().full_text)
+        .map(|(key, recorded)| async move {
+            let Some((type_key, property)) = key.rsplit_once('.') else {
+                return Err(refuse(format!(
+                    "the plan records full-text coverage under `{key}`, which names no table property"
+                )));
+            };
+            if !plan.assumptions().datasets.contains_key(type_key) {
+                return Err(refuse(format!(
+                    "the plan records full-text coverage of `{key}` without pinning `{type_key}`"
+                )));
             }
-            None => FullTextCoverage::Full,
-        };
-        if actual != *recorded {
-            return Err(refuse(format!(
-                "the plan records full-text coverage {recorded:?} of `{key}`; the pinned snapshot holds {actual:?}"
-            )));
-        }
-    }
+            let actual = match snapshot.dataset(type_key) {
+                Some(_) => {
+                    let dataset = snapshot.open_lance_dataset(type_key).await?;
+                    FullTextCoverage::of_table(
+                        &indexes::gather(&dataset).await?,
+                        property,
+                        dataset.get_fragments().len(),
+                    )
+                }
+                None => FullTextCoverage::Full,
+            };
+            if actual != *recorded {
+                return Err(refuse(format!(
+                    "the plan records full-text coverage {recorded:?} of `{key}`; the pinned snapshot holds {actual:?}"
+                )));
+            }
+            Ok(())
+        })
+        .buffered(8)
+        .try_collect::<Vec<()>>()
+        .await?;
     Ok(())
 }
 
@@ -858,13 +864,10 @@ async fn query_table_statistics(
             }
         }
     }
-    let mut bytes = HashMap::new();
-    for (type_key, destination) in types {
-        if super::catalogue::table_of_key(&type_key).is_some()
-            || snapshot.dataset(&type_key).is_none()
-        {
-            continue;
-        }
+    let entries = futures::stream::iter(types.into_iter().filter(|(type_key, _)| {
+        super::catalogue::table_of_key(type_key).is_none() && snapshot.dataset(type_key).is_some()
+    }))
+    .map(|(type_key, destination)| async move {
         fail(&QUERY_INDEX_FACTS_PRE_LOAD)?;
         let base = snapshot
             .derived_from_table(&type_key, |dataset| async move {
@@ -885,7 +888,7 @@ async fn query_table_statistics(
                 })
             })
             .await?;
-        bytes.insert(
+        Ok::<_, OmniError>((
             type_key,
             TableStatistics {
                 file_bytes: destination.then_some(base.file_bytes).flatten(),
@@ -893,9 +896,12 @@ async fn query_table_statistics(
                 index_facts: base.index_facts.clone(),
                 fragments: base.fragments,
             },
-        );
-    }
-    Ok(bytes)
+        ))
+    })
+    .buffered(8)
+    .try_collect::<Vec<_>>()
+    .await?;
+    Ok(entries.into_iter().collect())
 }
 
 /// A projected parent includes each nested field's physical storage.
