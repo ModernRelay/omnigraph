@@ -117,9 +117,17 @@ Live apply keeps the process and writer owner, drains affected requests, applies
 schemas and installs matching queries/policies/runtime bindings. Other graphs
 keep serving. Across graphs this is not one transaction. Schema changes remain
 main-only and require one live branch; query-only changes create no graph commit.
-Removing a graph declaration deletes its managed root and retained history.
-Review plan output and retain backups before applying a removal. External Blob
-source objects are not deleted; provider version retention may keep older bytes.
+Removing a graph declaration, or renaming its ID, deletes its managed root:
+every branch, all retained history and managed Blob bytes. `apply` does not ask
+for confirmation. In `cluster plan --json` such a change has
+`"operation": "delete"` on `graph.<id>` and names the root in `delete_root`; a
+managed target lists it under `data.native_plan.changes`. A failed plan lists no
+changes, so rely only on one with `"ok": true`, and apply the same source. If
+the plan deletes a graph, stop. Tell the user which one goes, offer to `export`
+the branches worth keeping (an export keeps no history), and apply only after
+they agree to delete that graph. A graph missing from the source by mistake
+looks the same as an intended removal. External Blob source objects are not
+deleted; provider version retention may keep older bytes.
 
 Apply reports its original deployment ID before submission. It normally waits
 for convergence and activation; `--no-wait` returns after acceptance. A timeout

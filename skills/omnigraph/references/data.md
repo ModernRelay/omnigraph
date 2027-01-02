@@ -89,7 +89,8 @@ edits.
 > along the source, merge `<stage>`, then merge the source.
 > Against a non-local
 > target, `--mode overwrite` (like `cleanup` and `branch delete`) requires
-> explicit `--yes` consent in non-interactive runs.
+> explicit `--yes` consent in non-interactive runs. That consent is the user's:
+> for an overwrite they did not ask for, ask before you pass it.
 >
 > **Direct and served are one command.** `load` works against a graph store
 > (writing storage directly) *and* an `omnigraph-server` endpoint (the
