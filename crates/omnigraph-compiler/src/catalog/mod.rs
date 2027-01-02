@@ -342,10 +342,12 @@ fn normalize_edge_name(name: &str) -> String {
     name.to_lowercase()
 }
 
-fn bound_to_literal(b: &ConstraintBound) -> LiteralValue {
-    match b {
-        ConstraintBound::Integer(n) => LiteralValue::Integer(*n),
-        ConstraintBound::Float(f) => LiteralValue::Float(*f),
+impl From<&ConstraintBound> for LiteralValue {
+    fn from(bound: &ConstraintBound) -> Self {
+        match bound {
+            ConstraintBound::Integer(n) => Self::Integer(*n),
+            ConstraintBound::Float(f) => Self::Float(*f),
+        }
     }
 }
 
@@ -430,8 +432,8 @@ pub fn build_catalog(schema: &SchemaFile) -> Result<Catalog> {
                     Constraint::Range { property, min, max } => {
                         range_constraints.push(RangeConstraint {
                             property: property.clone(),
-                            min: min.as_ref().map(bound_to_literal),
-                            max: max.as_ref().map(bound_to_literal),
+                            min: min.as_ref().map(LiteralValue::from),
+                            max: max.as_ref().map(LiteralValue::from),
                         });
                     }
                     Constraint::Check { property, pattern } => {
@@ -670,8 +672,8 @@ pub fn build_catalog_from_ir(ir: &schema_ir::SchemaIR) -> Result<Catalog> {
                 Constraint::Range { property, min, max } => {
                     range_constraints.push(RangeConstraint {
                         property,
-                        min: min.as_ref().map(bound_to_literal),
-                        max: max.as_ref().map(bound_to_literal),
+                        min: min.as_ref().map(LiteralValue::from),
+                        max: max.as_ref().map(LiteralValue::from),
                     });
                 }
                 Constraint::Check { property, pattern } => {
