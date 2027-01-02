@@ -1369,21 +1369,14 @@ fn check_insert_properties(
         if insert.mode == InsertMode::Upsert && !key.is_some_and(|members| members.contains(name)) {
             continue;
         }
-        if let Some(embed) = embeds.and_then(|sources| sources.get(name)) {
-            if assigned.contains(embed.source.as_str()) {
-                continue;
-            }
-            return Err(CompilerError::typed(
-                T12,
-                format!(
-                    "{mode} for `{target}` must provide non-nullable property `{name}` or @embed source `{}`",
-                    embed.source
-                ),
-            ));
-        }
+        // No write embeds, so the source never provides its vector, assigned or not.
+        let hint = embeds
+            .and_then(|sources| sources.get(name))
+            .map(|embed| format!("; its @embed source `{}` does not provide it", embed.source))
+            .unwrap_or_default();
         return Err(CompilerError::typed(
             T12,
-            format!("{mode} for `{target}` must provide non-nullable property `{name}`"),
+            format!("{mode} for `{target}` must provide non-nullable property `{name}`{hint}"),
         ));
     }
     Ok(())

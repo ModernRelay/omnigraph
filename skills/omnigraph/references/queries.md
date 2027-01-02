@@ -401,13 +401,10 @@ ones as:
 type error: T12: insert for `Signal` must provide non-nullable property `brief`
 ```
 
-For an `@embed` target the message ends ``… property `embedding` or @embed source `text` ``.
-
-Lint permits omission of a non-null Vector target annotated with
-`@embed(source)` when its source is supplied, but mutation execution does not
-auto-embed and still rejects the missing vector. Supply that target explicitly;
-use the offline embedding pipeline for generated values. A nullable target may
-remain null even when its source is present.
+That includes a required Vector annotated with `@embed(source)`: no write embeds,
+so assigning the source does not supply it, and `insert` and `replace` without
+the vector are `T12`. Supply it explicitly; use the offline embedding pipeline
+for generated values. A nullable vector may stay null beside its source.
 
 ### Insert edge
 
