@@ -1,0 +1,1 @@
+- Building the incoming graph adjacency index (CSC) now reads edge pairs in reverse directly instead of allocating a reversed copy.

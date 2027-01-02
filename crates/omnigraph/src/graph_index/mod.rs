@@ -83,9 +83,20 @@ pub struct CsrIndex {
 
 impl CsrIndex {
     pub(crate) fn build(num_nodes: usize, edges: &[(u32, u32)]) -> Self {
+        Self::build_oriented(num_nodes, edges, false)
+    }
+
+    pub(crate) fn build_reversed(num_nodes: usize, edges: &[(u32, u32)]) -> Self {
+        Self::build_oriented(num_nodes, edges, true)
+    }
+
+    fn build_oriented(num_nodes: usize, edges: &[(u32, u32)], reversed: bool) -> Self {
+        let orient = |&(src, dst): &(u32, u32)| if reversed { (dst, src) } else { (src, dst) };
+
         // Count outgoing edges per source
         let mut counts = vec![0u32; num_nodes];
-        for &(src, _) in edges {
+        for edge in edges {
+            let (src, _) = orient(edge);
             counts[src as usize] += 1;
         }
 
@@ -99,7 +110,8 @@ impl CsrIndex {
         // Fill targets
         let mut targets = vec![0u32; edges.len()];
         let mut cursors = vec![0u32; num_nodes];
-        for &(src, dst) in edges {
+        for edge in edges {
+            let (src, dst) = orient(edge);
             let s = src as usize;
             let pos = offsets[s] + cursors[s];
             targets[pos as usize] = dst;
@@ -276,17 +288,18 @@ impl GraphIndex {
         let mut __dst_e2: Vec<_> = edge_types.iter().collect();
         __dst_e2.sort_by(|a, b| a.0.cmp(b.0));
         for (edge_name, (from_type, to_type)) in __dst_e2 {
-            let Some(edges) = edge_pairs.get(edge_name) else {
+            let Some(edges) = edge_pairs.remove(edge_name) else {
                 continue;
             };
 
             let src_count = type_indices[from_type].len();
             let dst_count = type_indices[to_type].len();
 
-            csr.insert(edge_name.clone(), CsrIndex::build(src_count, edges));
-
-            let reversed: Vec<(u32, u32)> = edges.iter().map(|&(s, d)| (d, s)).collect();
-            csc.insert(edge_name.clone(), CsrIndex::build(dst_count, &reversed));
+            csr.insert(edge_name.clone(), CsrIndex::build(src_count, &edges));
+            csc.insert(
+                edge_name.clone(),
+                CsrIndex::build_reversed(dst_count, &edges),
+            );
         }
 
         Ok(Some(Self {
@@ -468,6 +481,24 @@ mod tests {
         assert!(csr.has_neighbors(0));
         assert!(csr.has_neighbors(1));
         assert!(!csr.has_neighbors(2));
+    }
+
+    #[test]
+    fn csr_build_reversed_matches_swapped_build() {
+        let cases: &[(&[(u32, u32)], usize)] = &[
+            (&[], 3),
+            (&[(1, 1)], 2),
+            (&[(0, 1), (0, 2), (1, 2), (2, 2), (3, 1)], 4),
+        ];
+
+        for &(edges, num_nodes) in cases {
+            let reversed_edges: Vec<(u32, u32)> = edges.iter().map(|&(s, d)| (d, s)).collect();
+            let expected = CsrIndex::build(num_nodes, &reversed_edges);
+            let actual = CsrIndex::build_reversed(num_nodes, edges);
+
+            assert_eq!(actual.offsets(), expected.offsets());
+            assert_eq!(actual.targets(), expected.targets());
+        }
     }
 
     #[test]
