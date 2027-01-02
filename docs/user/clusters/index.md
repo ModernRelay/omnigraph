@@ -85,21 +85,18 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
   omnigraph-server --cluster "file://$PWD/company-data" --bind 0.0.0.0:8080
 ```
 
-Use the actual root printed by apply. A directory boot resolves its storage root
-through `cluster.yaml`; a root URI boots directly from applied resources. Editing
-local files alone never changes serving behavior. See
-[HTTP server](../operations/server.md) for authentication and routes.
+Boot from the root URI printed by apply or a directory whose `cluster.yaml` points to that root.
+Only applied changes take effect. See [HTTP server](../operations/server.md) for authentication and routes.
 
 ### First boot from a bootstrap receipt
 
 For fresh S3 clusters, `omnigraph_cluster::bootstrap_serving` installs only management policy.
 It rejects `no_new_graph_permissions`. [Freeze grants](../operations/policy-changes.md#block-unwanted-changes) after deploying them.
 
-If a timeout or dropped connection interrupts an S3 listing while the
-initializer checks that the root is fresh, it repeats the read once.
-If the check still fails, initialization stops and keeps any lock it acquired.
+The initializer checks that the root is fresh. If a timeout or dropped connection interrupts an S3 listing,
+it rechecks that path once. If the check fails again, the initializer stops and keeps any lock it acquired.
 
-After initialization succeeds and the initializer stops, supply its exact receipt at first boot.
+Once the initializer exits successfully, pass its exact receipt at first boot.
 
 ```bash
 OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
@@ -107,14 +104,12 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-alice":"secret"}' \
   --bootstrap-handoff /run/omnigraph/bootstrap-receipt.json
 ```
 
-The receipt must be a regular strict-JSON file of at most 16 KiB matching the
-root and completed empty bootstrap. The server claims ownership once before
-listening. Replay, mismatched state and uncertain claims refuse. Failure after
-claiming retains ownership; investigate that attempt before any ownership change.
+Use a regular file with at most 16 KiB of strict JSON matching the root and completed empty bootstrap.
+The server claims ownership once before listening. It rejects replay, mismatched state and uncertain claims.
+If startup fails after the claim, the server retains ownership. Investigate before transferring it.
 
-The receipt grants no user permission; configure authentication normally. Protect
-both receipt and boot configuration. Only fresh S3 first boot is supported, with
-all other writers excluded; it is not a restart, recovery or fencing mechanism.
+Protect the receipt and boot configuration. The receipt grants no permissions, so configure authentication normally.
+Exclude all other writers. Use this handoff only for first boot on S3, never for restarts, recovery or fencing.
 
 ## Deploy without restarting
 
