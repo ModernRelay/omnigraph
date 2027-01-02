@@ -3008,6 +3008,10 @@ query rewrite() {
 query widen($title: String) {
     update Doc set { title: $title } where slug = "d1"
 }
+query staged_key() {
+    update Doc set { score: 2 } where slug = "d1"
+    update Doc set { age: 20 } where slug = "d1"
+}
 "#;
 
     fn base64(bytes: &[u8]) -> String {
@@ -3036,6 +3040,11 @@ query widen($title: String) {
         query: &'static str,
         write_max_bytes: Option<u64>,
         label: &'static str,
+        /// Loads after the first, each the same four rows under other keys
+        /// and a fragment of its own.
+        appends: u32,
+        /// The rows the mutation's statements match, summed.
+        affected_nodes: usize,
     }
 
     impl omnigraph_dst::UniverseScenario<omnigraph_dst::memory::MemoryStorage> for UpdateCost {
@@ -3071,6 +3080,10 @@ query widen($title: String) {
                 .collect::<Vec<_>>()
                 .join("\n");
             db.load_jsonl(&rows, LoadMode::Overwrite).await.unwrap();
+            for append in 0..self.appends {
+                let rows = rows.replace("\"slug\":\"d", &format!("\"slug\":\"a{append}-"));
+                db.load_jsonl(&rows, LoadMode::Append).await.unwrap();
+            }
             drop(db);
             let mut settings = SessionSettings::default();
             if let Some(bytes) = self.write_max_bytes {
@@ -3095,10 +3108,17 @@ query widen($title: String) {
             omnigraph_dst::cost::set_label(self.label);
             let result = db.mutate("main", UPDATES, self.query, &params).await;
             omnigraph_dst::cost::set_label("_update_verify");
-            assert_eq!(result.unwrap().affected_nodes, 1);
+            assert_eq!(result.unwrap().affected_nodes, self.affected_nodes);
         }
     }
 
+    let measure = |case: UpdateCost| {
+        labeled_cost_rows(
+            format!("shared-memory://dst-update-cost-{replay}-{}", case.label),
+            &case,
+            case.label,
+        )
+    };
     let mut rows = String::new();
     for (schema, dimensions, blob_bytes, query, write_max_bytes, label) in [
         (SCHEMA, 8, 16 * 1024, "patch", None, "UpdatePatchBlob16K"),
@@ -3114,18 +3134,35 @@ query widen($title: String) {
             "UpdateRowsOverBudget",
         ),
     ] {
-        rows.push_str(&labeled_cost_rows(
-            format!("shared-memory://dst-update-cost-{replay}-{label}"),
-            &UpdateCost {
-                schema,
-                dimensions,
-                blob_bytes,
-                query,
-                write_max_bytes,
-                label,
-            },
+        rows.push_str(&measure(UpdateCost {
+            schema,
+            dimensions,
+            blob_bytes,
+            query,
+            write_max_bytes,
             label,
-        ));
+            appends: 0,
+            affected_nodes: 1,
+        }));
+    }
+    // A second statement that names the key the first one staged
+    // (`UpdateStagedKeyBlob1M`) reads no stored row.
+    // `UpdateStagedKeyFragments17` is that pair on 17 fragments with no id
+    // index, where only the first statement reads the key column of each.
+    for (blob_bytes, appends, label) in [
+        (1024 * 1024, 0, "UpdateStagedKeyBlob1M"),
+        (48 * 1024, 16, "UpdateStagedKeyFragments17"),
+    ] {
+        rows.push_str(&measure(UpdateCost {
+            schema: SCHEMA,
+            dimensions: 8,
+            blob_bytes,
+            query: "staged_key",
+            write_max_bytes: None,
+            label,
+            appends,
+            affected_nodes: 2,
+        }));
     }
     rows
 }

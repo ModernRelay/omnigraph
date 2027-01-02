@@ -2259,7 +2259,17 @@ impl Omnigraph {
         // As for a delete: a `<key> = v` conjunct also selects the derived
         // `id = v`, so with an id BTREE the match scan narrows through the
         // index instead of reading the key column of every fragment.
-        let pred_expr = match key_id_conjunct(self, &ds, type_name, predicate, params, txn).await? {
+        let pred_expr = match key_id_conjunct(
+            self,
+            &ds,
+            staging.pending_batches(&table_key),
+            type_name,
+            predicate,
+            params,
+            txn,
+        )
+        .await?
+        {
             Some(id_conjunct) => pred_expr.and(id_conjunct),
             None => pred_expr,
         };
@@ -2504,7 +2514,7 @@ impl Omnigraph {
         // the index instead of reading the key column of every fragment.
         // The recorded predicate stays the written one.
         let scan_predicate =
-            match key_id_conjunct(self, &ds, type_name, predicate, params, txn).await? {
+            match key_id_conjunct(self, &ds, &[], type_name, predicate, params, txn).await? {
                 Some(id_conjunct) => pred_expr.clone().and(id_conjunct),
                 None => pred_expr.clone(),
             };
@@ -2729,11 +2739,13 @@ impl Omnigraph {
 /// single String `@key`: every write derives a keyed node's id from its key
 /// (`loader::canonical_key_id`), so `key = v` implies `id = derive(v)` and
 /// adding the conjunct selects the same rows. The read planner narrows the
-/// same shape (`scan_access::narrow_key`). Only when the pinned table has an
-/// id BTREE: without one the extra column would only add bytes.
+/// same shape (`scan_access::narrow_key`). Only when the row is already in
+/// `pending`, whose scan then reads no stored row, or the pinned table has an
+/// id BTREE: otherwise the extra column would only add bytes.
 async fn key_id_conjunct(
     db: &Omnigraph,
     ds: &SnapshotHandle,
+    pending: &[RecordBatch],
     type_name: &str,
     predicate: &IRExpr,
     params: &ParamMap,
@@ -2786,7 +2798,9 @@ async fn key_id_conjunct(
         return Ok(None);
     };
     let id_column = txn.catalog.system_columns.id;
-    if !db.storage().has_btree_index(ds, id_column).await? {
+    if super::upsert::pending_row(pending, id_column, &id)?.is_none()
+        && !db.storage().has_btree_index(ds, id_column).await?
+    {
         return Ok(None);
     }
     Ok(Some(

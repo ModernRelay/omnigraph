@@ -17,7 +17,9 @@ fn ids<'a>(batch: &'a RecordBatch, name: &str) -> Result<&'a StringArray> {
         .column_by_name(name)
         .and_then(|column| column.as_any().downcast_ref::<StringArray>())
         .filter(|ids| ids.null_count() == 0)
-        .ok_or_else(|| OmniError::manifest_internal("upsert needs non-null string ids"))
+        .ok_or_else(|| {
+            OmniError::manifest_internal(format!("expected non-null string ids in '{name}'"))
+        })
 }
 
 /// An earlier statement owns the whole current row for this id. A lookup

@@ -1,0 +1,1 @@
+- An `update` that names a key an earlier statement of the same mutation wrote no longer reads the stored table again. Without an id index that read cost about one request per fragment.

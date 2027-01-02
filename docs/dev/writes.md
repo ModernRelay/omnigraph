@@ -801,7 +801,10 @@ exact-`id`, filter-bearing MergeInsert adapter:
   full-table merge join (`use_index(false)`), which builds the same filter;
 - an `update` whose predicate has `<key> = v` on a single String `@key` adds
   the derived `id = v` conjunct to its match scan when the table has an id
-  BTREE, as a node delete does, so the scan reads the index;
+  BTREE, as a node delete does, so the scan reads the index. When an earlier
+  statement of the mutation staged that id it adds the conjunct with or without
+  a BTREE, and the scan reads no stored row: the staged row shadows the only one
+  the predicate can match (`names_pending_key` in `table_store.rs`);
 - a bare Lance Append is not a production graph-table write;
 - one table's keyed input is bounded to 8,192 rows and the effective
   `write_max_bytes` (default 32 MiB) before its data is staged.

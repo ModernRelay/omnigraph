@@ -16,6 +16,7 @@ use datafusion::execution::{
     memory_pool::{FairSpillPool, TrackConsumersPool},
     runtime_env::RuntimeEnvBuilder,
 };
+use datafusion::logical_expr::{BinaryExpr, Operator, utils::split_conjunction};
 use datafusion::physical_plan::{
     ExecutionPlan, ExecutionPlanProperties, SendableRecordBatchStream,
     coalesce_partitions::CoalescePartitionsExec,
@@ -6092,7 +6093,8 @@ impl TableStore {
     ///   `where age > 30` could match a row that an earlier `set age = 20` already
     ///   moved out of range.
     ///
-    /// The committed side is streamed, so the budget is enforced as batches arrive.
+    /// The committed side is streamed, so the budget is enforced as batches arrive. It
+    /// is not read when `filter` names one key and that key is pending.
     pub async fn scan_with_pending(
         &self,
         committed_ds: &Dataset,
@@ -6129,6 +6131,9 @@ impl TableStore {
         };
         let mut account = PendingScanAccount::new(budget)?;
         let pending = account.retain_all(pending)?;
+        if names_pending_key(filter.as_ref(), key_column, &pending_keys) {
+            return Ok(pending);
+        }
 
         let scan_rows = account.next_scan_rows();
         let scan_bytes = account.next_scan_bytes();
@@ -6298,6 +6303,9 @@ impl TableStore {
         };
         let mut account = PendingScanAccount::new(budget)?;
         let pending = account.retain_all(pending)?;
+        if names_pending_key(filter.as_ref(), key_column, &pending_keys) {
+            return Ok(pending);
+        }
         let carried_without_blobs: Option<SchemaRef> =
             (!carried.fields.iter().any(|field| field.is_blob()))
                 .then(|| Arc::new((&carried).into()));
@@ -7487,6 +7495,39 @@ fn predicate_rows_as(carried: &SchemaRef, batch: &RecordBatch) -> Result<RecordB
         })
         .collect::<Result<Vec<_>>>()?;
     RecordBatch::try_new(carried.clone(), columns).map_err(OmniError::arrow_internal)
+}
+
+/// Whether a top-level conjunct of `filter` is `key_column = <a pending key>`. The
+/// pending row then shadows the only committed row `filter` can match.
+fn names_pending_key(
+    filter: Option<&Expr>,
+    key_column: Option<&str>,
+    pending_keys: &std::collections::HashSet<String>,
+) -> bool {
+    let (Some(filter), Some(key_column)) = (filter, key_column) else {
+        return false;
+    };
+    split_conjunction(filter).into_iter().any(|conjunct| {
+        let Expr::BinaryExpr(BinaryExpr {
+            left,
+            op: Operator::Eq,
+            right,
+        }) = conjunct
+        else {
+            return false;
+        };
+        match (left.as_ref(), right.as_ref()) {
+            (Expr::Column(column), Expr::Literal(value, _))
+            | (Expr::Literal(value, _), Expr::Column(column)) => {
+                column.name == key_column
+                    && value
+                        .try_as_str()
+                        .flatten()
+                        .is_some_and(|key| pending_keys.contains(key))
+            }
+            _ => false,
+        }
+    })
 }
 
 fn collect_string_column_values(
