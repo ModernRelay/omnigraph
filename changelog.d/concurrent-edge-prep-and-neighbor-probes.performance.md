@@ -1,0 +1,1 @@
+- Indexed graph traversals now open edge datasets, validate their schemas, and run independent edge-type or bidirectional neighbor probes concurrently.
