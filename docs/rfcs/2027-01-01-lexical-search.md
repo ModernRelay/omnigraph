@@ -7,8 +7,8 @@ implementation: not-started
 authors:
   - Codex
 created: 2027-01-01
-updated: 2027-01-01
-discussion: null
+updated: 2027-01-02
+discussion: https://github.com/ModernRelay/omnigraph/pull/1870
 supersedes: []
 superseded_by: []
 blocked_on: []
@@ -18,20 +18,21 @@ blocked_on: []
 
 ## Summary
 
-Define a lexical read by its field, snapshot, query text and operation.
-The same definition applies to an indexed row, a newly written row and a
-row moved by compaction. Any query language can express the operation.
-Use the GQ 2 English analyzer and BM25 formula. Analyzed terms determine
-which rows match. BM25 ranks those rows. A rounding error that drops a
-match is a defect in the implementation.
+The accepted schema determines one analyzer for each searchable field.
+Existing declarations keep the GQ 2 English analyzer. Apply the same
+rules to the query and to stored text at the selected snapshot, including
+rows outside the index. Analyzed terms determine which rows match. BM25
+ranks those rows. A rounding error that drops a match is a defect.
 
 Adopt one rule for upgrades. A dependency may replace the implementation
 when it preserves that definition. Review corrections to released answers
 explicitly. A different definition of matching or scoring needs its own
 decision. Rebuilding postings alone cannot authorize it.
 
-[Contract](../dev/contract.md#citing): keeps E1, E5, E7, read:1, read:3, read:4, read:11.
-This leaves the choice of query language in `D25` open.
+[Contract](../dev/contract.md#citing): keeps E1, E5, E7, read:1, read:3, read:4, read:11 and schema:1.
+On acceptance, extend `read:4` in the same change to cover membership by
+analyzed terms and positive scores. Record the [common-term miss](#can-a-common-term-disappear)
+as a gap if it remains. The language decision in `D25` stays open.
 
 ## Motivation
 
@@ -82,40 +83,54 @@ choice from the caller.
 
 Keep the refusals in [ADR 0047](../adr/0047-search-plan-truth.md) and
 [ADR 0043](../adr/0043-full-text-index-compatibility.md).
-Check argument limits even if a traversal will yield no candidates. A
-plan that proves its input empty can omit a scan. A scan that does run
-must verify every selected segment before relying on it.
+Check the declaration during type checking and segment availability
+during planning. Then validate the call's arguments, even on an empty
+traversal. A plan that proves its input empty can omit the scan. Verify
+every segment the scan selects before using it. Thus a missing segment
+on a table with fragments takes precedence over the fuzzy term budget,
+and the budget still applies when no destination rows reach the scan.
 
 | Condition | Outcome |
 |---|---|
 | Field lacks a full-text declaration | Reject the call during type checking. |
-| Empty table without a segment | No matches after validating the query. |
+| Table version with no fragments and no segment | No matches after validating the query. |
 | Certified declaration with no postings | Analyze the live rows. |
 | Certified segments with partial coverage | Include uncovered live rows under the same analysis. |
-| Populated table with no segment for the declared field | Refuse with `FullTextIndexRequired`. |
+| Table version with fragments but no segment for the declared field | Refuse with `FullTextIndexRequired`. |
 | Selected segment lacks valid compatibility evidence | Refuse with `FullTextIndexRebuildRequired`. |
 | Storage fails while reading evidence | Return the storage error. |
 
-Ordinary reads remain available. A valid empty declaration carries the
-analyzer even when the posting count and coverage are both zero. That
-distinction matters when a schema change adds an index to a populated
-field. There must be evidence of which analyzer to use before a scan
-can answer on its behalf.
+Ordinary reads remain available. The [planner](../../crates/omnigraph-planner/src/source.rs)
+checks the fragment count. A filter that finds no rows cannot turn a
+populated table into a table with no fragments. When a schema change
+adds a full-text index, a certified untrained segment can serve a scan
+even with zero postings. Its parameters must implement the field's
+already determined analyzer.
 
 ## Design
 
+### How a field gets its analyzer
+
+Resolve the field through its accepted type and property identities.
+In GQ 2 the [single-property declaration](../user/search/index.md#full-text-search)
+(`@index` or `@key` on a node's free-text `String`) determines the
+English analysis below. This rule also applies when opening an existing
+schema. It needs no new syntax, stored field or rewrite. A query cannot
+override it. The choice of scan, index or dependency cannot change it.
+
+An analyzer version fixes the ordered terms for every input. Changing
+that sequence for even one input requires a new version and an explicit
+decision to adopt it. A supported rename preserves the binding. Dropping
+and adding a field starts a new identity, even under the same name. For
+historical reads, apply the schema check in `read:3` first. A retained
+snapshot must never acquire different terms because the reader or
+another branch changed.
+
 ### One sequence of terms
 
-Bind the resolved field to its accepted type and property identities.
-For a historical read, apply the usual schema check in `read:3` first.
-Resolve the table and rows at the read's pinned version. Use the same
-analysis for stored text and query text. The result is a sequence of
-terms, preserving order and repeats. Each consumer derives what it needs.
-
-Keep the existing single analyzer generation. Its definition is the
-audited English pipeline in
-[`fts_compat`](../../crates/omnigraph-core/src/fts_compat.rs) and the
-following order of operations.
+Use the same analysis for stored text and query text. Preserve order and
+repeats. The current [audited generation](../../crates/omnigraph-core/src/fts_compat.rs)
+implements these steps.
 
 1. Take maximal runs of alphanumeric Unicode scalar values in the original
    text. Do no normalization before splitting.
@@ -161,7 +176,9 @@ contributes its length and one document.
 Let `N` be the corpus size, `L` the mean document length, `len(d)` the
 number of terms in document `d`, `tf(t,d)` the occurrences of term `t`
 there and `df(t)` the number of documents containing it. For a matching
-document use natural logarithms and the released BM25 weights.
+document use natural logarithms and the released BM25 weights. Count
+terms exactly, even when the storage format can also encode an
+approximate length for pruning.
 
 ```text
 idf(t)    = ln(1 + (N - df(t) + 0.5) / (df(t) + 0.5))
@@ -173,8 +190,10 @@ score(d)  = sum of part(t,d) for every occurrence of t in the query
 With no documents or no matching term there is no score to compute.
 Look up each document frequency once if convenient. Retain each query
 occurrence when scoring. Each matching document has a positive, finite
-score. Each lexical arm in a fused ranking uses this corpus. Fusion and
-the vector candidate window remain separate decisions.
+score. Each lexical arm in a fused ranking uses this corpus. A final
+limit cannot cap the BM25 input to a filter, traversal, aggregate,
+`return distinct` or rank fusion. A row below one arm's cutoff can
+still change a count or win after fusion.
 
 Order ungrouped rows by the projected `F32` score, highest first. Break
 exact ties by the remaining order keys and then the binding identities
@@ -220,14 +239,17 @@ Keep three questions separate.
 
 | Question | Authority |
 |---|---|
-| Which terms and scores does this operation require? | The resolved field and the lexical rules above |
+| Which terms and scores does this operation require? | The accepted field's analyzer and the lexical rules above |
 | Which postings may serve it? | The selected segment's analyzer generation and proof bound to its UUID, index details and file inventory |
 | Which documents count now? | The accepted snapshot's table version, live rows and segment coverage |
 
-A segment cannot certify its own suitability by supplying the analyzer
-the query expects. Check the expected generation independently. Changing
-a scoring implementation still needs score comparisons even if posting
-bytes are reusable. Recomputing statistics cannot repair a missing term.
+Resolve the expected analysis before inspecting segment metadata. Today
+one audited generation can serve every searchable field. A certificate
+proves that a particular artifact belongs to that generation. Copying a
+certificate from another segment or reading a tokenizer name from the
+index cannot establish compatibility. Check scores separately, even when
+the postings are reusable. Recomputing statistics cannot repair a missing
+term.
 
 Check every segment selected for the call. Writers must establish the
 proof before publishing an index, including a declaration with no postings.
@@ -256,11 +278,13 @@ still applies. Rebuilding a branch leaves earlier snapshots alone.
 A snapshot with incompatible evidence may refuse full-text reads. A
 branch created from it inherits that condition.
 
-To claim a transparent upgrade, first read certified indexes written by
-the release, before any rebuild. Compare the ordered terms, matches,
-projected scores and results on a clean full index, after an uncovered
-append and at a retained commit. Refusing incompatible evidence protects
-the read but rules out a transparent upgrade.
+For the same query and snapshot, a transparent upgrade preserves the
+ordered terms, matches, projected `F32` bits, specified order and rows at
+the limit. Read certified indexes written by the release **before** any
+rebuild. Compare a clean full index, an uncovered append and a retained
+commit. A new refusal rules out a transparent upgrade. An intentional
+correction needs a separate release decision covering changed answers,
+retained commits and readers running different versions during rollout.
 
 Check rebuilt stores in both directions. Include subsequent writes,
 historical reads and collection. A new writer can
@@ -307,12 +331,14 @@ operations and a reference independent of the production evaluator.
 | Check | Pass condition |
 |---|---|
 | [Analyzer examples](../../crates/omnigraph-core/src/fts_fuzzy.rs) | Exact ordered term arrays for every input on both sides of every path. Keep repeats and byte-boundary cases. |
+| [Schema evolution](../../crates/omnigraph/tests/schema_apply.rs) | Open a previously accepted declaration. Check the binding before and after rename, rebuild and reopen. Check historical refusals and fresh identity after drop and re-add. |
 | [Search owner](../../crates/omnigraph/tests/search.rs) | Use recorded terms as input to independent membership, edit-distance and scoring calculations. Verify empty and partial coverage. Exercise full coverage both with and without a deletion mask. |
 | [Live corpus](../../crates/omnigraph-gqt/cases/v2/bm25_scores_count_live_rows_only.gqt) | After delete, optimize and reinsert, check the ordered rows and projected scores. Include a limit that exposes a change in term multiplicity. |
 | [Compatibility owner](../../crates/omnigraph-core/src/fts_compat.rs) | Reject missing, stale and inconsistent proof. A refused rewrite must leave the accepted head readable. |
 
-Compare the higher precision formula by document identity, allowing for
-rounding. Check ordering separately using the actual projected scores.
+Compare the higher precision formula by document identity. An allowance
+for rounding applies only to that comparison. Check ordering separately
+using the actual projected scores.
 For a fixed query and snapshot within one build, require identical rows,
 order where specified and score bits across physical plans. Across
 builds, review changes in returned scores, order and the row at the
@@ -331,7 +357,9 @@ Zero-edit `fuzzy` still found each. Rebuilding left the discrepancy intact.
 At `N = df = 2²³`, the [Lance 15 calculation](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/scorer.rs#L237-L240)
 rounds the argument of the logarithm to one. The result is zero and the
 [flat scan](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/index/flat_search.rs#L1110-L1119)
-discards the match. The correct weight is about `5.96e-8`. Subtract counts
+discards the match. The [indexed scorer](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/wand.rs#L420-L421)
+also starts at zero and [requires a strictly higher score](https://github.com/lance-format/lance/blob/0134628aa9d3964dabfef3479178c0eb8e0a934c/rust/lance-index/src/scalar/inverted/wand/bounds.rs#L26-L31).
+The correct weight is about `5.96e-8`. Subtract counts
 before converting to floating point and use `ln_1p` on the ratio in the
 reference. Test counts on both sides of this boundary, including a term
 absent from one document. Check a filtered lookup and an unfiltered
@@ -345,7 +373,10 @@ returned `b` first with 0.6153354, then `a` with 0.61533535. The two
 scores are adjacent `F32` values. For `pear olive fox`, `a` won instead.
 For each query, all tested plans agreed at limits one and two. Sorting
 the higher precision reference would impose a tie on the first query
-and predict the wrong winner.
+and fail to predict the release's winner. In an isolated Lance 15 build
+changing only the query IDF calculation, both scores became 0.6153353.
+The key put `a` first. The same documents passed the formula check in
+both builds. The change to the first row needs explicit review.
 
 ### Can the compiler change a match?
 
@@ -425,8 +456,10 @@ and verify its own identity. An analyzer generation alone cannot do that.
 
 1. Keep GQ 2 and Lance 15. Land the term examples and the independent
    reference checks. Neither changes a stored value or a caller's result.
-2. Correct the common-term failure separately. Verify the recovered rows,
-   positive scores and pruning bounds on existing and rebuilt indexes.
+2. Review a [Lance scoring correction](https://github.com/lance-format/lance/pull/14668)
+   separately. Adopting it requires a compatible released dependency.
+   Verify recovered rows, positive scores and pruning bounds on existing
+   and rebuilt indexes.
    Report any changed scores and winners on ordinary corpora.
 3. Apply the same checks to each candidate. Preserve the released fixtures.
    An unexplained discrepancy blocks the candidate.
@@ -445,3 +478,7 @@ scorers and search without any certified segment need separate decisions.
 2027-01-01. Separated the lexical contract from the query language
 proposal. Preserved the contribution of repeated query terms after a
 two-document comparison changed the first result under deduplication.
+
+2027-01-02. Assigned analyzer selection to the accepted field. Preserved
+the implicit GQ 2 binding and left new schema choices to a separate
+decision. Made the comparison at a limit part of upgrade compatibility.
