@@ -1,0 +1,1 @@
+- Parallelize read-only `__manifest` snapshot, root, outside-version, native-tree, and sweep-candidate opens in `collector` planning up to `io_parallelism` (#1095).

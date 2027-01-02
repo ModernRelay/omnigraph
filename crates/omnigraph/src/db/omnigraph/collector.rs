@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::staging::required_transaction;
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use lance::dataset::transaction::Transaction;
 use lance::index::DatasetIndexExt;
 use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
@@ -645,6 +645,19 @@ pub struct CollectorCost {
     pub blob_descriptor_scans: u64,
 }
 
+impl CollectorCost {
+    fn absorb(&mut self, other: &Self) {
+        self.manifest_snapshots += other.manifest_snapshots;
+        self.manifest_time_reads += other.manifest_time_reads;
+        self.manifest_rechecks += other.manifest_rechecks;
+        self.listings += other.listings;
+        self.table_opens += other.table_opens;
+        self.index_reads += other.index_reads;
+        self.transaction_reads += other.transaction_reads;
+        self.clock_reads += other.clock_reads;
+    }
+}
+
 /// The `__manifest` versions of one live branch the run's `--keep` and
 /// `--older-than` retain, and the ones the prune would drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1095,7 +1108,6 @@ impl CollectorPathSnapshot {
         &self,
         concurrency: usize,
     ) -> Result<Option<String>> {
-        use futures::StreamExt;
         if let Some((location, _)) = self.missing_at_capture.first() {
             return Ok(Some(location.clone()));
         }
@@ -1961,12 +1973,35 @@ pub(crate) async fn plan_collection(
         let snapshot = opened.snapshot().await?;
         let effective_head = Some(graph.head().graph_commit_id.clone());
         captured_lineages.push((branch.clone(), graph.clone(), effective_head));
+        let branch_concurrency = opened
+            .dataset()
+            .object_store(None)
+            .await
+            .map_err(OmniError::storage)?
+            .io_parallelism()
+            .max(1);
+        let below_head: Vec<u64> = retained
+            .iter()
+            .copied()
+            .filter(|version| *version != head_version)
+            .collect();
+        let mut fetched_snapshots = futures::stream::iter(below_head)
+            .map(|version| {
+                let opened = &opened;
+                async move { opened.snapshot_at(version).await }
+            })
+            .buffered(branch_concurrency)
+            .try_collect::<Vec<_>>()
+            .await?
+            .into_iter();
         for version in &retained {
             if *version == head_version {
                 record_roots(db, &snapshot, &mut roots, &mut tables)?;
                 continue;
             }
-            let pinned = opened.snapshot_at(*version).await?;
+            let pinned = fetched_snapshots
+                .next()
+                .expect("one snapshot per below-head retained version");
             report.cost.manifest_snapshots += 1;
             record_roots(db, &pinned, &mut roots, &mut tables)?;
         }
@@ -2169,7 +2204,7 @@ pub(crate) async fn plan_collection(
             ..Default::default()
         };
         let table_rows = rows.remove(&location).unwrap_or_default();
-        if let Err(error) = trace_table(
+        if let Err(error) = Box::pin(trace_table(
             db,
             &mut plan,
             &table_rows,
@@ -2180,7 +2215,7 @@ pub(crate) async fn plan_collection(
             &mut table_tags,
             clock,
             &mut report.cost,
-        )
+        ))
         .await
         {
             plan.errors.push(error.to_string());
@@ -2234,7 +2269,7 @@ pub(super) async fn authorize_collection(
     let mut published = false;
     let result = async {
         for _ in 0..MAX_CAPTURES {
-            let plan = plan_collection(db, keep, cutoff, branches, &mut clock).await?;
+            let plan = Box::pin(plan_collection(db, keep, cutoff, branches, &mut clock)).await?;
             let coordinator = db.coordinator.load_full();
             coordinator.check_main_writer().await?;
             let Some(inventory) = &plan.release else {
@@ -2381,6 +2416,13 @@ async fn trace_table(
     let (published, chain_order) =
         discover_published(db, plan, rows, &pins, &present, &mut traced, cost).await?;
     plan.published_set = published.clone();
+    let concurrency = handle
+        .dataset()
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?
+        .io_parallelism()
+        .max(1);
     let untraced_roots = plan
         .roots
         .iter()
@@ -2388,23 +2430,74 @@ async fn trace_table(
         .chain(plan.linear_roots.iter())
         .copied()
         .collect::<Vec<_>>();
-    for root in untraced_roots {
-        let Some(handle) = open_at(db, &location, root).await? else {
+    let root_reads = futures::stream::iter(untraced_roots)
+        .map(|root| {
+            let location = &location;
+            let detached = pins.detached.contains_key(&root);
+            Box::pin(async move {
+                let mut local_cost = CollectorCost::default();
+                let mut local_pending_blob_ends = BTreeMap::new();
+                let Some(handle) = open_at(db, location, root).await? else {
+                    return Ok::<_, OmniError>((root, None, local_cost));
+                };
+                local_cost.table_opens += 1;
+                let transaction = recorded_transaction(&handle, &mut local_cost).await?;
+                let tx_uuid = if detached {
+                    Some(
+                        required_transaction(root, transaction.as_ref())?
+                            .uuid
+                            .clone(),
+                    )
+                } else {
+                    None
+                };
+                let paths = referenced_paths_with(
+                    &handle,
+                    transaction.as_ref(),
+                    Fate::Kept,
+                    &mut local_pending_blob_ends,
+                    &mut local_cost,
+                )
+                .await?;
+                let origins = borrowed_origins(handle.dataset(), &mut local_cost).await?;
+                Ok((
+                    root,
+                    Some((tx_uuid, paths, origins, local_pending_blob_ends)),
+                    local_cost,
+                ))
+            })
+        })
+        .buffered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    for (root, probed, local_cost) in root_reads {
+        cost.absorb(&local_cost);
+        let Some((tx_uuid, paths, origins, local_pending_blob_ends)) = probed else {
             plan.errors
                 .push(format!("root version {root} listed but not openable"));
             continue;
         };
-        cost.table_opens += 1;
-        let transaction = recorded_transaction(&handle, cost).await?;
-        if pins.detached.contains_key(&root) {
-            pins.check_transaction(
-                root,
-                &required_transaction(root, transaction.as_ref())?.uuid,
-            )?;
+        if let Some(uuid) = tx_uuid {
+            pins.check_transaction(root, &uuid)?;
         }
-        trace_root(plan, &handle, transaction.as_ref(), cost).await?;
+        plan.referenced_paths.extend(paths.iter().cloned());
+        plan.marked_paths.extend(paths);
+        plan.borrowed_origins.extend(origins);
+        for (path, end) in local_pending_blob_ends {
+            plan.pending_blob_ends
+                .entry(path)
+                .and_modify(|existing| *existing = (*existing).max(end))
+                .or_insert(end);
+        }
     }
-    let outside = judge_outside(
+    let concurrency = handle
+        .dataset()
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?
+        .io_parallelism()
+        .max(1);
+    let outside = Box::pin(judge_outside(
         db,
         plan,
         &present,
@@ -2412,10 +2505,20 @@ async fn trace_table(
         &pins.linear,
         views,
         &post_inventory_live,
+        concurrency,
         cost,
-    )
+    ))
     .await?;
-    plan_sweep(db, plan, &chain_order, &outside, traced, cost).await?;
+    Box::pin(plan_sweep(
+        db,
+        plan,
+        &chain_order,
+        &outside,
+        traced,
+        concurrency,
+        cost,
+    ))
+    .await?;
     plan.foreign_versions = linear_present
         .into_iter()
         .filter(|version| *version > plan.last_linear_version.unwrap_or(0))
@@ -2717,6 +2820,7 @@ async fn judge_outside(
     registered_linear: &BTreeSet<u64>,
     views: &mut [BranchView],
     post_inventory_live: &BTreeSet<String>,
+    concurrency: usize,
     cost: &mut CollectorCost,
 ) -> Result<Outside> {
     let location = plan.location.clone();
@@ -2724,6 +2828,7 @@ async fn judge_outside(
         linear: BTreeSet::new(),
         unpublished: BTreeMap::new(),
     };
+    let mut linear_probes = Vec::new();
     for version in &plan.linear_present {
         if plan.linear_roots.contains(version) {
             continue;
@@ -2734,26 +2839,75 @@ async fn judge_outside(
             plan.linear_sweep.push(*version);
             continue;
         }
-        let Some(handle) = open_at(db, &location, *version).await? else {
-            continue;
-        };
-        cost.table_opens += 1;
-        let paths =
-            referenced_paths(&handle, Fate::Kept, &mut plan.pending_blob_ends, cost).await?;
-        plan.referenced_paths.extend(paths.iter().cloned());
-        outside.linear.extend(paths);
-        plan.borrowed_origins
-            .extend(borrowed_origins(handle.dataset(), cost).await?);
+        linear_probes.push(*version);
     }
-    for (version, bytes) in present {
-        if published.contains(version) || plan.roots.contains(version) {
-            continue;
+    let linear_results = futures::stream::iter(linear_probes)
+        .map(|version| {
+            let location = &location;
+            Box::pin(async move {
+                let mut local_cost = CollectorCost::default();
+                let mut local_pending_blob_ends = BTreeMap::new();
+                let Some(handle) = open_at(db, location, version).await? else {
+                    return Ok::<_, OmniError>((None, local_cost));
+                };
+                local_cost.table_opens += 1;
+                let paths = referenced_paths(
+                    &handle,
+                    Fate::Kept,
+                    &mut local_pending_blob_ends,
+                    &mut local_cost,
+                )
+                .await?;
+                let origins = borrowed_origins(handle.dataset(), &mut local_cost).await?;
+                Ok((Some((paths, origins, local_pending_blob_ends)), local_cost))
+            })
+        })
+        .buffered(concurrency.max(1))
+        .try_collect::<Vec<_>>()
+        .await?;
+    for (probed, local_cost) in linear_results {
+        cost.absorb(&local_cost);
+        if let Some((paths, origins, local_pending_blob_ends)) = probed {
+            plan.referenced_paths.extend(paths.iter().cloned());
+            outside.linear.extend(paths);
+            plan.borrowed_origins.extend(origins);
+            for (path, end) in local_pending_blob_ends {
+                plan.pending_blob_ends
+                    .entry(path)
+                    .and_modify(|existing| *existing = (*existing).max(end))
+                    .or_insert(end);
+            }
         }
-        let Some(handle) = open_at(db, &location, *version).await? else {
+    }
+
+    let unpublished_candidates: Vec<(u64, u64)> = present
+        .iter()
+        .filter(|(version, _)| !published.contains(version) && !plan.roots.contains(version))
+        .map(|(version, bytes)| (*version, *bytes))
+        .collect();
+    let unpublished_reads = futures::stream::iter(unpublished_candidates)
+        .map(|(version, bytes)| {
+            let location = &location;
+            Box::pin(async move {
+                let mut local_cost = CollectorCost::default();
+                let Some(handle) = open_at(db, location, version).await? else {
+                    return Ok::<_, OmniError>((None, local_cost));
+                };
+                local_cost.table_opens += 1;
+                let transaction = recorded_transaction(&handle, &mut local_cost).await?;
+                Ok((Some((version, bytes, handle, transaction)), local_cost))
+            })
+        })
+        .buffered(concurrency.max(1))
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    let mut judged = Vec::new();
+    for (read, local_cost) in unpublished_reads {
+        cost.absorb(&local_cost);
+        let Some((version, bytes, handle, transaction)) = read else {
             continue;
         };
-        cost.table_opens += 1;
-        let transaction = recorded_transaction(&handle, cost).await?;
         let verdict = match transaction
             .as_ref()
             .and_then(StagingWitness::from_transaction)
@@ -2764,24 +2918,55 @@ async fn judge_outside(
             ),
             Some(witness) => judge_staging(&witness, views, post_inventory_live).await?,
         };
-        // Judged before it is read: the verdict decides what the read proves.
-        let paths = referenced_paths_with(
-            &handle,
-            transaction.as_ref(),
-            verdict.fate(),
-            &mut plan.pending_blob_ends,
-            cost,
-        )
+        judged.push((version, bytes, handle, transaction, verdict));
+    }
+    let borrowed = futures::stream::iter(judged)
+        .map(|(version, bytes, handle, transaction, verdict)| {
+            Box::pin(async move {
+                let mut local_cost = CollectorCost::default();
+                let mut local_pending_blob_ends = BTreeMap::new();
+                // Judged before it is read: the verdict decides what the read proves.
+                let paths = referenced_paths_with(
+                    &handle,
+                    transaction.as_ref(),
+                    verdict.fate(),
+                    &mut local_pending_blob_ends,
+                    &mut local_cost,
+                )
+                .await?;
+                let origins = if matches!(verdict, StagingVerdict::Dead(_)) {
+                    BTreeSet::new()
+                } else {
+                    borrowed_origins(handle.dataset(), &mut local_cost).await?
+                };
+                Ok::<_, OmniError>((
+                    version,
+                    bytes,
+                    verdict,
+                    paths,
+                    origins,
+                    local_pending_blob_ends,
+                    local_cost,
+                ))
+            })
+        })
+        .buffered(concurrency.max(1))
+        .try_collect::<Vec<_>>()
         .await?;
+    for (version, bytes, verdict, paths, origins, local_pending_blob_ends, local_cost) in borrowed {
+        cost.absorb(&local_cost);
         plan.referenced_paths.extend(paths.iter().cloned());
-        outside.unpublished.insert(*version, paths);
-        if !matches!(verdict, StagingVerdict::Dead(_)) {
-            plan.borrowed_origins
-                .extend(borrowed_origins(handle.dataset(), cost).await?);
+        outside.unpublished.insert(version, paths);
+        plan.borrowed_origins.extend(origins);
+        for (path, end) in local_pending_blob_ends {
+            plan.pending_blob_ends
+                .entry(path)
+                .and_modify(|existing| *existing = (*existing).max(end))
+                .or_insert(end);
         }
         plan.unpublished.push(UnpublishedManifest {
-            version: *version,
-            bytes: *bytes,
+            version,
+            bytes,
             verdict,
         });
     }
@@ -2870,30 +3055,41 @@ async fn protect_native_branches(
     report: &mut CollectorReport,
 ) -> Result<()> {
     let dataset = &inventory.dataset;
+    let store = dataset
+        .object_store(None)
+        .await
+        .map_err(OmniError::storage)?;
+    let concurrency = store.io_parallelism().max(1);
     // A tag promises an openable snapshot, even on a branch outside the graph.
-    for tag in inventory.tags.values() {
-        if let Some(name) = tag.branch.as_deref() {
+    let tag_branches: Vec<(&str, u64)> = inventory
+        .tags
+        .values()
+        .filter_map(|tag| tag.branch.as_deref().map(|name| (name, tag.version)))
+        .collect();
+    let tag_opens = futures::stream::iter(tag_branches)
+        .map(|(name, version)| async move {
             // Not `branch_base::checkout`: the graph reads no row of a branch that
             // another tool made, and its bases must not stop cleanup.
             dataset
-                .checkout_version((name, tag.version))
+                .checkout_version((name, version))
                 .await
                 .map_err(OmniError::storage)?;
-            report.cost.table_opens += 1;
-        }
-    }
+            Ok::<_, OmniError>(())
+        })
+        .buffered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    report.cost.table_opens += tag_opens.len() as u64;
+
     let tree = dataset
         .branch_location()
         .find_main()
         .map_err(OmniError::storage)?
         .path
         .join("tree");
-    let store = dataset
-        .object_store(None)
-        .await
-        .map_err(OmniError::storage)?;
     let mut files = store.read_dir_all(&tree, None);
     report.cost.listings += 1;
+    let mut native_manifests = Vec::new();
     while let Some(file) = files.next().await {
         let file = file.map_err(OmniError::storage)?;
         let Some(relative) = relative_to(&tree, &file.location) else {
@@ -2907,12 +3103,6 @@ async fn protect_native_branches(
         if name.contains('/') || !name.ends_with(".manifest") {
             continue;
         }
-        // Lance checkout requires a live ref. Read the exact listed object
-        // instead, including the index section that can borrow its own base.
-        let mut manifest = read_manifest(&store, &file.location, Some(file.size))
-            .await
-            .map_err(OmniError::storage)?;
-        report.cost.table_opens += 1;
         let naming_scheme = ManifestNamingScheme::detect_scheme(name).ok_or_else(|| {
             OmniError::manifest_conflict(format!(
                 "unrecognized native manifest '{}'",
@@ -2920,38 +3110,61 @@ async fn protect_native_branches(
             ))
         })?;
         let listed = parse_detached_name(name).or_else(|| naming_scheme.parse_version(name));
-        if manifest.version == 0 || listed != Some(manifest.version) {
-            return Err(OmniError::manifest_conflict(format!(
-                "native manifest '{}' reports version {}",
-                file.location, manifest.version
-            )));
-        }
-        // A raw decode alone can hide references in an unsupported feature.
-        lance_table::feature_flags::ensure_can_read_manifest(&manifest)
-            .map_err(OmniError::storage)?;
-        lance_table::feature_flags::ensure_can_write_manifest(&manifest)
-            .map_err(OmniError::storage)?;
-        lance_table::format::storage_contract::check_manifest_storage_version(&mut manifest)
-            .map_err(OmniError::storage)?;
-        let location = ManifestLocation {
-            version: manifest.version,
-            path: file.location,
-            size: Some(file.size),
-            naming_scheme,
-            e_tag: file.e_tag,
-            identity: None,
-            last_modified: Some(file.last_modified),
-        };
-        let indices = read_manifest_indexes(&store, &location, &manifest)
-            .await
-            .map_err(OmniError::storage)?;
+        native_manifests.push((file, naming_scheme, listed));
+    }
+
+    let traced = futures::stream::iter(native_manifests)
+        .map(|(file, naming_scheme, listed)| {
+            let store = &store;
+            async move {
+                // Lance checkout requires a live ref. Read the exact listed object
+                // instead, including the index section that can borrow its own base.
+                let mut manifest = read_manifest(store, &file.location, Some(file.size))
+                    .await
+                    .map_err(OmniError::storage)?;
+                if manifest.version == 0 || listed != Some(manifest.version) {
+                    return Err(OmniError::manifest_conflict(format!(
+                        "native manifest '{}' reports version {}",
+                        file.location, manifest.version
+                    )));
+                }
+                // A raw decode alone can hide references in an unsupported feature.
+                lance_table::feature_flags::ensure_can_read_manifest(&manifest)
+                    .map_err(OmniError::storage)?;
+                lance_table::feature_flags::ensure_can_write_manifest(&manifest)
+                    .map_err(OmniError::storage)?;
+                lance_table::format::storage_contract::check_manifest_storage_version(
+                    &mut manifest,
+                )
+                .map_err(OmniError::storage)?;
+                let location = ManifestLocation {
+                    version: manifest.version,
+                    path: file.location,
+                    size: Some(file.size),
+                    naming_scheme,
+                    e_tag: file.e_tag,
+                    identity: None,
+                    last_modified: Some(file.last_modified),
+                };
+                let indices = read_manifest_indexes(store, &location, &manifest)
+                    .await
+                    .map_err(OmniError::storage)?;
+                let origins = referenced_origins(
+                    dataset,
+                    &manifest,
+                    indices.iter().filter_map(|index| index.base_id),
+                )?;
+                Ok::<_, OmniError>(origins)
+            }
+        })
+        .buffered(concurrency)
+        .try_collect::<Vec<_>>()
+        .await?;
+    for origins in traced {
+        report.cost.table_opens += 1;
         report.cost.index_reads += 1;
         report.auxiliary_file_origins.insert(tree.to_string());
-        report.auxiliary_file_origins.extend(referenced_origins(
-            dataset,
-            &manifest,
-            indices.iter().filter_map(|index| index.base_id),
-        )?);
+        report.auxiliary_file_origins.extend(origins);
     }
     Ok(())
 }
@@ -3014,6 +3227,7 @@ async fn plan_sweep(
     chain_order: &[u64],
     outside: &Outside,
     traced: Traced,
+    concurrency: usize,
     cost: &mut CollectorCost,
 ) -> Result<()> {
     let location = plan.location.clone();
@@ -3025,18 +3239,48 @@ async fn plan_sweep(
         .chain(linear_candidates.iter().copied())
         .collect();
     let mut swept_paths = traced.swept_paths;
+    let untraced_candidates: Vec<u64> = candidates
+        .iter()
+        .copied()
+        .filter(|version| !traced.versions.contains(version))
+        .collect();
+    let mut candidate_reads = futures::stream::iter(untraced_candidates)
+        .map(|version| {
+            let location = &location;
+            Box::pin(async move {
+                let mut local_cost = CollectorCost::default();
+                let mut local_pending_blob_ends = BTreeMap::new();
+                let Some(handle) = open_at(db, location, version).await? else {
+                    return Ok::<_, OmniError>((None, local_cost));
+                };
+                local_cost.table_opens += 1;
+                let paths = referenced_paths(
+                    &handle,
+                    Fate::Removed,
+                    &mut local_pending_blob_ends,
+                    &mut local_cost,
+                )
+                .await?;
+                Ok((Some(paths), local_cost))
+            })
+        })
+        .buffered(concurrency.max(1))
+        .try_collect::<Vec<_>>()
+        .await?
+        .into_iter();
     for version in candidates.iter() {
         // A traced version is a detached chain link, never a linear candidate.
         if traced.versions.contains(version) {
             plan.sweep.push(*version);
             continue;
         }
-        let Some(handle) = open_at(db, &location, *version).await? else {
+        let (paths, local_cost) = candidate_reads
+            .next()
+            .expect("one probe result per untraced candidate");
+        cost.absorb(&local_cost);
+        let Some(paths) = paths else {
             continue;
         };
-        cost.table_opens += 1;
-        let paths =
-            referenced_paths(&handle, Fate::Removed, &mut plan.pending_blob_ends, cost).await?;
         plan.referenced_paths.extend(paths.iter().cloned());
         swept_paths.extend(paths);
         if linear_candidates.contains(version) {
@@ -3979,9 +4223,17 @@ mod path_probe_tests {
             if pass == 0 {
                 plan.linear_sweep = swept.iter().map(|index| fixture.version(*index)).collect();
             }
-            plan_sweep(&db, &mut plan, &[], &outside, Traced::default(), &mut cost)
-                .await
-                .unwrap();
+            plan_sweep(
+                &db,
+                &mut plan,
+                &[],
+                &outside,
+                Traced::default(),
+                4,
+                &mut cost,
+            )
+            .await
+            .unwrap();
             for path in &objects {
                 assert!(
                     !plan.sweep_paths.contains(*path),
@@ -4154,9 +4406,17 @@ mod path_probe_tests {
             linear: BTreeSet::new(),
             unpublished: BTreeMap::new(),
         };
-        plan_sweep(&db, &mut plan, &[], &outside, Traced::default(), &mut cost)
-            .await
-            .unwrap();
+        plan_sweep(
+            &db,
+            &mut plan,
+            &[],
+            &outside,
+            Traced::default(),
+            4,
+            &mut cost,
+        )
+        .await
+        .unwrap();
         assert_eq!(plan.would_remove(), vec![fixture.version(3)]);
         for path in fixture.sidecars.iter().chain(fixture.independent.iter()) {
             assert!(!plan.sweep_paths.contains(path), "{path} swept");
