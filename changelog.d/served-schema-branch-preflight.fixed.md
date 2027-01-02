@@ -1,0 +1,1 @@
+- Served schema deployments now refuse when they see a non-main branch on a ready graph, without pausing requests, and report that nothing changed.
