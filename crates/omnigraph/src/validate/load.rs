@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use arrow_array::{Array, RecordBatch, StringArray};
+use futures::stream::{StreamExt, TryStreamExt};
 use lance::Dataset;
 use omnigraph_compiler::SystemColumns;
 use omnigraph_compiler::catalog::{Catalog, EdgeType};
@@ -1116,16 +1117,20 @@ impl AdmittedSets {
         self,
         system_columns: SystemColumns,
     ) -> Result<(SweptSets, Vec<Box<dyn Send>>, Vec<Box<dyn Send>>)> {
-        let mut sets = HashMap::new();
-        for (node_type, ds, bound) in self.tables {
-            let mut keys = Vec::with_capacity(bound);
-            if let Some(ds) = ds.filter(|_| bound > 0) {
-                scan_int_ids(&ds, system_columns.id, &mut keys, bound, &|_| true).await?;
-            }
-            let layout = IntKeySetLayout::new(keys.len())
-                .ok_or_else(|| integer_capacity_error(keys.len()))?;
-            sets.insert(node_type, IntKeySet::build(&keys, layout));
-        }
+        let loaded = futures::stream::iter(self.tables)
+            .map(|(node_type, ds, bound)| async move {
+                let mut keys = Vec::with_capacity(bound);
+                if let Some(ds) = ds.filter(|_| bound > 0) {
+                    scan_int_ids(&ds, system_columns.id, &mut keys, bound, &|_| true).await?;
+                }
+                let layout = IntKeySetLayout::new(keys.len())
+                    .ok_or_else(|| integer_capacity_error(keys.len()))?;
+                Ok::<_, OmniError>((node_type, IntKeySet::build(&keys, layout)))
+            })
+            .buffered(8)
+            .try_collect::<Vec<_>>()
+            .await?;
+        let sets = loaded.into_iter().collect();
         Ok((SweptSets { sets }, self.retained, self.transient))
     }
 }
@@ -1510,10 +1515,7 @@ impl<'d> EndpointKeys<'d> {
     ) -> Result<Self> {
         let table_key = format!("node:{node_type}");
         let _wanted_memory = admission.reserve_bytes(endpoint_value_bytes(batches, column)?)?;
-        let mut wanted = endpoint_values(batches, column)?;
-        if let Some(delta) = delta {
-            wanted.retain(|value| !delta.settles(value));
-        }
+        let wanted = endpoint_values(batches, column, delta)?;
         if int_keyed(catalog, node_type) {
             let (keys, memory) = committed
                 .existing_int_keys(&table_key, &wanted, system_columns, access, &mut |bytes| {
@@ -1658,11 +1660,23 @@ fn endpoint_value_bytes(batches: &[RecordBatch], column: &str) -> Result<usize> 
     Ok(bytes)
 }
 
-fn endpoint_values(batches: &[RecordBatch], column: &str) -> Result<Vec<String>> {
+fn endpoint_values(
+    batches: &[RecordBatch],
+    column: &str,
+    delta: Option<NodeDelta<'_>>,
+) -> Result<Vec<String>> {
+    let mut seen = HashSet::new();
     let mut values = Vec::new();
     for batch in batches {
         let endpoints = string_col(batch, column)?;
-        values.extend((0..endpoints.len()).map(|row| endpoints.value(row).to_string()));
+        for row in 0..endpoints.len() {
+            if !endpoints.is_null(row) {
+                let value = endpoints.value(row);
+                if delta.is_none_or(|delta| !delta.settles(value)) && seen.insert(value) {
+                    values.push(value.to_string());
+                }
+            }
+        }
     }
     Ok(values)
 }
@@ -2216,6 +2230,49 @@ mod tests {
                 .to_string()
                 .contains("omits the removal scan of node:Person but the committed table holds"),
             "{populated}"
+        );
+    }
+
+    #[test]
+    fn endpoint_values_skips_nulls_settled_and_duplicates() {
+        let schema = Arc::new(Schema::new(vec![Field::new("src", DataType::Utf8, true)]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(StringArray::from(vec![
+                Some("a"),
+                None,
+                Some("b"),
+                Some("a"),
+                Some("settled_present"),
+            ]))],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![
+                Some("b"),
+                Some("c"),
+                Some("settled_deleted"),
+                None,
+            ]))],
+        )
+        .unwrap();
+        let batches = [batch1, batch2];
+
+        assert_eq!(
+            endpoint_values(&batches, "src", None).unwrap(),
+            vec!["a", "b", "settled_present", "c", "settled_deleted"]
+        );
+
+        let present = HashSet::from(["settled_present".to_string()]);
+        let deleted = HashSet::from(["settled_deleted"]);
+        let delta = Some(NodeDelta {
+            present: &present,
+            deleted: &deleted,
+        });
+        assert_eq!(
+            endpoint_values(&batches, "src", delta).unwrap(),
+            vec!["a", "b", "c"]
         );
     }
 }
