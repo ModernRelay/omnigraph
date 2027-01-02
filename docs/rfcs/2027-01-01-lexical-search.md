@@ -18,7 +18,7 @@ blocked_on: []
 
 ## Summary
 
-The accepted schema determines one analyzer for each searchable field.
+The accepted schema determines the analyzer for each lexical call.
 Existing declarations keep the GQ 2 English analyzer. Apply the same
 rules to the query and to stored text at the selected snapshot, including
 rows outside the index. Analyzed terms determine which rows match. BM25
@@ -29,10 +29,13 @@ when it preserves that definition. Review corrections to released answers
 explicitly. A different definition of matching or scoring needs its own
 decision. Rebuilding postings alone cannot authorize it.
 
-[Contract](../dev/contract.md#citing): keeps E1, E5, E7, read:1, read:3, read:4, read:11 and schema:1.
-On acceptance, extend `read:4` in the same change to cover membership by
-analyzed terms and positive scores. Record the [common-term miss](#can-a-common-term-disappear)
-as a gap if it remains. The language decision in `D25` stays open.
+This draft keeps E1, E5, E7, `read:1`, `read:3`, `read:11` and `schema:1`
+of [the contract](../dev/contract.md#citing). Acceptance changes `read:4`
+to cover membership by analyzed terms, positive scores, refusal order
+and selection at a group limit. Update the contract then. Record any
+remaining [common-term miss](#can-a-common-term-disappear) and early
+prefilter reads as gaps. Include limited groups in `G14` until fixed.
+The wider language decision in `D25` stays open.
 
 ## Motivation
 
@@ -81,18 +84,32 @@ Both queries match both documents. A caller taking one result sees a
 different winner. Counting each distinct query term once would hide that
 choice from the caller.
 
+### Which check comes first?
+
 Keep the refusals in [ADR 0047](../adr/0047-search-plan-truth.md) and
-[ADR 0043](../adr/0043-full-text-index-compatibility.md).
-Check the declaration during type checking and segment availability
-during planning. Then validate the call's arguments, even on an empty
-traversal. A plan that proves its input empty can omit the scan. Verify
-every segment the scan selects before using it. Thus a missing segment
-on a table with fragments takes precedence over the fuzzy term budget,
-and the budget still applies when no destination rows reach the scan.
+[ADR 0043](../adr/0043-full-text-index-compatibility.md). Derive the
+[targets](../../crates/omnigraph-planner/src/optimizer.rs) from the
+checked query, including `not` blocks and both arms of a fusion. Apply
+each step to the whole query before starting the next.
+
+1. Check declarations during type checking. Apply `read:3` to a
+   historical read.
+2. Check segment availability for those targets at the pinned snapshot.
+3. Validate every call's arguments once, including nulls, edit budgets
+   and the distinct term limit.
+4. Verify the selected segments of each distinct target once. Reuse
+   valid cached proof for the same artifacts.
+
+Only then read candidates, including the far side of a traversal used
+as a prefilter. An empty input or `limit 0` can save the data scan.
+It cannot bypass these checks. A missing segment on a populated table
+therefore precedes a term budget error, which precedes a missing
+certificate. Report failures within a step in checked query order,
+independently of which physical operator finishes first.
 
 | Condition | Outcome |
 |---|---|
-| Field lacks a full-text declaration | Reject the call during type checking. |
+| Field lacks a current full-text declaration | Reject the call during type checking. |
 | Table version with no fragments and no segment | No matches after validating the query. |
 | Certified declaration with no postings | Analyze the live rows. |
 | Certified segments with partial coverage | Include uncovered live rows under the same analysis. |
@@ -100,7 +117,8 @@ and the budget still applies when no destination rows reach the scan.
 | Selected segment lacks valid compatibility evidence | Refuse with `FullTextIndexRebuildRequired`. |
 | Storage fails while reading evidence | Return the storage error. |
 
-Ordinary reads remain available. The [planner](../../crates/omnigraph-planner/src/source.rs)
+This costs a metadata check even for a target whose scan is omitted.
+Ordinary reads check no certificates. The [planner](../../crates/omnigraph-planner/src/source.rs)
 checks the fragment count. A filter that finds no rows cannot turn a
 populated table into a table with no fragments. When a schema change
 adds a full-text index, a certified untrained segment can serve a scan
@@ -132,18 +150,19 @@ Use the same analysis for stored text and query text. Preserve order and
 repeats. The current [audited generation](../../crates/omnigraph-core/src/fts_compat.rs)
 implements these steps.
 
-1. Take maximal runs of alphanumeric Unicode scalar values in the original
-   text. Do no normalization before splitting.
+1. Take maximal runs of scalar values accepted by Rust's `is_alphanumeric`
+   with Unicode 17.0 tables. Do no normalization before splitting.
 2. Discard a run if it occupies 40 or more UTF-8 bytes.
-3. Lowercase, stem in English, remove English stop words, then fold to
-   ASCII with the audited mapping.
+3. Apply Unicode 17.0 lowercase mapping to each scalar, stem in English,
+   remove English stop words, then fold to ASCII with the audited mapping.
 
 Audit the splitter, Unicode tables, stemmer, stop list and folding table.
-Include `std::char::UNICODE_VERSION`. A compiler update can change
-alphanumeric classification and lowercasing with an unchanged lockfile.
-Compare those operations across Unicode scalar values when the tables
-change. Exercise both documents and queries on the writer, the reopened
-reader and the fuzzy predicate.
+While the implementation uses the standard library, gate the generation
+on `std::char::UNICODE_VERSION`. A compiler update can change terms with
+an unchanged lockfile. To keep this generation on a different toolchain,
+use the frozen tables or show identical classification and lowercase
+mappings over every scalar. Exercise both documents and queries on the
+writer, the reopened reader and the fuzzy predicate.
 
 ### Membership
 
@@ -195,13 +214,25 @@ limit cannot cap the BM25 input to a filter, traversal, aggregate,
 `return distinct` or rank fusion. A row below one arm's cutoff can
 still change a count or win after fusion.
 
+### Which rows survive a limit?
+
 Order ungrouped rows by the projected `F32` score, highest first. Break
 exact ties by the remaining order keys and then the binding identities
-before applying the limit. For aggregates and `return distinct`, follow
-[ADR 0047](../adr/0047-search-plan-truth.md). Search selects the input
-rows. The remaining order keys, if present, order groups with the group
-keys as tie breakers. Without those order keys, groups have no specified
-order.
+before applying the limit.
+
+For an aggregate or `return distinct` led by `bm25`, the search selects
+the input rows. It assigns no score to a group. Apply the caller's
+remaining order keys, then append missing group keys in return order,
+ascending with nulls first. For `return distinct` the complete projected
+tuple is the key. Use this order to select the groups that survive a
+limit **even when the search is the only order key**. In that case,
+the returned groups still have no promised presentation order.
+
+This refines the unordered case in [ADR 0047](../adr/0047-search-plan-truth.md).
+Reuse the [planner's group keys](../../crates/omnigraph-planner/src/optimizer.rs).
+It can cost a selection step and change a previously arbitrary winner.
+An unlimited read with no secondary order still needs no sort. This
+decision leaves the candidate population of approximate searches alone.
 
 ### Where the implementation may vary
 
@@ -271,20 +302,26 @@ write, background queue or parallel copy of graph history is introduced.
 
 ## Compatibility and reversibility
 
-This decision changes no query spelling, stored query, public type,
-physical format or default. Existing graphs keep their analyzer. For
+Existing queries retain their spelling and types. Existing graphs
+keep their analyzer and storage format. For
 an operator, the [branch rebuild procedure](../user/operations/upgrade.md#full-text-index-upgrade)
 still applies. Rebuilding a branch leaves earlier snapshots alone.
 A snapshot with incompatible evidence may refuse full-text reads. A
 branch created from it inherits that condition.
 
 For the same query and snapshot, a transparent upgrade preserves the
-ordered terms, matches, projected `F32` bits, specified order and rows at
-the limit. Read certified indexes written by the release **before** any
-rebuild. Compare a clean full index, an uncovered append and a retained
-commit. A new refusal rules out a transparent upgrade. An intentional
-correction needs a separate release decision covering changed answers,
-retained commits and readers running different versions during rollout.
+ordered terms, matches, projected `F32` bits, specified order, rows
+selected at a limit and refusals. Compare unordered groups as a set
+of complete result tuples. Record the compiler, target and math library
+for each run. Test the old and new binaries on each supported target and
+across every pairing that can serve the same snapshot during rollout.
+
+Read certified indexes written by the release **before** any rebuild.
+Compare a clean full index, an uncovered append and a retained commit.
+Correcting an arbitrary group winner or checking proof on an omitted
+scan can change an answer. Each correction needs a release decision
+covering changed answers, retained commits and readers running different
+versions during rollout.
 
 Check rebuilt stores in both directions. Include subsequent writes,
 historical reads and collection. A new writer can
@@ -336,15 +373,64 @@ operations and a reference independent of the production evaluator.
 | [Live corpus](../../crates/omnigraph-gqt/cases/v2/bm25_scores_count_live_rows_only.gqt) | After delete, optimize and reinsert, check the ordered rows and projected scores. Include a limit that exposes a change in term multiplicity. |
 | [Compatibility owner](../../crates/omnigraph-core/src/fts_compat.rs) | Reject missing, stale and inconsistent proof. A refused rewrite must leave the accepted head readable. |
 
-Compare the higher precision formula by document identity. An allowance
-for rounding applies only to that comparison. Check ordering separately
-using the actual projected scores.
-For a fixed query and snapshot within one build, require identical rows,
-order where specified and score bits across physical plans. Across
-builds, review changes in returned scores, order and the row at the
-limit, even when both scores pass the formula check. Exercise append,
-replacement, deletion, compaction and reopen. Check the effective posting
-block size and length encoding against the formula on long documents.
+Use two comparisons.
+
+- **Formula.** Check membership first. For each match require a positive
+  finite score. Compare by document ID against the `F64` formula using
+  `ln_1p`. Bound relative error on the positive reference score. The
+  [reference tests](https://github.com/ModernRelay/omnigraph/pull/1871)
+  use `2e-6` for their corpus. That bound is local to those fixtures.
+  On 17 one-word documents containing `fox`, Omnigraph 0.18.1 returned
+  0.028170934 before and after rebuild. The formula gives 0.028170877,
+  a relative difference of `2.023e-6`. Specify and justify the bound
+  for each new family of inputs before testing it. An absolute tolerance
+  could hide a common term whose score rounded to zero.
+- **Observable result.** The formula does not prescribe an accumulator.
+  For one query and snapshot, compare projected `F32` bits exactly across
+  plans, then compare the selected rows, specified order and refusals.
+  Use the same test for transparent upgrades. Changing summation order
+  or precision can change a winner even when both implementations pass
+  the formula check.
+
+Exercise append, replacement, deletion, compaction and reopen. Check the
+effective posting block size and length encoding on long documents.
+
+### Can a plan choose a different group?
+
+Give every document the body `needle`. Link one per kind to the same
+tag. Compare prefilter and postfilter plans at one named commit.
+Repeat with `return distinct { $d.kind }`.
+
+```gq
+query check() {
+  match { $d: Doc $d tagged $t }
+  return { $d.kind, count($d) as n }
+  order { bm25($d.body, "needle") }
+  limit 1
+}
+```
+
+On Omnigraph 0.18.1 the complete groups agreed. The limited result
+changed with the plan on three of 30 test graphs. One returned `y`
+instead of `x`. All 240 comparisons with an explicit `$d.kind asc`
+agreed. The [planner](../../crates/omnigraph-planner/src/optimizer.rs)
+currently skips the group sort when the search is the only order key.
+Use the explicit order as a control for which group survives. Include
+partial and full coverage, tied secondary keys and null group keys.
+
+### Can an invalid argument still cause a read?
+
+The [engine](../../crates/omnigraph/src/engine/mod.rs) can read the far
+side of a join before [lowering](../../crates/omnigraph/src/engine/lower.rs)
+checks the ranked call. With null query text, a local 0.18.1 probe
+recorded 11 table GETs with a matching destination text filter and
+four without. Both returned the null argument error. This demonstrates
+extra work. It does not establish a different error.
+
+Test missing segments, invalid arguments and invalid proof separately
+and together. Force both filter plans with an empty join, a nonempty
+join and `limit 0`. Require the same refusal and no candidate reads on
+failure. Include replay and a field outside the query with invalid proof.
 
 ### Can a common term disappear?
 
@@ -383,8 +469,10 @@ both builds. The change to the first row needs explicit review.
 With the same lockfile, Rust 1.97.1 (Unicode 17) split `fox\u{0558}pear`
 into `fox` and `pear`. Rust 1.100.0 (Unicode 18) treated U+0558 as
 alphanumeric and emitted one term. Only the first sequence contains
-the exact term `fox`. Both builds reproduced all 136 original
-[examples](../../crates/omnigraph-core/fixtures/fts_analyzer_terms.json).
+the exact term `fox`. Both builds reproduced all 136
+[original examples](https://github.com/ModernRelay/omnigraph/blob/fbf685db2562c5ce1ad837b61ef3d56e76774235/crates/omnigraph-core/fixtures/fts_analyzer_terms.json).
+The [additional case](https://github.com/ModernRelay/omnigraph/pull/1871)
+checks that word boundary.
 
 ### Can a replacement recover the existing terms?
 
@@ -454,13 +542,14 @@ and verify its own identity. An analyzer generation alone cannot do that.
 
 ## Rollout
 
-1. Keep GQ 2 and Lance 15. Land the term examples and the independent
-   reference checks. Neither changes a stored value or a caller's result.
+1. Keep GQ 2 and Lance 15. Use the term examples and the independent
+   reference checks as the baseline. Review group selection and refusal
+   changes separately from any dependency upgrade.
 2. Review a [Lance scoring correction](https://github.com/lance-format/lance/pull/14668)
    separately. Adopting it requires a compatible released dependency.
    Verify recovered rows, positive scores and pruning bounds on existing
-   and rebuilt indexes.
-   Report any changed scores and winners on ordinary corpora.
+   and rebuilt indexes, including after deletions. Check every membership
+   operation and report any changed scores and winners on ordinary corpora.
 3. Apply the same checks to each candidate. Preserve the released fixtures.
    An unexplained discrepancy blocks the candidate.
 4. Review any substrate change separately with the old and new store
@@ -482,3 +571,6 @@ two-document comparison changed the first result under deduplication.
 2027-01-02. Assigned analyzer selection to the accepted field. Preserved
 the implicit GQ 2 binding and left new schema choices to a separate
 decision. Made the comparison at a limit part of upgrade compatibility.
+
+2027-01-02. Pinned Unicode 17.0. Chose group keys for limited selection
+and required the same argument and compatibility checks on every plan.
