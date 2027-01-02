@@ -287,6 +287,137 @@ impl EndpointMatch<'_> {
     }
 }
 
+/// How a single-column key probe reads `ds` for rows whose `column` is one
+/// of `ids`: covered fragments are probed in chunks of [`PROBE_CHUNK_KEYS`]
+/// via pushed `IN` filters, while uncovered fragments are streamed once in
+/// bounded batches and matched in memory so neither memory nor Lance's
+/// per-fragment filter plan copies grow with `ids.len() * uncovered_fragments`
+/// (#1442).
+pub(crate) struct KeyProbeReads<'a> {
+    column: &'a str,
+    ids: &'a [String],
+    /// The fragments the filters are pushed to: `None` for every fragment,
+    /// an empty list for none.
+    probed: Option<Vec<Fragment>>,
+    /// The fragments read whole and matched in memory.
+    matched: Vec<Fragment>,
+}
+
+impl<'a> KeyProbeReads<'a> {
+    /// Plan the reads of `ds` for rows whose `column` holds one of `ids`.
+    pub(crate) async fn plan_column(
+        ds: &Dataset,
+        column: &'a str,
+        ids: &'a [String],
+    ) -> Result<Self> {
+        if ids.is_empty() {
+            return Ok(Self {
+                column,
+                ids,
+                probed: Some(Vec::new()),
+                matched: Vec::new(),
+            });
+        }
+        let covered = crate::dataset_index::key_column_covered_fragments(ds, column).await?;
+        let (covered, uncovered): (Vec<Fragment>, Vec<Fragment>) = ds
+            .fragments()
+            .iter()
+            .cloned()
+            .partition(|fragment| covered.contains(&fragment.id));
+        let push_everywhere = uncovered.is_empty()
+            || (ids.len() <= PROBE_CHUNK_KEYS
+                && uncovered.len().saturating_mul(ids.len()) <= PROBE_CHUNK_KEYS);
+        Ok(if push_everywhere {
+            Self {
+                column,
+                ids,
+                probed: None,
+                matched: Vec::new(),
+            }
+        } else {
+            Self {
+                column,
+                ids,
+                probed: Some(covered),
+                matched: uncovered,
+            }
+        })
+    }
+
+    /// Stream batches matching `ids` on `column`, projecting `projection`.
+    /// Covered fragments are probed in chunks of [`PROBE_CHUNK_KEYS`] via
+    /// [`TableStore::scan_stream_with`]; uncovered fragments are streamed once
+    /// in bounded batches and filtered in memory before passing to `on_batch`.
+    pub(crate) async fn scan_batches(
+        &self,
+        ds: &Dataset,
+        projection: &[&str],
+        mut on_batch: impl FnMut(&RecordBatch) -> Result<()>,
+    ) -> Result<()> {
+        let probes = !self.probed.as_ref().is_some_and(Vec::is_empty);
+        if probes {
+            for chunk in self.ids.chunks(PROBE_CHUNK_KEYS) {
+                let expr = col(self.column)
+                    .in_list(chunk.iter().map(|id| lit(id.clone())).collect(), false);
+                let fragments = self.probed.clone();
+                let mut stream = TableStore::scan_stream_with(
+                    ds,
+                    Some(projection),
+                    None,
+                    None,
+                    false,
+                    move |scanner| {
+                        scanner.filter_expr(expr);
+                        if let Some(fragments) = fragments {
+                            scanner.with_fragments(fragments);
+                        }
+                        Ok(())
+                    },
+                )
+                .await?;
+                while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+                    if batch.num_rows() > 0 {
+                        on_batch(&batch)?;
+                    }
+                }
+            }
+        }
+        if !self.matched.is_empty() {
+            let wanted: HashSet<&str> = self.ids.iter().map(String::as_str).collect();
+            let fragments = self.matched.clone();
+            let mut stream = TableStore::scan_stream_with(
+                ds,
+                Some(projection),
+                None,
+                None,
+                false,
+                move |scanner| {
+                    scanner.with_fragments(fragments);
+                    scanner.batch_size(ID_SCAN_BATCH_ROWS);
+                    scanner.batch_size_bytes(ID_SCAN_BATCH_BYTES);
+                    Ok(())
+                },
+            )
+            .await?;
+            while let Some(batch) = stream.try_next().await.map_err(OmniError::storage)? {
+                if batch.num_rows() == 0 {
+                    continue;
+                }
+                let values = string_col(&batch, self.column)?;
+                let mask: arrow_array::BooleanArray = (0..batch.num_rows())
+                    .map(|row| Some(!values.is_null(row) && wanted.contains(values.value(row))))
+                    .collect();
+                let kept = arrow_select::filter::filter_record_batch(&batch, &mask)
+                    .map_err(OmniError::arrow_internal)?;
+                if kept.num_rows() > 0 {
+                    on_batch(&kept)?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Index-backed view of committed target state for the merge delta's lookups.
 /// Every method reads the (indexed) target table via a structured `filter_expr`
 /// so Lance serves it from the BTREE (index-search → take) rather than a full
@@ -394,9 +525,11 @@ impl<'a> CommittedState<'a> {
         }
     }
 
-    /// Which of `ids` exist as committed rows in `table_key` (by `id`): one
-    /// `id IN (...)` filtered scan on `Probe`, one bounded scan of `id` matched
-    /// in memory on `Scan`.
+    /// Which of `ids` exist as committed rows in `table_key` (by `id`):
+    /// `Probe` routes through [`KeyProbeReads`] (chunked at
+    /// [`PROBE_CHUNK_KEYS`] on covered fragments, matched in memory on
+    /// uncovered fragments, streaming batches), `Scan` runs one bounded scan of
+    /// `id` matched in memory.
     async fn existing_ids(
         &self,
         table_key: &str,
@@ -413,17 +546,21 @@ impl<'a> CommittedState<'a> {
         let mut present = HashSet::new();
         match access {
             AccessPath::Probe => {
-                let expr = col(system_columns.id)
-                    .in_list(ids.iter().map(|k| lit(k.clone())).collect(), false);
-                let batches = scan_filtered(&ds, &[system_columns.id], expr).await?;
-                for batch in &batches {
-                    let column = string_col(batch, system_columns.id)?;
-                    for i in 0..column.len() {
-                        if !column.is_null(i) {
-                            present.insert(column.value(i).to_string());
+                let mut sorted_ids: Vec<String> = ids.to_vec();
+                sorted_ids.sort();
+                sorted_ids.dedup();
+                let reads = KeyProbeReads::plan_column(&ds, system_columns.id, &sorted_ids).await?;
+                reads
+                    .scan_batches(&ds, &[system_columns.id], |batch| {
+                        let column = string_col(batch, system_columns.id)?;
+                        for i in 0..column.len() {
+                            if !column.is_null(i) {
+                                present.insert(column.value(i).to_string());
+                            }
                         }
-                    }
-                }
+                        Ok(())
+                    })
+                    .await?;
             }
             AccessPath::Scan => {
                 let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
@@ -465,10 +602,30 @@ impl<'a> CommittedState<'a> {
         if let Some(ds) = ds.filter(|_| bound > 0) {
             match access {
                 AccessPath::Probe => {
-                    let expr = col(system_columns.id)
-                        .in_list(wanted.iter().map(|k| lit(k.clone())).collect(), false);
-                    for batch in &scan_filtered(&ds, &[system_columns.id], expr).await? {
-                        push_int_ids(batch, system_columns.id, &mut keys, bound, &|_| true)?;
+                    let mut unique: Vec<&str> = wanted.iter().map(String::as_str).collect();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    let projection = [system_columns.id];
+                    for chunk in unique.chunks(PROBE_CHUNK_KEYS) {
+                        let expr = col(system_columns.id)
+                            .in_list(chunk.iter().map(|k| lit((*k).to_string())).collect(), false);
+                        let mut stream = TableStore::scan_stream_with(
+                            &ds,
+                            Some(&projection),
+                            None,
+                            None,
+                            false,
+                            move |scanner| {
+                                scanner.filter_expr(expr);
+                                Ok(())
+                            },
+                        )
+                        .await?;
+                        while let Some(batch) =
+                            stream.try_next().await.map_err(OmniError::storage)?
+                        {
+                            push_int_ids(&batch, system_columns.id, &mut keys, bound, &|_| true)?;
+                        }
                     }
                 }
                 AccessPath::Scan => {
@@ -1322,5 +1479,165 @@ mod endpoint_probe_tests {
             }
             other => vec![other],
         }
+    }
+}
+
+#[cfg(test)]
+mod key_probe_tests {
+    use super::{AccessPath, CommittedState, KeyProbeReads, PROBE_CHUNK_KEYS, string_col};
+    use crate::db::{Omnigraph, ReadTarget};
+    use crate::loader::LoadMode;
+    use arrow_array::Array;
+    use omnigraph_compiler::SYSTEM_COLUMNS_V3;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex};
+
+    #[tokio::test]
+    async fn key_probe_reads_follow_coverage_and_stream_chunked_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Session::from_defaults(
+            Arc::new(
+                Omnigraph::init(
+                    dir.path().to_str().unwrap(),
+                    "node Doc { slug: String @key }\n",
+                )
+                .await
+                .unwrap(),
+            ),
+            omnigraph_compiler::settings::SessionSettings::default(),
+        );
+        db.load(
+            "main",
+            r#"{"type":"Doc","data":{"slug":"k0"}}"#,
+            LoadMode::Overwrite,
+        )
+        .await
+        .unwrap();
+        db.load(
+            "main",
+            r#"{"type":"Doc","data":{"slug":"k1"}}"#,
+            LoadMode::Append,
+        )
+        .await
+        .unwrap();
+
+        let many: Vec<String> = std::iter::once("k0".to_string())
+            .chain((0..PROBE_CHUNK_KEYS).map(|i| format!("miss_{i:05}")))
+            .chain(std::iter::once("k1".to_string()))
+            .collect();
+        let one = vec!["k0".to_string()];
+
+        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let ds = snapshot.open_lance_dataset("node:Doc").await.unwrap();
+        let reads = KeyProbeReads::plan_column(&ds, "__id", &many)
+            .await
+            .unwrap();
+        assert_eq!(reads.probed.as_ref().map(Vec::len), Some(0));
+        assert_eq!(reads.matched.len(), 2);
+
+        let small = KeyProbeReads::plan_column(&ds, "__id", &one).await.unwrap();
+        assert!(small.probed.is_none());
+        assert!(small.matched.is_empty());
+
+        db.ensure_indices_as(None).await.unwrap();
+        db.load(
+            "main",
+            r#"{"type":"Doc","data":{"slug":"k2"}}"#,
+            LoadMode::Append,
+        )
+        .await
+        .unwrap();
+
+        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let ds = snapshot.open_lance_dataset("node:Doc").await.unwrap();
+        let mixed_ids: Vec<String> = vec!["k0".to_string(), "k2".to_string()]
+            .into_iter()
+            .chain((0..PROBE_CHUNK_KEYS).map(|i| format!("miss_{i:05}")))
+            .collect();
+        let mixed = KeyProbeReads::plan_column(&ds, "__id", &mixed_ids)
+            .await
+            .unwrap();
+        assert_eq!(mixed.probed.as_ref().map(Vec::len), Some(2));
+        assert_eq!(mixed.matched.len(), 1);
+
+        let mut found = HashSet::new();
+        mixed
+            .scan_batches(&ds, &["__id"], |batch| {
+                let col = string_col(batch, "__id")?;
+                for i in 0..col.len() {
+                    if !col.is_null(i) {
+                        found.insert(col.value(i).to_string());
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(found, HashSet::from(["k0".to_string(), "k2".to_string()]));
+    }
+
+    #[tokio::test]
+    async fn committed_state_probes_chunk_past_probe_chunk_keys_with_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::Session::from_defaults(
+            Arc::new(
+                Omnigraph::init(
+                    dir.path().to_str().unwrap(),
+                    "node Doc { slug: String @key }\nnode Num { id: I64 @key }\n",
+                )
+                .await
+                .unwrap(),
+            ),
+            omnigraph_compiler::settings::SessionSettings::default(),
+        );
+        db.load(
+            "main",
+            "{\"type\":\"Doc\",\"data\":{\"slug\":\"a\"}}\n{\"type\":\"Doc\",\"data\":{\"slug\":\"b\"}}\n{\"type\":\"Num\",\"data\":{\"id\":10}}\n{\"type\":\"Num\",\"data\":{\"id\":20}}\n",
+            LoadMode::Overwrite,
+        )
+        .await
+        .unwrap();
+        db.ensure_indices_as(None).await.unwrap();
+
+        let snapshot = db.snapshot_of(ReadTarget::branch("main")).await.unwrap();
+        let committed = CommittedState {
+            committed: Some(&snapshot),
+            overwritten: HashSet::new(),
+            live: None,
+            opened: Mutex::new(HashMap::new()),
+        };
+
+        let mut str_ids: Vec<String> = vec!["a".to_string()];
+        str_ids.extend((0..PROBE_CHUNK_KEYS).map(|i| format!("missing_{i:05}")));
+        str_ids.push("b".to_string());
+        str_ids.push("a".to_string());
+        let present = committed
+            .existing_ids("node:Doc", &str_ids, SYSTEM_COLUMNS_V3, AccessPath::Probe)
+            .await
+            .unwrap();
+        assert_eq!(present, HashSet::from(["a".to_string(), "b".to_string()]));
+
+        let mut int_ids: Vec<String> = vec!["10".to_string()];
+        int_ids.extend((100..100 + PROBE_CHUNK_KEYS).map(|i| i.to_string()));
+        int_ids.push("20".to_string());
+        int_ids.push("10".to_string());
+        let mut admitted = 0usize;
+        let (int_set, _retained) = committed
+            .existing_int_keys(
+                "node:Num",
+                &int_ids,
+                SYSTEM_COLUMNS_V3,
+                AccessPath::Probe,
+                &mut |bytes| {
+                    admitted += bytes;
+                    Ok(Box::new(()))
+                },
+            )
+            .await
+            .unwrap();
+        assert!(int_set.contains(10));
+        assert!(int_set.contains(20));
+        assert!(!int_set.contains(100));
+        assert!(admitted > 0);
     }
 }
