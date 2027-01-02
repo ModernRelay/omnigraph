@@ -3,7 +3,10 @@
 Check `omnigraph version --json` and `omnigraph-server --version` before
 pointing a new binary at existing data. Compare the graph format with
 `internal_schema_version` from `snapshot --json` using the source binary.
-Plan to move the CLI, server and integrations together.
+Upgrade the CLI, servers and HTTP integrations together. Every protected
+request, including a read, requires [HTTP contract `1`](server.md#http-contract).
+Pause remote traffic until both ends support it. An older server can treat
+a remote load check as a write.
 
 ## Storage upgrade
 
@@ -30,6 +33,24 @@ uncertain operations with the originating build. Quiesce writers, verify a
 backup of the entire root, and keep the source executables and operator home.
 For local credentials and journals see [operator configuration](../cli/targets.md#upgrade-from-the-old-format).
 
+## Check stored queries before startup
+
+Before starting the new server, use the new CLI on each compatible cluster
+root. Run `omnigraph queries validate --target <cluster-root>` to check the
+applied queries. Use [`omnigraph lint`](../queries/index.md#linting) for other
+`.gq` files.
+
+- If a node type and an edge type share a name, earlier releases applied
+  mutations on that name to nodes. The new compiler refuses the bare name
+  (`T62`). [Specify the target](../mutations/shared-type-names.md#before-you-upgrade)
+  with `node:` or `edge:`.
+- For [hybrid ranking](../search/index.md#hybrid-ranking), use the same
+  variable in both arms of `rrf()` or run separate queries.
+
+Apply corrected queries with the new binaries. A rejected stored query can
+quarantine its graph. Startup fails if no healthy graph remains or you use
+`--require-all-graphs`.
+
 ## Rust compiler API
 
 If you use `omnigraph-compiler`, replace `error::NanoError` with
@@ -43,14 +64,6 @@ user properties. Replace `NodeType::key_property()` with
 `InsertMutation`, `UpdateMutation` and `DeleteMutation` carry
 `kind: Option<MutationKind>`, the `node:` or `edge:` a statement wrote; set
 `None` for a bare name.
-
-## Mutations on a shared type name
-
-A mutation that names a type both a node type and an edge type declare must
-say `node:Name` or `edge:Name`; the bare name is refused with `T62`. Earlier
-releases ran it on the node type. Find the affected stored queries with the
-new CLI before you start the new server: see
-[before you upgrade](../mutations/shared-type-names.md#before-you-upgrade).
 
 ## Rust storage API
 
@@ -109,7 +122,7 @@ graph's entities, branches, and history.
 | Preserved | Starts fresh |
 |---|---|
 | Nodes and edges in the exported branch | Commit history |
-| IDs and property values | Branch topology |
+| Property values and IDs that satisfy the destination key rules | Branch topology |
 | Stored vectors | Old snapshots |
 | Managed Blob values | Physical indexes and layout |
 
@@ -155,12 +168,13 @@ jq -c 'if has("id") then . elif (.data | has("id")) then .id = .data.id | del(.d
   graph.jsonl > graph-current.jsonl
 ```
 
-Check keyed ids against the destination schema. For example, a numeric key
+Check keyed IDs against the destination schema. For example, a numeric key
 of `42` needs `"42"` as its id, and a Date key of `2024-01-01` needs `"19723"`
-(the day count). Composite keys use the full tuple. If ids change, update
-every affected edge endpoint by node type and recalculate or omit ids on
-keyed edges. Resolve any ambiguous references at the source. The loader
-never rewrites ids or endpoints.
+(the day count). Composite keys use the full tuple. If IDs change, keep a
+mapping from each type and old ID to the new ID. Update every affected edge
+endpoint and any external references. Recalculate or omit IDs on keyed
+edges. Resolve any ambiguous references at the source. The loader never
+rewrites IDs or endpoints.
 
 Review the [batch format](../mutations/index.md#bulk-loading) and edited
 schema. Initialize a fresh destination. Use the original `graph.jsonl` in
