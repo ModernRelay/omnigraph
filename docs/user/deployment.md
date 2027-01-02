@@ -29,15 +29,15 @@ OMNIGRAPH_SERVER_BEARER_TOKENS_JSON='{"act-service":"secret"}' \
     --bind 0.0.0.0:8080
 ```
 
-Use `GET /healthz` for process health and `GET /readyz` for readiness:
-`/readyz` reports `loading` (startup is still pending), `serving`,
-`degraded` (some graphs unavailable), `blocked` (none ready), or `draining`.
-It includes the applied `config_digest` it booted from
-(`booted_serving_digest`), the ledger revision, and `served_graph_count`,
-`ready_graph_count`, `loading_graph_count` and `blocked_graph_count`.
-Once its background probe has run it also reports `index_counts`, the declared indexes of the ready graphs' `main` counted by state ([index status](operations/index-status.md)).
-`served_graph_count` counts the whole registry. Graphs closed for a transition also
-contribute to `blocked_graph_count`. Readiness stays 503 while any graph is
+Use `GET /healthz` for process health and `GET /readyz` for readiness.
+`/readyz` is unauthenticated and names no graph, but exposes to any caller:
+`ready`, `status` (`loading`, `serving`, `degraded`, `blocked`, or `draining`),
+`booted_serving_digest`, `state_revision`, `state_cas`, `shutdown_grace_seconds`,
+`served_graph_count`, `ready_graph_count`, `loading_graph_count`,
+`blocked_graph_count`, and (once its background probe runs) `index_counts`
+([index status](operations/index-status.md)). `served_graph_count` counts the
+whole registry; graphs closed for a transition add to `blocked_graph_count`.
+Readiness stays 503 while any graph is
 loading. Once startup finishes, it returns 200 when at least one graph is ready
 or the applied inventory is empty, and 503 when all graphs are unavailable or
 shutdown has begun. The listener opens after configuration and
@@ -49,7 +49,7 @@ all graphs remain unavailable until every graph opens successfully; any failure
 stops the server. Wait for readiness before sending data requests: the printed
 listening address and `/healthz` confirm only that the listener is live.
 
-Readiness is unauthenticated and names no graph. Authorized `GET /graphs`
+Unlike unauthenticated `/readyz`, `GET /graphs` requires authentication and
 returns one `graphs` list, including blocked entries, with each graph's `state`
 (`loading`, `ready`, `blocked`, `transitioning` or `stopping`), `read_available`, `write_available` and
 `action`. Availability describes the runtime, not the caller's permissions.
